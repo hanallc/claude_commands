@@ -1,7 +1,11 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
 """Freeze backfill evidence and track each source record's review outcome."""
 
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import argparse
 import fnmatch
@@ -15,7 +19,11 @@ from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import Literal, NamedTuple, NoReturn, TypedDict, cast
 
-from feature_log import PROJECTS, locked, state_dir, vault_dir
+from scripts.style.git_process import GitBlob, MissingBlob, TruncatedBlobReply, read_batch_blob
+
+from scripts.feature_log.feature_log import PROJECTS, locked, state_dir, vault_dir
+from scripts.production import session_staff
+from scripts.production.production_doc import Refusal
 
 
 RecordKind = Literal["phase", "asbuilt", "changelog", "tag", "merge", "commit"]
@@ -126,15 +134,24 @@ class ProjectSources(NamedTuple):
     proposal_counts: ProposalCounts
 
 
-SourceTable = dict[str, ProjectSources]
+class HanaShowrunnerSources(NamedTuple):
+    proposal_counts: ProposalCounts
+
+    def resolve(self) -> ProjectSources:
+        location = session_staff.showrunner_git(session_staff.local_showrunner_document("hana"))
+        folder = str(location.folder)
+        return ProjectSources(
+            (DocumentSource(folder, location.branch),
+             HistorySource(str(location.repository), "main", EntireHistory(), ("merge",)),
+             HistorySource(folder, location.branch, AfterRef("origin/main"), ("merge",))),
+            self.proposal_counts,
+        )
+
+
+SourceTable = dict[str, ProjectSources | HanaShowrunnerSources]
 _RUST = Path.home() / "rust"
 SOURCES: SourceTable = {
-    "hana": ProjectSources(
-        (
-            DocumentSource(str(_RUST / "hana_catalyst"), "init/catalyst"),
-            HistorySource(str(_RUST / "hana"), "main", EntireHistory(), ("merge",)),
-            HistorySource(str(_RUST / "hana_catalyst"), "init/catalyst", AfterRef("origin/main"), ("merge",)),
-        ),
+    "hana": HanaShowrunnerSources(
         {"structured": {"phase": 200, "asbuilt": 58}, "commits": {"merge": 409}},
     ),
     "natedev": ProjectSources(
@@ -298,18 +315,15 @@ def _read_frozen_files(repo: str, ref: str, paths: list[str]) -> dict[str, str]:
     replies = BytesIO(result.stdout)
     files: dict[str, str] = {}
     for path in paths:
-        header = replies.readline().removesuffix(b"\n")
-        if header.endswith(b" missing"):
+        reply = read_batch_blob(replies)
+        if isinstance(reply, MissingBlob):
             raise InventoryError(f"{repo}: missing frozen source {path} at {ref}")
-        fields = header.split(b" ")
-        if len(fields) != 3 or fields[1] != b"blob" or not fields[2].isdigit():
-            raise InventoryError(f"{repo}: invalid blob reply for {path} at {ref}")
-        size = int(fields[2])
-        contents = replies.read(size)
-        if len(contents) != size or replies.read(1) != b"\n":
+        if isinstance(reply, TruncatedBlobReply):
             raise InventoryError(f"{repo}: truncated blob reply for {path} at {ref}")
+        if not isinstance(reply, GitBlob):
+            raise InventoryError(f"{repo}: invalid blob reply for {path} at {ref}")
         try:
-            files[path] = contents.decode("utf-8")
+            files[path] = reply.content.decode("utf-8")
         except UnicodeDecodeError as error:
             raise InventoryError(f"{repo}: {path} at {ref} is not UTF-8") from error
     if replies.read(1):
@@ -498,7 +512,8 @@ def _write_ledger(project: str, records: list[BackfillSourceRecord]) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _print_counts(project: str, records: list[BackfillSourceRecord], configuration: ProjectSources) -> None:
+def _print_counts(project: str, records: list[BackfillSourceRecord],
+                  configuration: ProjectSources | HanaShowrunnerSources) -> None:
     print(f"{project}: {len(records)} frozen records")
     for pool in POOLS:
         selected = [record for record in records if record["pool"] == pool]
@@ -525,7 +540,9 @@ def _run_collect(project: str, sources: SourceTable) -> int:
         with locked():
             records = _read_ledger(project)
     else:
-        records = _collect(project, sources[project])
+        configuration = sources[project]
+        records = _collect(project, configuration.resolve() if isinstance(configuration, HanaShowrunnerSources)
+                           else configuration)
         with locked():
             if path.exists():
                 records = _read_ledger(project)
@@ -744,7 +761,7 @@ def main(argv: list[str], sources: SourceTable = SOURCES) -> int:
         pools = POOLS if pool is None else (pool,)
         header = project if pool is None else f"{project} {pool}"
         return _run_status(project, pools, header)
-    except (InventoryError, OSError, StopIteration) as error:
+    except (InventoryError, OSError, Refusal, StopIteration) as error:
         reason = " ".join(str(error).split()) or "source text no longer matches the frozen record"
         print(f"inventory: {reason}", file=sys.stderr)
         return 2

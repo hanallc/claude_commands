@@ -1,0 +1,1590 @@
+"""Check the published AWS table and quota case instructions."""
+
+from collections.abc import Mapping
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from html import unescape
+from io import StringIO
+import json
+from pathlib import Path
+import re
+import os
+import shutil
+import subprocess
+import time
+from typing import cast, override
+import unittest
+from unittest import mock
+
+from scripts.aws_target import (
+    aws_page, aws_target, cloud_gate, console_help, ledger, ledger_test_support, machines, quota_requests, run_cost, spot_table,
+)
+from scripts.aws_target import spend as aws_spend
+from scripts.aws_target.test_machines import machine_entries
+from scripts.aws_target.aws_cli import AwsCli
+from scripts.lib import conf, conf_reads
+from scripts.review_links import page_frame, record_table
+from scripts.review_links.browser_test_support import chrome_page_dom
+
+
+class AwsPageQuotaHelpTests(ledger_test_support.CostFixture):
+    def test_quota_help_is_closed_and_contains_the_ordered_steps_and_case_link(self) -> None:
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
+        section = page.read_text().split('<section class="card" id="prices-quotas">', 1)[1].split('</section>', 1)[0]
+        details = re.search(r'<details id="quota-help">(.*?)</details>\s*$', section, flags=re.S)
+        assert details is not None
+        block = details[1]
+        self.assertIn('<summary>How to open the quota cases in AWS</summary>', block)
+        self.assertRegex(block, r'<ol><li>.*</li></ol>')
+        steps = tuple(match[1] for match in re.finditer(r'<li>(.*?)</li>', block))
+        self.assertEqual(tuple(unescape(re.sub(r'<[^>]+>', '', step)) for step in steps), console_help.QUOTA_CASE_STEPS)
+        url = console_help.CASE_LIST_URL
+        self.assertIn(f'<a href="{url}">{url}</a>', steps[2])
+        self.assertEqual(block.count('<a href='), 1)
+        self.assertEqual(re.findall(r'<p>(.*?)</p>', unescape(block)), [console_help.WRONG_ACCOUNT])
+
+    def test_accounts_card_lists_each_account_and_marks_what_is_not_in_aws_yet(self) -> None:
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
+        section = page.read_text().split('<section class="card" id="accounts">', 1)[1].split('</section>', 1)[0]
+        rows: list[tuple[str, str, str]] = re.findall(r'<tr><td>(.*?)</td><td>(.*?)</td><td>(.*?)</td></tr>', section)
+        self.assertEqual([re.sub(r'<[^>]+>', '', row[0]).split()[0] for row in rows],
+                         ['build-scaler', 'build-cost-reader', 'build-admin', 'aws-build-plan', 'GateRole', 'GateExpiryRole'])
+        marked = [re.sub(r'<[^>]+>', '', row[0]).split()[0] for row in rows if 'class="later"' in ''.join(row)]
+        self.assertEqual(marked, ['build-scaler', 'build-cost-reader'])
+
+    def test_quota_help_uses_the_shared_words(self) -> None:
+        with (mock.patch.object(console_help, 'QUOTA_CASE_STEPS', ('Open the test console.',)),
+              mock.patch.object(console_help, 'WRONG_ACCOUNT', 'Choose the test account.')):
+            self.assertEqual(aws_page.quota_help(), '<ol><li>Open the test console.</li></ol>'
+                             + '\n<p>Choose the test account.</p>')
+
+    def test_quota_request_uses_plain_labels_when_values_are_missing(self) -> None:
+        applied = aws_page.AppliedQuotaUnavailable.NOT_MEASURED
+        known = {'wanted': '32', 'age': 'age unknown'}
+        for status, expected in (
+            ('APPROVED', {'wanted': '—', 'request': '—', 'age': '—'}),
+            ('IN_PROGRESS', {**known, 'request': 'open'}),
+            ('FIXTURE_UNKNOWN', {**known, 'request': 'not measured', 'detail': 'status unknown'}),
+        ):
+            with self.subTest(status=status):
+                request = quota_requests.quota_request(status, Decimal(32), None, None)
+                self.assertEqual(aws_page.quota_request_columns(request, applied, 0), expected)
+        reading = quota_requests.QuotaRequestReadFailed('fixture private diagnostic')
+        self.assertEqual(aws_page.quota_request_columns(reading, applied, 0),
+                         {'wanted': '—', 'request': 'not measured', 'age': '—', 'detail': 'request read failed'})
+
+    def test_future_quota_request_dates_have_unknown_age(self) -> None:
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        future = '2026-01-22T12:00:00Z'
+        past = '2026-01-14T12:00:00Z'
+        for created, updated in ((future, past), (None, future)):
+            with self.subTest(created=created, updated=updated):
+                request = quota_requests.quota_request('PENDING', Decimal(32), created, updated)
+                self.assertEqual(aws_page.quota_request_age(request, now), 'age unknown')
+
+
+class PageCostFixture(ledger_test_support.CostFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.costs({'spend_pace_days': '3', 'run_cost_days': '5', 'billed_hours_gap_max_ratio': '0.2'})
+        self.configure_gate("""
+regions=us-east-1
+spot_candidate_regions=us-east-1
+machines=m7a.8xlarge cpu 32, c7a.8xlarge cpu 32
+test_machines=g6.2xlarge gpu 8
+gate_wait_usd_per_minute=0
+unmeasured_region_extra_seconds={}
+# whole: 1..
+lifetime_minutes=30
+# whole: 1..
+gpu_spot_quota_request_vcpus=32
+""")
+
+
+class AwsGpuQuotaSummaryTests(PageCostFixture):
+    now: int = ledger_test_support.instant('2026-01-15T12:00:00Z')
+
+    def quota_summary(self, applied: dict[str, str], history: dict[str, dict[str, str]]) -> aws_page.GpuQuotaSummary:
+        _ = (self.state / 'spot-prices.json').write_text(json.dumps({
+            'prices': [],
+            'regions': [{'region': region, 'read_at': self.now, 'standard_vcpus': '64', 'gpu_vcpus': vcpus}
+                        for region, vcpus in applied.items()],
+            'quota_requests': [{'region': region, 'standard': {'state': 'no_request'}, 'gpu': reading}
+                               for region, reading in history.items()],
+        }))
+        tables = spot_table.spot_tables(self.state, self.now, cloud_gate.settings(), settings_path=self.settings)
+        return aws_page.quota_history_data(tables, self.now, {read.region for read in tables.regions})['gpu_summary']
+
+    def test_summary_has_no_open_request_without_request_history(self) -> None:
+        for history in (
+            {},
+            {'us-east-1': {'state': 'no_request'}},
+            {'us-east-1': {'state': 'not_measured', 'reason': 'fixture'}},
+            {'us-east-1': {'state': 'read_failed', 'reason': 'fixture'}},
+        ):
+            with self.subTest(history=history):
+                self.assertEqual(self.quota_summary({'us-east-1': '32'}, history), {
+                    'target_vcpus': 32,
+                    'open_regions': [],
+                })
+
+    def test_summary_counts_each_open_request_in_the_quota_table(self) -> None:
+        config = self.root / 'cloud_gate.conf'
+        ledger_test_support.text_setting(config, 'regions', 'us-east-1 us-east-2')
+        ledger_test_support.text_setting(config, 'spot_candidate_regions', 'us-east-1 eu-north-1')
+        request = {'state': 'requested', 'status': 'PENDING', 'requested_vcpus': '32'}
+        self.assertEqual(self.quota_summary(
+            {'us-east-1': '32', 'eu-north-1': '8'},
+            {'us-east-1': request, 'eu-north-1': request},
+        ), {'target_vcpus': 32, 'open_regions': ['us-east-1', 'eu-north-1']})
+
+
+class AwsPageLaunchStateTests(PageCostFixture):
+    now: int = ledger_test_support.instant('2026-01-15T12:00:00Z')
+
+    def published_launch_state(self, *events: Mapping[str, object],
+                               default_attempt_ids: bool = True) -> dict[str, object]:
+        rows = ({'instance_type': 'm7a.8xlarge', 'region': 'us-east-1', 'mode': 'gate',
+                 **({'attempt': f'fixture-{index}'} if default_attempt_ids else {}),
+                 **event} for index, event in enumerate(events))
+        _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        page = aws_page.publish(self.state, self.now, self.root / 'page', settings_path=self.settings)
+        source = page.read_text()
+        self.assertNotIn('private diagnostic', source)
+        payload = source.split('<script id="aws-prices-data" type="application/json">', 1)[1].split('</script>', 1)[0]
+        return ledger.mapping(ledger.mapping(cast(object, json.loads(payload)))['launch_state'])
+
+    def test_account_refusals_count_from_the_last_good_launch(self) -> None:
+        normal_codes = ('SpotMaxPriceTooLow', 'VcpuLimitExceeded', 'MaxSpotInstanceCountExceeded',
+                        'InsufficientSpotCapacity', 'InsufficientInstanceCapacity')
+        state = self.published_launch_state(
+            {'time': self.now - 600, 'result': 'refused', 'error_code': 'Blocked'},
+            {'time': self.now - 500, 'result': 'launched'},
+            {'time': self.now - 240.25, 'result': 'refused', 'error_code': 'ExpiredToken'},
+            {'time': self.now - 180, 'result': 'refused', 'error_code': 'Blocked', 'reason': 'private diagnostic'},
+            *({'time': self.now - 120 + index, 'result': 'refused', 'error_code': code}
+              for index, code in enumerate(normal_codes)),
+            {'time': self.now - 10, 'result': 'finished'},
+        )
+        self.assertEqual(state, {'kind': 'refused', 'code': 'Blocked', 'reason': 'The account is blocked.',
+                                 'first_at': self.now - 240.25, 'count': 2, 'last_good_at': self.now - 500,
+                                 'latest_attempt_at': self.now - 116})
+
+    def test_a_good_launch_clears_the_refusal_run(self) -> None:
+        state = self.published_launch_state(
+            {'time': self.now - 180, 'result': 'refused', 'error_code': 'InvalidClientTokenId'},
+            {'time': self.now - 120, 'result': 'launched'},
+            {'time': self.now - 60, 'result': 'refused', 'error_code': 'InsufficientSpotCapacity'},
+        )
+        self.assertEqual(state, {'kind': 'working', 'last_good_at': self.now - 120,
+                                 'latest_attempt_at': self.now - 60})
+
+    def test_other_refusals_replace_the_working_state_without_publishing_diagnostics(self) -> None:
+        for code, shown in (({}, 'unknown code'), ({'error_code': 'fixture-private-id'}, 'unknown code'),
+                            ({'error_code': 'UnauthorizedOperation'}, 'UnauthorizedOperation')):
+            with self.subTest(code=code):
+                state = self.published_launch_state(
+                    {'time': self.now - 120, 'result': 'launched'},
+                    {'time': self.now - 60, 'result': 'refused', 'reason': 'private diagnostic', **code})
+                self.assertEqual((state['kind'], state['code']), ('refused', shown))
+                self.assertEqual(state['reason'], 'The launch could not proceed.')
+                self.assertNotIn('fixture-private-id', json.dumps(state))
+
+    def test_prelaunch_credential_fallback_counts_and_local_fallback_does_not(self) -> None:
+        state = self.published_launch_state(
+            {'time': self.now - 120, 'result': 'launched'},
+            {'time': self.now - 90, 'result': 'fallback', 'error_code': 'ExpiredToken', 'reason': 'private diagnostic'},
+            {'time': self.now - 60, 'result': 'fallback', 'error_code': 'Spot'},
+        )
+        self.assertEqual((state['kind'], state['code'], state['count']), ('refused', 'ExpiredToken', 1))
+
+    def test_fallback_after_launch_does_not_report_a_refusal(self) -> None:
+        launched_at = self.now - 120
+        state = self.published_launch_state(
+            {'attempt': 'gate-a', 'time': launched_at, 'result': 'launched'},
+            {'attempt': 'gate-a', 'time': self.now - 60, 'result': 'fallback', 'error_code': 'AccessDenied',
+             'reason': 'GetObject failed: private diagnostic'},
+        )
+        self.assertEqual(state, {'kind': 'working', 'last_good_at': launched_at, 'latest_attempt_at': launched_at})
+
+    def test_fallback_after_refusal_counts_only_the_gate_attempt(self) -> None:
+        refused_at = self.now - 90
+        refusal = {'attempt': 'gate-b', 'time': refused_at, 'result': 'refused',
+                   'error_code': 'ServiceUnavailable'}
+        fallback = {**refusal, 'time': self.now - 60, 'result': 'fallback'}
+        for worker_rows in ((refusal,), (refusal, {**refusal, 'time': refused_at + 1})):
+            with self.subTest(worker_rows=len(worker_rows)):
+                state = self.published_launch_state(*worker_rows, fallback)
+                self.assertEqual((state['kind'], state['code'], state['count']), ('refused', 'ServiceUnavailable', 1))
+                self.assertEqual(state['latest_attempt_at'], worker_rows[-1]['time'])
+
+    def test_fallback_without_attempt_id_keeps_the_good_launch(self) -> None:
+        launched_at = self.now - 120
+        for identity in ({}, {'attempt': ''}):
+            with self.subTest(identity=identity):
+                state = self.published_launch_state(
+                    {'time': launched_at, 'result': 'launched', **identity},
+                    {'time': self.now - 60, 'result': 'fallback', 'error_code': 'AccessDenied', **identity},
+                    default_attempt_ids=False,
+                )
+                self.assertEqual(state, {'kind': 'working', 'last_good_at': launched_at,
+                                         'latest_attempt_at': launched_at})
+
+    def test_fallback_without_attempt_id_does_not_count_the_refusal_twice(self) -> None:
+        refused_at = self.now - 120
+        for identity in ({}, {'attempt': ''}):
+            with self.subTest(identity=identity):
+                refusal = {'time': refused_at, 'result': 'refused', 'error_code': 'ServiceUnavailable', **identity}
+                state = self.published_launch_state(
+                    refusal,
+                    {**refusal, 'time': self.now - 60, 'result': 'fallback'},
+                    default_attempt_ids=False,
+                )
+                self.assertEqual((state['kind'], state['count'], state['latest_attempt_at']),
+                                 ('refused', 1, refused_at))
+
+    def test_state_without_a_good_launch(self) -> None:
+        self.assertEqual(self.published_launch_state(), {'kind': 'no-evidence'})
+        state = self.published_launch_state(
+            {'time': self.now - 60, 'result': 'refused', 'error_code': 'AuthFailure'})
+        self.assertEqual(state, {'kind': 'refused', 'code': 'AuthFailure',
+                                 'reason': 'AWS could not authenticate the launch credentials.',
+                                 'first_at': self.now - 60, 'count': 1, 'latest_attempt_at': self.now - 60})
+
+    def test_a_closed_gate_lane_shows_the_launch_alert_with_the_switch_on(self) -> None:
+        self.configure_targets('enabled.claude-aws=on\nlanes.claude-aws.claude_commands=0')
+        state = self.published_launch_state()
+        self.assertEqual(state['kind'], 'off')
+        self.assertEqual(state['reason'], 'lanes.claude-aws.claude_commands=0 in build_targets.conf')
+
+    def test_publisher_settings_have_fixed_fixture_values(self) -> None:
+        settings = conf.read(self.settings)
+        self.assertEqual((settings.whole('spend_pace_days'), settings.whole('run_cost_days'),
+                          settings.number('billed_hours_gap_max_ratio')), (3, 5, 0.2))
+        self.assertEqual(conf.read('cloud_gate').words('spot_candidate_regions'), ('us-east-1',))
+
+    def test_quiet_publish_reads_the_changed_gpu_types(self) -> None:
+        from scripts.build_targets import target_config
+
+        folder = self.root / 'page'
+        _ = conf.path('aws_page').write_text(f'output_folder={folder}\n')
+        leaf = folder / aws_page.PAGE_NAME
+        size = 'g6.4xlarge'
+        stamp = self.now
+        read_log = self.root / 'page-config-reads.log'
+        reading = {'region': 'us-east-1', 'read_at': stamp, 'standard_vcpus': '64', 'gpu_vcpus': '32'}
+        price = {'region': 'us-east-1', 'zone': 'us-east-1a', 'instance_type': 'g6.2xlarge',
+                 'usd_per_hour': '0.16', 'read_at': stamp}
+        snapshot = self.state / 'spot-prices.json'
+        _ = snapshot.write_text(json.dumps({'regions': [reading], 'prices': [price]}))
+        output = StringIO()
+        with (redirect_stdout(output),
+              mock.patch.object(time, 'time', return_value=stamp),
+              mock.patch.object(target_config, 'ssh_target_state_directory', return_value=self.state),
+              mock.patch.object(AwsCli, 'call', side_effect=AssertionError('The page must use saved readings'))):
+            self.assertEqual(aws_page.main(['publish', '--quiet']), 0)
+            self.assertNotIn(size, leaf.read_text())
+            self.configure_gate(f'test_machines=g6.2xlarge gpu 8, {size} gpu 16')
+            with conf_reads.record_reads(read_log):
+                self.assertEqual(aws_page.main(['publish', '--quiet']), 0)
+            self.assertIn(size, leaf.read_text())
+            tables = spot_table.spot_tables(self.state, stamp, cloud_gate.settings(), settings_path=self.settings)
+            self.assertEqual(tables.prices[1].rows, (('us-east-1', '0.1600', 'price not read yet'),))
+            self.assertEqual(tables.prices[1].not_sold, frozenset())
+            self.assertTrue('price not read yet' in leaf.read_text())
+            for requested, other_offer, expected, marked in (
+                (('g6.2xlarge',), True, 'price not read yet', False),
+                (('g6.2xlarge', size), False, spot_table.NOT_SOLD, True),
+            ):
+                with self.subTest(requested=requested, other_offer=other_offer):
+                    if other_offer:
+                        other = {**price, 'region': 'us-east-2', 'zone': 'us-east-2a', 'instance_type': size}
+                        _ = snapshot.write_text(json.dumps({
+                            'regions': [{**reading, 'requested_types': list(requested)}], 'prices': [price, other],
+                        }))
+                    else:
+                        def read_aws(operation: str, *args: str, service: str = 'ec2') -> dict[str, object]:
+                            if operation == 'describe-spot-price-history':
+                                self.assertEqual(service, 'ec2')
+                                self.assertEqual(tuple(item for item in args if item.startswith('g6.')), requested)
+                                return {'SpotPriceHistory': [{
+                                    'AvailabilityZone': price['zone'], 'InstanceType': price['instance_type'],
+                                    'SpotPrice': price['usd_per_hour'],
+                                    'Timestamp': datetime.fromtimestamp(stamp, UTC).isoformat(),
+                                }]}
+                            self.assertEqual(operation, 'get-service-quota')
+                            self.assertEqual(service, 'service-quotas')
+                            return {'Quota': {'Value': 32}}
+
+                        with (mock.patch.object(AwsCli, 'call', side_effect=read_aws),
+                              mock.patch.object(aws_target, 'read_snapshot_quota_requests', return_value=())):
+                            self.assertEqual(aws_target.snapshot(self.settings, self.state, clock=lambda: stamp), 0)
+                    gpu_prices = spot_table.spot_tables(self.state, stamp, cloud_gate.settings(),
+                        settings_path=self.settings).prices[1]
+                    self.assertEqual(gpu_prices.rows, (('us-east-1', '0.1600', expected),))
+                    self.assertEqual(gpu_prices.not_sold, frozenset({(0, 2)}) if marked else frozenset())
+        registry = conf.repository_root() / 'config/live_settings.conf'
+        readers = conf.read(registry).words('readers')
+        page_stems = {pair.removesuffix(':aws-page') for pair in readers if pair.endswith(':aws-page')}
+        self.assertEqual(set(read_log.read_text().splitlines()) - page_stems, set())
+        self.assertEqual(output.getvalue(), '')
+
+
+class AwsPageSpendCardTests(unittest.TestCase):
+    """nate's List 1023 picture 58b35fc5f5fd: each card splits the cost inside the daily limit and names the rest."""
+
+    def test_today_splits_used_fixed_and_booked_and_keeps_the_outside_line_at_zero(self) -> None:
+        day = ledger.DailySpend('2026-11-30', 'estimate', (ledger.SpendGroupCost('compute', Decimal(2)),), 4,
+                                parts=ledger.SpendParts(Decimal('1.5'), Decimal('.2'), Decimal('.25')))
+        tile = aws_page.day_tile('Today', '2026-11-30', aws_spend.Spend((day,), Decimal(10), Decimal(400)))
+        self.assertEqual((tile['usd'], tile.get('inside'), tile.get('outside')),
+                         ('$2.25', 'inside the daily limit', {'usd': '$0.00', 'label': 'outside the daily limit'}))
+        self.assertEqual([(row['label'], row['usd'], row['kind']) for row in tile.get('breakdown', [])], [
+            ('Used', '$1.50', ''), ('Fixed', '$0.50', ''), ('Hana storage', '$0.20', 'sub'),
+            ('Booked rest of running machines', '$0.25', ''), ('Total', '$2.25', 'total')])
+        self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 4 gate runs.')
+        self.assertNotIn('title', tile)
+
+    def test_outside_runs_count_machine_time_only_and_keep_nate_words(self) -> None:
+        day = ledger.DailySpend('2026-11-30', 'estimate', (ledger.SpendGroupCost('compute', Decimal(2)),), 4,
+                                outside_daily_limit=ledger.OutsideDailyLimitSpend(
+                                    2, Decimal('1.25'), ('run the ten box trials', 'compare the box types')),
+                                parts=ledger.SpendParts(Decimal('1.5'), booked_outside=Decimal('.5')))
+        tile = aws_page.day_tile('Today', '2026-11-30', aws_spend.Spend((day,), Decimal(10), Decimal(400)))
+        self.assertEqual((tile['usd'], tile.get('outside')),
+                         ('$0.75', {'usd': '$1.75', 'label': 'outside the daily limit'}))
+        self.assertEqual([row['usd'] for row in tile.get('breakdown', [])], ['$0.25', '$0.50', '$0.00', '$0.00', '$0.75'])
+        self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 2 gate runs inside the limit,'
+                                       + ' 2 outside.')
+        self.assertEqual(tile.get('title'), 'Outside the daily limit: run the ten box trials; compare the box types')
+
+    def test_yesterday_shows_the_bill_so_far_and_the_highest_limit_of_that_day(self) -> None:
+        day = ledger.DailySpend('2026-11-30', 'estimated from the newest bill',
+                                (ledger.SpendGroupCost('compute', Decimal('64.65')),), 967,
+                                parts=ledger.SpendParts(Decimal(60)),
+                                bill_so_far=ledger.BillSoFar(Decimal('37.62'), Decimal('35.83')))
+        # nate's tunes of Nov 29 and Nov 30 (EST): 35 -> 70, 70 -> 10, 10 -> 20.
+        changes = aws_spend.limit_changes('\n'.join((
+            'commit 1795983001', '@@ -3 +3 @@', '-daily_limit_usd=35', '+daily_limit_usd=70',
+            'commit 1796079463', '-daily_limit_usd=70', '+daily_limit_usd=10', '-monthly_limit_usd=400',
+            'commit 1796079841', '-daily_limit_usd=10', '+daily_limit_usd=20')))
+        spend = aws_spend.Spend((day,), Decimal(20), Decimal(400))
+        tile = aws_page.day_tile('Yesterday', '2026-11-30', spend, past=True, limit_changes=changes)
+        self.assertEqual((tile['usd'], [row['usd'] for row in tile.get('breakdown', [])]),
+                         ('$37.62', ['$35.83', '$1.79', '$0.00', '$0.00', '$37.62']))
+        self.assertEqual(tile['note'], 'UTC 2026-11-30, AWS bill so far (it can still change), of the $70.00 daily limit'
+                                       + ' (the highest limit that day). 967 gate runs.')
+        # Today keeps the estimate of the same day.
+        self.assertEqual(aws_page.day_tile('Today', '2026-11-30', spend)['usd'], '$64.65')
+        self.assertEqual([aws_spend.highest_daily_limit(changes, Decimal(20), day) for day in
+                          ('2026-11-28', '2026-11-29', '2026-12-01')], [Decimal(35), Decimal(70), Decimal(20)])
+        self.assertEqual(aws_spend.highest_daily_limit((), Decimal(20), '2026-11-30'), Decimal(20))
+        midnight = ledger_test_support.instant('2026-11-30T00:00:00Z')
+        midnight_changes = (aws_spend.LimitChange(midnight, Decimal(70), Decimal(20)),)
+        self.assertEqual(aws_spend.highest_daily_limit(midnight_changes, Decimal(20), '2026-11-30'), Decimal(20))
+
+    def test_month_to_date_sums_the_day_cards_of_the_month(self) -> None:
+        def day(name: str, usd: str, machine: str, outside: str = '0') -> ledger.DailySpend:
+            return ledger.DailySpend(name, 'AWS bill', (ledger.SpendGroupCost('compute', Decimal(usd)),), 1,
+                                     outside_daily_limit=ledger.OutsideDailyLimitSpend(1, Decimal(outside)),
+                                     parts=ledger.SpendParts(Decimal(machine)))
+        days = (day('2026-12-02', '3', '2', '1'), day('2026-12-01', '2', '1.5'), day('2026-11-30', '9', '8'))
+        card = aws_spend.month_card(days, datetime(2026, 12, 2, tzinfo=UTC).date())
+        self.assertEqual(card, aws_spend.CardSpend(Decimal('2.5'), Decimal('1.5'), Decimal(0), Decimal(0), Decimal(1)))
+
+
+class AwsPageSettledAmountsTests(ledger_test_support.CostFixture):
+    def test_malformed_charge_file_keeps_the_page_and_valid_billed_hours(self) -> None:
+        self.replace('cost_explorer_interval_seconds', '1')
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        end = ledger_test_support.instant('2026-01-15T00:00:00Z')
+        start = end - 86400
+        size = 'm7a.8xlarge'
+        retired = ('ap-south-1', 'ca-central-1', 'sa-east-1')
+        candidates = ('us-east-1', 'eu-north-1')
+        self.configure_gate(f'regions={" ".join((*candidates, *retired))}\n'
+                            + f'spot_candidate_regions={" ".join(candidates)}')
+        ledger.CostLedger(self.state).record_inventory(ledger.ResourceInventory(start, (), 'fixture', builder_removed=True))
+        usage = tuple(ledger.UsageTypeCost(f'{prefix}-SpotUsage:{size}', Decimal(1), Decimal(2), 'Hrs')
+                      for prefix in ('USE1', 'APS3', 'CAN1', 'SAE1'))
+        charge = ledger.ChargeRead('2026-01-14', end + 1, start, end, Decimal(4), Decimal(0), Decimal(0), usage)
+        ledger_test_support.write_settled_bill(self.state, charge, self.settings)
+        request = ledger.SpotPlacementRequest(ledger.SpotPlacementScope.REGION,
+            ledger.SpotPlacementTypeSet.ALL_GATE_TYPES, 8, (size,), retired)
+        ledger.write_spot_placement_scores(self.state, (ledger.SpotPlacementSample(request, now, (
+            ledger.SpotPlacementScore(ledger.SpotPlacementRegion(retired[0]), 9),
+        )),), now)
+        requests = [quota_requests.OpenQuotaRequest(region, 'L-FIXTURE', 'Fixture Spot', '32', 'PENDING', '', '')
+                    for region in (*candidates, *retired)]
+        quota_requests.save(self.state, {row.quota: (row,) for row in requests}, now, complete=True)
+
+        tables = spot_table.spot_tables(self.state, now, cloud_gate.settings(), settings_path=self.settings)
+        self.assertGreaterEqual(tables.hours.checked_regions, frozenset(retired))
+        for malformed in (False, True):
+            with self.subTest(malformed=malformed):
+                if malformed:
+                    _ = (self.state / 'charges' / '2026-01-13.json').write_text('{bad json\n')
+                page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
+                source = page.read_text()
+                payload = source.split('<script id="aws-prices-data" type="application/json">', 1)[1]
+                data = cast(aws_page.PageData, json.loads(payload.split('</script>', 1)[0]))
+                for region in retired:
+                    self.assertNotIn(region, source)
+                self.assertEqual(data['regions'], list(candidates))
+                self.assertEqual(set(data['region_names']), set(candidates))
+                self.assertIn(['eu-north-1', 'Region', 'Missing', 'Missing', 'Missing'], data['placement_scores']['rows'])
+                if not malformed:
+                    self.assertEqual(data['spend']['tiles'][1]['usd'], '$4.00')
+                hours = data['hours']
+                self.assertEqual(hours['kind'], 'comparison')
+                assert hours['kind'] == 'comparison', hours
+                self.assertEqual([(row['kind'], row['cells'][:4]) for row in hours['rows']],
+                                 [('compared', [size, 'us-east-1', '2.0', '0.0'])])
+
+    def test_late_bill_changes_go_to_their_own_section_and_spend_names_only_a_day_over_the_limit(self) -> None:
+        self.text_setting('accounting_zone', 'America/Los_Angeles')
+        checked = ledger_test_support.instant('2026-11-19T00:15:00Z')
+        start = ledger_test_support.instant('2026-11-04T00:00:00Z')
+        end = start + 9 * 86400
+        charges = self.state / 'charges'
+        charges.mkdir()
+        settled = Decimal('7.73')
+        unsettled = ledger.ChargeRead('2026-11-13', checked, end, end + 86400, settled, Decimal(0), Decimal(0))
+        _ = (charges / '2026-11-13.json').write_text(json.dumps(ledger.charge_record(unsettled)))
+
+        def late_bill() -> tuple[aws_page.LateBillData, list[str]]:
+            page = aws_page.publish(self.state, checked, self.root / 'page', settings_path=self.settings)
+            payload = page.read_text().split('<script id="aws-prices-data" type="application/json">', 1)[1]
+            data = cast(aws_page.PageData, json.loads(payload.split('</script>', 1)[0]))
+            return data['late_bill'], data['limit_notes']
+
+        self.assertEqual(late_bill(), (aws_page.NO_LATE_BILL, []))
+        reads = ledger_test_support.charge_readings(start, end, settled, Decimal(0))
+        for bill in reads:
+            record = ledger.charge_record(replace(bill, at=checked - 86400))
+            record['amount_reads'] = [
+                {'at': checked - 2 * 86400, 'actual_usd': '7.73'},
+                {'at': checked - 86400, 'actual_usd': '7.73'},
+            ]
+            _ = (charges / (bill.day + '.json')).write_text(json.dumps(record))
+        # No settled day changed, so the page hides the section.
+        self.assertEqual(late_bill(), (aws_page.NO_LATE_BILL, []))
+
+        def change(day: str, usd: str) -> None:
+            path = charges / f'{day}.json'
+            changed = ledger.mapping(cast(object, json.loads(path.read_text())))
+            changed.update(at=checked, actual_usd=usd)
+            changed['amount_reads'] = [*ledger.rows(changed, 'amount_reads'), {'at': checked, 'actual_usd': usd}]
+            _ = path.write_text(json.dumps(changed))
+
+        change('2026-11-12', '7.81')
+        change('2026-11-05', '7.60')
+        self.assertEqual(late_bill(), ({
+            'summary': '2 of 9 settled days changed later: -0.05 in total, the largest -0.13 on 2026-11-05.',
+            'rows': [['2026-11-05', '7.73', '7.60', '-0.13'], ['2026-11-12', '7.73', '7.81', '+0.08']]}, []))
+        # A late change that puts a day over the daily limit is the one line in Spend.
+        limit = Decimal(conf.read(self.settings).text('daily_limit_usd'))
+        change('2026-11-06', f'{limit + 1:.2f}')
+        self.assertEqual(late_bill()[1], [f'2026-11-06 went over the daily limit after AWS settled it: USD {limit + 1:.2f} '
+                                          + f'against {limit:.2f}. Look at the AWS bill for that day.'])
+
+
+@unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the AWS table checks")
+class AwsCombinedTableTests(PageCostFixture):
+    def test_unavailable_settlement_policy_keeps_recorded_hours_on_the_page(self) -> None:
+        self.replace('cost_explorer_interval_seconds', '1')
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        end = ledger_test_support.instant('2026-01-15T00:00:00Z')
+        start = end - 86400
+        size, region = 'm7a.8xlarge', 'us-east-1'
+        with ledger.CostLedger(self.state).transaction() as evidence:
+            evidence.gate_reservations.append(ledger.GateReservation(
+                'fixture', start, start + 7200, Decimal(2), Decimal(0),
+                ledger.GateTerminated(start + 7200, 'i-fixture'), instance_type=size, region=region))
+        charge = ledger.ChargeRead('2026-01-14', end + 1, start, end, Decimal(1), Decimal(0), Decimal(0),
+            (ledger.UsageTypeCost(f'USE1-SpotUsage:{size}', Decimal(1), Decimal(1), 'Hrs'),))
+        ledger_test_support.write_settled_bill(self.state, charge, self.settings)
+
+        def hours() -> aws_page.HoursComparisonData:
+            page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
+            raw = page.read_text().split('<script id="aws-prices-data" type="application/json">', 1)[1]
+            data = cast(aws_page.PageData, json.loads(raw.split('</script>', 1)[0]))['hours']
+            assert data['kind'] == 'comparison', data
+            return data
+
+        missing_home = {'HOME': str(self.root / 'no-account'), 'BUILD_TARGETS_STATE_DIR': str(self.state.parent)}
+        with mock.patch.dict(os.environ, missing_home):
+            self.assertEqual([row['kind'] for row in hours()['rows']], ['compared'])
+            self.remove('cost_explorer_interval_seconds')
+            errors = StringIO()
+            with redirect_stderr(errors):
+                data = hours()
+        self.assertEqual(data['rows'], [{'kind': 'unbilled', 'region': region,
+                                       'cells': [size, region, '—', '2.0', '—']}])
+        self.assertIn('AWS bill settlement unavailable', errors.getvalue())
+        self.assertIn('cost_explorer_interval_seconds', errors.getvalue())
+
+    def fixture_page(self, *, blocked: bool = False, quota_history: tuple[dict[str, object], ...] = (),
+                     no_offer: str = '', extra_regions: tuple[str, ...] = ()) -> Path:
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        regions = ('us-east-1', 'us-east-2', 'eu-west-1')
+        standard = ('c7a.4xlarge', 'm7a.8xlarge')
+        gpu = 'g6.2xlarge'
+        config = self.root / 'cloud_gate.conf'
+        self.configure_gate('max_gate_minutes=60\n')
+        for key, value in (
+            ('spot_candidate_regions', ' '.join(reversed((*regions, *extra_regions)))),
+            ('machines', machine_entries(standard)),
+            ('test_machines', machine_entries((gpu,), 'gpu')),
+        ):
+            ledger_test_support.text_setting(config, key, value)
+        prices = [
+            {'region': region, 'instance_type': size, 'zone': region + 'a', 'usd_per_hour': usd, 'read_at': now - 240}
+            for region, row in zip(regions, (('0.1', '0.6', '0.7'), ('0.2', '0.5', '0.8'), ('0.3', '', '0.9')), strict=True)
+            for size, usd in zip((*standard, gpu), row, strict=True) if usd and region != no_offer
+        ]
+        _ = (self.state / 'gate-deployment.json').write_text(json.dumps({'regions': [
+            {'region': region, 'subnets': [{'id': 'subnet-' + region, 'zone': region + 'a'}]} for region in regions
+        ]}))
+        readings = [
+            {'region': region, 'read_at': now - age, 'standard_vcpus': '137',
+             'gpu_vcpus': '8' if quota_history and region != 'us-east-2' else '32', 'requested_types': (*standard, gpu)}
+            for region, age in zip(regions, (240, 7201, 240), strict=True)
+        ]
+        failures = [{'region': regions[0], 'at': now - 120, 'read': 'price', 'error': 'FixtureError'}]
+        _ = (self.state / 'spot-prices.json').write_text(json.dumps({
+            'prices': prices, 'regions': readings, 'failures': failures,
+            **({'quota_requests': quota_history} if quota_history else {}),
+        }))
+        events: list[dict[str, object]] = []
+        for mode, times in (('gate', (3600, 360)), ('test-affected', (600, 1800))):
+            for index, (size, seconds) in enumerate(zip(standard, times, strict=True)):
+                run = {'attempt': f'{mode}-{index}', 'instance_type': size, 'mode': mode, 'region': regions[0]}
+                events.extend(({**run, 'time': now - 60 - seconds, 'result': 'launched'},
+                               {**run, 'time': now - 60, 'result': 'finished', 'gate_s': seconds - 60}))
+        if blocked:
+            events.append({'attempt': 'blocked-fixture', 'instance_type': standard[0], 'mode': 'gate',
+                           'region': regions[0], 'time': now - 30, 'result': 'refused', 'error_code': 'Blocked'})
+        _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(event) + '\n' for event in events))
+        placement_regions = (regions[0], 'us-west-1')
+        request = ledger.SpotPlacementRequest(ledger.SpotPlacementScope.REGION,
+            ledger.SpotPlacementTypeSet.ALL_GATE_TYPES, 8, standard, placement_regions)
+        ledger.write_spot_placement_scores(self.state, (ledger.SpotPlacementSample(request, now,
+            (ledger.SpotPlacementScore(ledger.SpotPlacementRegion(regions[0]), 9),)),), now)
+        return aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
+
+    def run_browser_checks(self, query: str, checks: str, *, blocked: bool = False,
+                           quota_history: tuple[dict[str, object], ...] = (), no_offer: str = '',
+                           extra_regions: tuple[str, ...] = ()) -> None:
+        page = self.fixture_page(blocked=blocked, quota_history=quota_history, no_offer=no_offer,
+                                 extra_regions=extra_regions)
+        probe = """<script>
+(async () => {
+  const result = document.createElement("p");
+  result.id = "table-checks";
+  document.body.appendChild(result);
+  function check(condition, description) { if (!condition) throw new Error(description); }
+  try {
+""" + checks + """
+    result.textContent = "passed";
+  } catch (error) {
+    result.textContent = String(error);
+  }
+})();
+</script>"""
+        _ = page.write_text(page.read_text().replace('</body>', probe + '</body>', 1))
+        result = chrome_page_dom('google-chrome', page.as_uri() + query, (760, 1000),
+                                 arguments=('--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND'))
+        result.check_returncode()
+        marker = re.search(r'<p id="table-checks">(.*?)</p>', result.stdout)
+        assert marker is not None, 'The browser must finish the table checks.'
+        self.assertEqual(unescape(marker[1]), 'passed')
+
+    def test_a_column_header_sorts_the_price_rows_and_a_second_click_reverses_them(self) -> None:
+        self.run_browser_checks('?show=spot', """
+    const order = () => [...document.querySelectorAll("#price-table tbody tr")].map(row => row.cells[0].firstChild.textContent).join("|");
+    const header = text => [...document.querySelectorAll("#price-table thead th")]
+      .find(cell => cell.textContent.startsWith(text));
+    check(order() === "us-east-1|us-east-2|eu-west-1", "No sort keeps the region order");
+    check(header("m7a.8xlarge").getAttribute("aria-sort") === "none", "An unsorted column");
+    header("m7a.8xlarge").click();
+    check(order() === "us-east-2|us-east-1|eu-west-1", "Cheapest first; the region with no price is last");
+    check(header("m7a.8xlarge").getAttribute("aria-sort") === "ascending", "The sorted column");
+    header("m7a.8xlarge").click();
+    check(order() === "us-east-1|us-east-2|eu-west-1", "Dearest first; the region with no price stays last");
+    check(header("m7a.8xlarge").getAttribute("aria-sort") === "descending", "The reversed column");
+    header("region").dispatchEvent(new KeyboardEvent("keydown", {key: "Enter"}));
+    check(order() === "eu-west-1|us-east-1|us-east-2", "Enter sorts the regions by name");
+    check(header("m7a.8xlarge").getAttribute("aria-sort") === "none", "One sorted column at a time");
+""")
+
+    def test_disabled_cloud_gates_replace_the_launch_status(self) -> None:
+        config = self.root / 'build_targets.conf'
+        for switch, lane, reason in (
+            ('off', '', 'enabled.claude-aws=off in build_targets.conf'),
+            ('on', '0', 'lanes.claude-aws.claude_commands=0 in build_targets.conf'),
+            ('on', '', 'no lane set for lanes.claude-aws.claude_commands in build_targets.conf'),
+        ):
+            with self.subTest(switch=switch, lane=lane):
+                self.configure_targets(f'enabled.claude-aws={switch}\nlanes.claude-aws.claude_commands=0')
+                if not lane:
+                    _ = config.write_text(re.sub(r'(?m)^lanes\.claude-aws\.claude_commands=.*\n', '', config.read_text()))
+                expected = json.dumps(f'Cloud gates are off ({reason}). Gates run on natedev.')
+                self.run_browser_checks('', """
+    const block = document.getElementById("launch-state");
+    check(block.dataset.kind === "off" && !block.hidden, "Disabled cloud gate state shows");
+    check(getComputedStyle(block).borderInlineStartWidth === "3px", "The off alert has the red edge");
+    check(block.innerText === """ + expected + """, "The notice gives the cause and says where gates run");
+""", blocked=True)
+
+    def test_invalid_cloud_gate_switch_keeps_the_other_page_blocks(self) -> None:
+        self.configure_targets('enabled.claude-aws=invalid')
+        at = ledger_test_support.instant('2026-01-15T11:59:00Z')
+        with ledger.CostLedger(self.state).transaction() as evidence:
+            evidence.observations.append(ledger.InstanceObservation(at, 'stopped', 'fixture'))
+            evidence.inventories.append(ledger.ResourceInventory(at, (), 'fixture', builder_removed=True))
+        self.run_browser_checks('?show=quota', """
+    const block = document.getElementById("launch-state");
+    check(block.innerText === "The cloud gate switch in build_targets.conf is invalid. Gates run on natedev.",
+          "The invalid switch explains where gates run");
+    check(getComputedStyle(block).borderInlineStartWidth === "3px", "The invalid alert has the red edge");
+    check(document.querySelectorAll("#spend-tiles .tile").length === 3, "Spend still renders");
+    check(document.querySelector("#price-table tbody tr"), "Quotas still render");
+    const hours = document.getElementById("hours");
+    check(hours.querySelector("h2").textContent === "Did AWS bill more machine hours than we used?", "Hours still render");
+    check(hours.querySelector("p").textContent === "No AWS bill is available yet for the last 5 days.",
+          "The answer explains that no bill is available");
+    check(!hours.querySelector("table, details"), "No table or disclosure without a bill");
+""", blocked=True)
+
+    def test_billed_hours_filters_sizes_by_activity_in_the_selected_regions(self) -> None:
+        self.replace('cost_explorer_interval_seconds', '1')
+        start = ledger_test_support.instant('2026-01-14T00:00:00Z')
+        end = start + 86400
+        with ledger.CostLedger(self.state).transaction() as evidence:
+            evidence.hana_compute.append(ledger.HanaComputeExposure(
+                start, start + 3600, 1, Decimal('.25'), ledger.HanaExposureClosed(start + 3600),
+                'm7a.2xlarge', region='us-east-2'))
+        charge = ledger.ChargeRead(
+            '2026-01-14', end + 1, start, end, Decimal(1), Decimal(0), Decimal(0),
+            (ledger.UsageTypeCost('USE1-SpotUsage:c7a.4xlarge', Decimal('.75'), Decimal(1), 'Hrs'),
+             ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal('.25'), Decimal('.01'), 'Hrs')))
+        ledger_test_support.write_settled_bill(self.state, charge, self.settings)
+        self.run_browser_checks('', """
+    const sizes = () => [...document.querySelectorAll("#hours details tbody tr")].map(row => row.cells[0].textContent);
+    check(sizes().includes("c7a.4xlarge") && sizes().includes("m7a.8xlarge"), "Both active sizes show");
+    const east = document.querySelector("#regions [data-region='us-east-1']");
+    document.querySelector("#regions .all:last-child").click();
+    document.querySelector("#regions [data-region='us-east-2']").click();
+    check(sizes().join() === "m7a.8xlarge", "The hidden region's size row is absent");
+    const cells = [...document.querySelector("#hours details tbody tr").cells];
+    check(cells.slice(1, 5).map(cell => cell.textContent).join("|") === "us-east-2|0.0|0.0|less than 0.1 hours",
+          "A marked difference still shows when the hours round to zero");
+    check(document.querySelector("#hours p").textContent
+          === "Yes. AWS billed less than 0.1 hours more than our records, in 1 row.",
+          "The answer and row show the same small difference");
+    east.click();
+    check(sizes().includes("c7a.4xlarge"), "The row returns when its region is selected");
+""")
+
+    def test_launch_alert_sits_above_spend_and_hides_after_a_good_launch(self) -> None:
+        self.run_browser_checks('', """
+    const block = document.getElementById("launch-state");
+    const message = () => block.querySelector("[role='status']").textContent;
+    check(block.nextElementSibling.id === "spend", "Launch state sits above spend");
+    check(block.dataset.kind === "refused" && !block.hidden, "Refusal shows");
+    check(getComputedStyle(block).borderInlineStartWidth === "3px", "The refusal has the red edge");
+    check(!block.innerText.includes("Cloud gates are off"), "The notice is absent when gates are on");
+    check(message().includes("AWS refuses launches (Blocked). The account is blocked."),
+          "Refusal includes the code and plain reason");
+    const {first_at, last_good_at, latest_attempt_at} = data.launch_state;
+    check(message().includes(`First refusal: ${launchTime.format(first_at * 1000)}.`)
+          && message().includes(`1 refusal since the last good launch (${launchTime.format(last_good_at * 1000)}).`),
+          "Refusal times and count");
+    check(Number.isFinite(latest_attempt_at)
+          && message().includes(`Latest attempt: ${launchTime.format(latest_attempt_at * 1000)}.`),
+          "Latest attempt appears in the refused state");
+    document.querySelector("#regions .all:last-child").click();
+    check(block.dataset.kind === "refused", "Region filters leave launch state intact");
+    const next = JSON.stringify({...data, launch_state: {kind: "working", last_good_at: first_at + 1,
+      latest_attempt_at: first_at + 61}});
+    const gateTime = document.getElementById("aws-gate-time-data").outerHTML;
+    window.fetch = async () => ({ok: true, text: async () =>
+      `<script type="application/json" id="aws-prices-data">${next}</scr` + "ipt>" + gateTime});
+    await loadAws();
+    check(block.dataset.kind === "working" && block.hidden && getComputedStyle(block).display === "none",
+          "Working launches hide the alert");
+    data.launch_state = {kind: "no-evidence"};
+    drawLaunchState();
+    check(block.hidden, "An unknown launch state hides the alert");
+""", blocked=True)
+
+    def test_a_region_with_no_spot_offer_is_hidden_until_the_filter_is_off(self) -> None:
+        self.run_browser_checks('?show=spot', """
+    const regions = () => [...document.querySelectorAll("#price-table tbody tr")].map(row => row.cells[0].firstChild.textContent).join("|");
+    const chip = document.querySelector("#offers button");
+    check(regions() === "us-east-1|us-east-2" && chip.getAttribute("aria-pressed") === "true",
+          "By default a region with no offer is hidden");
+    check(!new URLSearchParams(location.search).has("offers"), "The default is not in the URL");
+    chip.click();
+    check(regions() === "us-east-1|us-east-2|eu-west-1" && chip.getAttribute("aria-pressed") === "false",
+          "With the filter off, every region shows");
+    check(new URLSearchParams(location.search).get("offers") === "all", "The URL keeps the choice");
+    check(document.querySelector("#price-table tbody tr .region-name").textContent === "US East (N. Virginia)",
+          "Each row shows the AWS region name");
+""", no_offer='eu-west-1')
+
+    def test_one_pencil_opens_every_wanted_cell_and_save_keeps_whole_numbers(self) -> None:
+        gpu = {'state': 'requested', 'requested_vcpus': '32', 'created_at': '2026-01-11T10:00:00Z',
+               'updated_at': '2026-01-15T10:00:00Z', 'status': 'CASE_OPENED'}
+        self.run_browser_checks('?types=gpu&show=quota', """
+    const rows = () => [...document.querySelectorAll("#price-table tbody tr")];
+    const wanted = region => rows().find(row => row.cells[0].firstChild.textContent === region).cells[2];
+    const pencil = () => document.querySelector("#price-table .amount-edit button");
+    const save = () => [...document.querySelectorAll("#price-table .amount-edit button")].find(node => node.textContent === "Save");
+    // The page DOM is read at the load event. A timer runs after it, so wait only on promise steps.
+    const settle = async () => { for (let step = 0; step < 20; step += 1) await null; };
+    check(wanted("eu-west-1").textContent === "32" && !save(), "Before an edit the cell shows the open AWS request");
+    data.quota_amounts = {standard: {}, gpu: {"eu-west-1": 40}};
+    drawPrices();
+    check(wanted("eu-west-1").textContent === "40 (AWS 32)", "A saved amount never hides another AWS amount");
+    data.quota_amounts = {standard: {}, gpu: {}};
+    const sent = [];
+    window.fetch = async (path, options) => {
+      if (options?.method !== "POST") return {ok: true, json: async () => ({token: "fixture"})};
+      const body = new URLSearchParams(options.body);
+      sent.push(JSON.parse(body.get("amounts")));
+      return {ok: true, json: async () => ({amounts: sent.at(-1).amounts})};
+    };
+    pencil().click();
+    check(rows().every(row => row.cells[2].querySelector("input")) && save(), "One pencil opens every cell");
+    check(wanted("eu-west-1").querySelector("input").placeholder === "32", "The field hints the AWS amount");
+    const field = wanted("us-east-1").querySelector("input");
+    field.value = "2x56";
+    field.dispatchEvent(new Event("input"));
+    check(field.value === "256", "A field keeps only digits");
+    save().click();
+    await settle();
+    check(sent.length === 1 && JSON.stringify(sent[0]) === JSON.stringify(
+      {version: 1, amounts: {standard: {}, gpu: {"us-east-1": 256}}}), "Save sends every field of the group");
+    check(wanted("us-east-1").textContent === "256" && !save(), "After Save the cells show the saved amounts");
+    pencil().click();
+    wanted("us-east-1").querySelector("input").value = "0";
+    wanted("us-east-1").querySelector("input").dispatchEvent(new Event("input"));
+    save().click();
+    await settle();
+    check(sent.length === 1 && document.querySelector("#amount-status").textContent
+          === "Use a whole number of 1 or more for us-east-1.", "Zero is refused before a send");
+    pencil().click();
+    data.quota_amounts = {standard: {"us-east-1": 8}, gpu: {"us-west-2": 64, "eu-west-1": 32, "us-east-1": 256}};
+    pencil().click();
+    for (const [region, value] of [["us-east-1", "128"], ["eu-west-1", ""]]) {
+      const input = wanted(region).querySelector("input");
+      input.value = value;
+      input.dispatchEvent(new Event("input"));
+    }
+    save().click();
+    await settle();
+    check(sent.length === 2 && sent[1].amounts.gpu["us-west-2"] === 64, "Save keeps the removed region's amount");
+    check(sent[1].amounts.gpu["us-east-1"] === 128, "Save keeps the edited amount");
+    check(!Object.hasOwn(sent[1].amounts.gpu, "eu-west-1"), "Save removes the cleared amount");
+    check(sent[1].amounts.standard["us-east-1"] === 8, "Save keeps the other group's amount");
+""", quota_history=(
+            {'region': 'eu-west-1', 'standard': {'state': 'no_request'}, 'gpu': gpu},
+        ))
+
+    def test_empty_price_table_names_the_region_filter_and_restores_all(self) -> None:
+        self.run_browser_checks("", """
+    const click = selector => document.querySelector(selector).click();
+    click("#regions button:last-child");
+    const table = () => document.querySelector("#price-table table");
+    const empty = () => table().querySelector("[data-empty-result]");
+    const message = () => empty().querySelector('[role="status"]').textContent;
+    check(message() === "No item matches Regions: none.",
+          "The empty table names the region filter");
+    click("#show [data-measure='quota']");
+    click("#runs-chips [data-scope='both']");
+    check(message().includes("Show:") && message().includes("Runs: Both"),
+          "The empty Standard table names the Show and Runs filters");
+    click("#types [data-types='gpu']");
+    check(message().includes("Types: GPU") && !message().includes("Runs:"),
+          "The empty GPU table omits the Runs filter");
+    check(localStorage.getItem("aws-prices-regions") === "[]", "None saves an empty selection");
+    empty().querySelector("[data-reset-empty-filters]").click();
+    check(!table().querySelector("[data-empty-result]") && table().tBodies[0].rows.length === 3,
+          "Show all items restores the price rows");
+    check(document.activeElement === document.querySelector("#geographies button"),
+          "Show all items focuses the first geography chip");
+    check(localStorage.getItem("aws-prices-regions") === null, "Show all items clears the saved selection");
+    const params = new URLSearchParams(location.search);
+    check([...params.keys()].sort().join() === "runs,show,types", "The URL has no region selection");
+    check(params.get("show") === "spot,cost,quota", "Show all items restores all Show choices");
+    check(params.get("types") === "standard", "Show all items restores Standard types");
+    check(params.get("runs") === "gate", "Show all items restores the Gates run scope");
+""")
+
+    def test_default_table_marks_and_shared_filters(self) -> None:
+        self.run_browser_checks('?prices=cost', """
+    check(scope === null && scopeCosts().scope === "gate", "The default scope shows gate prices");
+    const table = () => document.querySelector("#price-table table");
+    const click = selector => document.querySelector(selector).click();
+    const spot = () => table().tBodies[0].rows[0].cells[5];
+    const gate = () => table().tBodies[0].rows[0].cells[6];
+    const params = () => new URLSearchParams(location.search);
+    const placement = document.querySelector("#placement-scores");
+    const placementRows = () => [...placement.querySelectorAll("tbody tr")];
+    check(placement.previousElementSibling.id === "prices-quotas", "Placement follows Prices and quotas");
+    check(placementRows()[0].cells[3].textContent === "9 / 9 / 1", "Placement sample renders");
+    check(!placementRows().some(row => row.cells[0].textContent === "us-west-1")
+          && table().tBodies[0].rows.length === 3, "An unconfigured region shows in neither table");
+    check(table().tHead.rows.length === 2, "Default grouped headers");
+    check(table().tHead.rows[0].cells[5].textContent === "c7a.4xlarge (16 vCPUs)", "Type vCPU count");
+    check(table().tHead.rows[1].cells[0].textContent === "Spot USD/h", "Spot unit");
+    check(table().tHead.rows[1].cells[1].textContent === "Gate USD", "Gate unit");
+    check(table().tHead.rows[1].cells[2].textContent === "Fit boxes", "Fit unit");
+    const first = table().tBodies[0].rows[0];
+    check(first.cells[1].textContent === "137" && first.cells[7].textContent === "8", "Quota and Fit numbers");
+    check([...table().querySelectorAll(".quota-request")].map(cell => cell.textContent).join(",")
+          === "not measured,not measured,not measured", "Legacy snapshots have no request history");
+    check(document.querySelector("#quota-request-note").textContent === "The snapshot has no quota request history.",
+          "One note for the legacy table");
+    check(first.cells[1].className === "n edge region-quota" && first.cells[7].className === "n", "No quota marks");
+    check(spot().textContent === "0.1000" && spot().classList.contains("cheapest"), "Lowest Spot price");
+    check(first.querySelector(".spot-status").textContent === "read failed", "Visible failed read");
+    check(table().tBodies[0].rows[1].querySelector(".spot-status").textContent === "old", "Visible old read");
+    check(first.cells[8].classList.contains("dearest"), "Highest Spot price");
+    check(table().tBodies[0].rows[1].cells[9].classList.contains("cheapest"), "Lowest Gate cost in another cell");
+    check(table().tBodies[0].rows[2].cells[6].classList.contains("dearest"), "Highest Gate cost");
+    check(table().tBodies[0].rows[2].cells[5].classList.contains("end"), "Column box");
+    check(table().tBodies[0].rows[2].cells[8].title === "Not sold here", "Unavailable type icon");
+    const missingGate = table().tBodies[0].rows[2].cells[9];
+    check(missingGate.title === "no current gate price"
+          && missingGate.getAttribute("aria-label") === missingGate.title, "Unavailable Gate price note");
+    const merge = gate().textContent;
+    click("#runs-chips [data-scope='test-affected']");
+    check(gate().textContent !== merge, "Runs chips change the Gate values");
+    check(document.querySelector("#filter [data-scope='test-affected']").getAttribute("aria-pressed") === "true",
+          "Runs chips update Cost per run");
+    click("#regions [data-region='us-east-1']");
+    check(table().tBodies[0].rows.length === 2 && spot().classList.contains("cheapest"), "Marks use the filtered regions");
+    check(!placementRows().some(row => row.cells[0].textContent === "us-east-1"), "The region filter applies to placement scores");
+    check(gate().classList.contains("cheapest") && table().tBodies[0].rows[0].cells[9].classList.contains("dearest"),
+          "Gate marks use the filtered regions");
+    click("#show [data-measure='cost']");
+    check(document.querySelector("#runs-label").hidden && document.querySelector("#runs-chips").hidden, "Hide Runs");
+    check(params().get("show") === "spot,quota" && params().get("runs") === "test-affected", "Show and Runs URL");
+    click("#show [data-measure='spot']");
+    check(table().tHead.rows.length === 1 && table().tBodies[0].rows[0].cells.length === 7, "Fit alone");
+    click("#show [data-measure='quota']");
+    check(table().tBodies[0].rows[0].cells.length === 5 && params().get("show") === "", "Quota remains with all chips off");
+    click("#show [data-measure='cost']");
+    const gateOnly = table().tBodies[0].rows[0].cells;
+    check(gateOnly[5].classList.contains("cheapest") && gateOnly[6].classList.contains("dearest"), "Gate marks with Gate alone");
+    click("#show [data-measure='spot']");
+    document.head.appendChild(element("style", "#price-table table { min-width: 1000px; }"));
+    const scroller = () => document.querySelector("#price-table .scroll");
+    check(innerWidth === 760 && scroller().scrollWidth > scroller().clientWidth, "Narrow scroll container");
+    scroller().scrollLeft = 150;
+    check(scroller().scrollLeft === 150, "Set scroll position before refresh");
+    const limits = document.getElementById("limit-notes");
+    const late = document.getElementById("late-bill");
+    check(limits.children.length === 0 && late.hidden, "No limit notes and no late bill section on the first render");
+    const notes = ["2026-11-12 went over the daily limit after AWS settled it: USD 21.00 against 20.00. Look at the AWS bill for that day."];
+    const lateBill = {summary: "1 of 9 settled days changed later: +13.27 in total, the largest +13.27 on 2026-11-12.",
+                      rows: [["2026-11-12", "7.73", "21.00", "+13.27"]]};
+    const prices = JSON.parse(document.getElementById("aws-prices-data").textContent);
+    let refreshed = JSON.stringify({...prices, render_seconds: 12, limit_notes: notes, late_bill: lateBill});
+    const gateTime = document.getElementById("aws-gate-time-data").textContent;
+    window.fetch = async () => ({ok: true, text: async () =>
+      `<script type="application/json" id="aws-prices-data">${refreshed}</scr` + "ipt>"
+      + `<script type="application/json" id="aws-gate-time-data">${gateTime}</scr` + "ipt>"});
+    const status = await loadAws();
+    check(status.renderSeconds === 12 && scroller().scrollLeft === 150, "Refresh keeps scroll position");
+    check(limits.innerHTML === notes.map(note => '<p class="note">' + note + '</p>').join(""),
+          "Refresh renders the limit notes in Spend");
+    const days = document.getElementById("late-bill-days");
+    const cells = [...document.querySelectorAll("#late-bill-table td")].map(cell => cell.textContent);
+    check(!late.hidden && !days.open && document.getElementById("late-bill-summary").textContent === lateBill.summary
+          && cells.join(",") === lateBill.rows[0].join(","), "Refresh renders the late bill section, closed");
+    refreshed = JSON.stringify({...data, limit_notes: [], late_bill: {summary: "", rows: []}});
+    await loadAws();
+    check(limits.children.length === 0 && late.hidden, "Refresh removes obsolete limit notes and the late bill section");
+    check(params().get("show") === "spot,cost" && params().get("types") === "standard"
+          && params().get("runs") === "test-affected", "Refresh keeps the filter URL");
+    const pressed = id => [...document.querySelectorAll(`#${id} [aria-pressed='true']`)].map(chip => chip.textContent).join(",");
+    check(pressed("show") === "Spot price,Cost per gate" && pressed("types") === "Standard" && pressed("runs-chips") === "Targeted runs",
+          "Refresh keeps the selected chips");
+    for (const [values, indices, color] of [[[0.1, 0.1, 0.3], [0, 1], "low"], [[0.1, 0.3, 0.3], [1, 2], "high"]]) {
+      const {colors} = scaleCells({values: values.map(value => [null, value])}, {rows: [0, 1, 2], columns: [1]});
+      check(indices.every(index => colors.get(`${index},1`) === `var(--scale-${color})`), `Tied ${color} endpoint`);
+    }
+""")
+
+    def test_run_url_selects_the_saved_scope(self) -> None:
+        for scope_name in ("gate", "test-affected"):
+            with self.subTest(scope=scope_name):
+                self.run_browser_checks(f'?prices=cost&runs={scope_name}', f"""
+    check(scope === "{scope_name}" && scopeCosts().scope === "{scope_name}", "The URL selects the run scope");
+""")
+
+    def test_cost_switch_uses_the_configured_gate_name_without_standard_types(self) -> None:
+        ledger_test_support.text_setting(self.root / 'build_steps.conf', 'names.gate', 'fixture gate')
+        with mock.patch.object(machines, 'listed', return_value=()):
+            self.run_browser_checks('?prices=cost', """
+    check(scopeCosts().tables.length === 0, "The gate scope has no tables");
+    check(document.querySelector("#show [data-measure='cost']").textContent === "Cost per fixture gate",
+          "The switch uses the configured gate name");
+""")
+
+    def test_quota_cells_and_gpu_summary_use_the_latest_request(self) -> None:
+        gpu = {'state': 'requested', 'requested_vcpus': '32', 'created_at': '2026-01-11T10:00:00Z',
+               'updated_at': '2026-01-15T10:00:00Z'}
+        not_measured = {'state': 'not_measured',
+                        'reason': 'The AWS plan key is locked. Run github-warmup in a terminal on natedev.'}
+        self.run_browser_checks('?types=gpu&show=quota', """
+    const summary = document.querySelector("#gpu-quota-summary");
+    const cells = region => [...document.querySelectorAll("#price-table tbody tr")]
+      .find(row => row.cells[0].firstChild.textContent === region).cells;
+    const request = region => [...cells(region)].slice(1, 5).map(cell => cell.textContent).join("|");
+    const headers = [...document.querySelectorAll("#price-table thead th")].slice(2, 5);
+    check(headers.map(cell => cell.textContent).join("|") === "wanted|request|request age", "Request headings");
+    check(summary?.textContent === "G and VT quota (32 vCPUs): 2 open", "Only the open requests count");
+    check(request("us-east-2") === "32|32|granted|4 days", "The applied quota meets an open request");
+    check(request("us-east-1") === "8|—|—|—", "A closed request does not show");
+    check(cells("us-east-2")[0].querySelector(".region-name").textContent === "US East (Ohio)", "The AWS region name");
+    check(request("eu-west-1") === "8|32|open|2 hours", "Age uses the update time without a creation time");
+    check([1, 2, 4].every(index => getComputedStyle(cells("us-east-2")[index]).textAlign === "right"),
+          "Quota, wanted, and request age align right");
+    const grantRegion = document.querySelector("#regions [data-region='us-east-2']");
+    grantRegion.click();
+    check(summary.textContent === "G and VT quota (32 vCPUs): 2 open", "A hidden row still counts");
+    grantRegion.click();
+    document.querySelector("#types [data-types='standard']").click();
+    check(request("us-east-2") === "137|—|not measured|—" && request("us-east-1") === "137|—|not measured|—",
+          "Standard has its own request history");
+    check(request("eu-west-1") === "137|—|—|—", "Empty history remains distinct");
+    check(document.querySelector("#quota-request-note").textContent
+          === "The plan identity is locked. Run github-warmup on natedev.", "One note for the locked identity");
+    check(document.querySelectorAll("#price-table td").length === 21, "Three added columns for each region");
+""", quota_history=(
+            {'region': 'us-east-2', 'standard': not_measured, 'gpu': {**gpu, 'status': 'CASE_OPENED'}},
+            {'region': 'us-east-1', 'standard': not_measured, 'gpu': {**gpu, 'status': 'APPROVED'}},
+            {'region': 'eu-west-1', 'standard': {'state': 'no_request'},
+             'gpu': {**gpu, 'status': 'PENDING', 'created_at': None}},
+        ))
+
+    def test_summary_says_when_request_history_is_missing(self) -> None:
+        self.run_browser_checks('?types=gpu&show=quota', """
+    const summary = document.querySelector("#gpu-quota-summary");
+    const prefix = "G and VT quota (32 vCPUs): ";
+    check(summary.textContent === prefix + "request history not measured yet", "The summary has no count");
+    const requests = [...document.querySelectorAll("#price-table .quota-request")];
+    check(requests.length === 3 && requests.every(cell => cell.textContent === "not measured"),
+          "All three request cells show that history is missing");
+    const note = document.querySelector("#quota-request-note");
+    check(!note.hidden && note.textContent === "The snapshot has no quota request history.", "One history note");
+    document.querySelector("#regions .all:last-child").click();
+    check(summary.textContent === prefix + "request history not measured yet",
+          "The summary omits the grant count when no grant is visible");
+""")
+
+    def test_missing_history_note_requires_every_visible_row_to_lack_history(self) -> None:
+        self.run_browser_checks('?types=gpu&show=quota', """
+    const note = document.querySelector("#quota-request-note");
+    const requests = [...document.querySelectorAll("#price-table .quota-request")];
+    check(requests.some(cell => cell.textContent === "not measured"), "A missing history cell says not measured");
+    check(requests.some(cell => cell.textContent === "—"), "An empty history has a record");
+    check(note.hidden && note.textContent === "", "Mixed history has no whole-snapshot note");
+    document.querySelector("#regions [data-region='us-east-1']").click();
+    check(!note.hidden && note.textContent === "The snapshot has no quota request history.",
+          "The note appears when all visible rows lack history");
+""", quota_history=(
+            {'region': 'us-east-1', 'standard': {'state': 'no_request'}, 'gpu': {'state': 'no_request'}},
+        ))
+
+    def test_url_selects_gpu_and_omits_gate(self) -> None:
+        self.run_browser_checks('?show=spot,cost,quota&types=gpu&runs=both', """
+    const table = document.querySelector("#price-table table");
+    check(table.tHead.rows[0].cells[1].textContent === "G and VT quota vCPUs", "GPU quota");
+    check(table.tHead.rows[0].cells[5].textContent === "g6.2xlarge (8 vCPUs)", "GPU type");
+    check([...table.tHead.rows[1].cells].map(cell => cell.textContent).join(",") === "Spot USD/h,Fit boxes", "GPU omits Gate");
+    check(table.tBodies[0].rows[0].cells[6].textContent === "4", "GPU Fit uses the GPU quota and vCPUs");
+    check(document.querySelector("#runs-chips [data-scope='both']").getAttribute("aria-pressed") === "true", "Runs URL");
+    document.querySelector("#show [data-measure='spot']").click();
+    document.querySelector("#show [data-measure='quota']").click();
+    const gateNote = document.querySelector("#gpu-gate-note");
+    check(!gateNote.hidden && gateNote.textContent === "GPU types have no gate runs.", "GPU Gate-only note");
+    document.querySelector("#types [data-types='standard']").click();
+    check(new URLSearchParams(location.search).get("types") === "standard", "Types URL");
+""")
+
+    def test_hours_answer_and_disclosure_use_the_existing_rule(self) -> None:
+        self.costs({'billed_hours_gap_max_ratio': '0.15'})
+        checks = {
+            ('c7a.4xlarge', 'us-east-1'): run_cost.hours_check(Decimal('1.5'), Decimal('1'), Decimal('.15')),
+            ('c7a.4xlarge', 'us-east-2'): run_cost.hours_check(Decimal('1.1'), Decimal('1'), Decimal('.15')),
+            ('m7a.8xlarge', 'us-west-1'): run_cost.hours_check(Decimal('0'), Decimal('2.1'), Decimal('.15')),
+            ('c7a.4xlarge', 'eu-west-1'): run_cost.hours_check(Decimal('5.7'), Decimal('2'), Decimal('.15')),
+        }
+        with mock.patch.object(run_cost, 'hours_checks', return_value=checks):
+            self.run_browser_checks('', """
+    const section = document.getElementById("hours");
+    const table = () => section.querySelector(":scope > .scroll table");
+    const rows = () => table() ? [...table().tBodies[0].rows] : [];
+    const answer = () => section.querySelector("p").textContent;
+    const details = () => section.querySelector("details");
+    const cells = row => [...row.cells].map(cell => cell.textContent).join("|");
+    const toggleRegion = region => document.querySelector(`#regions [data-region='${region}']`).click();
+    check(answer() === "Yes. AWS billed 4.2 hours more than our records, in 2 rows.", "Sum marked higher bills");
+    const reported = answer().match(/billed ([0-9.]+) hours more than our records, in ([0-9]+) rows/);
+    const visibleSum = rows().reduce((sum, row) => sum + Number(row.cells[4].textContent), 0);
+    check(reported && visibleSum.toFixed(1) === reported[1] && rows().length === Number(reported[2]),
+          "The amount and count in the answer match the visible rows");
+    check(cells(table().tHead.rows[0]) === "type|region|AWS billed|our records|difference", "Hours headings");
+    check(rows().map(cells).join("\\n") === [
+      "c7a.4xlarge|eu-west-1|5.7|2.0|+3.7",
+      "c7a.4xlarge|us-east-1|1.5|1.0|+0.5"
+    ].join("\\n"), "The visible rows are the marked higher bills");
+    check([2, 3, 4].every(index => getComputedStyle(rows()[0].cells[index]).textAlign === "right"),
+          "Hours align right");
+    check(!details().open && details().querySelector("summary").textContent === "All rows (4)", "Closed by default");
+    details().querySelector("summary").click();
+    check(details().open && details().querySelectorAll("tbody tr").length === 4, "Open to see all rows");
+    toggleRegion("eu-west-1");
+    check(answer() === "Yes. AWS billed 0.5 hours more than our records, in 1 row.", "One marked higher bill");
+    toggleRegion("us-east-1");
+    toggleRegion("us-west-1");
+    check(answer() === "No. AWS billed 1.1 hours and our records show 1.0 hours. "
+          + "No row is more than 15% above its recorded hours.",
+          "An in-limit higher bill explains the configured limit");
+    check(!table() && details().open, "The region filter leaves only the disclosure open");
+    check(cells(details().querySelector("tbody tr")) === "c7a.4xlarge|us-east-2|1.1|1.0|+0.1", "The in-limit row stays in all rows");
+    toggleRegion("us-east-2");
+    toggleRegion("us-west-1");
+    check(answer() === "No. AWS billed 2.1 hours less than our records, in 1 row.", "One marked lower bill");
+    check(!table(), "A marked lower bill stays out of the visible table");
+    check(cells(details().querySelector("tbody tr")) === "m7a.8xlarge|us-west-1|0.0|2.1|-2.1",
+          "All rows shows the marked lower bill and its negative difference");
+""", extra_regions=('us-west-1',))
+
+    def test_hours_answer_sums_the_displayed_differences(self) -> None:
+        limit = Decimal('.15')
+        self.costs({'billed_hours_gap_max_ratio': str(limit)})
+        checks = {
+            ('c7a.4xlarge', 'us-east-1'): run_cost.hours_check(Decimal('1.24'), Decimal('1.06'), limit),
+            ('c7a.4xlarge', 'us-east-2'): run_cost.hours_check(Decimal('1.16'), Decimal('1.00'), limit),
+        }
+        with mock.patch.object(run_cost, 'hours_checks', return_value=checks):
+            self.run_browser_checks('', """
+    const section = document.getElementById("hours");
+    const answer = () => section.querySelector("p").textContent;
+    const rows = () => [...section.querySelectorAll(":scope > .scroll tbody tr")];
+    const amounts = row => [...row.cells].slice(2, 5).map(cell => cell.textContent).join("|");
+    check(rows().map(amounts).join(";") === "1.2|1.1|+0.2;1.2|1.0|+0.2",
+          "Each difference rounds after subtraction");
+    check(answer() === "Yes. AWS billed 0.4 hours more than our records, in 2 rows.",
+          "The answer sums the displayed differences");
+    document.querySelector("#regions [data-region='us-east-2']").click();
+    check(answer() === "Yes. AWS billed 0.2 hours more than our records, in 1 row.",
+          "The filtered row still matches the answer");
+""")
+
+    def test_hours_keep_unbilled_rows_and_filters_follow_configuration(self) -> None:
+        limit = Decimal('.2')
+        checks = {
+            ('c7a.4xlarge', 'us-west-2'): run_cost.hours_check(None, Decimal('1.25'), limit),
+            ('c7a.4xlarge', 'ca-west-1'): run_cost.hours_check(None, Decimal(0), limit),
+        }
+        with mock.patch.object(run_cost, 'hours_checks', return_value=checks):
+            self.run_browser_checks('', """
+    const section = document.getElementById("hours");
+    const details = section.querySelector("details");
+    check(section.querySelector("p").textContent === "No AWS bill is available yet for the recorded hours.",
+          "The answer explains that every row is unbilled");
+    check(!section.querySelector(":scope > .scroll"), "No unbilled row is marked");
+    check(!details.open && details.querySelector("summary").textContent === "All rows (1)",
+          "The closed disclosure includes the unbilled row");
+    details.querySelector("summary").click();
+    const cells = [...details.querySelector("tbody tr").cells].map(cell => cell.textContent);
+    check(cells.join("|") === "c7a.4xlarge|us-west-2|—|1.2|—", "The unbilled row keeps its recorded hours");
+    check(document.querySelector("#regions [data-region='us-west-2']"), "The filter includes the unbilled region");
+    const chips = id => [...document.querySelectorAll(`#${id} button`)].map(chip => chip.textContent);
+    check(chips("geographies").join() === "us,eu", "Geography shows only the configured geographies");
+    check(chips("regions").join() === "all,us-east-1,us-east-2,us-west-2,eu-north-1,eu-west-1,none",
+          "The filter includes a configured region without a check and excludes an unconfigured region with a check");
+""", extra_regions=('us-west-2', 'eu-north-1'))
+
+
+class AwsPagePlacementScoresTests(ledger_test_support.CostFixture):
+    def test_page_shows_latest_median_count_and_missing_or_stale_scores(self) -> None:
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        region, missing_region = 'us-east-2', 'eu-north-1'
+        location = ledger.SpotPlacementRegion(region)
+        zone = ledger.SpotPlacementZone(region, 'use2-az1')
+        sizes = ('c7a.8xlarge', 'm7a.8xlarge')
+        request = ledger.SpotPlacementRequest(ledger.SpotPlacementScope.REGION,
+            ledger.SpotPlacementTypeSet.GATE_32_VCPU, 8, sizes, (region, missing_region))
+        all_types = replace(request, type_set=ledger.SpotPlacementTypeSet.ALL_GATE_TYPES,
+                            instance_types=(*sizes, 'c7a.4xlarge', 'm7a.4xlarge'))
+        zonal = replace(request, scope=ledger.SpotPlacementScope.ZONE)
+        failed = ledger.SpotPlacementFailure(replace(all_types, boxes=20), now, 'MaxConfigLimitExceededException')
+        readings = (
+            ledger.SpotPlacementSample(replace(all_types, boxes=4, instance_types=('c7a.4xlarge',)), now, ()),
+            ledger.SpotPlacementSample(replace(request, boxes=20, regions=('retired-region',)), now, ()),
+            ledger.SpotPlacementSample(replace(request, instance_types=sizes[::-1]), now - 3600,
+                (ledger.SpotPlacementScore(location, 6),)),
+            ledger.SpotPlacementSample(request, now, (ledger.SpotPlacementScore(location, 9),)),
+            ledger.SpotPlacementSample(all_types, now - 3600, (ledger.SpotPlacementScore(location, 10),)),
+            ledger.SpotPlacementSample(all_types, now, ()),
+            ledger.SpotPlacementSample(zonal, now - 2 * 3600, (ledger.SpotPlacementScore(zone, 5),)),
+            failed,
+        )
+        ledger.write_spot_placement_scores(self.state, readings, now)
+        source = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings).read_text()
+        payload = source.split('<script id="aws-prices-data" type="application/json">', 1)[1].split('</script>', 1)[0]
+        data = cast(aws_page.PageData, json.loads(payload))
+        scores = data['placement_scores']
+        self.assertEqual(scores['title'], 'Spot placement scores')
+        self.assertEqual(scores['region_axis'], 'rows')
+        self.assertEqual(scores['headers'], ['Region', 'Location', '32 vCPU (8 boxes)', 'All types (8 boxes)',
+                                             'All types (20 boxes)'])
+        rows = {tuple(row[:2]): row[2:] for row in scores['rows']}
+        refused = 'Missing (MaxConfigLimitExceededException)'
+        self.assertEqual(rows[region, 'Region'], ['9 / 7.5 / 2', 'Stale: 10 / 10 / 1', refused])
+        self.assertEqual(rows[missing_region, 'Region'], ['Missing', 'Missing', refused])
+        self.assertEqual(rows[region, 'use2-az1'], ['Stale: 5 / 5 / 1', 'Missing', 'Not sampled'])
+        self.assertNotIn(('retired-region', 'Region'), rows)
+        self.assertIn('<section class="card" id="placement-scores"></section>', source)
+        self.assertIn('data.placement_scores', source)
+        self.assertIn('AWS scores a request with fewer than three instance types lower. '
+                      + 'Compare the 32-vCPU column with recorded launch results.', source)
+
+
+class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
+    def test_page_compares_the_lowest_run_cost_for_each_size_in_each_region(self) -> None:
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        east, west, north = 'us-east-2', 'us-west-2', 'eu-north-1'
+        candidate_only = 'eu-south-2'
+        undeployed_type = 'c7i.4xlarge'
+        unmeasured_type = 'c7a.2xlarge'
+        slow_type = 'm7a.4xlarge'
+        deployed_types = ('c7a.4xlarge', 'c7a.8xlarge', slow_type, 'm7a.8xlarge', unmeasured_type)
+        _ = (self.root / 'build_steps.conf').write_text('names.gate=gate\n')
+        self.text_setting('region', east)
+        config = self.root / 'cloud_gate.conf'
+        ledger_test_support.override_fixture_settings(config,
+            f'regions={east} {west} {north}\nspot_candidate_regions={west} {east} {candidate_only}\n'
+            + f'machines={machine_entries((*deployed_types, undeployed_type))}\n'
+            + 'gate_wait_usd_per_minute=0.02\nmax_gate_minutes=12\n'
+            + f'region_transfer_usd={json.dumps({east: 0.30, west: 0.08})}\n'
+            + f'region_extra_gate_seconds={json.dumps({west: 30})}\n')
+        deployment = self.state / 'gate-deployment.json'
+        deployed_regions = [
+            {'region': east, 'subnets': [{'id': 'subnet-east-a', 'zone': east + 'a'},
+                                         {'id': 'subnet-east-c', 'zone': east + 'c'}]},
+            {'region': west, 'subnets': [{'id': 'subnet-west', 'zone': west + 'a'}]},
+        ]
+        _ = deployment.write_text(json.dumps({'instance_types': deployed_types, 'regions': deployed_regions}))
+        history: list[dict[str, object]] = []
+        prices: list[ledger.RegionalSpotPrice] = []
+        for size, rate, seconds in (('c7a.4xlarge', '0.6', 600), (slow_type, '0.6', 780),
+                                    ('c7a.8xlarge', '2.4', 360), ('m7a.8xlarge', '1.8', 300)):
+            base = {'attempt': size, 'instance_type': size, 'region': east, 'mode': 'gate'}
+            history.extend(({**base, 'result': 'launched', 'time': now - 1000},
+                            {**base, 'result': 'finished', 'time': now - 1000 + seconds, 'gate_s': seconds - 60}))
+            prices.append(ledger.RegionalSpotPrice(east, east + 'a', size, Decimal(rate), now))
+        prices.extend((
+            ledger.RegionalSpotPrice(east, east + 'b', 'c7a.4xlarge', Decimal('0.006'), now),
+            ledger.RegionalSpotPrice(east, east + 'c', 'c7a.4xlarge', Decimal('0.72'), now),
+            ledger.RegionalSpotPrice(east, east + 'a', undeployed_type, Decimal('0.012'), now),
+            ledger.RegionalSpotPrice(east, east + 'a', unmeasured_type, Decimal('0.1'), now),
+            ledger.RegionalSpotPrice(east, east + 'b', 'm7a.4xlarge', Decimal('0.01'), now - 99999),
+            ledger.RegionalSpotPrice(east, east + 'b', 'c7a.8xlarge', Decimal('0.01'), now),
+            ledger.RegionalSpotPrice(east, east + 'b', 'm7a.8xlarge', Decimal('2'), now),
+            ledger.RegionalSpotPrice(west, west + 'a', 'c7a.4xlarge', Decimal('0.6'), now),
+            ledger.RegionalSpotPrice(west, west + 'a', 'm7a.8xlarge', Decimal('0.01'), now - 99999),
+            ledger.RegionalSpotPrice(north, north + 'a', 'c7a.4xlarge', Decimal('0.01'), now),
+        ))
+        ledger.write_spot_prices(self.state, prices)
+        history_path = self.state / 'cloud-gate-launches.jsonl'
+        _ = history_path.write_text(
+            ''.join(json.dumps(row) + '\n' for row in sorted(history, key=lambda row: int(str(row['time'])))))
+        def publish() -> str:
+            return aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings).read_text()
+
+        def payload(source: str, name: str) -> object:
+            raw = source.split(f'<script id="{name}" type="application/json">', 1)[1].split('</script>', 1)[0]
+            return cast(object, json.loads(raw))
+
+        source = publish()
+        data = ledger.mapping(payload(source, 'aws-gate-time-data'))
+        table = cast(aws_page.TableData, data['table'])
+        self.assertEqual(table['title'], '32-vCPU gate break-even')
+        self.assertEqual(table['region_axis'], 'rows')
+        self.assertEqual(data['regions'], [east, west, candidate_only])
+        self.assertEqual([row[0] for row in table['rows']], [east, west])
+        self.assertEqual(table['rows'][0], [east, 'c7a.4xlarge', '0.6000', '10.0', '0.1000',
+                                           'm7a.8xlarge', '1.8000', '5.0', '0.1500', '0.0100 or more'])
+        self.assertEqual(table['rows'][1], [west, 'c7a.4xlarge', '0.6000', '10.0', '0.1900',
+                                           *(['—'] * 4), 'no current price'])
+        self.assertNotIn(north, source)
+
+        page = cast(aws_page.PageData, payload(source, 'aws-prices-data'))
+        gates = next(costs for costs in page['runs'] if costs['scope'] == 'gate')
+        gate_prices = gates['prices'][0]
+        size = 'c7a.4xlarge'
+        column = gate_prices['headers'].index(size)
+        prices_by_region = {row[0]: row[column] for row in gate_prices['rows']}
+        end = datetime.fromtimestamp(now, UTC)
+        days = conf.read(self.settings).whole('run_cost_days')
+        evidence = run_cost.run_evidence(history, end - timedelta(days=days), end, east)
+        pricing = run_cost.GateRunPricing.from_config(conf.read(config), evidence, east, ('gate',))
+        for row in table['rows'][:2]:
+            region = row[0]
+            with self.subTest(region=region):
+                self.assertEqual(prices_by_region[region], row[4])
+                self.assertEqual(prices_by_region[region], f'{pricing.expected_usd(Decimal("0.6"), size, region):.4f}')
+                self.assertIn({'region': region, 'summary': f'Cheapest gate: {size} in {region}, {row[4]} USD (estimate)'},
+                              gates['estimates'])
+        spot_prices = page['prices'][0]
+        for region, instance_type, spot, gate in (
+            (east, size, 0.006, '0.1000'),
+            (east, undeployed_type, 0.012, 'no current gate price'),
+            (west, 'm7a.8xlarge', 0.01, 'no current gate price'),
+        ):
+            with self.subTest(region=region, instance_type=instance_type):
+                index = next(index for index, row in enumerate(spot_prices['rows']) if row[0] == region)
+                self.assertEqual(spot_prices['values'][index][spot_prices['headers'].index(instance_type)], spot)
+                self.assertEqual(gate_prices['rows'][index][gate_prices['headers'].index(instance_type)], gate)
+        for region, instance_type in ((east, undeployed_type), (west, 'm7a.8xlarge')):
+            self.assertFalse(any(entry['region'] == region and instance_type in entry['summary']
+                                 for entry in gates['estimates']))
+        self.assertLess(source.index('id="placement-scores"'), source.index('id="gate-time-price"'))
+        self.assertIn('fill(document.getElementById("gate-time-price"), data.gateTimePrice,', source)
+
+        east_index = next(index for index, row in enumerate(gate_prices['rows']) if row[0] == east)
+        with self.subTest(gate='13 minutes above the 12-minute limit'):
+            slow_column = gate_prices['headers'].index(slow_type)
+            self.assertEqual(gate_prices['rows'][east_index][slow_column], 'too slow')
+            self.assertIsNone(gate_prices['values'][east_index][slow_column])
+            self.assertFalse(any(slow_type in entry['summary'] for entry in gates['estimates']))
+        with self.subTest(gate='current price with no run history'):
+            empty_column = gate_prices['headers'].index(unmeasured_type)
+            self.assertEqual(gate_prices['rows'][east_index][empty_column], 'no runs')
+            self.assertIsNone(gate_prices['values'][east_index][empty_column])
+            self.assertNotIn([east_index, empty_column], gate_prices['not_sold'])
+
+        with self.subTest(prices='snapshot changes between reads'):
+            updated_prices = tuple(replace(price, usd_per_hour=price.usd_per_hour * Decimal('1.5'))
+                                   for price in prices)
+            with mock.patch.object(ledger, 'read_spot_prices', side_effect=(tuple(prices), updated_prices)) as read:
+                updated_source = publish()
+            updated_page = cast(aws_page.PageData, payload(updated_source, 'aws-prices-data'))
+            updated_gate = updated_page['runs'][0]['prices'][0]['rows'][east_index][column]
+            updated_data = ledger.mapping(payload(updated_source, 'aws-gate-time-data'))
+            updated_card = cast(aws_page.TableData, updated_data['table'])
+            self.assertEqual(updated_gate, '0.1000')
+            self.assertEqual(updated_card['rows'][0][4], updated_gate)
+            read.assert_called_once_with(self.state)
+
+        original_config = config.read_text()
+        read_inputs = run_cost.read_gate_pricing_inputs
+
+        def record_gate_config(message: str) -> None:
+            _ = ledger_test_support.git_only(['git', '-C', str(self.root), 'add', config.name], check=True)
+            _ = ledger_test_support.git_only(['git', '-C', str(self.root), 'commit', '-qm', message], check=True)
+            self.configure_gate('spot_candidate_regions=')
+
+        for recovery in (False, True):
+            with self.subTest(regions='configuration changes during publication', recovery=recovery):
+                def read_before_config_change(directory: Path, stamp: int, values: conf.ConfigRead,
+                                              policy: conf.ConfigRead) -> run_cost.GatePricingInputs:
+                    inputs = read_inputs(directory, stamp, values, policy)
+                    self.configure_gate(f'spot_candidate_regions={north}')
+                    if recovery:
+                        record_gate_config('Record the changed regions')
+                    return inputs
+
+                try:
+                    if recovery:
+                        self.commit_settings()
+                        record_gate_config('Record the original regions')
+                    with mock.patch.object(run_cost, 'read_gate_pricing_inputs', side_effect=read_before_config_change):
+                        changed_source = publish()
+                    next_page = cast(aws_page.PageData, payload(publish(), 'aws-prices-data'))
+                finally:
+                    _ = config.write_text(original_config)
+                changed_page = cast(aws_page.PageData, payload(changed_source, 'aws-prices-data'))
+                changed_gate = ledger.mapping(payload(changed_source, 'aws-gate-time-data'))
+                self.assertEqual(changed_page['regions'], page['regions'])
+                self.assertEqual(changed_page['prices'], page['prices'])
+                self.assertEqual(changed_page['quotas'], page['quotas'])
+                self.assertEqual(changed_gate, data)
+                self.assertEqual(next_page['regions'], [north])
+
+        values, policy = conf.read(config), conf.read(self.settings)
+        with self.subTest(deployment='valid types with a null entry'):
+            _ = deployment.write_text(json.dumps({'instance_types': [None, *deployed_types], 'regions': deployed_regions}))
+            comparisons = run_cost.gate_comparisons(self.state, now, values, policy)
+            small = comparisons[0].small
+            self.assertIsInstance(small, run_cost.GateRunEstimate)
+            assert isinstance(small, run_cost.GateRunEstimate)
+            self.assertEqual(small.instance_type, size)
+            self.assertEqual(small.usd_per_run, Decimal('0.1'))
+            gates = spot_table.spot_tables(self.state, now, cloud_gate.settings(), settings_path=self.settings).runs[0]
+            self.assertEqual(next(row[column] for row in gates.gate_prices.rows if row[0] == east), '0.1000')
+        _ = deployment.write_text(json.dumps({'instance_types': deployed_types, 'regions': deployed_regions}))
+
+        with self.subTest(history='launch before the cutoff and finish inside it'):
+            cutoff = now - days * 86400
+            crossing = {'attempt': 'cutoff', 'instance_type': size, 'region': east, 'mode': 'gate'}
+            recent = [{**row, 'time': now - 460, 'gate_s': 480}
+                      if row['attempt'] == slow_type and row['result'] == 'finished' else row for row in history]
+            ordered = sorted(recent, key=lambda row: int(str(row['time'])))
+            _ = history_path.write_text(
+                json.dumps({**crossing, 'result': 'launched', 'time': cutoff - 120}) + '\n'
+                + json.dumps({**crossing, 'result': 'finished', 'time': cutoff + 180, 'gate_s': 240}) + '\n'
+                + ''.join(json.dumps(row) + '\n' for row in ordered))
+            api = AwsCli('fixture', east, 1, execute=mock.Mock(side_effect=AssertionError('Unexpected AWS call')))
+            worker = cloud_gate.GateWorker(api, ledger.CostLedger(self.state), self.settings, self.root / 'sidecar',
+                                           clock=lambda: now)
+            variants = run_cost.read_deployed_gate_variants(self.state, deployed_types, east)
+            ranked = worker.rank_variants([row for row in variants if row.region == east
+                                           and row.instance_type in (size, slow_type)], 'gate')
+            self.assertEqual(ranked[0].instance_type, size)
+            gates = spot_table.spot_tables(self.state, now, cloud_gate.settings(), settings_path=self.settings).runs[0]
+            east_prices = next(row for row in gates.gate_prices.rows if row[0] == east)
+            self.assertEqual(east_prices[column], '0.0750')
+            self.assertEqual(east_prices[gates.gate_prices.headers.index(slow_type)], '0.0900')
+            cheapest = next(entry for entry in gates.estimates if entry.region == east)
+            self.assertEqual((cheapest.size, cheapest.usd), (ranked[0].instance_type, Decimal('0.075')))
+            small = run_cost.gate_comparisons(self.state, now, values, policy)[0].small
+            self.assertIsInstance(small, run_cost.GateRunEstimate)
+            assert isinstance(small, run_cost.GateRunEstimate)
+            self.assertEqual((small.instance_type, small.median_minutes, small.usd_per_run),
+                             (cheapest.size, Decimal('7.5'), cheapest.usd))
+            recorded = next(table for table in gates.tables if table.title == size)
+            self.assertEqual(next(row[2:5] for row in recorded.rows if row[0] == east), ('7.5', '2', '0.0750'))
+
+        deployment.unlink()
+        unpriced = run_cost.NoPricedGateVariant()
+        expected = tuple(run_cost.GateTimeComparison(region, unpriced, unpriced) for region in (east, west, north))
+        for label in ('missing', 'malformed'):
+            with self.subTest(deployment=label):
+                if label == 'malformed':
+                    _ = deployment.write_text('{"regions":[{"region":"us-east-2","subnets":"invalid"}]}')
+                tables = spot_table.spot_tables(self.state, now, cloud_gate.settings(), settings_path=self.settings)
+                self.assertFalse(tables.runs[0].estimates)
+                self.assertTrue(all(cell == 'no current gate price' for row in tables.runs[0].gate_prices.rows
+                                    for cell in row[1:]))
+                comparisons = run_cost.gate_comparisons(self.state, now, conf.read(config), conf.read(self.settings))
+                self.assertEqual(comparisons, expected)
+
+    def test_expiry_keeps_measured_times_in_both_reports(self) -> None:
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        region, small, large = 'us-east-2', 'c7a.4xlarge', 'c7a.8xlarge'
+        self.text_setting('region', region)
+        self.configure_gate(f'regions={region}\nspot_candidate_regions={region}\nmachines={machine_entries((small, large))}\n'
+                            + 'max_gate_minutes=20\ngate_wait_usd_per_minute=0\n')
+        zone = region + 'a'
+        _ = (self.state / 'gate-deployment.json').write_text(json.dumps({'regions': [
+            {'region': region, 'subnets': [{'id': 'subnet-fixture', 'zone': zone}]},
+        ]}))
+        ledger.write_spot_prices(self.state, [ledger.RegionalSpotPrice(region, zone, size, Decimal(rate), now)
+                                             for size, rate in ((small, '.2'), (large, '.6'))])
+        policy = conf.read(self.settings)
+        start = now - 86400 * policy.whole('run_cost_days')
+        rows: list[dict[str, object]] = []
+        for attempt, size, launched, duration, result in (
+            ('small-finished', small, start + 30, 900, 'finished'),
+            ('large-finished', large, now - 2300, 600, 'finished'),
+            ('small-expired', small, start - 60, 1170, run_cost.EXPIRED_RESULT),
+        ):
+            launch: dict[str, object] = {'attempt': attempt, 'instance_type': size, 'region': region, 'mode': 'gate',
+                                        'time': launched, 'result': 'launched'}
+            outcome = {**launch, 'time': launched + duration, 'result': result}
+            if result == 'finished':
+                outcome['gate_s'] = duration - 60
+            rows.extend((launch, outcome))
+        book = ledger.CostLedger(self.state)
+        _ = book.launch_history_path.write_text(''.join(json.dumps(row) + '\n'
+                                               for row in sorted(rows, key=lambda row: int(str(row['time'])))))
+        values = conf.read(self.root / 'cloud_gate.conf')
+        inputs = run_cost.read_gate_pricing_inputs(self.state, now, values, policy)
+        api = AwsCli('fixture', region, 1, execute=mock.Mock(side_effect=AssertionError('Unexpected AWS call')))
+        worker = cloud_gate.GateWorker(api, book, self.settings, self.root / 'sidecar', clock=lambda: now)
+        self.assertEqual([variant.instance_type for variant in worker.rank_variants(inputs.deployed, 'gate')], [large])
+
+        comparisons = run_cost.gate_comparisons(self.state, now, values, policy, gate_pricing=inputs)
+        comparison_row, = aws_page.gate_time_price_table(comparisons).rows
+        gates = spot_table.spot_tables(self.state, now, cloud_gate.settings(),
+            settings_path=self.settings, gate_pricing=inputs).runs[0]
+        small_runs = next(table for table in gates.tables if table.title == small)
+        self.assertEqual(small_runs.rows[0][2:5], ('17.2', '2', '0.0575'))
+        self.assertEqual(comparison_row[3:5], (small_runs.rows[0][2], small_runs.rows[0][4]))
+        self.assertEqual(comparison_row[7:], ('10.0', '0.1000', '0.0059 or more'))
+
+    def test_page_refresh_redraws_prices_regions_and_saved_quota_requests(self) -> None:
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        self.configure_gate('spot_candidate_regions=us-east-2 us-west-2')
+        before = spot_table.Table('Break-even', ('Region', 'USD/min'), frozenset({1}),
+                                  (('us-east-2', '0.0100'),), 'rows')
+        after = replace(before, rows=(('us-east-2', '0.0900'), ('test-new-region', 'no current price')))
+        with mock.patch.object(aws_page, 'gate_time_price_table', side_effect=(before, after)):
+            first = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings).read_text()
+            request = quota_requests.OpenQuotaRequest('us-east-2', 'L-FIXTURE', 'Fixture Spot',
+                '32', 'PENDING', '', '')
+            quota_requests.save(self.state, {request.quota: (request,)}, now + 1, complete=True)
+            self.configure_gate('spot_candidate_regions=us-east-2 test-new-region')
+            second = aws_page.publish(self.state, now + 1, self.root / 'page', settings_path=self.settings).read_text()
+        script = first.rsplit('<script>', 1)[1].split('</script>', 1)[0].replace(page_frame.REFRESH_SCRIPT, '')
+        fixture = r'''
+const assert = require("node:assert/strict");
+const ids = new Map();
+class Element {
+  children = [];
+  dataset = {};
+  classList = {add() {}, toggle() {}};
+  style = {};
+  textContent = "";
+  append(...children) { this.children.push(...children); }
+  appendChild(child) { this.append(child); return child; }
+  replaceChildren(...children) { this.children = children; }
+  createTHead() { return this.appendChild(new Element()); }
+  createTBody() { return this.appendChild(new Element()); }
+  insertRow() { return this.appendChild(new Element()); }
+  querySelector(selector) { return selector === "p" ? this.children[0] ?? null : null; }
+  setAttribute() {}
+  addEventListener() {}
+}
+const launchState = new Element();
+launchState.append(new Element());
+ids.set("launch-state", launchState);
+function parse(html) {
+  return {getElementById(id) {
+    if (id === "quota-requests") {
+      const content = html.split('<div id="quota-requests">')[1].split('\n  <details id="quota-help">')[0];
+      return {innerHTML: content.trimEnd().slice(0, -"</div>".length)};
+    }
+    const start = '<script id="' + id + '" type="application/json">';
+    return {textContent: html.split(start)[1].split("</script>")[0]};
+  }};
+}
+ids.set("quota-requests", parse(first).getElementById("quota-requests"));
+const document = {
+  getElementById(id) {
+    if (id.endsWith("-data")) return parse(first).getElementById(id);
+    if (!ids.has(id)) ids.set(id, new Element());
+    return ids.get(id);
+  },
+  createElement: () => new Element(),
+  createElementNS: () => new Element(),
+  querySelectorAll: () => [],
+};
+const location = {pathname: "/", search: ""};
+const submitted = [];
+const fetch = async (path, options) => {
+  if (path === location.pathname) return {ok: true, text: async () => second};
+  if (options.method !== "POST") return {ok: true, json: async () => ({token: "fixture"})};
+  const {amounts} = JSON.parse(options.body.get("amounts"));
+  submitted.push(amounts);
+  return {ok: true, json: async () => ({amounts})};
+};
+class DOMParser { parseFromString(html) { return parse(html); } }
+function addEventListener() {}
+let reload;
+function createPageRefresh(load) { reload = load; }
+function words(node) {
+  return typeof node === "string" ? node : [node.textContent, ...node.children.map(words)].join(" ");
+}
+'''
+        check = r'''
+(async () => {
+  const table = ids.get("gate-time-price");
+  assert.match(words(table), /0\.0100/);
+  assert.match(ids.get("quota-requests").innerHTML, /No saved quota requests/);
+  editAmounts();
+  amountDrafts.set("us-east-2", "32");
+  amountDrafts.set("us-west-2", "0");
+  await saveAmounts();
+  assert.match(ids.get("amount-status").textContent, /us-west-2/);
+  const result = await reload();
+  assert.equal(result.readAt, data.read_at);
+  assert.doesNotMatch(words(table), /0\.0100/);
+  assert.match(words(table), /0\.0900/);
+  assert.match(words(table), /test-new-region/);
+  assert.match(words(ids.get("regions")), /test-new-region/);
+  assert.match(ids.get("quota-requests").innerHTML, /Fixture Spot.*PENDING/);
+  assert.doesNotMatch(words(ids.get("regions")), /us-west-2/);
+  assert.doesNotMatch(ids.get("amount-status").textContent, /us-west-2/);
+  await saveAmounts();
+  assert.deepEqual(submitted, [{standard: {"us-east-2": 32}, gpu: {}}]);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+'''
+        node = shutil.which('node') or str(next(Path('/nix/store').glob('*nodejs*/bin/node')))
+        source = f'const first = {json.dumps(first)};\nconst second = {json.dumps(second)};\n' + fixture + record_table.EMPTY_RESULT_SCRIPT + script + check
+        result = subprocess.run([node, '-'], input=source, capture_output=True, text=True, timeout=20, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class AwsWaitingQuotaTests(ledger_test_support.CostFixture):
+    def test_page_shows_open_requests_and_links_from_the_saved_record(self) -> None:
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        request = quota_requests.OpenQuotaRequest('us-east-1', 'L-FIXTURE', 'Fixture Spot & GPU',
+            '32', 'CASE_OPENED', 'fixture-case-id', '2026-01-15T10:00:00+00:00')
+        quota_requests.save(self.state, {request.quota: (request,)}, now, complete=True)
+        with mock.patch.dict(os.environ, {'USER_ZONE': 'America/New_York'}):
+            page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
+        html = page.read_text(encoding='utf-8')
+        block = html.split('<h3 id="waiting-quota-title">Waiting on you</h3>', 1)[1].split('</section>', 1)[0]
+        self.assertIn('Record updated 2026-01-15 07:00:00 EST.', block)
+        self.assertIn('See the case list for the case status.', unescape(re.sub(r'<[^>]+>', '', block)))
+        self.assertIn('<td>us-east-1</td>', block)
+        self.assertIn(f'<a href="{console_help.quota_page_url(request.region, request.quota_code)}">Fixture Spot &amp; GPU</a>', block)
+        self.assertIn('<td class="n">32</td><td>CASE_OPENED</td><td>2026-01-15 05:00:00 EST</td>', block)
+        self.assertIn(f'<a href="{console_help.CASE_LIST_URL}">case list</a>', block)
+        self.assertNotIn('fixture-case-id', html)
+
+    def test_waiting_requests_are_visible_before_closed_quota_help(self) -> None:
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        request = quota_requests.OpenQuotaRequest('us-east-1', 'L-FIXTURE', 'Fixture Spot',
+            '32', 'PENDING', '', '')
+        quota_requests.save(self.state, {request.quota: (request,)}, now, complete=True)
+        page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
+        section = page.read_text(encoding='utf-8').split('<section class="card" id="prices-quotas">', 1)[1]
+        visible, details = section.split('<details id="quota-help">', 1)
+        self.assertIn('id="quota-requests"', visible)
+        self.assertIn('Waiting on you', visible)
+        self.assertNotIn('Waiting on you', details.split('</details>', 1)[0])
+
+    def test_waiting_requests_use_shared_words_and_one_case_link(self) -> None:
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        request = quota_requests.OpenQuotaRequest('us-east-1', 'L-FIXTURE', 'Fixture Spot',
+            '32', 'PENDING', '', '')
+        quota_requests.save(self.state, {request.quota: (request, request)}, now, complete=True)
+        with (mock.patch.object(console_help, 'WAITING_QUOTA_HEADING', 'Fixture heading', create=True),
+              mock.patch.object(console_help, 'QUOTA_CASE_STATUS', 'Open {case_list} for details.', create=True),
+              mock.patch.object(console_help, 'CASE_LIST_LABEL', 'fixture cases', create=True)):
+            block = aws_page.waiting_quota_requests(self.state, configured_regions={'us-east-1'})
+        self.assertIn('>Fixture heading</h3>', block)
+        self.assertIn(f'Open <a href="{console_help.CASE_LIST_URL}">fixture cases</a> for details.', block)
+        self.assertEqual(block.count(console_help.CASE_LIST_URL), 1)
+        self.assertNotIn('<th>Cases</th>', block)
+
+    def test_page_has_no_list_without_open_requests(self) -> None:
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        folder = self.root / 'page'
+        page = aws_page.publish(self.state, now, folder, settings_path=self.settings)
+        missing = page.read_text(encoding='utf-8')
+        self.assertIn('No saved quota requests.', missing)
+        self.assertNotIn('Waiting on you', missing)
+        quota_requests.save(self.state, {}, now, complete=True)
+        page = aws_page.publish(self.state, now, folder, settings_path=self.settings)
+        closed = page.read_text(encoding='utf-8')
+        self.assertNotIn('Waiting on you', closed)
+        self.assertIn('<div id="quota-requests"></div>', closed)

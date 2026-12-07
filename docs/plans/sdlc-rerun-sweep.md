@@ -49,10 +49,10 @@ The owner is the unit in the file's last checkpoint subject. "unknown" means no 
 
 | Path:line | Q | On a rerun | Owner |
 |---|---|---|---|
-| `scripts/shutdown/settle.py:786` | 1 | Stop after registering the account hold and before line 848 completes registration. A normal `down` rerun creates a new request id and clears only that id; the old pending id makes `release_finished_account_hold` keep blocking launches after the work finishes. | accounts-unit (`checkpoint(natedev-accounts)`) |
-| `scripts/shutdown/settle.py:833` | 3 | Stop after a notifier timer is stopped inside `save_timers`, before `update_session` writes the changed record. The saved record still has `timers=[]`; `begin` skips it as already in progress on rerun, so cancel or restart cannot restore the stopped timer. | accounts-unit (`checkpoint(natedev-accounts)`) |
-| `scripts/shutdown/settle.py:1568` | 1 | Stop after saving `showrunner_told` but before the send at line 1590, or let the send fail. A repeated stop or outcome report treats the mark as delivered and skips that message. | accounts-unit (`checkpoint(natedev-accounts)`) |
-| `scripts/shutdown/settle.py:1217` | 2 | A session is resumed outside shutdown after its successful stop record is kept. A new `down` skips the existing record at line 819, and `now` skips its stored stopped status without checking the live session, so the session stays running. | accounts-unit (`checkpoint(natedev-accounts)`) |
+| `scripts/agents/settle.py:786` | 1 | Stop after registering the account hold and before line 848 completes registration. A normal `down` rerun creates a new request id and clears only that id; the old pending id makes `release_finished_account_hold` keep blocking launches after the work finishes. | accounts-unit (`checkpoint(natedev-accounts)`) |
+| `scripts/agents/settle.py:833` | 3 | Stop after a notifier timer is stopped inside `save_timers`, before `update_session` writes the changed record. The saved record still has `timers=[]`; `begin` skips it as already in progress on rerun, so cancel or restart cannot restore the stopped timer. | accounts-unit (`checkpoint(natedev-accounts)`) |
+| `scripts/agents/settle.py:1568` | 1 | Stop after saving `showrunner_told` but before the send at line 1590, or let the send fail. A repeated stop or outcome report treats the mark as delivered and skips that message. | accounts-unit (`checkpoint(natedev-accounts)`) |
+| `scripts/agents/settle.py:1217` | 2 | A session is resumed outside shutdown after its successful stop record is kept. A new `down` skips the existing record at line 819, and `now` skips its stored stopped status without checking the live session, so the session stays running. | accounts-unit (`checkpoint(natedev-accounts)`) |
 | `scripts/accounts/accounts.py:843` | 1 | Stop after creating the account config and before its JSON write finishes. A setup rerun accepts the empty or partial file at lines 837-838 and never seeds the config. | accounts-unit (`checkpoint(build-followups-accounts)`) |
 | `scripts/accounts/role_map.py:531` | 1 | Stop an automatic move after saving the selected group but before appending its history at line 536. The next watcher pass finds no consumed entry and blocks the same queue head as target-is-current at `refusal_watch.py:1256`, so later entries cannot run. | accounts-unit (`checkpoint(build-followups-accounts)`) |
 | `scripts/accounts/refusal_watch.py:949` | 1 | Stop after appending a five-hour wait and before saving its watcher state. The next pass sees the journal row and skips setting `waited`; after reset it cannot take the continuation path at line 923, so an ungrouped session can move accounts instead of continuing where it waited. | accounts-unit (`checkpoint(natedev-accounts)`) |
@@ -115,6 +115,8 @@ The owner is the unit in the file's last checkpoint subject. "unknown" means no 
 
 ## guild-process-unit (6)
 
+Closed by the roles-unit rerun work: see `docs/as-built/script-rerun-recovery.md`. The `scripts/guilds` paths are now `scripts/astra`.
+
 | Path:line | Q | On a rerun | Owner |
 |---|---|---|---|
 | `scripts/astra/astra_roles.py:276` | 2 | If an exec reviewer dies before its role is released and its pid is reused, rerunning `list` reports the dead reviewer as busy. The saved hold and liveness test carry no process start time, so an unrelated process keeps the old role visible as live. | guild-process-unit (checkpoint(sdlc-guild-process)) |
@@ -135,11 +137,11 @@ The owner is the unit in the file's last checkpoint subject. "unknown" means no 
 
 | Path:line | Q | On a rerun | Owner |
 |---|---|---|---|
-| `scripts/production/change_review.py:397` | 3 | Interrupt the in-place list write after truncation or a partial write. A repeated edit reads the damaged list and either refuses its missing table or keeps only the surviving rows; it does not restore the lost reviews. | hierarchies-unit (`checkpoint(build-followups-hierarchies)`) |
-| `scripts/production/change_review.py:1206` | 1 | Stop verdict after record_verdict moves the row to Reviewed but before end_row_scratch runs, or let that cleanup fail. The same verdict rerun refuses the row because it is no longer in To review, so its scratch folders and holds stay behind. | hierarchies-unit (`checkpoint(build-followups-hierarchies)`) |
-| `scripts/production/update_registration.py:584` | 3 | Interrupt an open-question list rewrite after truncation or a partial JSON write. ask and mark-important then fail to read the saved list, and questions cannot recover the unit questions that were kept only in it. | hierarchies-unit (`checkpoint(build-followups-hierarchies)`) |
-| `scripts/production/update_registration.py:613` | 3 | Stop answer after removing the question but before printing its relay recipient. A repeated answer finds no matching open item and cannot recover who must receive the answer from that list. | hierarchies-unit (`checkpoint(build-followups-hierarchies)`) |
-| `scripts/hierarchies/worker_owners.py:449` | 2 | Let mesh end save `ended` and then fail its server cleanup. Rerunning worker-owner end omits that roster entry; if another source still reports it, the end check at line 553 also skips it, leaving cleanup unfinished. | hierarchies-unit (checkpoint(build-followups-hierarchies)) |
+| `scripts/production/change_review.py:397` | 3 | Fixed: the shared atomic writer publishes the complete list under its lock. | hierarchies-unit (`checkpoint(build-followups-hierarchies)`) |
+| `scripts/production/change_review.py:1206` | 1 | Fixed: an identical saved verdict repeats its result and row-scratch cleanup. A conflict reports the saved verdict and also attempts cleanup. | hierarchies-unit (`checkpoint(build-followups-hierarchies)`) |
+| `scripts/production/update_registration.py:584` | 3 | Fixed: open-question list updates use the shared atomic writer. | hierarchies-unit (`checkpoint(build-followups-hierarchies)`) |
+| `scripts/production/update_registration.py:613` | 3 | Fixed: answer records its replay before removing the item. A retry resolves the current asker through staff. | hierarchies-unit (`checkpoint(build-followups-hierarchies)`) |
+| `scripts/hierarchies/worker_owners.py:449` | 2 | Removed: the ownership reporter, pending-cleanup journal, and mesh backend have no live implementation. Native worker operations own closure. | models-unit (`codex_mesh.py end --cleanup-only`, mesh follow-up; sdlc showrunner, 2026-10-30) |
 
 ## message-clarity-unit (3)
 
@@ -202,6 +204,8 @@ The owner is the unit in the file's last checkpoint subject. "unknown" means no 
 
 ## roles-unit (14)
 
+The `send.py`, `progress_history.py` and `workers.py` rows are closed: see `docs/as-built/script-rerun-recovery.md`. The `review_pool.py` rows are closed because the file is gone. The transport rows below record faults found on 2026-10-29. Commit `ce529466f` removed the mesh implementation on 2026-11-08. These rows remain historical evidence and require no mesh repair.
+
 | Path:line | Q | On a rerun | Owner |
 |---|---|---|---|
 | `scripts/agents/codex_mesh.py:1443` | 3 | Stop after truncating the worker roster and before its replacement JSON is written. A follow or reopen rerun reads an empty roster and reports no such worker; starting another worker writes a roster that has lost the other thread identities. | roles-unit (`checkpoint(sdlc-roles)`) |
@@ -213,11 +217,11 @@ The owner is the unit in the file's last checkpoint subject. "unknown" means no 
 | `scripts/message/send.py:1389` | 1 | Stop after writing the daily template-fix stamp but before starting its delivery child, or let that start fail. Every same-day retry returns at lines 1387-1388, so the template owner gets no notice. | roles-unit (`checkpoint(sdlc-roles)`) |
 | `scripts/direct/review_pool.py:358` | 2 | Stop after creating the prime prompt file but before its content is fully written. The rerun trusts that path's existence, skips the write, and primes the reviewer with an empty or partial prompt under the full prompt's hash. | roles-unit (checkpoint(sdlc-roles)) |
 | `scripts/direct/review_pool.py:144` | 2 | Let a reviewer owner die without releasing its saved claim, then let another process reuse that pid. A rerun treats the reviewer as busy using only `kill(pid, 0)`; retire leaves it in place and allocate opens another reviewer instead of recovering it. | roles-unit (checkpoint(sdlc-roles)) |
-| `scripts/direct/review_pool.py:439` | 3 | Let mesh end return failure while server cleanup remains unfinished. Retire still deletes the pool entry; rerunning retire no longer selects that reviewer and cannot retry its unfinished cleanup. | roles-unit (checkpoint(sdlc-roles)) |
+| `scripts/direct/review_pool.py:439` | 3 | Let mesh end return failure while server cleanup remains unfinished. Retire still deletes the pool entry; rerunning retire no longer selects that reviewer and cannot retry its unfinished cleanup. | models-unit (`codex_mesh.py end --cleanup-only`, mesh follow-up; sdlc showrunner, 2026-10-30) |
 | `scripts/direct/progress_history.py:1480` | 1 | Stop after saving the open phase and before appending `phase_started` at line 1492. Rerunning `start-phase` returns because the phase is already open; the rounds reader requires the missing start event and omits this phase from its report. | roles-unit (checkpoint(sdlc-roles)) |
 | `scripts/direct/progress_history.py:5634` | 1 | Stop after appending the turn's wait at line 5633 and before saving its marker. A rerun appends another wait; the next reply closes only the wait named by the new marker, leaving the first wait open. | roles-unit (checkpoint(sdlc-roles)) |
 | `scripts/direct/workers.py:553` | 3 | Stop while rewriting a roster, after truncation leaves only part of the JSON. Adoption recovery reads that damaged roster before it can apply its saved intent, so a rerun fails to parse it and cannot restore the other workers' records. | roles-unit (checkpoint(sdlc-roles)) |
-| `scripts/direct/workers.py:1604` | 2 | Let mesh end save `ended` and then fail its server cleanup. Rerunning unit retirement skips mesh end because of that saved status, then removes the unit ledger while the earlier cleanup remains unfinished. | roles-unit (checkpoint(sdlc-roles)) |
+| `scripts/direct/workers.py:1604` | 2 | Let mesh end save `ended` and then fail its server cleanup. Rerunning unit retirement skips mesh end because of that saved status, then removes the unit ledger while the earlier cleanup remains unfinished. | models-unit (`codex_mesh.py end --cleanup-only`, mesh follow-up; sdlc showrunner, 2026-10-30) |
 
 ## screenshot-unit (1)
 

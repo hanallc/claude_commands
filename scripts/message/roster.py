@@ -2,46 +2,41 @@
 """List Claude and Codex sessions on both workstations; --here reads only this one."""
 
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
-import argparse
-import contextlib
-import io
 import json
 import os
-import re
 import shlex
-import socket
 import subprocess
 import sys
-import time
 from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, fields
+from contextlib import ExitStack
+from dataclasses import asdict, dataclass, field, fields, replace
+from enum import Enum
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast, override
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 
 SCRIPTS = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(SCRIPTS.parent))
-for _directory in (SCRIPTS / "production", SCRIPTS / "direct", SCRIPTS / "herdr", SCRIPTS / "whoami", SCRIPTS / "message", SCRIPTS / "lib"):
-    if str(_directory) not in sys.path:
-        sys.path.insert(0, str(_directory))
 
-import production_units  # noqa: E402
-import remove_workers  # noqa: E402
-from worker_state import worker_ledger  # noqa: E402
-import showrunners  # noqa: E402
-import unit_lookup  # noqa: E402
-import unit_runs  # noqa: E402
-import herdr  # noqa: E402
-import codex_daemon  # noqa: E402
-import process_table  # noqa: E402
-from scripts.astra import design_roles  # noqa: E402
-from scripts.lib import names  # noqa: E402
-from scripts.lib.names import JobKey  # noqa: E402
+from scripts.lib import ssh_text, unit_runs  # noqa: E402
+from scripts.herdr import herdr_types  # noqa: E402
+from scripts.herdr.place import HerdrPlace  # noqa: E402
+from scripts.message import codex_daemon  # noqa: E402
+from scripts.message import process_table  # noqa: E402
+from scripts.message import sessions  # noqa: E402
+from scripts.production import staff, session_staff
+from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, Refusal as ProductionDocumentRefused
+from scripts.accounts import role_map
 if TYPE_CHECKING:
-    from ..accounts.role_map import role_map_command
-    from ..whoami import account, agent_accounts, note_file
+    from scripts.accounts.role_map import role_map_command
+    from scripts.whoami import account, agent_accounts, note_file
+    from scripts.production import showrunners
+    from scripts.lib.names import JobKey
 else:
     import importlib.util
     from scripts.accounts.role_map import role_map_command
@@ -60,18 +55,74 @@ else:
         loader.exec_module(module)
         return module
 
-    account = _lazy_module("account")
-    agent_accounts = _lazy_module("agent_accounts")
-    note_file = _lazy_module("note_file")
-from scripts.shutdown import remote as remote  # noqa: E402
-from sessions import SessionRecord, messaging_socket_exists, running_sessions  # noqa: E402
+    account = _lazy_module("scripts.whoami.account")
+    agent_accounts = _lazy_module("scripts.whoami.agent_accounts")
+    note_file = _lazy_module("scripts.whoami.note_file")
+from scripts.agents import remote as remote  # noqa: E402
+from scripts.message.sessions import RegistryRead, SessionRecord, messaging_socket_exists  # noqa: E402
 
 Kind = Literal["claude", "codex"]
 Role = Literal["showrunner", "unit director", "worker", "freestanding", "astra-designer", "astra-reviewer"]
-WorkerRole = Literal["impl", "test", "fix", "review"]
-KNOWN_SLOT_ROLES = frozenset(("impl", "test", "fix", "review"))
+WorkerRole = staff.WorkerRole
+KNOWN_SLOT_ROLES = frozenset(staff.WORKER_ROLES)
 MESSAGEABLE_WORKER_STATUSES = frozenset(("running", "waiting_capacity"))
 
+
+@dataclass(frozen=True)
+class AllRosterSessions:
+    """Read every session for discovery."""
+
+
+@dataclass(frozen=True)
+class MessageParticipants:
+    """Read worker details for a proved recipient and its sender."""
+
+    native_ids: frozenset[str]
+
+
+ALL_ROSTER_SESSIONS = AllRosterSessions()
+
+
+from scripts.message.unit_labels import (
+    staff_relationships,
+    UnderShowrunner as UnderShowrunner,
+    RunsProduction as RunsProduction,
+    ProductionWithoutRunningShowrunner as ProductionWithoutRunningShowrunner,
+    NoShowrunner as NoShowrunner,
+    ShowrunnerRelationship as ShowrunnerRelationship,
+    UnderDirector as UnderDirector,
+    DirectsUnit as DirectsUnit,
+    NoDirector as NoDirector,
+    UnitWithoutRunningDirector as UnitWithoutRunningDirector,
+    DirectorRelationship as DirectorRelationship,
+    UnitLabels as UnitLabels,
+    make_labels as _unit_labels,
+    production_of as _production_of,
+    unit_of as _unit_of,
+    ProductionPlace as _ProductionPlace,
+    StaffDiagnostics as _StaffDiagnostics,
+    StaffRowAnomaly as _StaffRowAnomaly,
+    DirectorSession as _DirectorSession,
+    NoRunningDirector as _NoRunningDirector,
+    LiveRun as _LiveRun,
+    ClaudeDetails as _ClaudeDetails,
+    RunPlace as _RunPlace,
+    as_string as _as_string,
+    read_object as _read_object,
+    problem as _problem,
+    newest_sessions as _newest_sessions,
+    registered_showrunners as _registered_showrunners,
+    showrunner_ids as _showrunner_ids,
+    every_labeled_session as every_labeled_session,
+    production_places as _production_places,
+    unit_labels_for as unit_labels_for,
+    live_runs as _live_runs,
+    stopped_run_place as _stopped_run_place,
+)
+
+
+# Keep the discovery boundary for existing callers.
+_every_labeled_session = every_labeled_session
 
 @dataclass(frozen=True)
 class ThisMachine:
@@ -116,10 +167,10 @@ class NoClaudeSession:
 
 
 def sender_identity(environment: Mapping[str, str]) -> SenderIdentity:
-    """A Codex shell can inherit its launching Claude session's id."""
+    """Prefer the caller's thread; resolve Claude from its current process registry."""
     if thread_id := environment.get("CODEX_THREAD_ID", ""):
         return CodexThread(thread_id)
-    if session_id := environment.get("CLAUDE_CODE_SESSION_ID", ""):
+    if session_id := staff.runtime_id():
         return ClaudeSession(session_id)
     return NoSession()
 
@@ -137,59 +188,9 @@ class CannotReceiveMessages:
 MessageReach = Messageable | CannotReceiveMessages
 
 
-@dataclass(frozen=True)
-class UnderShowrunner:
-    production: str
-    name: str
-    address: str
-
-
-@dataclass(frozen=True)
-class RunsProduction:
-    production: str
-
-
-@dataclass(frozen=True)
-class ProductionWithoutRunningShowrunner:
-    production: str
-
-
-@dataclass(frozen=True)
-class NoShowrunner:
-    """This session has no showrunner link."""
-
-
-ShowrunnerRelationship = (
-    RunsProduction
-    | UnderShowrunner
-    | ProductionWithoutRunningShowrunner
-    | NoShowrunner
-)
-
-
-@dataclass(frozen=True)
-class UnderDirector:
-    unit: str
-    name: str
-    address: str
-
-
-@dataclass(frozen=True)
-class DirectsUnit:
-    unit: str
-
-
-@dataclass(frozen=True)
-class NoDirector:
-    """This session has no unit-director link."""
-
-
-@dataclass(frozen=True)
-class UnitWithoutRunningDirector:
-    unit: str
-
-
-DirectorRelationship = DirectsUnit | UnderDirector | UnitWithoutRunningDirector | NoDirector
+class WorkerClosure(Enum):
+    UNCONFIRMED = "unconfirmed"
+    CONFIRMED = "confirmed"
 
 
 @dataclass(frozen=True)
@@ -220,7 +221,6 @@ class WorkerAssignment:
     session_dir: str
     role: WorkerRoleState = AssignmentUnrecorded()
     slot: str = ""
-    reviewer_type: Literal["code", "ui"] = "code"
 
 
 @dataclass(frozen=True)
@@ -231,7 +231,7 @@ class NotAWorker:
 @dataclass(frozen=True)
 class HeldDesignRole:
     role: Literal["designer", "reviewer"]
-    mesh: str
+    run: str
 
 
 Assignment = WorkerAssignment | HeldDesignRole | NotAWorker
@@ -257,6 +257,26 @@ AccountAttribution = AccountLabel | AccountUnread | AccountAttributionUnavailabl
 
 
 @dataclass(frozen=True)
+class NotDaemonSession:
+    """This row has no local Codex daemon route."""
+
+
+@dataclass(frozen=True)
+class NoHerdrPane:
+    """This session has no herdr pane route."""
+
+
+@dataclass(frozen=True)
+class RegistryName:
+    value: str
+
+
+@dataclass(frozen=True)
+class NoRegistryName:
+    """The session registry has no name for this row."""
+
+
+@dataclass(frozen=True)
 class RosterEntry:
     machine: str
     kind: str
@@ -271,6 +291,10 @@ class RosterEntry:
     thread: CodexThread | NoCodexThread = NoCodexThread()
     session: ClaudeSession | NoClaudeSession = NoClaudeSession()
     account: AccountAttribution = AccountUnread("not read")
+    daemon: codex_daemon.CodexDaemon | NotDaemonSession = NotDaemonSession()
+    pane: HerdrPlace | NoHerdrPane = NoHerdrPane()
+    registry_name: RegistryName | NoRegistryName = NoRegistryName()
+    worker_closure: WorkerClosure = WorkerClosure.UNCONFIRMED
 
 
 @dataclass(frozen=True)
@@ -304,7 +328,7 @@ class JobUnassigned:
 
 @dataclass(frozen=True)
 class ProductionPart:
-    slug: str
+    name: str
 
 
 @dataclass(frozen=True)
@@ -328,13 +352,16 @@ class ShownName:
     unit: UnitPart | NoUnit
     job: ShownJob | JobUnassigned
     address: str
+    registry_name: RegistryName | NoRegistryName = NoRegistryName()
 
     def render(self) -> str:
+        from scripts.lib import names
+
         parts: list[str] = []
-        if isinstance(self.production, ProductionPart) and self.production.slug:
-            parts.append(self.production.slug)
+        if isinstance(self.production, ProductionPart) and self.production.name:
+            parts.append(self.production.name)
         if isinstance(self.unit, UnitPart) and self.unit.unit:
-            parts.append(_short_unit(self.unit.unit))
+            parts.append(self.unit.unit)
         if isinstance(self.job, ShownJob):
             loaded = names.runtime_names()
             if not isinstance(loaded, names.Names):
@@ -346,7 +373,8 @@ class ShownName:
             elif isinstance(qualifier, JobSlot) and qualifier.slot:
                 label += f" {qualifier.slot}"
             parts.append(label)
-        return " · ".join(parts) or self.address
+        return " · ".join(parts) or (self.registry_name.value
+                                    if isinstance(self.registry_name, RegistryName) else self.address)
 
 
 def shown_name(entry: RosterEntry) -> ShownName:
@@ -361,58 +389,36 @@ def shown_name(entry: RosterEntry) -> ShownName:
         job = ShownJob("designer" if entry.role == "astra-designer" else "design_reviewer", Unqualified())
     elif entry.role == "worker" and isinstance(entry.assignment, WorkerAssignment):
         assignment = entry.assignment
-        record = str(Path(assignment.session_dir) / ("mesh_roster.json" if entry.kind == "codex" else "board.log")) if assignment.session_dir else entry.name
+        record = str(Path(assignment.session_dir) / "board.log") if assignment.session_dir else entry.name
         if isinstance(assignment.role, AssignmentUnrecorded):
             job = JobUnassigned(f"assignment not recorded: {record}")
         elif isinstance(assignment.role, AssignmentUnreadable):
             job = JobUnassigned(f"assignment record not readable: {record}: {assignment.role.value}")
         else:
             slot = assignment.slot
-            pool = re.fullmatch(r"(code|ui)([0-9]+)", slot)
-            if assignment.role == "review" and pool:
-                job = ShownJob("ui_reviewer" if assignment.reviewer_type == "ui" else "code_reviewer",
-                               JobNumber(int(pool[2])))
-            else:
-                job = ShownJob("code_reviewer" if assignment.role == "review" else "worker",
-                               JobSlot(slot) if slot else Unqualified())
+            job = ShownJob("code_reviewer" if assignment.role == "review" else "worker",
+                           JobSlot(slot) if slot else Unqualified())
     address = _address(entry) or _session_address(entry)
     return ShownName(ProductionPart(production) if production else NoProduction(),
-                     UnitPart(unit) if unit else NoUnit(), job, address or entry.name)
+                     UnitPart(unit) if unit else NoUnit(), job, address or entry.name,
+                     entry.registry_name if entry.kind == "claude" and entry.role == "freestanding"
+                     else NoRegistryName())
+
+
+class UnreadableSessionRecordProblem(str):
+    """The diagnostic for a session record that the registry could not read."""
 
 
 @dataclass(frozen=True)
 class Roster:
     entries: list[RosterEntry]
     problems: list[str]
+    warnings: list[str] = field(default_factory=list)
+    row_anomalies: tuple[_StaffRowAnomaly, ...] = ()
 
-
-@dataclass(frozen=True)
-class UnitLabels:
-    session: str
-    showrunner: str = "—"
-    unit: str = "—"
-
-    def folder_name(self) -> str:
-        """Name a copies folder from the owning director's labels.
-
-        Look up labels with unit_labels_for([<session id from
-        build_hold.owning_session()>], environment), so a Codex worker
-        resolves to its unit director.
-        """
-        if self.showrunner == "—":
-            return self.session if self.unit == "—" else self.unit
-        if self.unit == "—":
-            return self.showrunner
-        if self.unit == self.showrunner or self.unit.startswith(self.showrunner + "-"):
-            return self.unit
-        return f"{self.showrunner}-{self.unit}"
-
-
-def _unit_labels(name: str, showrunner: ShowrunnerRelationship,
-                 director: DirectorRelationship) -> UnitLabels:
-    production = " ".join(_production_of(showrunner).split())
-    unit = _short_unit(" ".join(_unit_of(director).split()))
-    return UnitLabels(" ".join(name.split()), production or "—", unit or "—")
+    @property
+    def diagnostics(self) -> list[str]:
+        return [*self.problems, *(f'warning: {warning}' for warning in self.warnings)]
 
 
 def unit_labels(entries: Iterable[RosterEntry]) -> dict[str, UnitLabels]:
@@ -427,13 +433,15 @@ def unit_labels(entries: Iterable[RosterEntry]) -> dict[str, UnitLabels]:
 
 
 TaggedSnapshotState = (MessageReach | ShowrunnerRelationship | DirectorRelationship | NotAWorker
-                       | CodexThread | NoCodexThread | ClaudeSession | NoClaudeSession | AccountAttribution)
+                       | CodexThread | NoCodexThread | ClaudeSession | NoClaudeSession | AccountAttribution
+                       | RegistryName | NoRegistryName)
 SnapshotState = TaggedSnapshotState | WorkerAssignment | HeldDesignRole
 _SNAPSHOT_STATES: tuple[type[TaggedSnapshotState], ...] = (
     Messageable, CannotReceiveMessages, UnderShowrunner, RunsProduction,
     ProductionWithoutRunningShowrunner, NoShowrunner, UnderDirector, DirectsUnit,
     UnitWithoutRunningDirector, NoDirector, NotAWorker, CodexThread, NoCodexThread,
     ClaudeSession, NoClaudeSession, AccountLabel, AccountUnread, AccountAttributionUnavailable,
+    RegistryName, NoRegistryName,
 )
 
 
@@ -451,6 +459,9 @@ class SnapshotEntry(TypedDict):
     thread: dict[str, str]
     session: dict[str, str]
     account: NotRequired[dict[str, str]]
+    daemon: NotRequired[dict[str, str]]
+    pane: NotRequired[dict[str, str]]
+    registry_name: NotRequired[dict[str, str]]
 
 
 def _tagged_state(state: TaggedSnapshotState) -> dict[str, str]:
@@ -462,13 +473,13 @@ def _assignment_snapshot(assignment: Assignment) -> dict[str, object]:
         return {"tag": "NotAWorker"}
     if isinstance(assignment, HeldDesignRole):
         return {"tag": "HeldDesignRole", "slot_role": "astra-" + assignment.role,
-                "session_dir": assignment.mesh}
+                "session_dir": assignment.run}
     role = assignment.role
     encoded_role: object = role if isinstance(role, str) else {
         "tag": type(role).__name__, **cast(dict[str, str], asdict(role))}
     return {"tag": "WorkerAssignment", "slot_role": assignment.slot_role,
             "session_dir": assignment.session_dir, "role": encoded_role,
-            "slot": assignment.slot, "reviewer_type": assignment.reviewer_type}
+            "slot": assignment.slot}
 
 
 def _snapshot_entry(entry: RosterEntry) -> SnapshotEntry:
@@ -478,6 +489,11 @@ def _snapshot_entry(entry: RosterEntry) -> SnapshotEntry:
         showrunner=_tagged_state(entry.showrunner), director=_tagged_state(entry.director),
         assignment=_assignment_snapshot(entry.assignment), thread=_tagged_state(entry.thread),
         session=_tagged_state(entry.session), account=_tagged_state(entry.account),
+        daemon=({"home": str(entry.daemon.home), "socket": str(entry.daemon.socket)}
+                if isinstance(entry.daemon, codex_daemon.CodexDaemon) else {}),
+        pane=({"session": entry.pane.session, "pane": entry.pane.pane}
+              if isinstance(entry.pane, HerdrPlace) else {}),
+        registry_name=_tagged_state(entry.registry_name),
     )
 
 
@@ -500,9 +516,12 @@ def _snapshot_string(values: Mapping[str, object], key: str) -> str:
 def _decode_state(value: object) -> SnapshotState:
     values = _snapshot_object(value)
     tag = _snapshot_string(values, "tag")
-    if tag == "HeldDesignRole" or (tag == "WorkerAssignment"
-            and values.get("slot_role") in ("astra-designer", "astra-reviewer")):
-        if set(values) != {"tag", "slot_role", "session_dir"}:
+    assignment_fields = {"tag", "slot_role", "session_dir"}
+    # Older snapshots used the short WorkerAssignment form for held roles.
+    legacy_held_role = (tag == "WorkerAssignment" and values.keys() == assignment_fields
+                        and values.get("slot_role") in ("astra-designer", "astra-reviewer"))
+    if tag == "HeldDesignRole" or legacy_held_role:
+        if values.keys() != assignment_fields:
             raise ValueError("invalid fields for snapshot held design role")
         label = _snapshot_string(values, "slot_role")
         if label not in ("astra-designer", "astra-reviewer"):
@@ -510,8 +529,7 @@ def _decode_state(value: object) -> SnapshotState:
         return HeldDesignRole("designer" if label == "astra-designer" else "reviewer",
                               _snapshot_string(values, "session_dir"))
     if tag == "WorkerAssignment":
-        required = {"tag", "slot_role", "session_dir"}
-        if not required <= set(values) or set(values) - required - {"role", "slot", "reviewer_type"}:
+        if not assignment_fields <= values.keys() or values.keys() - assignment_fields - {"role", "slot"}:
             raise ValueError("invalid fields for snapshot worker assignment")
         role: WorkerRoleState = AssignmentUnrecorded()
         if "role" in values:
@@ -526,13 +544,9 @@ def _decode_state(value: object) -> SnapshotState:
                     raise ValueError("invalid snapshot worker assignment")
             else:
                 role = worker_role({"role": raw})
-        reviewer_type = values.get("reviewer_type", "code")
-        if reviewer_type not in ("code", "ui"):
-            raise ValueError("invalid snapshot reviewer type")
         return WorkerAssignment(_snapshot_string(values, "slot_role"),
                                 _snapshot_string(values, "session_dir"), role,
-                                _snapshot_string(values, "slot") if "slot" in values else "",
-                                reviewer_type)
+                                _snapshot_string(values, "slot") if "slot" in values else "")
     for state in _SNAPSHOT_STATES:
         if state.__name__ == tag:
             names = [field.name for field in fields(state)]
@@ -544,8 +558,9 @@ def _decode_state(value: object) -> SnapshotState:
 
 def _decode_entry(value: object) -> RosterEntry:
     values = _snapshot_object(value)
-    required = set(SnapshotEntry.__annotations__) - {"account"}
-    if not required <= set(values) or set(values) - required - {"account"}:
+    optional = {"account", "daemon", "pane", "registry_name"}
+    required = set(SnapshotEntry.__annotations__) - optional
+    if not required <= set(values) or set(values) - required - optional:
         raise ValueError("invalid snapshot entry fields")
     reach = _decode_state(values.get("reach"))
     showrunner = _decode_state(values.get("showrunner"))
@@ -553,15 +568,30 @@ def _decode_entry(value: object) -> RosterEntry:
     assignment = _decode_state(values.get("assignment"))
     thread = _decode_state(values.get("thread"))
     session = _decode_state(values.get("session"))
+    registry_name = _decode_state(values["registry_name"]) if "registry_name" in values else NoRegistryName()
     attributed = (_decode_state(values["account"]) if "account" in values
                   else AccountAttributionUnavailable("peer sent no account"))
+    daemon: codex_daemon.CodexDaemon | NotDaemonSession = NotDaemonSession()
+    pane: HerdrPlace | NoHerdrPane = NoHerdrPane()
+    if "pane" in values:
+        place = _snapshot_object(values["pane"])
+        if place:
+            pane = HerdrPlace(_snapshot_string(place, "session"), _snapshot_string(place, "pane"))
+    if "daemon" in values:
+        owner = _snapshot_object(values["daemon"])
+        if owner:
+            if set(owner) != {"home", "socket"}:
+                raise ValueError("invalid snapshot daemon fields")
+            daemon = codex_daemon.CodexDaemon(Path(_snapshot_string(owner, "home")),
+                                             Path(_snapshot_string(owner, "socket")))
     if not (isinstance(reach, Messageable | CannotReceiveMessages)
             and isinstance(showrunner, ShowrunnerRelationship)
             and isinstance(director, DirectorRelationship)
             and isinstance(assignment, Assignment)
             and isinstance(thread, CodexThread | NoCodexThread)
             and isinstance(session, ClaudeSession | NoClaudeSession)
-            and isinstance(attributed, AccountAttribution)):
+            and isinstance(attributed, AccountAttribution)
+            and isinstance(registry_name, RegistryName | NoRegistryName)):
         raise ValueError("snapshot state is in the wrong field")
     if isinstance(attributed, AccountLabel):
         attributed = AccountLabel(note_file.canonical_label(attributed.label))
@@ -573,33 +603,87 @@ def _decode_entry(value: object) -> RosterEntry:
         role=role, name=_snapshot_string(values, "name"),
         status=_snapshot_string(values, "status"), cwd=_snapshot_string(values, "cwd"),
         reach=reach, showrunner=showrunner, director=director, assignment=assignment,
-        thread=thread, session=session, account=attributed,
+        thread=thread, session=session, account=attributed, daemon=daemon, pane=pane, registry_name=registry_name,
     )
 
 
 @dataclass(frozen=True)
 class RosterSnapshot:
-    """Lossless states exchanged between the two workstations."""
+    """Roster data for exchange between the two workstations."""
 
     result: Roster
 
     def encode(self) -> str:
+        # Older peers accept extra snapshot keys but reject extra entry keys.
+        closed_workers = [index for index, entry in enumerate(self.result.entries) if is_closed_worker(entry)]
+        unreadable_records = [index for index, problem in enumerate(self.result.problems)
+                              if isinstance(problem, UnreadableSessionRecordProblem)]
         return json.dumps({"tag": "RosterSnapshot", "entries": [
             _snapshot_entry(entry) for entry in self.result.entries
-        ], "problems": self.result.problems})
+        ], "problems": self.result.problems,
+            **({"closed_workers": closed_workers} if closed_workers else {}),
+            **({"unreadable_session_record_problems": unreadable_records} if unreadable_records else {}),
+            **({"warnings": self.result.warnings} if self.result.warnings else {})})
 
     @classmethod
     def decode(cls, text: str) -> RosterSnapshot:
+        """Decode a snapshot and reject any unreadable entry."""
+        return cls._decode(text, keep_readable_entries=False)
+
+    @classmethod
+    def decode_peer(cls, text: str) -> RosterSnapshot:
+        """Decode a peer snapshot and report each unreadable entry."""
+        return cls._decode(text, keep_readable_entries=True)
+
+    @classmethod
+    def _decode(cls, text: str, *, keep_readable_entries: bool) -> RosterSnapshot:
         values = _snapshot_object(cast(object, json.loads(text)))
         entries, problems = values.get("entries"), values.get("problems")
+        warnings = values.get("warnings", [])
         if (values.get("tag") != "RosterSnapshot" or not isinstance(entries, list)
                 or not isinstance(problems, list)):
             raise ValueError("not a roster snapshot")
+        raw_entries = cast(list[object], entries)
         raw_problems = cast(list[object], problems)
         if not all(isinstance(problem, str) for problem in raw_problems):
             raise ValueError("snapshot problems must be strings")
-        return cls(Roster([_decode_entry(entry) for entry in cast(list[object], entries)],
-                          cast(list[str], raw_problems)))
+        decoded_problems = cast(list[str], raw_problems)
+        unreadable_records = values.get("unreadable_session_record_problems", [])
+        if not isinstance(unreadable_records, list):
+            raise ValueError("snapshot unreadable session record problems must be a list")
+        for index in cast(list[object], unreadable_records):
+            if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(decoded_problems):
+                raise ValueError("snapshot unreadable session record problem index is invalid")
+            decoded_problems[index] = UnreadableSessionRecordProblem(decoded_problems[index])
+        if not isinstance(warnings, list) or not all(isinstance(warning, str) for warning in cast(list[object], warnings)):
+            raise ValueError("snapshot warnings must be strings")
+        closed_workers = values.get("closed_workers", [])
+        if not isinstance(closed_workers, list):
+            raise ValueError("snapshot closed workers must be a list")
+        closed_indices: set[int] = set()
+        for index in cast(list[object], closed_workers):
+            if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(raw_entries):
+                raise ValueError("snapshot closed worker index is invalid")
+            closed_indices.add(index)
+        rows: list[RosterEntry] = []
+        for index, entry in enumerate(raw_entries):
+            try:
+                row = _decode_entry(entry)
+                if index in closed_indices:
+                    if row.role != "worker" or not isinstance(row.reach, CannotReceiveMessages):
+                        raise ValueError("snapshot closure requires an unreachable worker")
+                    row = replace(row, worker_closure=WorkerClosure.CONFIRMED)
+            except ValueError as error:
+                if not keep_readable_entries:
+                    raise
+                decoded_problems.append(f"roster snapshot entry {index + 1}: {error}")
+                continue
+            rows.append(row)
+        return cls(Roster(rows, decoded_problems, cast(list[str], warnings)))
+
+
+def is_closed_worker(entry: RosterEntry) -> bool:
+    return entry.role == "worker" and entry.worker_closure is WorkerClosure.CONFIRMED
 
 
 def cannot_receive_message_text(entry: RosterEntry) -> str:
@@ -646,12 +730,6 @@ def _production(entry: RosterEntry) -> str:
     return _production_of(entry.showrunner)
 
 
-def _production_of(showrunner: ShowrunnerRelationship) -> str:
-    if isinstance(showrunner, (RunsProduction, UnderShowrunner, ProductionWithoutRunningShowrunner)):
-        return showrunner.production
-    return ""
-
-
 def _showrunner_name(entry: RosterEntry) -> str:
     return entry.showrunner.name if isinstance(entry.showrunner, UnderShowrunner) else ""
 
@@ -662,15 +740,6 @@ def _showrunner_address(entry: RosterEntry) -> str:
 
 def _unit(entry: RosterEntry) -> str:
     return _unit_of(entry.director)
-
-
-def _unit_of(director: DirectorRelationship) -> str:
-    return director.unit if isinstance(director, (DirectsUnit, UnderDirector, UnitWithoutRunningDirector)) else ""
-
-
-def _short_unit(unit: str) -> str:
-    """The shown unit name: the unit id without its "-unit" suffix."""
-    return unit.removesuffix("-unit")
 
 
 def _director_name(entry: RosterEntry) -> str:
@@ -689,7 +758,7 @@ def _slot_role_for(entry: RosterEntry) -> str:
 
 def _session_dir(entry: RosterEntry) -> str:
     if isinstance(entry.assignment, HeldDesignRole):
-        return entry.assignment.mesh
+        return entry.assignment.run
     return entry.assignment.session_dir if isinstance(entry.assignment, WorkerAssignment) else ""
 
 
@@ -715,6 +784,8 @@ class SerializedRosterEntry(TypedDict):
 
 
 def serialized_job(job: ShownJob | JobUnassigned) -> dict[str, str]:
+    from scripts.lib import names
+
     if isinstance(job, JobUnassigned):
         return {"state": "unassigned", "reason": job.reason}
     loaded = names.runtime_names()
@@ -751,47 +822,9 @@ def _serialized_entry(entry: RosterEntry) -> SerializedRosterEntry:
 
 
 @dataclass(frozen=True)
-class _ProductionPlace:
-    showrunner: UnderShowrunner | ProductionWithoutRunningShowrunner
-    director: DirectsUnit
-
-
-@dataclass(frozen=True)
-class _DirectorSession:
-    session_id: str
-
-
-@dataclass(frozen=True)
-class _NoRunningDirector:
-    """No live Claude session owns this run."""
-
-
-_RunDirector = _DirectorSession | _NoRunningDirector
-
-
-@dataclass(frozen=True)
-class _LiveRun:
-    path: Path
-    director: _RunDirector
-
-
-@dataclass(frozen=True)
-class _ClaudeDetails:
-    cwd: str
-    status: str
-
-
-@dataclass(frozen=True)
 class _WorkerPlace:
     run: _LiveRun
-    worker_name: str
-
-
-@dataclass(frozen=True)
-class _RunPlace:
-    director: DirectorRelationship
-    showrunner: ShowrunnerRelationship
-    cwd: str
+    member: staff.StaffRow
 
 
 @dataclass(frozen=True)
@@ -808,342 +841,43 @@ class _ReviewerProcessNotFound:
 _ReviewerProcessState = _ReviewerProcess | _ReviewerProcessNotFound
 
 
-class _MeshWorker(TypedDict, total=False):
-    port: int
-    thread_id: str
-    status: str
-    launcher_pid: int
-    role: str
-    lens: str
-    cwd: str
-    held_design_id: str
-    transferring_role: dict[str, object]
-    role_redirect: dict[str, object]
-
-
-def _as_string(value: object) -> str:
-    return value if isinstance(value, str) else ""
-
-
-def _read_object(path: Path) -> dict[str, object]:
-    parsed = cast("object", json.loads(path.read_text(encoding="utf-8")))
-    if not isinstance(parsed, dict):
-        raise ValueError("expected a JSON object")
-    return cast("dict[str, object]", parsed)
-
-
-def _problem(problems: list[str], source: str, error: BaseException | str) -> None:
-    detail = str(error).splitlines()[0] if str(error).splitlines() else type(error).__name__
-    message = f"{source}: {detail}"
-    if message not in problems:
-        problems.append(message)
-
-
-def _newest_sessions() -> list[SessionRecord]:
-    newest: dict[str, SessionRecord] = {}
-    for record in running_sessions():
-        _ = newest.setdefault(record["sessionId"], record)
-    return list(newest.values())
-
-
-def _raw_session_details(records: list[SessionRecord], problems: list[str]) -> dict[str, _ClaudeDetails]:
-    directory = Path(os.environ.get("NOTIFIER_SESSIONS_DIR", str(Path.home() / ".claude/sessions")))
-    try:
-        paths = [path for path in directory.iterdir() if path.suffix == ".json"]
-    except OSError as error:
-        _problem(problems, "Claude session records", error)
-        paths = []
-    chosen = {(record["sessionId"], record["pid"]) for record in records}
-    chosen_files = {str(record["pid"]) for record in records}
-    raw: dict[tuple[str, int], tuple[int, _ClaudeDetails]] = {}
-    for path in paths:
-        try:
-            data = _read_object(path)
-        except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as error:
-            if path.stem in chosen_files:
-                _problem(problems, f"Claude session record {path}", error)
-            continue
-        pid = data.get("pid")
-        key = (_as_string(data.get("sessionId")), pid if isinstance(pid, int) else 0)
-        if key not in chosen:
-            continue
-        updated_value = data.get("updatedAt")
-        updated = updated_value if isinstance(updated_value, int) else 0
-        if key not in raw or updated > raw[key][0]:
-            raw[key] = (updated, _ClaudeDetails(
-                cwd=_as_string(data.get("cwd")), status=_as_string(data.get("status"))
-            ))
+def _session_details(records: list[SessionRecord]) -> dict[str, _ClaudeDetails]:
     details: dict[str, _ClaudeDetails] = {}
     for record in records:
-        session_id = record["sessionId"]
-        detail = raw.get((session_id, record["pid"]), (0, _ClaudeDetails("", "")))[1]
-        cwd = detail.cwd
+        cwd = record.get("cwd", "")
         if not cwd:
             try:
                 cwd = os.readlink(f"/proc/{record['pid']}/cwd")
             except OSError:
                 cwd = ""
-        details[session_id] = _ClaudeDetails(cwd, detail.status or "running")
+        details[record["sessionId"]] = _ClaudeDetails(cwd, record.get("status", "") or "running")
     return details
 
 
-def _registered_showrunners(
-    environment: Mapping[str, str], problems: list[str],
-    *, known_sessions: Mapping[str, SessionRecord] | showrunners.DiscoverSessions = showrunners.DISCOVER_SESSIONS,
-) -> list[showrunners.Showrunner]:
-    state = Path(
-        environment.get(
-            "NOTIFIER_STATE_DIR", str(Path.home() / ".local/state/notifier")
-        )
-    )
-    sessions_directory = Path(
-        environment.get("NOTIFIER_SESSIONS_DIR", str(Path.home() / ".claude/sessions"))
-    )
-    showrunners.SESSIONS_DIR = sessions_directory
-    errors = io.StringIO()
+def _worker_ledger(run: _LiveRun, problems: list[str], membership: staff.StaffSnapshot) -> list[staff.StaffRow]:
+    from scripts.production import worker_admission
+
     try:
-        with contextlib.redirect_stderr(errors):
-            registered = showrunners.registered_showrunners(state, known_sessions=known_sessions)
-    except (OSError, ValueError) as error:
-        _problem(problems, "showrunners", error)
-        registered = []
-    for line in errors.getvalue().splitlines():
-        if line.strip():
-            _problem(problems, "showrunners", line.strip())
-    return registered
-
-
-def _showrunner_ids(
-    records: list[SessionRecord], registered: Iterable[showrunners.Showrunner]
-) -> dict[str, showrunners.Showrunner]:
-    found: dict[str, showrunners.Showrunner] = {}
-    for runner in registered:
-        if runner["socket"]:
-            match = next((record for record in records
-                          if record["messagingSocketPath"] == runner["socket"]), None)
-        else:
-            match = next((record for record in records
-                          if runner["session"] and record["name"] == runner["session"]), None)
-        if match is not None:
-            found[match["sessionId"]] = runner
-    return found
-
-
-class _ProductionUnitMarks(production_units.SessionMarks):
-    """Use the roster's known marks, retaining rows when those marks are unreadable."""
-
-    def __init__(self, slug: str, every: unit_lookup.MarkedProductions | OSError) -> None:
-        super().__init__(slug)
-        self._known: set[str] | OSError = (
-            every if isinstance(every, OSError)
-            else set(every.units.get(slug, {})) | set(every.faults.get(slug, {}))
-        )
-
-    @override
-    def has(self, unit: str) -> bool:
-        return isinstance(self._known, OSError) or unit in self._known
-
-
-def _production_rows(
-    doc: Path, slug: str, every: unit_lookup.MarkedProductions | OSError,
-) -> list[dict[str, str]]:
-    lines = doc.read_text(encoding="utf-8").splitlines()
-    marks = _ProductionUnitMarks(slug, every)
-    return [row for row in production_units.unit_table(lines) if not production_units.unit_is_retired(row, marks)]
-
-
-def _every_marked_unit() -> unit_lookup.MarkedProductions | OSError:
-    """Every production's marked units, or why the included hosts could not answer."""
-    try:
-        return unit_lookup.every_marked_unit()
-    except OSError as error:
-        return error
-
-
-@dataclass(frozen=True)
-class _DiscoverProductionMarks:
-    """The full roster discovers marks across all running panes."""
-
-
-_DISCOVER_PRODUCTION_MARKS = _DiscoverProductionMarks()
-
-
-def _production_places(
-    records: list[SessionRecord], details: Mapping[str, _ClaudeDetails],
-    registered: list[showrunners.Showrunner],
-    runner_ids: Mapping[str, showrunners.Showrunner], ledger_workers: set[str],
-    problems: list[str],
-    *, marks: unit_lookup.MarkedProductions | _DiscoverProductionMarks = _DISCOVER_PRODUCTION_MARKS,
-) -> dict[str, _ProductionPlace]:
-    addresses = {runner["slug"]: f"session:{session_id}" for session_id, runner in runner_ids.items()}
-    places: dict[str, _ProductionPlace] = {}
-    # One read of every production's marks serves every showrunner below.
-    every = (marks if isinstance(marks, unit_lookup.MarkedProductions)
-             else _every_marked_unit() if registered else unit_lookup.MarkedProductions({}, {}))
-    # One process scan places every record; a scan per record took most of the roster's time.
-    record_places: dict[int, herdr.HerdrPlace] | None = None
-    for runner in registered:
-        doc = Path(runner["doc"])
-        runner_address = addresses.get(runner["slug"], "")
-        showrunner: UnderShowrunner | ProductionWithoutRunningShowrunner = (
-            UnderShowrunner(runner["slug"], runner["session"], runner_address)
-            if runner["session"] and runner_address
-            else ProductionWithoutRunningShowrunner(runner["slug"])
-        )
-        try:
-            if isinstance(every, OSError):
-                raise every
-            if fault := every.production_fault(runner["slug"]):
-                _problem(problems, f"unit hosts left out under {runner['slug']}", OSError(fault))
-            rows = _production_rows(doc, runner["slug"], every)
-            units = every.units.get(runner["slug"], {})
-        except (OSError, UnicodeError, ValueError, production_units.Refusal) as error:
-            _problem(problems, f"unit hosts for {runner['slug']} were not read", error)
-        else:
-            for row in rows:
-                unit_name = production_units.cell_value(row.get("Unit", ""))
-                marked = units.get(unit_name)
-                if marked is None:
-                    continue
-                place = _ProductionPlace(showrunner, DirectsUnit(unit_name))
-                if isinstance(marked.claude, unit_lookup.LiveClaude):
-                    _ = places.setdefault(marked.claude.session_id, place)
-                    continue
-                # A socketless director is still identified by its marked pane.
-                if record_places is None:
-                    record_places = herdr.herdr_places()
-                for record in records:
-                    same_place = record_places.get(record["pid"]) == marked.place
-                    if record["sessionId"] not in ledger_workers and same_place:
-                        _ = places.setdefault(record["sessionId"], place)
-                        break
-            continue
-        # Worktree ownership is a fallback only when neither host could be read.
-        try:
-            rows = _production_rows(doc, runner["slug"], every)
-        except (OSError, UnicodeError, ValueError, production_units.Refusal) as fallback_error:
-            _problem(problems, f"units in {doc}", fallback_error)
-            continue
-        for row in rows:
-            unit_name = production_units.cell_value(row.get("Unit", ""))
-            worktree = production_units.cell_value(row.get("Worktree", ""))
-            for record in records:
-                if (record["sessionId"] not in ledger_workers and worktree
-                        and details[record["sessionId"]].cwd == worktree):
-                    _ = places.setdefault(record["sessionId"], _ProductionPlace(showrunner, DirectsUnit(unit_name)))
-    return places
-
-
-def unit_labels_for(session_ids: Iterable[str], environment: Mapping[str, str]) -> dict[str, UnitLabels]:
-    """Resolve Claude and Codex holders from files, without process scans, mesh calls or account reads."""
-    wanted = set(session_ids)
-    if not wanted:
-        return {}
-    try:
-        records = _newest_sessions()
-        problems: list[str] = []
-        registered = _registered_showrunners(environment, problems,
-                                            known_sessions={record["sessionId"]: record for record in records})
-        runners = _showrunner_ids(records, registered)
-        marks, directors = unit_lookup.session_unit_marks(records, environment)
-        places = _production_places(records, {}, registered, runners, set(directors), problems, marks=marks)
-        names = {record["sessionId"]: record["name"] for record in records}
-        labels: dict[str, UnitLabels] = {}
-        for session_id in wanted & names.keys():
-            showrunner: ShowrunnerRelationship = NoShowrunner()
-            director: DirectorRelationship = NoDirector()
-            if session_id in runners:
-                showrunner = RunsProduction(runners[session_id]["slug"])
-            elif session_id in places:
-                showrunner = places[session_id].showrunner
-                director = places[session_id].director
-            elif session_id in directors:
-                owner = directors[session_id]
-                place = places.get(owner)
-                unit = ""
-                if place is not None:
-                    showrunner = place.showrunner
-                    unit = place.director.unit
-                director = UnderDirector(unit, names[owner], f"session:{owner}")
-            labels[session_id] = _unit_labels(names[session_id], showrunner, director)
-        labels.update(_codex_unit_labels(wanted - labels.keys(), environment, records, places, problems))
-        return labels
-    except Exception:
-        return {}
-
-
-def _read_run_markers(
-    active: Path, live_session_ids: set[str], by_path: dict[Path, _RunDirector], problems: list[str]
-) -> None:
-    """Add the run each live director's marker names."""
-    if not active.is_dir():
-        return
-    try:
-        markers = list(active.iterdir())
-    except OSError as error:
-        _problem(problems, f"unit run markers in {active}", error)
-        return
-    for marker in markers:
-        if marker.name not in live_session_ids:
-            continue
-        try:
-            lines = marker.read_text(encoding="utf-8").splitlines()
-            if lines and lines[0].strip():
-                by_path[Path(lines[0].strip()).resolve()] = _DirectorSession(marker.name)
-        except (OSError, UnicodeError) as error:
-            _problem(problems, f"unit run marker {marker}", error)
-
-
-def _live_runs(
-    roots: tuple[Path, ...], live_session_ids: set[str], problems: list[str]
-) -> list[_LiveRun]:
-    by_path: dict[Path, _RunDirector] = {}
-    heartbeats: list[Path] = []
-    for root in roots:
-        _read_run_markers(root / "active", live_session_ids, by_path, problems)
-        try:
-            heartbeats.extend(root.glob(f"*/{unit_runs.HEARTBEAT}"))
-        except OSError as error:
-            _problem(problems, f"unit runs in {root}", error)
-    now = time.time()
-    for heartbeat in heartbeats:
-        try:
-            if now - heartbeat.stat().st_mtime < unit_runs.LIVE_HEARTBEAT_SECS:
-                _ = by_path.setdefault(heartbeat.parent.resolve(), _NoRunningDirector())
-        except OSError as error:
-            _problem(problems, f"worker heartbeat {heartbeat}", error)
-    return [
-        _LiveRun(path, director)
-        for path, director in sorted(by_path.items(), key=lambda item: item[0])
-    ]
-
-
-def _worker_ledger(run: _LiveRun, problems: list[str]) -> list[tuple[str, str]]:
-    path = run.path / remove_workers.LEDGER
-    try:
-        path = worker_ledger(run.path)
-        if not path.exists():
-            return []
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError) as error:
-        _problem(problems, f"worker ledger {path}", error)
+        owner = (membership.by_current_session(run.director.session_id)
+                 if isinstance(run.director, _DirectorSession)
+                 else worker_admission.parent(membership, run=run.path))
+    except (ValueError, staff.StaffUnreadable) as error:
+        _problem(problems, str(run.path), error)
         return []
-    workers: list[tuple[str, str]] = []
-    for line in lines:
-        session_id, separator, name = line.partition("\t")
-        if session_id.strip():
-            workers.append((session_id.strip(), name.strip() if separator else ""))
-    return workers
+    if owner is None:
+        return []
+    return [row for row in membership.find(kind="worker", parent=owner.id)
+            if isinstance(membership.backends.get(row.id), staff.ClaudeBackend)]
 
 
 def _slot_role(name: str) -> str:
-    """Read a slot identity for legacy launch records, never a job assignment."""
+    """Read the address suffix when no launch records a slot."""
     candidate = name.rpartition("-")[2]
     return candidate
 
 
 def _worker_slot(run: Path, name: str, record: Mapping[str, object], problems: list[str]) -> str:
-    """The recorded slot can contain hyphens and is independent of the address."""
+    """Read the saved slot through staff_id, including named fix workers."""
     if slot := _as_string(record.get("slot")):
         return slot
     fallback = _slot_role(name)
@@ -1153,68 +887,39 @@ def _worker_slot(run: Path, name: str, record: Mapping[str, object], problems: l
         except (OSError, UnicodeError, ValueError) as error:
             _problem(problems, f"worker launch {path}", error)
             continue
-        if launch.get("name") == name:
+        if record.get("staff_id") and launch.get("staff_id") == record["staff_id"]:
             return _as_string(launch.get("slot")) or fallback
     return fallback
 
 
-def _worker_assignment(run: Path, slot: str, record: Mapping[str, object]) -> WorkerAssignment:
-    role = worker_role(record)
-    legacy_role = _as_string(record.get("role"))
-    if not legacy_role:
-        label = "no role"
-    elif legacy_role not in KNOWN_SLOT_ROLES:
-        label = "role unknown"
-    else:
-        lens = _as_string(record.get("lens"))
-        label = f"review ({lens})" if legacy_role == "review" and lens else legacy_role
-    return WorkerAssignment(label, str(run), role, slot)
+def _worker_assignment(run: Path | str, slot: str, record: Mapping[str, object],
+                       membership: staff.StaffSnapshot) -> WorkerAssignment:
+    member = session_staff.worker_row(record, membership)
+    if member is None or not isinstance(member.role, staff.KnownWorkerRole):
+        return WorkerAssignment("no role", str(run), AssignmentUnrecorded(), slot)
+    return WorkerAssignment(member.role.value, str(run), member.role.value, slot)
 
 
-@dataclass(frozen=True)
-class _PoolReviewer:
-    reviewer_type: Literal["code", "ui"]
-    director: UnderDirector | NoDirector
-
-
-def _pool_root() -> Path:
-    return Path(os.environ.get("REVIEW_POOL_STATE", "~/.local/state/review-pool")).expanduser().resolve()
-
-
-def _pool_reviewers(path: Path) -> dict[str, _PoolReviewer]:
-    reviewers = _snapshot_object(_read_object(path).get("reviewers"))
-    result: dict[str, _PoolReviewer] = {}
-    for name, raw in reviewers.items():
-        reviewer = _snapshot_object(raw)
-        kind = reviewer.get("type")
-        if kind not in ("code", "ui"):
-            raise ValueError(f"invalid reviewer type for {name}")
-        lease = reviewer.get("lease")
-        unit = _snapshot_string(_snapshot_object(lease), "unit") if lease is not None else ""
-        result[name] = _PoolReviewer(kind, UnderDirector(unit, "", "") if unit else NoDirector())
-    return result
-
-
-def _pool_context(run: Path, name: str) -> tuple[ShowrunnerRelationship, DirectorRelationship, str]:
-    """A pool reviewer's current lease supplies its unit, never its mesh name."""
-    root = _pool_root()
-    try:
-        relative = run.resolve().relative_to(root)
-    except ValueError:
-        return NoShowrunner(), NoDirector(), ""
-    if len(relative.parts) != 3 or relative.parts[1] != "mesh":
-        return NoShowrunner(), NoDirector(), ""
-    slug = relative.parts[0]
-    try:
-        reviewer = _pool_reviewers(root / slug / "pool.json")[name]
-    except (OSError, UnicodeError, ValueError, KeyError):
-        return ProductionWithoutRunningShowrunner(slug), NoDirector(), ""
-    return ProductionWithoutRunningShowrunner(slug), reviewer.director, reviewer.reviewer_type
-
-
-def _held_location(holder: design_roles.Holder) -> tuple[ShowrunnerRelationship, DirectorRelationship]:
-    return (ProductionWithoutRunningShowrunner(holder.production_slug),
-            UnderDirector(holder.unit_name, "", "") if isinstance(holder, design_roles.UnitHolder) else NoDirector())
+def _held_location(parent: staff.StaffRow, membership: staff.StaffSnapshot,
+                   claude: Mapping[str, RosterEntry]) -> tuple[ShowrunnerRelationship, DirectorRelationship]:
+    """Read helper relationships from its staff parent."""
+    session = claude.get(parent.current_session)
+    director: DirectorRelationship = NoDirector()
+    runner = parent
+    if parent.kind == "unit":
+        director = UnderDirector(parent.name, session.name if session else parent.name,
+                                 _session_address(session) if session else "")
+        parent_runner = membership.parent_of(parent)
+        if parent_runner is None or parent_runner.kind != "showrunner":
+            raise ValueError("design worker has no showrunner staff parent")
+        runner = parent_runner
+    elif parent.kind != "showrunner":
+        raise ValueError("design worker parent is not a unit or showrunner")
+    runner_session = claude.get(runner.current_session)
+    showrunner: ShowrunnerRelationship = (
+        UnderShowrunner(runner.name, runner_session.name, _session_address(runner_session))
+        if runner_session else ProductionWithoutRunningShowrunner(runner.name))
+    return showrunner, director
 
 
 def unit_worker_title(production: str, unit: str, job: JobKey, ordinal: int, address: str) -> str:
@@ -1223,14 +928,16 @@ def unit_worker_title(production: str, unit: str, job: JobKey, ordinal: int, add
     return ShownName(ProductionPart(production), UnitPart(unit), ShownJob(job, qualifier), address).render()
 
 
-def mesh_title(session_dir: str, name: str, record: Mapping[str, object]) -> str:
-    return mesh_shown_name(session_dir, name, record).render()
+def worker_title(session_dir: str, name: str, record: Mapping[str, object]) -> str:
+    return worker_shown_name(session_dir, name, record).render()
 
 
-def mesh_shown_name(session_dir: str, name: str, record: Mapping[str, object]) -> ShownName:
+def worker_shown_name(session_dir: str, name: str, record: Mapping[str, object]) -> ShownName:
     """Build a thread title with the same production and unit lookup as the roster."""
     run = Path(session_dir)
     if design_id := _as_string(record.get("held_design_id")):
+        from scripts.astra import design_roles
+
         held_role = record.get("held_role")
         try:
             design = design_roles.read_design(design_id)
@@ -1238,26 +945,37 @@ def mesh_shown_name(session_dir: str, name: str, record: Mapping[str, object]) -
             return ShownName(NoProduction(), NoUnit(), JobUnassigned("design unreadable"), name)
         if held_role not in ("designer", "reviewer"):
             return ShownName(NoProduction(), NoUnit(), JobUnassigned("held role unreadable"), name)
-        showrunner, director = _held_location(design.holder)
+        try:
+            membership = staff.snapshot()
+            if published_id := _as_string(record.get("staff_id")):
+                worker = membership.by_id(staff.StaffId(published_id))
+                parent = membership.parent_of(worker) if worker is not None else None
+                if worker is None or worker.kind != "worker" or parent is None:
+                    raise ValueError("design worker parent is unavailable")
+            else:
+                parent = design_roles.worker_parent(design, held_role, membership)
+            showrunner, director = _held_location(parent, membership, {})
+        except (OSError, ValueError):
+            return ShownName(NoProduction(), NoUnit(), JobUnassigned("design worker parent unavailable"), name)
+        instance = next(instance for instance in design.roles if instance.role == held_role)
+        name = design_roles.instance_name(instance, membership)
         return shown_name(RosterEntry(
             machine="", kind="codex", role="astra-designer" if held_role == "designer" else "astra-reviewer",
-            name=name, status="", reach=Messageable(name), cwd=design.repository,
+            name=name, status="", reach=Messageable(name), cwd=design_roles.design_repository(design, membership),
             showrunner=showrunner, director=director, assignment=HeldDesignRole(held_role, session_dir)))
-    showrunner, director, reviewer_type = _pool_context(run, name)
-    if isinstance(showrunner, NoShowrunner):
-        problems: list[str] = []
-        records = _newest_sessions()
-        details = _raw_session_details(records, problems)
-        registered = _registered_showrunners(os.environ, problems)
-        places = _production_places(records, details, registered,
-                                    _showrunner_ids(records, registered), set(), problems)
-        place = places.get(unit_runs.director(run))
-        if place is not None:
-            showrunner, director = place.showrunner, UnderDirector(place.director.unit, "", "")
-    assignment = _worker_assignment(run, _worker_slot(run, name, record, []), record)
-    if reviewer_type in ("code", "ui"):
-        assignment = WorkerAssignment(assignment.slot_role, session_dir, assignment.role, name,
-                                      reviewer_type)
+    showrunner: ShowrunnerRelationship = NoShowrunner()
+    director: DirectorRelationship = NoDirector()
+    problems: list[str] = []
+    records = _newest_sessions()
+    membership = staff.initial_snapshot()
+    resolver = session_staff.RowResolver(membership)
+    diagnostics = _StaffDiagnostics(problems)
+    places = _production_places(records, set(), diagnostics,
+                                record=membership, resolver=resolver)
+    place = places.get(unit_runs.director(run, record=membership))
+    if place is not None:
+        showrunner, director = place.showrunner, UnderDirector(place.director.unit, "", "")
+    assignment = _worker_assignment(run, _worker_slot(run, name, record, []), record, membership)
     entry = RosterEntry(machine="", kind="codex", role="worker", name=name, status="",
                         reach=Messageable(name), cwd="", showrunner=showrunner,
                         director=director, assignment=assignment)
@@ -1267,21 +985,14 @@ def mesh_shown_name(session_dir: str, name: str, record: Mapping[str, object]) -
     return shown_name(entry)
 
 
-def _claude_assignment(run: Path, name: str, problems: list[str]) -> WorkerAssignment:
-    """The launch names the slot; the board records its current assignment."""
-    slot = _slot_role(name)
+def claude_assignment(run: Path, member: staff.StaffRow, problems: list[str]) -> WorkerAssignment:
+    """Read the slot from launch evidence and the current role from staff."""
+    slot = _slot_role(member.name)
     legacy_label = slot if slot in KNOWN_SLOT_ROLES else "role unknown"
-    slot = _worker_slot(run, name, {}, problems)
-    try:
-        result = subprocess.run(["bash", str(SCRIPTS / "direct/board.sh"), "roles", str(run)],
-                                capture_output=True, text=True, timeout=5, check=True,
-                                stdin=subprocess.DEVNULL)
-        roles = dict(line.split("\t", 1) for line in result.stdout.splitlines() if "\t" in line)
-    except (OSError, subprocess.SubprocessError) as error:
-        _problem(problems, f"worker assignments {run}", error)
-        return WorkerAssignment(legacy_label, str(run), AssignmentUnreadable(str(error)), slot)
-    assignment = worker_role({"role": roles[slot]} if slot in roles else {})
-    return WorkerAssignment(legacy_label, str(run), assignment, slot)
+    slot = _worker_slot(run, member.name, {"staff_id": member.id}, problems)
+    if isinstance(member.role, staff.KnownWorkerRole):
+        return WorkerAssignment(member.role.value, str(run), member.role.value, slot)
+    return WorkerAssignment(legacy_label, str(run), AssignmentUnrecorded(), slot)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -1296,37 +1007,17 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def _stopped_run_place(run: Path) -> _RunPlace:
-    """Keep a worker's recorded unit without claiming that its director is live."""
-    try:
-        state = _read_object(run / unit_runs.STATE_FILE)
-    except (OSError, UnicodeError, ValueError):
-        return _RunPlace(NoDirector(), NoShowrunner(), "")
-    cwd = _as_string(state.get("working_dir"))
-    production, unit = _as_string(state.get("production")), _as_string(state.get("unit"))
-    if production and unit:
-        return _RunPlace(UnitWithoutRunningDirector(unit), ProductionWithoutRunningShowrunner(production), cwd)
-    # Older runs may keep their identity only in the plan. Import the history
-    # reader for that fallback, not for every lookup of recorded labels.
-    from scripts.direct.progress_history import ProductionUnitIdentity, resolve_production_unit
-
-    identity = resolve_production_unit(state)
-    if isinstance(identity, ProductionUnitIdentity):
-        return _RunPlace(UnitWithoutRunningDirector(identity.unit),
-                         ProductionWithoutRunningShowrunner(identity.production), cwd)
-    return _RunPlace(NoDirector(), NoShowrunner(), cwd)
-
-
 def _run_place(
     run: _LiveRun,
     claude_entries: Mapping[str, RosterEntry],
     production_places: Mapping[str, _ProductionPlace],
+    membership: staff.StaffSnapshot,
 ) -> _RunPlace:
     if isinstance(run.director, _NoRunningDirector):
-        return _stopped_run_place(run.path)
+        return _stopped_run_place(run.path, membership)
     director = claude_entries.get(run.director.session_id)
     if director is None:
-        return _stopped_run_place(run.path)
+        return _stopped_run_place(run.path, membership)
     place = production_places.get(run.director.session_id)
     unit = place.director.unit if place is not None else ""
     director_link = UnderDirector(unit, director.name, _session_address(director))
@@ -1337,102 +1028,8 @@ def _run_place(
     )
 
 
-def _between_turns_reason(director: DirectorRelationship) -> str:
-    match director:
-        case UnderDirector():
-            return "between turns; its unit director resumes it"
-        case _:
-            return "between turns; no unit director is running"
 
 
-def _mesh_records(run: _LiveRun, problems: list[str]) -> dict[str, _MeshWorker]:
-    path = run.path / "mesh_roster.json"
-    if not path.exists():
-        return {}
-    try:
-        stored = _read_object(path)
-    except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as error:
-        _problem(problems, f"Codex roster {path}", error)
-        return {}
-    records: dict[str, _MeshWorker] = {}
-    for name, value in stored.items():
-        if isinstance(value, dict):
-            records[name] = cast("_MeshWorker", cast("object", value))
-    return records
-
-
-def _listed_mesh_worker(record: _MeshWorker) -> bool:
-    return not (record.get("status") == "ended" or record.get("transferring_role")
-                or record.get("role_redirect") or record.get("held_design_id"))
-
-
-def _codex_unit_labels(
-    wanted: set[str], environment: Mapping[str, str], records: list[SessionRecord],
-    places: Mapping[str, _ProductionPlace], problems: list[str],
-) -> dict[str, UnitLabels]:
-    if not wanted:
-        return {}
-    roots = unit_runs.run_roots(environment.get("ROSTER_RUN_ROOT"))
-    matches: dict[Path, dict[str, str]] = {}
-    # Check requested thread IDs before discovering live runs. Claude-only
-    # lookups and unknown IDs need no live-run discovery or account data.
-    for root in roots:
-        try:
-            paths = sorted(root.glob("*/mesh_roster.json"))
-        except OSError as error:
-            _problem(problems, f"Codex rosters in {root}", error)
-            continue
-        for path in paths:
-            run = _LiveRun(path.parent, _NoRunningDirector())
-            workers = {
-                thread: name for name, record in sorted(_mesh_records(run, problems).items())
-                if (thread := _as_string(record.get("thread_id"))) and thread in wanted and _listed_mesh_worker(record)
-            }
-            if workers:
-                matches[path.parent.resolve()] = workers
-    if not matches:
-        return {}
-    names = {record["sessionId"]: record["name"] for record in records}
-    labels: dict[str, UnitLabels] = {}
-    for run in _live_runs(roots, set(names), problems):
-        if run.path not in matches:
-            continue
-        if isinstance(run.director, _DirectorSession) and run.director.session_id in names:
-            place = places.get(run.director.session_id)
-            showrunner: ShowrunnerRelationship = place.showrunner if place is not None else NoShowrunner()
-            director: DirectorRelationship = place.director if place is not None else NoDirector()
-        else:
-            stopped = _stopped_run_place(run.path)
-            showrunner, director = stopped.showrunner, stopped.director
-        for thread, name in matches[run.path].items():
-            labels[thread] = _unit_labels(name, showrunner, director)
-    return labels
-
-
-
-def _run_server_homes(run: _LiveRun) -> dict[int, Path]:
-    """Homes of serving servers, including turns finishing on retired servers."""
-    homes: dict[int, Path] = {}
-    records: list[dict[str, object]] = []
-    try:
-        retired = _read_object(run.path / "mesh_retired.json").get("servers", [])
-        if isinstance(retired, list):
-            for item in cast(list[object], retired):
-                if isinstance(item, dict):
-                    records.append(cast(dict[str, object], item))
-    except (OSError, UnicodeError, ValueError):
-        pass
-    try:
-        records.append(_read_object(run.path / "mesh_server.json"))
-    except (OSError, UnicodeError, ValueError):
-        pass
-    for record in records:
-        port, home = record.get("port"), record.get("codex_home")
-        if isinstance(port, int) and not isinstance(port, bool):
-            _ = homes.pop(port, None)
-            if isinstance(home, str) and home:
-                homes[port] = Path(home)
-    return homes
 
 
 def _codex_home_account(home: Path) -> AccountLabel | AccountUnread:
@@ -1461,56 +1058,38 @@ def _process_account(pid: int, kind: str, *,
     return _codex_home_account(home.home if isinstance(home, account.ProcessCodexHome) else Path.home() / ".codex")
 
 
-def _worker_account(run: _LiveRun, worker: _MeshWorker, homes: dict[int, Path]) -> AccountLabel | AccountUnread:
-    port = worker.get("port")
-    if port is None:
-        try:
-            port = _read_object(run.path / "mesh_server.json").get("port")
-        except (OSError, UnicodeError, ValueError):
-            pass
-    if isinstance(port, int) and not isinstance(port, bool) and port in homes:
-        return _codex_home_account(homes[port])
-    # Idle shutdown removes server metadata; the next turn uses the workers home.
-    try:
-        return _codex_home_account(agent_accounts.workers_home())
-    except ValueError as error:
-        return AccountUnread(str(error))
 
 
-def _worker_status(status: str) -> str:
-    return {
-        "done": "idle",
-        "waiting_capacity": "waiting for capacity",
-        "capacity_exhausted": "out of capacity",
-    }.get(status, status)
 
 
-def _process_cwds(table: Mapping[int, process_table.Process]) -> dict[tuple[str, str], str]:
-    found: dict[tuple[str, str], str] = {}
-    for process in table.values():
-        try:
-            words = shlex.split(process.arguments)
-        except ValueError:
-            words = process.arguments.split()
-        options = dict(zip(words, words[1:]))
-        name = options.get("--name") or options.get("--to")
-        directory = options.get("--session-dir")
-        if process_table.is_codex_agent(process) and name and directory:
-            found[(name, str(Path(directory).resolve()))] = options.get("--cwd", "")
-    return found
 
 
 def _ledger_workers(
-    runs: Iterable[_LiveRun], records: Iterable[SessionRecord], problems: list[str]
+    runs: Iterable[_LiveRun], records: Iterable[SessionRecord], problems: list[str],
+    membership: staff.StaffSnapshot,
 ) -> dict[str, _WorkerPlace]:
     workers: dict[str, _WorkerPlace] = {}
     records_list = list(records)
-    for run in runs:
-        for ledger_id, worker_name in _worker_ledger(run, problems):
+    owner_runs: dict[staff.StaffId, list[str]] = {}
+    scanned: dict[str, list[str]] = {}
+    for run in sorted(runs, key=lambda run: (isinstance(run.director, _NoRunningDirector),
+                                             not (run.path / unit_runs.STATE_FILE).exists())):
+        for member in _worker_ledger(run, problems, membership):
+            owner = membership.parent_of(member)
+            if owner is not None:
+                if owner.id not in owner_runs:
+                    if not owner_runs:
+                        scanned = unit_runs.held_by_session(os.environ.get("ROSTER_RUN_ROOT"), record=membership)
+                    owner_runs[owner.id] = unit_runs.held(owner.current_session, os.environ.get("ROSTER_RUN_ROOT"),
+                                                        record=membership, scanned=scanned)
+                preferred = owner_runs[owner.id]
+                if preferred and run.path.resolve() != Path(preferred[0]).resolve():
+                    continue
             for record in records_list:
                 session_id = record["sessionId"]
-                if session_id == ledger_id or session_id.startswith(ledger_id):
-                    _ = workers.setdefault(session_id, _WorkerPlace(run, worker_name))
+                if session_id == member.current_session:
+                    if session_id not in workers:
+                        workers[session_id] = _WorkerPlace(run, member)
     return workers
 
 
@@ -1518,7 +1097,7 @@ def _claude_entries(
     machine: str, records: list[SessionRecord], details: Mapping[str, _ClaudeDetails],
     runner_ids: Mapping[str, showrunners.Showrunner],
     production_places: Mapping[str, _ProductionPlace], runs: list[_LiveRun],
-    workers: Mapping[str, _WorkerPlace], *,
+    workers: Mapping[str, _WorkerPlace], *, membership: staff.StaffSnapshot,
     home_state: account.LegacyHomeLogin | account.ConfigOnlyHome,
     problems: list[str],
 ) -> dict[str, RosterEntry]:
@@ -1536,7 +1115,7 @@ def _claude_entries(
         assignment: Assignment = NotAWorker()
         if session_id in runner_ids:
             role: Role = "showrunner"
-            showrunner = RunsProduction(runner_ids[session_id]["slug"])
+            showrunner = RunsProduction(runner_ids[session_id]["name"])
         elif session_id in production_places:
             role = "unit director"
             place = production_places[session_id]
@@ -1547,10 +1126,10 @@ def _claude_entries(
         elif session_id in workers:
             role = "worker"
             worker = workers[session_id]
-            assignment = _claude_assignment(worker.run.path, worker.worker_name or record["name"], problems)
+            assignment = claude_assignment(worker.run.path, worker.member, problems)
             run_director = worker.run.director
             if isinstance(run_director, _NoRunningDirector):
-                place = _stopped_run_place(worker.run.path)
+                place = _stopped_run_place(worker.run.path, membership)
                 showrunner, director = place.showrunner, place.director
             director_entry = (
                 records_by_id.get(run_director.session_id)
@@ -1565,7 +1144,7 @@ def _claude_entries(
                     unit = ""
                 director = UnderDirector(
                     unit,
-                    director_entry["name"],
+                    owner.name if (owner := membership.by_current_session(run_director.session_id)) is not None else "",
                     f"session:{run_director.session_id}",
                 )
         else:
@@ -1575,7 +1154,7 @@ def _claude_entries(
             machine=machine,
             kind="claude",
             role=role,
-            name=record["name"],
+            name=member.name if (member := membership.by_current_session(session_id)) is not None else "",
             status=detail.status,
             reach=(
                 Messageable(f"session:{session_id}")
@@ -1587,6 +1166,7 @@ def _claude_entries(
             director=director,
             assignment=assignment,
             session=ClaudeSession(session_id),
+            registry_name=RegistryName(record["name"]) if record["name"] else NoRegistryName(),
             account=_process_account(record["pid"], "claude", home_state=home_state),
         )
     return entries
@@ -1643,16 +1223,17 @@ def _review_workers(
     machine: str, run: _LiveRun, place: _RunPlace,
     table: Mapping[int, process_table.Process], problems: list[str], *,
     home_state: account.LegacyHomeLogin | account.ConfigOnlyHome,
+    names_by_pid: Mapping[int, str],
 ) -> list[RosterEntry]:
     entries: list[RosterEntry] = []
     try:
         # A launch that names its phase writes in that phase's directory.
-        statuses = sorted([*run.path.glob("review_status*"), *run.path.glob("phases/*/review_status*")])
+        statuses = sorted([*run.path.glob("*_status*"), *run.path.glob("phases/*/*_status*")])
     except OSError as error:
         _problem(problems, f"review state in {run.path}", error)
         return entries
     for status_path in statuses:
-        suffix = status_path.name.removeprefix("review_status")
+        worker, _, suffix = status_path.name.rpartition("_status")
         if suffix and not suffix.startswith("_"):
             continue
         lens = suffix.removeprefix("_")
@@ -1663,7 +1244,7 @@ def _review_workers(
             continue
         if status != "reviewing":
             continue
-        pid_path = status_path.parent / f"review_pid{suffix}"
+        pid_path = status_path.parent / f"{worker}_pid{suffix}"
         try:
             launcher_pid = int(pid_path.read_text(encoding="utf-8").strip())
         except (OSError, UnicodeError, ValueError) as error:
@@ -1674,19 +1255,17 @@ def _review_workers(
         process = _reviewer_process(launcher_pid, table)
         if isinstance(process, _ReviewerProcessNotFound):
             continue
-        name = f"{lens} reviewer" if lens else "blind reviewer"
-        slot_role = f"review ({lens})" if lens else "review"
         entries.append(RosterEntry(
             machine=machine,
             kind=process.kind,
             role="worker",
-            name=name,
+            name=names_by_pid.get(process.pid, ""),
             status="running",
             reach=CannotReceiveMessages("blind reviewer"),
             cwd=_reviewer_cwd(process, place.cwd),
             showrunner=place.showrunner,
             director=place.director,
-            assignment=WorkerAssignment(slot_role, str(run.path), "review", lens or "review"),
+            assignment=WorkerAssignment("review", str(run.path), "review", lens or "review"),
             account=_process_account(process.pid, process.kind, home_state=home_state),
         ))
     return entries
@@ -1696,232 +1275,301 @@ def _unit_workers(
     machine: str, runs: list[_LiveRun], claude_entries: Mapping[str, RosterEntry],
     production_places: Mapping[str, _ProductionPlace],
     problems: list[str], *, home_state: account.LegacyHomeLogin | account.ConfigOnlyHome,
+    membership: staff.StaffSnapshot,
+    records: list[SessionRecord],
+    participants: AllRosterSessions | MessageParticipants = ALL_ROSTER_SESSIONS,
 ) -> tuple[list[RosterEntry], set[str]]:
-    try:
-        table = process_table.snapshot()
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        _problem(problems, "process table", error)
-        table = {}
-    process_cwds = _process_cwds(table)
+    table: dict[int, process_table.Process] = {}
+    if isinstance(participants, AllRosterSessions):
+        try:
+            table = process_table.snapshot()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            _problem(problems, "process table", error)
     entries: list[RosterEntry] = []
     worker_threads: set[str] = set()
+    try:
+        parents = session_staff.pane_parents(membership)
+        selected_workers = membership.find(kind="worker")
+        if isinstance(participants, MessageParticipants):
+            selected_workers = [row for row in selected_workers if row.current_session in participants.native_ids]
+            parent_ids = {row.parent.id for row in selected_workers if isinstance(row.parent, staff.ReportsTo)}
+            parents = [parent for parent in parents if parent.id in parent_ids]
+        if parents:
+            from scripts.herdr import worker_panes
+
+            try:
+                observations = (worker_panes.observe_parents(parents, membership,
+                                    selection=worker_panes.SelectedWorkerRows(frozenset(row.id for row in selected_workers)))
+                                if isinstance(participants, MessageParticipants)
+                                else worker_panes.observe_parents(parents, membership))
+            except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+                _problem(problems, "pane workers", error)
+                observations = {parent.id: [
+                    worker_panes.UncertainWorker(row, str(error)) for row in selected_workers
+                    if row.parent == staff.ReportsTo(parent.id)
+                ] for parent in parents}
+            scanned = worker_panes.parent_run_index(membership)
+            for parent in parents:
+                run = worker_panes.worker_run(parent, record=membership, scanned=scanned)
+                for state in observations[parent.id]:
+                    row = state.row
+                    backend = membership.backends.get(row.id)
+                    director, showrunner = staff_relationships(
+                        membership, row, {key: item.name for key, item in claude_entries.items()},
+                        {key: item.showrunner for key, item in claude_entries.items()})
+                    worker_threads.add(row.current_session)
+                    existing = claude_entries.get(row.current_session)
+                    if (isinstance(state, worker_panes.OpenWorker)
+                            and not isinstance(backend, staff.CodexBackend) and existing is not None):
+                        paths = worker_panes.enrolled_worker_owner(parent)
+                        cwd = str(paths.main) if isinstance(paths, EnrolledPaths) else existing.cwd
+                        entries.append(replace(existing, role="worker", director=director, showrunner=showrunner, cwd=cwd))
+                        continue
+                    closure = WorkerClosure.UNCONFIRMED
+                    if isinstance(state, worker_panes.OpenWorker):
+                        status = f"{state.status}; pane {state.pane}"
+                        reach: MessageReach = Messageable(f"worker:{parent.name}/{row.name}")
+                    elif isinstance(state, worker_panes.ClosedWorker):
+                        closure = WorkerClosure.CONFIRMED
+                        status = "closed"
+                        reach = CannotReceiveMessages(status)
+                    else:
+                        status = (f"stopped; pane {state.pane}" if isinstance(state, worker_panes.StoppedWorker) else
+                                  f"unknown; pane {state.pane}: {state.reason}" if isinstance(state, worker_panes.ProcessUnknownWorker) else
+                                  f"incomplete: {state.reason}")
+                        reach = CannotReceiveMessages(status)
+                    assignment = (WorkerAssignment(row.role.value if isinstance(row.role, staff.KnownWorkerRole) else "no role",
+                                                   str(run), AssignmentUnrecorded())
+                                  if isinstance(state, worker_panes.ClosedWorker)
+                                  else _worker_assignment(run, _worker_slot(run, row.name, {"staff_id": row.id}, problems),
+                                                          {"staff_id": row.id}, membership))
+                    entries.append(RosterEntry(
+                        machine=machine, kind="codex" if isinstance(backend, staff.CodexBackend) else "claude",
+                        role="worker", name=row.name, status=status, reach=reach,
+                        worker_closure=closure,
+                        cwd=str(worker_panes.worker_directory(membership, row.id)),
+                        showrunner=showrunner, director=director,
+                        assignment=assignment,
+                        thread=CodexThread(row.current_session) if isinstance(backend, staff.CodexBackend) else NoCodexThread(),
+                        session=ClaudeSession(row.current_session) if isinstance(backend, staff.ClaudeBackend) else NoClaudeSession(),
+                        account=_codex_home_account(backend.codex_home) if isinstance(backend, staff.CodexBackend)
+                        else AccountUnread("worker account not read")))
+    except (OSError, ValueError, herdr_types.HerdrFailure, ProductionDocumentRefused, ProductionPathsError) as error:
+        _problem(problems, "pane workers", error)
+    # Blind review rows have no native address and cannot identify either participant.
+    if isinstance(participants, MessageParticipants):
+        return entries, worker_threads
+    names_by_pid = {record["pid"]: member.name for record in records
+                    if (member := membership.by_current_session(record["sessionId"])) is not None}
     for run in runs:
-        server_homes = _run_server_homes(run)
-        place = _run_place(run, claude_entries, production_places)
-        for name, record in sorted(_mesh_records(run, problems).items()):
-            status = _as_string(record.get("status"))
-            if not _listed_mesh_worker(record):
-                continue
-            thread_id = _as_string(record.get("thread_id"))
-            if thread_id:
-                worker_threads.add(thread_id)
-            run_path = str(run.path.resolve())
-            cwd = (
-                _as_string(record.get("cwd"))
-                or process_cwds.get((name, run_path), "")
-                or place.cwd
-            )
-            entries.append(RosterEntry(
-                machine=machine,
-                kind="codex",
-                role="worker",
-                name=name,
-                status=_worker_status(status),
-                reach=(
-                    Messageable(f"worker:{run.path.name}/{name}")
-                    if status in MESSAGEABLE_WORKER_STATUSES
-                    else CannotReceiveMessages(_between_turns_reason(place.director))
-                ),
-                cwd=cwd,
-                showrunner=place.showrunner,
-                director=place.director,
-                assignment=_worker_assignment(Path(run_path), _worker_slot(run.path, name, record, problems), record),
-                thread=CodexThread(thread_id) if thread_id else NoCodexThread(),
-                account=_worker_account(run, record, server_homes),
-            ))
-        entries.extend(_review_workers(machine, run, place, table, problems, home_state=home_state))
+        try:
+            place = _run_place(run, claude_entries, production_places, membership)
+        except staff.StaffUnreadable as error:
+            _problem(problems, str(run.path), error)
+            continue
+        entries.extend(_review_workers(machine, run, place, table, problems,
+                                       home_state=home_state, names_by_pid=names_by_pid))
     return entries, worker_threads
 
 
-def _pool_workers(
-    machine: str, claude_entries: Mapping[str, RosterEntry],
-    production_places: Mapping[str, _ProductionPlace], problems: list[str], known_threads: set[str],
-) -> tuple[list[RosterEntry], set[str]]:
-    """Discover pool reviewers even when their mesh is outside the unit runs."""
-    entries: list[RosterEntry] = []
-    threads: set[str] = set()
-    directors = {
-        (place.showrunner.production, place.director.unit):
-            UnderDirector(place.director.unit, director.name, _session_address(director))
-        for session_id, place in production_places.items()
-        if (director := claude_entries.get(session_id)) is not None
-    }
-    root = _pool_root()
-    for path in sorted(root.glob("*/pool.json")):
-        try:
-            reviewers = _pool_reviewers(path)
-            meshes = sorted((path.parent / "mesh").glob("*/mesh_roster.json"))
-        except (OSError, UnicodeError, ValueError) as error:
-            _problem(problems, f"review pool {path}", error)
-            continue
-        for mesh in meshes:
-            run = _LiveRun(mesh.parent, _NoRunningDirector())
-            homes = _run_server_homes(run)
-            for name, record in sorted(_mesh_records(run, problems).items()):
-                reviewer = reviewers.get(name)
-                status = _as_string(record.get("status"))
-                thread = _as_string(record.get("thread_id"))
-                if (reviewer is None or status == "ended" or record.get("transferring_role")
-                        or record.get("role_redirect") or not thread or thread in known_threads or thread in threads):
-                    continue
-                threads.add(thread)
-                assignment = _worker_assignment(run.path, name, {**record, "role": "review"})
-                director = reviewer.director
-                if isinstance(director, UnderDirector):
-                    director = directors.get((path.parent.name, director.unit), director)
-                entries.append(RosterEntry(
-                    machine=machine, kind="codex", role="worker", name=name,
-                    status=_worker_status(status),
-                    reach=(Messageable(f"worker:review-pool/{path.parent.name}/{run.path.name}/{name}")
-                           if status in MESSAGEABLE_WORKER_STATUSES else
-                           CannotReceiveMessages(_between_turns_reason(director))),
-                    cwd=_as_string(record.get("cwd")),
-                    showrunner=ProductionWithoutRunningShowrunner(path.parent.name),
-                    director=director,
-                    assignment=WorkerAssignment(assignment.slot_role, assignment.session_dir, "review",
-                                                name, reviewer.reviewer_type),
-                    thread=CodexThread(thread), account=_worker_account(run, record, homes)))
-    return entries, threads
+def _durable_roles(machine: str, claude: Mapping[str, RosterEntry], warnings: list[str], *,
+                   membership: staff.StaffSnapshot) -> tuple[list[RosterEntry], set[str]]:
+    from scripts.astra import design_roles
 
-
-def _durable_roles(machine: str, claude: Mapping[str, RosterEntry], problems: list[str]) -> tuple[list[RosterEntry], set[str]]:
     entries: list[RosterEntry] = []
     threads: set[str] = set()
     for path in sorted(design_roles.state_root().glob('*/design.json')):
         try:
-            design = design_roles.read_design(path.parent.name)
-            reach = design_roles.resolve_holder(design.holder)
-            session = claude.get(reach.session_id) if isinstance(reach, design_roles.HolderReach) else None
-            showrunner, director = _held_location(design.holder)
-            if isinstance(design.holder, design_roles.UnitHolder):
-                director = UnderDirector(design.holder.unit_name, session.name if session else design.holder.unit_name,
-                                         f'session:{reach.session_id}' if isinstance(reach, design_roles.HolderReach) else '')
-                if session:
-                    showrunner = session.showrunner
-            elif session:
-                showrunner = UnderShowrunner(design.holder.production_slug, session.name,
-                                              f'session:{reach.session_id}' if isinstance(reach, design_roles.HolderReach) else '')
-            mesh = design_roles.mesh_directory(design.placement.design_id)
-            roster = _read_object(mesh / 'mesh_roster.json') if (mesh / 'mesh_roster.json').exists() else {}
+            with staff.supplied_snapshot(membership):
+                design = design_roles.read_design(path.parent.name)
             for instance in design.roles:
                 if isinstance(instance.lifecycle, (design_roles.RoleNotOpened, design_roles.RoleEnded)):
                     continue
-                thread = instance.lifecycle.thread_id
+                member = membership.by_id(instance.lifecycle.staff_id)
+                if member is None and isinstance(instance.lifecycle, design_roles.RoleWorkerPublished):
+                    continue
+                parent = design_roles.worker_parent(design, instance.role, membership)
+                showrunner, director = _held_location(parent, membership, claude)
+                evidence = session_staff.worker_backend(membership, member.id) if member is not None else session_staff.WorkerBackendUnavailable("worker is absent")
+                thread = (member.current_session if member is not None and isinstance(evidence, session_staff.RecordedWorker)
+                          and isinstance(evidence.backend, staff.CodexBackend) else "")
+                if not thread:
+                    print(f"anomaly: {design_roles.instance_name(instance, membership)}: held role has no Codex backend", file=sys.stderr)
+                    continue
                 if thread in threads:
                     continue
-                raw_entry = roster.get(instance.name, {})
-                if not isinstance(raw_entry, dict):
-                    raise ValueError('durable roster entry is not an object')
-                entry = cast(dict[str, object], raw_entry)
-                if (entry.get('transferring_role') or entry.get('role_redirect')
-                        or design_roles.transfer_route(thread, design.placement.design_id)):
-                    continue
                 threads.add(thread)
-                status = _as_string(entry.get('status')) or type(instance.lifecycle).__name__
+                status = type(instance.lifecycle).__name__
                 entries.append(RosterEntry(machine=machine, kind='codex',
                     role='astra-designer' if instance.role == 'designer' else 'astra-reviewer',
-                    name=instance.name, status=status, reach=CannotReceiveMessages(
-                        'held role; its holder adds pending messages to an authorized assignment'),
-                    cwd=design.repository, showrunner=showrunner, director=director,
-                    assignment=HeldDesignRole(instance.role, str(mesh)), thread=CodexThread(thread),
+                    name=design_roles.instance_name(instance, membership), status=status, reach=CannotReceiveMessages(
+                        'held role; add pending messages through design_roles.py'),
+                    cwd=design_roles.design_repository(design, membership), showrunner=showrunner, director=director,
+                    assignment=HeldDesignRole(instance.role, str(path.parent)), thread=CodexThread(thread),
                     account=AccountUnread('serving home not read')))
         except (OSError, ValueError, TypeError) as error:
-            _problem(problems, 'durable role ' + str(path), error)
+            _problem(warnings, 'durable role ' + str(path), error)
     return entries, threads
 
 
-def _herdr_codex_panes(machine: str) -> Roster:
-    """Interactive Codex panes have no messaging address; preserve partial reads."""
+def _herdr_codex_panes(machine: str, productions: Iterable[str] = (), *,
+                       worker_threads: Iterable[str] = (), membership: staff.StaffSnapshot | None = None,
+                       participants: AllRosterSessions | MessageParticipants = ALL_ROSTER_SESSIONS) -> Roster:
+    """Use the proved foreground Codex process for pane roster entries."""
+    from scripts.herdr import herdr
+
+    membership = staff.initial_snapshot() if membership is None else membership
     entries: list[RosterEntry] = []
     problems: list[str] = []
     try:
         sessions = herdr.live_sessions()
-    except herdr.HerdrMissing:
-        # A machine without herdr has no herdr panes to list.
+    except herdr_types.HerdrMissing as error:
+        for production in productions:
+            _problem(problems, f"unit hosts for {production} were not read", error)
         return Roster(entries, problems)
-    except herdr.HerdrFailure as error:
+    except herdr_types.HerdrFailure as error:
         _problem(problems, "herdr sessions", error)
+        for production in productions:
+            _problem(problems, f"unit hosts for {production} were not read", error)
         return Roster(entries, problems)
-    processes = herdr.herdr_processes()
-    cwds = {process.place: process.cwd for process in processes}
-    codex_processes = {process.place: process for process in processes if process.command == "codex"}
+    from scripts.herdr import worker_panes
+
+    worker_ids = frozenset(worker_threads)
     for session in sessions:
         name = session["name"]
+        client = herdr.Herdr(name)
         try:
-            agents = herdr.Herdr(name).agents()
-        except herdr.HerdrFailure as error:
+            agents = worker_panes.agent_inventory(client)
+        except herdr_types.HerdrFailure as error:
             _problem(problems, f"herdr session {name}", error)
             continue
         for agent in agents:
             if agent.get("agent") != "codex":
                 continue
             pane = agent["pane_id"]
-            process = codex_processes.get(herdr.HerdrPlace(name, pane))
+            thread: CodexThread | NoCodexThread = NoCodexThread()
+            attribution: AccountLabel | AccountUnread = AccountUnread("foreground Codex owner is unknown")
+            status, cwd = "unknown", ""
+            try:
+                info = herdr.json_object(client.result("pane", "process-info", "--pane", pane).get("process_info"),
+                                         "roster pane process info")
+                owner = herdr.foreground_pane_owner(info)
+                if isinstance(owner, herdr.ProvedCodexForeground):
+                    status = str(agent["agent_status"])
+                    cwd = owner.cwd if isinstance(owner.cwd, str) else ""
+                    report = agent["agent_session"]
+                    try:
+                        row = ({"pane_id": pane, "session_id": report.session_id}
+                               if isinstance(report, herdr.ReportedAgentSession) else client.pane_row(pane))
+                        native = herdr.read_foreground_pane_owner(owner, {} if isinstance(row, herdr.NoPane) else row)
+                    except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+                        attribution = _process_account(owner.pid, "codex")
+                    else:
+                        thread = CodexThread(native.current_identity)
+                        home = native.environment.get("CODEX_HOME")
+                        attribution = _codex_home_account(Path(home) if home is not None else Path.home() / ".codex")
+            except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+                pass
+            if isinstance(thread, CodexThread):
+                if thread.thread_id in worker_ids:
+                    continue
+                if isinstance(participants, MessageParticipants) and thread.thread_id not in participants.native_ids:
+                    continue
+            elif isinstance(participants, MessageParticipants):
+                continue
             entries.append(RosterEntry(
                 machine=machine, kind="codex", role="freestanding",
-                name=f"herdr {name}:{pane}", status=agent["agent_status"],
-                reach=CannotReceiveMessages("interactive Codex in a herdr pane"),
-                cwd=cwds.get(herdr.HerdrPlace(name, pane), ""),
+                name=(member.name if isinstance(thread, CodexThread)
+                      and (member := membership.by_current_session(thread.thread_id)) is not None else ""),
+                status=status,
+                reach=(Messageable(f"codex:{thread.thread_id}") if isinstance(thread, CodexThread)
+                       else CannotReceiveMessages("interactive Codex in a herdr pane")),
+                thread=thread, pane=HerdrPlace(name, pane), cwd=cwd,
                 showrunner=NoShowrunner(), director=NoDirector(), assignment=NotAWorker(),
-                account=_process_account(process.pid, "codex") if process else AccountUnread("pane process not found"),
+                account=attribution,
             ))
     return Roster(entries, problems)
 
 
 def machine_name() -> str:
-    return socket.gethostname().split(".", 1)[0]
+    return remote.this_machine()
 
 
-def _local_roster(environment: Mapping[str, str]) -> Roster:
+def _local_roster(environment: Mapping[str, str], *, membership: staff.StaffSnapshot,
+                  registry: RegistryRead,
+                  participants: AllRosterSessions | MessageParticipants = ALL_ROSTER_SESSIONS) -> Roster:
+    from scripts.herdr import herdr
+
+    with herdr.observation_snapshot(), herdr.pane_snapshot():
+        return _read_local_roster(environment, membership=membership, registry=registry, participants=participants)
+
+
+def _read_local_roster(environment: Mapping[str, str], *, membership: staff.StaffSnapshot,
+                       registry: RegistryRead,
+                       participants: AllRosterSessions | MessageParticipants = ALL_ROSTER_SESSIONS) -> Roster:
     home_state = account.home_account_state()
     problems: list[str] = []
+    warnings: list[str] = []
     machine = machine_name()
-    records = _newest_sessions()
-    details = _raw_session_details(records, problems)
-    registered = _registered_showrunners(environment, problems)
-    runner_ids = _showrunner_ids(records, registered)
-    roots = unit_runs.run_roots(environment.get("ROSTER_RUN_ROOT"))
-    runs = _live_runs(roots, {record["sessionId"] for record in records}, problems)
-    workers = _ledger_workers(runs, records, problems)
-    production_places = _production_places(
-        records, details, registered, runner_ids, set(workers), problems
+    directory = sessions.sessions_dir()
+    for path in registry.unreadable:
+        if path == directory:
+            _problem(problems, "Claude session records", f"cannot list {path}")
+        else:
+            problems.append(UnreadableSessionRecordProblem(f"Claude session records: cannot read {path}"))
+    newest: dict[str, SessionRecord] = {}
+    for record in sessions.running_records(registry):
+        _ = newest.setdefault(record["sessionId"], record)
+    records = list(newest.values())
+    details = _session_details(records)
+    resolver = session_staff.RowResolver(membership)
+    diagnostics = _StaffDiagnostics(problems)
+    registered = _registered_showrunners(
+        diagnostics, membership=membership, resolver=resolver,
+        known_sessions={record["sessionId"]: record for record in records},
     )
+    runner_ids = _showrunner_ids(records, registered, membership=membership)
+    roots = unit_runs.run_roots(environment.get("ROSTER_RUN_ROOT"))
+    runs = _live_runs(roots, {record["sessionId"] for record in records}, problems, record=membership)
+    ledger_records = ([record for record in records if record["sessionId"] in participants.native_ids]
+                      if isinstance(participants, MessageParticipants) else records)
+    ledger_workers = {row.current_session for row in membership.find(kind="worker")}
+    workers = (_ledger_workers(runs, ledger_records, problems, membership)
+               if isinstance(participants, AllRosterSessions)
+               or any(record["sessionId"] in ledger_workers for record in ledger_records) else {})
+    production_places: dict[str, _ProductionPlace] = {}
+    try:
+        production_places = _production_places(
+            records, set(workers), diagnostics, record=membership, resolver=resolver
+        )
+    except staff.StaffUnreadable as error:
+        _problem(problems, "staff membership", error)
+    warnings.extend(diagnostics.warnings)
     claude = _claude_entries(
         machine, records, details, runner_ids, production_places, runs, workers,
-        home_state=home_state, problems=problems,
+        home_state=home_state, problems=problems, membership=membership,
     )
     unit_workers, worker_threads = _unit_workers(
-        machine, runs, claude, production_places, problems, home_state=home_state
+        machine, runs, claude, production_places, problems,
+        home_state=home_state, membership=membership, records=records, participants=participants
     )
-    pool_workers, pool_threads = _pool_workers(machine, claude, production_places, problems, worker_threads)
-    unit_workers.extend(pool_workers)
-    worker_threads.update(pool_threads)
-    durable_roles, durable_threads = _durable_roles(machine, claude, problems)
+    durable_roles, durable_threads = _durable_roles(machine, claude, warnings, membership=membership)
+    unit_workers = [entry for entry in unit_workers
+                    if not isinstance(entry.thread, CodexThread) or entry.thread.thread_id not in durable_threads]
     unit_workers.extend(durable_roles)
     worker_threads.update(durable_threads)
-    daemon_socket = codex_daemon.daemon_socket(environment)
-    daemon = codex_daemon.loaded_sessions(daemon_socket)
-    daemon_home = daemon_socket.parent.parent
     codex_sessions: list[RosterEntry] = []
-    if isinstance(daemon, codex_daemon.DaemonUnreadable):
-        _problem(problems, "Codex daemon", daemon.reason)
-    else:
-        codex_sessions = [
+    for result in codex_daemon.read_daemons(environment):
+        owner, daemon = result.owner, result.sessions
+        if isinstance(daemon, codex_daemon.DaemonUnreadable):
+            _problem(problems, f"Codex daemon {agent_accounts.codex_home_display(owner.home)}", daemon.reason)
+            continue
+        codex_sessions.extend(
             RosterEntry(
                 machine=machine,
                 kind="codex",
                 role="freestanding",
-                name=session.name,
+                name=member.name if (member := membership.by_current_session(session.thread_id)) is not None else "",
                 status=session.status,
                 reach=Messageable(f"codex:{session.thread_id}"),
                 cwd=session.cwd,
@@ -1929,15 +1577,22 @@ def _local_roster(environment: Mapping[str, str]) -> Roster:
                 director=NoDirector(),
                 assignment=NotAWorker(),
                 thread=CodexThread(session.thread_id),
-                account=_codex_home_account(daemon_home),
+                account=_codex_home_account(owner.home),
+                daemon=owner,
             )
             for session in daemon
             if session.thread_id not in worker_threads
-        ]
-    interactive = _herdr_codex_panes(machine)
+            and (isinstance(participants, AllRosterSessions) or session.thread_id in participants.native_ids)
+        )
+    interactive = _herdr_codex_panes(machine, (runner["name"] for runner in registered),
+                                    worker_threads=worker_threads, membership=membership, participants=participants)
     problems.extend(interactive.problems)
-    entries = [*claude.values(), *unit_workers, *codex_sessions, *interactive.entries]
-    return Roster(entries, problems)
+    excluded = diagnostics.excluded_sessions
+    claude = {key: entry for key, entry in claude.items() if key not in worker_threads}
+    entries = [entry for entry in [*claude.values(), *unit_workers, *codex_sessions, *interactive.entries]
+               if not (isinstance(entry.session, ClaudeSession) and entry.session.session_id in excluded
+                       or isinstance(entry.thread, CodexThread) and entry.thread.thread_id in excluded)]
+    return Roster(entries, problems, warnings, tuple(diagnostics.anomalies.values()))
 
 
 @dataclass(frozen=True)
@@ -1946,16 +1601,52 @@ class PeerNotReached:
     reason: str
 
 
-def peer_snapshot(environment: Mapping[str, str]) -> Roster | PeerNotReached:
+@dataclass(frozen=True)
+class PeerAuthority:
+    """The caller's staff snapshot and role map for one peer read."""
+
+    membership: staff.StaffSnapshot
+    accounts: role_map.RoleMap
+    documents: session_staff.ProductionDocumentFacts | session_staff.ReadProductionDocuments = session_staff.READ_PRODUCTION_DOCUMENTS
+
+    def encode(self) -> str:
+        document = {"staff": cast(object, json.loads(self.membership.encode())),
+                    "role_map": cast(object, json.loads(role_map.encode_role_map(self.accounts)))}
+        if isinstance(self.documents, session_staff.ProductionDocumentFacts):
+            document["production_documents"] = self.documents.to_json()
+        return json.dumps(document)
+
+    @classmethod
+    def decode(cls, text: str) -> PeerAuthority:
+        document = cast(object, json.loads(text))
+        if not isinstance(document, dict):
+            raise ValueError("peer authority must be an object")
+        fields = cast(dict[str, object], document)
+        return cls(staff.StaffSnapshot.decode(json.dumps(fields["staff"])),
+                   role_map.decode_role_map(json.dumps(fields["role_map"])),
+                   session_staff.ProductionDocumentFacts.from_json(fields["production_documents"])
+                   if "production_documents" in fields else session_staff.READ_PRODUCTION_DOCUMENTS)
+
+
+@dataclass(frozen=True)
+class ReadPeerAuthority:
+    """The peer reads staff and accounts from their authorities."""
+
+
+READ_PEER_AUTHORITY = ReadPeerAuthority()
+
+
+def peer_snapshot(environment: Mapping[str, str],
+                  authority: PeerAuthority | ReadPeerAuthority = READ_PEER_AUTHORITY) -> Roster | PeerNotReached:
     """Read only the peer, decoding states immediately at the ssh boundary."""
     host = remote.other_machine()
-    command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host,
-               '\"$HOME/.claude/scripts/lib/py\" \"$HOME/.claude/scripts/message/roster.py\" --here --snapshot']
+    command = ["ssh", "-o", "BatchMode=yes", host,
+               '\"$HOME/.claude/scripts/lib/py\" \"$HOME/.claude/scripts/message/roster.py\" --here --snapshot --gzip']
     try:
-        # ssh forwards its input to the peer. It gets none, so it never waits on the caller's
-        # input or takes text the caller was meant to read.
+        # Send only the supplied document. Never consume the caller's stdin.
         done = subprocess.run(command, capture_output=True, text=True, timeout=20, check=False,
-                              stdin=subprocess.DEVNULL,
+                              input=ssh_text.pack(authority.encode()) if isinstance(authority, PeerAuthority) else None,
+                              stdin=None if isinstance(authority, PeerAuthority) else subprocess.DEVNULL,
                               env={key: value for key, value in environment.items()
                                    if key not in {"CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"}})
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -1963,32 +1654,61 @@ def peer_snapshot(environment: Mapping[str, str]) -> Roster | PeerNotReached:
         lines = why.splitlines()
         return PeerNotReached(host, lines[0] if lines else type(error).__name__)
     try:
-        result = RosterSnapshot.decode(done.stdout).result
+        result = RosterSnapshot.decode_peer(ssh_text.unpack(done.stdout)).result
     except (ValueError, TypeError):
         detail = (done.stderr or "invalid roster snapshot").strip().splitlines()
         return PeerNotReached(host, detail[0] if detail else "invalid roster snapshot")
-    return Roster(result.entries, [f"{host}: {problem}" for problem in result.problems])
+    problems = [UnreadableSessionRecordProblem(f"{host}: {problem}")
+                if isinstance(problem, UnreadableSessionRecordProblem) else f"{host}: {problem}"
+                for problem in result.problems]
+    return Roster(result.entries, problems, [f"{host}: {warning}" for warning in result.warnings])
 
 
+def peer_authority(membership: staff.StaffSnapshot) -> PeerAuthority | ReadPeerAuthority:
+    """Supply this machine's staff document, so the peer does not read its own staff."""
+    try:
+        return PeerAuthority(membership, role_map.read_role_map(),
+                             session_staff.RowResolver(membership).production_document_facts())
+    except role_map.RoleMapUnavailable:
+        return READ_PEER_AUTHORITY
 
-def peer_roster(environment: Mapping[str, str]) -> Roster:
-    result = peer_snapshot(environment)
+
+def peer_roster(environment: Mapping[str, str],
+                authority: PeerAuthority | ReadPeerAuthority = READ_PEER_AUTHORITY) -> Roster:
+    result = peer_snapshot(environment, authority)
     if isinstance(result, PeerNotReached):
         return Roster([], [f"{result.host}: not reached: {result.reason}"])
     return result
 
 
 @role_map_command
-def roster(environment: Mapping[str, str], scope: RosterScope) -> Roster:
+def roster(environment: Mapping[str, str], scope: RosterScope, *,
+           membership: staff.StaffSnapshot | None = None, registry: RegistryRead | None = None,
+           participants: AllRosterSessions | MessageParticipants = ALL_ROSTER_SESSIONS) -> Roster:
+    problems: list[str] = []
+    try:
+        membership = staff.initial_snapshot() if membership is None else membership
+    except staff.StaffUnreadable as error:
+        _problem(problems, "staff membership", error)
+        other = peer_roster(environment) if isinstance(scope, AllMachines) else Roster([], [])
+        return Roster(other.entries, [*problems, *other.problems], other.warnings, other.row_anomalies)
+    registry = sessions.read_registry() if registry is None else registry
     match scope:
         case ThisMachine():
-            return _local_roster(environment)
+            local = _local_roster(environment, membership=membership, registry=registry, participants=participants)
+            local.problems[:0] = problems
+            return local
         case AllMachines():
+            authority = peer_authority(membership)
             with ThreadPoolExecutor(max_workers=2) as pool:
-                peer = pool.submit(peer_roster, environment)
-                local = _local_roster(environment)
+                peer = pool.submit(peer_roster, environment, authority)
+                with session_staff.supplied_production_facts(
+                        authority.documents if isinstance(authority, PeerAuthority) else session_staff.READ_PRODUCTION_DOCUMENTS):
+                    local = _local_roster(environment, membership=membership, registry=registry, participants=participants)
+                local.problems[:0] = problems
                 other = peer.result()
-            return Roster([*local.entries, *other.entries], [*local.problems, *other.problems])
+            return Roster([*local.entries, *other.entries], [*local.problems, *other.problems],
+                          [*local.warnings, *other.warnings], (*local.row_anomalies, *other.row_anomalies))
 
 
 def _home_shortened(path: str) -> str:
@@ -2006,7 +1726,8 @@ def _entry_line(entry: RosterEntry, *, you: bool, context: bool) -> str:
         name += " (you)"
     if context:
         name += " (context)"
-    details = [entry.kind, entry.status]
+    status = "background" if entry.kind == "claude" and entry.status == "shell" else entry.status
+    details = [entry.kind, status]
     if isinstance(shown.job, JobUnassigned):
         details.append(shown.job.reason)
     unit = _unit(entry)
@@ -2141,27 +1862,49 @@ def _print_text(
 
 
 def main(argv: list[str]) -> int:
+    import argparse
+
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--json", action="store_true", dest="as_json")
     _ = parser.add_argument("--kind", choices=("claude", "codex"))
     _ = parser.add_argument("--here", action="store_true", help="read this machine only")
+    _ = parser.add_argument("--all", action="store_true", help="include closed workers; hide them by default")
     _ = parser.add_argument("--snapshot", action="store_true", help=argparse.SUPPRESS)
+    _ = parser.add_argument("--gzip", action="store_true", help=argparse.SUPPRESS)
     arguments = parser.parse_args(argv)
-    result = roster(os.environ, ThisMachine() if getattr(arguments, "here", False) is True else AllMachines())
+    packed = getattr(arguments, "gzip", False) is True
+    input_problems: list[str] = []
+    with ExitStack() as reads:
+        if getattr(arguments, "snapshot", False) is True and not sys.stdin.isatty():
+            try:
+                document = sys.stdin.read()
+                if document.strip():
+                    authority = PeerAuthority.decode(ssh_text.unpack(document) if packed else document)
+                    _ = reads.enter_context(staff.supplied_snapshot(authority.membership))
+                    _ = reads.enter_context(role_map.supplied_role_map(authority.accounts))
+                    _ = reads.enter_context(session_staff.supplied_production_facts(authority.documents))
+            except (OSError, ValueError, TypeError, KeyError, staff.StaffUnreadable) as error:
+                _problem(input_problems, "peer authority stdin", error)
+        result = roster(os.environ, ThisMachine() if getattr(arguments, "here", False) is True else AllMachines())
+    result.problems[:0] = input_problems
     if getattr(arguments, "snapshot", False) is True:
-        print(RosterSnapshot(result).encode())
+        reply = RosterSnapshot(result).encode()
+        print(ssh_text.pack(reply) if packed else reply)
         return 1 if result.problems else 0
     raw_kind = getattr(arguments, "kind", None)
     kind = raw_kind if raw_kind in ("claude", "codex") else None
-    entries, contexts = _chosen_entries(result.entries, kind)
+    visible = (result.entries if getattr(arguments, "all", False) is True else
+               [entry for entry in result.entries if not (entry.role == "worker" and entry.status == "closed")])
+    entries, contexts = _chosen_entries(visible, kind)
     if getattr(arguments, "as_json", False) is True:
         print(json.dumps({
             "entries": [_serialized_entry(entry) for entry in entries],
             "problems": result.problems,
+            **({"warnings": result.warnings} if result.warnings else {}),
         }))
     else:
         _print_text(entries, contexts, sender_identity(os.environ))
-    for problem in result.problems:
+    for problem in result.diagnostics:
         print(f"could not read: {problem}", file=sys.stderr)
     return 1 if result.problems else 0
 

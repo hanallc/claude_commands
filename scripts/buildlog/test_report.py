@@ -1,39 +1,57 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
 """Tests for report.py: a section per kind split by caller, then one summary row per kind."""
 
 from __future__ import annotations
 
 import json
+import math
 import os
-import resource
-import sqlite3
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
-from contextlib import closing
-from dataclasses import FrozenInstanceError, dataclass
-from datetime import UTC, datetime, timedelta
+import zoneinfo
+from importlib import resources
+from contextlib import closing, redirect_stderr, redirect_stdout
+from dataclasses import FrozenInstanceError
+from datetime import UTC, date, datetime, timedelta
+from io import StringIO
 from pathlib import Path
-from typing import TypedDict, cast, override
+from typing import ClassVar, cast, override
 from unittest import mock
+from zipfile import ZipFile, Path as ZipPath
 
-import disk
-import ci
-import index
-import mac_outcome
-import report
-import holds
-from user_zone import user_zone
-import rust_release
-import sync
-from record import TARGET_DIR_UNSET
-from test_holds import timed_hold_events, write_holder, write_mac_block
-from test_index import COORDINATION_VARIABLES, STAMP, Record, call, ci_job, ci_run, encode, local_day, point_root_at, sample, step
-from test_record_rerun import refresh_machine_health
+from scripts.aws_target.ledger_test_support import account_fixture_path, install_cost_settings
+from scripts.buildlog.mac_natedev_test_support import mac_natedev_environment
+from scripts.buildlog.cli_probe_test_support import measure_cli_work
+
+from scripts.buildlog import cli, disk, ci
+from scripts.buildlog import index
+from scripts.buildlog import mac_outcome
+from scripts.buildlog import moments, report, holds, health
+from scripts.buildlog.cgroup_test_support import GIB, slice_reading
+from scripts.lib import conf
+from scripts.lib.user_zone import user_zone
+from scripts.buildlog import rust_release, sync
+from scripts.buildlog import store
+from scripts.buildlog.record import TARGET_DIR_UNSET
+from scripts.buildlog.test_holds import timed_hold_events, write_holder, write_mac_block
+from scripts.buildlog.test_index import COORDINATION_VARIABLES, STAMP, Record, call, ci_job, ci_run, encode, local_day, point_root_at, sample, step
+from scripts.buildlog.test_record_rerun import refresh_machine_health
+from scripts.buildlog.test_memory_window import isolated_journal, configured_host_cli, configured_local_host
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 
 HISTORY_STAMP = "2026-09-30T12:00:00Z"
+
+
+def write_edited_crate_maximum(folder: Path, maximum: int) -> None:
+    _ = write_config_fixture(folder / "buildlog.conf", f"report.max_edited_crates={maximum}\n")
+
+
+def table_cells(heading: str, rows: list[str]) -> list[dict[str, str]]:
+    headers = [cell.strip() for cell in heading.strip("|").split("|")]
+    return [dict(zip(headers, [cell.strip() for cell in line.strip("|").split("|")], strict=True))
+            for line in rows]
 
 
 def cargo_build(record_id: str, **fields: object) -> Record:
@@ -47,74 +65,6 @@ def cargo_build(record_id: str, **fields: object) -> Record:
     })
 
 
-class CliWork(TypedDict):
-    cpu_seconds: float
-    statements: int
-    step_reads: int
-    instructions: int
-    index_updates: int
-    launch_collections: int
-
-
-@dataclass(frozen=True)
-class MeasuredCliRun:
-    result: subprocess.CompletedProcess[str]
-    work: CliWork
-
-
-def probe_cli() -> None:
-    """Instrument the real CLI entry point, including its preparation work."""
-    import cli
-    import launches
-
-    statements: list[str] = []
-    instruction_batches = 0
-    instruction_limit = int(os.environ["BUILDLOG_TEST_INSTRUCTION_LIMIT"])
-    read_only = index.read_only
-
-    def count_instructions() -> int:
-        nonlocal instruction_batches
-        instruction_batches += 1
-        # Stop pathological plans by work count rather than waiting for a timeout.
-        return int(instruction_batches * 1000 > instruction_limit)
-
-    def traced_read_only() -> sqlite3.Connection:
-        connection = read_only()
-        connection.set_trace_callback(statements.append)
-        connection.set_progress_handler(count_instructions, 1000)
-        return connection
-
-    before = resource.getrusage(resource.RUSAGE_CHILDREN)
-    began = time.process_time()
-    with mock.patch.object(index, "read_only", traced_read_only), mock.patch.object(index, "update", wraps=index.update) as updating, mock.patch.object(launches, "collect", wraps=launches.collect) as collecting:
-        status = cli.main(sys.argv[1:])
-    after = resource.getrusage(resource.RUSAGE_CHILDREN)
-    work: CliWork = {
-        "cpu_seconds": time.process_time() - began + after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime,
-        "statements": len(statements),
-        "step_reads": sum("JOIN steps" in sql or "FROM steps" in sql for sql in statements),
-        "instructions": instruction_batches * 1000,
-        "index_updates": updating.call_count,
-        "launch_collections": collecting.call_count,
-    }
-    print("CLI_WORK=" + json.dumps(work), file=sys.stderr)
-    raise SystemExit(status)
-
-
-def measure_cli_work(command: str, environment: dict[str, str], row_count: int) -> MeasuredCliRun:
-    # Importing test_index installs its own paths; restore this fixture afterwards.
-    result = subprocess.run(
-        [sys.executable, "-c", "import os; environment = dict(os.environ); from test_report import probe_cli; os.environ.update(environment); probe_cli()", command],
-        cwd=Path(__file__).resolve().parents[2],
-        env={**environment, "PYTHONPATH": str(Path(__file__).resolve().parent), "BUILDLOG_TEST_INSTRUCTION_LIMIT": str(row_count * 500)},
-        capture_output=True, text=True, check=False, timeout=120,
-    )
-    if result.returncode != 0:
-        raise AssertionError(f"CLI failed: {result.stderr}\n{result.stdout}")
-    metrics = next(line.removeprefix("CLI_WORK=") for line in result.stderr.splitlines() if line.startswith("CLI_WORK="))
-    return MeasuredCliRun(result, cast(CliWork, json.loads(metrics)))
-
-
 def setUpModule() -> None:
     """The times these tests expect are Pacific; the user's zone setting must not change them."""
     unittest.addModuleCleanup(time.tzset)
@@ -125,8 +75,15 @@ def setUpModule() -> None:
 class ReportSpeedTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
+        _ = isolated_journal(self)
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {name: str(temporary / name) for name in COORDINATION_VARIABLES})))
+        configuration = temporary / "config"
+        install_cost_settings(account_fixture_path(temporary))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            **mac_natedev_environment(configuration), "HOME": str(temporary),
+        })))
+        write_edited_crate_maximum(configuration, 3)
 
     def test_report_command_from_a_temporary_log_shows_lead_and_targets(self) -> None:
         with tempfile.TemporaryDirectory(prefix="buildlog-report-output-") as temporary:
@@ -141,12 +98,13 @@ class ReportSpeedTests(unittest.TestCase):
                     call("saved", started_at=stamp, outcome="reused", saved_s=120, hold_wait_s=0),
                     call("blocked", started_at=stamp, mac="declined", mac_reason="blocked",
                          mac_s=1, target="natedev", hold_wait_s=600, wall_s=40),
+                    call("bad-time", started_at=stamp[:16] + ":badZ", verb="check", command="check bad-time"),
                     step("confirmation", started_at=stamp, ended_at=stamp, call_id="passed",
                          step="nextest", caller="verify", status=1, tests_flaky=2),
                 )))
                 _ = index.update()
                 result = subprocess.run(
-                    [sys.executable, "scripts/buildlog/cli.py", "report"],
+                    configured_host_cli(Path("scripts/buildlog/cli.py"), "report"),
                     cwd=Path(__file__).resolve().parents[2],
                     env={**os.environ, "TZ": "America/Los_Angeles", "USER_ZONE": "America/Los_Angeles",
                          "BUILDLOG_TRANSCRIPTS": str(Path(temporary) / "transcripts")},
@@ -156,9 +114,24 @@ class ReportSpeedTests(unittest.TestCase):
                 self.assertIn("Mac when usable: 1 of 1", result.stdout)
                 self.assertIn("| Held target | 10.0 min", result.stdout)
                 self.assertIn("| Mac ran | Mac passed | Mac failed |", result.stdout)
+                self.assertNotIn("check bad-time", result.stdout)
                 print(result.stdout, flush=True)
 
+    def test_report_command_refuses_an_unknown_user_zone(self) -> None:
+        result = subprocess.run(
+            configured_host_cli(Path("scripts/buildlog/cli.py"), "report", "2026-01-15"),
+            cwd=Path(__file__).resolve().parents[2],
+            env={**os.environ, "USER_ZONE": "Mars/Phobos"},
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("buildlog: USER_ZONE: 'Mars/Phobos' is not a zone name", result.stderr)
+
     def test_report_cli_work_grows_near_linearly_at_the_live_index_size(self) -> None:
+        call_count = 29_138
+        step_count = 36_462
+        stride = 4
         self.addCleanup(time.tzset)
         with tempfile.TemporaryDirectory(prefix="buildlog-report-") as temporary:
             root = Path(temporary) / "buildlog"
@@ -167,47 +140,61 @@ class ReportSpeedTests(unittest.TestCase):
                            "BUILDLOG_TRANSCRIPTS": str(transcripts), "TZ": "America/Los_Angeles", "USER_ZONE": "America/Los_Angeles"}
             with mock.patch.dict(os.environ, environment):
                 time.tzset()
-                midnight = datetime.combine(datetime.now().date(), datetime.min.time()).astimezone(UTC)
+                now = datetime.now(UTC)
+                span = timedelta(seconds=call_count * 2 + 5)
+                report_day = (now - span).astimezone().date()
+                # Keep all calls in the local day that the report reads.
+                day_end = datetime.combine(report_day + timedelta(days=1), datetime.min.time()).astimezone(UTC)
+                start = min(now, day_end) - span
                 path = root / "natedev" / "timing.jsonl"
+                quarter_path = Path(temporary) / "quarter.jsonl"
                 path.parent.mkdir(parents=True)
-                with path.open("wb") as output:
-                    for number in range(29_138):
-                        at = midnight + timedelta(seconds=number * 2)
-                        stamp = at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
-                        record = call(f"call-{number}", started_at=stamp,
-                                      ended_at=(at + timedelta(seconds=1)).isoformat().replace("+00:00", "Z"),
+                timestamps: list[tuple[str, str]] = []
+                # Write both fixtures in one pass. Keep the quarter log outside the index root.
+                with path.open("wb") as full_log, quarter_path.open("wb") as quarter_log:
+                    for number in range(call_count):
+                        at = start + timedelta(seconds=number * 2)
+                        started_at = at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                        ended_at = (at + timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+                        timestamps.append((started_at, ended_at))
+                        record = call(f"call-{number}", started_at=started_at, ended_at=ended_at,
                                       wall_s=1, package=f"package-{number % 20}",
                                       unit_session=f"session-{number % 20}", worker="writer",
                                       target="natedev", hold_wait_s=0.4 if number % 100 == 0 else 0,
                                       token_wait_s=0, build_s=1)
                         if number % 100 == 0:
                             record.update(mac="passed", mac_reason="", mac_s=1)
-                        _ = output.write(encode(record))
-                    for number in range(36_462):
-                        call_number = number % 29_138
-                        at = midnight + timedelta(seconds=call_number * 2)
-                        _ = output.write(encode(step(
+                        row = encode(record)
+                        _ = full_log.write(row)
+                        if number % stride == 0:
+                            _ = quarter_log.write(row)
+                    for number in range(step_count):
+                        call_number = number % call_count
+                        started_at, ended_at = timestamps[call_number]
+                        row = encode(step(
                             f"step-{number}", call_id=f"call-{call_number}",
-                            started_at=at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-                            ended_at=(at + timedelta(seconds=1)).isoformat().replace("+00:00", "Z"),
+                            started_at=started_at, ended_at=ended_at,
                             caller="verify", step=report.KIND_ORDER[number % len(report.KIND_ORDER)],
                             tree_key=f"tree-{call_number // 100}", duration_s=1, finished_s=0.5,
                             crates_compiled=1, mem_wait_s=0, tests_flaky=0,
                             mem_stall_some_s=0.2 if number % 100 == 0 else 0,
-                        )))
-                    hold_rows = timed_hold_events(midnight, datetime.now(UTC))
+                        ))
+                        _ = full_log.write(row)
+                        if number % stride == 0:
+                            _ = quarter_log.write(row)
+                    hold_rows = timed_hold_events(start, now)
                     for hold_row in hold_rows:
-                        _ = output.write(encode(hold_row))
-                self.assertEqual(index.update(), 29_138 + 36_462 + len(hold_rows))
-                full_rows = path.read_bytes().splitlines(keepends=True)
-                # Preserve the distribution of timestamps, kinds and Mac results.
-                quarter_rows = full_rows[:29_138:4] + full_rows[29_138:65_600:4] + full_rows[65_600:]
-                runs: list[list[MeasuredCliRun]] = []
-                for rows in (quarter_rows, full_rows):
-                    _ = path.write_bytes(b"".join(rows))
-                    _ = index.reindex()
-                    runs.append([measure_cli_work("report", environment, len(rows)) for _ in range(3)])
-                for size, measurements in zip((len(quarter_rows), len(full_rows)), runs, strict=True):
+                        row = encode(hold_row)
+                        _ = full_log.write(row)
+                        _ = quarter_log.write(row)
+                quarter_size = len(range(0, call_count, stride)) + len(range(0, step_count, stride)) + len(hold_rows)
+                full_size = call_count + step_count + len(hold_rows)
+                self.assertEqual(index.update(), full_size)
+                full_runs = [measure_cli_work("report", environment, full_size, report_day.isoformat()) for _ in range(3)]
+                _ = quarter_path.replace(path)
+                _ = index.reindex()
+                quarter_runs = [measure_cli_work("report", environment, quarter_size, report_day.isoformat()) for _ in range(3)]
+                for size, measurements in ((quarter_size, quarter_runs), (full_size, full_runs)):
                     for measured in measurements:
                         result = measured.result
                         self.assertEqual(result.returncode, 0, result.stderr)
@@ -218,8 +205,8 @@ class ReportSpeedTests(unittest.TestCase):
                         self.assertEqual(measured.work["launch_collections"], 1)
                         self.assertLessEqual(measured.work["statements"], 100)
                         self.assertLessEqual(measured.work["instructions"], size * 500)
-                baseline = min(run.work["cpu_seconds"] for run in runs[0])
-                full = min(run.work["cpu_seconds"] for run in runs[1])
+                baseline = min(run.work["cpu_seconds"] for run in quarter_runs)
+                full = min(run.work["cpu_seconds"] for run in full_runs)
                 self.assertLessEqual(full, baseline * 8, f"CLI CPU grew from {baseline} to {full} for four times the rows")
         time.tzset()
 
@@ -243,20 +230,62 @@ def token_holder(record_id: str, acquired_at: str, released_at: str, worker: str
 
 
 class ReportTests(unittest.TestCase):
+    initial_config: ClassVar[dict[str, bytes]]
     root: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     records: list[Record]  # pyright: ignore[reportUninitializedInstanceVariable]
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary)
+            _ = mac_natedev_environment(config)
+            write_edited_crate_maximum(config, 3)
+            cls.initial_config = {path.name: path.read_bytes() for path in config.glob("*.conf")}
 
     @override
     def setUp(self) -> None:
         temporary = self.enterContext(tempfile.TemporaryDirectory())
         self.root = Path(temporary) / "buildlog"
+        config = self.root.parent / "config"
+        config.mkdir()
+        for name, contents in self.initial_config.items():
+            _ = (config / name).write_bytes(contents)
+        _ = self.enterContext(mock.patch.object(store, "host_name", side_effect=configured_local_host))
         point_root_at(self, self.root)
         for host in ("natedev", "Mac"):
             _ = refresh_machine_health(self, host, self.root, self.root)
-        self.enterContext(mock.patch.dict(os.environ, {"HOME": temporary}))
+        self.enterContext(mock.patch.dict(os.environ, {
+            "HOME": temporary, "BUILD_TARGETS_STATE_DIR": str(self.root.parent / "build-targets"),
+        }))
         _ = self.enterContext(mock.patch.object(subprocess, "run"))
         _ = self.enterContext(mock.patch.object(ci, "gh_get"))
         self.records = []
+
+    def test_recorder_health_action_matches_unfinished_records_errors_or_both(self) -> None:
+        day = "2026-10-02"
+        at = datetime(2026, 10, 2, 16, tzinfo=UTC).timestamp()
+        for machine, location in ((health.Machine.NATEDEV, "natedev"), (health.Machine.MAC, "the Mac")):
+            for unfinished, errors in ((2, 0), (0, 3), (2, 3)):
+                with self.subTest(machine=machine, unfinished=unfinished, errors=errors):
+                    snapshot = health.FreshRecorderHealth(health.RecorderHealthSnapshot(
+                        machine, at, unfinished, (at,) * errors))
+                    with mock.patch.object(health, "read_snapshots", return_value=[snapshot]):
+                        lines = report.recorder_health_lines(day)
+                    self.assertEqual(len(lines), 1)
+                    line = lines[0]
+                    self.assertIn(f"{unfinished} records the recorder has not finished", line)
+                    self.assertIn(f"{errors} recorder errors", line)
+                    if unfinished:
+                        self.assertIn(f"run buildlog launches on {location}", line)
+                    else:
+                        self.assertNotIn("run buildlog launches", line)
+                    if errors:
+                        self.assertIn("see ", line)
+                        self.assertIn(f"errors.log on {location}", line)
+                    else:
+                        self.assertNotIn("see ", line)
+                        self.assertNotIn("errors.log", line)
 
     def write(self, path: Path, *records: Record) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -266,6 +295,76 @@ class ReportTests(unittest.TestCase):
         _ = index.update()
         with closing(index.read_only()) as connection:
             return report.report(connection, day or local_day(STAMP))
+
+    def test_sccache_report_sums_deltas_within_the_date_range_and_server_life(self) -> None:
+        host = store.host_name()
+
+        def reading(at: str, boot: str, start: int, hits: int, misses: int) -> Record:
+            return {"kind": "sccache_sample", "host": host, "at": at, "boot_id": boot,
+                    "server_started_us": start, "rust_hits": hits, "rust_misses": misses}
+
+        self.write(self.root / host / "samples-2026-10.jsonl",
+                   reading("2026-10-02T06:59:00.000Z", "boot-a", 10, 1, 1),
+                   reading("2026-10-02T07:00:00.000Z", "boot-a", 10, 100, 60),
+                   reading("2026-10-02T08:00:00.000Z", "boot-a", 10, 115, 65),
+                   reading("2026-10-02T09:00:00.000Z", "boot-a", 20, 200, 100),
+                   reading("2026-10-02T10:00:00.000Z", "boot-a", 20, 205, 115),
+                   reading("2026-10-02T11:00:00.000Z", "boot-b", 20, 300, 200),
+                   reading("2026-10-02T12:00:00.000Z", "boot-b", 20, 310, 200),
+                   reading("2026-10-02T13:00:00.000Z", "boot-b", 20, 2, 3),
+                   reading("2026-10-03T06:59:00.000Z", "boot-b", 20, 2, 8),
+                   reading("2026-10-03T07:00:00.000Z", "boot-b", 20, 1000, 1000))
+        self.write(self.root / "fixture-remote" / "samples-2026-10.jsonl",
+                   {**reading("2026-10-02T08:00:00.000Z", "boot-a", 10, 0, 0), "host": "fixture-remote"},
+                   {**reading("2026-10-02T09:00:00.000Z", "boot-a", 10, 100, 0), "host": "fixture-remote"})
+        self.write(self.root / host / "samples-0999-01.jsonl",
+                   reading("0999-01-01T12:00:00.000Z", "boot-old", 10, 1, 1),
+                   reading("0999-01-01T13:00:00.000Z", "boot-old", 10, 2, 2))
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(cli.main(["sccache", "2026-10-02", "2026-10-02"]), 0)
+        self.assertEqual(output.getvalue(),
+                         "Rust sccache hit rate (2026-10-02 to 2026-10-02): 54.55% (30 hits, 25 misses)\n")
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(cli.main(["sccache", "2026-10-03", "2026-10-04"]), 0)
+        self.assertEqual(output.getvalue(),
+                         "Rust sccache hit rate (2026-10-03 to 2026-10-04): unavailable (no deltas with requests)\n")
+        with closing(index.read_only()) as connection:
+            self.assertEqual(report.sccache_hit_rate(connection, date(1, 1, 1), date(999, 1, 1)),
+                             "Rust sccache hit rate (0001-01-01 to 0999-01-01): 50.00% (1 hits, 1 misses)")
+
+    def test_sccache_report_rejects_invalid_date_ranges(self) -> None:
+        for dates in (["2026-10-02"], ["2026-10-02", "bad"], ["2026-10-03", "2026-10-02"],
+                      ["1999-12-31", "2000-01-01"]):
+            errors = StringIO()
+            with self.subTest(dates=dates), redirect_stderr(errors), mock.patch.object(index, "update") as update:
+                self.assertEqual(cli.main(["sccache", *dates]), 2)
+            update.assert_not_called()
+            self.assertEqual(errors.getvalue(), "usage: buildlog sccache [YYYY-MM-DD YYYY-MM-DD]\n")
+
+    def test_report_uses_one_target_identity_for_all_sections(self) -> None:
+        from scripts.buildlog import record
+
+        self.write(self.root / 'natedev' / 'fixture.jsonl', cargo_build('local-step'))
+        _ = index.update()
+        identity = record.LocalStepIdentity(('natedev',), ('natedev',))
+        changed = record.LocalStepIdentity(('changed-target',), ('changed-host',))
+        snapshots: list[record.LocalStepIdentity] = []
+        local_identity = mac_outcome.local_identity
+
+        def predicate_identity() -> record.LocalStepIdentity:
+            current = local_identity()
+            snapshots.append(current)
+            return current
+
+        with closing(index.read_only()) as connection, mock.patch.object(
+                record, 'local_step_identity', side_effect=[identity, *([changed] * 100)]), mock.patch.object(
+                mac_outcome, 'local_identity', side_effect=predicate_identity):
+            text = report.report(connection, local_day(STAMP))
+        self.assertIn('## Builds,', text)
+        self.assertGreater(len(snapshots), 1)
+        self.assertEqual(set(snapshots), {identity})
 
     def poll_stamp(self, at: datetime, complete: bool = True) -> None:
         path = self.root / "ci" / "polled.json"
@@ -327,7 +426,7 @@ class ReportTests(unittest.TestCase):
         lines = self.render().splitlines()
         start = lines.index("### Test builds (temporary)")
         next_section = next(line for line in lines[start + 1:] if line.startswith("### "))
-        self.assertEqual(next_section, "### Power profile")
+        self.assertEqual(next_section, "### Before and after")
 
     def test_mac_rows_leave_natedev_sections_and_failed_steps_unchanged(self) -> None:
         self.write(
@@ -420,7 +519,8 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(lines[lines.index("### Tests by target") + len(targets)], "### Mac")
         _ = index.update()
         with closing(index.read_only()) as connection:
-            self.assertEqual(report.mac_section(connection, local_day(STAMP)) + ["Mac copies: none started.", ""], mac)
+            self.assertEqual(report.mac_section(connection, local_day(STAMP)), mac)
+            self.assertEqual(self.section_lines(text, "### AWS")[-2:], ["Mac copies: none started.", ""])
             nextest_runs = cast(int, connection.execute(
                 "SELECT count(*) FROM steps WHERE host <> 'natedev' AND step = 'nextest'"
                 + " AND date(started_at, 'localtime') = ?", (local_day(STAMP),),
@@ -455,18 +555,16 @@ class ReportTests(unittest.TestCase):
         text = self.render()
         self.assertEqual(
             self.section_lines(text, "### Mac"),
-            ["### Mac", "", "No steps recorded on the Mac.", "", "Mac copies: none started.", ""],
+            ["### Mac", "", "No steps recorded on the Mac.", ""],
         )
+        self.assertEqual(self.section_lines(text, "### AWS")[-2:], ["Mac copies: none started.", ""])
         self.assertIn("### nextest", text)
 
     def target_cells(self, package: str = "hana", day: str = "2026-10-02") -> dict[str, str]:
         lines = self.mac_tests_lines(day)
         heading = next(line for line in lines if line.startswith("| Package |"))
         row = next(line for line in lines if line.startswith(f"| {package} |"))
-        return dict(zip(
-            [cell.strip() for cell in heading.strip("|").split("|")],
-            [cell.strip() for cell in row.strip("|").split("|")], strict=True,
-        ))
+        return self.table_cells(heading, [row])[0]
 
     def test_held_target_waits_keep_fractional_seconds_and_unknown_rows(self) -> None:
         self.write(
@@ -617,6 +715,66 @@ class ReportTests(unittest.TestCase):
                     self.assertEqual(sorted(call.call_id for call in selected if call.on_report_day), [row[0] for row in expected])
                     self.assertTrue(all(call.ran_on_natedev for call in selected))
         time.tzset()
+
+    def test_report_day_uses_new_york_when_tzdir_is_empty(self) -> None:
+        self.addCleanup(time.tzset)
+        empty_zones = self.root.parent / "empty-zones"
+        empty_zones.mkdir()
+        with mock.patch.dict(os.environ, {"TZ": "UTC0", "TZDIR": str(empty_zones), "USER_ZONE": "America/New_York"}):
+            time.tzset()
+            cli.run_in_user_zone()
+            self.write(
+                self.root / "natedev" / "2026-01.jsonl",
+                call("late", started_at="2026-01-16T02:00:00Z", mac="passed", mac_reason="", mac_s=1),
+                call("next-day", started_at="2026-01-16T05:00:00Z", mac="passed", mac_reason="", mac_s=1),
+            )
+            _ = index.update()
+            with closing(index.read_only()) as connection:
+                day = "2026-01-15"
+                selected = report.reported_mac_calls(connection, day)
+                self.assertEqual([call.call_id for call in selected if call.on_report_day], ["late"])
+                self.assertEqual(report.fetch(connection,
+                    "SELECT id FROM calls WHERE date(started_at, 'localtime') = ?", day), [("late",)])
+
+    def test_report_uses_a_zone_file_from_the_tzdata_package(self) -> None:
+        self.addCleanup(time.tzset)
+        zone = "America/New_York"
+        zone_info = zoneinfo.ZoneInfo(zone)
+        zone_file = next((Path(directory) / zone for directory in zoneinfo.TZPATH
+                          if (Path(directory) / zone).is_file()), None)
+        packaged = zone_file if zone_file is not None else resources.files("tzdata.zoneinfo").joinpath("America", "New_York")
+        archive = self.root.parent / "tzdata.zip"
+        with ZipFile(archive, "w") as output:
+            output.writestr(zone, packaged.read_bytes())
+
+        with ZipFile(archive) as package, mock.patch.dict(os.environ, {"USER_ZONE": zone}):
+            with mock.patch.object(zoneinfo, "TZPATH", ()), mock.patch.object(
+                    resources, "files", return_value=ZipPath(package)) as package_files:
+                cli.run_in_user_zone()
+            package_files.assert_called_once_with("tzdata.zoneinfo")
+            self.assertTrue(Path(os.environ["TZ"].removeprefix(":")).is_file())
+            winter = datetime(2026, 1, 15, 12, tzinfo=UTC)
+            self.assertEqual(timedelta(seconds=time.localtime(winter.timestamp()).tm_gmtoff),
+                             winter.astimezone(zone_info).utcoffset())
+
+    def test_report_rejects_a_process_offset_that_differs_from_the_user_zone(self) -> None:
+        self.addCleanup(time.tzset)
+        winter = datetime(2026, 1, 15, 12, tzinfo=UTC).timestamp()
+        for zone in ("America/New_York", "Europe/London"):
+            with self.subTest(zone=zone), mock.patch.dict(os.environ, {"TZ": "UTC0", "USER_ZONE": zone}):
+                time.tzset()
+                with mock.patch.object(time, "time", return_value=winter), mock.patch.object(
+                        time, "tzset"), self.assertRaisesRegex(ValueError, f"{zone}.*process offset"):
+                    cli.run_in_user_zone()
+
+    def test_report_loads_the_user_zone_at_a_dst_change(self) -> None:
+        self.addCleanup(time.tzset)
+        transition = datetime(2026, 3, 8, 7, tzinfo=UTC).timestamp()
+        before_transition = math.nextafter(transition, -math.inf)
+        with mock.patch.dict(os.environ, {"USER_ZONE": "America/New_York"}), mock.patch.object(
+                time, "time", return_value=before_transition):
+            cli.run_in_user_zone()
+            self.assertEqual(time.localtime(transition).tm_gmtoff, -4 * 3600)
 
     def test_lead_block_has_all_five_facts_before_waiting(self) -> None:
         write_mac_block(datetime(2026, 10, 12, 15, tzinfo=UTC), "mac-holder", "preview")
@@ -1091,7 +1249,10 @@ class ReportTests(unittest.TestCase):
                 self.assertTrue(any(line.startswith(f"| {label} | 1 |") for line in section), section)
                 self.assertTrue(any(line.startswith(f"| {other_label} | 0 |") for line in section), section)
                 with closing(index.read_only()) as connection:
-                    groups = report.profile_step_durations(connection, datetime(2026, 10, 2, tzinfo=UTC), datetime(2026, 10, 3, tzinfo=UTC))
+                    groups = report.profile_step_durations(
+                        connection, datetime(2026, 10, 2, tzinfo=UTC), datetime(2026, 10, 3, tzinfo=UTC),
+                        report.RebuildClasses(),
+                    )
                 self.assertEqual(groups[("nextest", "verify", label)], [20.0])
                 self.assertNotIn(("nextest", "verify", other_label), groups)
 
@@ -1113,7 +1274,10 @@ class ReportTests(unittest.TestCase):
         self.assertIn("| first build here (1–49 crates) | 0 | — | — | — | — | — |", section)
         self.assertIn("| hana | 1 | 10.0 s | 10.0 s | 10.0 s |", section)
         with closing(index.read_only()) as connection:
-            groups = report.profile_step_durations(connection, datetime(2026, 10, 2, tzinfo=UTC), datetime(2026, 10, 3, tzinfo=UTC))
+            groups = report.profile_step_durations(
+                connection, datetime(2026, 10, 2, tzinfo=UTC), datetime(2026, 10, 3, tzinfo=UTC),
+                report.RebuildClasses(),
+            )
         self.assertEqual(groups[("nextest", "verify", "edited crate (1–3 crates)")], [20.0])
         self.assertNotIn(("nextest", "verify", "first build here (1–49 crates)"), groups)
 
@@ -1126,24 +1290,68 @@ class ReportTests(unittest.TestCase):
         )
         self.write(
             self.root / "natedev" / "2026-10.jsonl",
+            cargo_build("before-change", started_at="2026-10-01T12:00:00Z", ended_at="2026-10-01T12:00:00Z",
+                        caller="verify", crates_compiled=4, duration_s=50.0,
+                        argv=["cargo", "nextest", "run", "--workspace", "--tests"]),
             cargo_build("warm-edited", caller="verify", argv=["cargo", "nextest", "run", "--workspace", "--bin", "hana", "-E", "package(warm)"]),
             cargo_build("warm-cascade", caller="verify", crates_compiled=4, duration_s=40.0, finished_s=20.0,
-                        argv=["cargo", "nextest", "run", "--workspace", "--tests"]),
+                        argv=["cargo", "nextest", "run", "--workspace", "--tests", "-E", "package(warm-cascade)"]),
             cargo_build("first-edited", caller="verify", target_dir="/fresh/one", duration_s=338.0, finished_s=300.0,
                         argv=["cargo", "nextest", "run", "--workspace", "--bin", "hana", "-E", "package(first)"]),
             cargo_build("first-cascade", caller="verify", target_dir="/fresh/two", crates_compiled=4, duration_s=711.0, finished_s=700.0),
         )
-        section = self.rebuilds_lines()
-        for prefix in ("| edited crate (1–3 crates) | 1 |", "| cascade (4–49 crates) | 1 |", "| first build here (1–49 crates) | 2 |"):
-            self.assertTrue(any(line.startswith(prefix) for line in section), section)
-        title = section.index("Edited-crate rebuilds by package (nextest):")
-        packages = [line for line in section[title + 1:] if line.startswith("|")]
-        self.assertEqual(packages[2:], ["| warm | 1 | 10.0 s | 10.0 s | 10.0 s |"])
-        with closing(index.read_only()) as connection:
-            groups = report.profile_step_durations(connection, datetime(2026, 10, 2, tzinfo=UTC), datetime(2026, 10, 3, tzinfo=UTC))
-        self.assertEqual(groups[("nextest", "verify", "edited crate (1–3 crates)")], [20.0])
-        self.assertEqual(groups[("nextest", "verify", "cascade (4–49 crates)")], [40.0])
-        self.assertCountEqual(groups[("nextest", "verify", "first build here (1–49 crates)")], [338.0, 711.0])
+        config = Path(os.environ["CONF_DIR"])
+        moment = moments.BuildMoment(datetime(2026, 10, 2, tzinfo=UTC), "fixture change", "all")
+        read_whole = conf.ConfigRead.whole
+        for maximum, maximum_after_read, edited_label, cascade_label, edited_times, cascade_times, p50_row in (
+            (3, 3, "edited crate (1–3 crates)", "cascade (4–49 crates)", [20.0], [40.0],
+             "| nextest | verify.sh (agents) | cascade (4–49 crates) | 1 | 50.0 s | 1 | 40.0 s | — |"),
+            (4, 4, "edited crate (1–4 crates)", "cascade (5–49 crates)", [20.0, 40.0], [],
+             "| nextest | verify.sh (agents) | edited crate (1–4 crates) | 1 | 50.0 s | 2 | 20.0 s | — |"),
+            (4, 3, "edited crate (1–4 crates)", "cascade (5–49 crates)", [20.0, 40.0], [],
+             "| nextest | verify.sh (agents) | edited crate (1–4 crates) | 1 | 50.0 s | 2 | 20.0 s | — |"),
+        ):
+            with self.subTest(maximum=maximum, maximum_after_read=maximum_after_read):
+                write_edited_crate_maximum(config, maximum)
+                reads = 0
+
+                def read_and_update(settings: conf.ConfigRead, key: str) -> int:
+                    nonlocal reads
+                    value = read_whole(settings, key)
+                    if key == "report.max_edited_crates":
+                        reads += 1
+                        if reads == 1 and maximum_after_read != maximum:
+                            write_edited_crate_maximum(config, maximum_after_read)
+                    return value
+
+                with (
+                    mock.patch.object(conf.ConfigRead, "whole", autospec=True, side_effect=read_and_update),
+                    mock.patch.object(moments, "MOMENTS", (moment,)),
+                ):
+                    text = self.render("2026-10-02")
+                section = self.section_lines(text, "### Rebuilds")
+                self.assertIn(p50_row, self.section_lines(text, "### Before and after"))
+                self.assertEqual(reads, 1)
+                for prefix in (f"| {edited_label} | {len(edited_times)} |",
+                               f"| {cascade_label} | {len(cascade_times)} |", "| first build here (1–49 crates) | 2 |"):
+                    self.assertTrue(any(line.startswith(prefix) for line in section), section)
+                title = section.index("Edited-crate rebuilds by package (nextest):")
+                packages = [line for line in section[title + 1:] if line.startswith("|")][2:]
+                expected_packages = ["| warm | 1 | 10.0 s | 10.0 s | 10.0 s |"]
+                if maximum == 4:
+                    expected_packages.insert(0, "| warm-cascade | 1 | 20.0 s | 20.0 s | 20.0 s |")
+                self.assertEqual(packages, expected_packages)
+                self.assertTrue(any(line.startswith(f"Source: warm nextest steps that compiled 1–{maximum} crates")
+                                    for line in section), section)
+                write_edited_crate_maximum(config, maximum)
+                with closing(index.read_only()) as connection:
+                    groups = report.profile_step_durations(
+                        connection, datetime(2026, 10, 2, tzinfo=UTC), datetime(2026, 10, 3, tzinfo=UTC),
+                        report.RebuildClasses(),
+                    )
+                self.assertCountEqual(groups[("nextest", "verify", edited_label)], edited_times)
+                self.assertEqual(groups.get(("nextest", "verify", cascade_label), []), cascade_times)
+                self.assertCountEqual(groups[("nextest", "verify", "first build here (1–49 crates)")], [338.0, 711.0])
 
     def test_unfinished_and_future_items_cannot_complete_the_historical_union(self) -> None:
         prefix = ["cargo", "nextest", "run", "--workspace"]
@@ -1402,6 +1610,15 @@ class ReportTests(unittest.TestCase):
                 mac_reason="",
                 mac_s=10.0,
             ),
+            call("mac-lint", command="lint hana", target="mac", wall_s=0, ended_at="2026-10-02T16:35:00.000Z"),
+            call("mac-check", command="check hana", target="mac", wall_s=35, ended_at="2026-10-02T12:00:35.000Z"),
+            call("short-wall", command="check widget", target="mac", wall_s=0, ended_at="2026-10-02T12:00:34.000Z"),
+        )
+        self.write(
+            self.root / "Mac" / "2026-10.jsonl",
+            step("mac-lint-step", host="Mac", call_id="mac-lint", duration_s=300.0),
+            step("mac-check-step", host="Mac", call_id="mac-check", duration_s=35.0),
+            step("mac-long-step", host="Mac", call_id="short-wall", duration_s=35.0),
         )
 
         lines = self.render().splitlines()
@@ -1411,6 +1628,23 @@ class ReportTests(unittest.TestCase):
             )
         ]
         self.assertIn("| reused | 1 |  | 1.0 min |", section)
+        self.assertIn("| Command | Worktree | Start | Wall | Wait | Run |", section)
+        self.assertIn(
+            f"| lint hana | feature | {report.local_time(STAMP)} | 4.6 h | 4.5 h | 5.0 min |",
+            section,
+        )
+        self.assertIn(
+            f"| check hana | feature | {report.local_time(STAMP)} | 35.0 s | 0.0 s | 35.0 s |",
+            section,
+        )
+        self.assertIn(
+            f"| check widget | feature | {report.local_time(STAMP)} | 34.0 s | unknown | unknown |",
+            section,
+        )
+        self.assertIn(
+            f"| test hana | feature | {report.local_time(STAMP)} | 0.0 s | unknown | unknown |",
+            section,
+        )
         self.assertFalse(any(line.startswith("| failed |") for line in section))
         self.assertFalse(any(line.startswith("| ran |") for line in section))
 
@@ -1769,7 +2003,13 @@ class ReportTests(unittest.TestCase):
         text = self.render()
         lines = text.splitlines()
         mac = self.section_lines(text, "### Mac")
-        self.assertEqual(lines[lines.index("### Mac") + len(mac)], "### Mac copies")
+        self.assertEqual(lines[lines.index("### Mac") + len(mac)], "### AWS")
+        aws = self.section_lines(text, "### AWS")
+        self.assertEqual(aws.count('No spend days.'), 1)
+        self.assertNotIn('| Day (UTC) | Total | 32-CPU compute | 16-CPU compute | Storage | Other | Gate runs | Source |', aws)
+        self.assertNotIn('AWS: up ', '\n'.join(aws))
+        self.assertFalse(any(line.startswith('**') for line in aws))
+        self.assertEqual(lines[lines.index("### AWS") + len(aws)], "### Mac copies")
         section = self.section_lines(text, "### Mac copies")
         self.assertEqual(section[2], "| Package | Copies | Mac won | natedev won | Gave way | Other | Est. saved"
                          + " | Mac time on copies that did not win |")
@@ -2390,6 +2630,215 @@ class ReportTests(unittest.TestCase):
         self.assertIn("| scratch (temp folders) | clippy | 30.0 s | 2 |", section)
         self.assertIn("| verify.sh (agents) | clippy | 5.0 s | 2 |", section)
 
+    def usage_sample(self, at: str, held: int, *, cpu: int = 0, identity: int = 42,
+                     boot: str = "boot-a", free: int = 30 * GIB, tokens: int = 17) -> Record:
+        return sample(at, boot_id=boot,
+                      slices={"builds": slice_reading(held, cpu=cpu, identity=identity),
+                              "ci": slice_reading(40 * GIB, cpu=cpu * 100, identity=99)},
+                      filesystem={"state": "measured", "total": 100 * GIB, "used": 60 * GIB,
+                                  "free": free, "device": "254:0", "device_name": "dm-0"},
+                      jobserver={"builds": {"state": "measured", "free_pool_tokens": tokens},
+                                 "ci": {"state": "unavailable"}})
+
+    def write_usage(self, *records: Record) -> None:
+        self.write(self.root / "natedev/samples-2026-10.jsonl", *records)
+
+    def usage_cells(self, text: str) -> list[dict[str, str]]:
+        table = [line for line in text.splitlines() if line.startswith("|")]
+        self.assertGreaterEqual(len(table), 3)
+        return self.table_cells(table[0], table[2:])
+
+    def table_cells(self, heading: str, rows: list[str]) -> list[dict[str, str]]:
+        return table_cells(heading, rows)
+
+    def usage_text(self, day: str) -> str:
+        _ = index.update()
+        with closing(index.read_only()) as connection, mock.patch.object(store, "host_name", return_value="natedev"):
+            return report.usage_hours(connection, day)
+
+    def test_pressure_interval_counts_only_in_the_day_it_ends(self) -> None:
+        self.write_usage(
+            sample("2026-10-01T23:59:00Z", stall_some_us=10_000_000, stall_full_us=2_000_000,
+                   cpu_stall_some_us=10_000_000),
+            sample("2026-10-02T00:01:00Z", stall_some_us=12_000_000, stall_full_us=3_000_000,
+                   cpu_stall_some_us=40_000_000))
+        _ = index.update()
+        with closing(index.read_only()) as connection, mock.patch.dict(os.environ, {"USER_ZONE": "UTC", "TZ": "UTC"}):
+            time.tzset()
+            try:
+                before = report.memory_pressure_section(connection, "2026-10-01", 0)
+                after = report.memory_pressure_section(connection, "2026-10-02", 0)
+                cpu_before = report.cpu_disk_pressure_section(connection, "2026-10-01")
+                cpu_after = report.cpu_disk_pressure_section(connection, "2026-10-02")
+            finally:
+                self.addCleanup(time.tzset)
+        self.assertTrue(any("some unavailable" in line and "full unavailable" in line for line in before))
+        self.assertTrue(any("some 2.0 s" in line and "full 1.0 s" in line for line in after))
+        self.assertIn("CPU and IO samples: none.", cpu_before)
+        self.assertTrue(any("CPU some 25.0%" in line for line in cpu_after))
+
+    def test_held_components_average_their_own_readings_without_current(self) -> None:
+        first = self.usage_sample("2026-10-02T12:00:00Z", 8 * GIB)
+        second = self.usage_sample("2026-10-02T13:00:00Z", 24 * GIB)
+        cast(Record, cast(Record, second["slices"])["builds"])["current_bytes"] = "unavailable"
+        self.write_usage(first, second)
+        _ = index.update()
+        with closing(index.read_only()) as connection, mock.patch.dict(os.environ, {"USER_ZONE": "UTC"}):
+            line = report.memory_held_line(connection, "2026-10-02")
+        self.assertIn("average 8.0 GiB", line)
+        self.assertIn("`anon` 4.0 GiB", line)
+        self.assertIn("`file` 8.0 GiB", line)
+        self.assertIn("`inactive_file` 4.0 GiB", line)
+
+    def test_usage_on_mac_selects_natedev_samples_and_counters(self) -> None:
+        self.write_usage(self.usage_sample("2026-10-02T12:00:00Z", 12 * GIB),
+                         self.usage_sample("2026-10-02T12:01:00Z", 20 * GIB, cpu=120_000_000))
+        self.write(self.root / "mac/samples-2026-10.jsonl",
+                   sample("2026-10-02T12:00:00Z", host="mac", slices={"builds": slice_reading(40 * GIB)}))
+        _ = index.update()
+        with closing(index.read_only()) as connection, mock.patch.object(store, "host_name", return_value="mac"), \
+             mock.patch.dict(os.environ, {"USER_ZONE": "UTC"}):
+            row = next(row for row in self.usage_cells(report.usage_hours(connection, "2026-10-02"))
+                       if "12:00" in row["Hour"])
+        self.assertEqual(row["Average GiB held"], "16.0 (2)")
+        self.assertEqual(row["Builds CPU cores"], "2.00 (1)")
+
+    def test_sample_without_snapshot_keeps_memory_disk_tokens_and_counters(self) -> None:
+        self.write_usage(self.usage_sample("2026-10-02T12:00:00Z", 12 * GIB),
+                         self.usage_sample("2026-10-02T12:01:00Z", 20 * GIB, cpu=120_000_000,
+                                           free=25 * GIB, tokens=9))
+        _ = index.update()
+        with closing(index.read_only()) as connection, mock.patch.dict(os.environ, {"USER_ZONE": "UTC"}):
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM memory_snapshots").fetchone(), (0,))
+            line = report.memory_held_line(connection, "2026-10-02")
+            rows = self.usage_cells(report.usage_hours(connection, "2026-10-02"))
+        row = next(row for row in rows if "12:00" in row["Hour"])
+        self.assertIn("average 16.0 GiB", line)
+        self.assertEqual(row["Average GiB held"], "16.0 (2)")
+        self.assertEqual(row["Builds CPU cores"], "2.00 (1)")
+        self.assertEqual(row["Lowest free disk GiB"], "25.0 (2)")
+        self.assertEqual(row["Builds free pool tokens"], "13.0 (2)")
+
+    def test_usage_window_edges_filter_and_bucket_the_same_instant(self) -> None:
+        self.write_usage(self.usage_sample("2026-10-01T23:59:59.999999Z", 40 * GIB),
+                         self.usage_sample("2026-10-02T00:00:00Z", 8 * GIB),
+                         self.usage_sample("2026-10-02T23:59:59.999999Z", 12 * GIB),
+                         self.usage_sample("2026-10-03T00:00:00Z", 40 * GIB))
+        with mock.patch.dict(os.environ, {"USER_ZONE": "UTC"}):
+            rows = self.usage_cells(self.usage_text("2026-10-02"))
+        measured = [row for row in rows if row["Samples"] != "0"]
+        self.assertEqual([(row["Hour"], row["Average GiB held"]) for row in measured],
+                         [("2026-10-02 00:00 +0000", "8.0 (1)"), ("2026-10-02 23:00 +0000", "12.0 (1)")])
+
+    def test_memory_held_averages_current_charge_without_peaks_children_or_swap(self) -> None:
+        self.write_usage(
+                   self.usage_sample("2026-10-02T12:00:00Z", 12 * GIB),
+                   self.usage_sample("2026-10-02T12:01:00Z", 20 * GIB),
+                   sample("2026-10-02T12:02:00Z", builds_anon_bytes=100 * GIB))
+        self.write(self.root / "natedev/2026-10.jsonl", step("peak", peak_mem_bytes=1000 * GIB))
+        with mock.patch.dict(os.environ, {"USER_ZONE": "UTC"}), \
+             mock.patch.object(store, "host_name", return_value="natedev"):
+            lines = self.render("2026-10-02").splitlines()
+        line = next(line for line in lines if line.startswith("Build memory held ("))
+        self.assertEqual(line, "Build memory held (60 s samples, last 24 h): average 16.0 GiB "
+                         + "(`anon` 4.0 GiB, `file` 8.0 GiB, of which `inactive_file` 4.0 GiB) "
+                         + "of the 44.0 GiB cap; busiest hour 12:00 at 16.0 GiB.")
+
+    def test_memory_held_weights_samples_instead_of_hour_means(self) -> None:
+        self.write_usage(self.usage_sample("2026-10-02T12:00:00Z", 12 * GIB),
+                         self.usage_sample("2026-10-02T12:01:00Z", 20 * GIB),
+                         self.usage_sample("2026-10-02T13:00:00Z", 4 * GIB))
+        _ = index.update()
+        with closing(index.read_only()) as connection, mock.patch.dict(os.environ, {"USER_ZONE": "UTC"}), \
+             mock.patch.object(store, "host_name", return_value="natedev"):
+            line = report.memory_held_line(connection, "2026-10-02")
+        self.assertIn("average 12.0 GiB", line)
+        self.assertIn("busiest hour 12:00 at 16.0 GiB", line)
+
+    def test_memory_held_old_rows_and_missing_current_are_not_zero_readings(self) -> None:
+        self.write_usage(
+                   sample(STAMP, builds_anon_bytes=8 * GIB),
+                   sample("2026-10-02T12:01:00Z", slices={"builds": {"state": "present", "peak_bytes": 44 * GIB}}))
+        self.assertIn("Build memory held: no readings yet.", self.render("2026-10-02"))
+
+    def test_usage_hours_counts_missing_components_separately_and_keeps_cap(self) -> None:
+        first = self.usage_sample("2026-10-02T12:00:00Z", 12 * GIB, tokens=10)
+        second = self.usage_sample("2026-10-02T12:01:00Z", 20 * GIB, tokens=20)
+        builds = cast(Record, cast(Record, second["slices"])["builds"])
+        del cast(Record, builds["stat"])["anon"]
+        second["jobserver"] = {"builds": {"state": "unavailable"}, "ci": {"state": "unavailable"}}
+        self.write_usage(first, second)
+        with mock.patch.dict(os.environ, {"USER_ZONE": "UTC"}):
+            text = self.usage_text("2026-10-02")
+        row = next(row for row in self.usage_cells(text) if "2026-10-02 12:00" in row["Hour"])
+        self.assertEqual(row["Average GiB held"], "16.0 (2)")
+        self.assertEqual(row["Processes GiB"], "3.0 (1)")
+        self.assertEqual(row["File cache GiB"], "8.0 (2)")
+        self.assertEqual(row["Builds free pool tokens"], "10.0 (1)")
+        self.assertEqual(row["Samples"], "2")
+
+    def test_usage_hours_separates_repeated_local_hours_by_utc_offset(self) -> None:
+        self.write_usage(
+                   self.usage_sample("2026-11-01T05:30:00Z", 12 * GIB),
+                   self.usage_sample("2026-11-01T06:30:00Z", 20 * GIB))
+        with mock.patch.dict(os.environ, {"USER_ZONE": "America/New_York"}):
+            text = self.usage_text("2026-11-01")
+        rows = [line for line in text.splitlines() if "2026-11-01 01:00" in line]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(any("-04:00" in row or "-0400" in row for row in rows))
+        self.assertTrue(any("-05:00" in row or "-0500" in row for row in rows))
+        self.assertTrue(any("12.0" in row for row in rows))
+        self.assertTrue(any("20.0" in row for row in rows))
+
+    def test_usage_hours_splits_cpu_and_top_device_traffic_at_hour_edge(self) -> None:
+        self.write_usage(
+                   self.usage_sample("2026-10-02T12:59:30Z", 12 * GIB, cpu=0),
+                   self.usage_sample("2026-10-02T13:00:30Z", 12 * GIB, cpu=120_000_000,
+                                     free=25 * GIB, tokens=9))
+        with mock.patch.dict(os.environ, {"USER_ZONE": "UTC"}):
+            text = self.usage_text("2026-10-02")
+        rows = [row for row in self.usage_cells(text) if "2026-10-02 12:00" in row["Hour"] or "2026-10-02 13:00" in row["Hour"]]
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertEqual(row["Builds CPU cores"], "2.00 (1)")
+            self.assertEqual(row["Builds read bytes"], "60000000.00 (1)")
+            self.assertEqual(row["Builds written bytes"], "120000000.00 (1)")
+        self.assertEqual(rows[1]["Lowest free disk GiB"], "25.0 (1)")
+
+    def test_usage_hours_unknown_intervals_never_become_zero_cpu(self) -> None:
+        cases = (("same instant", 0, "boot-a", 42, 200), ("reset", 60, "boot-a", 42, 50), ("boot", 60, "boot-b", 42, 200),
+                 ("cgroup", 60, "boot-a", 43, 200),
+                 ("gap", report.MAX_SAMPLE_GAP_S + 1, "boot-a", 42, 200))
+        for name, elapsed, boot, identity, counter in cases:
+            with self.subTest(case=name):
+                start = datetime(2026, 10, 2, 12, tzinfo=UTC)
+                self.write_usage(
+                           self.usage_sample(start.isoformat(), 12 * GIB, cpu=100),
+                           self.usage_sample((start + timedelta(seconds=elapsed)).isoformat(), 12 * GIB,
+                                             cpu=counter, identity=identity, boot=boot))
+                with mock.patch.dict(os.environ, {"USER_ZONE": "UTC"}):
+                    text = self.usage_text("2026-10-02")
+                row = next(row for row in self.usage_cells(text) if "2026-10-02 12:00" in row["Hour"])
+                self.assertEqual(row["Builds CPU cores"], "— (0)")
+                self.assertEqual(row["Builds read bytes"], "— (0)")
+                self.assertEqual(row["Builds written bytes"], "— (0)")
+
+    def test_memory_held_rolling_window_ends_now_and_dated_window_ends_local_day(self) -> None:
+        self.write_usage(
+                   self.usage_sample("2026-10-01T11:59:59Z", 40 * GIB),
+                   self.usage_sample("2026-10-01T12:00:01Z", 8 * GIB),
+                   self.usage_sample("2026-10-02T11:59:59Z", 12 * GIB),
+                   self.usage_sample("2026-10-02T12:00:01Z", 40 * GIB))
+        _ = index.update()
+        with closing(index.read_only()) as connection, mock.patch.dict(os.environ, {"USER_ZONE": "UTC"}), \
+             mock.patch.object(store, "host_name", return_value="natedev"):
+            with mock.patch.object(report, "datetime", wraps=datetime,
+                                   now=mock.Mock(return_value=datetime(2026, 10, 2, 12, tzinfo=UTC))):
+                line = report.memory_held_line(connection)
+            dated = report.memory_held_line(connection, "2026-10-02")
+        self.assertIn("average 10.0 GiB", line)
+        self.assertIn("average 26.0 GiB", dated)
+
     def test_cpu_disk_pressure_follows_memory_and_reports_two_hosts(self) -> None:
         self.write(self.root / "natedev" / "samples-2026-10.jsonl",
                    sample(STAMP, cpu_stall_some_us=10_000_000, io_stall_some_us=1_000_000,
@@ -2412,14 +2861,14 @@ class ReportTests(unittest.TestCase):
         self.assertIn("natedev: CPU some 41.2%, full —; IO some 3.1%, full 1.0%; CPU idle 52.0%, iowait 0.4% (of 1.0 min sampled)", section)
         self.assertIn("mac: CPU some 10.0%, full 5.0%; IO some 0.0%, full 0.0%; CPU idle 80.0%, iowait 10.0% (of 2.0 min sampled)", section)
 
-    def test_cpu_disk_pressure_counts_reboot_counters_from_zero(self) -> None:
+    def test_cpu_disk_pressure_does_not_count_across_a_reboot(self) -> None:
         self.write(self.root / "natedev" / "samples-2026-10.jsonl",
                    sample(STAMP, cpu_stall_some_us=99_000_000, io_stall_some_us=9_000_000,
                           cpu_idle_ticks=9000, cpu_iowait_ticks=900, cpu_total_ticks=10000),
                    sample("2026-10-02T12:01:00.000Z", boot_id="new-boot", cpu_stall_some_us=30_000_000,
                           io_stall_some_us=6_000_000, cpu_idle_ticks=200, cpu_iowait_ticks=20, cpu_total_ticks=1000))
         section = self.section_lines(self.render(), "### CPU and disk pressure")
-        self.assertIn("natedev: CPU some 50.0%, full —; IO some 10.0%, full —; CPU idle 20.0%, iowait 2.0% (of 1.0 min sampled)", section)
+        self.assertIn("CPU and IO samples: none.", section)
 
     def test_cpu_disk_pressure_long_gap_is_not_sampled_time(self) -> None:
         start = datetime.fromisoformat(STAMP)
@@ -2487,7 +2936,7 @@ class ReportTests(unittest.TestCase):
         section = self.memory_section()
         self.assertTrue(any("Source:" in line and "60 s" in line and "step" in line and "stall" in line for line in section))
         self.assertTrue(any("8.0 GiB" in line and "7.0 GiB" in line for line in section))
-        self.assertTrue(any("3.5 s" in line and "1.5 s" in line for line in section))
+        self.assertTrue(any("3.0 s" in line and "1.4 s" in line for line in section))
         self.assertTrue(any("peak builds 4.0 GiB, peak CI 5.0 GiB (process memory)" in line for line in section))
         self.assertIn("memory waits: none", section)
 
@@ -2501,7 +2950,7 @@ class ReportTests(unittest.TestCase):
         section = self.memory_section()
         self.assertFalse(any(line.startswith("|") for line in section))
         self.assertTrue(any("4.0 GiB" in line and "2.0 GiB" in line for line in section))
-        self.assertTrue(any("some 0.0 s" in line and "full 0.0 s" in line for line in section))
+        self.assertTrue(any("some unavailable" in line and "full unavailable" in line for line in section))
 
     def test_memory_pressure_compares_adjacent_samples_per_host(self) -> None:
         self.write(
@@ -2524,7 +2973,7 @@ class ReportTests(unittest.TestCase):
             sample(STAMP, stall_some_us=12_000_000, stall_full_us=3_000_000),
         )
         section = self.memory_section()
-        self.assertTrue(any("some 0.0 s" in line and "full 0.0 s" in line for line in section))
+        self.assertTrue(any("some unavailable" in line and "full unavailable" in line for line in section))
 
     def test_memory_pressure_counts_counter_rise_across_midnight_when_samples_are_close(self) -> None:
         self.addCleanup(time.tzset)
@@ -2754,8 +3203,8 @@ class ReportTests(unittest.TestCase):
         }
         self.write(self.root / "natedev" / "2026-10.jsonl", step("one"))
 
-        with mock.patch("report.disk.read_snapshot", return_value=snapshot) as read_snapshot:
-            with mock.patch("sync.sync_time", return_value="12:14 EDT"):
+        with mock.patch("scripts.buildlog.report.disk.read_snapshot", return_value=snapshot) as read_snapshot:
+            with mock.patch("scripts.buildlog.sync.sync_time", return_value="12:14 EDT"):
                 lines = self.render().splitlines()
 
         self.assertLess(lines.index("### Disk: natedev"), lines.index("### Summary: successes"))
@@ -2794,12 +3243,28 @@ class ReportTests(unittest.TestCase):
             "free": 2**30,
             "floor": None,
         }
-        with mock.patch("report.disk.read_snapshot", return_value=snapshot):
+        with mock.patch("scripts.buildlog.report.disk.read_snapshot", return_value=snapshot):
             lines = self.render().splitlines()
 
         self.assertLess(lines.index("### Disk: natedev"), lines.index("### Summary"))
         self.assertIn("| free | 1.0 GiB |", lines)
         self.assertNotIn("free (floor", "\n".join(lines))
+
+    def test_disk_section_names_each_filesystem_once(self) -> None:
+        snapshot: disk.DiskSnapshot = {
+            "measured_at": "2026-10-04T16:14:00+00:00", "host": "natedev", "rows": [],
+            "used": 10 * (2**30), "free": (2**30), "floor": None,
+            "filesystems": [
+                {"path": "/", "device": "1:1", "device_name": "root", "used": 10 * (2**30), "free": (2**30)},
+                {"path": "/build", "device": "2:1", "device_name": "build", "used": 20 * (2**30), "free": 3 * (2**30)},
+                {"path": "/alias", "device": "2:1", "device_name": "build", "used": 20 * (2**30), "free": 3 * (2**30)},
+            ],
+        }
+        with mock.patch("scripts.buildlog.report.disk.read_snapshot", return_value=snapshot):
+            text = "\n".join(report.disk_section())
+        self.assertIn("/build (2:1, build) free | 3.0 GiB", text)
+        self.assertIn("/ (1:1, root) free | 1.0 GiB", text)
+        self.assertNotIn("/alias", text)
 
     def test_disk_section_clamps_other_when_rows_exceed_used(self) -> None:
         unit = 2**30
@@ -2811,11 +3276,36 @@ class ReportTests(unittest.TestCase):
             "free": unit,
             "floor": None,
         }
-        with mock.patch("report.disk.read_snapshot", return_value=snapshot):
+        with mock.patch("scripts.buildlog.report.disk.read_snapshot", return_value=snapshot):
             lines = report.disk_section()
 
         self.assertIn("| other | 0.0 GiB |", lines)
         self.assertNotIn("| other | -20.0 GiB |", lines)
+
+    def test_disk_fallback_counts_top_level_rows_and_keeps_walk_order(self) -> None:
+        gibibyte = 1 << 30
+        snapshot: disk.DiskSnapshot = {
+            "measured_at": "2026-10-04T16:14:00+00:00",
+            "host": "natedev",
+            "rows": [
+                {"label": "/build/hana", "bytes": 8 * gibibyte},
+                {"label": "/build/hana/research", "bytes": 6 * gibibyte, "within": "/build/hana"},
+                {"label": "/build/hana/research/b4check", "bytes": 5 * gibibyte, "within": "/build/hana/research"},
+                {"label": "/build/sccache", "bytes": 3 * gibibyte},
+            ],
+            "used": 15 * gibibyte, "free": 2 * gibibyte, "floor": None,
+        }
+
+        with mock.patch.object(disk, "read_snapshot", return_value=snapshot):
+            lines = report.disk_section()
+
+        self.assertEqual([line for line in lines if line.startswith(("| /build/", "| other"))], [
+            "| /build/hana | 8.0 GiB |",
+            "| /build/hana/research | 6.0 GiB |",
+            "| /build/hana/research/b4check | 5.0 GiB |",
+            "| /build/sccache | 3.0 GiB |",
+            "| other | 4.0 GiB |",
+        ])
 
     def test_disk_table_reads_old_and_new_snapshot_shapes(self) -> None:
         base: disk.DiskSnapshot = {
@@ -2842,9 +3332,20 @@ class ReportTests(unittest.TestCase):
         disk.write_snapshot(expanded)
         self.assertEqual(report.disk_section(), old_lines)
         self.assertIn("| /tmp | 1.0 GiB |", old_lines)
+        for capacity_at in (base["measured_at"], "2026-10-04T16:24:00+00:00"):
+            with self.subTest(capacity_measured_at=capacity_at):
+                disk.write_snapshot({**expanded, "capacity_measured_at": capacity_at})
+                with mock.patch.object(sync, "sync_time", side_effect=[base["measured_at"], capacity_at]):
+                    lines = report.disk_section()
+                if capacity_at == base["measured_at"]:
+                    expected = f"Measured by the buildlog disk job at {base['measured_at']}"
+                else:
+                    expected = (f"Folder sizes measured by the buildlog disk job at {base['measured_at']}; "
+                                f"free and used space at {capacity_at}")
+                self.assertIn(f"{expected}: allocated blocks, each hard-linked file once.", lines)
 
     def test_no_disk_section_without_snapshot(self) -> None:
-        with mock.patch("report.disk.read_snapshot", return_value=None):
+        with mock.patch("scripts.buildlog.report.disk.read_snapshot", return_value=None):
             lines = self.render().splitlines()
 
         self.assertFalse(any(line.startswith("### Disk:") for line in lines))
@@ -2859,10 +3360,10 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(sync.sync_time("2026-10-02T16:14:00+00:00", now), "2026-10-02 12:14 EDT")
 
     def test_nearest_rank_matches_p95_boundaries_and_single_value(self) -> None:
-        self.assertEqual(report.nearest_rank(list(range(1, 21)), 95), 19)
-        self.assertEqual(report.nearest_rank(list(range(1, 22)), 95), 20)
-        self.assertEqual(report.nearest_rank([37], 95), 37)
-        self.assertEqual(report.nearest_rank([360, 720, 1080, 1440], 75), 1080)
+        self.assertEqual(moments.nearest_rank(list(range(1, 21)), 95), 19)
+        self.assertEqual(moments.nearest_rank(list(range(1, 22)), 95), 20)
+        self.assertEqual(moments.nearest_rank([37], 95), 37)
+        self.assertEqual(moments.nearest_rank([360, 720, 1080, 1440], 75), 1080)
 
     def test_ci_freshness_for_today_and_a_past_day(self) -> None:
         now = datetime.now(UTC)
@@ -2920,9 +3421,11 @@ class ReportTests(unittest.TestCase):
         _ = (self.root / "sync_paused.json").write_text(json.dumps({
             "since": "2026-10-06T11:00:00Z", "why": "Mac hold",
         }))
-        note = report.mac_note()
-        self.assertTrue(note.startswith("Mac: sync paused since "))
-        self.assertIn("(Mac hold). Mac rows as of the ", note)
+        lines = report.peer_sync_lines()
+        mac = [line for line in lines if line.startswith("mac (")]
+        self.assertEqual(len(mac), 1)
+        self.assertIn("sync globally paused (Mac hold); run buildlog sync resume", mac[0])
+        self.assertIn("last successful exchange", mac[0])
 
     def test_every_step_kind_and_summary_places_p95_after_average(self) -> None:
         kinds = ("check", "clippy", "doc", "nextest", "mend", "fmt")
@@ -2984,7 +3487,15 @@ class PowerProfileTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "buildlog"
         point_root_at(self, self.root)
         self.addCleanup(time.tzset)
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"TZ": "UTC", "USER_ZONE": "UTC"})))
+        config = self.root.parent / "config"
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            **config_environment(config), "TZ": "UTC", "USER_ZONE": "UTC",
+        })))
+        write_edited_crate_maximum(config, 3)
+        # These fixtures exercise build/profile comparisons. Memory moments
+        # have independent fixtures and must not change the profile assertions.
+        _ = cast(object, self.enterContext(mock.patch.object(moments, "MOMENTS", tuple(
+            event for event in moments.MOMENTS if isinstance(event, moments.BuildMoment)))))
         time.tzset()
 
     def write(self, *records: Record) -> None:
@@ -3004,7 +3515,8 @@ class PowerProfileTests(unittest.TestCase):
 
     def rows(self, lines: list[str]) -> list[list[str]]:
         return [[cell.strip() for cell in line.strip("|").split("|")]
-                for line in lines if line.startswith("| ") and not line.startswith("| Kind |")]
+                for line in lines if line.startswith("| ") and not line.startswith("| Kind |")
+                and len(line.strip("|").split("|")) == 8]
 
     def profiled(self, at: str, profile: str = "performance", since: str | None = None) -> Record:
         return sample(at, power_profile=profile, power_profile_since=since)
@@ -3102,12 +3614,15 @@ class PowerProfileTests(unittest.TestCase):
                  caller="verify", crates_compiled=1),
         )
         lines = self.section()
-        self.assertEqual([line for line in lines if line], [
-            "### Power profile",
+        self.assertEqual([line for line in lines if line and (
+            line.startswith(("### ", "Profile now:", "Before ", "No step ran")))], [
+            "### Before and after",
             "Profile now: performance, since 2026-10-13 12:00:00 UTC.",
             "Before 2026-10-13 12:00:00 UTC (profile not recorded) vs after (performance):",
             "No step ran with the same kind, caller and rebuild class on both sides.",
         ])
+        self.assertEqual(self.rows(lines), [])
+        self.assertFalse(any(line.startswith("Source: natedev steps that passed") for line in lines))
 
     def test_p50_uses_nearest_rank_rather_than_interpolated_median(self) -> None:
         records = [self.profiled("2026-10-13T12:00:00.000Z")]
@@ -3175,9 +3690,10 @@ class PowerProfileTests(unittest.TestCase):
         self.write(self.profiled("2026-10-06T00:01:00.000Z", since=since),
                    self.profiled("2026-10-13T12:00:00.000Z", since="2026-10-13T11:00:00.000Z"))
         lines = self.section()
-        self.assertEqual([line for line in lines if line], [
-            "### Power profile", "Profile now: performance, since 2026-10-06 00:00:00 UTC.",
+        self.assertEqual([line for line in lines if line and line.startswith(("### ", "Profile now:", "Before "))], [
+            "### Before and after", "Profile now: performance, since 2026-10-06 00:00:00 UTC.",
         ])
+        self.assertEqual(self.rows(lines), [])
 
     def test_no_profiled_natedev_sample_omits_section(self) -> None:
         self.write(sample(STAMP), sample("2026-10-13T12:00:00.000Z", host="macbook", power_profile="balanced"))

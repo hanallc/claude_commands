@@ -1,10 +1,22 @@
 # Quiet defaults: no timer or footer unless asked, and phase-note pruning on the snapshot timer
 
+The `agent-notes` job in `scripts/maintenance/agent_notes_job.py` replaces the snapshot timer.
+It reads `parts.<part>.interval_seconds` and `parts.<part>.timeout_seconds` in `config/agent_notes.conf`.
+`herdr-upkeep` handles layout saves and detection rules.
+It reads `job.interval_seconds` and `job.timeout_seconds` in `config/herdr_upkeep.conf`.
+The project removed the desktop note and shutdown recovery snapshots.
+The phase notes below describe the earlier implementation.
+
+> Scheduler update (2026-10-31). The agent-notes job handles notes, quota alerts, the pacer and refusal moves.
+> It also handles crash recovery, phase-note pruning, the hierarchy note and its vault commit.
+> `job.timeout_seconds` in `config/agent_notes.conf` limits each pass.
+> The watchdog no longer sends notices or pushes.
+
+
 > **Status: IMPLEMENTATION PLAN — both phases built; the nix change waits on the showrunner and the user's rebuild.**
 
 > **As-built disposition: amend** — `docs/as-built/showrunner-automation.md`, `docs/as-built/session-notifier.md`, `docs/as-built/phase-tables.md`
 
-> **Production: build-followups** — unit `enh-showrunner-unit`; production doc `docs/plans/build-followups-production.md`
 
 ## Source
 
@@ -78,7 +90,7 @@
 | `scripts/direct/phase_table.py` | model-study; read only, not changed | 2 |
 | `/etc/nixos/modules/linux/agent-sessions-snapshot.py` | the showrunner applies; the user rebuilds | 2 |
 
-No phase touches `scripts/shutdown/*`, so neither waits on shutdown-unit's phases 8-9.
+No phase touches `scripts/agents/*`, so neither waits on shutdown-unit's phases 8-9.
 
 ## Gate, every phase
 

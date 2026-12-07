@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-from scripts.lib.test_agents_registry import ExactRows, registry_text, write_registry
-
-from scripts.whoami.note_file import note_name
-
 import io
 import base64
 import json
@@ -15,59 +11,117 @@ import shutil
 import sys
 import tempfile
 import unittest
-from collections.abc import Callable
-from contextlib import redirect_stderr
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, redirect_stderr
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import ClassVar, cast, override
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+from scripts.lib import conf
+from scripts.lib.py_floor_test_support import interpreter_cache_environment
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.message import session_send
+from scripts.lib.test_models_registry import ExactRows, registry_text, write_registry
+from scripts.whoami.credit_accounts_test_support import hold_credit_accounts, set_credits
+from scripts.whoami.account_test_support import create_claude_account
 
-import quota_alert
-from push_texts import RenderedPush
+
+from scripts.whoami import quota_alert
+from scripts.notify.push_texts import RenderedPush
 from scripts.whoami import agent_accounts
-from agent_accounts import ClaudeAccountsInUse, CodexHomeSource, Quota, Report
-import agent_notes
-import session_table
-import note_file
-import account
-import usage_store
-from agent_notes import local_reset
-from note_file import read_note
-from scripts.accounts import accounts, moves, next_moves, role_map
-from scripts.production import showrunners
+from scripts.whoami.agent_accounts import ClaudeAccountsInUse, CodexHomeSource, Quota, Report
+from scripts.whoami import agent_notes
+from scripts.whoami import session_table
+from scripts.whoami import note_file
+from scripts.whoami import account
+from scripts.whoami import usage_store
+from scripts.whoami.agent_notes import local_reset
+from scripts.whoami.note_file import read_note
+from scripts.accounts import accounts, moves, next_moves, role_map, worker_names
+from scripts.production import codex_hard_stop, showrunners
+from scripts.production.codex_hard_stop_test_support import isolated_hard_stop
+from scripts.production.staff_test_support import isolated_staff_file, fixture_member
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "message"))
-import send
-# send puts scripts/notify on the path.
-from user_action import ActionRequired, UserAction, parse_user_action
+from scripts.message import send
+from scripts.notify.user_action import ActionRequired, UserAction, parse_user_action
 
 Notes = list[quota_alert.AgentNote]
 
 REGISTRY = registry_text({
     'assignments': ExactRows({'direct': 'codex', 'cli': 'claude',
-                              'module_review': 'codex   # a trailing comment', 'ask_a_friend': 'caller'}),
+                              'design_roles': 'codex   # a trailing comment'}),
     'direct.codex': ExactRows({'impl': 'gpt-6-sol:high'}),
     'direct.claude': ExactRows({'impl': 'opus:high'}),
-    'cli.codex': ExactRows({'commit_prep': 'gpt-6-sol:high'}),
-    'cli.claude': ExactRows({'commit_prep': 'sonnet:high'}),
-    'module_review.codex': ExactRows({'review': 'gpt-6-sol:xhigh'}),
-    'module_review.claude': ExactRows({'review': 'opus:max'}),
-    'ask_a_friend.codex': ExactRows({'consultation': 'gpt-6-sol:max'}),
-    'ask_a_friend.claude': ExactRows({'consultation': 'opus:max'}),
+    'cli.codex': ExactRows({}),
+    'cli.claude': ExactRows({}),
+    'design_roles.codex': ExactRows({'reviewer': 'gpt-6-sol:xhigh'}),
+    'design_roles.claude': ExactRows({'reviewer': 'opus:max'}),
     'codex.agents': ExactRows({'gpt-6-sol': 'low,medium,high,xhigh,max'}),
     'claude.agents': ExactRows({'opus': 'low,medium,high,xhigh,max', 'sonnet': 'low,medium,high'}),
 })
 
 REAL_RECIPIENTS = quota_alert.recipients
 REAL_TELL_USER = quota_alert.tell_user
+REAL_SWAP = accounts.swap
+REAL_LAUNCH_WORKER_MOVES = cast(Callable[[str, str], None], getattr(accounts, "_launch_worker_moves"))
 REFUSAL_ACTION = "At chatgpt.com/codex/settings/usage, add credits for account codex1."
+
+
+class WorkerModeRequests(list[list[str]]):
+    """Notice requests; `stops` holds the requests that stop the Codex workers, `fyi` each producer copy."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stops: list[list[str]] = []
+        self.fyi: list[tuple[str, str]] = []
+        self.account_cleanups: list[tuple[Path, str]] = []
+
+    def finish_account_cleanups(self, result: int = 0) -> None:
+        for home, token in self.account_cleanups:
+            _ = quota_alert.run_weekly_zero_cleanup(home, token, lambda _workers: result)
+        self.account_cleanups.clear()
+
+
+    def record_command(self, arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        if "--no-block" in arguments:
+            script = arguments.index("--") + 2
+            if Path(arguments[script]).name == "send.py":
+                self.fyi.append((arguments[arguments.index("--to") + 1], arguments[arguments.index("--text") + 1]))
+            elif "--from" in arguments:
+                self.append(arguments[arguments.index("--from"):])
+            else:
+                self.stops.append([Path(arguments[script]).name, *arguments[script + 1:]])
+                environment = dict(argument.removeprefix("--setenv=").split("=", 1)
+                                   for argument in arguments[:script] if argument.startswith("--setenv="))
+                if token := environment.get(codex_hard_stop.CLEANUP_REQUEST_ENV):
+                    self.account_cleanups.append((Path(environment[codex_hard_stop.CLEANUP_HOME_ENV]), token))
+            return subprocess.CompletedProcess(arguments, 0, "", "")
+        run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+        return run(arguments, **options)
+
+
+@contextmanager
+def worker_mode_broadcasts() -> Generator[WorkerModeRequests]:
+    """Record notice and worker stop requests without starting transient units."""
+    sent = WorkerModeRequests()
+
+    class NoticeProcesses:
+        @staticmethod
+        def run(arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            return sent.record_command(arguments, **options)
+
+        def __getattr__(self, name: str) -> object:
+            return cast(object, getattr(subprocess, name))
+
+    with mock.patch.object(quota_alert, "subprocess", NoticeProcesses()):
+        yield sent
 
 
 def running(*names: str) -> list[quota_alert.Showrunner]:
     """Running showrunners called `names`, as their update timers and session records would give them."""
-    return [quota_alert.Showrunner(session=name, socket=f"/{name}.sock", slug=name.replace(" ", "-"),
+    return [quota_alert.Showrunner(session=name, socket=f"/{name}.sock", name=name,
                                    zone="America/Los_Angeles", doc="") for name in names]
 
 
@@ -77,12 +131,39 @@ def configured_recipients(config: quota_alert.Config, here: str | None = None) -
 
 
 def setUpModule() -> None:
-    """The times these tests expect are Pacific; the user's zone setting must not change them."""
+    """Isolate the process table, time zone, and role map."""
+    _ = unittest.enterModuleContext(isolated_hard_stop())
     unittest.enterModuleContext(mock.patch.dict(os.environ, {"USER_ZONE": "America/Los_Angeles"}))
     _ = unittest.enterModuleContext(mock.patch.object(role_map, "is_role_map_host", return_value=True))
     _ = unittest.enterModuleContext(mock.patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected ssh")))
     root = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory())).resolve()
     _ = unittest.enterModuleContext(mock.patch.object(showrunners, "NOTIFIER_STATE_DIR", root))
+
+
+def fixture_configuration(root: Path) -> dict[str, str]:
+    """Copy the config and set the worker-mode messages that these tests assert."""
+    configuration = root / "config"
+    environment = config_environment(configuration)
+    _ = write_config_fixture(configuration / "accounts.conf",
+        "no_worker_mode_on=Codex workers have no capacity. Send no assign. Do your current work yourself: "
+        + "write the code, run the tests and do the reviews directly. Keep to this rule until the workers-back notice arrives.\n"
+        + "no_worker_mode_off=Codex workers are up again. Use workers again. This notice ends no-worker mode.\n"
+        + "no_worker_mode_fyi=morty dwight\nusage_stale_minutes=10\nrefusal_reset_wait_minutes=20\n"
+        + "half_point_pace_minutes=30\nhold_default_minutes=40\n")
+    return environment
+
+
+def write_quota_cli_fixture(path: Path) -> None:
+    """Supply model rows for both CLI families in quota tests."""
+    _ = write_config_fixture(path,
+        "merge_branch.codex.model=gpt-6-sol:high\ninteractive.codex.model=gpt-6-sol:high\n"
+        + "merge_branch.claude.model=sonnet:high\ninteractive.claude.model=opus:max\n")
+
+
+def select_fixture_registry(test: unittest.TestCase, root: Path) -> Path:
+    """Select the fixture registry for both Python and shell readers."""
+    _ = cast(object, test.enterContext(mock.patch.dict(os.environ, fixture_configuration(root))))
+    return conf.path("models")
 
 
 class QuotaReminderFixture(unittest.TestCase):
@@ -96,29 +177,38 @@ class QuotaReminderFixture(unittest.TestCase):
         self.push_errors: list[quota_alert.PushDelivery] = []
         self.pushed: list[tuple[str, str, quota_alert.Ask]] = []
         self.noted: list[RenderedPush] = []
+        self.broadcasts: WorkerModeRequests = WorkerModeRequests()
+        self.credits: set[str] = set()
 
     @override
     def setUp(self) -> None:
         self.root = self.fixture_root()
+        self.credits = hold_credit_accounts(self)
+        _ = self.enterContext(mock.patch("socket.gethostname", return_value=role_map.ROLE_MAP_HOST))
+        self.broadcasts = self.enterContext(worker_mode_broadcasts())
+        _ = self.enterContext(mock.patch.object(accounts, "_launch_worker_moves", return_value=None))
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        _ = (self.root / "staff.json").write_text('{"schema":2,"rows":[]}\n')
         _ = self.enterContext(mock.patch.object(session_table, "live_sessions", return_value=session_table.ReadSessions({}, frozenset())))
+        _ = select_fixture_registry(self, self.root)
         environment_context = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "HOME": str(self.root), "AGENT_NOTES_DIR": str(self.root),
+            "XDG_STATE_HOME": str(self.root / "state"),
         })))
         del environment_context
         self.prepare_files()
+        _ = self.enterContext(mock.patch.object(accounts, "_launch_worker_moves", return_value=None))
         _ = self.enterContext(mock.patch.object(note_file, "AGENTS_DIR", self.root))
         _ = self.enterContext(mock.patch.object(agent_notes, "READINGS_LOG", self.root / "readings.jsonl"))
-        config = self.root / "showrunners.json"
-        registry = self.root / "agents.conf"
-        for name, value in (("CONFIG", config), ("STATE", self.root / "state.json"), ("relay", self.relay),
-                            ("tell_user", self.tell_user), ("REGISTRY", registry)):
+        for name, value in (("STATE", self.root / "state.json"), ("relay", self.relay),
+                            ("tell_user", self.tell_user)):
             patcher = mock.patch.object(quota_alert, name, value)
             _ = patcher.start()
             self.addCleanup(patcher.stop)
         recipients_patch = mock.patch.object(quota_alert, "recipients", configured_recipients)
         _ = recipients_patch.start()
         self.addCleanup(recipients_patch.stop)
-        # A fresh sync stamp and no Codex config keep agents_config.sh from syncing the catalog into the fixture.
+        # A fresh sync stamp and no Codex config keep models_config.sh from syncing the catalog into the fixture.
         synced = self.root / "catalog synced"
         for key, value in (("CODEX_CATALOG_SYNC_STATE_FILE", synced), ("CODEX_CONFIG_FILE", self.root / "absent"),
                            ("CODEX_MODELS_CACHE_FILE", self.root / "absent")):
@@ -132,18 +222,23 @@ class QuotaReminderFixture(unittest.TestCase):
 
     def prepare_files(self) -> None:
         """Write the immutable starting account and registry documents."""
-        (self.root / ".claude/config").mkdir(parents=True)
-        _ = (self.root / ".claude/config/accounts.json").write_text(
-            json.dumps({"workers": "codex1"}))
+        state = worker_names.migrated_accounts_state(self.root)
+        state.file.parent.mkdir(parents=True)
+        _ = state.file.write_text(json.dumps({"workers": "codex1"}))
         _ = (self.root / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "someone@example.com"}}))
         codex_home = self.root / ".codex"
         codex_home.mkdir()
         claims = base64.urlsafe_b64encode(json.dumps({"email": "someone@example.com"}).encode()).decode().rstrip("=")
         _ = (codex_home / "auth.json").write_text(json.dumps({"tokens": {"id_token": f"header.{claims}.signature"}}))
-        _ = (self.root / "showrunners.json").write_text(json.dumps({
-            "threshold_percent": 1, "repeat_minutes": 30, "stall_minutes": 5,
-            "faults_to": "natedev", "always": ["natedev"]}))
-        _ = write_registry((self.root / "agents.conf"), base_text=REGISTRY)
+        _ = (self.root / "config/showrunners.conf").write_text(("""# range: 0..
+threshold_percent=1
+# range: 0..
+stall_minutes=5
+faults_to=natedev
+always=natedev
+"""))
+        _ = write_registry(self.root / "config/models.conf", base_text=REGISTRY)
+        write_quota_cli_fixture(self.root / "config/cli.conf")
         (self.root / "catalog synced").touch()
 
     @staticmethod
@@ -185,13 +280,13 @@ class QuotaReminderFixture(unittest.TestCase):
             _ = deliver()
         sends: dict[str, tuple[str, UserAction]] = {}
         for command in commands:
-            self.assertEqual(command[:2], [sys.executable, str(quota_alert.SEND)])
+            self.assertEqual(command[:2], [sys.executable, str(session_send.SEND_SCRIPT)])
             with redirect_stderr(io.StringIO()) as refusal:
                 try:
                     options = send.parse(command[2:])
                 except SystemExit:
                     self.fail(f"send.py refused {command[2:]}: {refusal.getvalue().strip().splitlines()[-1]}")
-            from push_texts import render
+            from scripts.notify.push_texts import render
             values = dict(value.split("=", 1) for value in command[command.index("--text-id") + 2:] if "=" in value)
             push = render(command[command.index("--text-id") + 1], **values)
             options = options._replace(summary=push.title, action=push.action)
@@ -266,28 +361,13 @@ class QuotaReminderFixture(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(account, "account_of",
             return_value=account.Account("claude", identity.login, identity.label)))
 
-    def stored_room(self, login: str, left: float, days: float) -> None:
-        import usage_store
-        saved = usage_store.load()
-        saved[usage_store.key("Claude", login)] = usage_store.StoredUsage(weekly=usage_store.StoredWindow(
-            left=left, at=datetime.now(timezone.utc).isoformat(),
-            resets=(datetime.now(timezone.utc) + timedelta(days=days)).isoformat()))
-        file = usage_store.store_file()
-        file.parent.mkdir(parents=True, exist_ok=True)
-        _ = file.write_text(json.dumps(saved))
-
     def configure_claude_roles(self) -> None:
         _ = (self.root / ".claude").mkdir(exist_ok=True)
         _ = (self.root / ".claude.json").write_text(
             json.dumps({"oauthAccount": {"emailAddress": "showrunner@example.invalid"}}), encoding="utf-8",
         )
-        _ = (self.root / "claude2.md").write_text("---\nlogin: showrunner@example.invalid\n---\n")
         for label, login in (("claude1", "spare@example.invalid"), ("claude2", "showrunner@example.invalid"), ("claude3", "unit@example.invalid")):
-            self.assertEqual(accounts.setup(label), [])
-            _ = (self.root / note_name(label)).write_text(f"---\nlogin: {login}\n---\n")
-            _ = (accounts.account_dir(label) / ".claude.json").write_text(
-                json.dumps({"oauthAccount": {"emailAddress": login}}), encoding="utf-8",
-            )
+            create_claude_account(label, login)
         self.set_claude_activity("claude3")
 
     def assignments(self) -> dict[str, str]:
@@ -325,6 +405,7 @@ class SeededQuotaReminderFixture(QuotaReminderFixture):
         root = Path(directory.name).resolve()
         cls.seed, cls.case = root / "seed", root / "case"
         cls.seed.mkdir()
+        _ = cast(object, cls.enterClassContext(mock.patch.dict(os.environ, fixture_configuration(cls.seed))))
         builder = cls()
         builder.root = cls.seed
         QuotaReminderFixture.prepare_files(builder)
@@ -341,9 +422,15 @@ class SeededQuotaReminderFixture(QuotaReminderFixture):
         pass
 
 
+def complete_worker_moves(readings: quota_alert.CodexAlertPassReadings,
+                          now: datetime) -> quota_alert.CodexAlertPassReadings:
+    """Run the private detached move, then let the next pass consume its result."""
+    _ = accounts.move_workers(role_map.read_role_map().workers, follow_role=True)
+    return quota_alert.run_workers_next_moves(readings, now)
+
+
 class CodexZeroEpisodeFixture(unittest.TestCase):
     root: Path = Path()
-
     now: datetime = datetime.now(timezone.utc)
 
     def __init__(self, methodName: str = "runTest") -> None:
@@ -351,13 +438,24 @@ class CodexZeroEpisodeFixture(unittest.TestCase):
         self.phone: mock.MagicMock = mock.MagicMock()
         self.relay: mock.MagicMock = mock.MagicMock()
         self.swap: mock.MagicMock = mock.MagicMock()
+        self.credits: set[str] = set()
+        self.broadcasts: WorkerModeRequests = WorkerModeRequests()
 
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.broadcasts = self.enterContext(worker_mode_broadcasts())
+        self.credits = hold_credit_accounts(self)
+        _ = self.enterContext(mock.patch.object(accounts, "_launch_worker_moves", return_value=None))
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        _ = (self.root / "staff.json").write_text('{"schema":2,"rows":[]}\n')
+        _ = fixture_member("producer", name="director")
+        _ = fixture_member("showrunner", name="runner")
         self.now = datetime.now(timezone.utc).replace(microsecond=0)
+        registry = select_fixture_registry(self, self.root)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            "HOME": str(self.root), "AGENT_NOTES_DIR": str(self.root), "USER_ZONE": "UTC",
+            **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.root), "AGENT_NOTES_DIR": str(self.root), "USER_ZONE": "UTC",
+            "XDG_STATE_HOME": str(self.root / "state"),
             "CODEX_CONFIG_FILE": str(self.root / "absent"), "CODEX_MODELS_CACHE_FILE": str(self.root / "absent"),
             "CODEX_CATALOG_SYNC_STATE_FILE": str(self.root / "synced"),
         })))
@@ -365,13 +463,16 @@ class CodexZeroEpisodeFixture(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(note_file, "AGENTS_DIR", self.root))
         _ = self.enterContext(mock.patch.object(showrunners, "NOTIFIER_STATE_DIR", self.root / "notifier"))
         _ = self.enterContext(mock.patch.object(session_table, "live_sessions", return_value=session_table.ReadSessions({}, frozenset())))
-        config = self.root / "showrunners.json"
-        _ = config.write_text(json.dumps({"threshold_percent": 1, "repeat_minutes": 30,
-            "stall_minutes": 5, "faults_to": "director", "always": ["director"]}))
-        registry = self.root / "agents.conf"
+        config = conf.path("showrunners")
+        _ = config.write_text(("""# range: 0..
+threshold_percent=1
+# range: 0..
+stall_minutes=5
+faults_to=director
+always=director
+"""))
         _ = write_registry(registry, base_text=REGISTRY)
-        _ = self.enterContext(mock.patch.object(quota_alert, "CONFIG", config))
-        _ = self.enterContext(mock.patch.object(quota_alert, "REGISTRY", registry))
+        write_quota_cli_fixture(registry.with_name("cli.conf"))
         _ = self.enterContext(mock.patch.object(quota_alert, "STATE", self.root / "alerts.json"))
         _ = self.enterContext(mock.patch.object(os, "uname", return_value=os.uname_result(
             ("Linux", "natedev", "fixture", "fixture", "x86_64"))))
@@ -380,7 +481,7 @@ class CodexZeroEpisodeFixture(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(quota_alert, "showrunners_now", return_value=running("runner")))
         self.phone = self.enterContext(mock.patch.object(quota_alert, "tell_user", return_value=quota_alert.PushSent()))
         self.relay = self.enterContext(mock.patch.object(quota_alert, "relay", return_value=None))
-        self.swap = self.enterContext(mock.patch.object(accounts, "swap", return_value=["workers move to codex2"]))
+        self.swap = self.enterContext(mock.patch.object(accounts, "swap", autospec=True, return_value=accounts.WorkersSwapStarted(())))
         _ = self.enterContext(mock.patch.object(agent_accounts, "prepare_codex_home", return_value=agent_accounts.CodexHomePrepared()))
         for number, folder in ((1, ".codex1"), (2, ".codex"), (3, ".codex3")):
             home = self.root / folder
@@ -394,11 +495,21 @@ class CodexZeroEpisodeFixture(unittest.TestCase):
         path = self.root / f"codex{number}.md"
         _ = path.write_text(f"---\nlogin: account{number}@example.invalid\nrole: worker\nsessions: 0\n"
             + f"weekly_remaining_usage: {left}\ncredit_balance: 6370\n"
-            + f"resets: {(self.now + timedelta(days=2)).isoformat()}\n"
-            + (f"use_credits: {setting}\n" if setting else "") + "---\n")
+            + f"resets: {(self.now + timedelta(days=2)).isoformat()}\n---\n")
+        if setting:
+            set_credits(self.credits, f"codex{number}", setting)
         note = read_note(path)
         assert isinstance(note, note_file.Note)
         return note
+
+    def finish_workers_move(self, *, succeeded: bool) -> None:
+        request = next(entry for entry in reversed(moves.read_moves()) if entry["kind"] == "requested")
+        common = moves.MoveCommon(at=request["at"], tool=request["tool"], subject=request["subject"],
+                                  move_id=request["move_id"])
+        if succeeded:
+            moves.append_move(moves.ConfirmedMove(**common, kind="confirmed"))
+        else:
+            moves.append_move(moves.FailedMove(**common, kind="failed", reason="destination lost room"))
 
     def readings(self, now: datetime, *, selected: int = 1, left: int = 0,
                  balance: str | None = "6370", spare_left: int = 0,
@@ -447,6 +558,12 @@ class CodexZeroEpisodeFixture(unittest.TestCase):
         return [push for call in self.phone.call_args_list
                 if (push := cast(RenderedPush, call.args[0])).id != "quota.codex_next_move"]
 
+    def select_units(self, label: str) -> None:
+        """Write the role map's units selection."""
+        path = role_map.groups_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(json.dumps({"units": label}) + "\n", encoding="utf-8")
+
     def relayed_texts(self) -> list[str]:
         return [cast(str, call.args[1]) for call in self.relay.call_args_list]
 
@@ -467,13 +584,12 @@ class CodexZeroEpisodeFixture(unittest.TestCase):
                     codex_readings=self.stale_workers_target_readings(now))
             push, = self.zero_pushes()
             self.assertEqual(push.id, "quota.paid_credits_queued")
-            self.assertIn("codex1", push.body)
-            for forbidden in ("codex2", "codex3", "Claude", "Within minutes", "workers move"):
-                self.assertNotIn(forbidden, push.body)
-            from push_texts import render
+            self.assertEqual(push.title, "codex1 uses credits until move: 6,370 left")
+            self.assertEqual(push.body, "")
+            from scripts.notify.push_texts import render
             self.assertEqual(push, render("quota.paid_credits_queued", **push.values))
-            self.assertEqual(set(push.values), {"sender", "account", "machine", "credits", "refill"})
-            self.assertIn("workers stop and wait for your queued move", push.body)
+            self.assertEqual(set(push.values), {"sender", "account", "machine", "credits", "refill", "credit_accounts"})
+            self.assertEqual(push.values["credit_accounts"], "codex2 codex3 codex4")
             _ = self.note(1, "off")
             _ = self.alert(self.now + timedelta(minutes=4),
                 spare_accounts=((3, 0, "0"),))
@@ -490,11 +606,32 @@ class CodexRerunFixture(CodexZeroEpisodeFixture):
     def setUp(self) -> None:
         super().setUp()
         _ = (self.root / "rerun-assignments.json").write_text(json.dumps({
-            "direct": "codex", "module_review": "codex", "cli": "claude", "ask_a_friend": "caller"}))
+            "direct": "codex", "design_roles": "codex", "cli": "claude"}))
         _ = self.enterContext(mock.patch.object(quota_alert, "registry_assignments", side_effect=self.read_assignments))
         _ = self.enterContext(mock.patch.object(quota_alert, "edit_registry", side_effect=self.edit_assignments))
         _ = self.enterContext(mock.patch.object(accounts, "check_codex_target", return_value=
             accounts.SelectableCodexAccount(self.root / ".codex3", "account3@example.invalid", "codex3")))
+
+    @override
+    def note(self, number: int, setting: str = "off", *, left: int = 0) -> quota_alert.AgentNote:
+        """Keep credits off so zero allowance tests a real fallback and its recovery."""
+        return super().note(number, setting, left=left)
+
+    @override
+    def readings(self, now: datetime, *, selected: int = 1, left: int = 0,
+                 balance: str | None = "6370", spare_left: int = 0,
+                 spare_accounts: tuple[tuple[int, int, str], ...] = (),
+                 spare_five_hour: tuple[tuple[int, int], ...] = ()) -> quota_alert.CodexAlertPassReadings:
+        """Give recovery passes a current window after the original fixture window expires."""
+        readings = super().readings(now, selected=selected, left=left, balance=balance, spare_left=spare_left,
+                                    spare_accounts=spare_accounts, spare_five_hour=spare_five_hour)
+        checked_homes: list[quota_alert.CodexHomeReading] = []
+        for checked in readings.checked_homes:
+            quotas = [replace(window, resets_at=now + timedelta(days=2))
+                      if window.resets_at is not None and window.resets_at <= now else window
+                      for window in checked.report.quotas]
+            checked_homes.append(replace(checked, report=replace(checked.report, quotas=quotas)))
+        return replace(readings, checked_homes=tuple(checked_homes))
 
     def read_assignments(self) -> dict[str, str]:
         return cast(dict[str, str], json.loads((self.root / "rerun-assignments.json").read_text()))

@@ -1,20 +1,24 @@
 """Real verify.sh token cancellation behavior."""
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch
+
 import os
 import signal
 import subprocess
 import sys
 from unittest.mock import patch
+from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.direct.verify_token_wait_test_support import VERIFY
-from scripts.direct.verify_token_ownership_test_support import VerifyTokenOwnershipFixture, TEST_HANG_GUARD_SECS
+from scripts.direct.verify_token_ownership_test_support import VerifyTokenOwnershipFixture
 from scripts.direct.wait_for_test_state import wait_until
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 class VerifyTokenCancellationTests(VerifyTokenOwnershipFixture):
     def test_group_cleanup_ends_without_pidfd_support(self) -> None:
-        child = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"],
-                                 start_new_session=True)
+        child = self.enterContext(launch([sys.executable, "-c", "import signal; signal.pause()"],
+                                         env=verify_test_environment()))
         try:
             # Pin the race where a killed member is still visible in the first
             # snapshot, so portable cleanup must take its polling branch.
@@ -32,30 +36,26 @@ class VerifyTokenCancellationTests(VerifyTokenOwnershipFixture):
     def test_sigterm_during_the_token_wait_exits_at_once_and_leaves_no_board_entry(self) -> None:
         board = self.root / "board"
         lock = board / "locks" / "cargo.d"
-        first = subprocess.Popen(["bash", str(VERIFY), "check", "sample"], cwd=self.root,
+        first = self.enterContext(launch(["bash", str(VERIFY), "check", "sample"], cwd=self.root,
                                  env={**self.environment, "UNIT_RUN_DIR": str(board),
                                       "UNIT_TEAM_ROLE": "first", "TEST_BLOCK": "1"},
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 start_new_session=True)
-        self.started_groups.add(first.pid)
-        second: subprocess.Popen[bytes] | None = None
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        second: ManagedProcess[bytes] | None = None
         try:
             self.wait_for_running(self.root / "running", first)
-            second = subprocess.Popen(["bash", str(VERIFY), "check", "sample"], cwd=self.root,
+            second = self.enterContext(launch(["bash", str(VERIFY), "check", "sample"], cwd=self.root,
                                       env={**self.environment, "UNIT_RUN_DIR": str(board),
                                            "UNIT_TEAM_ROLE": "second"},
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                      start_new_session=True)
-            self.started_groups.add(second.pid)
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
             acquiring = self.root / "second-acquiring"
             wait_until(acquiring.exists, self.root, TEST_HANG_GUARD_SECS, processes=(second,))
             self.assertIsNone(second.poll(), "second verify exited before it waited for the token")
 
             # The signal goes to verify alone, as a caller's kill would.
             os.kill(second.pid, signal.SIGTERM)
-            self.assertEqual(second.wait(timeout=10), -signal.SIGTERM)
-            self.wait_for_group_exit(second.pid)
-            self.assertEqual(self.live_group_processes(second.pid), [],
+            self.assertEqual(second.wait(timeout=TEST_HANG_GUARD_SECS), -signal.SIGTERM)
+            self.wait_for_group_exit(second.session_id, guardian=second.session_id)
+            self.assertEqual(self.live_owned_processes(second), [],
                              "the token wait outlived its verify")
             self.assertEqual((lock / "holder_pid").read_text(), str(first.pid))
 

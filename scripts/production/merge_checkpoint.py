@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
 """Merge, test, push, promote, and record one production checkpoint.
 
 A unit checkpoint commit without its Change-Review line is held before the merge. After the push,
@@ -8,37 +8,153 @@ work tree. A refused commit warns and never fails the merge. A recorded code che
 phase: the scratch folders of task `phase:<unit>/<phase>` (scripts/lib/scratch.py) are removed.
 """
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import argparse
+import bisect
 import fcntl
 import os
 import re
 import shlex
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
-import tomllib
-from collections.abc import Generator
-from contextlib import contextmanager
+import time
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import partial
 from pathlib import Path, PurePath, PurePosixPath
-from typing import NamedTuple, cast
+from types import FrameType
+from typing import IO, NamedTuple, Never, cast, override
 
-import change_review
-import scratch  # on the path once change_review has put scripts/lib there
-from showrunners import canonical_slug
-from production_units import Production, read_production
-from production_units import Refusal, cell_value, production_field, unit_table
+from scripts.lib import step_report
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from scripts.direct import progress_history  # noqa: E402
-from scripts.production import production_doc  # noqa: E402
+
+def _publication_list(sources: Iterable[Path], record: staff.StaffSnapshot | None,
+                      report_unchanged: bool) -> Iterator[change_review.ResolvedPublicationList]:
+    """Yield the first list that resolves. Report when no list resolves."""
+    from scripts.production.production_doc import FieldAbsent, optional_field
+
+    for source in sources:
+        lines = source.read_text(encoding="utf-8").splitlines()
+        if isinstance(optional_field(lines, "Change review"), FieldAbsent):
+            continue
+
+        from scripts.production import change_review
+
+        result = change_review.list_path_from_lines(source, lines, record=record)
+        if isinstance(result, change_review.ResolvedPublicationList):
+            yield result
+            return
+    if report_unchanged:
+        step_report.report("change review", "ok", "the production doc has no Change review line; no rows written")
+
+
+def _write_publication_changes(repo: Path, production: Path, branch: str, doc: Path, report_unchanged: bool,
+                               record: staff.StaffSnapshot | None,
+                               known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer) -> None:
+    from scripts.production import change_review
+
+    failure = ""
+    warning = ""
+    try:
+        rows = change_review.list_ready_rows(repo, production, branch, record=record, known_producer=known_producer)
+    except change_review.ReviewListDurabilityUnconfirmed as error:
+        rows = list(error.written_rows)
+        warning = f"{error.list_path}: durability unconfirmed after replacement ({error})"
+    except change_review.ReviewListWriteFailed as error:
+        rows = list(error.written_rows)
+        failure = f"{error.list_path} not written: {error}; retry after the repair"
+    except (change_review.ChangeReviewError, OSError) as error:
+        step_report.report("change review", "failed", f"{doc} not written: {error}; retry after the repair")
+        return
+    rows_by_list: dict[Path, list[str]] = {}
+    for row in rows:
+        rows_by_list.setdefault(row.list_path, []).append(row.markdown)
+    if not rows and not failure and not warning and report_unchanged:
+        rows_by_list[doc] = []
+    for path, written in rows_by_list.items():
+        step_report.report("change review", "ok",
+                           f"{len(written)} row(s) added to {path}" + "".join(f"; {row}" for row in written))
+    if warning:
+        step_report.report("change review", "warning", warning)
+    if failure:
+        step_report.report("change review", "failed", failure)
+
+
+def _publish_review_command(arguments: list[str]) -> int:
+    _ = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    _ = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+    parser = argparse.ArgumentParser(prog="merge_checkpoint.py --publish-review")
+    _ = parser.add_argument("repo", type=Path)
+    _ = parser.add_argument("production", type=Path)
+    _ = parser.add_argument("branch")
+    _ = parser.add_argument("--quiet", action="store_true")
+    _ = parser.add_argument("--producer", nargs=2)
+    _ = parser.add_argument("--production-staff", action="store_true")
+    _ = parser.add_argument("--review-doc", action="append", type=Path, default=[])
+    args = parser.parse_args(arguments)
+    from scripts.production import staff
+
+    payload = sys.stdin.read()
+    record = replace(staff.StaffSnapshot.decode(payload), production=cast(bool, args.production_staff)) if payload else None
+    production = cast(Path, args.production)
+    report_unchanged = not cast(bool, args.quiet)
+    for review_list in _publication_list(cast(list[Path], args.review_doc) or [production], record, report_unchanged):
+        from scripts.production import change_review
+
+        producer = cast(list[str] | None, args.producer)
+        known = (change_review.KnownMergeProducer(producer[0], staff.StaffId(producer[1])) if producer
+                 else change_review.UNKNOWN_PRODUCER)
+        _write_publication_changes(cast(Path, args.repo), production, cast(str, args.branch), review_list.path,
+                                   report_unchanged, record, known)
+    return 0
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--publish-review"]:
+    raise SystemExit(_publish_review_command(sys.argv[2:]))
+
+
+from scripts.aws_target.daily_limit import (OUTSIDE_DAILY_LIMIT_FLAG, CountedInDailyLimit, DailyLimitScope,
+                                           daily_limit_scope)
+from scripts.buildlog import record as build_record, store as build_store
+from scripts.copies import copies
+from scripts.lib import build_folders, cancellation, code_pin, git_files, git_merge_tree, merged_branch
+from scripts.lib.atomic_file import is_staging_file_name, prepared_replacement, sync_folder, write_text_atomic
+from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS
+from scripts.production import behavior_check, change_review, checkpoint_gate, land_runs, production_log, promotion
+from scripts.production.gate_modules import GateRefused
+from scripts.worktree import worktree_records, worktrees
+from scripts.lib import land_main, mac_wake, main_publish, main_push_lock, origin_deletion, process_group, scratch, waiting_rows
+from scripts.lib.main_push_lock import merge_lock
+from scripts.lib.main_sync import IN_PROGRESS
+from scripts.production.showrunners import owner_for
+from scripts.production.production_doc import Production, ProductionDocument, Refusal, cell_value, production_field, read_production
+
+from scripts.direct import phase_reservation, progress_history  # noqa: E402
+from scripts.production import gate, production_doc, session_staff, staff, unit_config, unit_lookup, unit_names  # noqa: E402
+from scripts.agents import remote  # noqa: E402
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
+from scripts.message import sessions  # noqa: E402
+from scripts.lib.process_failure import failure_detail  # noqa: E402
+from scripts.lib import conf  # noqa: E402
+from scripts.message import session_send  # noqa: E402
 
 # /zone queues a change for the Mac while it is offline; a promotion's Mac pull sends it.
 ZONE_SCRIPT = Path(__file__).resolve().parents[1] / "lib/zone.py"
-TREE_CHANGED_STATUS = 77
+PYTHON = str(Path(__file__).resolve().parents[1] / "lib/py")
+CHECKPOINT_PUSH_STARTED = ContextVar("checkpoint_push_started", default=False)
+CHECKPOINT_PUBLISHED = ContextVar("checkpoint_published", default=False)
+DOCS_TESTS_SKIPPED = "tests skipped for docs-only checkpoint"
 
 
 class ValidateAndPush(NamedTuple):
@@ -57,6 +173,22 @@ class NotYetPushed(NamedTuple):
     pass
 
 
+@dataclass(frozen=True)
+class VerifiedIntegrationTip:
+    checkout: Path
+    sha: str
+
+    def require_current(self, branch: str, fetched_checkout: Path) -> None:
+        current = good(git(self.checkout, "rev-parse", "--verify", f"refs/heads/{branch}"), "promote")
+        if current != self.sha:
+            raise checkpoint_gate.Stop("promote", "held", f"integration tip changed from {self.sha} to {current}",
+                                       "check CI for the current integration tip and retry")
+        remote_ref = f"refs/remotes/origin/{branch}"
+        if git(fetched_checkout, "merge-base", "--is-ancestor", remote_ref, self.sha).returncode:
+            raise checkpoint_gate.Stop("promote", "held", f"{remote_ref} has commits outside {self.sha}",
+                                       "check CI for the current integration tip and retry")
+
+
 class PromotionAlreadyAtTip(NamedTuple):
     tip: str
 
@@ -69,62 +201,13 @@ class PromotionOriginPushed(NamedTuple):
     tip: str
 
 
+class PromotionRetainedNewerCheckout(NamedTuple):
+    tip: str
+    local_tip: str
+
+
 class PromotionNotPushed(NamedTuple):
     tip: str
-    already_at_tip: bool
-
-
-class FirstMerge(NamedTuple):
-    pass
-
-
-class LastMerged(NamedTuple):
-    hash: str
-
-
-class NoMerge(NamedTuple):
-    pass
-
-
-class MergeEntry(NamedTuple):
-    unit: str
-    phase: str
-    short: str
-    merge_branch: str
-    merge_hash: str
-    kind: CodeCheckpoint | ShrinkCommit | AsBuiltCommit
-
-
-class ChildHandoffEntry(NamedTuple):
-    child: str
-    short: str
-    merge_branch: str
-    merge_hash: str
-
-
-class MergeBranchHistory(NamedTuple):
-    entries: tuple[MergeEntry | ChildHandoffEntry, ...]
-
-    def last_merge(self) -> MergeEntry | ChildHandoffEntry | NoMerge:
-        return self.entries[0] if self.entries else NoMerge()
-
-    def last_for_unit(self, unit: str) -> MergeEntry | NoMerge:
-        return next((entry for entry in self.entries if isinstance(entry, MergeEntry) and entry.unit == unit), NoMerge())
-
-    def last_code_for_unit(self, unit: str) -> MergeEntry | NoMerge:
-        return next((entry for entry in self.entries
-                     if isinstance(entry, MergeEntry) and entry.unit == unit and isinstance(entry.kind, CodeCheckpoint)), NoMerge())
-
-    def code_merge_count(self) -> int:
-        return sum(isinstance(entry, MergeEntry) and isinstance(entry.kind, CodeCheckpoint) for entry in self.entries)
-
-    def has_code_merge(self, unit: str, phase: str) -> bool:
-        return any(isinstance(entry, MergeEntry) and entry.unit == unit and entry.phase == phase and isinstance(entry.kind, CodeCheckpoint)
-                   for entry in self.entries)
-
-    def last_handoff_for_child(self, child: str) -> ChildHandoffEntry | NoMerge:
-        return next((entry for entry in self.entries
-                     if isinstance(entry, ChildHandoffEntry) and entry.child == child), NoMerge())
 
 
 class CodeCheckpoint(NamedTuple):
@@ -136,7 +219,7 @@ class ShrinkCommit(NamedTuple):
 
 
 class AsBuiltCommit(NamedTuple):
-    """A unit's closing commit: its as-built docs and the plan's deletion, after its last phase merged."""
+    """A unit's closing documentation commit after its last phase merged."""
 
 
 class ReviewTrial(NamedTuple):
@@ -153,26 +236,60 @@ class NoReviewTrial(NamedTuple):
 
 class Unit(NamedTuple):
     name: str
-    plan: Path
+    plan: Path | unit_config.StandbyPlan | unit_config.PermanentPlan
     worktree: Path
     branch: str
-    owns: tuple[str, ...]
+    staff_id: staff.StaffId
+
+
+class UnitUnavailable(NamedTuple):
+    name: str
+    reason: str
+
+
+class StaffParentIsDestination(NamedTuple):
+    pass
+
+
+class MergePolicy(NamedTuple):
+    push: ValidateAndPush | GitPush
+    promotion: production_doc.NoPromotion | production_doc.PromoteTo
+    merge_tests: tuple[tuple[str, ...], ...]
+    flakes: frozenset[str]
+    flaky_tests: frozenset[str]
+
+
+@dataclass(frozen=True)
+class GateProduction(Production):
+    """Use the private checkout for Git and retain the showrunner checkout for records."""
+
+    showrunner: Production
+    start_tip: str
+    shared_gate: bool
+
+
+def showrunner_checkout(production: ProductionDocument) -> Path:
+    return production.showrunner.checkout if isinstance(production, GateProduction) else production.checkout
+
+
+def merge_tip_ref(production: ProductionDocument) -> str:
+    return "HEAD" if isinstance(production, GateProduction) else production.merge_branch
 
 
 class MergeRequest(NamedTuple):
+    """The destination production and the staff parent that authorizes the merge."""
+
     production: Production
     unit: Unit
     phase: str
     commit: str
-    also: tuple[str, ...]
     kind: CodeCheckpoint | ShrinkCommit | AsBuiltCommit
     push: ValidateAndPush | GitPush
     promotion: production_doc.NoPromotion | production_doc.PromoteTo
     merge_tests: tuple[tuple[str, ...], ...]
     flakes: frozenset[str]
     flaky_tests: frozenset[str]
-    units: tuple[Unit, ...]
-    lines: tuple[str, ...]
+    units: tuple[Unit | UnitUnavailable, ...]
     scratch: Path
     trailer: tuple[str, ...]
     review_trial: ReviewTrial | NoReviewTrial
@@ -183,44 +300,59 @@ class MergeRequest(NamedTuple):
     holds: int
     merge_defects: int
     excluded: str
+    bump: bool = False
+    staff_record: staff.StaffSnapshot | None = None
+    staff_parent: Production | StaffParentIsDestination = StaffParentIsDestination()
+    batch_argument_line: str = ""
 
-
-class Stop(Exception):
-    def __init__(self, step: str, state: str, detail: str, message: str) -> None:
-        super().__init__(detail)
-        self.step: str = step
-        self.state: str = state
-        self.detail: str = detail
-        self.message: str = message
-
-
-def report(step: str, state: str, detail: str) -> None:
-    print(f"{step}: {state} — {detail}", flush=True)
-
-
-@contextmanager
-def merge_lock(checkout: Path, slug: str) -> Generator[None]:
-    """Held for a whole merge gate. A unit rename takes it before it writes the merge branch, so
-    neither lands a commit inside the other's run."""
-    common = git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if common.returncode:
-        raise OSError(f"{checkout}: no git directory for the merge lock: {common.stderr.strip()}")
-    with (Path(common.stdout.strip()) / f"showrunner-merge-{slug}.lock").open("a") as lock:
+    @property
+    def parent_production(self) -> Production:
+        """Resolve the parent at the time of use, so a moved parent document reads at its new path."""
+        if isinstance(self.staff_parent, StaffParentIsDestination):
+            return self.production.showrunner if isinstance(self.production, GateProduction) else self.production
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(f"merge lock: waiting — a merge gate or a unit rename is writing {slug}'s merge branch", flush=True)
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+            return production_doc.current_production(self.staff_parent)
+        except Refusal as error:
+            raise OSError(str(error)) from error
+
+
+def report_worktree_result(result: worktrees.Ended | worktrees.Kept) -> None:
+    if isinstance(result, worktrees.Ended):
+        checkpoint_gate.report("worktrees", "ended", f"{result.path}; branch {result.branch}")
+    else:
+        checkpoint_gate.report("worktrees", "kept", f"{result.path}: {result.reason}".replace("\n", "; "))
+
+
+def report_pushed_worktrees(production: ProductionDocument, *, present: bool) -> None:
+    for result in worktrees.end_landed(production.checkout, production.merge_branch, present=present):
+        report_worktree_result(result)
 
 
 def git(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", "-C", str(checkout), *args], capture_output=True, text=True, check=False)
+    """Allow a stop during the Git process wait in a deferred loop."""
+    command = ["git", "-C", str(checkout), *args]
+    if args[:1] == ("merge",):
+        result = cancellation.interruptible(lambda: subprocess.run(command, capture_output=True, check=False))
+        return subprocess.CompletedProcess(command, result.returncode,
+                                           result.stdout.decode(errors="replace"),
+                                           result.stderr.decode(errors="replace"))
+    # Two checks, not args[:2] == ("push", "origin"): test_gate_promotion reads that tuple as a direct push.
+    pass_fds = main_push_lock.held_merge_lock_fds() if args[:1] == ("push",) and args[1:2] == ("origin",) else ()
+    return cancellation.interruptible(lambda: subprocess.run(command, capture_output=True, text=True, check=False,
+                                                               pass_fds=pass_fds))
+
+
+def local_git(checkout: Path, *args: str, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    """Read Git state without a lazy fetch and use stable diagnostics."""
+    command = ["git", "-C", str(checkout), *args]
+    environment = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "LC_ALL": "C"}
+    return cancellation.interruptible(lambda: subprocess.run(command, env=environment, capture_output=True,
+                                                               text=True, check=False, input=input_text))
 
 
 def good(result: subprocess.CompletedProcess[str], step: str) -> str:
     if result.returncode:
-        raise Stop(step, "failed", result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}",
+        raise checkpoint_gate.Stop(step, "failed", failure_detail(result),
                    "the showrunner will inspect the failed command")
     return result.stdout.strip()
 
@@ -235,40 +367,29 @@ def listed_names(lines: list[str], field: str) -> frozenset[str]:
     return frozenset(name.strip() for name in names if name.strip())
 
 
-def parse_units(lines: list[str]) -> tuple[Unit, ...]:
-    result: list[Unit] = []
-    for cells in unit_table(lines):
-        if not all(heading in cells for heading in ("Unit", "Plan", "Worktree", "Branch", "Owns")):
-            continue
-        plan = Path(cell_value(cells["Plan"]).split(" ", 1)[0])
-        owns_cell = cells["Owns"]
-        quoted = cast(list[str], re.findall(r"`([^`]+)`", owns_cell))
-        plain = owns_cell.split(" — ", 1)[0]
-        if quoted:
-            owned: list[str] = []
-            sibling_directory = ""
-            for path in quoted:
-                owned.append(path)
-                if "/" in path:
-                    sibling_directory = path.rstrip("/") if path.endswith("/") else str(Path(path).parent)
-                elif sibling_directory:
-                    # A bare name is a root file (`settings.json`) or a sibling of the path before it.
-                    owned.append((Path(sibling_directory) / path).as_posix())
-            owns = tuple(owned)
-        else:
-            owns = tuple(part.strip() for part in plain.split(",") if part.strip())
-        result.append(Unit(cell_value(cells["Unit"]), plan,
-                           Path(cell_value(cells["Worktree"])).expanduser(), cell_value(cells["Branch"]), owns))
-    return tuple(result)
+def unit_from_row(row: staff.StaffRow, resolver: session_staff.RowResolver) -> Unit | UnitUnavailable:
+    """A local unit from its staff row, its branch and its `.unit.toml`."""
+    name = row.name
+    location = row.worktree
+    if not isinstance(location, staff.PresentWorktree) or location.machine != remote.local_machine():
+        return UnitUnavailable(name, "the worktree is not on this machine")
+    branch = resolver.unit_branch(row)
+    if not isinstance(branch, session_staff.Branch):
+        return UnitUnavailable(name, branch.reason)
+    try:
+        config = resolver.unit_config(row)
+    except unit_config.ConfigRefused as error:
+        return UnitUnavailable(name, str(error))
+    if isinstance(config, session_staff.NoUnitConfig):
+        return UnitUnavailable(name, "no unit configuration")
+    if not isinstance(config, unit_config.UnitConfig):
+        return UnitUnavailable(name, config.reason)
+    plan = config.plan.path if isinstance(config.plan, unit_config.PlanFile) else config.plan
+    return Unit(name, plan, location.path, branch.name, row.id)
 
 
-def parse_merge_tests(lines: list[str], checkout: Path) -> tuple[tuple[str, ...], ...]:
-    """Each command the Merge tests line names, split and expanded, checked before any merge starts.
-
-    The commands run with no shell, so `~` and `$VAR` are expanded here. A command must start with a
-    program on PATH or an executable file in the showrunner checkout: a package name or a directory
-    written there by mistake is refused by name.
-    """
+def parse_merge_tests(lines: list[str], checkout: Path, *, check_programs: bool = True) -> tuple[tuple[str, ...], ...]:
+    """Split and expand the configured Merge tests commands."""
     field = production_doc.optional_field(lines, "Merge tests")
     if isinstance(field, production_doc.FieldAbsent):
         raise Refusal("production doc lacks Merge tests")
@@ -292,38 +413,271 @@ def parse_merge_tests(lines: list[str], checkout: Path) -> tuple[tuple[str, ...]
             unset = re.search(r"\$\{?([A-Za-z_]\w*)", word)
             if unset:
                 raise Refusal(f"Merge tests entry `{entry}` names ${unset[1]}, which is not set")
-        program = words[0]
-        located = checkout / program if "/" in program else shutil.which(program)
-        if located is None or not (Path(located).is_file() and os.access(located, os.X_OK)):
-            raise Refusal(f"Merge tests entry `{entry}` is not a command: {program} is neither on PATH "
-                          + f"nor an executable file in {checkout}")
         commands.append(tuple(words))
-    return tuple(commands)
+    result = tuple(commands)
+    if check_programs:
+        require_merge_test_programs(result, checkout)
+    return result
 
 
-def request_from(args: argparse.Namespace) -> MergeRequest:
-    production = read_production(Path(cast(str, args.production)))
+def daily_limit_merge_tests(merge_tests: tuple[tuple[str, ...], ...],
+                            daily_limit: DailyLimitScope) -> tuple[tuple[str, ...], ...]:
+    """Give each merge gate nate's words, as `gate.py --outside-daily-limit` takes them (List 1095).
+
+    The queue and the AWS ledger read the words from the gate command. Each Merge tests entry must
+    be gate.py: another command cannot take the words to its gate.
+    """
+    if isinstance(daily_limit, CountedInDailyLimit):
+        return merge_tests
+    if not merge_tests:
+        raise Refusal(f"{OUTSIDE_DAILY_LIMIT_FLAG} needs a gate.py Merge tests entry; this production has none")
+    for command in merge_tests:
+        if not checkpoint_gate.is_gate_command(command):
+            raise Refusal(f"{OUTSIDE_DAILY_LIMIT_FLAG} needs gate.py merge tests: Merge tests entry "
+                          + f"`{shlex.join(command)}` is not gate.py, so the words cannot reach its gate")
+    return tuple((*command, OUTSIDE_DAILY_LIMIT_FLAG, daily_limit.words) for command in merge_tests)
+
+
+def user_bump(args: argparse.Namespace) -> bool:
+    bump = cast(bool, getattr(args, "bump", False))
+    if bump and any((cast(bool, args.shrink), cast(bool, args.as_built),
+                     cast(str | None, getattr(args, "from_child", None)))):
+        raise Refusal("--bump applies only to a code checkpoint requested by the user")
+    return bump
+
+
+def worktree_in_repo(row: staff.StaffRow, main_checkout: Path) -> bool:
+    location = row.worktree
+    if not isinstance(location, staff.PresentWorktree) or location.machine != remote.local_machine():
+        return False
+    try:
+        return worktree_records.main_checkout(location.path) == main_checkout
+    except worktree_records.Refused:
+        return False
+
+
+def read_merge_policy(production: ProductionDocument, daily_limit: DailyLimitScope) -> MergePolicy:
     lines = production.doc.read_text(encoding="utf-8").splitlines()
-    units = parse_units(lines)
-    name = cast(str, args.unit)
-    unit = next((candidate for candidate in units if candidate.name == name), None)
-    if unit is None:
-        raise Refusal(f"unit {name} not in production doc")
     push_field = production_doc.optional_field(lines, "Push")
     push_raw = cell_value(push_field.text) if isinstance(push_field, production_doc.FieldPresent) else "validate_and_push"
     if push_raw not in ("git", "validate_and_push"):
         raise Refusal(f"unknown Push mode: {push_raw}")
-    push: ValidateAndPush | GitPush = GitPush() if push_raw == "git" else ValidateAndPush()
-    if cast(bool, args.cancel_prior) and isinstance(push, GitPush):
-        raise Refusal("--cancel-prior applies only to Push: validate_and_push")
+    push = GitPush() if push_raw == "git" else ValidateAndPush()
     promotion = production_doc.promotion_from_doc(lines)
-    # Checked at load, so a bad destination stops the checkpoint before anything is pushed.
     if isinstance(promotion, production_doc.PromoteTo):
         for checkout in promotion.checkouts:
             if not checkout.is_dir():
                 raise Refusal(f"Promote checkout {checkout} does not exist; name an existing checkout, or none")
-    flakes = listed_names(lines, "Known flakes")
-    flaky_tests = listed_names(lines, "Known flaky tests")
+    commands = parse_merge_tests(lines, production.checkout, check_programs=False)
+    return MergePolicy(push, promotion, daily_limit_merge_tests(commands, daily_limit),
+                       listed_names(lines, "Known flakes"), listed_names(lines, "Known flaky tests"))
+
+
+def require_merge_branch(production: ProductionDocument) -> None:
+    branch = good(git(production.checkout, "branch", "--show-current"), "input")
+    if branch != production.merge_branch:
+        raise Refusal(f"{production.checkout}: merge checkout is on {branch or 'detached HEAD'}, "
+                      + f"expected {production.merge_branch}")
+
+
+def open_gate_checkout(production: Production, record: staff.StaffSnapshot | None = None) -> GateProduction:
+    """Open the retained gate without replacing a possible green tip."""
+    require_merge_branch(production)
+    source = production.checkout.resolve()
+    start_tip = good(git(source, "rev-parse", "HEAD"), "gate checkout")
+    with staff.supplied_snapshot(record) if record is not None else nullcontext():
+        merge_unit = staff.serving_merge_unit(production.owner.id)
+    owner_name = merge_unit.name if merge_unit is not None else production.name
+    root = os.environ.get("MERGE_CHECKPOINT_GATE_ROOT")
+    checkout = (Path(root).expanduser() / owner_name if root else
+                build_folders.worktree_path(build_folders.repo_word(source), owner_name, "gate")).absolute()
+    if checkout != checkout.resolve() or checkout.is_relative_to(source) or source.is_relative_to(checkout):
+        raise Refusal(f"{checkout}: unsafe path for the gate checkout")
+    common = Path(good(git(source, "rev-parse", "--path-format=absolute", "--git-common-dir"), "gate checkout"))
+    refusal = f"{checkout}: expected the private gate checkout for {owner_name}"
+    owner_path = common if merge_unit is not None else source
+    expected_owner = f"{owner_path}\n{owner_name}\n"
+    intent = checkout.with_name(checkout.name + ".checkpoint-gate-intent")
+    intent_prefix = f"{expected_owner}{checkout}\n"
+    if intent.is_symlink():
+        raise Refusal(refusal)
+    try:
+        saved_intent = intent.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        reason = ""
+    else:
+        reason = saved_intent.removeprefix(intent_prefix).rstrip("\n")
+        if (saved_intent != f"{intent_prefix}{reason}\n"
+                or not re.fullmatch(r"checkpoint-gate:[0-9a-f]{32}", reason)):
+            raise Refusal(refusal)
+    if not checkout.exists() or (reason and worktrees.empty_checkout_path(checkout)):
+        if not reason:
+            reason = f"checkpoint-gate:{os.urandom(16).hex()}"
+            write_text_atomic(intent, f"{intent_prefix}{reason}\n")
+        try:
+            _ = build_folders.create_build_folder(build_folders.LinkedEditableRepository(
+                checkout, source, build_folders.DetachedWorktreeCommit(start_tip, reason), allow_empty=True))
+        except OSError as error:
+            raise checkpoint_gate.Stop("gate checkout", "failed", str(error),
+                                       "the showrunner will inspect the failed checkout") from error
+    git_dir = Path(good(git(checkout, "rev-parse", "--absolute-git-dir"), "gate checkout"))
+    top = Path(good(git(checkout, "rev-parse", "--show-toplevel"), "gate checkout"))
+    owner = git_dir / "checkpoint-gate-owner"
+    registered = good(git(source, "worktree", "list", "--porcelain", "-z"), "gate checkout").split("\0")
+    if (top != checkout or git_dir.parent != common / "worktrees" or f"worktree {checkout}" not in registered
+            or owner.is_symlink()):
+        raise Refusal(refusal)
+    locked = git_dir / "locked"
+    created_by_gate = bool(reason and locked.is_file() and not locked.is_symlink()
+                           and locked.read_text(encoding="utf-8").rstrip("\n") == reason)
+    if owner.exists():
+        if not owner.is_file() or owner.read_text(encoding="utf-8") != expected_owner:
+            raise Refusal(refusal)
+    else:
+        if not created_by_gate or git(checkout, "symbolic-ref", "-q", "HEAD").returncode != 1:
+            raise Refusal(refusal)
+        write_text_atomic(owner, expected_owner)
+    if created_by_gate:
+        _ = good(git(source, "worktree", "unlock", str(checkout)), "gate checkout")
+    if reason:
+        intent.unlink()
+    return GateProduction(production.doc, production.name, production.merge_branch, checkout,
+                          production.log, production.zone, production.owner, production, start_tip, merge_unit is not None,
+                          enrolled_main=production.enrolled_main)
+
+
+def gate_has_green_tip(production: GateProduction, tip: str) -> bool:
+    checkout = production.checkout
+    return (bool(tip) and git(checkout, "symbolic-ref", "-q", "HEAD").returncode == 1
+            and good(git(checkout, "rev-parse", "HEAD"), "gate checkout") == tip
+            and isinstance(read_open_merge(merge_head_path(checkout)), NoOpenMerge)
+            and not good(git(checkout, "status", "--porcelain", "--untracked-files=all"), "gate checkout"))
+
+
+def start_gate_checkout(production: GateProduction, published_tip: str) -> None:
+    checkout = production.checkout
+    _ = good(git(checkout, "checkout", "--detach", "--force", "--no-recurse-submodules", production.start_tip),
+             "gate checkout")
+    _ = good(git(checkout, "clean", "-ffdx"), "gate checkout")
+    if not batch_ancestor(checkout, published_tip, production.start_tip):
+        _ = good(git(checkout, "merge", "--ff-only", "--no-autostash", published_tip), "gate checkout")
+    checkpoint_gate.report("gate checkout", "ok", f"{checkout} starts at {production.start_tip}")
+
+
+def advance_showrunner_checkout(production: GateProduction, tip: str) -> None:
+    checkout = production.showrunner.checkout
+    try:
+        require_merge_branch(production.showrunner)
+        branch = f"refs/heads/{production.merge_branch}"
+        before = good(git(checkout, "rev-parse", branch), "showrunner checkout")
+        git_dir = Path(good(git(checkout, "rev-parse", "--absolute-git-dir"), "showrunner checkout"))
+        if any((git_dir / name).exists() for name in (*IN_PROGRESS, "REVERT_HEAD", "sequencer")):
+            reason = "a Git operation is in progress"
+        elif good(git(checkout, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"),
+                  "showrunner checkout"):
+            reason = "the checkout has local changes"
+        elif not batch_ancestor(checkout, before, tip):
+            reason = f"the checkout cannot fast-forward to {tip}"
+        else:
+            if before != tip:
+                with gate.hold_checkout_code(fcntl.LOCK_EX):
+                    _ = code_pin.pin_before_move(checkout)
+                    fast_forward_showrunner_branch(checkout, branch, before, tip)
+            return
+    except (Refusal, OSError, ValueError, checkpoint_gate.Stop) as error:
+        reason = str(error)
+    checkpoint_gate.report("showrunner checkout", "kept", " ".join(reason.splitlines()))
+
+
+def fast_forward_showrunner_branch(checkout: Path, branch: str, before: str, tip: str) -> None:
+    """Hold the branch update while Git updates the index and worktree."""
+    command = ["git", "-C", str(checkout), "update-ref", "--no-deref", "-m", "checkpoint fast-forward", "--stdin"]
+    with cancellation.defer_cleanup_signals(), tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as errors:
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True) as ref:
+            assert ref.stdin is not None and ref.stdout is not None
+            inputs, outputs = ref.stdin, ref.stdout
+
+            def expect(commands: str, reply: str) -> None:
+                _ = inputs.write(commands)
+                inputs.flush()
+                if outputs.readline() != f"{reply}: ok\n":
+                    _ = errors.seek(0)
+                    raise Refusal(errors.read().strip() or f"Git did not confirm {reply}")
+
+            try:
+                if git(checkout, "symbolic-ref", "-q", "HEAD").stdout.strip() != branch:
+                    raise Refusal(f"HEAD no longer names {branch}")
+                expect("start\n", "start")
+                expect(f"update {branch} {tip} {before}\nprepare\n", "prepare")
+                # Git also locks HEAD when the update includes its reflog.
+                if git(checkout, "symbolic-ref", "-q", "HEAD").stdout.strip() != branch:
+                    raise Refusal(f"HEAD no longer names {branch}")
+                _ = good(git(checkout, "update-index", "--refresh"), "showrunner checkout")
+                _ = good(git(checkout, "read-tree", "-m", "-u", before, tip), "showrunner checkout")
+                try:
+                    expect("commit\n", "commit")
+                except (OSError, Refusal):
+                    if git(checkout, "rev-parse", "--verify", branch).stdout.strip() == before:
+                        _ = good(git(checkout, "read-tree", "-m", "-u", tip, before), "showrunner checkout")
+                    raise
+            finally:
+                # Git aborts an open ref transaction at EOF.
+                inputs.close()
+
+
+def gate_merge_tests(production: GateProduction, commands: tuple[tuple[str, ...], ...]) -> tuple[tuple[str, ...], ...]:
+    source = production.showrunner.checkout.resolve()
+
+    def gate_word(word: str) -> str:
+        option, equals, value = word.partition("=")
+        path = Path(value if equals and not word.startswith("/") else word)
+        if not path.is_relative_to(source):
+            return word
+        relative = f"./{path.relative_to(source)}"
+        return f"{option}={relative}" if equals and not word.startswith("/") else relative
+
+    return tuple(tuple(gate_word(word) for word in command) for command in commands)
+
+
+def require_merge_test_programs(commands: tuple[tuple[str, ...], ...], checkout: Path) -> None:
+    for command in commands:
+        program = command[0]
+        located = checkout / program if "/" in program else shutil.which(program)
+        if located is None or not (Path(located).is_file() and os.access(located, os.X_OK)):
+            raise Refusal(f"Merge tests entry `{shlex.join(command)}` is not a command: {program} is neither on PATH "
+                          + f"nor an executable file in {checkout}")
+
+
+def request_from(args: argparse.Namespace) -> MergeRequest:
+    bump = user_bump(args)
+    record = staff.snapshot()
+    production = read_production(cast(str, args.production), record)
+    name = cast(str, args.unit)
+    resolver = session_staff.RowResolver(record)
+    rows = record.find(kind="unit", parent=production.owner.id)
+    selected = next((row for row in rows if row.name == unit_names.name(name)), None)
+    selected = selected if selected is not None else unit_lookup.unit_row(name, record)
+    try:
+        main_checkout = worktree_records.main_checkout(production.checkout)
+    except worktree_records.Refused as error:
+        raise Refusal(str(error)) from error
+    parent_production: Production | StaffParentIsDestination = StaffParentIsDestination()
+    if selected.parent != staff.ReportsTo(production.owner.id):
+        parent = record.parent_of(selected)
+        if parent is None or parent.kind != "showrunner" or not worktree_in_repo(selected, main_checkout):
+            raise Refusal(f"unit {name}: staff parent is {parent.name if parent else 'unavailable'}; use that production")
+        parent_production = read_production(parent)
+        rows.extend(record.find(kind="unit", parent=parent.id))
+    if isinstance(selected.worktree, staff.RemovedWorktree):
+        raise Refusal(f"unit {name} is not a staff unit of this production")
+    unit = unit_from_row(selected, resolver)
+    if isinstance(unit, UnitUnavailable):
+        raise Refusal(f"unit {name}: {unit.reason}")
+    units = (unit, *(unit_from_row(row, resolver) for row in rows
+                     if row.id != selected.id and worktree_in_repo(row, main_checkout)))
+    policy = read_merge_policy(production, daily_limit_scope(cast(str, getattr(args, "daily_limit_words", ""))))
+    if cast(bool, args.cancel_prior) and isinstance(policy.push, GitPush):
+        raise Refusal("--cancel-prior applies only to Push: validate_and_push")
     if cast(bool, args.shrink) and cast(bool, args.as_built):
         raise Refusal("--shrink and --as-built are separate checkpoints")
     kind: CodeCheckpoint | ShrinkCommit | AsBuiltCommit = (
@@ -332,8 +686,6 @@ def request_from(args: argparse.Namespace) -> MergeRequest:
     if isinstance(kind, CodeCheckpoint) and not trial:
         raise Refusal("code checkpoint requires --review-trial")
     review_trial: ReviewTrial | NoReviewTrial = review_numbers(trial) if trial else NoReviewTrial()
-    if isinstance(kind, CodeCheckpoint):
-        check_parallel(cast(str | None, args.parallel))
     delivers = cast(str | None, args.delivers)
     if isinstance(kind, CodeCheckpoint) and (not delivers or not delivers.strip()):
         raise Refusal("code checkpoint requires --delivers")
@@ -344,164 +696,390 @@ def request_from(args: argparse.Namespace) -> MergeRequest:
     scratch = Path(cast(str | None, args.scratch) or os.environ.get("MERGE_CHECKPOINT_SCRATCH")
                    or tempfile.gettempdir()).expanduser()
     return MergeRequest(production, unit, cast(str, args.phase), cast(str, args.hash),
-                        tuple(cast(list[str], args.also)), kind, push, promotion,
-                        parse_merge_tests(lines, production.checkout), flakes, flaky_tests, units, tuple(lines), scratch,
+                        kind, policy.push, policy.promotion,
+                        policy.merge_tests, policy.flakes, policy.flaky_tests, units, scratch,
                         tuple(cast(list[str], args.trailer)), review_trial, delivers or "",
                         cast(bool, args.cancel_prior), cast(str, args.started),
                         cast(str, args.regime), cast(int, args.holds), cast(int, args.merge_defects),
-                        cast(str | None, args.excluded) or "")
+                        cast(str | None, args.excluded) or "", bump, record, parent_production)
 
 
-def merge_branch_history(checkout: Path, merge_branch: str) -> MergeBranchHistory:
-    """Read checkpoint merge subjects on a branch, newest first.
-
-    A `chore(<slug>): rename unit <old> to <new>` subject carries a unit's history over: every
-    older entry under `<old>` counts as `<new>`, through a chain of renames, while a later unit
-    that reuses `<old>` keeps its own newer entries. The commit is the record; no alias is stored.
-    """
-    output = good(git(checkout, "log", "--first-parent", merge_branch, "--format=%H%x00%s"), "ancestry")
-    pattern = re.compile(r"^Merge (.+?) phase (\S+?)( shrink| as-built)? \(([0-9a-f]+)\)")
-    handoff = re.compile(r"^Merge (.+?) hand-off \(([0-9a-f]+)\)")
-    rename = re.compile(r"^chore\([^)]*\): rename unit (\S+) to (\S+)$")
-    renamed: dict[str, str] = {}
-    entries: list[MergeEntry | ChildHandoffEntry] = []
-    for row in output.splitlines():
-        merge_hash, separator, subject = row.partition("\x00")
-        moved = rename.match(subject) if separator else None
-        if moved is not None:
-            old, new = moved.groups()
-            renamed[old] = renamed.get(new, new)
-            continue
-        child = handoff.match(subject) if separator else None
-        if child is not None:
-            entries.append(ChildHandoffEntry(child[1], child[2], merge_branch, merge_hash))
-            continue
-        match = pattern.match(subject) if separator else None
-        if match is None:
-            continue
-        unit, phase, docs, short = match.groups()
-        unit = renamed.get(unit, unit)
-        kind = ShrinkCommit() if docs == " shrink" else AsBuiltCommit() if docs == " as-built" else CodeCheckpoint()
-        entries.append(MergeEntry(unit, phase, short, merge_branch, merge_hash, kind))
-    return MergeBranchHistory(tuple(entries))
+class MergedCheckpoint(NamedTuple):
+    unit: str
+    phase: str
+    commit: str
 
 
-def merge_history(request: MergeRequest) -> FirstMerge | LastMerged:
-    latest = merge_branch_history(request.production.checkout, request.production.merge_branch).last_code_for_unit(
-        request.unit.name)
-    if isinstance(latest, NoMerge):
-        return FirstMerge()
-    checkpoint = good(git(request.production.checkout, "rev-parse", latest.short + "^{commit}"), "ancestry")
-    return LastMerged(checkpoint)
+def merged_checkpoints(production: Production, *, record: staff.StaffSnapshot | None = None) -> tuple[MergedCheckpoint, ...]:
+    """Git proves which recorded unit checkpoints reached the merge branch."""
+    record = record if record is not None else staff.snapshot()
+    units = {row.worktree.path.resolve(): row.name for row in record.find(kind="unit", parent=production.owner.id)
+             if not isinstance(row.worktree, staff.WorktreeUnfilled)}
+    branches = (f"refs/heads/{production.merge_branch}", f"refs/remotes/origin/{production.merge_branch}")
+    refs = good(git(production.checkout, "show-ref", "--", *branches), "ancestry")
+    tips = [sha for sha, ref in (line.split(" ", 1) for line in refs.splitlines()) if ref in branches]
+    if not tips:
+        raise checkpoint_gate.Stop("ancestry", "failed", f"no local or origin ref for {production.merge_branch}",
+                                   "the showrunner will inspect the merge branch")
+    commits = good(git(production.checkout, "rev-list", "--reverse", "--topo-order", *tips, "--"),
+                   "ancestry").splitlines()
+    ancestors = set(commits)
+    found: dict[str, MergedCheckpoint] = {}
+    for event in progress_history.events_for_worktrees(tuple(units), frozenset({"checkpoint"})):
+        commit, phase = event.get("checkpoint_commit"), event.get("phase_id")
+        if isinstance(commit, str) and isinstance(phase, str) and commit in ancestors:
+            found[commit] = MergedCheckpoint(units[Path(str(event["working_dir"]))], phase, commit)
+    return tuple(found[commit] for commit in commits if commit in found)
 
 
-def code_merged(request: MergeRequest) -> bool:
-    history = merge_branch_history(request.production.checkout, request.production.merge_branch)
-    return history.has_code_merge(request.unit.name, request.phase)
+def fetch_origin_unit_branch(checkout: Path, branch: str, *flags: str) -> bool:
+    """Fetch the unit branch if it exists on origin."""
+    fetched = git(checkout, "fetch", "--no-prune", *flags, "origin", branch)
+    if fetched.returncode and git(checkout, "ls-remote", "--exit-code", "origin",
+                                  f"refs/heads/{branch}").returncode == 2:
+        return False
+    _ = good(fetched, "ancestry")
+    return True
+
+
+def fetch_origin_heads(checkout: Path, *flags: str) -> str:
+    """Fetch the origin heads and keep tracking refs that other worktrees use."""
+    fetched = git(checkout, "fetch", "--no-prune", *flags, "origin", "+refs/heads/*:refs/remotes/origin/*")
+    _ = good(fetched, "ancestry")
+    return fetched.stdout
 
 
 def on_origin(request: MergeRequest) -> str | None:
-    """Find an origin branch holding the checkpoint, trying the Units row first."""
+    """Find an origin branch holding the checkpoint, trying the unit branch first."""
     checkout = request.production.checkout
-    fetched = git(checkout, "fetch", "origin", request.unit.branch)
-    # A missing Units-row branch is not a failure: another head may hold this phase.
-    missing = fetched.returncode and git(checkout, "ls-remote", "--exit-code", "origin",
-                                        f"refs/heads/{request.unit.branch}").returncode == 2
-    if not missing:
-        _ = good(fetched, "ancestry")
-        if git(checkout, "merge-base", "--is-ancestor", request.commit, "FETCH_HEAD").returncode == 0:
+    try:
+        unit_tip = land_main.remote_branch_commit(checkout, "origin", request.unit.branch)
+    except land_main.RemoteBranchMissing:
+        pass
+    except land_main.LandError as error:
+        raise checkpoint_gate.Stop("ancestry", "failed", str(error),
+                                   "the showrunner will inspect the failed command") from error
+    else:
+        if git(checkout, "merge-base", "--is-ancestor", request.commit, unit_tip).returncode == 0:
             return f"origin/{request.unit.branch}"
-    # Explicit heads also work with a narrow fetch refspec. Prune so a deleted
-    # remote branch cannot certify a checkpoint through its stale tracking ref.
-    _ = good(git(checkout, "fetch", "--prune", "origin",
-                 "+refs/heads/*:refs/remotes/origin/*"), "ancestry")
+    fetched = fetch_origin_heads(checkout, "--porcelain", "--verbose")
+    advertised = {fields[2]: fields[1] for line in fetched.splitlines()
+                  if line[:1] in (" ", "+", "*", "=") and len(fields := line[1:].split()) == 3
+                  and fields[2].startswith("refs/remotes/origin/")}
     refs = good(git(checkout, "for-each-ref", "--contains", request.commit,
-                    "--format=%(refname) %(symref)", "refs/remotes/origin/"), "ancestry")
+                    "--format=%(refname) %(objectname) %(symref)", "refs/remotes/origin/"), "ancestry")
     for line in refs.splitlines():
         fields = line.split()
-        if len(fields) == 1:  # origin/HEAD is an alias, not an origin branch.
+        if len(fields) == 2 and advertised.get(fields[0]) == fields[1]:
             return fields[0].removeprefix("refs/remotes/")
     return None
 
 
-def ancestry(request: MergeRequest) -> bool:
+def merged(request: MergeRequest) -> bool:
+    """Whether the production's merge branch already contains the checkpoint."""
+    return git(request.production.checkout, "merge-base", "--is-ancestor", request.commit,
+               merge_tip_ref(request.production)).returncode == 0
+
+
+def check_closing_ancestry(request: MergeRequest) -> None:
     checkout = request.production.checkout
-    history = merge_history(request)
-    if isinstance(history, LastMerged) and git(checkout, "merge-base", "--is-ancestor", history.hash,
-                                               request.commit).returncode:
-        # A rerun of a previously merged hash is valid even when later checkpoints landed.
-        if git(checkout, "merge-base", "--is-ancestor", request.commit, request.production.merge_branch).returncode:
-            raise Stop("ancestry", "held", "checkpoint drops an earlier merge",
-                       "merge the latest unit checkpoint and send a new hash")
+    run_git = partial(git, checkout)
+    _ = good(run_git("fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"), "ancestry")
+    main_tip = good(run_git("rev-parse", "--verify", "refs/remotes/origin/main^{commit}"), "ancestry")
+    closing = good(run_git("rev-list", "--first-parent", "--no-merges", "-n", "1", request.commit), "ancestry")
+    unmerged = good(run_git("rev-list", "--reverse", "--topo-order", "--no-merges",
+                            "--no-commit-header", "--format=%H %P",
+                            f"{merge_tip_ref(request.production)}..{request.commit}", f"^{main_tip}"), "ancestry")
+    candidates = [line.split() for line in unmerged.splitlines()]
+    pending = [row for row in candidates if row[0] != closing]
+    if not pending:
+        return
+    commit = pending[0][0]
+    try:
+        target = git_merge_tree.prepare_target(run_git, main_tip)
+        with cancellation.deferred_stops():
+            for commit, *parents in pending:
+                cancellation.check()
+                if not parents or not git_merge_tree.leaves_target_unchanged(
+                        run_git, commit, target, merge_base=parents[0]):
+                    break
+            else:
+                return
+    except OSError as error:
+        raise checkpoint_gate.Stop("ancestry", "failed", f"{commit} against origin/main ({main_tip}): {error}",
+                                   "the showrunner will inspect the failed command") from error
+    subject = good(run_git("show", "-s", "--format=%s", commit), "ancestry")
+    kind = "shrink" if isinstance(request.kind, ShrinkCommit) else "as-built"
+    raise checkpoint_gate.Stop("ancestry", "held", f"unmerged commit {commit[:12]}: {subject}",
+                               f"wait for {commit[:12]} to merge, then resend the {kind}")
+
+
+def ancestry(request: MergeRequest) -> bool:
     origin_branch = on_origin(request)
     if origin_branch is None:
-        raise Stop("ancestry", "held", "commit is not on origin",
+        raise checkpoint_gate.Stop("ancestry", "held", "commit is not on origin",
                    "push your branch to origin and resend the checkpoint")
-    already = git(checkout, "merge-base", "--is-ancestor", request.commit,
-                  request.production.merge_branch).returncode == 0
-    if not isinstance(request.kind, CodeCheckpoint) and not code_merged(request):
-        raise Stop("ancestry", "held", f"phase {request.phase} code checkpoint has not merged",
-                   "wait for the phase code checkpoint to merge, then resend the shrink")
-    report("ancestry", "ok", f"checkpoint exists, follows history, and is on {origin_branch}" +
+    already = merged(request)
+    if not isinstance(request.kind, CodeCheckpoint):
+        check_closing_ancestry(request)
+    checkpoint_gate.report("ancestry", "ok", f"checkpoint exists and is on {origin_branch}" +
            ("; already merged" if already else ""))
     return already
 
 
+def checkpoint_work_branch(request: MergeRequest, *, already_merged: bool) -> str:
+    """Save the recorded source branch before this checkpoint can reach the merge branch."""
+    checkout = request.production.checkout
+    run = partial(git, checkout, "--no-replace-objects")
+    try:
+        path = checkpoint_record_path(request.production,
+                                      f"checkpoint-sources/{request.unit.staff_id}/{request.commit}", "branch")
+        try:
+            saved = path.read_text(encoding="utf-8").removesuffix("\n")
+        except FileNotFoundError:
+            pass
+        else:
+            return saved if saved and not run("check-ref-format", f"refs/heads/{saved}").returncode else ""
+        if already_merged:
+            return ""
+
+        row = request.staff_record.by_id(request.unit.staff_id) if request.staff_record is not None else None
+        override = None
+        if row is not None and isinstance(row.run, staff.OpenRun):
+            directory = phase_reservation.phase_directory(row.run.path, request.phase)
+            override = phase_reservation.phase_worktree_override(directory)
+        if override is not None:
+            trees = (override,)
+        else:
+            phase_tree = build_folders.worktree_path(build_folders.repo_word(checkout), request.unit.name,
+                                                     f"p{request.phase}")
+            trees = (phase_tree, request.unit.worktree)
+        repo = worktree_records.main_checkout(checkout)
+        with cancellation.deferred_stops():
+            for tree in trees:
+                cancellation.check()
+                record = cancellation.interruptible(partial(worktree_records.checkout_record, tree))
+                if (record is None or record.stage is not worktree_records.MakeStage.DONE
+                        or record.owner != request.unit.name or Path(record.repo).resolve() != repo):
+                    continue
+                ref = f"refs/heads/{record.branch}"
+                if run("check-ref-format", ref).returncode:
+                    return ""
+                tip = merged_branch.origin_tip(run, ref)
+                if not tip:
+                    continue
+                merged_branch.require_commit(run, tip)
+                if merged_branch.is_ancestor(run, request.commit, tip):
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    write_text_atomic(path, record.branch + "\n")
+                    return record.branch
+    except (checkpoint_gate.Stop, OSError, ValueError, conf.Unusable, worktree_records.Refused,
+            subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def delete_landed_branch(request: MergeRequest, branch: str, published: CheckpointPublication, pushed_tip: str) -> None:
+    """Remove refs whose tips contain the checkpoint and are on main."""
+    if isinstance(published, promotion.PublishedMain):
+        main_publication = published.sha
+    elif promotion.is_main_branch(request.production.merge_branch):
+        main_publication = pushed_tip
+    else:
+        return
+
+    if not branch:
+        checkpoint_gate.report("branch", "kept", "the submitted work branch is unknown")
+        return
+
+    def keep(reason: str) -> None:
+        checkpoint_gate.report("branch", "kept", f"{branch}: {' '.join(reason.splitlines())}")
+
+    try:
+        checkout = request.production.checkout
+        ref = f"refs/heads/{branch}"
+        if branch == "main":
+            keep("main is long-lived")
+            return
+        if branch == request.unit.branch:
+            keep(f"{request.unit.name} uses this unit branch")
+            return
+        run = partial(git, checkout, "--no-replace-objects")
+        evidence = merged_branch.read_cleanup_tips(run, branch)
+        tips = evidence.branches
+        if not (commits := evidence.commits()):
+            return
+        replacements = [source for source, tip in commits
+                        if not merged_branch.is_ancestor(run, request.commit, tip)]
+        if replacements:
+            keep(f"the submitted checkpoint is absent from the branch ({', '.join(replacements)})")
+            return
+        merged_branch.require_on_main(run, evidence, publication=main_publication)
+
+        def protection() -> str:
+            return production_doc.origin_ref_protection(ref) or worktrees.branch_keep_reason(
+                checkout, branch, staff.authority_snapshot())
+
+        if reason := protection():
+            keep(reason)
+            return
+        local_tip = tips.local.commit if isinstance(tips.local, merged_branch.PresentTip) else ""
+        origin_tip = evidence.push_tip.commit if isinstance(evidence.push_tip, merged_branch.PresentTip) else ""
+        if origin_tip:
+            if merged_branch.local_tip(run, ref) != local_tip:
+                keep("the local tip changed during cleanup")
+                return
+            result = origin_deletion.delete(checkout, "origin", ref, origin_tip, expected_push_url=evidence.push_url)
+            if isinstance(result, origin_deletion.Kept):
+                keep(result.reason)
+                return
+            if isinstance(result, origin_deletion.Deleted):
+                checkpoint_gate.report("branch", "deleted", f"origin/{branch}")
+        if local_tip:
+            if origin_tip and (reason := protection()):
+                keep(reason)
+                return
+            _ = good(run("update-ref", "--no-deref", "-d", ref, local_tip), "branch")
+            checkpoint_gate.report("branch", "deleted", f"local {branch}")
+    except (checkpoint_gate.Stop, OSError, ValueError, Refusal, staff.StaffRefused,
+            subprocess.SubprocessError, worktree_records.Refused) as error:
+        keep(str(error))
+
+
 def change_review_commits(request: MergeRequest) -> list[change_review.Commit]:
-    """The unit's own commits in this checkpoint; hold it when one lacks its Change-Review line."""
-    history = merge_history(request)
-    previous = history.hash if isinstance(history, LastMerged) else f"origin/{request.production.merge_branch}"
+    """Check review lines and count selected commits with valid lines."""
+    previous = merge_tip_ref(request.production)
     try:
         commits = change_review.unit_commits(request.production.checkout, request.commit, previous,
                                              request.production.merge_branch)
     except change_review.ChangeReviewError as error:
-        raise Stop("change review", "failed", str(error), "the showrunner will inspect the failed command") from error
+        raise checkpoint_gate.Stop("change review", "failed", str(error), "the showrunner will inspect the failed command") from error
     if refused := change_review.missing(commits):
-        raise Stop("change review", "held", "; ".join(refused),
-                   f"commit a checkpoint whose {change_review.TRAILER} lines describe the change and that names each "
-                   + f"listed commit in a `{change_review.TRAILER}-Covers: <hash>` line, push it, and send its hash")
-    report("change review", "ok", f"{len(commits)} unit commit(s) carry their {change_review.TRAILER} lines")
+        raise checkpoint_gate.Stop("change review", "held", "; ".join(refused), change_review.HELD_NEXT_STEP)
+    selected = [commit for commit in change_review.review_commits(commits)
+                if (lines := change_review.entries(commit.message))
+                and not any(isinstance(line, change_review.Malformed) for line in lines)]
+    checkpoint_gate.report("change review", "ok", f"{len(selected)} unit commit(s) carry their {change_review.TRAILER} lines")
     return commits
 
 
+def git_record_path(checkout: Path, relative: str, step: str) -> Path:
+    return checkout / good(git(checkout, "rev-parse", "--git-path", relative), step)
+
+
 def checkpoint_step_record(checkout: Path, merge_head: str, step: str) -> Path:
-    """Completion belongs to this merge, not to a session's disposable scratch."""
-    path = good(git(checkout, "rev-parse", "--git-path", f"checkpoint-completed/{merge_head}/{step}"), step)
-    return checkout / path
+    return git_record_path(checkout, f"checkpoint-completed/{merge_head}/{step}", step)
 
 
-def record_changes(request: MergeRequest, commits: list[change_review.Commit], merge_head: str) -> None:
-    """Add one row per visible change to the production's list, then name any merge still missing rows."""
-    doc = change_review.list_path(request.production.doc)
-    if doc is None:
-        report("change review", "ok", "the production doc has no Change review line; no rows written")
-        return
-    done = checkpoint_step_record(request.production.checkout, merge_head, "change-review")
-    if done.exists():
-        report("change review", "ok", "checkpoint changes already recorded")
-        return
-    merged = good(git(request.production.checkout, "rev-parse", f"--short={change_review.SHORT}", merge_head), "push")
+def checkpoint_record_path(production: ProductionDocument, relative: str, step: str) -> Path:
+    """Use an existing record in its original checkout."""
+    checkout = showrunner_checkout(production)
+    current = git_record_path(checkout, relative, step)
+    if current.exists() or isinstance(production.enrolled_main, production_doc.LegacyProduction):
+        return current
+    main = production.enrolled_main
+    previous = git_record_path(main, relative, step)
+    return previous if previous.exists() else current
+
+
+def production_checkpoint_step_record(production: ProductionDocument, merge_head: str, step: str) -> Path:
+    return checkpoint_record_path(production, f"checkpoint-completed/{merge_head}/{step}", step)
+
+
+def record_publication_changes(production: ProductionDocument, *, report_unchanged: bool = True,
+                               record: staff.StaffSnapshot | None = None,
+                               review_docs: tuple[Path, ...] = (),
+                               known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer = change_review.UNKNOWN_PRODUCER) -> None:
+    """Scan the destination branch after promotion and route rows by producer."""
+    for review_list in _publication_list(review_docs or (production.doc,), record, report_unchanged):
+        _write_publication_changes(production.checkout, production.doc, production.merge_branch, review_list.path,
+                                   report_unchanged, record, known_producer)
+
+
+def _publication_failure(production: ProductionDocument, review_docs: tuple[Path, ...],
+                         record: staff.StaffSnapshot | None, reason: str) -> checkpoint_gate.Stop:
+    paths: set[Path] = set()
+    for source in (*review_docs, production.doc):
+        try:
+            path = change_review.list_path(source, record=record)
+        except (OSError, ValueError, change_review.ChangeReviewError):
+            continue
+        if path is not None:
+            paths.add(path)
+    targets = ", ".join(str(path) for path in sorted(paths)) or f"the Change review line in {production.doc}"
+    detail = f"{targets}: {reason}; retry after the repair"
+    return checkpoint_gate.Stop("change review", "failed", detail, "repair publication and resend the checkpoint")
+
+
+def _report_publisher_output(stream: IO[str], destination: IO[str]) -> None:
+    _ = stream.seek(0)
+    if text := stream.read():
+        print(text, end="", file=destination, flush=True)
+
+
+def _run_review_publisher(command: list[str], snapshot: str, descriptors: tuple[int, ...], timeout: int) -> str:
+    """Return the failure detail after reporting the publisher output."""
+    with (tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as payload,
+          tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as output,
+          tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as errors):
+        _ = payload.write(snapshot)
+        _ = payload.seek(0)
+        child = subprocess.Popen(command, stdin=payload, stdout=output, stderr=errors, text=True,
+                                 start_new_session=True, pass_fds=descriptors)
+        failure = ""
+        try:
+            with process_group.watch_group_leader_exit(child) as await_exit:
+                await_exit(timeout)
+        except subprocess.TimeoutExpired:
+            with suppress(ProcessLookupError):
+                process_group.send_process_group(child.pid, signal.SIGKILL)
+            failure = f"publication exceeded its {timeout}-second deadline"
+        finally:
+            process_group.stop_process_group(child)
+        _report_publisher_output(output, sys.stdout)
+        _report_publisher_output(errors, sys.stderr)
+        return failure or (f"publication exited {child.returncode}" if child.returncode else "")
+
+
+def publish_review_after_promotion(production: ProductionDocument, *, report_unchanged: bool = True,
+                                   record: staff.StaffSnapshot | None = None, review_docs: tuple[Path, ...] = (),
+                                   known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer = change_review.UNKNOWN_PRODUCER) -> None:
+    """Run the writer from one installed revision after promotion."""
+    args = [str(production.checkout), str(production.doc), production.merge_branch]
+    if not report_unchanged:
+        args.append("--quiet")
+    if isinstance(known_producer, change_review.KnownMergeProducer):
+        args.extend(("--producer", known_producer.merge, known_producer.producer))
+    if record is not None and record.production:
+        args.append("--production-staff")
+    for source in review_docs:
+        args.extend(("--review-doc", str(source)))
+    script = code_pin.CODE_ROOT / "scripts/production/merge_checkpoint.py"
+    failure = ""
     try:
-        # A stop after the list write but before the receipt must not add it twice.
-        changes = change_review.visible(commits)
-        existing = change_review.pending(doc) if doc.exists() else []
-        held = {row["Change"] for row in existing
-                if any(sha.startswith(merged) or merged.startswith(sha)
-                       for sha in cast(list[str], re.findall(r"\b[0-9a-f]{7,40}\b", row.get("Merged", ""))))}
-        rows = [] if changes and all(item.change in held for item in changes) else change_review.append_rows(
-            doc, changes, datetime.now(request.production.zone).date(), merged, request.production.doc,
-            owners=change_review.visible_owners(commits, request.production.doc))
-        done.parent.mkdir(parents=True, exist_ok=True)
-        done.touch()
-        drifted = change_review.drift(request.production.checkout, request.production.merge_branch,
-                                      change_review.read(doc), change_review.LANDED,
-                                      change_review.foreign_units(request.production.doc))
-    except (change_review.ChangeReviewError, OSError) as error:
-        report("change review", "failed", f"{doc} not written: {error}; add its rows by hand")
-        return
-    report("change review", "ok", f"{len(rows)} row(s) added to {doc}" + "".join(f"; {row}" for row in rows))
-    for line in drifted:
-        report("change review", "drift", line)
+        settings = conf.read_or_repository("merge_checkpoint", missing_keys_from_repository=True)
+        timeout = settings.whole("review_publication_timeout_seconds")
+        with gate.hold_checkout_code(fcntl.LOCK_SH) as code_lock, cancellation.deferred_stops():
+            descriptors = (*main_push_lock.held_merge_lock_fds(), code_lock)
+            # Keep SIGTERM blocked until the publisher has its snapshot and reports its result.
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+            try:
+                command = [sys.executable, "-I", "-B", str(script), "--publish-review", *args]
+                failure = _run_review_publisher(command, record.encode() if record is not None else "", descriptors,
+                                                timeout)
+            except OSError as error:
+                failure = f"could not run publication: {error}"
+            finally:
+                _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        if failure:
+            raise _publication_failure(production, review_docs, record, failure)
+    except BatchStopped:
+        if failure:
+            error = _publication_failure(production, review_docs, record, failure)
+            checkpoint_gate.report(error.step, error.state, error.detail.replace("\n", "; "))
+        raise
+    except (OSError, conf.Unusable) as error:
+        raise _publication_failure(production, review_docs, record, f"could not run publication: {error}") from error
 
 
 def merge_paths(checkout: Path, base: str, tip: str) -> tuple[str, ...]:
@@ -517,11 +1095,39 @@ def merge_paths(checkout: Path, base: str, tip: str) -> tuple[str, ...]:
 
 def changed_paths(request: MergeRequest, base: str = "") -> tuple[str, ...]:
     """The paths the checkpoint changes from `base`, by default the merge branch's tip."""
-    return merge_paths(request.production.checkout, base or request.production.merge_branch, request.commit)
+    return merge_paths(request.production.checkout, base or merge_tip_ref(request.production), request.commit)
 
 
-def allowed(path: str, ownership: tuple[str, ...]) -> bool:
-    return any(path == item or path.startswith(item.rstrip("/") + "/") for item in ownership)
+def docs_only_paths(checkout: Path, checkpoints: Iterable[tuple[str, str]]) -> frozenset[str]:
+    """Read each checkpoint's own paths from Git before main joins the merge."""
+    paths: set[str] = set()
+    for checkpoint, parent in checkpoints:
+        row_paths: set[str] = set()
+        result = git(checkout, "merge-base", "--all", parent, checkpoint)
+        if result.returncode == 1:
+            return frozenset()
+        bases = good(result, "test")
+        for base in bases.splitlines():
+            try:
+                diff = git(checkout, "diff", "--raw", "--no-renames", "--ignore-submodules=none", "-z",
+                           base, checkpoint, "--")
+            except UnicodeDecodeError:
+                return frozenset()
+            _ = good(diff, "test")
+            fields = diff.stdout.split("\0")[:-1]
+            for modes, path in zip(fields[::2], fields[1::2], strict=True):
+                if (not path.startswith(("docs/plans/", "docs/as-built/")) or not path.endswith(".md")
+                        or any(mode not in ("000000", "100644", "100755") for mode in modes[1:].split()[:2])):
+                    return frozenset()
+                row_paths.add(path)
+        if not row_paths:
+            return frozenset()
+        paths.update(row_paths)
+    return frozenset(paths)
+
+
+def report_docs_tests_skipped(paths: frozenset[str]) -> None:
+    checkpoint_gate.report("test", "skipped", f"docs-only ({len(paths)} paths under docs/plans, docs/as-built)")
 
 
 def _origin_merge_refs(request: MergeRequest) -> list[str]:
@@ -532,7 +1138,7 @@ def _origin_merge_refs(request: MergeRequest) -> list[str]:
 
 
 def _unit_paths(request: MergeRequest, paths: tuple[str, ...]) -> tuple[str, ...]:
-    """Keep paths whose checkpoint content differs from every origin merge base."""
+    """Keep paths absent at an origin merge base or changed from every base that contains them."""
     if not paths:
         return ()
     own = set(paths)
@@ -543,432 +1149,975 @@ def _unit_paths(request: MergeRequest, paths: tuple[str, ...]) -> tuple[str, ...
                 continue
             changed = git(request.production.checkout, "diff", "--name-only", "--no-renames", "-z",
                           base.stdout.strip(), request.commit, "--", *paths)
-            if changed.returncode:
+            present = git(request.production.checkout, "ls-tree", "--name-only", "-r", "-z",
+                          base.stdout.strip(), "--", *paths)
+            if changed.returncode or present.returncode:
                 continue
         except OSError:
             continue
-        own.intersection_update(changed.stdout.split("\0"))
+        unchanged = set(present.stdout.split("\0")) - set(changed.stdout.split("\0"))
+        own.difference_update(unchanged)
     return tuple(path for path in paths if path in own)
 
 
-def scope(request: MergeRequest, paths: tuple[str, ...]) -> None:
+def _plan_folder(plan: Path) -> Path:
+    """The folder of the unit's plans. The as-built step can point the plan at an as-built doc; the plans
+    then live beside that as-built folder: docs/plans for docs/as-built, docs/<crate> for docs/<crate>/as-built."""
+    folder = plan.parent
+    if folder.name != "as-built":
+        return folder
+    return Path("docs/plans") if folder.parent == Path("docs") else folder.parent
+
+
+def checkpoint_plan(request: MergeRequest) -> Path:
+    """Use a closing item's subject slug or retain the configured plan."""
+    plan = request.unit.plan
+    configured_path = (plan if isinstance(plan, Path) else
+                       Path("standby" if isinstance(plan, unit_config.StandbyPlan) else "permanent"))
+    if isinstance(request.kind, CodeCheckpoint):
+        return configured_path
+    subject = good(git(request.production.checkout, "show", "-s", "--format=%s", request.commit), "scope")
+    pattern = (r"shrink\(([^()/\\]+)\): phase \S+ — .+" if isinstance(request.kind, ShrinkCommit)
+               else r"docs\(([^()/\\]+)\): as-built")
+    match = re.fullmatch(pattern, subject)
+    if not match:
+        return configured_path
+    folder = _plan_folder(plan) if isinstance(plan, Path) else Path("docs/plans")
+    return folder / (match[1] + ".md")
+
+
+def _shrink_leaves_main_unchanged(request: MergeRequest) -> bool:
+    run_git = partial(git, request.production.checkout)
+    _, *parents = good(run_git("rev-list", "--parents", "-n", "1", request.commit), "scope").split()
+    if not parents:
+        return False
+    try:
+        return git_merge_tree.leaves_target_unchanged(
+            run_git, request.commit, "refs/remotes/origin/main", merge_base=parents[0])
+    except OSError as error:
+        raise checkpoint_gate.Stop("scope", "failed", f"{request.commit} against origin/main: {error}",
+                                   "the showrunner will inspect the failed command") from error
+
+
+def scope(request: MergeRequest, paths: tuple[str, ...]) -> tuple[str, ...]:
     staged = good(git(request.production.checkout, "diff", "--cached", "--name-only"), "scope")
     if staged:
-        raise Stop("scope", "held", f"staged paths in merge checkout: {staged.replace(chr(10), ', ')}",
+        raise checkpoint_gate.Stop("scope", "held", f"staged paths in merge checkout: {staged.replace(chr(10), ', ')}",
                    "the showrunner will clear unrelated staged paths, then rerun the checkpoint")
     own_paths = _unit_paths(request, paths)
     imported = len(paths) - len(own_paths)
     paths = own_paths
     if isinstance(request.kind, ShrinkCommit):
-        plan = request.unit.plan.as_posix()
+        plan = checkpoint_plan(request).as_posix()
         next_items = str(Path(plan).with_name(Path(plan).stem + "-next.md"))
         unexpected = [path for path in paths if path not in (plan, next_items)]
-        if unexpected or plan not in paths:
-            raise Stop("scope", "held", f"shrink paths must be {plan} and optional {next_items}; got {', '.join(paths)}",
+        if unexpected or (plan not in paths and (paths or not _shrink_leaves_main_unchanged(request))):
+            raise checkpoint_gate.Stop("scope", "held", f"shrink paths must be {plan} and optional {next_items}; got {', '.join(paths)}",
                        "commit only the plan doc and its next-items file, then resend the shrink")
     elif isinstance(request.kind, AsBuiltCommit):
-        plan = request.unit.plan.as_posix()
+        plan = checkpoint_plan(request).as_posix()
         unexpected = [path for path in paths if not path.endswith(".md")]
         if unexpected or plan not in paths:
-            raise Stop("scope", "held", f"an as-built commit carries only docs and must change or delete {plan}; "
-                       + f"got {', '.join(paths)}",
-                       "commit only the as-built docs and the plan's deletion, then resend the as-built")
-    else:
-        hubs = hub_paths(request.lines, request.unit.name)
-        permitted = (*request.unit.owns, *request.also, *hubs)
-        unexpected = [path for path in paths if not allowed(path, permitted)]
-        if unexpected:
-            raise Stop("scope", "held", f"outside Owns: {', '.join(unexpected)}",
-                       f"explain why these paths changed: {', '.join(unexpected)}")
-    report("scope", "ok", f"{len(paths)} changed paths are allowed"
+            plan_exists = bool(good(git(request.production.checkout, "ls-tree", "--name-only",
+                                        merge_tip_ref(request.production), "--", plan), "scope"))
+            if plan_exists or unexpected or any(PurePosixPath(path).parent != PurePosixPath("docs/as-built")
+                                                for path in paths):
+                rule = (f"an as-built commit carries only docs and must change or delete {plan}; " if plan_exists
+                        else f"an as-built commit without {plan} on the merge branch allows only docs/as-built/*.md; ")
+                raise checkpoint_gate.Stop("scope", "held", rule
+                           + f"got {', '.join(paths)}",
+                           "commit only the as-built docs" + (" and the plan's deletion" if plan_exists else "")
+                           + ", then resend the as-built")
+    checkpoint_gate.report("scope", "ok", f"{len(paths)} changed paths"
            + (f"; {imported} came from origin merge branches" if imported else ""))
-
-
-def hub_paths(lines: tuple[str, ...], unit: str) -> tuple[str, ...]:
-    if "## Hub files" not in lines:
-        return ()
-    start = lines.index("## Hub files") + 1
-    result: list[str] = []
-    for line in lines[start:]:
-        if line.startswith("## "):
-            break
-        if not line.startswith("|") or line.startswith("| ---") or line.startswith("| File"):
-            continue
-        cells = [cell.strip() for cell in line.strip("|").split("|")]
-        if len(cells) >= 3 and unit in (cells[1] + " " + cells[2]):
-            result.append(cell_value(cells[0]))
-    return tuple(result)
+    return own_paths
 
 
 def conflicts(request: MergeRequest) -> None:
-    result = git(request.production.checkout, "merge-tree", "--write-tree", "--name-only",
-                 request.production.merge_branch, request.commit)
+    checkout = request.production.checkout
+    result = git(checkout, "merge-tree", "--write-tree", "--name-only", "HEAD", request.commit)
     if result.returncode:
         if result.returncode == 1:
-            raise Stop("conflicts", "held", "conflict: " + (result.stdout.strip() or result.stderr.strip()),
+            raise checkpoint_gate.Stop("conflicts", "held", "conflict: " + failure_detail(result),
                        "merge the merge branch on your unit branch, resolve conflicts, and send a new hash")
-        raise Stop("conflicts", "failed", result.stderr.strip() or f"merge-tree exit {result.returncode}",
+        raise checkpoint_gate.Stop("conflicts", "failed", result.stderr.strip() or f"merge-tree exit {result.returncode}",
                    "the showrunner will inspect the merge-tree failure")
-    report("conflicts", "ok", "merge tree is clean")
+    require_live_files_clear(showrunner_checkout(request.production), result.stdout.splitlines()[0], "merge")
+    checkpoint_gate.report("conflicts", "ok", "merge tree is clean")
 
 
 def other_units(request: MergeRequest, paths: tuple[str, ...]) -> None:
+    if len(request.units) == 1:
+        checkpoint_gate.report("other units", "ok", "no other units")
+        return
     for unit in request.units:
-        if unit.name == request.unit.name:
+        if unit == request.unit:
+            continue
+        if isinstance(unit, UnitUnavailable):
+            checkpoint_gate.report("other units", "unavailable", f"{unit.name}: {unit.reason}")
             continue
         diff = git(request.production.checkout, "diff", "--name-only",
-                   f"{request.production.merge_branch}...{unit.branch}")
+                   f"{merge_tip_ref(request.production)}...{unit.branch}")
         branch_paths: set[str] = set(diff.stdout.splitlines()) if diff.returncode == 0 else set()
         status = git(unit.worktree, "status", "--short")
         worktree_paths = {line[3:] for line in status.stdout.splitlines() if len(line) >= 4}
         overlap = sorted(set(paths) & (branch_paths | worktree_paths))
-        report("other units", "ok", f"{unit.name}: {', '.join(overlap) if overlap else 'no overlap'}")
-    if len(request.units) == 1:
-        report("other units", "ok", "no other units")
-
-
-def gate_names(request: MergeRequest, first_code_merge: bool) -> str:
-    if not first_code_merge or "## Gates" not in request.lines:
-        return "no gate"
-    start = request.lines.index("## Gates") + 1
-    found: list[str] = []
-    for line in request.lines[start:]:
-        if line.startswith("## "):
-            break
-        cells = [cell.strip() for cell in line.strip("|").split("|")]
-        if len(cells) >= 3 and cells[2].lower() == f"{request.unit.name} phase {request.phase}".lower():
-            found.append(f"{cells[0]}: {cells[1]}")
-    return ", ".join(found) if found else "no gate"
+        checkpoint_gate.report("other units", "ok", f"{unit.name}: {', '.join(overlap) if overlap else 'no overlap'}")
 
 
 def into(path: PurePath, branch: str, why: str, unblocks: str) -> None:
     print(f"into: {path} ({branch}) — {why}; unblocks: {unblocks}", flush=True)
 
 
+def checkpoint_merge_target(commit: str, branch: str) -> str:
+    return f" ({commit[:7]}) into {branch}"
+
+
 def merge_subject(request: MergeRequest) -> str:
     kind = (" shrink" if isinstance(request.kind, ShrinkCommit) else " as-built" if isinstance(request.kind, AsBuiltCommit)
             else "")
-    return (f"Merge {request.unit.name} phase {request.phase}{kind} "
-            f"({request.commit[:7]}) into {request.production.merge_branch}")
+    return (f"Merge {request.unit.name} phase {request.phase}{kind}"
+            + checkpoint_merge_target(request.commit, request.production.merge_branch))
 
 
 def merged_checkpoint(request: MergeRequest) -> str:
-    output = good(git(request.production.checkout, "log", request.production.merge_branch,
-                      "--format=%H%x00%s"), "merge")
-    subject = merge_subject(request)
-    for row in output.splitlines():
-        head, _, actual = row.partition("\x00")
-        if actual == subject:
-            return head
-    raise Stop("merge", "failed", f"merge subject absent: {subject}",
-               "the showrunner will inspect the merge branch")
+    return merge_evidence(request.production, request.commit)
 
 
-def merge(request: MergeRequest) -> str:
+class NoBatchDrop(NamedTuple):
+    pass
+
+
+class DroppedBatchCheckpoint(NamedTuple):
+    commit: str
+    detail: str = ""
+
+
+NO_BATCH_DROP = NoBatchDrop()
+
+
+@dataclass
+class BatchGateRun:
+    production: ProductionDocument
+    start_tip: str
+    expected_tip: str
+    published_tip: str
+    record: BatchResumeRecord
+    dropped_commit: DroppedBatchCheckpoint | NoBatchDrop = NO_BATCH_DROP
+
+    def finish_merge(self, tip: str) -> None:
+        self.expected_tip = tip
+
+
+class NoBatchGateRun(NamedTuple):
+    pass
+
+
+NO_BATCH_GATE_RUN = NoBatchGateRun()
+
+
+def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRun = NO_BATCH_GATE_RUN) -> str:
     checkout = request.production.checkout
     staged = good(git(checkout, "diff", "--cached", "--name-only"), "merge")
     if staged:
-        raise Stop("merge", "held", f"staged paths in merge checkout: {staged.replace(chr(10), ', ')}",
+        raise checkpoint_gate.Stop("merge", "held", f"staged paths in merge checkout: {staged.replace(chr(10), ', ')}",
                    "the showrunner will clear unrelated staged paths, then rerun the checkpoint")
     short = request.commit[:7]
-    request.scratch.mkdir(parents=True, exist_ok=True)
-    message_path = request.scratch / f"merge_{short}.msg"
     message = merge_subject(request) + "\n\n" + ("Phase plan shrink." if isinstance(request.kind, ShrinkCommit)
                                                   else "Closing as-built docs." if isinstance(request.kind, AsBuiltCommit)
                                                   else request.delivers)
     if request.trailer:
         message += "\n\n" + "\n".join(request.trailer)
-    _ = message_path.write_text(message + "\n", encoding="utf-8")
-    result = git(checkout, "merge", "--no-ff", "-q", "-F", str(message_path), request.commit)
+    with build_folders.tool_folder("merge-message") as directory:
+        message_path = Path(directory) / f"merge_{short}.msg"
+        _ = message_path.write_text(message + "\n", encoding="utf-8")
+        result = run_merge_command(checkout, batch_checkout, "merge", request.commit,
+                                   "--no-ff", "-q", "-F", str(message_path))
     if result.returncode:
-        raise Stop("merge", "failed", result.stderr.strip() or "merge failed",
+        raise checkpoint_gate.Stop("merge", "failed", result.stderr.strip() or "merge failed",
                    "the showrunner will inspect the merge failure")
     head = good(git(checkout, "rev-parse", "HEAD"), "merge")
-    report("merge", "ok", f"merged as {head}")
+    if isinstance(batch_checkout, BatchGateRun):
+        batch_checkout.finish_merge(head)
+    change_review.record_merge_producer(change_review.KnownMergeProducer(head, request.unit.staff_id))
+    checkpoint_gate.report("merge", "ok", f"merged as {head}")
     return head
 
 
-def tool(name: str, fallback: Path, override: str) -> str:
-    return os.environ.get(override) or shutil.which(name) or str(fallback)
-
-
-def test_steps(production: Production, paths: tuple[str, ...],
-               merge_tests: tuple[tuple[str, ...], ...]) -> list[tuple[str, list[str]]]:
+def undo_unpushed_merge(production: ProductionDocument, merge_head: str, before_merge_tip: str = "") -> None:
     checkout = production.checkout
-    packages: set[str] = set()
-    examples: set[tuple[str, str]] = set()
-    for raw in paths:
-        path = checkout / raw
-        for parent in (path.parent, *path.parents):
-            if parent == checkout.parent:
-                break
-            manifest = parent / "Cargo.toml"
-            if manifest.exists():
-                # A workspace root's manifest names no package: a path under it, such as docs, has no tests.
-                if "package" in tomllib.loads(manifest.read_text(encoding="utf-8")):
-                    packages.add(parent.name)
-                break
-        match = re.search(r"(?:^|/)crates/([^/]+)/examples/([^/.]+)", raw)
-        if match:
-            examples.add((match.group(1), match.group(2)))
-    verify = tool("verify.sh", Path.home() / ".claude/scripts/direct/verify.sh", "MERGE_CHECKPOINT_VERIFY")
-    verify_command = [verify] if os.access(verify, os.X_OK) else ["bash", verify]
-    steps = [(f"package {package}", [*verify_command, "test", package]) for package in sorted(packages)]
-    steps.extend((f"example {package}/{name}", [*verify_command, "example", package, name])
-                 for package, name in sorted(examples))
-    steps.extend((f"merge test {index}", list(command)) for index, command in enumerate(merge_tests, 1))
-    return steps
-
-
-def run_test_command(command: list[str], checkout: Path) -> subprocess.CompletedProcess[str]:
-    try:
-        return subprocess.run(command, cwd=checkout, capture_output=True, text=True, check=False)
-    except OSError as error:
-        return subprocess.CompletedProcess(command, 127, "", f"{error}\n")
-
-
-def undo_unpushed_merge(production: Production, merge_head: str) -> None:
-    checkout = production.checkout
-    head = good(git(checkout, "rev-parse", "HEAD"), "red")
-    if head != merge_head:
-        raise Stop("red", "failed", f"HEAD moved from unpushed merge {merge_head}",
-                   "the showrunner will inspect the merge branch")
-    if git(checkout, "merge-base", "--is-ancestor", head,
+    if git(checkout, "merge-base", "--is-ancestor", merge_head,
            f"origin/{production.merge_branch}").returncode == 0:
-        raise Stop("red", "failed", "merge is already pushed; cannot reset it",
+        raise checkpoint_gate.Stop("red", "failed", "merge is already pushed; cannot reset it",
                    "the showrunner will inspect the merge branch")
-    _ = good(git(checkout, "reset", "--keep", "HEAD~1"), "red")
+    _ = require_tested_tip(production, merge_head)
+    _ = good(git(checkout, "reset", "--keep", before_merge_tip or f"{merge_head}^1"), "red")
 
 
 def tests(request: MergeRequest, paths: tuple[str, ...], merge_head: str) -> str:
     if not isinstance(request.kind, CodeCheckpoint):
-        report("test", "ok", f"{'shrink' if isinstance(request.kind, ShrinkCommit) else 'as-built'} has no package tests")
+        checkpoint_gate.report("test", "ok", f"{'shrink' if isinstance(request.kind, ShrinkCommit) else 'as-built'} has no package tests")
         return "no tests"
+    checkout = request.production.checkout
+    test_tip = good(git(checkout, "rev-parse", "HEAD"), "test")
+    before_merge_tip = good(git(checkout, "rev-parse", f"{merge_head}^1"), "test")
     return checkpoint_tests(request.production, paths, request.commit, request.merge_tests,
-                            request.flakes, request.scratch, merge_head, request.flaky_tests)
+                            request.flakes, request.scratch, test_tip, request.flaky_tests,
+                            before_merge_tip=before_merge_tip, ledger=request.parent_production)
 
 
-# A nextest failure row: `FAIL [  12.2s] (1012/1067) <binary> <test>`.
-NEXTEST_FAIL = re.compile(r"^\s+FAIL \[[^]]*\] \([^)]*\) \S+ (\S+)\s*$", re.MULTILINE)
-
-
-def failed_tests(output: str) -> frozenset[str]:
-    """The names of the tests nextest reports failed; each row is printed twice, so a set."""
-    return frozenset(NEXTEST_FAIL.findall(output))
-
-
-def only_tests(command: list[str], names: frozenset[str]) -> list[str]:
-    """The command narrowed to the named tests: verify.sh --filter, else nextest -E test(=name)."""
-    if any(Path(word).name == "verify.sh" for word in command):
-        return [*command, *(word for name in sorted(names) for word in ("--filter", name))]
-    return [*command, *(word for name in sorted(names) for word in ("-E", f"test(={name})"))]
-
-
-def stop_cancelled_test(name: str, result: subprocess.CompletedProcess[str], log: Path) -> None:
-    if result.returncode == TREE_CHANGED_STATUS:
-        raise Stop("test", "cancelled", f"{name} cancelled because the tree changed; log {log}",
-                   f"resubmit this checkpoint after your edits are done; test log: {log}")
-
-
-def checkpoint_tests(production: Production, paths: tuple[str, ...], checkpoint: str,
+def checkpoint_tests(production: ProductionDocument, paths: tuple[str, ...], checkpoint: str,
                      merge_tests: tuple[tuple[str, ...], ...], flakes: frozenset[str], scratch: Path,
-                     merge_head: str, flaky_tests: frozenset[str]) -> str:
-    steps = test_steps(production, paths, merge_tests)
+                     merge_head: str, flaky_tests: frozenset[str], *, before_merge_tip: str = "",
+                     ledger: ProductionDocument | None = None) -> str:
     scratch.mkdir(parents=True, exist_ok=True)
     log = scratch / f"merge_{checkpoint[:7]}_test.log"
-    failed: list[tuple[str, list[str], frozenset[str]]] = []
-    with log.open("w", encoding="utf-8") as output:
-        for name, command in steps:
-            result = run_test_command(command, production.checkout)
-            _ = output.write(result.stdout + result.stderr)
-            _ = output.write(f"{name.replace(' ', '_')}_EXIT={result.returncode}\n")
-            output.flush()
-            stop_cancelled_test(name, result, log)
-            if not test_passed(command, result):
-                failed.append((name, command, failed_tests(result.stdout + result.stderr)))
-    unresolved: list[str] = []
-    for name, command, tests in failed:
-        # Only known flaky tests failed: rerun those alone, not the whole command.
-        alone = bool(tests) and tests <= flaky_tests
-        with log.open("a", encoding="utf-8") as output:
-            result = run_test_command(only_tests(command, tests) if alone else command, production.checkout)
-            _ = output.write(result.stdout + result.stderr)
-            _ = output.write(f"{name.replace(' ', '_')}_RERUN_EXIT={result.returncode}\n")
-        stop_cancelled_test(name, result, log)
-        package = name.removeprefix("package ")
-        if test_passed(command, result) and (alone or package in flakes):
-            note = (f"known flaky tests {', '.join(sorted(tests))}: red in {name}, green alone" if alone
-                    else f"known flake {package}: red in batch, green alone")
-            production.log.parent.mkdir(parents=True, exist_ok=True)
-            with production.log.open("a", encoding="utf-8") as ledger:
-                _ = ledger.write(f"- {datetime.now(production.zone):%H:%M %Z}: {note}\n")
-        else:
-            unresolved.append(name)
-    report("test", "ok", f"{len(steps)} commands ran; {len(failed)} red; log {log}")
-    if unresolved:
-        undo_unpushed_merge(production, merge_head)
-        raise Stop("red", "failed", f"{', '.join(unresolved)} failed; log {log}",
-                   f"repair {', '.join(unresolved)} and send a new checkpoint; test log: {log}")
-    report("red", "ok", "all commands green or known flakes green alone")
-    return ", ".join(name for name, _ in steps) if steps else "no tests"
+    _ = log.write_text("", encoding="utf-8")
+    # A resumed merge resets to a pushed tip that holds the checkpoint, so that tip is no base to compare.
+    has_base = bool(before_merge_tip) and git(production.checkout, "merge-base", "--is-ancestor",
+                                                checkpoint, before_merge_tip).returncode == 1
+    return run_checkpoint_tests(production, paths, merge_tests, flakes, flaky_tests, log, merge_head, before_merge_tip,
+                                checkpoint=checkpoint, base_tip=before_merge_tip if has_base else "", ledger=ledger)
 
 
-def test_passed(command: list[str], result: subprocess.CompletedProcess[str]) -> bool:
-    """Judge basedpyright as merge_gate.py does: status 0 or 3 and its clean summary line anywhere.
+def run_checkpoint_tests(production: ProductionDocument, paths: tuple[str, ...],
+                         merge_tests: tuple[tuple[str, ...], ...], flakes: frozenset[str], flaky_tests: frozenset[str],
+                         log: Path, merge_head: str, before_merge_tip: str, *, checkpoint: str, base_tip: str,
+                         ledger: ProductionDocument | None = None) -> str:
+    """Append test output and undo an unpublished red checkpoint.
 
-    It exits 3 and prints a `.venv` warning on stderr, after the summary, because pyrightconfig
-    names a `.venv` no checkout has.
+    With a base tip, check a red on that tip with the tested main merge.
     """
-    if Path(command[0]).name != "basedpyright":
-        return result.returncode == 0
-    output = f"{result.stdout}\n{result.stderr}"
-    clean = re.search(r"^0 errors, 0 warnings(?:, 0 notes)?\s*$", output, re.MULTILINE)
-    return result.returncode in (0, 3) and clean is not None
-
-
-def undo_failed_push(production: Production, old_origin: str) -> None:
-    checkout = production.checkout
-    if git(checkout, "rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
-        _ = good(git(checkout, "merge", "--abort"), "push")
-    remote = good(git(checkout, "ls-remote", "origin", f"refs/heads/{production.merge_branch}"), "push")
-    if remote.split() and remote.split()[0] == old_origin:
-        _ = good(git(checkout, "reset", "--keep", old_origin), "push")
-
-
-def push_git(production: Production, may_undo: bool) -> str:
-    checkout = production.checkout
-    old_origin = good(git(checkout, "rev-parse", f"origin/{production.merge_branch}"), "push")
     try:
-        _ = good(git(checkout, "fetch", "origin", "main"), "push")
-        main = git(checkout, "rev-parse", "origin/main")
-        if main.returncode == 0 and git(checkout, "merge-base", "--is-ancestor", "origin/main", "HEAD").returncode:
-            _ = good(git(checkout, "merge", "--no-ff", "-m",
-                         "Merge origin/main into " + production.merge_branch, "origin/main"), "push")
-        tip = good(git(checkout, "rev-parse", "HEAD"), "push")
-        _ = good(git(checkout, "push", "origin", production.merge_branch), "push")
-    except Stop:
-        if may_undo:
-            undo_failed_push(production, old_origin)
+        return checkpoint_gate.run_checkpoint_test_steps(production, paths, merge_tests, flakes, flaky_tests, log,
+                                                         ledger=ledger, merge_head=merge_head)
+    except checkpoint_gate.RedCheckpointTests as error:
+        undo_unpushed_merge(production, merge_head, before_merge_tip)
+        if not base_tip:
+            raise
+        main_commit = tested_main_commit(production, base_tip, merge_head)
+        result = base_red_check(production, error, log, base_tip, paths, merge_tests, main_commit,
+                                checkpoint=checkpoint, tested_tip=merge_head)
+        if isinstance(result, checkpoint_gate.Stop):
+            raise result from error
+        return result
+    except checkpoint_gate.Stop as error:
+        if isinstance(production, GateProduction):
+            _ = require_tested_tip(production, merge_head)
+        if error.step == "red" and error.state == "failed":
+            undo_unpushed_merge(production, merge_head, before_merge_tip)
         raise
-    report("push", "ok", f"{production.merge_branch} pushed at {tip}")
+
+
+def base_red_check(production: ProductionDocument, red: checkpoint_gate.RedCheckpointTests, log: Path,
+                   base_tip: str, paths: tuple[str, ...], merge_tests: tuple[tuple[str, ...], ...],
+                   main_commit: str | None, *, checkpoint: str, tested_tip: str) -> checkpoint_gate.Stop | str:
+    """Run the red commands on the base tip and classify the red.
+
+    Main merges as it did in the tested tree. A main conflict leaves the red as the unit's red.
+    """
+    checkout = production.checkout
+    base = base_tip
+    _ = require_tested_tip(production, base_tip)
+    try:
+        if main_commit is not None:
+            merge_main_commit(production, main_commit)
+        base = good(git(checkout, "rev-parse", "HEAD"), "red")
+        split = checkpoint_gate.split_base_red(red, checkpoint_gate.test_steps(production, paths, merge_tests), log,
+                                              merge_head=base)
+    except MainConflict:
+        return red
+    finally:
+        _ = require_tested_tip(production, base)
+        _ = good(git(checkout, "reset", "--keep", base_tip), "red")
+    if not split.base:
+        return red
+    base_labels = checkpoint_gate.red_labels(split.base)
+    if not split.unit and all(item.mac_only for item in split.base):
+        _ = require_tested_tip(production, base_tip)
+        _ = good(git(checkout, "reset", "--keep", tested_tip), "red")
+        file_mac_base_bugs(production, checkpoint, base, log, split.base)
+        detail = f"Mac-only base red on {base}"
+        checkpoint_gate.report("red", "ok", detail)
+        return detail
+    print(f"merge director: {base_labels} red on base {base} without the checkpoint; "
+          + f"repair the base, then run the checkpoint again; test log: {log}", flush=True)
+    if split.unit:
+        return checkpoint_gate.unit_red(split.unit, log)
+    return checkpoint_gate.Stop("red", "held", f"{base_labels} red on base {base}; log {log}",
+                                "your checkpoint adds no red; the merge director repairs the base red "
+                                + "and runs your checkpoint again, so send nothing")
+
+
+def file_mac_base_bugs(production: ProductionDocument, checkpoint: str, base: str,
+                       log: Path, red: tuple[checkpoint_gate.RedStep, ...]) -> None:
+    from scripts.review_links import new_item
+
+    owner = production.owner if isinstance(production, Production) else owner_for(production.name)
+    for module in sorted({name for item in red for name in item.names}):
+        words = (f"Mac-only base red in {module}\n\nBase commit {base}. Test log {log}.\n"
+                 + "Mac-only base red; the merge went on (item 2429)")
+        key = f"merge-checkpoint-mac-base-red:{owner.id}:{checkpoint}:{module}"
+        try:
+            bug = new_item.file_bug(owner.id, words, request_key=key)
+        except (new_item.ServerUnavailable, staff.StaffRefused, OSError, ValueError) as error:
+            reason = " ".join(str(error).splitlines())
+            print(f"merge director: Bug filing failed for {module}. {reason}", file=sys.stderr, flush=True)
+        else:
+            print(f"merge director: {bug} for {module}", flush=True)
+
+
+def merge_main(production: ProductionDocument, *,
+               batch_checkout: BatchGateRun | NoBatchGateRun = NO_BATCH_GATE_RUN) -> None:
+    """Integrate main before the checkpoint selects and runs its tests."""
+    checkout = production.checkout
+    _ = good(git(checkout, "fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"), "push")
+    main = git(checkout, "rev-parse", "refs/remotes/origin/main")
+    if main.returncode == 0:
+        merge_main_commit(production, main.stdout.strip(), batch_checkout=batch_checkout)
+
+
+class OpenMerge(NamedTuple):
+    targets: tuple[str, ...]
+
+
+class NoOpenMerge(NamedTuple):
+    pass
+
+
+MERGE_TARGET_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+OPEN_MERGE_ERROR = "You have not concluded your merge (MERGE_HEAD exists)."
+
+
+def merge_head_path(checkout: Path) -> Path:
+    return Path(good(git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"), "merge"))
+
+
+def read_open_merge(path: Path) -> OpenMerge | NoOpenMerge:
+    try:
+        targets = path.read_text(encoding="ascii").split()
+    except FileNotFoundError:
+        return NoOpenMerge()
+    except (OSError, UnicodeError):
+        return OpenMerge(())
+    return OpenMerge(tuple(targets))
+
+
+def require_closed_merge(checkout: Path) -> None:
+    if isinstance(read_open_merge(merge_head_path(checkout)), OpenMerge):
+        raise checkpoint_gate.Stop("push", "held", OPEN_MERGE_ERROR,
+                                   "the showrunner will inspect the merge branch")
+
+
+def run_merge_command(checkout: Path, batch_checkout: BatchGateRun | NoBatchGateRun,
+                      step: str, target: str, *options: str) -> subprocess.CompletedProcess[str]:
+    args = ("merge", "--no-overwrite-ignore", *options, target)
+    merge_head = merge_head_path(checkout)
+    if isinstance(read_open_merge(merge_head), OpenMerge):
+        return subprocess.CompletedProcess(args, 1, "", OPEN_MERGE_ERROR)
+    if isinstance(batch_checkout, BatchGateRun):
+        batch_checkout.record.store_pending()
+    result = git(checkout, *args)
+    open_merge = read_open_merge(merge_head)
+    if isinstance(open_merge, OpenMerge) and not result.returncode:
+        raise checkpoint_gate.Stop(step, "failed", "git merge left MERGE_HEAD open",
+                                   "the showrunner will inspect the merge options")
+    return result
+
+
+class MainConflict(checkpoint_gate.Stop):
+    """A conflict between main and the unpublished merge tip."""
+
+    def __init__(self, paths: tuple[str, ...], error: str) -> None:
+        super().__init__("push", "held", f"origin/main conflicts: {', '.join(paths)}; {error}",
+                         "merge origin/main into the merge branch, resolve the conflict, and run the push again")
+
+
+def main_merge_subject(production: ProductionDocument) -> str:
+    return "Merge origin/main into " + production.merge_branch
+
+
+def tested_main_commit(production: ProductionDocument, base_tip: str, tested_tip: str) -> str | None:
+    """Read the latest main merge parent from the tested history above the base."""
+    merges = good(git(production.checkout, "log", "--first-parent", "--merges", "--format=%s%x00%P",
+                      f"{base_tip}..{tested_tip}"), "red")
+    subject = main_merge_subject(production)
+    for merge in merges.splitlines():
+        title, _, parents = merge.partition("\0")
+        tips = parents.split()
+        if title == subject and len(tips) == 2:
+            return tips[1]
+    return None
+
+
+def merge_main_commit(production: ProductionDocument, main_commit: str, *,
+                      batch_checkout: BatchGateRun | NoBatchGateRun = NO_BATCH_GATE_RUN) -> None:
+    """Integrate the given main commit without fetching another tip."""
+    checkout = production.checkout
+    if git(checkout, "merge-base", "--is-ancestor", main_commit, "HEAD").returncode == 0:
+        require_closed_merge(checkout)
+        return
+    preview = git(checkout, "merge-tree", "--write-tree", "--name-only", "HEAD", main_commit)
+    if preview.returncode not in (0, 1) or not preview.stdout:
+        raise checkpoint_gate.Stop("push", "failed", failure_detail(preview), "inspect the merge preview")
+    require_live_files_clear(showrunner_checkout(production), preview.stdout.splitlines()[0], "push")
+    merged = run_merge_command(checkout, batch_checkout, "push", main_commit, "--no-ff", "-m",
+                               main_merge_subject(production))
+    if merged.returncode:
+        try:
+            conflicts = git(checkout, "--no-optional-locks", "diff", "--name-only", "--diff-filter=U")
+        except (OSError, ValueError) as error:
+            if isinstance(batch_checkout, NoBatchGateRun):
+                raise
+            raise checkpoint_gate.Stop("push", "failed", failure_detail(merged),
+                                       "the showrunner will inspect the failed command") from error
+        if isinstance(batch_checkout, NoBatchGateRun):
+            _ = good(conflicts, "push")
+            if isinstance(read_open_merge(merge_head_path(checkout)), OpenMerge):
+                _ = good(git(checkout, "merge", "--abort"), "push")
+        if conflicts.returncode == 0 and conflicts.stdout.strip():
+            raise MainConflict(tuple(conflicts.stdout.strip().splitlines()), failure_detail(merged))
+        _ = good(merged, "push")
+    if isinstance(batch_checkout, BatchGateRun):
+        batch_checkout.finish_merge(good(git(checkout, "rev-parse", "HEAD"), "test"))
+
+
+class TestedTipMoved(checkpoint_gate.Stop):
+    """Preserve the checkout when its tip moves during testing."""
+
+    def __init__(self, checkout: Path, tested_tip: str) -> None:
+        super().__init__("test", "cancelled",
+                         f"publication cancelled because the tree changed after testing {tested_tip} in {checkout}",
+                         "resubmit this checkpoint after your edits are done")
+
+
+def require_tested_tip(production: ProductionDocument, tested_tip: str) -> str:
+    if isinstance(production, GateProduction):
+        checkout = production.checkout
+        if git(checkout, "symbolic-ref", "-q", "HEAD").returncode == 1:
+            tip = good(git(checkout, "rev-parse", "HEAD"), "test")
+            if tip == tested_tip:
+                return tip
+        raise TestedTipMoved(checkout, tested_tip)
+    ref = f"refs/heads/{production.merge_branch}"
+    head = git(production.checkout, "symbolic-ref", "-q", "HEAD")
+    if head.returncode or head.stdout.strip() != ref:
+        raise TestedTipMoved(production.checkout, tested_tip)
+    tips = good(git(production.checkout, "rev-parse", "--revs-only", "HEAD", ref), "test").splitlines()
+    if tips == [tested_tip, tested_tip]:
+        return tested_tip
+    raise TestedTipMoved(production.checkout, tested_tip)
+
+
+def prepare_checkpoint(production: ProductionDocument, merge_head: str, *, published_tip: str = "",
+                       batch_checkout: BatchGateRun | NoBatchGateRun = NO_BATCH_GATE_RUN) -> tuple[str, ...]:
+    """Integrate main and select all paths that need checkpoint tests."""
+    checkout = production.checkout
+    before_merge_tip = good(git(checkout, "rev-parse", f"{merge_head}^1"), "test")
+    if isinstance(batch_checkout, BatchGateRun):
+        batch_checkout.published_tip = fetch_gate_base(production, "push")
+    merge_main(production, batch_checkout=batch_checkout)
+    output = good(git(checkout, "diff", "--name-only", published_tip or before_merge_tip, "HEAD"), "test")
+    return tuple(output.splitlines())
+
+
+def push_git(production: ProductionDocument, tested_tip: str) -> str:
+    """Push the tested commit. The push never reads the checkout HEAD."""
+    tip = tested_tip
+
+    def run_push(source: Path, *args: str) -> str:
+        branch = production.merge_branch
+        remote_head = good(git(source, "ls-remote", "--symref", "--", "origin", "HEAD"), "push")
+        if branch == land_main.default_branch(remote_head):
+            try:
+                base = land_main.remote_branch_commit(source, "origin", branch)
+                behavior_check.require_review(behavior_check.GitRange(source, base, tip))
+            except land_main.LandError as error:
+                raise checkpoint_gate.Stop("push", "failed", str(error),
+                                           "inspect origin and send the checkpoint again") from error
+            except (behavior_check.BehaviorCheckError, OSError) as error:
+                raise checkpoint_gate.Stop("push", "held", str(error),
+                                           "complete the behavior check and send the checkpoint again") from error
+        _ = CHECKPOINT_PUSH_STARTED.set(True)
+        return good(git(source, *args), "push")
+
+    require_live_files_clear(showrunner_checkout(production), tip, "push")
+    promotion.push_checkpoint(production, tip, run_push=run_push)
+    checkpoint_gate.report("push", "ok", f"{production.merge_branch} pushed at {tip}")
     return tip
 
 
-def pushed_state(production: Production, checkpoint: str) -> PushedTip | NotYetPushed:
+def settings_commits_only(checkout: Path, main_commit: str, tested_tip: str) -> bool:
+    """Check that each new main commit has one parent and changes only settings."""
+    listed = good(git(checkout, "log", "--format=%x01%P%x00%s", "--name-only", main_commit, f"^{tested_tip}"), "push")
+    commits = [entry.strip("\n").split("\n") for entry in listed.split("\x01") if entry.strip()]
+    for header, *paths in commits:
+        parents, _, subject = header.partition("\0")
+        changed = [path for path in paths if path]
+        if (len(parents.split()) != 1 or not subject.startswith(main_publish.SETTINGS_SUBJECTS)
+                or not changed or not all(path.startswith("config/") for path in changed)):
+            return False
+    return bool(commits)
+
+
+class MainPushCandidate(NamedTuple):
+    tip: str
+    settings_only_merge: bool
+
+
+@contextmanager
+def tested_main_push(production: ProductionDocument, tested_tip: str,
+                     retest: Callable[[tuple[str, ...], str], None], *,
+                     follow_main: bool = True, checkout_tip: str = "",
+                     batch_checkout: BatchGateRun | NoBatchGateRun = NO_BATCH_GATE_RUN) -> Generator[MainPushCandidate]:
+    """Hold the main lock through each retest and publication."""
+    checkout = production.checkout
+    expected_tip = checkout_tip or tested_tip
+    settings_only_merge = False
+    with main_push_lock.main_push_lock(checkout, "merge_checkpoint.tested_main_push"):
+        published = fetch_gate_base(production, "push")
+        if isinstance(batch_checkout, BatchGateRun):
+            batch_checkout.published_tip = published
+        with cancellation.deferred_stops():
+            while follow_main:
+                cancellation.check()
+                _ = good(git(checkout, "fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"), "push")
+                main_commit = good(git(checkout, "rev-parse", "refs/remotes/origin/main"), "push")
+                if batch_ancestor(checkout, main_commit, tested_tip):
+                    break
+                _ = require_tested_tip(production, expected_tip)
+                settings_only_merge = expected_tip == tested_tip and settings_commits_only(checkout, main_commit, tested_tip)
+                merge_main_commit(production, main_commit, batch_checkout=batch_checkout)
+                tip = good(git(checkout, "rev-parse", "HEAD"), "test")
+                if settings_only_merge:
+                    checkpoint_gate.report("test", "ok", f"main moved only by settings commits; merged at {tip} with no retest")
+                else:
+                    paths = tuple(good(git(checkout, "diff", "--name-only", tested_tip, tip), "test").splitlines())
+                    cancellation.interruptible(partial(retest, paths, tip))
+                tested_tip = expected_tip = tip
+        _ = require_tested_tip(production, expected_tip)
+        require_closed_merge(checkout)
+        if isinstance(batch_checkout, BatchGateRun):
+            require_drop_absent(batch_checkout, tested_tip)
+        yield MainPushCandidate(tested_tip, settings_only_merge)
+
+
+def pushed_state(production: ProductionDocument, checkpoint: str) -> PushedTip | NotYetPushed:
     checkout = production.checkout
     branch = production.merge_branch
-    _ = good(git(checkout, "fetch", "origin", branch), "push")
-    remote = f"origin/{branch}"
+    remote = f"refs/remotes/origin/{branch}"
+    _ = good(git(checkout, "fetch", "origin", f"+refs/heads/{branch}:{remote}"), "push")
     if git(checkout, "merge-base", "--is-ancestor", checkpoint, remote).returncode:
         return NotYetPushed()
     return PushedTip(good(git(checkout, "rev-parse", remote), "push"))
 
 
-def push_validate(production: Production, fix_commit: str, may_undo: bool, cancel_prior: bool = False) -> str:
-    script = tool("validate_and_push.sh", Path.home() / ".claude/scripts/validate_and_push/validate_and_push.sh",
+def live_file_refusal(checkout: Path, tip: str) -> str:
+    """Report conflicts with enrolled live files before publication."""
+    from scripts.lib.main_sync import live_file_conflicts
+
+    try:
+        conflicts = live_file_conflicts(checkout, tip)
+    except production_doc.ProductionPathsError as error:
+        return f"cannot verify live files: {error}"
+    if conflicts:
+        return "incoming tree conflicts with live production files\n" + "\n".join(map(str, conflicts))
+    return ""
+
+
+def require_live_files_clear(checkout: Path, tip: str, step: str) -> None:
+    if refusal := live_file_refusal(checkout, tip):
+        raise checkpoint_gate.Stop(step, "held", refusal, "remove the listed conflicts before publication")
+
+
+def validate_checkpoint_copy(production: ProductionDocument, base: str, command: list[str], log: Path) -> str:
+    """Validate an exact commit in a private copy and import its result."""
+    checkout = production.checkout
+    try:
+        with copies.requested_source(checkout, copies.CommittedSource(base), copies.NO_MERGE) as copy:
+            with cancellation.deferred_stops():
+                for key in ("user.name", "user.email"):
+                    cancellation.check()
+                    identity = git(checkout, "config", "--get", key)
+                    if identity.returncode == 0:
+                        _ = good(git(copy, "config", "--local", key, identity.stdout.strip()), "push")
+            environment = {**os.environ, "CARGO_TARGET_DIR": str(copy / "target")}
+            try:
+                _ = run_validation_push([*command, "--validate-only"], copy, log, environment,
+                                        pass_fds=(build_folders.build_folder_lock_fd(copy.parent),))
+            except ValidationPushFailed as error:
+                paths = frozenset(checkout / path.relative_to(copy) if path.is_relative_to(copy) else path
+                                  for path in error.paths)
+                raise CheckpointValidationFailed(error.detail, paths) from error
+            tip = good(git(copy, "rev-parse", "HEAD"), "push")
+            if tip != base:
+                _ = good(git(checkout, "fetch", "--no-tags", "--", str(copy), tip), "push")
+    except copies.CopyError as error:
+        raise checkpoint_gate.Stop("push", "failed", str(error), "repair the validation copy and retry") from error
+    require_live_files_clear(showrunner_checkout(production), tip, "push")
+    _ = require_tested_tip(production, base)
+    if tip != base:
+        _ = good(git(checkout, "merge", "--no-overwrite-ignore", "--ff-only", tip), "push")
+    return tip
+
+
+class ValidationPushFailed(checkpoint_gate.Stop):
+    """A failed validation push with the files named in its diagnostics."""
+
+    def __init__(self, detail: str, paths: frozenset[Path]) -> None:
+        super().__init__("push", "failed", detail, "the showrunner will inspect the failed command")
+        self.paths: frozenset[Path] = paths
+
+
+class CheckpointValidationFailed(ValidationPushFailed):
+    """Validation ended red before the gate tried to push."""
+
+
+def validation_push_failure(checkout: Path, log: Path, status: int,
+                            output: Iterable[str]) -> ValidationPushFailed:
+    """Read the diagnostics from the failed step of this attempt."""
+    ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+    step_banner = re.compile(r"=== STEP: (.+) ===")
+    step = ""
+    lines: list[str] = []
+    for raw in output:
+        line = ansi.sub("", raw).strip()
+        if banner := step_banner.fullmatch(line):
+            step = banner[1]
+            lines.clear()
+        else:
+            lines.append(line)
+
+    refusal = next((line for line in lines if line.startswith("!!! Cannot validate")), "")
+    marker = re.compile(r"!!! VALIDATION FAILED at step: (.+) !!!")
+    failure_marker = next((line for line in reversed(lines)
+                           if (match := marker.fullmatch(line)) and (not step or match[1] == step)), "")
+    mend_warning = bool(failure_marker) and step in ("cargo-mend", "cargo-mend (in-repo build)")
+    file_error = re.compile(r"(.+?)(?::\d+){0,2}:\s+(?:-\s+)?(?:fatal )?error(?:\[\w+\])?:", re.IGNORECASE)
+    error_header = re.compile(r"(?:remote: )?(?:fatal|(?:fatal )?error(?:\[\w+\])?):", re.IGNORECASE)
+    primary_span = re.compile(r"(?:-->|┌─)\s+(.+):\d+:\d+$")
+    missing_module = re.compile(r"Error writing files: failed to resolve mod `[^`]+`: (.+) does not exist")
+    paths: set[Path] = set()
+    first_error = ""
+    span_header = ""
+    for line in lines:
+        is_error_header = error_header.match(line) is not None
+        is_mend_warning = mend_warning and line.startswith("warning:")
+        if location := missing_module.fullmatch(line):
+            file = Path(os.path.normpath(checkout / location[1]))
+            paths.add(file)
+            if not first_error:
+                display_path = file.relative_to(checkout) if file.is_relative_to(checkout) else file
+                first_error = f"{line[:location.start(1)]}{display_path}{line[location.end(1):]}"
+        elif is_error_header or line.startswith("Error writing files:") or line == "merge branch moved during validation":
+            first_error = first_error or line
+        elif not is_mend_warning and (location := file_error.match(line)):
+            first_error = first_error or line
+            paths.add(Path(os.path.normpath(checkout / location[1])))
+        elif span_header and (location := primary_span.fullmatch(line)):
+            first_error = first_error or span_header
+            paths.add(Path(os.path.normpath(checkout / location[1])))
+        span_header = line if is_error_header or is_mend_warning else ""
+    if step.startswith("direct push") or refusal:
+        paths.clear()
+    cause = " ".join(part for part in (failure_marker or refusal, first_error) if part)
+    cause = cause or f"no clear failure line (exit {status})"
+    if len(cause) > 300:
+        cause = cause[:297] + "..."
+    return ValidationPushFailed(f"{cause} — log {log}", frozenset(paths))
+
+
+def run_validation_push(command: list[str], checkout: Path, log: Path, environment: dict[str, str], *,
+                        pass_fds: tuple[int, ...] = ()) -> str:
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("a+", encoding="utf-8", errors="replace") as output:
+        _ = output.write("\n=== validate_and_push.sh ===\n")
+        output.flush()
+        attempt = output.tell()
+        with subprocess.Popen(command, cwd=checkout, env=environment, pass_fds=pass_fds,
+                              stdout=output, stderr=subprocess.STDOUT) as process:
+            status = process.wait()
+        _ = output.seek(attempt)
+        if status:
+            raise validation_push_failure(checkout, log, status, output)
+        return output.read()
+
+
+def push_validate(production: ProductionDocument, fix_commit: str, log: Path, cancel_prior: bool = False,
+                  *, tested_tip: str) -> str:
+    """Validate the tested tip in a private copy and publish that exact commit.
+
+    No step reads the checkout HEAD. A commit added to the checkout after the tests never reaches origin.
+    """
+    script = checkpoint_gate.tool("validate_and_push.sh", Path.home() / ".claude/scripts/validate_and_push/validate_and_push.sh",
                   "MERGE_CHECKPOINT_VALIDATE_AND_PUSH")
     command = [script, "--quick", "--to", production.merge_branch,
                "--fix-commit", fix_commit]
     if cancel_prior:
         command.append("--cancel-prior")
-    old_origin = good(git(production.checkout, "rev-parse", f"origin/{production.merge_branch}"), "push")
+    base = require_tested_tip(production, tested_tip)
+    require_live_files_clear(showrunner_checkout(production), base, "push")
+    environment = main_push_lock.held_environment(production.checkout)
+    environment["PRODUCTION_INTEGRATION_PUSH"] = promotion.integration_push_script(production)
+    tip = validate_checkpoint_copy(production, base, command, log)
+    push = ["bash", str(Path(script).resolve().with_name("push_direct.sh"))]
+    environment.update(PUSH_TARGET_BRANCH=production.merge_branch, CI_VALIDATED_BASE=base,
+                       CANCEL_PRIOR=str(cancel_prior).lower())
     try:
-        result = subprocess.run(command, cwd=production.checkout, capture_output=True, text=True, check=False)
-        if result.returncode:
-            detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
-            raise Stop("push", "failed", detail, "repair the push failure and send a new checkpoint")
-    except (Stop, OSError):
-        if may_undo:
-            undo_failed_push(production, old_origin)
-        raise
-    tip = good(git(production.checkout, "rev-parse", "HEAD"), "push")
-    report("push", "ok", f"validated and pushed {tip}")
+        _ = CHECKPOINT_PUSH_STARTED.set(True)
+        publication = run_validation_push([*push, "--publish-only", tip], production.checkout, log, environment,
+                                          pass_fds=main_push_lock.held_merge_lock_fds())
+        published = publication.splitlines()[-1].split() if publication else []
+        if (len(published) != 2 or not MERGE_TARGET_ID.fullmatch(published[0])
+                or published[1] not in ("pushed", "contained")):
+            raise checkpoint_gate.Stop("push", "failed", "validation returned no publication receipt",
+                                       "inspect origin before retrying")
+        _ = CHECKPOINT_PUBLISHED.set(True)
+    except (BatchStopped, OSError, checkpoint_gate.Stop) as error:
+        # A failure can arrive after origin accepts the push.
+        with cancellation.defer_cleanup_signals():
+            try:
+                on_origin = fetch_gate_base(production, "push") == tip
+            except (OSError, checkpoint_gate.Stop):
+                on_origin = False
+            if not on_origin:
+                raise
+            _ = CHECKPOINT_PUBLISHED.set(True)
+        detail = "interrupted" if isinstance(error, BatchStopped) else " ".join(str(error).splitlines())
+        checkpoint_gate.report("push", "warning", f"origin has {tip}; publication receipt {detail}")
+    else:
+        try:
+            _ = run_validation_push([*push, "--follow-published", *published], production.checkout, log, environment)
+        except (BatchStopped, OSError, checkpoint_gate.Stop) as error:
+            detail = "interrupted" if isinstance(error, BatchStopped) else " ".join(str(error).splitlines())
+            checkpoint_gate.report("CI follow", "warning", f"{published[0]} is published; {detail}")
+    checkpoint_gate.report("push", "ok", f"validated and pushed {tip}")
     return tip
 
 
-def promote_local_checkout(checkout: Path, merge_branch: str, tip: str) -> (
-        PromotionAlreadyAtTip | PromotionOriginPushed | PromotionAdvanced | PromotionNotPushed):
-    """Fast-forward one main checkout and push any eligible unpushed tip."""
-    _ = good(git(checkout, "fetch", "origin", merge_branch), "promote")
-    current_branch = good(git(checkout, "branch", "--show-current"), "promote")
-    if current_branch != "main":
-        raise Stop("promote", "failed", f"{checkout} is on {current_branch}, expected main",
-                   "switch the promotion checkout to main and rerun this checkpoint")
-    current = good(git(checkout, "rev-parse", "main"), "promote")
-    _ = good(git(checkout, "fetch", "origin", "main"), "promote")
-    if current == tip:
-        unpushed = good(git(checkout, "rev-list", "origin/main..main"), "promote")
-        foreign = good(git(checkout, "rev-list", "main", "^origin/main", f"^origin/{merge_branch}"),
-                       "promote")
+def promote_local_checkout(checkout: Path, merge_branch: str, approved: promotion.ApprovedPromotion,
+                           *, integration: Path | None = None) -> (
+        PromotionAlreadyAtTip | PromotionOriginPushed | PromotionAdvanced | PromotionNotPushed |
+        PromotionRetainedNewerCheckout):
+    """Fast-forward a main checkout and publish the requested commit."""
+    source = integration if integration is not None else checkout
+    tip = approved.sha
+    with main_push_lock.main_push_lock(source):
+        # One fetch updates both remote-tracking refs that the checks below read.
+        refspecs = dict.fromkeys((f"+refs/heads/{merge_branch}:refs/remotes/origin/{merge_branch}",
+                                  "+refs/heads/main:refs/remotes/origin/main"))
+        _ = good(git(source, "fetch", "origin", *refspecs), "promote")
+        current_branch = good(git(checkout, "branch", "--show-current"), "promote")
+        if current_branch != "main":
+            raise checkpoint_gate.Stop("promote", "failed", f"{checkout} is on {current_branch}, expected main",
+                       "switch the promotion checkout to main and rerun this checkpoint")
+        current = good(git(source, "rev-parse", "refs/heads/main"), "promote")
+        require_live_files_clear(source, tip, "promote")
+        at_tip = current == tip
+        published = good(git(source, "rev-parse", "refs/remotes/origin/main"), "promote")
+        head = current
+        installation = None
+        if not at_tip:
+            if conflict := gate.promotion_edit_conflict(checkout, tip, waiting_rows.WAITING_PATHS):
+                raise checkpoint_gate.Stop("promote", "failed", conflict,
+                           "clear the listed checkout paths and rerun this checkpoint")
+            try:
+                gate.check_promotion(source, tip)
+            except gate.PromotionExportFailed as error:
+                raise checkpoint_gate.Stop("promote", "failed", str(error),
+                           "check that the tip exists in the source repository, then rerun this checkpoint") from error
+            except GateRefused as error:
+                raise checkpoint_gate.Stop("promote", "failed", str(error),
+                           "run the conversion that the refusal names, then rerun this checkpoint") from error
+            if git(source, "merge-base", "--is-ancestor", tip, current).returncode:
+                if git(source, "merge-base", "--is-ancestor", current, tip).returncode:
+                    raise checkpoint_gate.Stop("promote", "failed", f"{checkout}: main does not fast-forward to {tip}",
+                               "the showrunner will clear the listed checkout paths and rerun this checkpoint")
+
+                def advance() -> None:
+                    try:
+                        approved.install(checkout, current)
+                    except (OSError, UnicodeError) as error:
+                        status = git(checkout, "status", "--short").stdout.strip()
+                        raise checkpoint_gate.Stop("promote", "failed", f"{checkout}: {status or ' '.join(str(error).split())}",
+                                   "the showrunner will clear the listed checkout paths and rerun this checkpoint") from error
+
+                head = tip
+                installation = promotion.MainInstallation(checkout, advance)
+        foreign = good(git(source, "rev-list", head, "^refs/remotes/origin/main", f"^refs/remotes/origin/{merge_branch}"), "promote")
         if foreign:
-            return PromotionNotPushed(tip, True)
-        if unpushed:
-            _ = good(git(checkout, "push", "origin", "main"), "promote")
-            return PromotionOriginPushed(tip)
-        return PromotionAlreadyAtTip(tip)
-    result = git(checkout, "merge", "--ff-only", tip)
-    if result.returncode:
-        status = git(checkout, "status", "--short").stdout.strip()
-        raise Stop("promote", "failed", f"{checkout}: {status or result.stderr.strip()}",
-                   "the showrunner will clear the listed checkout paths and rerun this checkpoint")
-    unpushed = good(git(checkout, "rev-list", "origin/main..main"), "promote")
-    foreign = good(git(checkout, "rev-list", "main", "^origin/main", f"^origin/{merge_branch}"), "promote")
-    if foreign:
-        return PromotionNotPushed(tip, False)
-    if unpushed:
-        _ = good(git(checkout, "push", "origin", "main"), "promote")
-    return PromotionAdvanced(tip)
+            return PromotionNotPushed(published)
+        try:
+            landed = approved.land(checkout, installation=installation)
+        except land_main.LandError as error:
+            raise checkpoint_gate.Stop("promote", "failed", str(error), "repair the landing and rerun this checkpoint") from error
+        hook = landed.hook
+        checkpoint_gate.report("post-push", "warning" if isinstance(hook, land_main.HookFailed) else "ok",
+                               land_main.hook_report(hook))
+        if head != tip:
+            return PromotionRetainedNewerCheckout(tip, head)
+        if at_tip:
+            return (PromotionOriginPushed(tip) if published != tip and isinstance(landed.push, land_main.Pushed)
+                    else PromotionAlreadyAtTip(tip))
+        return PromotionAdvanced(tip)
 
 
-def remote_path(path: PurePosixPath) -> str:
-    """Quote a Mac path for its shell, leaving a leading ~ for the Mac to expand to its own home."""
-    text = str(path)
-    if text == "~":
-        return '"$HOME"'
-    if text.startswith("~/"):
-        return '"$HOME"/' + shlex.quote(text[2:])
-    return shlex.quote(text)
+class SyncPublishedMain(NamedTuple):
+    """Update the Mac to the advertised main tip."""
 
 
-def pull_mac_checkout(mac: PurePosixPath, source: Path) -> None:
-    remote = (f"cd {remote_path(mac)} && git pull --ff-only "
-              f"natedev:{shlex.quote(str(source))} main; printf 'rc=%s\\n' \"$?\"")
-    result = subprocess.run(["ssh", "mac", remote], capture_output=True, text=True, check=False)
-    match = re.search(r"(?:^|\n)rc=(\d+)", result.stdout)
-    if result.returncode or match is None or int(match.group(1)):
-        raise Stop("promote", "failed", f"mac {mac}: {result.stdout.strip()} {result.stderr.strip()}",
-                   "the showrunner will repair the Mac pull and rerun this checkpoint")
+SYNC_PUBLISHED_MAIN = SyncPublishedMain()
+
+
+def pull_mac_checkout(mac: PurePosixPath, source: Path,
+                      published: promotion.PublishedMain | SyncPublishedMain = SYNC_PUBLISHED_MAIN) -> (
+        main_publish.MacPulled | main_publish.MacPullPending):
+    from scripts.mac_test import mac_transport
+
+    settings_read = conf.read("merge_checkpoint")
+    try:
+        tries = settings_read.whole("mac_pull_tries")
+        retry_seconds = settings_read.number("mac_pull_retry_seconds")
+    except ValueError as error:
+        raise checkpoint_gate.Stop("promote", "failed", str(error), "repair the Mac pull configuration and rerun this checkpoint") from error
+    pull: main_publish.MacCheckoutPull | main_publish.ProductionMacPull
+    if isinstance(published, SyncPublishedMain):
+        pull = main_publish.MacCheckoutPull(mac, source)
+        remote = main_publish.mac_pull_command(mac, source)
+    else:
+        pull = main_publish.ProductionMacPull(mac, source, published.sha)
+        remote = main_publish.production_pull_command(pull)
+    attempt = 0
+    while True:
+        result = mac_transport.run_mac_command(["ssh", "mac"], remote,
+            lambda argv: subprocess.run(argv, capture_output=True, check=False),
+            marker=mac_transport.MacStatusMarker.RC, final_marker=True)
+        if isinstance(result, mac_transport.MacCommandExited) and result.status == 0:
+            if isinstance(pull, main_publish.ProductionMacPull):
+                main_publish.clear_mac_pull(pull)
+            else:
+                main_publish.clear_pull_only(mac)
+            return main_publish.MacPulled()
+        attempt += 1
+        if attempt == tries:
+            if (isinstance(result, mac_transport.MacCommandUnconfirmed) and result.ssh_status == 255
+                    and result.receipt is not mac_transport.MacReceiptEvidence.TRANSPORT_FAILED_AFTER_SUCCESS):
+                try:
+                    transport = subprocess.CompletedProcess(["ssh"], result.ssh_status, result.stdout, result.stderr)
+                    main_publish.queue_pull_only(f"mac {mac}", main_publish.first_line(transport), pulls=(pull,))
+                except main_publish.Refusal as error:
+                    raise checkpoint_gate.Stop("promote", "held", str(error), "repair the Mac queue and retry") from error
+                _ = mac_wake.start()
+                return main_publish.MacPullPending()
+            raise checkpoint_gate.Stop("promote", "failed", f"mac {mac}: {result.stdout.strip()} {result.stderr.strip()}",
+                       "the showrunner will repair the Mac pull and rerun this checkpoint")
+        time.sleep(retry_seconds)
 
 
 def send_queued_zone() -> None:
-    """Send a /zone change queued while the Mac was offline: the pull just done carried its commit."""
-    done = subprocess.run([sys.executable, str(ZONE_SCRIPT), "drain", "--pulled"],
+    """Deliver queued changes after the Mac reconnects."""
+    done = subprocess.run([PYTHON, str(ZONE_SCRIPT), "drain"],
                           capture_output=True, text=True, check=False)
     for line in done.stdout.splitlines():
-        report("promote", "ok", line)
+        checkpoint_gate.report("promote", "ok", line)
 
 
-def promote(request: MergeRequest | ChildHandoffRequest, tip: str) -> None:
-    if isinstance(request.promotion, production_doc.NoPromotion):
-        report("promote", "ok", "no promotion configured")
+def promotion_label(request: MergeRequest | ChildHandoffRequest) -> str:
+    return (f"{request.unit.name} phase {request.phase}" if isinstance(request, MergeRequest)
+            else f"{request.child.name} style hand-off")
+
+
+@dataclass(frozen=True)
+class NoPromotionRequired:
+    """The production has no promotion destinations."""
+
+
+type CheckpointPublication = promotion.PublishedMain | NoPromotionRequired
+
+
+def promote(request: MergeRequest | ChildHandoffRequest, tip: str, *, local_only: bool = False) -> CheckpointPublication:
+    main = request.production.enrolled_main
+    source = showrunner_checkout(request.production) if isinstance(main, Path) else request.production.checkout
+    return promote_targets(checkpoint_destinations(request), request.production.merge_branch, tip,
+                           source=source, approval=promotion.CollectedCi(request.production.doc),
+                           label=promotion_label(request), local_only=local_only,
+                           enrolled_main=main if isinstance(main, Path) else None)
+
+
+def checkpoint_destinations(request: MergeRequest | ChildHandoffRequest) -> production_doc.NoPromotion | production_doc.PromoteTo:
+    destinations = request.promotion
+    if not isinstance(destinations, production_doc.PromoteTo) or not isinstance(request.production, GateProduction):
+        return destinations
+    source = request.production.showrunner.checkout.resolve()
+    return production_doc.PromoteTo(tuple(path for path in destinations.checkouts if path.resolve() != source),
+                                    destinations.mac)
+
+
+def finish_promotion(request: MergeRequest | ChildHandoffRequest, result: CheckpointPublication) -> None:
+    report_pushed_worktrees(request.production, present=False)
+    finish_promotion_targets(checkpoint_destinations(request), source=showrunner_checkout(request.production),
+                             label=promotion_label(request), result=result)
+
+
+def promote_targets(destinations: production_doc.NoPromotion | production_doc.PromoteTo,
+                    branch: str, tip: str, *, source: Path, approval: promotion.PromotionApproval,
+                    label: str, local_only: bool = False,
+                    enrolled_main: Path | None = None) -> CheckpointPublication:
+    """Publish an approved commit at the production's destinations."""
+    if isinstance(destinations, production_doc.NoPromotion):
+        checkpoint_gate.report("promote", "ok", "no promotion configured")
+        return NoPromotionRequired()
+
+    def install(approved: promotion.ApprovedPromotion) -> None:
+        if not destinations.checkouts and not isinstance(approval, promotion.FastTrackInstall):
+            try:
+                landed = approved.land(source)
+            except land_main.LandError as error:
+                raise checkpoint_gate.Stop("promote", "failed", str(error), "repair the landing and rerun this checkpoint") from error
+            checkpoint_gate.report("post-push", "warning" if isinstance(landed.hook, land_main.HookFailed) else "ok",
+                                   land_main.hook_report(landed.hook))
+        for checkout in destinations.checkouts:
+            if enrolled_main is not None and checkout.resolve() == enrolled_main:
+                result = promote_local_checkout(checkout, branch, approved, integration=source)
+            else:
+                result = promote_local_checkout(checkout, branch, approved)
+            if isinstance(result, PromotionNotPushed):
+                raise checkpoint_gate.Stop("promote", "held",
+                                           f"{checkout} main at {result.tip}; main holds commits not on origin/{branch} and was not pushed",
+                                           "repair the local main checkout and rerun this checkpoint")
+            already_at = isinstance(result, (PromotionAlreadyAtTip, PromotionOriginPushed))
+            detail = f"{checkout} {'already at' if already_at else 'main at'} {result.tip}"
+            if isinstance(result, PromotionRetainedNewerCheckout):
+                detail += f"; local main remains at {result.local_tip}"
+            checkpoint_gate.report("promote", "ok", detail)
+
+    if promotion.is_main_branch(branch) and enrolled_main is None and isinstance(approval, promotion.CollectedCi):
+        published = promotion.publish_legacy_main(source, tip, install)
+    else:
+        published = promotion.publish(approval, source, branch, tip, install)
+    # The merge gate run of this exact commit counts for main red results only now that the push succeeded.
+    gate.record_pushed_main(source, published.sha)
+    if not local_only:
+        finish_promotion_targets(destinations, source=source, label=label, result=published)
+    return published
+
+
+def finish_promotion_targets(destinations: production_doc.NoPromotion | production_doc.PromoteTo,
+                             *, source: Path, label: str, result: CheckpointPublication) -> None:
+    """Announce local installs and pull the Mac after the main push lock is released."""
+    if isinstance(result, NoPromotionRequired) or isinstance(destinations, production_doc.NoPromotion):
         return
-    label = (f"{request.unit.name} phase {request.phase}" if isinstance(request, MergeRequest)
-             else f"{request.child.slug} style hand-off")
-    for checkout in request.promotion.checkouts:
-        result = promote_local_checkout(checkout, request.production.merge_branch, tip)
-        already_at = isinstance(result, (PromotionAlreadyAtTip, PromotionOriginPushed)) or (
-            isinstance(result, PromotionNotPushed) and result.already_at_tip)
-        detail = f"{checkout} {'already at' if already_at else 'main at'} {tip}"
-        if isinstance(result, PromotionNotPushed):
-            detail += "; main holds commits not on origin/" + request.production.merge_branch + " and was not pushed"
-        report("promote", "ok", detail)
+    for checkout in destinations.checkouts:
         into(checkout, "main", f"sessions on {os.uname().nodename} run the installed commands from it",
              f"the live gate of {label}")
-    if isinstance(request.promotion.mac, production_doc.MacCheckout):
-        mac = request.promotion.mac.path
-        source = request.promotion.checkouts[0] if request.promotion.checkouts else request.production.checkout
-        pull_mac_checkout(mac, source)
-        report("promote", "ok", f"mac {mac} main pulled")
+    if isinstance(destinations.mac, production_doc.MacCheckout):
+        mac = destinations.mac.path
+        source = destinations.checkouts[0] if destinations.checkouts else source
+        outcome = pull_mac_checkout(mac, source, result)
+        if isinstance(outcome, main_publish.MacPullPending):
+            checkpoint_gate.report("promote", "ok", f"mac unreachable, pull pending: {mac}")
+            return
+        checkpoint_gate.report("promote", "ok", f"mac {mac} main pulled")
         send_queued_zone()
         into(mac, "main", "sessions on mac run the installed commands from it",
              f"the live gate of {label}")
@@ -981,39 +2130,28 @@ def review_numbers(line: str) -> ReviewTrial:
     if match is None:
         raise Refusal("--review-trial must read: review trial: ux <N> findings, code <N> findings, "
                       + "review-worker minutes <M>, ux check minutes <U>, ux repair minutes <R>")
-    return ReviewTrial(*match.groups())
-
-
-def check_parallel(line: str | None) -> None:
-    """Refuse a code checkpoint whose notice lacks a usable `Parallel:` line."""
-    if not line:
-        raise Refusal("code checkpoint requires --parallel: the notice's line from phase_table.py parallel")
-    text = line.strip()
-    if text.startswith("Parallel: unknown"):
-        raise Refusal("--parallel is unknown: the unit adds a **Depends on:** line under each waiting phase "
-                      + "heading of its plan, reruns phase_table.py parallel and resends the notice")
-    if re.fullmatch(r"Parallel: (Phase \S+(, Phase \S+)* could start|none — .+)", text) is None:
-        raise Refusal("--parallel must read: Parallel: Phase <N>[, Phase <M>] could start, "
-                      + "or Parallel: none — <what the next phase waits on>")
+    return ReviewTrial(match[1], match[2], match[3], match[4], match[5])
 
 
 def record(request: MergeRequest, merge_head: str, tests_green: str) -> None:
     recorded = (f"{request.unit.name} phase {request.phase} ({request.commit}) merged as {merge_head}; ")
-    if request.production.log.exists() and recorded in request.production.log.read_text(encoding="utf-8"):
-        report("record", "ok", "checkpoint already recorded")
+    parent = request.parent_production
+    if parent.log.exists() and recorded in parent.log.read_text(encoding="utf-8"):
+        checkpoint_gate.report("record", "ok", "checkpoint already recorded")
         return
     detail = ("review ledger and production log updated" if isinstance(request.kind, CodeCheckpoint)
               else f"{'shrink' if isinstance(request.kind, ShrinkCommit) else 'as-built'} logged without review-ledger row")
     if isinstance(request.kind, CodeCheckpoint):
         numbers = request.review_trial
         if isinstance(numbers, NoReviewTrial):
-            raise Stop("record", "failed", "review trial absent", "send the notice's full review trial line")
+            raise checkpoint_gate.Stop("record", "failed", "review trial absent", "send the notice's full review trial line")
         merged = good(git(request.production.checkout, "show", "-s", "--format=%cI", merge_head), "record")
-        script = tool("review_regime.py", Path.home() / ".claude/scripts/production/review_regime.py",
+        script = checkpoint_gate.tool("review_regime.py", Path.home() / ".claude/scripts/production/review_regime.py",
                       "MERGE_CHECKPOINT_REVIEW_REGIME")
-        review_command = [script] if os.access(script, os.X_OK) else [sys.executable, script]
-        command = [*review_command, "add", "--unit", request.unit.name, "--plan", request.unit.plan.as_posix(),
-                   "--phase", request.phase, "--regime", request.regime, "--started", request.started, "--merged", merged,
+        review_command = [PYTHON, script]
+        command = [*review_command, "add", "--unit", request.unit.name, "--plan", checkpoint_plan(request).as_posix(),
+                   "--phase", request.phase, "--checkpoint", request.commit,
+                   "--regime", request.regime, "--started", request.started, "--merged", merged,
                    "--holds", str(request.holds), "--merge-defects", str(request.merge_defects),
                    "--ux-findings", numbers.ux_findings, "--code-findings", numbers.code_findings,
                    "--review-minutes", numbers.review_minutes, "--ux-check-minutes", numbers.ux_check_minutes,
@@ -1022,47 +2160,46 @@ def record(request: MergeRequest, merge_head: str, tests_green: str) -> None:
             command.extend(("--excluded", request.excluded))
         result = subprocess.run(command, cwd=request.production.checkout, capture_output=True, text=True, check=False)
         if result.returncode:
-            raise Stop("record", "failed", result.stderr.strip() or result.stdout.strip(),
+            raise checkpoint_gate.Stop("record", "failed", failure_detail(result),
                        "the showrunner will repair the review record and rerun")
         if result.stdout.startswith("kept "):
             detail = result.stdout.strip() + "; " + detail
-    request.production.log.parent.mkdir(parents=True, exist_ok=True)
-    with request.production.log.open("a", encoding="utf-8") as log:
-        suffix = "; promoted" if isinstance(request.promotion, production_doc.PromoteTo) else ""
-        _ = log.write(f"- {datetime.now(request.production.zone):%H:%M %Z}: {request.unit.name} phase {request.phase} "
-                      + f"({request.commit}) merged as {merge_head}; {tests_green} green; pushed{suffix}\n")
-    report("record", "ok", detail)
+    suffix = "; promoted" if isinstance(request.promotion, production_doc.PromoteTo) else ""
+    tests_result = (tests_green if tests_green == DOCS_TESTS_SKIPPED else
+                    "gate after push" if request.bump else f"{tests_green} green")
+    entry = f"- {datetime.now(parent.zone):%H:%M %Z}: {recorded}{tests_result}; pushed{suffix}"
+    _ = production_log.append_lines(parent.log, (entry,))
+    checkpoint_gate.report("record", "ok", detail)
 
 
 def end_phase_scratch(request: MergeRequest) -> None:
-    """Remove the merged phase's scratch folders; a failure warns and never fails the merge."""
+    """End the merged phase's scratch task and report record failures."""
     if not isinstance(request.kind, CodeCheckpoint):
         return
     task = f"phase:{request.unit.name}/{request.phase}"
     try:
-        removed = scratch.end(task)
+        _ = scratch.end(task)
     except (scratch.ScratchError, OSError) as error:
-        report("scratch", "warning", f"{task} not removed: {error}")
+        checkpoint_gate.report("scratch", "warning", f"{task} not removed: {error}")
         return
-    if removed:
-        report("scratch", "ok", f"removed {len(removed)} folder(s) of {task}: " + ", ".join(map(str, removed)))
 
 
-def notify_style(checkout: Path, branch: str, tip: str) -> None:
+def notify_style(checkout: Path, branch: str, tip: str) -> bool:
     try:
-        script = tool("style_sync.py", Path(__file__).resolve().parents[1] / "style/style_sync.py",
+        script = checkpoint_gate.tool("style_sync.py", Path(__file__).resolve().parents[1] / "style/style_sync.py",
                       "MERGE_CHECKPOINT_STYLE_SYNC")
-        python = shutil.which("python3") or sys.executable
         _ = sys.stdout.flush()
         result = subprocess.run(
-            [python, script, "notify", "--repo-dir", str(checkout), "--branch", branch, "--tip", tip],
+            [PYTHON, script, "notify", "--repo-dir", str(checkout), "--branch", branch, "--tip", tip],
             capture_output=True, text=True, check=False, timeout=30,
         )
         if result.returncode or result.stdout.strip() or result.stderr.strip():
-            detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
+            detail = failure_detail(result)
             print("style sync: " + detail.replace("\n", "; "), flush=True)
+        return result.returncode == 0
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         print("style sync: " + str(error).replace("\n", "; "), flush=True)
+        return False
 
 
 @contextmanager
@@ -1070,15 +2207,15 @@ def _external_merge_wait(arguments: list[str]) -> Generator[None, None, None]:
     if os.environ.get(PROBE_ENV) == "1":
         yield
         return
-    recorder = [sys.executable, str(Path(progress_history.__file__))]
+    recorder = [PYTHON, str(Path(progress_history.__file__))]
     wait_id = ""
     try:
         started = subprocess.run([*recorder, *arguments], capture_output=True, text=True, check=False)
         wait_id = started.stdout.strip() if started.returncode == 0 else ""
         if not wait_id:
-            report("wait", "NotRecorded", started.stderr.strip() or "recorder returned no wait id")
+            checkpoint_gate.report("wait", "NotRecorded", started.stderr.strip() or "recorder returned no wait id")
     except OSError as error:
-        report("wait", "NotRecorded", str(error))
+        checkpoint_gate.report("wait", "NotRecorded", str(error))
     try:
         yield
     finally:
@@ -1087,13 +2224,13 @@ def _external_merge_wait(arguments: list[str]) -> Generator[None, None, None]:
                 finished = subprocess.run([*recorder, "finish-external-wait", "--wait-id", wait_id],
                                           capture_output=True, text=True, check=False)
                 if finished.returncode:
-                    report("wait", "NotRecorded", finished.stderr.strip() or "cannot close merge gate wait")
+                    checkpoint_gate.report("wait", "NotRecorded", finished.stderr.strip() or "cannot close the gate wait")
             except OSError as error:
-                report("wait", "NotRecorded", str(error))
+                checkpoint_gate.report("wait", "NotRecorded", str(error))
 
 
 @contextmanager
-def merge_gate_wait(worktree: Path, phase_id: str, unit: str, checkpoint: str) -> Generator[None, None, None]:
+def gate_wait(worktree: Path, phase_id: str, unit: str, checkpoint: str) -> Generator[None, None, None]:
     """Resolve the full checkpoint in durable history, including finished runs."""
     with _external_merge_wait(["start-checkpoint-wait", "--commit", checkpoint,
         "--working-dir", str(worktree), "--phase-id", phase_id, "--unit", unit,
@@ -1110,17 +2247,15 @@ def child_handoff_wait(production: str, checkpoint: str) -> Generator[None, None
         yield
 
 
-def record_pushed_merges(production: Production, merge_head: str, source_checkpoint: str,
+def record_pushed_merges(production: ProductionDocument, merge_head: str, source_checkpoint: str,
                          tip: str, *, phase_id: str, issue: str = "") -> None:
     """Receipts survive promotion failures and include origin/main integration merges."""
-    repository = production_field(production.doc.read_text(encoding="utf-8").splitlines(), "Repository")
-    project = Path(repository).expanduser().name
-    merges = good(git(production.checkout, "rev-list", "--first-parent", "--merges", "--reverse",
-                      f"{merge_head}^1..{tip}"), "receipt").splitlines()
-    for commit in merges:
-        if commit != merge_head and good(git(production.checkout, "show", "-s", "--format=%s", commit), "receipt") != (
-            "Merge origin/main into " + production.merge_branch
-        ):
+    project = worktree_records.main_checkout(production.checkout).name
+    merges = good(git(production.checkout, "rev-list", "--ancestry-path", "--merges", "--reverse",
+                      f"{merge_head}..{tip}"), "receipt").splitlines()
+    for commit in [merge_head, *merges]:
+        if commit != merge_head and git(production.checkout, "merge-base", "--is-ancestor",
+                                        f"{commit}^2", "origin/main").returncode != 0:
             break  # A retry can see later units' merges; their own call records them.
         source = source_checkpoint if commit == merge_head else good(
             git(production.checkout, "rev-parse", f"{commit}^2"), "receipt")
@@ -1131,75 +2266,1592 @@ def record_pushed_merges(production: Production, merge_head: str, source_checkpo
         )
 
 
-def run(request: MergeRequest) -> int:
+def start_gate(request: MergeRequest, paths: tuple[str, ...], merge_head: str, tip: str) -> None:
+    """Record and launch at most one gate for this tip, without delivering notices."""
+    path = production_checkpoint_step_record(request.production, merge_head, "bump-gate")
+    resume_delivery = False
+    launch_failure = ""
+    log = path.with_name("bump-gate.log")
+    parent = request.parent_production
+    record: checkpoint_gate.BumpGateRecord = {
+        "tip": tip, "checkpoint": request.commit,
+        "production_doc": str(parent.doc), "name": parent.name,
+        "owner_id": str(parent.owner.id), "unit_id": str(request.unit.staff_id),
+        "merge_branch": request.production.merge_branch, "checkout": str(request.production.checkout),
+        "production_log": str(parent.log),
+        "zone": str(parent.zone), "unit": request.unit.name,
+        "delivered_to": [],
+        "paths": list(paths), "merge_tests": [list(command) for command in request.merge_tests],
+        "flakes": sorted(request.flakes), "flaky_tests": sorted(request.flaky_tests),
+        "started": datetime.now(parent.zone).isoformat(), "pid": 0, "proc_start": "",
+        "result": "pending", "detail": "", "log": str(log),
+    }
+    with checkpoint_gate.record_lock(path):
+        if path.exists():
+            previous = checkpoint_gate.read_record(path)
+            if previous["tip"] == tip:
+                if previous["result"] != "pending":
+                    record = previous
+                    resume_delivery = True
+                else:
+                    live = sessions.process_liveness(previous["pid"], previous["proc_start"])
+                    if isinstance(live, sessions.LiveSessionProcess):
+                        checkpoint_gate.report("bump gate", "ok", f"tip {tip} gate still runs as pid {previous['pid']}")
+                        return
+                    if isinstance(live, sessions.SessionLivenessUnknown):
+                        checkpoint_gate.report("bump gate", "held", live.reason)
+                        return
+        if not resume_delivery:
+            checkpoint_gate.save_record(path, record)
+            with log.open("a", encoding="utf-8") as output:
+                try:
+                    process = subprocess.Popen(
+                        [PYTHON, str(Path(__file__).with_name("bump_gate.py").resolve()), "--record", str(path)],
+                        cwd=request.production.checkout, stdin=subprocess.DEVNULL,
+                        stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+                    )
+                    record["pid"] = process.pid
+                    record["proc_start"] = sessions.process_start(process.pid) or ""
+                    checkpoint_gate.save_record(path, record)
+                except OSError as error:
+                    launch_failure = f"start failed: {error}"
+                    record["result"] = "red"
+                    record["detail"] = launch_failure
+                    checkpoint_gate.save_record(path, record)
+    if resume_delivery or launch_failure:
+        if launch_failure:
+            with Path(record["log"]).open("a", encoding="utf-8") as output:
+                _ = output.write(launch_failure + "\n")
+        checkpoint_gate.report("bump gate", "failed" if launch_failure else "ok",
+               f"{launch_failure or 'tip ' + tip + ' already ' + record['result']}; log {record['log']}")
+        return
+    checkpoint_gate.report("bump gate", "ok", f"started pid {record['pid']} on pushed tip {tip}; log {record['log']}")
+
+
+def deliver_gate_result(request: MergeRequest, merge_head: str, tip: str) -> None:
+    """Retry completed notices only after the caller releases the main push lock."""
+    path = production_checkpoint_step_record(request.production, merge_head, "bump-gate")
+    if not path.exists():
+        return
+    record = checkpoint_gate.read_record(path)
+    if record["tip"] != tip or record["result"] == "pending":
+        return
+    with Path(record["log"]).open("a", encoding="utf-8") as output, redirect_stdout(output):
+        checkpoint_gate.send_result(path, record)
+
+
+def resolved_checkpoint(request: MergeRequest) -> MergeRequest:
+    """Resolve the checkpoint hash and retain its staff snapshot."""
+    if request.staff_record is None:
+        request = request._replace(staff_record=staff.snapshot())
+    same_parent = isinstance(request.staff_parent, StaffParentIsDestination)
+    checkout = request.production.checkout if same_parent else request.unit.worktree
+    commit = f"{request.commit}^{{commit}}"
+    checkpoint = git(checkout, "rev-parse", "--verify", commit)
+    if checkpoint.returncode and same_parent:
+        checkpoint = git(request.unit.worktree, "rev-parse", "--verify", commit)
+    if checkpoint.returncode:
+        raise checkpoint_gate.Stop("ancestry", "failed", f"commit {request.commit} is absent",
+                                   "push the checkpoint and send its hash again")
+    return request._replace(commit=checkpoint.stdout.strip())
+
+
+class CheckedCheckpointMerge(NamedTuple):
+    commits: list[change_review.Commit]
+    paths: tuple[str, ...]
+    own_paths: tuple[str, ...]
+    merge_head: str
+
+
+def merge_checked_checkpoint(
+    request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRun = NO_BATCH_GATE_RUN,
+) -> CheckedCheckpointMerge:
+    """Check an incoming checkpoint and make its own merge commit."""
+    commits = change_review_commits(request)
+    paths = changed_paths(request)
+    own_paths = scope(request, paths)
+    conflicts(request)
+    other_units(request, paths)
+    return CheckedCheckpointMerge(commits, paths, own_paths, merge(request, batch_checkout=batch_checkout))
+
+
+def check_publication_sources(request: MergeRequest, commits: list[change_review.Commit]) -> None:
+    """Check review ownership before publication."""
+    parent_doc = request.parent_production.doc
+    if change_review.list_path(parent_doc, record=request.staff_record) is None:
+        return
     try:
-        checkpoint = git(request.unit.worktree, "rev-parse", "--verify", f"{request.commit}^{{commit}}")
-        if checkpoint.returncode:
-            raise Stop("ancestry", "failed", f"commit {request.commit} is absent",
-                       "push the checkpoint and send its hash again")
-        request = request._replace(commit=checkpoint.stdout.strip())
+        _ = change_review.publication_changes(commits, parent_doc, record=request.staff_record,
+                                               known_producer=request.unit.staff_id)
+    except (change_review.ChangeReviewError, OSError) as error:
+        raise checkpoint_gate.Stop("change review", "failed", f"{error}: the staff record is read before the push",
+                   "The staff record is unreadable; nothing was pushed; repair the staff record and send the checkpoint again.") from error
+
+
+def publish_checkpoint(request: MergeRequest, log_folder: Path, tested_tip: str) -> str:
+    """Publish the tested tip through the production's selected push command."""
+    if isinstance(request.push, GitPush):
+        return push_git(request.production, tested_tip)
+    return push_validate(request.production,
+                         f"ci({request.production.name}): format fixes after {request.unit.name} phase {request.phase}",
+                         log_folder / f"merge_{request.commit[:7]}_push.log", request.cancel_prior,
+                         tested_tip=tested_tip)
+
+
+def finish_checkpoint(request: MergeRequest, merge_head: str, tests_green: str) -> None:
+    """Record one completed item and print its director's result."""
+    promotion_done = production_checkpoint_step_record(request.production, merge_head, "promotion")
+    record(request, merge_head, tests_green)
+    end_phase_scratch(request)
+    record_land(request, landed=True)
+    print(f"send {request.unit.name}: phase {request.phase} merged and pushed as {merge_head}; continue with the next step")
+    try:
+        promotion_done.parent.mkdir(parents=True, exist_ok=True)
+        promotion_done.touch()
+    except OSError as error:
+        checkpoint_gate.report("record", "warning", f"{promotion_done}: could not mark completion ({error})")
+
+
+def land_result_error(request: MergeRequest, *, landed: bool, step: str, state: str, detail: str) -> str:
+    try:
+        land_runs.record_result(commit=request.commit, production=request.production.name, unit=request.unit.name,
+                                phase=request.phase, landed=landed, step=step, state=state, detail=detail)
+    except (OSError, UnicodeDecodeError) as error:
+        return str(error)
+    return ""
+
+
+def record_land(request: MergeRequest, *, landed: bool, step: str = "", state: str = "", detail: str = "") -> None:
+    """Add the land result for the units board."""
+    if error := land_result_error(request, landed=landed, step=step, state=state, detail=detail):
+        print(f"land result: not recorded — {error}", flush=True)
+
+
+def report_checkpoint_stop(request: MergeRequest, error: checkpoint_gate.Stop) -> int:
+    checkpoint_gate.report(error.step, error.state, error.detail.replace("\n", "; "))
+    record_land(request, landed=False, step=error.step, state=error.state, detail=error.detail)
+    print(f"send {request.unit.name}: {error.message}")
+    return checkpoint_gate.TREE_CHANGED_STATUS if error.state == "cancelled" else 1
+
+
+def report_validation_push_stop(error: ValidationPushFailed,
+                                checkpoints_with_own_paths: tuple[tuple[MergeRequest, tuple[str, ...]], ...]) -> int:
+    """Request a repair only when each reported file has one unit owner."""
+    units_by_path: dict[Path, dict[staff.StaffId, tuple[str, str]]] = {path: {} for path in error.paths}
+    for request, own_paths in checkpoints_with_own_paths:
+        for path in own_paths:
+            file = request.production.checkout / path
+            if file in units_by_path:
+                units_by_path[file][request.unit.staff_id] = (request.unit.name, path)
+    files_by_unit: dict[str, list[str]] = {}
+    if units_by_path and all(len(units) == 1 for units in units_by_path.values()):
+        for units in units_by_path.values():
+            unit, path = next(iter(units.values()))
+            files_by_unit.setdefault(unit, []).append(path)
+    faulty = sorted(files_by_unit)
+    notices: list[BatchStopNotice] = []
+    for request, _ in checkpoints_with_own_paths:
+        unit = request.unit.name
+        if files := files_by_unit.get(unit):
+            message = f"repair the push failure in {', '.join(sorted(files))} and send a new checkpoint"
+        elif faulty:
+            change = f"{faulty[0]}'s change" if len(faulty) == 1 else f"changes from {', '.join(faulty)}"
+            message = f"nothing was pushed; the push failed in {change}; send this checkpoint again after that repair"
+        else:
+            message = error.message
+        notices.append(BatchStopNotice(request, error.detail, message))
+    return finish_batch_stop(error, notices)
+
+
+class StandaloneCheckpointPush(NamedTuple):
+    pass
+
+
+class ResumedBatchPush(NamedTuple):
+    own_paths_by_commit: dict[str, tuple[str, ...]]
+
+
+STANDALONE_CHECKPOINT_PUSH = StandaloneCheckpointPush()
+
+
+class PublishNow(NamedTuple):
+    """The checkpoint run does the shared publication steps itself."""
+
+
+PUBLISH_NOW = PublishNow()
+
+
+class DeferredCheckpoint(NamedTuple):
+    """A resumed row that is pushed and promoted, and waits for the shared steps."""
+
+    request: MergeRequest
+    merge_head: str
+    tests_green: str
+    published: CheckpointPublication
+
+
+class DeferredPublication:
+    """The resumed rows whose shared publication steps run once after the last row."""
+
+    def __init__(self) -> None:
+        self.style_head: str = ""
+        self.tip: str = ""
+        self.rows: list[DeferredCheckpoint] = []
+
+    def note_tip(self, merge_head: str, tip: str) -> None:
+        self.style_head = self.style_head or merge_head
+        self.tip = tip
+
+
+class FreshGate(NamedTuple):
+    pass
+
+
+class RetainedGreenTip(NamedTuple):
+    commit: str
+
+
+FRESH_GATE = FreshGate()
+
+
+def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | ResumedBatchPush = STANDALONE_CHECKPOINT_PUSH,
+        batch_rows: tuple[MergeRequest, ...] = (),
+        batch_checkout: BatchGateRun | NoBatchGateRun = NO_BATCH_GATE_RUN,
+        shared: PublishNow | DeferredPublication = PUBLISH_NOW,
+        gate_start: FreshGate | RetainedGreenTip = FRESH_GATE) -> int:
+    own_paths: tuple[str, ...] = ()
+    try:
+        production = request.production
+        assert isinstance(production, GateProduction)
         already = ancestry(request)
-        tests_green = "merge tests" if isinstance(request.kind, CodeCheckpoint) else "no tests"
+        work_branch = checkpoint_work_branch(request, already_merged=already)
+        tests_green = ("gate after push" if request.bump else
+                       "merge tests" if isinstance(request.kind, CodeCheckpoint) else "no tests")
         pushed = pushed_state(request.production, request.commit) if already else NotYetPushed()
-        commits = [] if already else change_review_commits(request)
         if not already:
-            paths = changed_paths(request)
-            scope(request, paths)
-            conflicts(request)
-            other_units(request, paths)
-            merge_head = merge(request)
+            commits, checkpoint_paths, own_paths, merge_head = merge_checked_checkpoint(request, batch_checkout=batch_checkout)
         else:
             merge_head = merged_checkpoint(request)
-            # Origin and last-for-unit already contain this checkpoint. Its merge
+            # The merge branch already contains this checkpoint. Its merge
             # parents retain the original incoming commits even after later merges.
             commits = change_review.merge_commits(request.production.checkout, merge_head)
             # A run killed between its merge and its push left a merge nothing has tested.
             steps = ("scope", "conflicts", "other units", "merge")
-            if isinstance(pushed, PushedTip):
-                steps += ("test", "red")
             for step in steps:
-                report(step, "ok", "checkpoint already merged; resuming promotion")
-            paths = changed_paths(request, f"{merge_head}^1")
+                checkpoint_gate.report(step, "ok", "checkpoint already merged; resuming promotion")
+            checkpoint_paths = changed_paths(request, f"{merge_head}^1")
+            if (isinstance(pushed, NotYetPushed) and isinstance(request.push, ValidateAndPush)
+                    and isinstance(push_scope, StandaloneCheckpointPush)):
+                own_paths = _unit_paths(request, checkpoint_paths)
+        paths = checkpoint_paths
+        before_merge_tip = good(git(request.production.checkout, "rev-parse", f"{merge_head}^1"), "merge")
+        test_tip = (batch_checkout.expected_tip if isinstance(batch_checkout, BatchGateRun)
+                    else good(git(request.production.checkout, "rev-parse", "HEAD"), "test"))
+        destination_tip = test_tip
+        checkout = production.checkout
+        if isinstance(batch_checkout, BatchGateRun) and batch_rows:
+            batch_parents = ((row.commit, f"{merged_checkpoint(row)}^1" if merged(row) else destination_tip)
+                             for row in batch_rows)
+            docs_paths = docs_only_paths(checkout, batch_parents)
+        else:
+            docs_paths = docs_only_paths(checkout, ((request.commit, before_merge_tip),))
+        bump = request.bump and not docs_paths
+        if docs_paths:
+            tests_green = DOCS_TESTS_SKIPPED
+        elif isinstance(pushed, PushedTip) and not bump:
+            for step in ("test", "red"):
+                checkpoint_gate.report(step, "ok", "checkpoint already merged; resuming promotion")
         if isinstance(pushed, NotYetPushed):
+            check_publication_sources(request, commits)
+            if isinstance(batch_checkout, BatchGateRun) and batch_checkout.record.green_tip == test_tip:
+                gate_start = RetainedGreenTip(test_tip)
+            if isinstance(gate_start, FreshGate):
+                paths = prepare_checkpoint(request.production, merge_head, batch_checkout=batch_checkout)
+        test_tip = (batch_checkout.expected_tip if isinstance(batch_checkout, BatchGateRun)
+                    else good(git(request.production.checkout, "rev-parse", "HEAD"), "test"))
+
+        batch_log = request.scratch / f"merge_{request.commit[:7]}_test.log"
+        batch_test_started = False
+
+        def retest(paths: tuple[str, ...], test_tip: str, *, main_moved: bool = False) -> None:
+            nonlocal tests_green, batch_test_started
+            if bump or docs_paths:
+                return
             try:
-                if isinstance(request.kind, CodeCheckpoint):
-                    with merge_gate_wait(request.unit.worktree, request.phase, request.unit.name, request.commit):
-                        tests_green = tests(request, paths, merge_head)
+                if isinstance(batch_checkout, BatchGateRun):
+                    if not batch_test_started:
+                        batch_log.parent.mkdir(parents=True, exist_ok=True)
+                        _ = batch_log.write_text("", encoding="utf-8")
+                        batch_test_started = True
+
+                    def paths_for_row(row: MergeRequest) -> tuple[str, ...]:
+                        if row == request:
+                            return checkpoint_paths
+                        base = f"{merged_checkpoint(row)}^1" if merged(row) else destination_tip
+                        return changed_paths(row, base)
+
+                    code_rows = tuple(row for row in batch_rows if isinstance(row.kind, CodeCheckpoint))
+                    reference = code_rows[0] if code_rows else request
+                    batch_checkout.expected_tip = test_tip
+                    with ExitStack() as waits:
+                        for row in code_rows:
+                            _ = waits.enter_context(gate_wait(row.unit.worktree, row.phase, row.unit.name, row.commit))
+                        tests_green = run_batch_tests(reference, paths, batch_rows, paths_for_row, batch_log, batch_checkout)
+                elif isinstance(request.kind, CodeCheckpoint):
+                    with gate_wait(request.unit.worktree, request.phase, request.unit.name, request.commit):
+                        if isinstance(pushed, PushedTip):
+                            tests_green = checkpoint_tests(request.production, paths, request.commit, request.merge_tests,
+                                                           request.flakes, request.scratch, test_tip, request.flaky_tests,
+                                                           before_merge_tip=pushed.tip, ledger=request.parent_production)
+                        else:
+                            tests_green = tests(request, paths, merge_head)
+                elif main_moved:
+                    tests_green = checkpoint_tests(production, paths, request.commit, request.merge_tests,
+                                                   request.flakes, request.scratch, test_tip, request.flaky_tests,
+                                                   before_merge_tip=before_merge_tip, ledger=request.parent_production)
                 else:
                     tests_green = tests(request, paths, merge_head)
             except (OSError, ValueError) as error:
-                undo_unpushed_merge(request.production, merge_head)
-                raise Stop("red", "failed", str(error),
+                raise checkpoint_gate.Stop("red", "failed", str(error),
                            "repair the test logging failure and send a new checkpoint") from error
-        first_code_merge = isinstance(pushed, NotYetPushed) and isinstance(request.kind, CodeCheckpoint)
-        if isinstance(pushed, PushedTip):
-            tip = pushed.tip
-            report("push", "ok", f"{request.production.merge_branch} already pushed at {tip}")
-        elif isinstance(request.push, GitPush):
-            tip = push_git(request.production, not already)
-        else:
-            tip = push_validate(request.production,
-                                f"ci({request.production.slug}): format fixes after {request.unit.name} phase {request.phase}",
-                                not already, request.cancel_prior)
-        record_pushed_merges(request.production, merge_head, request.commit, tip, phase_id=request.phase,
-                             issue=str(request.unit.plan))
-        notify_style(request.production.checkout, request.production.merge_branch, tip)
-        record_changes(request, commits, merge_head)
-        into(request.production.checkout, request.production.merge_branch,
-             "the merge branch collects every unit's checkpoints", gate_names(request, first_code_merge))
-        promote(request, tip)
-        record(request, merge_head, tests_green)
-        end_phase_scratch(request)
-        print(f"send {request.unit.name}: phase {request.phase} merged and pushed as {merge_head}; continue with the next step")
+
+        if docs_paths:
+            report_docs_tests_skipped(docs_paths)
+        elif bump:
+            checkpoint_gate.report("test", "ok", "user bump: the gate runs on the pushed tip in the background")
+        elif isinstance(pushed, NotYetPushed) and gate_start == RetainedGreenTip(test_tip):
+            kind = "batch " if isinstance(batch_checkout, BatchGateRun) else ""
+            checkpoint_gate.report("test", "ok", f"a {kind}test run ended green on {test_tip}")
+        elif isinstance(pushed, NotYetPushed):
+            retest(paths, test_tip)
+            if isinstance(shared, PublishNow):
+                store_single_green(production, request.commit, test_tip)
+        promotion_done = production_checkpoint_step_record(request.production, merge_head, "promotion")
+        tip = ""
+        try:
+            try:
+                with ExitStack() as gate_lock:
+                    if bump:
+                        path = production_checkpoint_step_record(request.production, merge_head, "bump-gate")
+                        _ = gate_lock.enter_context(checkpoint_gate.record_lock(path))
+                    published_tip = pushed.tip if isinstance(pushed, PushedTip) else test_tip
+                    finishing_published_row = isinstance(pushed, PushedTip) and (
+                        promotion_done.exists() or isinstance(batch_checkout, BatchGateRun) and bool(batch_checkout.record.green_tip))
+                    with tested_main_push(request.production, published_tip, partial(retest, main_moved=True),
+                                          follow_main=not finishing_published_row,
+                                          checkout_tip=test_tip, batch_checkout=batch_checkout) as candidate:
+                        if isinstance(pushed, NotYetPushed) and not candidate.settings_only_merge and not docs_paths:
+                            if isinstance(batch_checkout, BatchGateRun):
+                                batch_checkout.record.store_green(candidate.tip)
+                            elif isinstance(shared, PublishNow) and not bump:
+                                store_single_green(production, request.commit, candidate.tip)
+                        batch_checkout = NO_BATCH_GATE_RUN
+                        if isinstance(pushed, PushedTip):
+                            tip = pushed.tip
+                            if candidate.tip != tip:
+                                tip = push_git(request.production, candidate.tip)
+                            checkpoint_gate.report("push", "ok", f"{request.production.merge_branch} already pushed at {tip}")
+                        else:
+                            tip = publish_checkpoint(request, request.scratch, candidate.tip)
+                        if isinstance(shared, PublishNow) or shared.tip != tip:
+                            advance_showrunner_checkout(production, tip)
+                        if isinstance(shared, PublishNow) or not shared.tip:
+                            report_pushed_worktrees(request.production, present=True)
+                        if bump:
+                            paths = tuple(good(git(request.production.checkout, "diff", "--name-only",
+                                                   before_merge_tip, tip), "test").splitlines())
+                            start_gate(request, paths, merge_head, tip)
+                        gate_lock.close()
+                        published = promote(request, tip, local_only=True)
+                        delete_landed_branch(request, work_branch, published, tip)
+            finally:
+                if tip:
+                    if bump:
+                        deliver_gate_result(request, merge_head, tip)
+                    into(showrunner_checkout(request.production), request.production.merge_branch,
+                         "the merge branch collects every unit's checkpoints", "the unit’s next checkpoint")
+            if isinstance(shared, PublishNow):
+                finish_promotion(request, published)
+        finally:
+            if tip:
+                record_pushed_merges(request.production, merge_head, request.commit, tip, phase_id=request.phase,
+                                     issue=str(checkpoint_plan(request)))
+                if isinstance(shared, PublishNow):
+                    notify_published_style(request.production, merge_head, tip)
+                else:
+                    shared.note_tip(merge_head, tip)
+        if isinstance(shared, DeferredPublication):
+            shared.rows.append(DeferredCheckpoint(request, merge_head, tests_green, published))
+            return 0
+        publish_review_after_promotion(request.production, record=request.staff_record,
+                                       review_docs=(request.parent_production.doc,),
+                                       known_producer=change_review.KnownMergeProducer(merge_head, request.unit.staff_id))
+        finish_checkpoint(request, merge_head, tests_green)
         return 0
-    except Stop as error:
-        report(error.step, error.state, error.detail.replace("\n", "; "))
-        print(f"send {request.unit.name}: {error.message}")
-        return TREE_CHANGED_STATUS if error.state == "cancelled" else 1
+    except ValidationPushFailed as error:
+        if isinstance(push_scope, ResumedBatchPush):
+            raise
+        if isinstance(error, CheckpointValidationFailed) and isinstance(request.production, GateProduction):
+            single_green_path(request.production).unlink(missing_ok=True)
+        return report_validation_push_stop(error, ((request, own_paths),))
+    except checkpoint_gate.Stop as error:
+        if isinstance(batch_checkout, BatchGateRun):
+            raise
+        return report_checkpoint_stop(request, error)
     except (OSError, ValueError) as error:
-        report("run", "failed", str(error).replace("\n", "; "))
+        if isinstance(batch_checkout, BatchGateRun):
+            raise checkpoint_gate.Stop("run", "failed", str(error),
+                                       "the showrunner will inspect the failed command") from error
+        checkpoint_gate.report("run", "failed", str(error).replace("\n", "; "))
+        record_land(request, landed=False, step="run", state="failed", detail=str(error))
         print(f"send {request.unit.name}: the showrunner will inspect the failed command")
         return 1
+
+
+def single_green_path(production: GateProduction, *, handoff: bool = False) -> Path:
+    name = "checkpoint-handoff-green" if handoff else "checkpoint-green"
+    if production.shared_gate:
+        name = f"{name}-{production.owner.id}"
+    return git_record_path(production.checkout, name, "gate checkout")
+
+
+def store_single_green(production: GateProduction, source: str, tip: str, *, handoff: bool = False) -> None:
+    _ = require_tested_tip(production, tip)
+    write_text_atomic(single_green_path(production, handoff=handoff), f"{source}\t{tip}\n")
+
+
+def retained_green_tip(production: GateProduction, source: str, published: str, *,
+                       handoff: bool = False) -> FreshGate | RetainedGreenTip:
+    path = single_green_path(production, handoff=handoff)
+    try:
+        saved = path.read_text(encoding="ascii")
+    except (FileNotFoundError, UnicodeError):
+        return FreshGate()
+    match = re.fullmatch(rf"{source}\t({MERGE_TARGET_ID.pattern})\n", saved)
+    if (match and gate_has_green_tip(production, match[1])
+            and batch_ancestor(production.checkout, published, match[1])
+            and batch_ancestor(production.checkout, source, match[1])):
+        return RetainedGreenTip(match[1])
+    return FreshGate()
+
+
+def fetch_gate_base(production: ProductionDocument, step: str) -> str:
+    upstream = f"refs/remotes/origin/{production.merge_branch}"
+    _ = good(git(production.checkout, "fetch", "--no-prune", "--no-write-fetch-head", "origin",
+                 f"+refs/heads/{production.merge_branch}:{upstream}"), step)
+    return good(git(production.checkout, "rev-parse", upstream), step)
+
+
+def run_single(request: MergeRequest) -> int:
+    try:
+        published = fetch_gate_base(request.production, "gate checkout")
+        request = resolved_checkpoint(request)
+        production = open_gate_checkout(request.production, request.staff_record)
+        request = request._replace(production=production, merge_tests=gate_merge_tests(production, request.merge_tests))
+        if not request.bump:
+            gate_start = retained_green_tip(production, request.commit, published)
+            if isinstance(gate_start, RetainedGreenTip):
+                return run(request, gate_start=gate_start)
+        single_green_path(production).unlink(missing_ok=True)
+        start_gate_checkout(production, published)
+        require_merge_test_programs(request.merge_tests, production.checkout)
+        return run(request)
+    except BatchStopped:
+        return report_checkpoint_stop(request, checkpoint_gate.Stop(
+            "merge", "stopped", "the checkpoint run was stopped", "send this checkpoint again"))
+    except checkpoint_gate.Stop as error:
+        return report_checkpoint_stop(request, error)
+
+
+class MergedBatchItem(NamedTuple):
+    """A checked merge and its test paths."""
+
+    request: MergeRequest
+    work_branch: str
+    merge_head: str
+    paths: tuple[str, ...]
+    own_paths: tuple[str, ...]
+
+
+class LegacyBatchMerge(NamedTuple):
+    """An older batch record has no in-flight field."""
+
+    targets: tuple[str, ...]
+
+
+class InFlightBatchMerge(NamedTuple):
+    target: str
+
+
+class PendingGateBatch(NamedTuple):
+    dropped_commit: DroppedBatchCheckpoint | NoBatchDrop
+
+
+class GreenGateBatch(NamedTuple):
+    dropped_commit: DroppedBatchCheckpoint | NoBatchDrop
+    tip: str
+
+
+class InvalidBatchMerge(NamedTuple):
+    """The saved batch has an invalid merge state."""
+
+
+@dataclass
+class BatchResumeRecord:
+    path: Path
+    checkpoints: tuple[MergeRequest, ...]
+    unpublished_checkpoints: tuple[MergeRequest, ...]
+    retirement_attempted: bool = False
+    interrupted: bool = False
+    resuming: bool = False
+    green_tip: str = ""
+    dropped_commit: DroppedBatchCheckpoint | NoBatchDrop = NO_BATCH_DROP
+    keep_dropped_for_retry: bool = False
+
+    def checkpoint_rows(self) -> str:
+        return "".join(f"{item.commit}\t{item.batch_argument_line}\n" for item in self.checkpoints)
+
+    def active_checkpoints(self) -> tuple[MergeRequest, ...]:
+        dropped = self.dropped_commit
+        if isinstance(dropped, NoBatchDrop):
+            return self.checkpoints
+        return tuple(item for item in self.checkpoints if item.commit != dropped.commit)
+
+    def pending_record(self) -> str:
+        pending = self.checkpoint_rows() + "in-flight\t-\n"
+        dropped = self.dropped_commit
+        if isinstance(dropped, DroppedBatchCheckpoint):
+            pending += f"dropped\t{dropped.commit}\n"
+            if dropped.detail:
+                pending += f"drop-detail\t{dropped.detail}\n"
+        return pending
+
+    def store_pending(self) -> None:
+        write_text_atomic(self.path, self.pending_record())
+        self.green_tip = ""
+
+    def store_green(self, tip: str) -> None:
+        """Save the commit that a batch test run ended green on."""
+        write_text_atomic(self.path, self.pending_record() + f"green\t{tip}\n")
+        self.green_tip = tip
+
+    def retire(self) -> None:
+        with cancellation.defer_cleanup_signals():
+            self.retirement_attempted = True
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError as error:
+                checkpoint_gate.report("batch", "warning", f"{self.path}: could not remove the batch record ({error})")
+
+    def retire_after_stop(self) -> None:
+        """Use the saved state if SIGTERM interrupted an update."""
+        self.interrupted = True
+        if self.retirement_attempted or CHECKPOINT_PUSH_STARTED.get():
+            return
+        try:
+            saved = saved_batch_rows(self.path.read_text(encoding="utf-8"))
+            if saved.text != self.checkpoint_rows() or not saved.pending_without_drop():
+                return
+            production = self.checkpoints[0].production
+            upstream = f"refs/remotes/origin/{production.merge_branch}"
+            published = good(local_git(production.checkout, "rev-parse", "--verify", upstream), "batch")
+            if not saved.has_published_checkpoint(production.checkout, published):
+                self.retire()
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, checkpoint_gate.Stop) as error:
+            checkpoint_gate.report("batch", "warning", f"{self.path}: could not check the batch record ({error})")
+
+
+class BatchStopNotice(NamedTuple):
+    request: MergeRequest
+    detail: str
+    message: str
+
+
+class UnknownRowCommands(NamedTuple):
+    error: str
+
+
+class BatchRed(checkpoint_gate.Stop):
+    """The gate failure and the notice for each pending row."""
+
+    def __init__(self, red: checkpoint_gate.RedCheckpointTests,
+                 notices: tuple[BatchStopNotice, ...], rollback: BatchGateRun, main_tip: str,
+                 log: Path, paths: dict[str, tuple[str, ...]]) -> None:
+        super().__init__(red.step, red.state, red.detail, red.message)
+        self.notices: tuple[BatchStopNotice, ...] = notices
+        self.red: tuple[checkpoint_gate.RedStep, ...] = red.red
+        self.modules: frozenset[str] = frozenset(name for step in red.red for name in step.names)
+        self.tested_tip: str = rollback.expected_tip
+        self.main_tip: str = main_tip
+        self.log: Path = log
+        self.paths: dict[str, tuple[str, ...]] = paths
+        self.rollback: BatchGateRun = rollback
+
+
+class BatchStopped(BaseException):
+    """A stop signal ended the batch run.
+
+    The checkpoint and batch handlers report the stopped run.
+    """
+
+
+@contextmanager
+def checkpoint_stop_signal() -> Generator[None]:
+    """Stop on the first SIGTERM until publication is confirmed."""
+    stopped = False
+
+    def stop(_number: int, _frame: FrameType | None) -> None:
+        nonlocal stopped
+        if not stopped and not CHECKPOINT_PUBLISHED.get():
+            stopped = True
+            cancellation.stop(BatchStopped())
+
+    push_started = CHECKPOINT_PUSH_STARTED.set(False)
+    published = CHECKPOINT_PUBLISHED.set(False)
+    previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        _ = signal.signal(signal.SIGTERM, previous)
+        CHECKPOINT_PUBLISHED.reset(published)
+        CHECKPOINT_PUSH_STARTED.reset(push_started)
+
+
+def batch_stopped() -> checkpoint_gate.Stop:
+    return checkpoint_gate.Stop("batch", "stopped", "the batch run was stopped", "send this checkpoint again")
+
+
+class MainRed(NamedTuple):
+    """The red modules also fail on main, so no batch row can make them pass."""
+    modules: frozenset[str]
+
+
+def main_red(command: Sequence[str], probe: subprocess.CompletedProcess[str], modules: frozenset[str]) -> MainRed | None:
+    """Read the batch's red modules that fail with an ordinary test failure in a main probe."""
+    failed = checkpoint_gate.red_names(command, probe.stdout + probe.stderr) & modules
+    return MainRed(failed) if probe.returncode == 1 and failed else None
+
+
+type CheckpointCommand = tuple[tuple[str, ...], Path]
+
+
+def selected_commands(steps: Iterable[checkpoint_gate.CheckpointTestStep]) -> frozenset[CheckpointCommand]:
+    return frozenset((tuple(step.command), step.folder) for step in steps)
+
+
+def run_batch_tests(reference: MergeRequest, paths: tuple[str, ...],
+                    requests: Iterable[MergeRequest], paths_for_row: Callable[[MergeRequest], tuple[str, ...]],
+                    log: Path, rollback: BatchGateRun) -> str:
+    require_drop_absent(rollback, rollback.expected_tip)
+    steps = checkpoint_gate.test_steps(reference.production, paths, reference.merge_tests)
+    row_paths: dict[str, tuple[str, ...]] = {}
+    row_commands: list[tuple[MergeRequest, frozenset[CheckpointCommand] | UnknownRowCommands]] = []
+    for row in requests:
+        commands: frozenset[CheckpointCommand] | UnknownRowCommands = frozenset()
+        if isinstance(row.kind, CodeCheckpoint):
+            try:
+                row_paths[row.commit] = paths_for_row(row)
+                commands = selected_commands(checkpoint_gate.test_steps(row.production, row_paths[row.commit], row.merge_tests))
+            except Exception as error:
+                commands = UnknownRowCommands(" ".join(str(error).splitlines()))
+        row_commands.append((row, commands))
+    main = git(reference.production.checkout, "rev-parse", "--verify", "refs/remotes/origin/main")
+    main_tip = main.stdout.strip() if main.returncode == 0 else ""
+    try:
+        return checkpoint_gate.run_test_steps(reference.parent_production, steps, reference.flakes,
+                                              reference.flaky_tests, log, retry_failed_steps=False,
+                                              merge_head=rollback.expected_tip)
+    except checkpoint_gate.Stop as error:
+        _ = require_tested_tip(reference.production, rollback.expected_tip)
+        if not isinstance(error, checkpoint_gate.RedCheckpointTests):
+            raise
+        red_commands = selected_commands(red.step for red in error.red)
+        notices: list[BatchStopNotice] = []
+        for row, commands in row_commands:
+            label = f"phase {row.phase} ({row.commit[:12]})"
+            message = f"{error.detail}; resend this checkpoint after the repair"
+            if isinstance(commands, UnknownRowCommands):
+                match = f"changed paths unknown: {commands.error}"
+            elif commands & red_commands:
+                match = "this row's tests include a red step"
+                message = error.message
+            else:
+                match = "this row's tests include no reported red step"
+            notices.append(BatchStopNotice(row, f"{error.detail}; {match}", f"{label}: {match}; {message}"))
+        raise BatchRed(error, tuple(notices), rollback, main_tip, log, row_paths) from error
+
+
+def batch_ancestor(checkout: Path, commit: str, tip: str, *, local_only: bool = False) -> bool:
+    run_git = local_git if local_only else git
+    result = run_git(checkout, "merge-base", "--is-ancestor", commit, tip)
+    if result.returncode == 1:
+        return False
+    _ = good(result, "batch")
+    return True
+
+
+def require_drop_absent(checkout: BatchGateRun, tip: str) -> None:
+    dropped = checkout.dropped_commit
+    if isinstance(dropped, DroppedBatchCheckpoint) and batch_ancestor(checkout.production.checkout, dropped.commit, tip):
+        raise checkpoint_gate.Stop("batch", "held", f"the survivor tip includes dropped checkpoint {dropped.commit}",
+                                   "resolve the ancestor before you resend this checkpoint")
+
+
+def run_batch_probes(red: BatchRed, commits: Sequence[str]) -> tuple[subprocess.CompletedProcess[str], ...]:
+    """Test selected modules at one time, one numbered copy of the pinned main commit for each commit.
+
+    An empty commit probes main alone. Each probe places like a checkpoint gate step, so AWS can run it.
+    """
+    checkout = red.rollback.production.checkout
+    outer = copies.COMMAND_LOCKS.get()
+    try:
+        owner = copies.source_owner(showrunner_checkout(red.rollback.production))
+        with ExitStack() as held:
+            probes: list[tuple[str, checkpoint_gate.CheckpointTestStep, checkpoint_gate.GateStepLaunch]] = []
+            for commit in commits:
+                before = copies.COMMAND_LOCKS.get()
+                merge = copies.MergeRevision(commit) if commit else copies.NO_MERGE
+                tree = held.enter_context(copies.standing(owner, checkout, copies.CommittedSource(red.main_tip),
+                                                          merge=merge, step="test-modules"))
+                # Each probe holds only its own copy lease; the copy sets its environment until the next copy.
+                locks = (*outer, *(fd for fd in copies.COMMAND_LOCKS.get() if fd not in before))
+                command = checkpoint_gate.batch_module_command(red.red[0], checkout, tree)
+                assert command is not None
+                # Stop the batch here when no configured target can run the probe; gate-step selects the same targets.
+                _ = checkpoint_gate.checkpoint_gate_targets(command, tree)
+                submitted = checkpoint_gate.gate_step_command(command, tree, locks)
+                probes.append((commit, checkpoint_gate.CheckpointTestStep("batch module probe", command, tree),
+                               checkpoint_gate.GateStepLaunch(submitted, tree, locks, dict(os.environ))))
+            results = checkpoint_gate.run_gate_step_commands([launch for _, _, launch in probes])
+            with red.log.open("a", encoding="utf-8") as output:
+                for (commit, _, _), result in zip(probes, results, strict=True):
+                    _ = output.write(f"\nProbe {commit or 'main'} on {red.main_tip}\n")
+                    _ = output.write(result.stdout + result.stderr)
+                    _ = output.write(f"\nPROBE_EXIT={result.returncode}\n")
+            for (_, step, _), result in zip(probes, results, strict=True):
+                checkpoint_gate.stop_test_without_result(step, result, red.log, merge_head="")
+            return results
+    except (build_folders.CommandPublicationRefused, build_folders.PublicationNameHeld,
+            build_folders.BuildFolderClaimHeld, build_folders.CopySourceBusy) as error:
+        detail = f"batch module probe could not complete placement. Gate status {GATE_PRELAUNCH_REFUSED_STATUS}. {error}"
+        raise checkpoint_gate.Stop("test", "blocked", detail, f"Check the gate placement in {red.log}.") from error
+    except (copies.CopyError, scratch.ScratchError) as error:
+        raise checkpoint_gate.Stop("batch probe", "held", str(error), str(error)) from error
+
+
+def probe_batch_rows(red: BatchRed) -> MergeRequest | MainRed | None:
+    """Find one unpublished row that reproduces all red modules on green main, or report red main."""
+    checkout = red.rollback.production.checkout
+    rows = tuple(notice.request for notice in red.notices)
+    if (len(rows) < 2 or len(red.red) != 1 or red.red[0].step.folder != checkout
+            or checkpoint_gate.batch_module_command(red.red[0], checkout, checkout) is None
+            or not red.main_tip or not batch_ancestor(checkout, red.main_tip, red.tested_tip)):
+        return None
+    candidates = [row for row in rows if batch_ancestor(checkout, row.commit, red.tested_tip)
+                  and not batch_ancestor(checkout, row.commit, red.rollback.published_tip)]
+    if not candidates:
+        return None
+    command = red.red[0].step.command
+    module_paths = red.modules | {f"scripts/{name}" for name in red.modules}
+    candidates.sort(key=lambda row: -len(module_paths.intersection(red.paths.get(row.commit, ()))))
+    # Main runs again before the row probes, so a red main ends the batch before any row probe starts.
+    base, = run_batch_probes(red, ("",))
+    if red_main := main_red(command, base, red.modules):
+        return red_main
+    if base.returncode or checkpoint_gate.gate_rerun_red(command, base.stdout + base.stderr):
+        return None
+    results = run_batch_probes(red, tuple(row.commit for row in candidates))
+    owner = None
+    for row, result in zip(candidates, results, strict=True):
+        output = result.stdout + result.stderr
+        if checkpoint_gate.gate_rerun_red(command, output):
+            return None
+        if not result.returncode:
+            continue
+        if (result.returncode != 1 or owner is not None
+                or not checkpoint_gate.batch_probe_reproduced(command, output, red.modules)):
+            return None
+        carried = (red.rollback.start_tip, red.main_tip, *(item.commit for item in rows if item is not row))
+        if any(batch_ancestor(checkout, row.commit, tip) for tip in carried):
+            checkpoint_gate.report("batch", "held", f"{row.commit} is an ancestor of the base or a survivor")
+            return None
+        owner = row
+    if owner is None:
+        return None
+    # Main can turn red while the probes run, for example a test that reads the clock, so check it again before the drop.
+    again, = run_batch_probes(red, ("",))
+    if red_main := main_red(command, again, red.modules):
+        return red_main
+    if again.returncode or checkpoint_gate.gate_rerun_red(command, again.stdout + again.stderr):
+        return None
+    return owner
+
+
+def finish_batch_stop(stop: checkpoint_gate.Stop, notices: Iterable[BatchStopNotice], *,
+                      record_results: bool = True) -> int:
+    """Send all stop notices and record the results."""
+    rows = tuple(notices)
+    checkpoint_gate.report(stop.step, stop.state, stop.detail.replace("\n", "; "))
+    for request, _, message in rows:
+        print(f"send {request.unit.name}: {message}", flush=True)
+
+    record_errors: list[str] = []
+    if record_results:
+        for request, detail, _ in rows:
+            if error := land_result_error(request, landed=False, step=stop.step, state=stop.state, detail=detail):
+                record_errors.append(f"{request.unit.name} phase {request.phase}: {error}")
+    for record_error in record_errors:
+        print(f"land result: not recorded — {record_error}", flush=True)
+    return checkpoint_gate.TREE_CHANGED_STATUS if stop.state == "cancelled" else 1
+
+
+def batch_stop_notices(requests: tuple[MergeRequest, ...], stop: checkpoint_gate.Stop,
+                       *, held_at: int | None = None) -> Iterable[BatchStopNotice]:
+    if isinstance(stop, BatchRed):
+        yield from stop.notices
+        return
+    for index, request in enumerate(requests):
+        label = f"phase {request.phase} ({request.commit[:12]})"
+        detail = stop.detail
+        if held_at is not None and index > held_at:
+            held = requests[held_at]
+            detail = f"Not run because {held.unit.name} phase {held.phase} ({held.commit[:12]}) was held."
+            message = detail
+        elif isinstance(stop, MainConflict):
+            message = f"{detail}; check your checkpoint against origin/main, resolve any conflict, and resend it"
+        else:
+            message = f"{detail}; {stop.message}"
+        yield BatchStopNotice(request, detail, f"{label}: {' '.join(message.splitlines())}")
+
+
+def finish_interrupted_batch(record: BatchResumeRecord, requests: tuple[MergeRequest, ...]) -> int:
+    record.retire_after_stop()
+    dropped = record.dropped_commit
+    active = tuple(item for item in requests
+                   if isinstance(dropped, NoBatchDrop) or item.commit != dropped.commit)
+    stopped = batch_stopped()
+    return finish_batch_stop(stopped, batch_stop_notices(active, stopped))
+
+
+def run_batch_attempt(requests: tuple[MergeRequest, ...], log: Path,
+                      batch_checkout: BatchGateRun) -> int:
+    """Merge and test the batch once, then publish it or report the stop."""
+    items: list[MergedBatchItem] = []
+    publication_started = False
+    tip = ""
+    try:
+        for request in requests:
+            if ancestry(request):
+                raise checkpoint_gate.Stop("ancestry", "held", "the batch item is already merged",
+                                           "resume it alone with the single command")
+            work_branch = checkpoint_work_branch(request, already_merged=False)
+            commits, paths, own_paths, merge_head = merge_checked_checkpoint(request, batch_checkout=batch_checkout)
+            check_publication_sources(request, commits)
+            items.append(MergedBatchItem(request, work_branch, merge_head, paths, own_paths))
+
+        first = items[0]
+        shared = first.request
+        docs_paths = docs_only_paths(shared.production.checkout,
+                                    ((item.request.commit, f"{item.merge_head}^1") for item in items))
+        paths_by_commit = {item.request.commit: item.paths for item in items}
+        code_items = [item for item in items if isinstance(item.request.kind, CodeCheckpoint)]
+        test_paths = {path for item in code_items for path in item.paths}
+        non_code_paths = {path for item in items if not isinstance(item.request.kind, CodeCheckpoint) for path in item.paths}
+        tests_green = DOCS_TESTS_SKIPPED if docs_paths else "no tests"
+        reference = code_items[0].request if code_items else shared
+
+        def retest(paths: tuple[str, ...], test_tip: str) -> None:
+            nonlocal tests_green
+            if docs_paths:
+                return
+            test_paths.update(set(paths) - non_code_paths)
+            if not code_items and not test_paths and isinstance(batch_checkout.dropped_commit, NoBatchDrop):
+                tests_green = tests(shared, (), first.merge_head)
+                return
+            with ExitStack() as waits:
+                for item in code_items:
+                    _ = waits.enter_context(gate_wait(item.request.unit.worktree, item.request.phase,
+                                                            item.request.unit.name, item.request.commit))
+                batch_checkout.expected_tip = test_tip
+                tests_green = run_batch_tests(reference, tuple(sorted(test_paths)), requests,
+                                              lambda row: paths_by_commit[row.commit], log, batch_checkout)
+
+        remote = f"refs/remotes/origin/{shared.production.merge_branch}"
+        _ = good(git(shared.production.checkout, "fetch", "origin",
+                     f"+refs/heads/{shared.production.merge_branch}:{remote}"), "test")
+        batch_checkout.published_tip = good(git(shared.production.checkout, "rev-parse", remote), "test")
+        paths = prepare_checkpoint(shared.production, first.merge_head, published_tip=batch_checkout.published_tip,
+                                   batch_checkout=batch_checkout)
+        test_tip = batch_checkout.expected_tip
+        if docs_paths:
+            report_docs_tests_skipped(docs_paths)
+        else:
+            retest(paths, test_tip)
+        _ = require_tested_tip(shared.production, test_tip)
+        if not docs_paths:
+            batch_checkout.record.store_green(test_tip)
+        try:
+            try:
+                with tested_main_push(shared.production, test_tip, retest, batch_checkout=batch_checkout) as candidate:
+                    if not candidate.settings_only_merge and not docs_paths:
+                        batch_checkout.record.store_green(candidate.tip)
+                    publication_started = True
+                    batch_checkout.record.keep_dropped_for_retry = isinstance(batch_checkout.dropped_commit,
+                                                                             DroppedBatchCheckpoint)
+                    tip = publish_checkpoint(shared, log.parent, candidate.tip)
+                    if isinstance(shared.production, GateProduction):
+                        advance_showrunner_checkout(shared.production, tip)
+                    report_pushed_worktrees(shared.production, present=True)
+                    if isinstance(batch_checkout.dropped_commit, NoBatchDrop):
+                        batch_checkout.record.retire()
+                    published = promote(shared, tip, local_only=True)
+                    for item in items:
+                        delete_landed_branch(item.request, item.work_branch, published, tip)
+            finally:
+                if tip:
+                    into(showrunner_checkout(shared.production), shared.production.merge_branch,
+                         "the merge branch collects every unit's checkpoints", "the unit’s next checkpoint")
+            finish_promotion(shared, published)
+        finally:
+            if tip:
+                for item in items:
+                    receipt_tip = tip if item == items[-1] else item.merge_head
+                    record_pushed_merges(item.request.production, item.merge_head, item.request.commit, receipt_tip,
+                                         phase_id=item.request.phase, issue=str(checkpoint_plan(item.request)))
+                notify_published_style(shared.production, first.merge_head, tip)
+        review_docs = tuple(dict.fromkeys(item.request.parent_production.doc for item in items))
+        publish_review_after_promotion(shared.production, record=shared.staff_record, review_docs=review_docs)
+        for item in items:
+            result = tests_green if docs_paths or isinstance(item.request.kind, CodeCheckpoint) else "no tests"
+            finish_checkpoint(item.request, item.merge_head, result)
+        return 0
+    except ValidationPushFailed as error:
+        if isinstance(error, CheckpointValidationFailed):
+            batch_checkout.record.retire()
+        return report_validation_push_stop(error, tuple((item.request, item.own_paths) for item in items))
+    except BatchStopped:
+        return finish_interrupted_batch(batch_checkout.record, requests)
+    except (OSError, ValueError, checkpoint_gate.Stop) as error:
+        if (isinstance(error, BatchRed) and not publication_started
+                and not batch_checkout.record.resuming and isinstance(batch_checkout.dropped_commit, NoBatchDrop)):
+            return drop_batch_row(error)
+        stop = error if isinstance(error, checkpoint_gate.Stop) else checkpoint_gate.Stop(
+            "run", "failed", str(error), "the showrunner will inspect the failed command")
+        held_at = len(items) if stop.state == "held" and len(items) < len(requests) else None
+        return finish_batch_stop(stop, batch_stop_notices(requests, stop, held_at=held_at))
+
+
+def checkpoint_completed(request: MergeRequest, upstream: str) -> bool:
+    """Require both publication and the promotion marker for the local merge."""
+    checkout = request.production.checkout
+    try:
+        if git(checkout, "merge-base", "--is-ancestor", request.commit, upstream).returncode or not merged(request):
+            return False
+        merge_head = merged_checkpoint(request)
+        return (git(checkout, "merge-base", "--is-ancestor", merge_head, upstream).returncode == 0
+                and production_checkpoint_step_record(request.production, merge_head, "promotion").exists())
+    except (checkpoint_gate.Stop, OSError, ValueError):
+        return False
+
+
+def finish_deferred_publication(production: ProductionDocument, deferred: DeferredPublication) -> int:
+    """Run the shared publication steps once for every resumed row, as the batch route does."""
+    rows = deferred.rows
+    if not rows:
+        return 0
+    last = rows[-1].request
+    try:
+        finish_promotion(last, rows[-1].published)
+        review_docs = tuple(dict.fromkeys(row.request.parent_production.doc for row in rows))
+        publish_review_after_promotion(production, record=last.staff_record, review_docs=review_docs)
+        for row in rows:
+            finish_checkpoint(row.request, row.merge_head, row.tests_green)
+        return 0
+    except checkpoint_gate.Stop as error:
+        return max(report_checkpoint_stop(row.request, error) for row in rows)
+    except (OSError, ValueError) as error:
+        checkpoint_gate.report("run", "failed", str(error).replace("\n", "; "))
+        for row in rows:
+            record_land(row.request, landed=False, step="run", state="failed", detail=str(error))
+            print(f"send {row.request.unit.name}: the showrunner will inspect the failed command")
+        return 1
+
+
+def resume_merged_items(record: BatchResumeRecord) -> tuple[tuple[MergeRequest, ...], int]:
+    """Resume each merged item through the single route, and return the items still to merge.
+
+    Each row pushes, promotes and records its own merge. The shared publication steps run
+    once after the last row. A stop leaves them to the rerun, which resumes the same rows.
+    A red test or main conflict returns every pending row.
+    """
+    push_scope: StandaloneCheckpointPush | ResumedBatchPush = STANDALONE_CHECKPOINT_PUSH
+    checkpoints = record.active_checkpoints()
+    unpublished = record.unpublished_checkpoints
+    production = checkpoints[0].production
+    upstream = f"refs/remotes/origin/{production.merge_branch}"
+    if unpublished and isinstance(unpublished[0].push, ValidateAndPush):
+        merge_parents = tuple((item, f"{merged_checkpoint(item)}^1") for item in unpublished)
+        try:
+            own_paths = {item.commit: _unit_paths(item, changed_paths(item, parent)) for item, parent in merge_parents}
+        except (checkpoint_gate.Stop, OSError, ValueError):
+            # Request inspection if Git cannot recover all ownership.
+            own_paths = {}
+        push_scope = ResumedBatchPush(own_paths)
+    completed = frozenset(index for index, row in enumerate(checkpoints) if checkpoint_completed(row, upstream))
+    deferred = DeferredPublication()
+    try:
+        return resume_rows(record, push_scope, completed, deferred)
+    finally:
+        if deferred.tip:
+            notify_published_style(production, deferred.style_head, deferred.tip)
+
+
+def resume_rows(record: BatchResumeRecord, push_scope: StandaloneCheckpointPush | ResumedBatchPush,
+                completed: frozenset[int], deferred: DeferredPublication) -> tuple[tuple[MergeRequest, ...], int]:
+    remaining: list[MergeRequest] = []
+    status = 0
+    failed: dict[str, MergeRequest] = {}
+    checkpoints = record.active_checkpoints()
+    unpublished = record.unpublished_checkpoints
+    production = checkpoints[0].production
+    checkout = production.checkout
+    upstream = f"refs/remotes/origin/{production.merge_branch}"
+    for index, request in enumerate(checkpoints):
+        cause = failed.get(request.unit.staff_id)
+        if cause is not None:
+            label = f"{cause.unit.name} phase {cause.phase} ({cause.commit[:12]})"
+            status = report_checkpoint_stop(request, checkpoint_gate.Stop(
+                "ancestry", "failed", f"later item follows {label}, which failed",
+                f"resolve {label}, then resend this checkpoint"))
+            continue
+        if not merged(request):
+            remaining.append(request)
+            continue
+        record.resuming = True
+        checkpoint_gate.report("batch", "resume", f"{request.unit.name} phase {request.phase} is already merged")
+        pending_rows = (*remaining, *(row for later, row in enumerate(checkpoints[index:], index)
+                                      if later not in completed))
+        head = good(git(checkout, "rev-parse", "HEAD"), "merge")
+        start_tip = head
+        if unpublished and git(checkout, "merge-base", "--is-ancestor", unpublished[0].commit, upstream).returncode == 1:
+            start_tip = good(git(checkout, "rev-parse", f"{merged_checkpoint(unpublished[0])}^1"), "merge")
+        published_tip = good(git(checkout, "rev-parse", upstream), "merge")
+        rollback = BatchGateRun(production, start_tip, head, published_tip, record, record.dropped_commit)
+        try:
+            resumed = run(request, push_scope=push_scope, batch_rows=pending_rows,
+                          batch_checkout=rollback if pending_rows else NO_BATCH_GATE_RUN, shared=deferred)
+        except ValidationPushFailed as error:
+            assert isinstance(push_scope, ResumedBatchPush)
+            if isinstance(error, CheckpointValidationFailed):
+                record.retire()
+            pending = (*remaining, *(item for item in checkpoints[index:]
+                                     if item in unpublished or not merged(item)))
+            status = report_validation_push_stop(
+                error, tuple((item, push_scope.own_paths_by_commit.get(item.commit, ())) for item in pending))
+            return (), status
+        except checkpoint_gate.Stop as error:
+            return (), finish_batch_stop(error, batch_stop_notices(pending_rows, error))
+        except BatchStopped:
+            return (), finish_interrupted_batch(record, pending_rows)
+        if resumed:
+            status = resumed
+            failed[request.unit.staff_id] = request
+    return tuple(remaining), finish_deferred_publication(production, deferred) or status
+
+
+def unpushed_checkpoint_sources(production: ProductionDocument, published: str) -> set[str]:
+    merges = good(git(production.checkout, "log", "--first-parent", "--merges", "--format=%P%x09%s",
+                      f"{published}..HEAD"), "batch")
+    sources: set[str] = set()
+    for line in merges.splitlines():
+        parents, _, subject = line.partition("\t")
+        source = parents.split()[1]
+        target = checkpoint_merge_target(source, production.merge_branch)
+        if subject.endswith(target) and re.fullmatch(rf"Merge {unit_names.NAME.pattern} phase .+",
+                                                      subject.removesuffix(target)):
+            sources.add(source)
+    return sources
+
+
+def needs_tracking_ref_refresh(checkout: Path, revision: str, refreshed: set[str]) -> bool:
+    """Check whether the revision uses a tracking ref that the batch has not fetched."""
+    if not revision.startswith(("origin/", "remotes/origin/", "refs/remotes/origin/")):
+        return False
+    base = re.split(r"[~^:]|@\{", revision, maxsplit=1)[0]
+    symbolic = git(checkout, "rev-parse", "--verify", "--quiet", "--symbolic-full-name", base)
+    ref = symbolic.stdout.rstrip("\n")
+    return symbolic.returncode == 0 and ref.startswith("refs/remotes/origin/") and ref not in refreshed
+
+
+def resolve_batch_checkpoints(requests: tuple[MergeRequest, ...]) -> tuple[MergeRequest, ...]:
+    checkout = requests[0].production.checkout
+    refreshed = {f"refs/remotes/origin/{branch}" for branch in dict.fromkeys(request.unit.branch for request in requests)
+                 if fetch_origin_unit_branch(checkout, branch, "--no-write-fetch-head")}
+    resolved: dict[int, MergeRequest] = {}
+    for index, request in enumerate(requests):
+        if needs_tracking_ref_refresh(checkout, request.commit, refreshed):
+            continue
+        try:
+            resolved[index] = resolved_checkpoint(request)
+        except checkpoint_gate.Stop:
+            continue
+    if len(resolved) < len(requests):
+        _ = fetch_origin_heads(checkout, "--no-write-fetch-head")
+        for index, request in enumerate(requests):
+            if index in resolved:
+                continue
+            try:
+                resolved[index] = resolved_checkpoint(request)
+            except checkpoint_gate.Stop as error:
+                raise Refusal(f"{request.unit.name} phase {request.phase}: {error}") from error
+    return tuple(resolved[index] for index in range(len(requests)))
+
+
+def batch_resume_path(production: ProductionDocument) -> Path:
+    """Locate the resume record from the showrunner checkout."""
+    filename = f"checkpoint-batches/{production.merge_branch}"
+    return checkpoint_record_path(production, filename, "batch")
+
+
+def batch_merge_state(suffix: str) -> (
+        LegacyBatchMerge | InFlightBatchMerge | PendingGateBatch | GreenGateBatch | InvalidBatchMerge):
+    saved_drop = rf"(?:dropped\t({MERGE_TARGET_ID.pattern})\n(?:drop-detail\t([^\n]+)\n)?)?"
+    saved_green = rf"(?:green\t({MERGE_TARGET_ID.pattern})\n)?"
+    if state := re.fullmatch(rf"in-flight\t-\n{saved_drop}{saved_green}", suffix):
+        dropped, drop_detail, green = state.groups()
+        drop = DroppedBatchCheckpoint(dropped, drop_detail or "") if dropped else NO_BATCH_DROP
+        return GreenGateBatch(drop, green) if green else PendingGateBatch(drop)
+    target = suffix.removeprefix("in-flight\t").removesuffix("\n")
+    if suffix == f"in-flight\t{target}\n" and MERGE_TARGET_ID.fullmatch(target):
+        return InFlightBatchMerge(target)
+    legacy_rows = [line.partition("\t") for line in suffix.splitlines()]
+    if all(name == "main" and MERGE_TARGET_ID.fullmatch(commit) for name, _, commit in legacy_rows):
+        return LegacyBatchMerge(tuple(commit for _, _, commit in legacy_rows))
+    return InvalidBatchMerge()
+
+
+class SavedDropOwner(NamedTuple):
+    unit: str
+    phase: str
+
+
+class SavedBatchRows(NamedTuple):
+    text: str
+    commits: frozenset[str]
+    suffix: str
+
+    def merge_state(self) -> LegacyBatchMerge | InFlightBatchMerge | PendingGateBatch | GreenGateBatch:
+        if not self.commits:
+            raise ValueError("the batch resume record has no checkpoints")
+        state = batch_merge_state(self.suffix)
+        if isinstance(state, InvalidBatchMerge):
+            raise ValueError("invalid batch merge state")
+        if isinstance(state, (PendingGateBatch, GreenGateBatch)):
+            drop = state.dropped_commit
+            if isinstance(drop, DroppedBatchCheckpoint) and (drop.commit not in self.commits or len(self.commits) < 2):
+                raise ValueError("the batch record names an invalid dropped checkpoint")
+        return state
+
+    def pending_without_drop(self) -> bool:
+        state = batch_merge_state(self.suffix)
+        return (isinstance(state, (LegacyBatchMerge, InFlightBatchMerge))
+                or isinstance(state, PendingGateBatch) and isinstance(state.dropped_commit, NoBatchDrop))
+
+    def has_published_checkpoint(self, checkout: Path, published: str) -> bool:
+        for commit in self.commits:
+            probe = local_git(checkout, "cat-file", "--batch-check=%(objecttype)", input_text=f"{commit}\n")
+            object_type = good(probe, "batch")
+            if object_type == f"{commit} missing" and not probe.stderr:
+                continue
+            if object_type != "commit" or probe.stderr:
+                raise ValueError(f"saved checkpoint {commit}: expected commit type, Git reported {probe.stderr.strip() or object_type}")
+            if batch_ancestor(checkout, commit, published, local_only=True):
+                return True
+        return False
+
+    def dropped_owner(self, commit: str) -> SavedDropOwner:
+        arguments = [line[len(commit) + 1:] for line in self.text.splitlines() if line.startswith(f"{commit}\t")]
+        if len(arguments) != 1:
+            raise Refusal(f"the batch record does not identify one owner for the dropped checkpoint {commit}")
+        parser = checkpoint_parser(batch_item=True, saved_item=True)
+        args = parser.parse_args(shlex.split(arguments[0]))
+        require_unit_arguments(parser, args)
+        return SavedDropOwner(unit_names.name(cast(str, args.unit)), cast(str, args.phase))
+
+
+def saved_batch_rows(data: str) -> SavedBatchRows:
+    """Keep the exact argument lines and the commit IDs they name."""
+    lines = data.splitlines(keepends=True)
+    commits: set[str] = set()
+    merge_start = len(lines)
+    for index, line in enumerate(lines):
+        commit, separator, arguments = line.partition("\t")
+        if not MERGE_TARGET_ID.fullmatch(commit):
+            merge_start = index
+            break
+        if not separator or not line.endswith("\n") or not arguments.strip():
+            raise ValueError("invalid batch checkpoint row")
+        commits.add(commit)
+    return SavedBatchRows("".join(lines[:merge_start]), frozenset(commits), "".join(lines[merge_start:]))
+
+
+def _batch_resume_commits(data: bytes) -> frozenset[str]:
+    """Read the commit IDs in a saved batch."""
+    rows = saved_batch_rows(data.decode("utf-8"))
+    state = rows.merge_state()
+    if isinstance(state, InFlightBatchMerge):
+        return rows.commits | {state.target}
+    if isinstance(state, LegacyBatchMerge):
+        return rows.commits.union(state.targets)
+    if isinstance(state, GreenGateBatch):
+        return rows.commits | {state.tip}
+    return rows.commits
+
+
+BATCH_RESUME_MAX_BYTES = 8 * 1024 * 1024
+
+
+class SavedBatchUsesTip(NamedTuple):
+    path: Path
+
+
+class NoSavedBatchUse(NamedTuple):
+    pass
+
+
+class _MissingBatchFolder(NamedTuple):
+    pass
+
+
+class UnreadableBatchRecord(Exception):
+    """A record or folder could not be checked for use of the tip."""
+
+
+@contextmanager
+def _batch_inspection(path: Path) -> Generator[None]:
+    try:
+        yield
+    except (OSError, ValueError, RecursionError) as error:
+        raise UnreadableBatchRecord(f"cannot read the batch resume record ({path}): {error}") from error
+
+
+@contextmanager
+def _open_batch_entry(path: Path, inspected: os.stat_result, *, parent: int | None = None) -> Generator[int]:
+    name = path if parent is None else path.name
+    with _batch_inspection(path):
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        if stat.S_ISDIR(inspected.st_mode):
+            flags |= os.O_DIRECTORY
+        elif not stat.S_ISREG(inspected.st_mode):
+            raise ValueError("expected a folder or a regular file")
+        descriptor = os.open(name, flags, dir_fd=parent)
+        try:
+            opened = os.fstat(descriptor)
+            if (stat.S_IFMT(opened.st_mode) != stat.S_IFMT(inspected.st_mode)
+                    or not os.path.samestat(inspected, opened)):
+                raise ValueError("the entry changed before open")
+            yield descriptor
+            present = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if not os.path.samestat(inspected, present):
+                raise ValueError("the entry changed during inspection")
+        finally:
+            os.close(descriptor)
+
+
+@contextmanager
+def _optional_batch_folder(path: Path, parent: int) -> Generator[int | _MissingBatchFolder]:
+    with _batch_inspection(path):
+        try:
+            status = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            yield _MissingBatchFolder()
+            return
+        if not stat.S_ISDIR(status.st_mode):
+            raise ValueError("expected a folder")
+        with _open_batch_entry(path, status, parent=parent) as folder:
+            yield folder
+
+
+def _find_batch_record(path: Path, folder: int, commit: str) -> SavedBatchUsesTip | NoSavedBatchUse:
+    for name in os.listdir(folder):
+        child = path / name
+        with _batch_inspection(child):
+            status = os.stat(name, dir_fd=folder, follow_symlinks=False)
+        if stat.S_ISREG(status.st_mode) and is_staging_file_name(name):
+            continue
+        with _open_batch_entry(child, status, parent=folder) as descriptor:
+            if stat.S_ISDIR(status.st_mode):
+                use = _find_batch_record(child, descriptor, commit)
+                if isinstance(use, SavedBatchUsesTip):
+                    return use
+            else:
+                with os.fdopen(descriptor, "rb", closefd=False) as source:
+                    data = source.read(BATCH_RESUME_MAX_BYTES + 1)
+                if len(data) > BATCH_RESUME_MAX_BYTES:
+                    raise ValueError("the batch record is too large")
+                if commit in _batch_resume_commits(data):
+                    return SavedBatchUsesTip(child)
+    return NoSavedBatchUse()
+
+
+def _batch_use_in_git_directory(path: Path, directory: int, commit: str) -> SavedBatchUsesTip | NoSavedBatchUse:
+    records = path / "checkpoint-batches"
+    with _optional_batch_folder(records, directory) as folder:
+        if isinstance(folder, _MissingBatchFolder):
+            return NoSavedBatchUse()
+        return _find_batch_record(records, folder, commit)
+
+
+def _batch_use_in_linked_worktrees(path: Path, common: int, commit: str) -> SavedBatchUsesTip | NoSavedBatchUse:
+    with _optional_batch_folder(path, common) as worktrees_folder:
+        if isinstance(worktrees_folder, _MissingBatchFolder):
+            return NoSavedBatchUse()
+        for name in os.listdir(worktrees_folder):
+            child = path / name
+            with _batch_inspection(child):
+                status = os.stat(name, dir_fd=worktrees_folder, follow_symlinks=False)
+                if not stat.S_ISDIR(status.st_mode):
+                    raise ValueError("expected a linked worktree Git directory")
+            with _open_batch_entry(child, status, parent=worktrees_folder) as directory:
+                use = _batch_use_in_git_directory(child, directory, commit)
+                if isinstance(use, SavedBatchUsesTip):
+                    return use
+    return NoSavedBatchUse()
+
+
+def saved_batch_use(checkout: git_files.Checkout, commit: str) -> SavedBatchUsesTip | NoSavedBatchUse:
+    """Check saved batches in this clone for use of the commit."""
+    common = checkout.common_dir
+    linked = common / "worktrees"
+    with _open_batch_entry(common, checkout.common_dir_status) as directory:
+        use = _batch_use_in_git_directory(common, directory, commit)
+        if isinstance(use, SavedBatchUsesTip):
+            return use
+        use = _batch_use_in_linked_worktrees(linked, directory, commit)
+        if isinstance(use, SavedBatchUsesTip):
+            return use
+    if checkout.git_dir == common or checkout.git_dir.parent == linked:
+        return NoSavedBatchUse()
+    with _open_batch_entry(checkout.git_dir, checkout.git_dir_status) as directory:
+        return _batch_use_in_git_directory(checkout.git_dir, directory, commit)
+
+
+def bad_batch_record(path: Path, error: Exception) -> Refusal:
+    cause = " ".join(str(error).splitlines())
+    clear_step = "check that no batch runs, remove this file, then resend the batch"
+    return Refusal(f"cannot read batch record {path}: {cause}. {clear_step}")
+
+
+@contextmanager
+def batch_resume_record(production: GateProduction, requests: tuple[MergeRequest, ...],
+                        published: str) -> Generator[BatchResumeRecord]:
+    """Use an exact green batch or start a new one from the showrunner tip."""
+    checkout = production.checkout
+    path = batch_resume_path(production)
+    record = BatchResumeRecord(path, requests, ())
+    rows = record.checkpoint_rows()
+    matching_rows = False
+    try:
+        saved_rows = saved_batch_rows(path.read_text(encoding="utf-8"))
+        state = saved_rows.merge_state()
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as error:
+        raise bad_batch_record(path, error) from error
+    else:
+        matching_rows = saved_rows.text == rows
+        if not matching_rows:
+            if saved_rows.has_published_checkpoint(checkout, published):
+                raise Refusal("the queued batch arguments or checkpoint commits changed; resend the original batch")
+            if isinstance(state, (PendingGateBatch, GreenGateBatch)) and isinstance(
+                    dropped := state.dropped_commit, DroppedBatchCheckpoint):
+                try:
+                    owner = saved_rows.dropped_owner(dropped.commit)
+                except (Refusal, ValueError) as error:
+                    raise bad_batch_record(path, error) from error
+                if error := saved_drop_result_error(production.name, owner, dropped):
+                    raise Refusal(f"could not record the drop of {owner.unit} phase {owner.phase}: {error}")
+            path.unlink()
+            checkpoint_gate.report("batch", "retired", "the stale batch record has no published row; test the changed rows")
+        elif isinstance(state, (PendingGateBatch, GreenGateBatch)):
+            dropped = state.dropped_commit
+            if isinstance(dropped, DroppedBatchCheckpoint):
+                record.dropped_commit = dropped
+                record.resuming = True
+            if (isinstance(state, GreenGateBatch) and gate_has_green_tip(production, state.tip)
+                    and batch_ancestor(checkout, published, state.tip)):
+                sources = unpushed_checkpoint_sources(production, published)
+                record.unpublished_checkpoints = tuple(item for item in record.active_checkpoints()
+                                                       if item.commit in sources)
+                if record.unpublished_checkpoints:
+                    record.green_tip = state.tip
+                    record.resuming = True
+                    checkpoint_gate.report("batch", "resume", f"a test run ended green on {state.tip}; publishing that commit")
+    try:
+        if not record.green_tip:
+            if matching_rows or not {item.commit for item in requests}.isdisjoint(
+                    unpushed_checkpoint_sources(production, published)):
+                head = good(git(checkout, "rev-parse", "HEAD"), "batch")
+                checkpoint_gate.report("batch", "restart", f"no test run ended green on {head}; "
+                                       + f"merge and test again from {production.start_tip}")
+            single_green_path(production).unlink(missing_ok=True)
+            start_gate_checkout(production, published)
+            for request in requests:
+                require_merge_test_programs(request.merge_tests, checkout)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            record.store_pending()
+        yield record
+        upstream = f"refs/remotes/origin/{production.merge_branch}"
+        if (not record.interrupted and not record.retirement_attempted and not record.keep_dropped_for_retry
+                and (not record.green_tip or batch_ancestor(checkout, record.green_tip, upstream))):
+            record.retire()
+    except BatchStopped:
+        record.retire_after_stop()
+        raise
+
+
+def saved_drop_result_error(production: str, owner: SavedDropOwner, dropped: DroppedBatchCheckpoint) -> str:
+    """Verify or restore the result without repeating the drop notice."""
+    result = land_runs.last_results().get(dropped.commit)
+    if (result is not None and result.get("state") == "dropped" and result.get("step") == "red"
+            and result.get("landed") is False and result.get("production") == production
+            and result.get("unit") == owner.unit and result.get("phase") == owner.phase
+            and (not dropped.detail or result.get("detail") == dropped.detail)):
+        return ""
+    if not dropped.detail:
+        return "the batch record has no drop reason"
+    try:
+        land_runs.record_result(commit=dropped.commit, production=production, unit=owner.unit, phase=owner.phase,
+                                landed=False, step="red", state="dropped", detail=dropped.detail)
+    except (OSError, UnicodeDecodeError) as error:
+        return str(error)
+    return ""
+
+
+def run_batch(requests: tuple[MergeRequest, ...]) -> int:
+    cancel_prior = any(request.cancel_prior for request in requests)
+    try:
+        published = fetch_gate_base(requests[0].production, "batch")
+    except (OSError, checkpoint_gate.Stop) as error:
+        stop = checkpoint_gate.Stop(
+            "batch", "failed", f"fetch failed: {error}", "send this checkpoint again when origin is available")
+        return finish_batch_stop(stop, batch_stop_notices(requests, stop), record_results=False)
+    requests = resolve_batch_checkpoints(requests)
+    production = open_gate_checkout(requests[0].production, requests[0].staff_record)
+    requests = tuple(request._replace(production=production, cancel_prior=cancel_prior,
+                                     merge_tests=gate_merge_tests(production, request.merge_tests))
+                     for request in requests)
+    with batch_resume_record(production, requests, published) as record:
+        try:
+            dropped = record.dropped_commit
+            if isinstance(dropped, DroppedBatchCheckpoint):
+                if dropped.detail:
+                    owner = next(item for item in requests if item.commit == dropped.commit)
+                    if error := saved_drop_result_error(production.name, SavedDropOwner(owner.unit.name, owner.phase), dropped):
+                        return hold_for_drop_result(record, owner, error)
+                update_survivor_landing(record.active_checkpoints())
+            remaining, resumed = resume_merged_items(record)
+            status = (run_pending_batch(remaining, record) or resumed) if remaining else resumed
+            if status == 0:
+                record.keep_dropped_for_retry = False
+            elif isinstance(dropped, DroppedBatchCheckpoint) and any(
+                    batch_ancestor(production.checkout, row.commit, f"refs/remotes/origin/{production.merge_branch}")
+                    for row in record.active_checkpoints()):
+                record.keep_dropped_for_retry = True
+            return status
+        except BatchStopped:
+            return finish_interrupted_batch(record, requests)
+
+
+def drop_batch_row(red: BatchRed) -> int:
+    """Rebuild and gate the survivors after one row reproduces the red modules."""
+    rows = tuple(notice.request for notice in red.notices)
+    try:
+        try:
+            owner = probe_batch_rows(red)
+        except (checkpoint_gate.Stop, OSError, ValueError) as error:
+            if isinstance(error, checkpoint_gate.Stop) and error.state == "cancelled":
+                return finish_batch_stop(error, batch_stop_notices(rows, error))
+            checkpoint_gate.report("batch probe", "held", str(error))
+            owner = None
+        if owner is None:
+            return finish_batch_stop(red, red.notices)
+        if isinstance(owner, MainRed):
+            stop = checkpoint_gate.Stop("red", "held", f"the red modules {', '.join(sorted(owner.modules))} "
+                                        + f"also fail on main {red.main_tip[:12]}",
+                                        "send this checkpoint again after the main repair")
+            return finish_batch_stop(stop, batch_stop_notices(rows, stop))
+        try:
+            kept = build_record.keep_log(red.log, build_store.host_name(), time.time(),
+                                         f"batch-drop-{red.tested_tip}-{owner.commit}")
+            kept_log = (build_store.root() / kept).resolve()
+        except (OSError, ValueError) as error:
+            checkpoint_gate.report("batch", "warning", f"could not keep the batch test log: {error}")
+            return finish_batch_stop(red, red.notices)
+    except BatchStopped:
+        return finish_interrupted_batch(red.rollback.record, rows)
+
+    try:
+        return rebuild_batch_survivors(red, owner, kept_log, rows)
+    except BatchStopped:
+        return finish_interrupted_batch(red.rollback.record, rows)
+
+
+def rebuild_batch_survivors(red: BatchRed, owner: MergeRequest, kept_log: Path,
+                            rows: tuple[MergeRequest, ...]) -> int:
+    """Start the survivor batch in the private gate checkout."""
+    run = red.rollback
+    production = run.production
+    assert isinstance(production, GateProduction)
+    try:
+        start_gate_checkout(production, run.published_tip)
+    except (checkpoint_gate.Stop, OSError, ValueError) as error:
+        checkpoint_gate.report("batch", "held", f"could not prepare the survivor batch: {error}")
+        return finish_batch_stop(red, red.notices)
+
+    detail = f"red modules {', '.join(sorted(red.modules))} on {red.tested_tip}. Test log: {kept_log}"
+    detail = " ".join(detail.splitlines())
+    with cancellation.defer_cleanup_signals():
+        run.record.dropped_commit = DroppedBatchCheckpoint(owner.commit, detail)
+        run.record.store_pending()
+        checkpoint_gate.report("batch", "dropped", f"{owner.unit.name} phase {owner.phase} ({owner.commit[:12]})")
+        print(f"send {owner.unit.name}: phase {owner.phase} ({owner.commit[:12]}): {detail}. "
+              + "Repair the red modules and send a new checkpoint", flush=True)
+        error = land_result_error(owner, landed=False, step="red", state="dropped", detail=detail)
+    if error:
+        return hold_for_drop_result(run.record, owner, error)
+    survivors = tuple(row for row in rows if row.commit != owner.commit)
+    update_survivor_landing(survivors)
+    return run_pending_batch(survivors, run.record)
+
+
+def hold_for_drop_result(record: BatchResumeRecord, owner: MergeRequest, error: str) -> int:
+    record.keep_dropped_for_retry = True
+    stop = checkpoint_gate.Stop("batch", "held",
+                                f"could not record the drop of {owner.unit.name} phase {owner.phase}: {error}",
+                                "send the full batch again")
+    return finish_batch_stop(stop, batch_stop_notices(record.active_checkpoints(), stop))
+
+
+def update_survivor_landing(survivors: tuple[MergeRequest, ...]) -> None:
+    try:
+        land_runs.update_landing([item.commit for item in survivors], [f"{item.unit.name} {item.phase}" for item in survivors])
+    except (OSError, ValueError, TypeError) as error:
+        checkpoint_gate.report("batch", "warning", f"could not update the running land: {error}")
+
+
+def run_pending_batch(requests: tuple[MergeRequest, ...], resume_record: BatchResumeRecord) -> int:
+    production = requests[0].production
+    start_tip = good(git(production.checkout, "rev-parse", "HEAD"), "merge")
+    published_tip = good(git(production.checkout, "rev-parse", f"origin/{production.merge_branch}"), "merge")
+    rollback = BatchGateRun(production, start_tip, start_tip, published_tip, resume_record, resume_record.dropped_commit)
+    first = requests[0]
+    log = first.scratch / f"merge_{first.commit[:7]}_test.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    _ = log.write_text("", encoding="utf-8")
+    return run_batch_attempt(requests, log, rollback)
 
 
 class NotMerged(NamedTuple):
@@ -1221,18 +3873,18 @@ class ChildHandoffRequest(NamedTuple):
     push: ValidateAndPush | GitPush
     merge_tests: tuple[tuple[str, ...], ...]
     started: str
-    delivery: NotMerged | MergedNotPushed | MergedAndPushed
     promotion: production_doc.NoPromotion | production_doc.PromoteTo
     root_self: bool
     flakes: frozenset[str]
     flaky_tests: frozenset[str]
     scratch: Path
+    staff_record: staff.StaffSnapshot
 
 
 def child_runner(action: str, *arguments: str) -> str:
-    script = tool("showrunners.py", Path(__file__).with_name("showrunners.py"), "MERGE_CHECKPOINT_SHOWRUNNERS")
+    script = checkpoint_gate.tool("showrunners.py", Path(__file__).with_name("showrunners.py"), "MERGE_CHECKPOINT_SHOWRUNNERS")
     result = subprocess.run(
-        [sys.executable, script, action, *arguments],
+        [PYTHON, script, action, *arguments],
         capture_output=True, text=True, check=False, timeout=10,
     )
     if result.returncode:
@@ -1241,110 +3893,77 @@ def child_runner(action: str, *arguments: str) -> str:
 
 
 def child_request(args: argparse.Namespace) -> ChildHandoffRequest:
-    production = read_production(Path(cast(str, args.production)))
-    slug = canonical_slug(cast(str, args.from_child))
+    record = staff.snapshot()
+    production = read_production(cast(str, args.production), record)
+    name = owner_for(cast(str, args.from_child), record).name
     try:
-        parent = child_runner("parent", slug)
+        parent = child_runner("parent", name)
     except Refusal as error:
-        raise Refusal(f"{slug} is not attached under {production.slug}") from error
+        raise Refusal(f"{name} is not attached under {production.name}") from error
     root_self = cast(bool, args.root_self)
     if root_self and parent:
-        raise Refusal(f"{slug} reports to {parent}; --root-self needs a root")
-    if not root_self and parent != production.slug:
-        raise Refusal(f"{slug} is not attached under {production.slug}")
-    doc = next((row.split("\t")[-1] for row in child_runner("list").splitlines()
-                if row.split("\t")[0] == slug), "")
-    if not doc:
-        raise Refusal(f"no production doc for child {slug}")
-    child = read_production(Path(doc).expanduser())
+        raise Refusal(f"{name} reports to {parent}; --root-self needs a root")
+    if not root_self and parent != production.name:
+        raise Refusal(f"{name} is not attached under {production.name}")
+    child = read_production(name, record)
     lines = child.doc.read_text().splitlines()
     if production_field(lines, "Kind") != "style":
-        raise Refusal(f"{slug} is not a style production")
+        raise Refusal(f"{name} is not a style production")
     branch_point = production_field(lines, "Branch point").removeprefix("refs/heads/")
     if branch_point != production.merge_branch.removeprefix("refs/heads/"):
-        raise Refusal(f"{slug} follows branch point {branch_point}, not {production.merge_branch}")
+        raise Refusal(f"{name} follows branch point {branch_point}, not {production.merge_branch}")
     checkout = production.checkout
     common = good(git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir"), "input")
     if common != good(git(child.checkout, "rev-parse", "--path-format=absolute", "--git-common-dir"), "input"):
-        raise Refusal(f"{slug} is not in the parent's repository")
+        raise Refusal(f"{name} is not in the parent's repository")
     checkpoint = good(git(checkout, "rev-parse", "--verify", f"{cast(str, args.checkpoint)}^{{commit}}"), "ancestry")
     if git(child.checkout, "merge-base", "--is-ancestor", checkpoint, child.merge_branch).returncode:
-        raise Refusal(f"checkpoint {checkpoint[:7]} is not on {slug}'s merge branch {child.merge_branch}")
-    history = merge_branch_history(checkout, production.merge_branch)
-    last = history.last_handoff_for_child(slug)
-    already = git(checkout, "merge-base", "--is-ancestor", checkpoint, production.merge_branch).returncode == 0
-    if isinstance(last, ChildHandoffEntry) and not already:
-        previous = good(git(checkout, "rev-parse", "--verify", last.merge_hash + "^2"), "ancestry")
-        if git(checkout, "merge-base", "--is-ancestor", previous, checkpoint).returncode:
-            raise Refusal(f"checkpoint {checkpoint[:7]} does not descend from {slug}'s last merged hand-off {last.short}")
-    parent_lines = production.doc.read_text().splitlines()
-    mode = production_doc.optional_field(parent_lines, "Push")
-    raw = cell_value(mode.text) if isinstance(mode, production_doc.FieldPresent) else "validate_and_push"
-    if raw not in ("git", "validate_and_push"):
-        raise Refusal(f"unknown Push mode: {raw}")
-    delivery: NotMerged | MergedNotPushed | MergedAndPushed = NotMerged()
-    if already:
-        merge_head = handoff_merge_evidence(production, slug, checkpoint)
-        pushed = pushed_state(production, checkpoint)
-        delivery = MergedAndPushed(merge_head) if isinstance(pushed, PushedTip) else MergedNotPushed(merge_head)
-    promotion = production_doc.promotion_from_doc(parent_lines)
-    if isinstance(promotion, production_doc.PromoteTo):
-        for destination in promotion.checkouts:
-            if not destination.is_dir():
-                raise Refusal(f"Promote checkout {destination} does not exist; name an existing checkout, or none")
-    flakes = listed_names(parent_lines, "Known flakes")
-    flaky_tests = listed_names(parent_lines, "Known flaky tests")
+        raise Refusal(f"checkpoint {checkpoint[:7]} is not on {name}'s merge branch {child.merge_branch}")
+    policy = read_merge_policy(production, daily_limit_scope(cast(str, args.daily_limit_words)))
     scratch = Path(os.environ.get("MERGE_CHECKPOINT_SCRATCH") or tempfile.gettempdir()).expanduser()
-    return ChildHandoffRequest(production, child, checkpoint, GitPush() if raw == "git" else ValidateAndPush(),
-                               parse_merge_tests(parent_lines, production.checkout), cast(str, args.started), delivery, promotion,
-                               root_self, flakes, flaky_tests, scratch)
+    return ChildHandoffRequest(production, child, checkpoint, policy.push, policy.merge_tests,
+                               cast(str, args.started), policy.promotion,
+                               root_self, policy.flakes, policy.flaky_tests, scratch, record)
 
 
-def handoff_merge_evidence(production: Production, child: str, checkpoint: str) -> str:
-    checkout, branch = production.checkout, production.merge_branch
-    history = merge_branch_history(checkout, branch)
-    matching = next((entry for entry in history.entries if isinstance(entry, ChildHandoffEntry)
-                     and entry.child == child and checkpoint.startswith(entry.short)), None)
-    if matching is not None:
-        return matching.merge_hash
-    for commit in good(git(checkout, "rev-list", "--first-parent", "--reverse", "--merges", branch), "merge").splitlines():
-        if git(checkout, "merge-base", "--is-ancestor", checkpoint, commit).returncode == 0:
-            return commit
-    return good(git(checkout, "rev-parse", branch), "merge")
+def merge_evidence(production: ProductionDocument, checkpoint: str) -> str:
+    checkout, branch = production.checkout, merge_tip_ref(production)
+    commits = good(git(checkout, "rev-list", "--reverse", "--first-parent", branch), "merge").splitlines()
+    index = bisect.bisect_left(commits, True, key=lambda commit:
+                              git(checkout, "merge-base", "--is-ancestor", checkpoint, commit).returncode == 0)
+    return commits[index] if index < len(commits) else good(git(checkout, "rev-parse", branch), "merge")
 
 
 def record_handoff_merge(request: ChildHandoffRequest, merge_head: str) -> None:
     try:
-        script = tool("style_ledger.py", Path(__file__).resolve().parents[1] / "style/style_ledger.py",
+        script = checkpoint_gate.tool("style_ledger.py", Path(__file__).resolve().parents[1] / "style/style_ledger.py",
                       "MERGE_CHECKPOINT_STYLE_LEDGER")
-        python = shutil.which("python3") or sys.executable
         _ = sys.stdout.flush()
         result = subprocess.run(
-            [python, script, "handoff", "merged", "--repo", str(request.child.checkout),
+            [PYTHON, script, "handoff", "merged", "--repo", str(request.child.checkout),
              "--checkpoint", request.checkpoint, "--merge-commit", merge_head],
             capture_output=True, text=True, check=False, timeout=30,
         )
         if result.returncode:
-            detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
+            detail = failure_detail(result)
             print("hand-off ledger: " + detail.replace("\n", "; "), flush=True)
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         print("hand-off ledger: " + str(error).replace("\n", "; "), flush=True)
 
 
 def acknowledge_handoff(request: ChildHandoffRequest, merge_head: str) -> None:
-    script = tool("send.py", Path(__file__).resolve().parents[1] / "message/send.py", "MERGE_CHECKPOINT_SEND")
+    script = checkpoint_gate.tool("send.py", session_send.SEND_SCRIPT, "MERGE_CHECKPOINT_SEND")
     try:
-        address = child_runner("address", request.child.slug)
+        address = child_runner("address", request.child.name)
         if not address:
-            raise Refusal(f"no address for {request.child.slug}")
-        result = subprocess.run([
-            sys.executable, script, "--to", address, "--from", request.production.slug,
-            "--text", f"From the showrunner of {request.production.slug}: hand-off {request.checkpoint[:7]} merged as {merge_head[:7]}.",
-            "--timeout", "10",
-        ], capture_output=True, text=True, check=False, timeout=15)
+            raise Refusal(f"no address for {request.child.name}")
+        result = subprocess.run(session_send.send_argv("--to", address, "--from", request.production.name,
+            "--text", f"hand-off {request.checkpoint[:7]} merged as {merge_head[:7]}.",
+            "--timeout", "10", send_script=Path(script), python_interpreter=PYTHON,
+        ), capture_output=True, text=True, check=False, timeout=15)
         if result.returncode:
-            raise Refusal(result.stderr.strip() or result.stdout.strip() or f"send.py exited {result.returncode}")
-    except (Refusal, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            raise Refusal(f"send.py: {failure_detail(result)}")
+    except (Refusal, staff.StaffRefused, OSError, ValueError, subprocess.TimeoutExpired) as error:
         print("hand-off acknowledgment: " + " ".join(str(error).splitlines()), flush=True)
 
 
@@ -1356,151 +3975,320 @@ def finish_handoff(request: ChildHandoffRequest, merge_head: str) -> None:
         acknowledge_handoff(request, merge_head)
 
 
-def handoff_tests_pending_path(checkout: Path, checkpoint: str) -> Path:
+def handoff_tests_pending_path(production: ProductionDocument, checkpoint: str) -> Path:
     """Keep untested handoffs across cancelled runs, scratch cleanup, and new sessions."""
-    path = good(git(checkout, "rev-parse", "--git-path", f"checkpoint-tests-pending/{checkpoint}"), "test")
-    return checkout / path
+    return checkpoint_record_path(production, f"checkpoint-tests-pending/{checkpoint}", "test")
 
 
-def promote_handoff(request: ChildHandoffRequest, merge_head: str, tip: str) -> None:
-    """Retry interrupted promotion; a push receipt is not a promotion receipt."""
-    if isinstance(request.promotion, production_doc.NoPromotion):
+@dataclass(frozen=True)
+class HandoffPromotionRecorded:
+    """This handoff already completed promotion of the current SHA."""
+
+
+def handoff_promotion_receipt(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return b""
+
+
+def promote_handoff(request: ChildHandoffRequest, merge_head: str, tip: str) -> (
+        CheckpointPublication | HandoffPromotionRecorded):
+    """Use the completion record for this SHA or publish it again."""
+    done = production_checkpoint_step_record(request.production, merge_head, "handoff-promotion")
+    if isinstance(request.promotion, production_doc.PromoteTo) and handoff_promotion_receipt(done).strip() == tip.encode():
+        return HandoffPromotionRecorded()
+    return promote(request, tip, local_only=True)
+
+
+def finish_handoff_promotion(request: ChildHandoffRequest, merge_head: str,
+                             result: CheckpointPublication | HandoffPromotionRecorded) -> None:
+    if isinstance(result, promotion.PublishedMain):
+        done = production_checkpoint_step_record(request.production, merge_head, "handoff-promotion")
+        before = handoff_promotion_receipt(done)
+        finish_promotion(request, result)
+        with prepared_replacement(done, result.sha + "\n", mode=0o600) as prepared:
+            if handoff_promotion_receipt(done) != before:
+                raise checkpoint_gate.Stop("promote", "held", f"{done} changed during promotion",
+                                           "rerun the handoff")
+            _ = prepared.replace(done)
+            sync_folder(done.parent)
+    else:
+        report_pushed_worktrees(request.production, present=False)
+
+
+def notify_published_style(production: ProductionDocument, merge_head: str, tip: str) -> None:
+    """Notify style once for each published tip, including failed promotions."""
+    done = production_checkpoint_step_record(production, merge_head, "style-notice-" + tip)
+    if done.exists():
         return
-    done = checkpoint_step_record(request.production.checkout, merge_head, "handoff-promotion")
-    if not done.exists():
-        promote(request, tip)
+    if notify_style(showrunner_checkout(production), production.merge_branch, tip):
         done.parent.mkdir(parents=True, exist_ok=True)
         done.touch()
 
 
+def record_handoff_publication(request: ChildHandoffRequest, merge_head: str, tip: str) -> None:
+    record_pushed_merges(request.production, merge_head, request.checkpoint, tip,
+                         phase_id="", issue=f"{request.child.name} hand-off")
+    notify_published_style(request.production, merge_head, tip)
+
+
 def record_handoff_completion(request: ChildHandoffRequest, merge_head: str, tip: str) -> None:
-    entry = f"{request.child.slug} style hand-off ({request.checkpoint}) merged as {merge_head}; pushed at {tip}"
+    entry = f"{request.child.name} style hand-off ({request.checkpoint}) merged as {merge_head}; pushed at {tip}"
     log = request.production.log
     if log.exists() and entry in log.read_text(encoding="utf-8"):
         return
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open("a", encoding="utf-8") as output:
-        _ = output.write(f"- {datetime.now(request.production.zone):%H:%M %Z}: {entry}\n")
+    _ = production_log.append_lines(log, (f"- {datetime.now(request.production.zone):%H:%M %Z}: {entry}",))
 
 
 def run_handoff(request: ChildHandoffRequest) -> int:
-    checkout, branch, checkpoint = request.production.checkout, request.production.merge_branch, request.checkpoint
-    delivery = request.delivery
+    production = open_gate_checkout(request.production, request.staff_record)
+    published_tip = fetch_gate_base(production, "gate checkout")
+    checkout, branch, checkpoint = production.checkout, production.merge_branch, request.checkpoint
+    request = request._replace(production=production, merge_tests=gate_merge_tests(production, request.merge_tests))
+    gate_start = retained_green_tip(production, checkpoint, published_tip, handoff=True)
+    if isinstance(gate_start, FreshGate):
+        single_green_path(production, handoff=True).unlink(missing_ok=True)
+        start_gate_checkout(production, published_tip)
+        require_merge_test_programs(request.merge_tests, checkout)
+    if batch_ancestor(checkout, checkpoint, published_tip):
+        delivery: NotMerged | MergedNotPushed | MergedAndPushed = MergedAndPushed(merge_evidence(production, checkpoint))
+    elif batch_ancestor(checkout, checkpoint, "HEAD"):
+        delivery = MergedNotPushed(merge_evidence(production, checkpoint))
+    else:
+        delivery = NotMerged()
+    before_merge_tip = ""
+    merge_parent = "HEAD" if isinstance(delivery, NotMerged) else f"{delivery.merge_head}^1"
+    docs_paths = docs_only_paths(checkout, ((checkpoint, merge_parent),))
+
+    def retest(paths: tuple[str, ...], test_tip: str) -> None:
+        if docs_paths:
+            return
+        try:
+            with child_handoff_wait(request.child.name, checkpoint):
+                _ = checkpoint_tests(request.production, paths, checkpoint, request.merge_tests,
+                                     request.flakes, request.scratch, test_tip, request.flaky_tests,
+                                     before_merge_tip=before_merge_tip)
+        except (OSError, ValueError) as error:
+            raise checkpoint_gate.Stop("red", "failed", str(error), "repair the test logging failure and send a new checkpoint") from error
+
     if isinstance(delivery, MergedAndPushed):
         print(f"hand-off {checkpoint[:7]} already merged as {delivery.merge_head[:7]}", flush=True)
+        if docs_paths:
+            report_docs_tests_skipped(docs_paths)
         pushed = pushed_state(request.production, checkpoint)
         tip = pushed.tip if isinstance(pushed, PushedTip) else delivery.merge_head
-        record_pushed_merges(request.production, delivery.merge_head, checkpoint, tip,
-                             phase_id="", issue=f"{request.child.slug} hand-off")
-        promote_handoff(request, delivery.merge_head, tip)
+        before_merge_tip = tip
+        try:
+            if isinstance(request.promotion, production_doc.PromoteTo):
+                follow_main = not production_checkpoint_step_record(
+                    request.production, delivery.merge_head, "handoff-promotion").exists()
+                checkout_tip = good(git(checkout, "rev-parse", "HEAD"), "test")
+                with tested_main_push(request.production, tip, retest, follow_main=follow_main,
+                                      checkout_tip=checkout_tip) as candidate:
+                    if candidate.tip != tip:
+                        tip = push_git(request.production, candidate.tip)
+                    advance_showrunner_checkout(production, tip)
+                    report_pushed_worktrees(request.production, present=True)
+                    published = promote_handoff(request, delivery.merge_head, tip)
+                finish_handoff_promotion(request, delivery.merge_head, published)
+            else:
+                advance_showrunner_checkout(production, tip)
+        finally:
+            record_handoff_publication(request, delivery.merge_head, tip)
+        publish_review_after_promotion(request.production, report_unchanged=False)
         record_handoff_completion(request, delivery.merge_head, tip)
         finish_handoff(request, delivery.merge_head)
         return 0
-    current = good(git(checkout, "branch", "--show-current"), "merge")
-    if current != branch:
-        raise Refusal(f"merge checkout is on {current}, expected {branch}")
-    staged = good(git(checkout, "diff", "--cached", "--name-only"), "merge")
-    if staged:
-        raise Refusal(f"staged paths in merge checkout: {staged.replace(chr(10), ', ')}")
-    pending_tests = handoff_tests_pending_path(checkout, checkpoint)
+    pending_tests = handoff_tests_pending_path(request.production, checkpoint)
     paths: tuple[str, ...] = ()
     if isinstance(delivery, NotMerged):
-        paths = merge_paths(checkout, branch, checkpoint)
-        _ = good(git(checkout, "merge-tree", "--write-tree", branch, checkpoint), "conflicts")
-        subject = f"Merge {request.child.slug} hand-off ({checkpoint[:7]}) into {branch}"
+        tree = good(git(checkout, "merge-tree", "--write-tree", "HEAD", checkpoint), "conflicts")
+        require_live_files_clear(showrunner_checkout(production), tree, "merge")
+        subject = f"Merge {request.child.name} hand-off ({checkpoint[:7]}) into {branch}"
         pending_tests.parent.mkdir(parents=True, exist_ok=True)
         pending_tests.touch()
-        _ = good(git(checkout, "merge", "--no-ff", "-m", subject, checkpoint), "merge")
+        _ = good(git(checkout, "merge", "--no-overwrite-ignore", "--no-ff", "-m", subject, checkpoint), "merge")
         merge_head = good(git(checkout, "rev-parse", "HEAD"), "merge")
     else:
         merge_head = delivery.merge_head
-        if pending_tests.exists():
-            paths = merge_paths(checkout, f"{merge_head}^1", checkpoint)
-    if isinstance(delivery, NotMerged) or pending_tests.exists():
-        try:
-            with child_handoff_wait(request.child.slug, checkpoint):
-                _ = checkpoint_tests(request.production, paths, checkpoint, request.merge_tests,
-                                     request.flakes, request.scratch, merge_head, request.flaky_tests)
-        except (OSError, ValueError) as error:
-            undo_unpushed_merge(request.production, merge_head)
-            raise Stop("red", "failed", str(error), "repair the test logging failure and send a new checkpoint") from error
-        pending_tests.unlink()
-    if isinstance(request.push, GitPush):
-        tip = push_git(request.production, isinstance(delivery, NotMerged))
-    else:
-        tip = push_validate(request.production,
-                            f"ci({request.production.slug}): format fixes after {request.child.slug} style hand-off",
-                            isinstance(delivery, NotMerged))
-    record_pushed_merges(request.production, merge_head, checkpoint, tip,
-                         phase_id="", issue=f"{request.child.slug} hand-off")
-    notify_style(checkout, branch, tip)
-    if isinstance(request.promotion, production_doc.NoPromotion):
-        promote(request, tip)
-    promote_handoff(request, merge_head, tip)
+    needs_tests = isinstance(gate_start, FreshGate)
+    if needs_tests:
+        paths = prepare_checkpoint(request.production, merge_head)
+    test_tip = good(git(checkout, "rev-parse", "HEAD"), "test")
+    if docs_paths:
+        report_docs_tests_skipped(docs_paths)
+    elif needs_tests:
+        before_merge_tip = good(git(checkout, "rev-parse", f"{merge_head}^1"), "merge")
+        retest(paths, test_tip)
+        store_single_green(production, checkpoint, test_tip, handoff=True)
+    tip = ""
+    try:
+        before_merge_tip = good(git(checkout, "rev-parse", f"{merge_head}^1"), "push")
+        with tested_main_push(request.production, test_tip, retest) as candidate:
+            if not candidate.settings_only_merge and not docs_paths:
+                store_single_green(production, checkpoint, candidate.tip, handoff=True)
+            pending_tests.unlink(missing_ok=True)
+            if isinstance(request.push, GitPush):
+                tip = push_git(request.production, candidate.tip)
+            else:
+                tip = push_validate(request.production,
+                                    f"ci({request.production.name}): format fixes after {request.child.name} style hand-off",
+                                    request.scratch / f"merge_{checkpoint[:7]}_push.log", tested_tip=candidate.tip)
+            advance_showrunner_checkout(production, tip)
+            report_pushed_worktrees(request.production, present=True)
+            published = promote_handoff(request, merge_head, tip)
+        finish_handoff_promotion(request, merge_head, published)
+    except CheckpointValidationFailed:
+        single_green_path(production, handoff=True).unlink(missing_ok=True)
+        raise
+    except TestedTipMoved:
+        pending_tests.touch()
+        raise
+    finally:
+        if tip:
+            record_handoff_publication(request, merge_head, tip)
+    publish_review_after_promotion(request.production, report_unchanged=False)
     record_handoff_completion(request, merge_head, tip)
     finish_handoff(request, merge_head)
     print(f"hand-off {checkpoint[:7]} merged as {merge_head[:7]}", flush=True)
     return 0
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.add_argument("--production", required=True)
+class SavedBatchItemParser(argparse.ArgumentParser):
+    @override
+    def error(self, message: str) -> Never:
+        raise Refusal(f"invalid saved batch item: {message}")
+
+
+def checkpoint_parser(*, batch_item: bool = False, saved_item: bool = False) -> argparse.ArgumentParser:
+    """Define each item flag once for single commands and batch lines."""
+    parser = (SavedBatchItemParser(add_help=False) if saved_item
+              else argparse.ArgumentParser(description=__doc__))
+    if not batch_item:
+        _ = parser.add_argument("--production", required=True)
+        _ = parser.add_argument("--batch", type=Path)
+        _ = parser.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="",
+                                help="nate's words that put each merge gate of this run outside daily_limit_usd")
     _ = parser.add_argument("unit", nargs="?")
     _ = parser.add_argument("phase", nargs="?")
     _ = parser.add_argument("hash", nargs="?")
     _ = parser.add_argument("--from-child")
     _ = parser.add_argument("--checkpoint")
     _ = parser.add_argument("--root-self", action="store_true")
-    _ = parser.add_argument("--also", action="append", default=[])
     _ = parser.add_argument("--shrink", action="store_true")
     _ = parser.add_argument("--as-built", action="store_true")
     _ = parser.add_argument("--trailer", action="append", default=[])
     _ = parser.add_argument("--review-trial")
-    _ = parser.add_argument("--parallel")
     _ = parser.add_argument("--delivers")
     _ = parser.add_argument("--cancel-prior", action="store_true")
-    _ = parser.add_argument("--started", required=True)
+    _ = parser.add_argument("--bump", action="store_true",
+                            help="only a user's bump: push a code checkpoint before its background gate")
+    _ = parser.add_argument("--started", required=batch_item)
     _ = parser.add_argument("--regime", choices=("after", "trial"), default="after")
     _ = parser.add_argument("--holds", type=int, default=0)
     _ = parser.add_argument("--merge-defects", type=int, default=0)
     _ = parser.add_argument("--excluded")
     _ = parser.add_argument("--scratch")
-    args = parser.parse_args()
-    if cast(str | None, args.from_child):
-        try:
-            if not cast(str | None, args.checkpoint):
-                raise Refusal("--from-child requires --checkpoint")
-            if any((cast(str | None, args.unit), cast(str | None, args.phase), cast(str | None, args.hash),
-                    cast(bool, args.shrink), cast(bool, args.as_built), cast(str | None, args.review_trial),
-                    cast(str | None, args.parallel), cast(str | None, args.delivers), cast(bool, args.cancel_prior),
-                    cast(list[str], args.also), cast(list[str], args.trailer),
-                    cast(str, args.regime) != "after", cast(int, args.holds), cast(int, args.merge_defects),
-                    cast(str | None, args.excluded), cast(str | None, args.scratch))):
-                raise Refusal("--from-child is separate from unit checkpoint arguments")
-            handoff = child_request(args)
-            with merge_lock(handoff.production.checkout, handoff.production.slug):
-                return run_handoff(handoff)
-        except Stop as error:
-            if error.state == "cancelled":
-                report(error.step, error.state, error.detail.replace("\n", "; "))
-                print(error.message, flush=True)
-                return TREE_CHANGED_STATUS
-            print("merge_checkpoint: " + " ".join(str(error).splitlines()), flush=True)
-            return 1
-        except (Refusal, OSError, ValueError, subprocess.TimeoutExpired) as error:
-            print("merge_checkpoint: " + " ".join(str(error).splitlines()), flush=True)
-            return 1
+    return parser
+
+
+def require_unit_arguments(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     if cast(bool, args.root_self) or cast(str | None, args.checkpoint):
         parser.error("--root-self and --checkpoint require --from-child")
     if not all((cast(str | None, args.unit), cast(str | None, args.phase), cast(str | None, args.hash))):
         parser.error("unit, phase and hash are required for a unit checkpoint")
+
+
+def batch_requests(path: Path, production: str, daily_limit_words: str) -> tuple[MergeRequest, ...]:
+    """Read all item arguments before any batch merge starts."""
+    requests: list[MergeRequest] = []
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        words = shlex.split(line)
+        parser = checkpoint_parser(batch_item=True)
+        args = parser.parse_args(words)
+        if cast(bool, args.bump) or cast(str | None, args.from_child) is not None or cast(str | None, args.checkpoint) is not None:
+            raise Refusal(f"{path}:{number}: --bump, --from-child and --checkpoint are not batch items")
+        args.production = production
+        args.daily_limit_words = daily_limit_words
+        require_unit_arguments(parser, args)
+        requests.append(request_from(args)._replace(batch_argument_line=shlex.join(words)))
+    if not requests:
+        raise Refusal("the batch file has no items")
+    if any(request.production.checkout != requests[0].production.checkout for request in requests):
+        raise Refusal("batch items use different merge checkouts; submit a batch for each checkout")
+    return tuple(requests)
+
+
+def main() -> int:
+    parser = checkpoint_parser()
+    args = parser.parse_args()
+    batch = cast(Path | None, args.batch)
+    if batch is not None:
+        if any((cast(str | None, args.unit), cast(str | None, args.phase), cast(str | None, args.hash))):
+            parser.error("--batch is separate from positional item arguments")
+        requests: tuple[MergeRequest, ...] = ()
+        try:
+            with checkpoint_stop_signal():
+                requests = batch_requests(batch, cast(str, args.production), cast(str, args.daily_limit_words))
+                production = requests[0].production
+                owners = [f"{item.unit.name} {item.phase}" for item in requests]
+                with (merge_lock(production.checkout, production.name),
+                      land_runs.landing([item.commit for item in requests], owners)):
+                    return run_batch(requests)
+        except (Refusal, staff.StaffRefused, OSError, ValueError, checkpoint_gate.Stop) as error:
+            checkpoint_gate.report("input", "failed", str(error))
+            return 1
+        except BatchStopped:
+            stopped = batch_stopped()
+            return finish_batch_stop(stopped, batch_stop_notices(requests, stopped))
+    if not cast(str | None, args.started):
+        parser.error("the following arguments are required: --started")
+    if cast(str | None, args.from_child):
+        try:
+            _ = user_bump(args)
+            if not cast(str | None, args.checkpoint):
+                raise Refusal("--from-child requires --checkpoint")
+            if any((cast(str | None, args.unit), cast(str | None, args.phase), cast(str | None, args.hash),
+                    cast(bool, args.shrink), cast(bool, args.as_built), cast(bool, args.bump), cast(str | None, args.review_trial),
+                    cast(str | None, args.delivers), cast(bool, args.cancel_prior),
+                    cast(list[str], args.trailer),
+                    cast(str, args.regime) != "after", cast(int, args.holds), cast(int, args.merge_defects),
+                    cast(str | None, args.excluded), cast(str | None, args.scratch))):
+                raise Refusal("--from-child is separate from unit checkpoint arguments")
+            handoff = child_request(args)
+            with checkpoint_stop_signal(), merge_lock(handoff.production.checkout, handoff.production.name):
+                return run_handoff(handoff)
+        except BatchStopped:
+            checkpoint_gate.report("merge", "stopped", "the hand-off run was stopped")
+            return 1
+        except checkpoint_gate.Stop as error:
+            if error.step == "change review" and error.state == "failed":
+                checkpoint_gate.report(error.step, error.state, " ".join(error.detail.splitlines()))
+                return 1
+            if error.state in ("cancelled", "held"):
+                checkpoint_gate.report(error.step, error.state, error.detail.replace("\n", "; "))
+                print(error.message, flush=True)
+                return checkpoint_gate.TREE_CHANGED_STATUS if error.state == "cancelled" else 1
+            print("merge_checkpoint: " + " ".join(str(error).splitlines()), flush=True)
+            return 1
+        except (Refusal, staff.StaffRefused, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            print("merge_checkpoint: " + " ".join(str(error).splitlines()), flush=True)
+            return 1
+    require_unit_arguments(parser, args)
     try:
         request = request_from(args)
-        with merge_lock(request.production.checkout, request.production.slug):
-            return run(request)
-    except (Refusal, OSError, ValueError) as error:
-        report("input", "failed", str(error))
+        owners = [f"{request.unit.name} {request.phase}"]
+        with (checkpoint_stop_signal(), merge_lock(request.production.checkout, request.production.name),
+              land_runs.landing([request.commit], owners)):
+            return run_single(request)
+    except staff.StaffUnreadable as error:
+        checkpoint_gate.report("change review", "failed", f"{error}: the staff record is read before the push")
+        return 1
+    except (Refusal, staff.StaffRefused, OSError, ValueError) as error:
+        checkpoint_gate.report("input", "failed", str(error))
         print(f"send {cast(str, args.unit)}: correct the checkpoint input and resend it")
         return 1
 

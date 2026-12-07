@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from scripts.agents import remote
+
 import importlib
 import json
 import os
@@ -21,10 +23,10 @@ from scripts.whoami import worker_usage
 from scripts.usage.test_collect import (
     CollectorFixture, FIXTURES as COLLECT_FIXTURES, MacRun, MacStreamReport, SshBehavior,
 )
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.production import staff
+from scripts.production.staff_test_support import fixture_member, isolated_staff_file, recorded_showrunner
 
-
-# Hang guards allow for load 136 on natedev (2026-10-29).
-TEST_HANG_GUARD_SECS = 300
 
 class DefaultSourcesTests(unittest.TestCase):
     def test_first_read_accepts_a_concurrent_baseline_conversion(self) -> None:
@@ -105,6 +107,8 @@ class OutcomeFixture(CollectorFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        _ = (self.root / "staff.json").write_text(json.dumps({"schema": 2, "rows": []}))
         _ = shutil.copytree(FIXTURES / "home", self.root, dirs_exist_ok=True)
         self.claude_root: Path = self.root / ".claude/projects"
         self.codex_root: Path = self.root / ".codex/sessions"
@@ -112,6 +116,8 @@ class OutcomeFixture(CollectorFixture):
         self.history = self.root / ".local/state/plan-delegate/runs"
         self.repository = self.root / "fixture-repository"
         self.production_docs = self.root / "production-docs"
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        _ = (self.root / "staff.json").write_text('{"schema": 2, "rows": []}\n')
         _ = self.git(self.repository, "init", "--quiet")
 
     def git(self, repository: Path, *arguments: str, at: str = "2026-10-10T21:40:00Z") -> str:
@@ -210,21 +216,68 @@ class StoredWorkerRoleTests(unittest.TestCase):
 
 
 class ProductionPathsTests(unittest.TestCase):
+    def test_default_production_scope_includes_builds_linus_and_sdlc(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(isolated_staff_file(root / "staff.json", {}))
+        folders: set[Path] = set()
+        for name in ("builds", "linus", "sdlc"):
+            checkout = root / name
+            _ = subprocess.run(["git", "init", "--quiet", f"--initial-branch={name}", str(checkout)],
+                               capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+            document = checkout / "docs/plans" / f"{name}-production.md"
+            document.parent.mkdir(parents=True)
+            _ = document.write_text("# Production\n")
+            _ = recorded_showrunner(name, document)
+            folders.add(checkout)
+        scope = outcomes.default_sources().production_docs
+        owners = tuple(outcomes.production_owners(scope, staff.snapshot()))
+        self.assertEqual({owner.name for owner in owners}, {"builds", "linus", "sdlc"})
+        self.assertEqual({folder for owner in owners for folder in outcomes.production_paths(owner)}, folders)
+
     def test_production_documents_contribute_repositories_and_worktrees(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        document = Path(directory.name) / "sample-production.md"
-        _ = document.write_text(
-            "".join((
-                "# Production\n\n- **Repository:** `/repo/main`\n\n",
-                "## Units\n\n| Unit | Worktree |\n| --- | --- |\n",
-                "| a | `/repo/worktree` |\n",
-            )),
-            encoding="utf-8",
-        )
+        checkout = Path(directory.name) / "showrunner"
+        document = checkout / "sample-production.md"
+        branch_worktree = Path(directory.name) / "worktree"
+        for folder in (checkout, branch_worktree):
+            _ = subprocess.run(["git", "init", "--quiet", "--initial-branch=main", str(folder)],
+                               capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = document.write_text("# Production\n", encoding="utf-8")
+        with isolated_staff_file(Path(directory.name) / "staff.json", {}):
+            owner = fixture_member("showrunner", name="sample", doc=staff.LiveDoc(remote.local_machine(), document))
+            _ = fixture_member("unit", name="a", parent=owner.id,
+                               worktree=staff.PresentWorktree(remote.local_machine(), branch_worktree))
+            self.assertEqual(tuple(outcomes.production_owners(document.parent, staff.snapshot())), (owner,))
+            self.assertEqual(tuple(outcomes.production_owners(document.parent / "other", staff.snapshot())), ())
+            self.assertEqual(
+                outcomes.production_paths(owner),
+                (checkout, branch_worktree),
+            )
+
+    def test_staff_worktree_shares_the_showrunner_repository(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        repository = root / "main"
+        worktree = root / "worktree"
+        for command in (
+            ["git", "init", "--quiet", str(repository)],
+            ["git", "-C", str(repository), "-c", "user.name=Fixture",
+             "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+             "commit", "--quiet", "--allow-empty", "-m", "fixture"],
+            ["git", "-C", str(repository), "worktree", "add", "--quiet", "-b", "unit", str(worktree)],
+        ):
+            _ = subprocess.run(command, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        document = repository / "sample-production.md"
+        _ = document.write_text("# Production\n", encoding="utf-8")
+        _ = self.enterContext(isolated_staff_file(Path(directory.name) / "staff.json", {}))
+        owner = recorded_showrunner("fixture-owner", document)
+        _ = fixture_member("unit", name="a", parent=owner.id,
+                           worktree=staff.PresentWorktree(remote.local_machine(), worktree))
         self.assertEqual(
-            outcomes.production_paths(document),
-            (Path("/repo/main"), Path("/repo/worktree")),
+            outcomes.production_paths(owner),
+            (repository, worktree),
         )
 
 
@@ -337,7 +390,7 @@ class OutcomeTests(OutcomeFixture):
     def test_outcome_schema_keeps_identity_and_source_event_without_finding_details(self) -> None:
         _ = self.collect()
         expected = {
-            "runs": (("machine", "run_id", "started_at", "plan_doc", "worktree", "branch", "state", "finished_at",
+            "runs": (("machine", "run_id", "started_at", "plan_doc", "worktree", "finished_at",
                       "source_event"), ("machine", "run_id")),
             "phases": (("machine", "run_id", "phase_instance_id", "phase_id", "title", "started_at", "state",
                         "finished_at", "source_event"), ("machine", "phase_instance_id")),
@@ -370,9 +423,9 @@ class OutcomeTests(OutcomeFixture):
         output = self.collect()
         self.assert_outcomes_added(output, "history", 9)
         self.assertEqual(self.values(self.rows("SELECT * FROM runs"), "run_id", "started_at", "plan_doc", "worktree",
-                                     "branch", "state", "finished_at", "source_event"), [
+                                     "finished_at", "source_event"), [
             ("fixture-run", "2026-10-10T21:00:00+00:00", "docs/plans/fixture-plan.md", "/invented/worktree",
-             "fixture-branch", "open", None, "run-create"),
+             None, "run-create"),
         ])
         self.assertEqual(self.values(self.rows("SELECT * FROM phases"), "phase_instance_id", "phase_id", "title",
                                      "state", "finished_at", "source_event"),
@@ -404,14 +457,14 @@ class OutcomeTests(OutcomeFixture):
         self.append_bytes(path, tail[:-1])
         output = self.collect()
         self.assert_outcomes_added(output, "history", 0)
-        self.assertEqual(self.values(self.rows("SELECT state, source_event FROM runs"), "state", "source_event"),
-                         [("open", "run-create")])
+        self.assertEqual(self.values(self.rows("SELECT finished_at, source_event FROM runs"), "finished_at", "source_event"),
+                         [(None, "run-create")])
         self.assertEqual(self.cursor_for(path), previous + len(tail) - len(tail.splitlines(keepends=True)[-1]))
         self.append_bytes(path, b"\n")
         output = self.collect()
         self.assert_outcomes_added(output, "history", 0)
-        self.assertEqual(self.values(self.rows("SELECT * FROM runs"), "state", "finished_at", "source_event"),
-                         [("complete", "2026-10-10T22:03:00+00:00", "run-create")])
+        self.assertEqual(self.values(self.rows("SELECT * FROM runs"), "finished_at", "source_event"),
+                         [("2026-10-10T22:03:00+00:00", "run-create")])
         self.assertEqual(self.values(self.rows("SELECT * FROM phases"), "state", "finished_at", "source_event"),
                          [("complete", "2026-10-10T22:02:00+00:00", "phase-create")])
         self.assertEqual(self.values(self.rows("SELECT * FROM passes WHERE pass_instance_id = 'unfinished-pass'"),
@@ -476,6 +529,21 @@ class OutcomeTests(OutcomeFixture):
         self.assertEqual(len(self.rows("SELECT * FROM account_readings")), 11)
         self.assertEqual(len(self.rows("SELECT * FROM account_role_changes")), 4)
 
+    def test_account_reading_import_skips_fable_only_samples(self) -> None:
+        _ = self.collect()
+        path = self.root / "readings.jsonl"
+        self.append_bytes(path, (
+            b'{"account":"fixture-fable","at":"2026-10-10T22:00:00Z","remaining":50,"fable_remaining":42}\n'
+            b'{"account":"fixture-fable","at":"2026-10-10T22:00:00Z","fable_remaining":41}\n'
+            b'{"account":"fixture-fable","at":"2026-10-10T22:01:00Z","fable_remaining":40}\n'
+        ))
+        output = self.collect()
+        self.assert_outcomes_added(output, "readings", 1)
+        rows = self.rows("SELECT * FROM account_readings WHERE account = 'fixture-fable'")
+        self.assertEqual(self.values(rows, "at", "remaining_state", "remaining"),
+                         [("2026-10-10T22:00:00+00:00", "read", 50)])
+        self.assertEqual(self.cursor_for(path), path.stat().st_size)
+
     def test_checkpoint_subjects_committer_times_and_latest_active_phase_mapping(self) -> None:
         self.append_bytes(self.history_path(), json.dumps({
             "event_id": "phase-restart", "event_type": "phase_started", "timestamp": "2026-10-10T21:30:00Z",
@@ -538,9 +606,14 @@ class OutcomeTests(OutcomeFixture):
         _ = self.git(second_repo, "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m",
                      "checkpoint(fixture-plan): phase 6 — Other repository")
         second = self.git(second_repo, "rev-parse", "HEAD")
-        _ = (self.production_docs / "fixture-production.md").write_text(
-            f"- **Repository:** `{second_repo}`\n\n## Units\n\n| Worktree |\n| --- |\n| `{self.repository}` |\n",
-            encoding="utf-8")
+        _ = self.git(self.production_docs, "init", "--quiet", "--initial-branch=production")
+        document = self.production_docs / "fixture-production.md"
+        _ = document.write_text("# Production\n", encoding="utf-8")
+        owner = recorded_showrunner("second-owner", document)
+        _ = fixture_member("unit", name="second", parent=owner.id,
+                           worktree=staff.PresentWorktree(remote.local_machine(), second_repo))
+        _ = fixture_member("unit", name="first", parent=owner.id,
+                           worktree=staff.PresentWorktree(remote.local_machine(), self.repository))
         _ = self.collect()
         self.assertEqual({cast(str, row["commit_id"]) for row in self.rows("SELECT * FROM checkpoints")}, {first, side, second})
         _ = self.collect()
@@ -580,8 +653,13 @@ class OutcomeTests(OutcomeFixture):
 
     def test_removed_worktree_named_by_production_doc_leaves_checkpoints_ready(self) -> None:
         commit_id = self.commit("checkpoint(fixture-plan): phase 6 — Outcomes")
+        _ = self.git(self.production_docs, "init", "--quiet", "--initial-branch=production")
         _ = (self.production_docs / "fixture-production.md").write_text(
-            f"## Units\n\n| Worktree |\n| --- |\n| `{self.root / 'removed-worktree'}` |\n", encoding="utf-8")
+            "# Production\n", encoding="utf-8")
+        owner = fixture_member("showrunner", name="fixture",
+                               doc=staff.LiveDoc(remote.local_machine(), self.production_docs / "fixture-production.md"))
+        _ = fixture_member("unit", name="retired", parent=owner.id,
+                           worktree=staff.RemovedWorktree(remote.local_machine(), self.root / "removed-worktree"))
         output = self.collect()
         self.assert_family_state(output, "natedev", "checkpoints", "ready")
         self.assertEqual({cast(str, row["commit_id"]) for row in self.rows("SELECT * FROM checkpoints")}, {commit_id})
@@ -712,9 +790,12 @@ class OutcomeTests(OutcomeFixture):
         with closing(sqlite3.connect(self.db_path)) as database, database:
             for table in ("openings", "edits", *OUTCOME_TABLES, "checkpoints", "account_readings", "account_role_changes"):
                 _ = database.execute(f"DROP TABLE {table}")
+            _ = database.execute("ALTER TABLE cursors DROP COLUMN context")
             _ = database.execute("PRAGMA user_version = 0")
             _ = database.execute("INSERT INTO cursors VALUES ('natedev', 'old-cursor-sentinel', 123)")
         output = self.collect()
+        self.assertEqual([cast(str, row["name"]) for row in self.rows("PRAGMA table_info(cursors)")],
+                         ["machine", "path", "offset", "context"])
         self.assertEqual(cast(int, self.rows("PRAGMA user_version")[0][0]), version)
         self.assertFalse(self.rows("SELECT * FROM cursors WHERE path = 'old-cursor-sentinel'"))
         self.assertEqual(self.all_values(self.rows("SELECT * FROM turns ORDER BY family, agent_id, turn_key")), before)
@@ -723,7 +804,7 @@ class OutcomeTests(OutcomeFixture):
         self.assert_source_additions(output, "claude", 0)
         self.assert_source_additions(output, "codex", 0)
         with closing(sqlite3.connect(self.db_path)) as database, database:
-            _ = database.execute("INSERT INTO cursors VALUES ('natedev', 'current-cursor-sentinel', 456)")
+            _ = database.execute("INSERT INTO cursors (machine, path, offset) VALUES ('natedev', 'current-cursor-sentinel', 456)")
         before_rows = self.snapshot()
         _ = self.collect()
         self.assertEqual(self.snapshot(), before_rows, "The new version does not clear cursors again")
@@ -744,7 +825,8 @@ class MacOutcomeTests(OutcomeFixture):
         binary_directory = self.root / "bin"
         binary_directory.mkdir()
         ssh = binary_directory / "ssh"
-        _ = shutil.copyfile(COLLECT_FIXTURES / "mac/fake_ssh.py", ssh)
+        _ = ssh.write_text((COLLECT_FIXTURES / "mac/fake_ssh.py").read_text().replace(
+            "${HOME}/.claude/scripts/lib/py", str(Path(__file__).resolve().parents[1] / "lib/py")))
         ssh.chmod(0o700)
 
     def mac_collect(self, behavior: SshBehavior = "complete") -> MacRun:
@@ -863,8 +945,8 @@ class MacOutcomeTests(OutcomeFixture):
         self.assertEqual(run.stream["measurement_records"], 0)
         self.assertEqual(run.stream["history_cursor_records"], 1)
         self.assert_outcomes_added(run.output, "history", 0, "mac")
-        self.assertEqual(self.values(self.rows("SELECT * FROM runs WHERE machine = 'mac'"), "state", "finished_at", "source_event"),
-                         [("complete", "2026-10-10T22:03:00+00:00", "run-create")])
+        self.assertEqual(self.values(self.rows("SELECT * FROM runs WHERE machine = 'mac'"), "finished_at", "source_event"),
+                         [("2026-10-10T22:03:00+00:00", "run-create")])
         before = self.snapshot()
         repeated = self.mac_collect()
         self.assertEqual(repeated.stream["outcome_records"], 0)
@@ -918,17 +1000,18 @@ class MacOutcomeTests(OutcomeFixture):
         _ = self.mac_collect()
         path = self.remote_history()
         previous = path.stat().st_size
-        tail = b'{"event_id":"mac-finish","event_type":"run_finished","timestamp":"2026-10-10T22:00:00Z","status":"complete"}'
+        tail = b'{"event_id":"mac-finish","event_type":"run_finished","timestamp":"2026-10-10T22:00:00Z"}'
         self.append_bytes(path, tail)
         incomplete = self.mac_collect()
         self.assertEqual(incomplete.stream["outcome_records"], 0)
         self.assertEqual(self.cursor_for(path, "mac"), previous)
-        self.assertEqual(self.values(self.rows("SELECT state FROM runs WHERE machine = 'mac'"), "state"), [("open",)])
+        self.assertEqual(self.values(self.rows("SELECT finished_at FROM runs WHERE machine = 'mac'"), "finished_at"), [(None,)])
         self.append_bytes(path, b"\n")
         complete = self.mac_collect()
         self.assertEqual(complete.stream["outcome_records"], 1)
         self.assertEqual(self.cursor_for(path, "mac"), path.stat().st_size)
-        self.assertEqual(self.values(self.rows("SELECT state FROM runs WHERE machine = 'mac'"), "state"), [("complete",)])
+        self.assertEqual(self.values(self.rows("SELECT finished_at FROM runs WHERE machine = 'mac'"), "finished_at"),
+                         [("2026-10-10T22:00:00+00:00",)])
 
     def test_cut_inside_history_rolls_back_its_rows_and_cursor_then_resume_adds_once(self) -> None:
         cut = self.mac_collect("cut_inside_history")
@@ -1028,6 +1111,18 @@ class MacOutcomeTests(OutcomeFixture):
         self.assert_family_state(missing.output, "mac", "history", "missing")
         self.assertEqual(self.all_values(self.rows(query)), complete)
         self.assertEqual(len(self.rows("SELECT * FROM runs WHERE machine = 'mac'")), 1)
+
+
+
+
+from scripts.production.staff_test_support import StaffTestCase
+
+
+class BranchRepositoryLocationTests(StaffTestCase):
+    def test_repository_discovery_uses_the_staff_worktree(self) -> None:
+        fixture = self.separated_unit_folders()
+        with patch.object(staff.StaffSnapshot, "by_doc", side_effect=AssertionError("repeated owner lookup")):
+            self.assertEqual(outcomes.production_paths(fixture.runner), (fixture.doc.parents[1], fixture.worktree))
 
 
 if __name__ == "__main__":

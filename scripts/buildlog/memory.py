@@ -9,42 +9,26 @@ import sqlite3
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import Literal, TypedDict, cast
 
-import index
-import sample
-import store
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-from user_zone import user_zone  # noqa: E402
+from scripts.buildlog import index, cgroup_capture, store
+from scripts.buildlog.cgroup_capture import SliceAbsent as SliceAbsent, SlicePresent as SlicePresent, SliceCollection as SliceCollection
+from scripts.lib.user_zone import user_zone  # noqa: E402
+
+from scripts.lib import conf, waits
 
 GIB = 2**30
 SNAPSHOT_DISTANCE_S = 120
-EARLYOOM = re.compile(r'sending SIG(?:TERM|KILL) to process (\d+) uid \d+ "([^"]+)"')
+EARLYOOM = re.compile(
+    r'sending SIG(?:TERM|KILL) to process (?P<pid>\d+) uid \d+ "(?P<command>[^"]+)"'
+    + r'(?:[^\n]*?,\s*oom_score_adj (?P<adj>-?\d+))?'
+    + r'(?:[^\n]*?\bcmdline "(?P<cmdline>.*)")?[^\n]*$'
+)
 OOM_MEMCG = re.compile(r'oom_memcg=([^,\s]+)')
-
-
-class SliceAbsent(TypedDict):
-    state: Literal["absent"]
-
-
-class SliceEvents(TypedDict):
-    high: int
-    max: int
-    oom_kill: int
-
-
-class SlicePresent(TypedDict):
-    state: Literal["present"]
-    events: SliceEvents
-    peak_bytes: int
-    swap_peak_bytes: int
-    high: int | Literal["max"]
-    max: int | Literal["max"]
-    swap_max: int | Literal["max"]
-    stall_some_us: int | Literal["unavailable"]
 
 
 class ZramAbsent(TypedDict):
@@ -57,17 +41,12 @@ class ZramPresent(TypedDict):
     compressed_bytes: int
 
 
-class SliceCollection(TypedDict):
-    builds: SlicePresent | SliceAbsent
-    ci: SlicePresent | SliceAbsent
-
-
 class MemorySnapshot(TypedDict):
     kind: Literal["memory_snapshot"]
     at: str
     host: str
-    slices: SliceCollection
     zram: ZramPresent | ZramAbsent
+    slices: SliceCollection
 
 
 class SnapshotUnavailable(TypedDict):
@@ -80,6 +59,52 @@ ServiceState = Literal["in_service", "outside", "unavailable"]
 
 class JournalUnavailable(Enum):
     VALUE = "journal unavailable"
+
+
+class OomScoreAdjUnavailable(Enum):
+    VALUE = "oom_score_adj not recorded"
+
+
+class CmdlineUnavailable(Enum):
+    VALUE = "cmdline not recorded"
+
+
+def cmdline_program(cmdline: str) -> str:
+    """earlyoom joins argv with spaces without shell quoting."""
+    return cmdline.partition(" ")[0]
+
+
+def build_output_program(program: str) -> bool:
+    """Check the resolved program's parent folders for Cargo output."""
+    executable = Path(program)
+    if not executable.is_absolute():
+        return False
+    from scripts.lint import sweep
+
+    target = sweep.enclosing_cargo_target(str(executable.resolve().parent))
+    return isinstance(target, sweep.EnclosingCargoTarget)
+
+
+@dataclass(frozen=True)
+class EarlyoomKill:
+    at: datetime
+    pid: int
+    command: str
+    oom_score_adj: int | OomScoreAdjUnavailable = OomScoreAdjUnavailable.VALUE
+    cmdline: str | CmdlineUnavailable = CmdlineUnavailable.VALUE
+
+    def _target_program(self) -> bool:
+        return isinstance(self.cmdline, str) and build_output_program(cmdline_program(self.cmdline))
+
+    @property
+    def outside_build_gate(self) -> bool:
+        gated = self.oom_score_adj == conf.read("lint").whole("build_oom_score_adj")
+        return not gated and self._target_program()
+
+    @property
+    def is_build(self) -> bool:
+        gated = self.oom_score_adj == conf.read("lint").whole("build_oom_score_adj")
+        return gated or self._target_program()
 
 
 def service_state(value: int | None) -> ServiceState:
@@ -98,68 +123,38 @@ def stored_bound(instant: datetime) -> str:
 
 
 def builds_path() -> Path:
-    uid = os.getuid()
-    default = f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/builds.slice"
-    return Path(os.environ.get("BUILDLOG_BUILDS_CGROUP", default))
+    return cgroup_capture.builds_path()
 
 
 def slice_state(path: Path) -> SlicePresent | SliceAbsent:
-    if not path.is_dir():
-        return {"state": "absent"}
-    events: dict[str, int] = {}
-    for line in (path / "memory.events").read_text().splitlines():
-        name, value = line.split()
-        if name in ("high", "max", "oom_kill"):
-            events[name] = int(value)
-
-    def limit(name: str) -> int | Literal["max"]:
-        value = (path / name).read_text().strip()
-        return "max" if value == "max" else int(value)
-
-    stall_some_us: int | Literal["unavailable"] = "unavailable"
-    try:
-        some = sample.parse_pressure((path / "memory.pressure").read_text(), require_both=False).some_us
-        if isinstance(some, int):
-            stall_some_us = some
-    except OSError:
-        pass
-
-    return {
-        "state": "present",
-        "events": {"high": events["high"], "max": events["max"], "oom_kill": events["oom_kill"]},
-        "peak_bytes": int((path / "memory.peak").read_text().strip()),
-        "swap_peak_bytes": int((path / "memory.swap.peak").read_text().strip()),
-        "high": limit("memory.high"),
-        "max": limit("memory.max"),
-        "swap_max": limit("memory.swap.max"),
-        "stall_some_us": stall_some_us,
-    }
+    return cgroup_capture.read_cgroup(path)
 
 
 def zram_state(path: Path) -> ZramPresent | ZramAbsent:
-    if not path.is_dir():
+    try:
+        if not path.is_dir():
+            return {"state": "absent"}
+        data, compressed, *_ = (path / "mm_stat").read_text().split()
+        return {"state": "present", "data_bytes": int(data), "compressed_bytes": int(compressed)}
+    except (OSError, ValueError, UnicodeError):
         return {"state": "absent"}
-    data, compressed, *_ = (path / "mm_stat").read_text().split()
-    return {"state": "present", "data_bytes": int(data), "compressed_bytes": int(compressed)}
 
 
-def write_snapshot(at: float, host: str) -> MemorySnapshot:
+def read_zram() -> ZramPresent | ZramAbsent:
+    return zram_state(Path(os.environ.get("BUILDLOG_ZRAM", "/sys/block/zram0")))
+
+
+def snapshot() -> MemorySnapshot:
+    at, host = time.time(), store.host_name()
     record: MemorySnapshot = {
         "kind": "memory_snapshot",
         "at": store.utc_iso(at),
         "host": host,
-        "slices": {
-            "builds": slice_state(builds_path()),
-            "ci": slice_state(Path(os.environ.get("BUILDLOG_CI_CGROUP", "/sys/fs/cgroup/hana.slice/hana-ci.slice"))),
-        },
-        "zram": zram_state(Path(os.environ.get("BUILDLOG_ZRAM", "/sys/block/zram0"))),
+        "zram": read_zram(),
+        "slices": cgroup_capture.read_slices(),
     }
     store.append_line(store.sample_file(host, at), record)
     return record
-
-
-def snapshot() -> MemorySnapshot:
-    return write_snapshot(time.time(), store.host_name())
 
 
 def local_time(value: datetime | str, *, with_date: bool = False) -> str:
@@ -196,9 +191,17 @@ def samples_line(rows: list[tuple[str, str, ServiceState]]) -> str:
     return f"sccache outside its service: {len(outside)} min — {', '.join(parts)}"
 
 
-def instrument_lines(connection: sqlite3.Connection, predicate: str, params: tuple[str, ...]) -> list[str]:
-    steps = predicate.format(column="started_at")
-    samples = predicate.format(column="at")
+@dataclass(frozen=True)
+class InstrumentPredicates:
+    samples: str
+    steps: str
+    calls: str
+
+
+def instrument_lines(connection: sqlite3.Connection, predicates: InstrumentPredicates, params: tuple[str, ...]) -> list[str]:
+    steps = predicates.steps.format(column="started_at")
+    samples = predicates.samples.format(column="at")
+    calls = predicates.calls.format(column="started_at")
     sampled = cast(list[tuple[str, str, int | None]], connection.execute(
         f"SELECT host, at, sccache_in_service FROM samples WHERE {samples} ORDER BY host, at", params
     ).fetchall())
@@ -214,7 +217,7 @@ def instrument_lines(connection: sqlite3.Connection, predicate: str, params: tup
         "SELECT count(*) FILTER (WHERE mem_kills > 0 AND coalesce(mem_kill_stopped, 0) = 0 AND outcome = 'ran' AND status = 0), "
         + "count(*) FILTER (WHERE mem_kills > 0 AND coalesce(mem_kill_stopped, 0) = 0 AND (outcome IS NOT 'ran' OR status IS NOT 0)), "
         + "count(*) FILTER (WHERE mem_kill_stopped = 1) "
-        + f"FROM calls WHERE {steps}", params
+        + f"FROM calls WHERE {calls}", params
     ).fetchone())
     unsliced_parts = [
         label for count, label in (
@@ -236,44 +239,123 @@ def instrument_lines(connection: sqlite3.Connection, predicate: str, params: tup
     ]
 
 
-def journal_messages(args: list[str], start: datetime, end: datetime) -> list[tuple[datetime, str]] | JournalUnavailable:
-    command = ["journalctl", *args, "--since", f"@{start.timestamp():.6f}", "--until", f"@{end.timestamp():.6f}", "-o", "json", "--no-pager"]
+@dataclass(frozen=True)
+class JournalEntry:
+    at: datetime
+    message: str | None
+    boot_id: str
+    cursor: str
+    unit: str
+    transport: str
+
+
+@dataclass(frozen=True)
+class JournalReadFailure:
+    reason: str
+
+
+def journal_entries(args: list[str]) -> list[JournalEntry] | JournalReadFailure:
+    command = ["journalctl", *args, "-o", "json", "--no-pager"]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        limit = waits.read(waits.WaitSize.FAST)
+    except conf.Unusable as error:
+        return JournalReadFailure(str(error))
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=limit.seconds, check=False)
+    except subprocess.TimeoutExpired:
+        return JournalReadFailure(limit.limit_message("the memory journal"))
     except OSError:
-        return JournalUnavailable.VALUE
+        return JournalReadFailure("The journal is unavailable.")
     if result.returncode != 0:
-        return JournalUnavailable.VALUE
-    messages: list[tuple[datetime, str]] = []
+        return JournalReadFailure("The journal is unavailable.")
+    entries: list[JournalEntry] = []
     for line in result.stdout.splitlines():
         try:
             entry = cast(object, json.loads(line))
             if not isinstance(entry, dict):
                 continue
-            fields = cast(dict[str, object], entry)
-            stamp, message = fields.get("__REALTIME_TIMESTAMP"), fields.get("MESSAGE")
-            if not isinstance(stamp, str) or not isinstance(message, str):
+            fields = {name: value for name, value in cast(dict[str, object], entry).items() if isinstance(value, str)}
+            stamp = fields.get("__REALTIME_TIMESTAMP")
+            if stamp is None:
                 continue
             at = datetime.fromtimestamp(int(stamp) / 1_000_000, UTC)
-            if start <= at < end:
-                messages.append((at, message))
-        except (ValueError, OverflowError):
+            entries.append(JournalEntry(at, fields.get("MESSAGE"), fields.get("_BOOT_ID", ""),
+                                        fields.get("__CURSOR", ""), fields.get("_SYSTEMD_UNIT", ""),
+                                        fields.get("_TRANSPORT", "")))
+        except (ValueError, OverflowError, OSError):
             continue
-    return messages
+    return entries
+
+
+def journal_messages(args: list[str], start: datetime, end: datetime) -> list[tuple[datetime, str]] | JournalUnavailable:
+    entries = journal_entries([*args, "--since", f"@{start.timestamp():.6f}", "--until", f"@{end.timestamp():.6f}"])
+    if isinstance(entries, JournalReadFailure):
+        return JournalUnavailable.VALUE
+    return [(entry.at, entry.message) for entry in entries if start <= entry.at < end and entry.message is not None]
+
+
+def parse_earlyoom_kill(at: datetime, message: str) -> EarlyoomKill | None:
+    match = EARLYOOM.search(message)
+    if match is None:
+        return None
+    adj, cmdline = match.group("adj"), match.group("cmdline")
+    return EarlyoomKill(at, int(match.group("pid")), match.group("command"),
+                        int(adj) if adj is not None else OomScoreAdjUnavailable.VALUE,
+                        cmdline if cmdline is not None else CmdlineUnavailable.VALUE)
+
+
+def earlyoom_kills(start: datetime, end: datetime) -> list[EarlyoomKill] | JournalUnavailable:
+    """Read real kill lines once; startup threshold announcements are not kills."""
+    if store.host_name() != "natedev":
+        return JournalUnavailable.VALUE
+    messages = journal_messages(["-u", "earlyoom"], start, end)
+    if messages is JournalUnavailable.VALUE:
+        return messages
+    return [kill for at, message in messages
+            if start <= at < end and (kill := parse_earlyoom_kill(at, message)) is not None]
+
+
+def kernel_oom_kills(start: datetime, end: datetime, *,
+                     current_boot_only: bool = False) -> list[tuple[datetime, str]] | JournalUnavailable:
+    args = ["-k"] if current_boot_only else ["_TRANSPORT=kernel"]
+    messages = journal_messages(args, start, end)
+    if messages is JournalUnavailable.VALUE:
+        return messages
+    return [(at, message) for at, message in messages if "oom-kill:" in message]
 
 
 def nearest_snapshot(connection: sqlite3.Connection, instant: datetime) -> SnapshotNearInstant:
     left = stored_bound(instant - timedelta(seconds=SNAPSHOT_DISTANCE_S))
     right = stored_bound(instant + timedelta(seconds=SNAPSHOT_DISTANCE_S))
-    rows = cast(list[tuple[str, str, str, str]], connection.execute(
-        "SELECT at, host, slices, zram FROM memory_snapshots WHERE host = ? AND at >= ? AND at < ?",
-        (store.host_name(), left, right),
-    ).fetchall())
-    if not rows:
+    host = store.host_name()
+    bounds = (host, left, right)
+    timestamp = instant.timestamp()
+
+    def nearest_value(column: Literal["slices", "zram"]) -> tuple[str, str] | None:
+        rows = cast(list[tuple[str, str, int]], connection.execute(
+            f"SELECT at, {column}, 0 FROM memory_snapshots "
+            + f"WHERE host = ? AND at >= ? AND at < ? AND {column} IS NOT NULL "
+            + f"UNION ALL SELECT at, {column}, 1 FROM samples "
+            + f"WHERE host = ? AND at >= ? AND at < ? AND {column} IS NOT NULL",
+            (*bounds, *bounds),
+        ).fetchall())
+        if not rows:
+            return None
+        nearest = min(rows, key=lambda row: (
+            abs(datetime.fromisoformat(row[0]).timestamp() - timestamp), row[2], row[0],
+        ))
+        return nearest[0], nearest[1]
+
+    slices_reading = nearest_value("slices")
+    if slices_reading is None:
         return {"kind": "unavailable"}
-    at, host, slices, zram = min(rows, key=lambda row: abs(datetime.fromisoformat(row[0]).timestamp() - instant.timestamp()))
+    at, slices = slices_reading
+    zram_reading = nearest_value("zram")
+    zram: ZramPresent | ZramAbsent = {"state": "absent"}
+    if zram_reading is not None:
+        zram = cast(ZramPresent | ZramAbsent, json.loads(zram_reading[1]))
     return {"kind": "memory_snapshot", "at": at, "host": host,
-            "slices": cast(SliceCollection, json.loads(slices)), "zram": cast(ZramPresent | ZramAbsent, json.loads(zram))}
+            "slices": cast(SliceCollection, json.loads(slices)), "zram": zram}
 
 
 def slice_line(name: Literal["builds", "ci"], start: SnapshotNearInstant, end: SnapshotNearInstant,
@@ -286,14 +368,18 @@ def slice_line(name: Literal["builds", "ci"], start: SnapshotNearInstant, end: S
     earlier, later = start["slices"][name], end["slices"][name]
     if earlier["state"] == "absent" or later["state"] == "absent":
         return f"{label}: slice absent"
+    if any(not isinstance(row[key], int) for row in (earlier, later) for key in ("peak_bytes", "swap_peak_bytes")) or any(
+        not isinstance(row["events"][key], int) for row in (earlier, later) for key in ("high", "max", "oom_kill")
+    ):
+        return f"{label}: slice counters unavailable"
     first_stall = earlier.get("stall_some_us", "unavailable")
     last_stall = later.get("stall_some_us", "unavailable")
-    reset = later["peak_bytes"] < earlier["peak_bytes"] or any(
-        later["events"][key] < earlier["events"][key] for key in ("high", "max", "oom_kill")
+    reset = cast(int, later["peak_bytes"]) < cast(int, earlier["peak_bytes"]) or any(
+        cast(int, later["events"][key]) < cast(int, earlier["events"][key]) for key in ("high", "max", "oom_kill")
     ) or (isinstance(first_stall, int) and isinstance(last_stall, int) and last_stall < first_stall)
     prefix = f"{label}: reset in the window; since the reset " if reset else f"{label}: "
     events = ", ".join(
-        f"{key} {later['events'][key]}" if reset else f"{key} +{later['events'][key] - earlier['events'][key]}"
+        f"{key} {later['events'][key]}" if reset else f"{key} +{cast(int, later['events'][key]) - cast(int, earlier['events'][key])}"
         for key in ("high", "max", "oom_kill")
     )
     if not isinstance(first_stall, int) or not isinstance(last_stall, int):
@@ -302,9 +388,11 @@ def slice_line(name: Literal["builds", "ci"], start: SnapshotNearInstant, end: S
         stall = f"stall {last_stall / 1_000_000:.1f} s"
     else:
         stall = f"stall +{(last_stall - first_stall) / 1_000_000:.1f} s"
-    def peak(name: str, before: int, after: int, limit: int | Literal["max"]) -> str:
+    def peak(name: str, before: int | Literal["unavailable"], after: int | Literal["unavailable"], limit: int | Literal["max", "unavailable"]) -> str:
         """memory.peak is the slice's lifetime high, so it measures the window only when it rose in it."""
-        bound = "no limit" if limit == "max" else f"limit {limit / GIB:.1f} GiB"
+        if not isinstance(before, int) or not isinstance(after, int):
+            return f"{name} unavailable"
+        bound = f"limit {limit / GIB:.1f} GiB" if isinstance(limit, int) else "no limit" if limit == "max" else "limit unavailable"
         if reset or after > before:
             return f"{name} {after / GIB:.1f} GiB, {bound}"
         return f"{name} at most {after / GIB:.1f} GiB (no new high in the window), {bound}"
@@ -313,22 +401,34 @@ def slice_line(name: Literal["builds", "ci"], start: SnapshotNearInstant, end: S
             f"{peak('swap peak', earlier['swap_peak_bytes'], later['swap_peak_bytes'], later['swap_max'])}")
 
 
+def window_room_line(directory: Path, start: datetime, end: datetime) -> str:
+    """Show the cap and room from the saved pass in this window."""
+    from scripts.build_queue import queue_snapshot
+    from scripts.build_queue.queue_evidence import room_text
+
+    recorded = queue_snapshot.read_queue_snapshot(directory)
+    if isinstance(recorded, queue_snapshot.QueueSnapshot) and start.timestamp() <= recorded.written_at < end.timestamp():
+        from scripts.lint import memory_admit as gate
+
+        return room_text(gate.inputs_room(recorded.inputs, recorded.policy))
+    return "Cap: no recorded admission pass in this window"
+
+
 def window_report(connection: sqlite3.Connection, start: datetime, end: datetime) -> str:
-    lines = [f"Memory, {local_time(start, with_date=True)} to {local_time(end, with_date=True)}"]
-    early_messages = journal_messages(["-u", "earlyoom"], start, end)
-    if early_messages is JournalUnavailable.VALUE:
+    lines = [f"Memory, {local_time(start, with_date=True)} to {local_time(end, with_date=True)}",
+             window_room_line(store.root() / "admission", start, end)]
+    early = earlyoom_kills(start, end)
+    if early is JournalUnavailable.VALUE:
         lines.append("earlyoom kills: journal unavailable")
     else:
-        early = [(at, match.group(2), match.group(1)) for at, message in early_messages
-                 if (match := EARLYOOM.search(message))]
         lines.append(f"earlyoom kills: {len(early)}")
-        lines.extend(f"{local_time(at)} {comm} pid {pid}" for at, comm, pid in early)
-    kernel_messages = journal_messages(["-k"], start, end)
-    if kernel_messages is JournalUnavailable.VALUE:
+        lines.extend(f"{local_time(kill.at)} {kill.command} pid {kill.pid}" for kill in early)
+    kernel = kernel_oom_kills(start, end, current_boot_only=True)
+    if kernel is JournalUnavailable.VALUE:
         lines.append("kernel OOM kills: journal unavailable")
     else:
         oom = [match.group(1) if (match := OOM_MEMCG.search(message)) else ""
-               for _, message in kernel_messages if "oom-kill:" in message]
+               for _, message in kernel]
         builds = sum(path.endswith("/builds.slice") for path in oom)
         ci = sum(path.endswith("/hana-ci.slice") for path in oom)
         lines.append(f"kernel OOM kills: {len(oom)} (builds {builds}, CI {ci}, elsewhere {len(oom) - builds - ci})")
@@ -344,7 +444,8 @@ def window_report(connection: sqlite3.Connection, start: datetime, end: datetime
         lines.append(f"memory waits: {waits[0]} steps, total {duration(waits[1])}, longest {duration(waits[2])}, {waits[3]} reached the 15-min limit")
     else:
         lines.append("memory waits: none")
-    lines.extend(instrument_lines(connection, "host = ? AND {column} >= ? AND {column} < ?", (store.host_name(), *bounds)))
+    predicate = "host = ? AND {column} >= ? AND {column} < ?"
+    lines.extend(instrument_lines(connection, InstrumentPredicates(predicate, predicate, predicate), (store.host_name(), *bounds)))
     zram: ZramPresent | ZramAbsent = last["zram"] if last["kind"] == "memory_snapshot" else {"state": "absent"}
     if zram["state"] == "present":
         ratio = zram["data_bytes"] / zram["compressed_bytes"] if zram["compressed_bytes"] else 0.0

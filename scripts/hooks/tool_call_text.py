@@ -1,27 +1,13 @@
-"""The text of a tool call that the banned-word PostToolUse hook scans.
+"""Extract text from tool inputs for the build-hold guard.
 
-The hook scans the text a call writes and the tool's output. Text a call
-removes or searches for is not scanned: Edit and MultiEdit contribute
-`new_string`, never `old_string`; a NotebookEdit that deletes a cell
-contributes nothing; and in a Bash command, `mask_removed_text` blanks the
-pattern side of each sed `s<d>old<d>new<d>` expression in a sed invocation,
-the first argument of `.replace(...)` or `re.sub(...)` when it is a string
-literal, and the pattern of a grep, rg or git grep call: each argument after
-`-e`/`--regexp`, else the first argument not starting with `-`. A banned word
-found in a blanked span is not reported in that call's output either, since a
-search or a fix prints the word it is after; every other word in the output
-is. Removal- and search-shaped text is blanked by pattern, not by parsing, so
-a lookalike (an echo or commit message quoting a sed expression, a `.replace`
-call or a grep) is blanked too and a word in it goes unreported, in the
-command and in the output. Text the patterns do not match is scanned whole.
-Blanking keeps newlines, so the reported line numbers still index the
-original text.
+Mask search patterns and the text that replacements remove.
+Keep newlines so that line positions still match the original input.
 """
 
 import re
+import shlex
+from pathlib import Path
 from typing import TypedDict
-
-from banned_words_lib import entry_pattern, find_violations
 
 
 class EditEntry(TypedDict, total=False):
@@ -41,16 +27,9 @@ class ToolInput(TypedDict, total=False):
     description: str
 
 
-class ToolResponse(TypedDict, total=False):
-    output: str
-    stdout: str
-    stderr: str
-
-
 class HookPayload(TypedDict, total=False):
     tool_name: str
     tool_input: ToolInput
-    tool_response: ToolResponse
 
 
 # A sed or grep call at the start of a command, and its arguments up to the
@@ -67,10 +46,25 @@ _PY_STRING = r"""[rRbBuUfF]{0,2}(?:\"\"\"(?:\\.|[^\\])*?\"\"\"|'''(?:\\.|[^\\])*
 _PY_REMOVAL = re.compile(rf"(?:\.replace|\bre\.subn?)\(\s*({_PY_STRING})\s*,", re.S)
 
 
-def scan_text(tool_name: str, tool_input: ToolInput, tool_response: ToolResponse) -> str:
-    """The text the hook scans for one call: what it writes, then its output."""
+READ_ONLY_PROGRAMS = (
+    "cat", "head", "tail", "ls", "wc",
+)
+
+
+def is_read_only_command(command: str) -> bool:
+    """Check for a single inspection command with path arguments."""
+    if not command or any(char in command for char in ";&|()<>\n$`"):
+        return False
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    return bool(words and Path(words[0]).name in READ_ONLY_PROGRAMS)
+
+
+def scan_text(tool_name: str, tool_input: ToolInput) -> str:
+    """Return written text, excluding removed text and search patterns."""
     parts: list[str] = []
-    searched: set[str] = set()
     if tool_name == "Write":
         parts.append(tool_input.get("content", "") or "")
     elif tool_name == "Edit":
@@ -82,20 +76,19 @@ def scan_text(tool_name: str, tool_input: ToolInput, tool_response: ToolResponse
         if tool_input.get("edit_mode") != "delete":
             parts.append(tool_input.get("new_source", "") or "")
     else:
-        command, command_stems = mask_removed_text(tool_input.get("command", "") or "")
-        cmd, cmd_stems = mask_removed_text(tool_input.get("cmd", "") or "")
-        searched = command_stems | cmd_stems
+        command = mask_removed_text(tool_input.get("command", "") or "")
+        cmd = mask_removed_text(tool_input.get("cmd", "") or "")
         parts += [command, cmd, tool_input.get("description", "") or ""]
         parts.append(tool_input.get("content", "") or "")
         parts.append(tool_input.get("new_string", "") or "")
-    for output in (tool_response.get("output"), tool_response.get("stdout"), tool_response.get("stderr")):
-        parts.append(_without_stems(output or "", searched))
     return "\n".join(p for p in parts if p)
 
 
-def mask_removed_text(command: str) -> tuple[str, set[str]]:
+def mask_removed_text(command: str) -> str:
     """`command` with the text its replacements remove and its searches look for
-    turned into spaces, and the banned stems found in that text."""
+    turned into spaces; simple inspection commands contribute no text."""
+    if is_read_only_command(command):
+        return re.sub(r"[^\n]", " ", command)
     spans: list[tuple[int, int]] = []
     for call in _SED_CALL.finditer(command):
         start = call.start(1)
@@ -107,18 +100,10 @@ def mask_removed_text(command: str) -> tuple[str, set[str]]:
         spans.extend((call.start(1) + w.start(), call.start(1) + w.end()) for w in after_e or first)
     spans.extend((m.start(1), m.end(1)) for m in _PY_REMOVAL.finditer(command))
     if not spans:
-        return command, set()
-    stems = {v.stem for v in find_violations("\n".join(command[s:e] for s, e in spans))}
+        return command
     chars = list(command)
     for start, end in spans:
         for i in range(start, end):
             if chars[i] != "\n":
                 chars[i] = " "
-    return "".join(chars), stems
-
-
-def _without_stems(text: str, stems: set[str]) -> str:
-    """`text` with every match of `stems` turned into spaces, newlines kept."""
-    for stem in stems:
-        text = entry_pattern(stem).sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
-    return text
+    return "".join(chars)

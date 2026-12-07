@@ -10,38 +10,96 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import cast
+
+from scripts.lib import session_folder
 
 HOOK = Path(__file__).resolve().parent / "session-start-temp-root.py"
 
 
 class SessionTempRootTests(unittest.TestCase):
-    def run_hook(self, base: Path, payload: object, env_file: Path | None) -> None:
-        environment = {**os.environ, "SESSION_TEMP_ROOT": str(base / "session")}
-        _ = environment.pop("CLAUDE_ENV_FILE", None)
+    def run_hook(self, base: Path, payload: object, env_file: Path | None,
+                 **extra: str) -> subprocess.CompletedProcess[str]:
+        environment = {**os.environ, "SESSION_FORMER_ROOT": str(base / "former"),
+                       "SESSION_TEMP_ROOT": str(base / "session")}
+        for name in ("CLAUDE_ENV_FILE", "CLAUDE_SESSION_FOLDER"):
+            _ = environment.pop(name, None)
+        environment.update(extra)
         if env_file is not None:
             environment["CLAUDE_ENV_FILE"] = str(env_file)
-        _ = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload), text=True, env=environment,
-                           check=True)
+        return subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload), text=True, env=environment,
+                              check=True, capture_output=True)
 
-    def test_the_root_is_made_and_tmpdir_is_exported_once(self) -> None:
+    def assert_exported(self, env_file: Path, root: Path) -> None:
+        self.assertEqual(env_file.read_text(), f"export TMPDIR={root}\n")
+        shown = subprocess.run(["sh", "-c", f". {env_file}; printf %s \"$TMPDIR\""], capture_output=True,
+                               text=True, check=True).stdout
+        self.assertEqual(shown, str(root))
+
+    def test_without_the_session_root_the_hook_writes_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
             env_file = base / "env.sh"
+            for source in ("startup", "resume"):
+                with self.subTest(source=source):
+                    result = self.run_hook(base, {"session_id": "abc-123", "source": source}, env_file)
+                    self.assertEqual((result.stdout, result.stderr), ("", ""))
+                    self.assertEqual(list(base.iterdir()), [])
+
+    def test_a_raw_start_with_the_session_root_exports_the_former_folder_once(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            (base / "session").mkdir()
+            env_file = base / "env.sh"
             for _ in range(2):
-                self.run_hook(base, {"session_id": "abc-123"}, env_file)
-            root = base / "session" / "abc-123"
+                _ = self.run_hook(base, {"session_id": "abc-123"}, env_file)
+            root = base / "former" / "abc-123"
             self.assertTrue(root.is_dir())
             self.assertEqual(root.stat().st_mode & 0o777, 0o700)
-            self.assertEqual(env_file.read_text(), f"export TMPDIR={root}\n")
-            shown = subprocess.run(["sh", "-c", f". {env_file}; printf %s \"$TMPDIR\""], capture_output=True,
-                                   text=True, check=True).stdout
-            self.assertEqual(shown, str(root))
+            self.assert_exported(env_file, root)
+
+    def test_with_the_session_root_a_session_without_staff_takes_its_working_folder_name(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            (base / "session").mkdir()
+            env_file = base / "env.sh"
+            root = base / "session" / "hana-fix"
+            cwd = base / "hana-fix"
+            cwd.mkdir()
+            launch = session_folder.claude_launch(["--session-id", "abc123-x"])
+            with session_folder.prepare_launch(launch, {session_folder.ROOT_ENV: str(root.parent)}, cwd,
+                                               member=session_folder.FolderOwner.UNSTAFFED) as environment:
+                for _ in range(2):
+                    _ = self.run_hook(base, {"session_id": "abc123-x", "cwd": str(cwd)}, env_file, **environment)
+                self.assertEqual(environment["TMPDIR"], str(root))
+            self.assertTrue(root.is_dir())
+            self.assertEqual(os.readlink(base / "session" / ".id" / "abc123-x"), "hana-fix")
+            self.assertFalse((base / "former").exists())
+            self.assertFalse(env_file.exists())
+
+    def test_a_launcher_folder_is_adopted(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            made = base / "session" / "verify"
+            made.parent.mkdir()
+            env_file = base / "env.sh"
+            member = session_folder.Member("member-1", "verify")
+            launch = session_folder.claude_launch(["--session-id", "first-id"])
+            with session_folder.prepare_launch(launch, {session_folder.ROOT_ENV: str(made.parent)}, base,
+                                               member=member) as environment:
+                _ = self.run_hook(base, {"session_id": "new-id", "source": "clear"}, env_file, **environment)
+                self.assertEqual(environment["TMPDIR"], str(made))
+            self.assertFalse(env_file.exists())
+            self.assertEqual(session_folder.folder_for(made.parent, "new-id"), made)
+            record = cast(object, json.loads((made.parent / ".holds" / "verify.json").read_text()))
+            self.assertEqual(record, {"owner": "member-1", "session_id": "new-id"})
 
     def test_a_bad_session_id_or_no_env_file_does_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
-            self.run_hook(base, {"session_id": "../x"}, base / "env.sh")
-            self.run_hook(base, {"session_id": "abc"}, None)
+            _ = self.run_hook(base, {"session_id": "../x"}, base / "env.sh")
+            _ = self.run_hook(base, {"session_id": "abc"}, None)
+            self.assertFalse((base / "former").exists())
             self.assertFalse((base / "session").exists())
             self.assertFalse((base / "env.sh").exists())
 

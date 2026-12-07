@@ -1,5 +1,5 @@
 ---
-description: Turn shipped work into an as-built doc — an overview of the feature for future implementers. Works from a fully-implemented phased plan, or from a diff when the work shipped without one. Strips Work Order / phase scaffolding, keeps the context that governs later changes (architecture, types, invariants, gotchas, rationale), and relocates it into the repo's as-built directory. Work stamped `As-built disposition: amend` creates no new doc — the shipped changes are folded into the existing as-built docs and the plan, if there is one, is deleted.
+description: Document shipped work as built.
 ---
 
 # Plan → As-Built
@@ -9,8 +9,8 @@ plan into an **as-built doc**: a standalone overview of the feature as it actual
 exists, written for the next implementer who has to touch this code — not a
 process record. Then move it into the repo's as-built directory.
 
-Plans stamped `As-built disposition: amend` (set by the originating review, e.g.
-`/api_review`) invert the emphasis: the shipped work refactored surface that
+Plans stamped `As-built disposition: amend` (set by the originating design doc)
+invert the emphasis: the shipped work refactored surface that
 existing as-built docs already describe, so the end state is those docs updated
 in place — no new doc, no fragment describing "the cleanup" as if it were a
 feature.
@@ -96,7 +96,9 @@ Capture it as ${CHANGE_SURFACE} and skip to `<ChooseDestination/>`.
 **Goal:** an as-built overview, drafted without burning orchestrator tokens on a
 codebase re-read.
 
-Dispatch ONE `Explore` (or `general-purpose`) subagent. Its prompt must include:
+Assign one read-only worker through `/showrunner:worker` when enrolled.
+Keep its order and reply in the existing run directory. Before enrollment, use one built-in helper.
+Give it these instructions:
 
 - ${SOURCE} `plan` — the absolute plan-doc path, and a directive to read the plan
   **and** the key shipped files it names (the Delegation Context **Key files**
@@ -210,8 +212,8 @@ source plan (and/or in the as-built directory). If this feature changed a type,
 signature, invariant, behavior, or ownership model, nearby docs may now be stale.
 Reconcile them so the as-built corpus and surrounding docs stay accurate.
 
-Dispatch ONE `general-purpose` subagent (it must be able to edit). Its prompt
-must include:
+When enrolled, send each write step to the unit that owns the documents.
+Before enrollment, assign one built-in helper with edit access. Include:
 
 - The absolute path of the **source plan** doc, when there is one. In `diff` mode
   give the diff base and the changed-file list instead.

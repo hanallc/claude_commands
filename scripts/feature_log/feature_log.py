@@ -1,7 +1,11 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
 """Write and inspect the current, user-visible feature log."""
 
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import argparse
 import fcntl
@@ -14,26 +18,33 @@ import socket as socket
 import subprocess as subprocess
 import sys
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime
 from pathlib import Path
 from typing import Callable, Literal, NamedTuple, NoReturn, NotRequired, TypedDict, cast
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-from user_zone import user_zone  # noqa: E402
-from atomic_file import write_text_atomic  # noqa: E402
+from scripts.lib.user_zone import user_zone  # noqa: E402
+from scripts.lib.atomic_file import write_text_atomic  # noqa: E402
+from scripts.production import session_staff
+from scripts.production.production_doc import Refusal
+
+
+class StaffShowrunnerCheckout(NamedTuple):
+    name: str
 
 
 class ProjectSpec(NamedTuple):
     repo: str
     crates: frozenset[str]
     published: frozenset[str]
-    checkouts: tuple[Path, ...]
+    checkouts: tuple[Path | StaffShowrunnerCheckout, ...]
+    closes_by_change_review: bool = False
+    former_repos: tuple[str, ...] = ()
 
 
 PROJECTS: dict[str, ProjectSpec] = {
     "hana": ProjectSpec(
-        "natepiano/hana",
+        "hanallc/hana",
         frozenset(
             {
                 "fairy_dust",
@@ -75,10 +86,14 @@ PROJECTS: dict[str, ProjectSpec] = {
                 "hana_rubric",
             }
         ),
-        (Path.home() / "rust/hana", Path.home() / "rust/hana_catalyst"),
+        (Path.home() / "rust/hana", StaffShowrunnerCheckout("hana")),
+        closes_by_change_review=True,
+        former_repos=("natepiano/hana",),
     ),
     "natedev": ProjectSpec(
-        "natepiano/nixos", frozenset(), frozenset(), (Path("/etc/nixos"),)
+        "hanallc/nixos", frozenset(), frozenset(), (Path("/etc/nixos"),),
+        closes_by_change_review=False,
+        former_repos=("natepiano/nixos",),
     ),
     "cargo-liner": ProjectSpec(
         "natepiano/cargo-liner",
@@ -95,6 +110,7 @@ PROJECTS: dict[str, ProjectSpec] = {
         ),
         frozenset({"cargo-mend", "cargo-port", "cargo-tile", "tui_pane"}),
         (Path.home() / "rust/cargo-liner",),
+        closes_by_change_review=False,
     ),
     "bevy_brp": ProjectSpec(
         "natepiano/bevy_brp",
@@ -110,21 +126,26 @@ PROJECTS: dict[str, ProjectSpec] = {
         ),
         frozenset({"bevy_brp_extras", "bevy_brp_mcp", "bevy_brp_mcp_macros"}),
         (Path.home() / "rust/bevy_brp",),
+        closes_by_change_review=False,
     ),
     "obsidian_knife": ProjectSpec(
         "natepiano/obsidian_knife",
         frozenset({"obsidian_knife"}),
         frozenset(),
         (Path.home() / "rust/obsidian_knife",),
+        closes_by_change_review=False,
     ),
     "nateroids": ProjectSpec(
         "natepiano/nateroids",
         frozenset({"nateroids"}),
         frozenset(),
         (Path.home() / "rust/nateroids",),
+        closes_by_change_review=False,
     ),
     "claude": ProjectSpec(
-        "natepiano/claude_commands", frozenset(), frozenset(), (Path.home() / ".claude",)
+        "hanallc/claude_commands", frozenset(), frozenset(), (Path.home() / ".claude",),
+        closes_by_change_review=True,
+        former_repos=("natepiano/claude_commands",),
     ),
 }
 
@@ -343,6 +364,16 @@ SshRunner = Callable[[list[str]], int]
 class FeatureLogError(ValueError):
     """A rejected command or invalid feature note."""
 
+    @property
+    def diagnostic(self) -> str:
+        """Return the refusal text with one feature log prefix."""
+        message = str(self)
+        return message if message.startswith("feature_log: ") else f"feature_log: {message}"
+
+
+class ProposalCloseoutBlocked(FeatureLogError):
+    """The proposal conflicts with another closeout that has already finished."""
+
 
 def vault_dir() -> Path:
     """Return the feature-log vault selected by the current environment."""
@@ -370,6 +401,31 @@ def _run_ssh(command: list[str]) -> int:
 def _ssh_command(argv: list[str]) -> list[str]:
     remote = "~/.claude/scripts/lib/py ~/.claude/scripts/feature_log/feature_log.py "
     return ["ssh", "natedev", remote + shlex.join(argv)]
+
+
+def _off_host(argv: list[str]) -> bool:
+    """Keep project lookup local and forward vault commands when no vault is configured."""
+    return (
+        (not argv or argv[0] != "project-of")
+        and socket.gethostname().split(".", 1)[0] != "natedev"
+        and "FEATURE_LOG_VAULT" not in os.environ
+    )
+
+
+def _forward_review(argv: list[str]) -> list[str]:
+    """Return remote output lines or raise the remote refusal."""
+    try:
+        result = subprocess.run(_ssh_command(argv), capture_output=True, text=True, check=False)
+    except (OSError, UnicodeError) as error:
+        raise FeatureLogError(str(error)) from error
+    if result.returncode:
+        diagnostic = (result.stderr or result.stdout).strip() or "feature-log operation failed"
+        reason = diagnostic.removeprefix("feature_log: ")
+        if result.returncode == 2 and re.fullmatch(
+                r"(?:proposal .+ is already (?:dropped|landed)|old note .+ is not live)", reason):
+            raise ProposalCloseoutBlocked(diagnostic)
+        raise FeatureLogError(diagnostic)
+    return result.stdout.splitlines()
 
 
 def _read_forwarded_selection(command: list[str]) -> ChangelogSelection | ForwardFailed:
@@ -789,23 +845,37 @@ def _canonical_link(project: str, value: str) -> str:
     spec = _validate_project(project)
     if SHA_RE.fullmatch(value):
         return f"https://github.com/{spec.repo}/commit/{value.lower()}"
-    prefix = f"https://github.com/{spec.repo}/commit/"
-    if not value.startswith(prefix) or not SHA_RE.fullmatch(value[len(prefix) :]):
-        raise FeatureLogError(f"link must be a 40-hex commit for {spec.repo}")
-    return prefix + value[len(prefix) :].lower()
+    for repo in (spec.repo, *spec.former_repos):
+        prefix = f"https://github.com/{repo}/commit/"
+        if value.startswith(prefix) and SHA_RE.fullmatch(value[len(prefix) :]):
+            return prefix + value[len(prefix) :].lower()
+    raise FeatureLogError(f"link must be a 40-hex commit for {spec.repo}")
+
+
+def _commit_identity(project: str, link: str) -> str:
+    """Return the current repository URL for a validated commit link."""
+    return f"https://github.com/{PROJECTS[project].repo}/commit/{link.rsplit('/', 1)[1].lower()}"
+
+
+def checkout_folder(source: Path | StaffShowrunnerCheckout) -> Path:
+    """Return the checkout folder on this machine; a showrunner checkout that cannot be read raises Refusal or OSError."""
+    if isinstance(source, StaffShowrunnerCheckout):
+        return session_staff.showrunner_folder(session_staff.local_showrunner_document(source.name))
+    return source
 
 
 def _commit_date(project: ProjectSpec, sha: str) -> str:
     """Read the commit's committer date from the first checkout that holds it."""
-    for checkout in project.checkouts:
+    for source in project.checkouts:
         try:
+            checkout = checkout_folder(source)
             result = subprocess.run(
                 ["git", "-C", str(checkout), "show", "-s", "--format=%cI", sha],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-        except OSError:
+        except (OSError, Refusal):
             continue
         if result.returncode != 0:
             continue
@@ -1258,11 +1328,12 @@ def _same_repeat(
     completed_date_was_defaulted: bool,
 ) -> bool:
     comparable = candidate.copy()
+    comparable["link"] = _commit_identity(candidate["project"], candidate["link"])
     comparable["date_created"] = existing["date_created"]
     comparable["date_modified"] = existing["date_modified"]
     if completed_date_was_defaulted:
         comparable["completed_date"] = existing["completed_date"]
-    return comparable == existing
+    return comparable == {**existing, "link": _commit_identity(existing["project"], existing["link"])}
 
 
 def _reject_duplicate_link(
@@ -1273,12 +1344,14 @@ def _reject_duplicate_link(
 ) -> None:
     if separate_result:
         return
-    for other_path, other in _project_notes(note["project"]):
+    project = note["project"]
+    commit = _commit_identity(project, note["link"])
+    for other_path, other in _project_notes(project):
         if (
             other_path != path
             and other["title"] not in replacing_titles
             and other["state"] == "live"
-            and other["link"] == note["link"]
+            and _commit_identity(project, other["link"]) == commit
         ):
             raise FeatureLogError(
                 f"link already belongs to live note {other['title']}; use --separate-result"
@@ -1294,9 +1367,10 @@ def _prepare_new(
 ) -> tuple[bool, Note]:
     path = _note_path(note)
     if path.exists():
+        project = note["project"]
         existing = parse_note(path)
-        validate_note(existing, note["project"])
-        if existing["link"] != note["link"]:
+        validate_note(existing, project)
+        if _commit_identity(project, existing["link"]) != _commit_identity(project, note["link"]):
             raise FeatureLogError("title already belongs to a different link; make the title more specific")
         if not _same_repeat(
             existing,
@@ -1309,7 +1383,7 @@ def _prepare_new(
     return True, note
 
 
-def _apply_add(note: Note, arguments: argparse.Namespace) -> list[str]:
+def _apply_add(note: Note, arguments: argparse.Namespace, *, check_only: bool = False) -> list[str]:
     path = _note_path(note)
     backfill = cast(bool, arguments.backfill)
     should_write, stored = _prepare_new(
@@ -1318,6 +1392,8 @@ def _apply_add(note: Note, arguments: argparse.Namespace) -> list[str]:
         completed_date_was_defaulted=cast(str | None, arguments.completed) is None,
         replacing_titles=frozenset(),
     )
+    if check_only:
+        return []
     if not should_write:
         if not _event_recorded("add", stored["project"], stored["title"]):
             _append_event(_add_event(stored, backfill))
@@ -1345,7 +1421,7 @@ def _updated_replacement(note: Note, replacement: str) -> Note:
 
 
 def _apply_supersede(
-    note: Note, arguments: argparse.Namespace, policy: ReplacementPolicy
+    note: Note, arguments: argparse.Namespace, policy: ReplacementPolicy, *, check_only: bool = False
 ) -> list[str]:
     old_titles = [normalize_title(item) for item in cast(list[str], arguments.old)]
     old_titles = list(dict.fromkeys(old_titles))
@@ -1373,11 +1449,13 @@ def _apply_supersede(
             )
         elif note["title"] not in old_note["replaced_by"]:
             if isinstance(policy, ReplaceLiveNotes):
-                raise FeatureLogError(f"old note {old_title} is not live")
+                raise ProposalCloseoutBlocked(f"old note {old_title} is not live")
             replacements.append(
                 (old_path, _updated_replacement(old_note, note["title"]), old_title)
             )
 
+    if check_only:
+        return []
     if write_new:
         _write_note(new_path, stored)
         outputs.append(f"added: {_relative(new_path)}")
@@ -1606,7 +1684,7 @@ def _validate_proposal_old_notes(note: Note, old_titles: list[str]) -> None:
         old_note = parse_note(path)
         validate_note(old_note, note["project"])
         if old_note["state"] != "live":
-            raise FeatureLogError(f"old note {old_title} is not live")
+            raise ProposalCloseoutBlocked(f"old note {old_title} is not live")
 
 
 def _run_propose(arguments: argparse.Namespace) -> int:
@@ -1646,57 +1724,81 @@ def _run_propose(arguments: argparse.Namespace) -> int:
     return 0
 
 
-def _run_review_land(verb: Literal["add", "supersede"], row_value: str) -> int:
+def land_review(
+    row_value: str, if_proposed: bool = False, *,
+    verb: Literal["add", "supersede", "recorded"] = "recorded", check_only: bool = False,
+) -> list[str]:
+    """Land a proposal with its recorded verb, or require the verb supplied by the CLI."""
+    arguments = ["land" if verb == "recorded" else verb, "--review", row_value]
+    if if_proposed:
+        arguments.append("--if-proposed")
+    if check_only:
+        arguments.append("--check-only")
+    if _off_host(arguments):
+        return _forward_review(arguments)
     row = _review_row(row_value)
-    with locked():
+    with nullcontext() if check_only else locked():
         proposal = _read_proposal(row)
         if proposal is None:
+            if if_proposed:
+                return [f"skipped: no proposal for {row}"]
             raise FeatureLogError(f"no proposal for {row}; run propose first")
-        if proposal["verb"] != verb:
+        if verb != "recorded" and proposal["verb"] != verb:
             raise FeatureLogError(
                 f"proposal {row} uses {proposal['verb']}; run {proposal['verb']} --review {row}"
             )
         if proposal["status"] == "landed":
-            print(f"unchanged: [[{proposal['note']}]]")
-            return 0
+            return [f"unchanged: [[{proposal['note']}]]"]
         if proposal["status"] == "dropped":
-            raise FeatureLogError(f"proposal {row} is already dropped")
+            raise ProposalCloseoutBlocked(f"proposal {row} is already dropped")
         saved_arguments = _proposal_namespace(proposal["args"])
+        # Each review row identifies a separate result, including older proposals.
+        saved_arguments.separate_result = True
         note = _new_note(saved_arguments)
         outputs = (
-            _apply_add(note, saved_arguments)
-            if verb == "add"
-            else _apply_supersede(note, saved_arguments, ReplaceLiveNotes())
+            _apply_add(note, saved_arguments, check_only=check_only)
+            if proposal["verb"] == "add"
+            else _apply_supersede(note, saved_arguments, ReplaceLiveNotes(), check_only=check_only)
         )
+        if check_only:
+            return []
         landed: LandedProposal = {
             "row": row,
-            "verb": verb,
+            "verb": proposal["verb"],
             "args": proposal["args"],
             "status": "landed",
             "at": _event_time(),
             "note": note["title"],
         }
         _write_json(_proposal_path(row), landed)
-    for output in outputs:
-        print(output)
-    print(f"[[{note['title']}]]")
-    return 0
+    return [*outputs, f"[[{note['title']}]]"]
 
 
-def _run_drop(arguments: argparse.Namespace) -> int:
-    row = _review_row(cast(str, arguments.review))
-    verdict = cast(str, arguments.verdict).strip()
+def drop_review(row_value: str, verdict: str, if_proposed: bool = False, *, check_only: bool = False) -> list[str]:
+    """Drop a proposal with a verdict that contains one nonempty line."""
+    arguments = ["drop", "--review", row_value, f"--verdict={verdict}"]
+    if if_proposed:
+        arguments.append("--if-proposed")
+    if check_only:
+        arguments.append("--check-only")
+    if _off_host(arguments):
+        return _forward_review(arguments)
+    row = _review_row(row_value)
+    verdict = verdict.strip()
     if not verdict or "\n" in verdict:
         raise FeatureLogError("verdict must be one non-empty line")
-    with locked():
+    with nullcontext() if check_only else locked():
         proposal = _read_proposal(row)
         if proposal is None:
+            if if_proposed:
+                return [f"skipped: no proposal for {row}"]
             raise FeatureLogError(f"no proposal for {row}; run propose first")
         if proposal["status"] == "dropped":
-            print(f"unchanged: {row}")
-            return 0
+            return [f"unchanged: {row}"]
         if proposal["status"] == "landed":
-            raise FeatureLogError(f"proposal {row} is already landed")
+            raise ProposalCloseoutBlocked(f"proposal {row} is already landed")
+        if check_only:
+            return []
         dropped: DroppedProposal = {
             "row": row,
             "verb": proposal["verb"],
@@ -1706,7 +1808,20 @@ def _run_drop(arguments: argparse.Namespace) -> int:
             "verdict": verdict,
         }
         _write_json(_proposal_path(row), dropped)
-    print(f"dropped: {row}")
+    return [f"dropped: {row}"]
+
+
+def _run_review_land(verb: Literal["add", "supersede", "recorded"], row_value: str, if_proposed: bool, *,
+                     check_only: bool = False) -> int:
+    for line in land_review(row_value, if_proposed, verb=verb, check_only=check_only):
+        print(line)
+    return 0
+
+
+def _run_drop(arguments: argparse.Namespace) -> int:
+    for line in drop_review(cast(str, arguments.review), cast(str, arguments.verdict),
+                            cast(bool, arguments.if_proposed), check_only=cast(bool, arguments.check_only)):
+        print(line)
     return 0
 
 
@@ -1793,7 +1908,7 @@ def _run_amend(arguments: argparse.Namespace) -> int:
             updated["kind"] = kind_argument
             changed.append("kind")
         if isinstance(provenance, CorrectAcceptingProvenance):
-            if updated["link"] != provenance.link:
+            if _commit_identity(project, note["link"]) != _commit_identity(project, provenance.link):
                 updated["link"] = provenance.link
                 changed.append("link")
             if updated["completed_date"] != provenance.completed:
@@ -1854,7 +1969,7 @@ def _run_amend(arguments: argparse.Namespace) -> int:
         validate_note(updated, project)
         event = _amend_event(note, updated, backfill, changed)
         if (
-            event["old_link"] != event["new_link"]
+            "link" in changed
             or event["old_completed"] != event["new_completed"]
             or event["releases_added"]
         ):
@@ -2257,7 +2372,7 @@ def _github_slug(remote: str) -> str | None:
     return None
 
 
-def _project_of(path: str) -> str | None:
+def project_of(path: str) -> str | None:
     """Return the configured project for a checkout's origin, when known."""
     result = subprocess.run(
         ["git", "-C", path, "remote", "get-url", "origin"],
@@ -2270,11 +2385,14 @@ def _project_of(path: str) -> str | None:
     slug = _github_slug(result.stdout)
     if slug is None:
         return None
-    return next((project for project, spec in PROJECTS.items() if spec.repo == slug), None)
+    return next(
+        (project for project, spec in PROJECTS.items() if slug in (spec.repo, *spec.former_repos)),
+        None,
+    )
 
 
 def _run_project_of(arguments: argparse.Namespace) -> int:
-    project = _project_of(cast(str, arguments.path))
+    project = project_of(cast(str, arguments.path))
     print(project or "none")
     return 0
 
@@ -2335,10 +2453,12 @@ def _parser() -> FeatureLogArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     add = subparsers.add_parser("add")
+    _ = add.add_argument("--if-proposed", action="store_true")
     _ = add.add_argument("--review")
     _add_new_note_arguments(add, required=False)
 
     supersede = subparsers.add_parser("supersede")
+    _ = supersede.add_argument("--if-proposed", action="store_true")
     _ = supersede.add_argument("--review")
     _ = supersede.add_argument("--old", action="append")
     _ = supersede.add_argument(
@@ -2352,8 +2472,15 @@ def _parser() -> FeatureLogArgumentParser:
     _ = propose.add_argument("--old", action="append")
     _add_new_note_arguments(propose, required=True)
 
+    land = subparsers.add_parser("land")
+    _ = land.add_argument("--if-proposed", action="store_true")
+    _ = land.add_argument("--review", required=True)
+    _ = land.add_argument("--check-only", action="store_true")
+
     drop = subparsers.add_parser("drop")
+    _ = drop.add_argument("--if-proposed", action="store_true")
     _ = drop.add_argument("--review", required=True)
+    _ = drop.add_argument("--check-only", action="store_true")
     _ = drop.add_argument("--verdict", required=True)
 
     amend = subparsers.add_parser("amend")
@@ -2409,11 +2536,7 @@ def main(
     forwarded_reader: ForwardedReader = _read_forwarded_selection,
     release_forwarder: ReleaseForwarder = _forward_release,
 ) -> int:
-    off_host = (
-        (not argv or argv[0] != "project-of")
-        and socket.gethostname().split(".", 1)[0] != "natedev"
-        and "FEATURE_LOG_VAULT" not in os.environ
-    )
+    off_host = _off_host(argv)
     if off_host and (not argv or argv[0] not in {"changelog", "release"}):
         return ssh_runner(_ssh_command(argv))
     try:
@@ -2433,7 +2556,9 @@ def main(
         if command == "add":
             review = cast(str | None, arguments.review)
             if review is not None:
-                return _run_review_land("add", review)
+                return _run_review_land("add", review, cast(bool, arguments.if_proposed))
+            if cast(bool, arguments.if_proposed):
+                raise FeatureLogError("--if-proposed requires --review")
             _require_new_note_arguments(arguments)
             return _run_add(arguments)
         if command == "supersede":
@@ -2442,13 +2567,18 @@ def main(
             if review is not None:
                 if isinstance(policy, ExtendReplacementSet):
                     raise FeatureLogError("--split cannot be combined with --review")
-                return _run_review_land("supersede", review)
+                return _run_review_land("supersede", review, cast(bool, arguments.if_proposed))
+            if cast(bool, arguments.if_proposed):
+                raise FeatureLogError("--if-proposed requires --review")
             _require_new_note_arguments(arguments)
             if cast(list[str] | None, arguments.old) is None:
                 raise FeatureLogError("the following arguments are required: --old")
             return _run_supersede(arguments, policy)
         if command == "propose":
             return _run_propose(arguments)
+        if command == "land":
+            return _run_review_land("recorded", cast(str, arguments.review), cast(bool, arguments.if_proposed),
+                                    check_only=cast(bool, arguments.check_only))
         if command == "drop":
             return _run_drop(arguments)
         if command == "amend":
@@ -2463,7 +2593,7 @@ def main(
             return _run_check()
         raise FeatureLogError(f"unknown command {command}")
     except FeatureLogError as error:
-        print(f"feature_log: {error}", file=sys.stderr)
+        print(error.diagnostic, file=sys.stderr)
         return 2
 
 

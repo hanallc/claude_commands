@@ -1,25 +1,27 @@
-"""Read agent-note frontmatter without account, quota or updater dependencies."""
+"""Read agent notes with the shared notes-folder configuration."""
 
 from __future__ import annotations
 
 import re
 import os
-import sys
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Protocol
 
-# Package and sibling imports share the mapping and its relocation setting.
-if __name__ == "note_file":
-    _ = sys.modules.setdefault("scripts.whoami.note_file", sys.modules[__name__])
-elif __name__ == "scripts.whoami.note_file":
-    _ = sys.modules.setdefault("note_file", sys.modules[__name__])
+from scripts.lib import conf
+from scripts.lib.conf import ConfigurationStamp, UnstampedConfiguration
 
 AGENTS_DIR = Path.home() / "rust" / "hanadocs" / "agents"
 _INITIAL_AGENTS_DIR = AGENTS_DIR
 FIELD = re.compile(r"^([A-Za-z_][\w-]*):[ \t]*(.*?)[ \t]*$")
 ACCOUNT_STEM = re.compile(r"(claude|codex) ?([1-9][0-9]*)")
+
+
+def observation_max_age() -> timedelta:
+    """Read the maximum age for observations in shared notes."""
+    return timedelta(hours=conf.read("accounts").whole("note_observation_max_age_hours"))
 
 
 @dataclass(frozen=True)
@@ -52,10 +54,23 @@ def note_name(label: str) -> str:
     return f"{parsed.tool}{parsed.number}.md"
 
 
+def _configured_notes_dir() -> Path:
+    source = conf.path("accounts")
+    return _notes_dir_at(source, conf.file_stamp(source)).expanduser()
+
+
+# Cache the configured path before expanding the home. The stamp detects edits.
+@lru_cache(maxsize=1)
+def _notes_dir_at(_source: Path, _stamp: ConfigurationStamp | UnstampedConfiguration) -> Path:
+    return Path(conf.read("accounts").text("notes_directory"))
+
+
 def notes_dir() -> Path:
     if "AGENT_NOTES_DIR" in os.environ:
         return Path(os.environ["AGENT_NOTES_DIR"])
-    return AGENTS_DIR if AGENTS_DIR != _INITIAL_AGENTS_DIR else Path.home() / "rust" / "hanadocs" / "agents"
+    if AGENTS_DIR != _INITIAL_AGENTS_DIR:
+        return AGENTS_DIR
+    return _configured_notes_dir()
 
 
 def note_path(label: str) -> Path:
@@ -109,6 +124,20 @@ def reset_time(value: str | None) -> KnownReset | NoResetKnown | InvalidReset:
         return InvalidReset(value)
     return KnownReset(parsed if parsed.tzinfo is not None else parsed.astimezone())
 
+
+
+def ahead(resets: str | None, *, now: datetime) -> bool:
+    """Whether a note's reset is still to come."""
+    reset = reset_time(resets)
+    return isinstance(reset, KnownReset) and reset.value > now
+
+
+def remaining(note: FieldReader) -> float | None:
+    """The note's weekly remaining usage in percent, or None when it is absent or not a number."""
+    try:
+        return float(note.get("weekly_remaining_usage") or "")
+    except ValueError:
+        return None
 
 @dataclass
 class Note:

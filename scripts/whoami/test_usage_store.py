@@ -17,12 +17,11 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest.mock import patch
 
-import usage_store
-import agent_accounts
-from agent_accounts import NoWeeklyReadSkip, Quota, Report, StaleTokenSkip, UsageReadOutcome
 
-# Hang guards allow for load 136 on natedev (2026-10-29).
-TEST_HANG_GUARD_SECS = 300
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.whoami import usage_store
+from scripts.whoami import agent_accounts
+from scripts.whoami.agent_accounts import NoWeeklyReadSkip, Quota, Report, StaleTokenSkip, UsageReadOutcome
 
 READ = datetime(2026, 10, 12, 14, 30, tzinfo=timezone.utc)
 RESETS = datetime(2026, 10, 15, 16, 0, tzinfo=timezone.utc)
@@ -56,6 +55,74 @@ class UsageStoreTests(unittest.TestCase):
         self.assertEqual(recent.reports[0].five_hour, reports[0].five_hour)
         self.assertEqual(recent.reports[1].problem, "identity unavailable")
         self.assertEqual(usage_store.timer_file().stat().st_mode & 0o777, 0o600)
+
+    def test_claude_credit_reading_survives_timer_reuse_and_a_failed_read(self) -> None:
+        credits = agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED,
+                                                  balance_usd=42.5, spent_usd=10.0, limit_usd=80.0,
+                                                  credits_can_pay=agent_accounts.ClaudeCreditsCanPay.NO)
+        report = Report("Claude", email="fixture@example.invalid", claude_credits=credits)
+        usage_store.save([report], READ)
+        usage_store.save_timer_usage("selection", [report], READ)
+        recent = usage_store.recent_timer_usage("selection", READ + timedelta(minutes=1))
+        assert isinstance(recent, usage_store.RecentTimerUsage)
+        self.assertEqual(recent.reports[0].claude_credits, credits)
+        self.assertIsNone(recent.reports[0].credit_balance)
+        usage_store.save([Report("Claude", email=report.email)], READ + timedelta(minutes=1))
+        stored, = usage_store.load().values()
+        assert "claude_credits" in stored
+        self.assertEqual(stored["claude_credits"]["at"], READ.isoformat())
+        self.assertEqual(usage_store.stored_claude_credit_usage(stored["claude_credits"]), credits)
+        self.assertNotIn("credits", stored)
+
+    def test_claude_fable_reset_count_survives_timer_reuse_and_a_failed_read(self) -> None:
+        login = "fixture@example.invalid"
+        credits = agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.UNKNOWN)
+        for minutes, count in enumerate((3, 0, None)):
+            with self.subTest(count=count):
+                at = READ + timedelta(minutes=2 * minutes)
+                report = Report("Claude", email=login, claude_credits=credits, limit_reset_count=count)
+                usage_store.save([report], at)
+                usage_store.save_timer_usage("selection", [report], at)
+                recent = usage_store.recent_timer_usage("selection", at + timedelta(minutes=1))
+                assert isinstance(recent, usage_store.RecentTimerUsage)
+                self.assertEqual(recent.reports[0].limit_reset_count, count)
+                usage_store.save([Report("Claude", email=login)], at + timedelta(minutes=1))
+                self.assertEqual(usage_store.load()[login].get("fable_reset_count"), count)
+
+    def test_old_claude_credit_readings_have_unknown_payment_state(self) -> None:
+        login = "fixture@example.invalid"
+        file = usage_store.store_file()
+        file.parent.mkdir(parents=True, exist_ok=True)
+        _ = file.write_text(json.dumps({
+            login: {"claude_credits": {"provider_use": "enabled", "at": READ.isoformat(), "spent_usd": 3.25}},
+        }))
+        stored = usage_store.load()[login]
+        self.assertIsNone(stored.get("fable_reset_count"))
+        assert "claude_credits" in stored
+        self.assertEqual(usage_store.stored_claude_credit_usage(stored["claude_credits"]),
+                         agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED, spent_usd=3.25))
+
+    def test_login_end_round_trips_through_the_store_and_timer_and_clears_when_unknown(self) -> None:
+        end = agent_accounts.LoginEndKnown(RESETS.astimezone(timezone(timedelta(hours=2))))
+        for tool in ("Claude", "Codex"):
+            for known in (True, False):
+                with self.subTest(tool=tool, known=known):
+                    report = Report(tool, email="timer@example.invalid", quotas=[Quota("Weekly", 20, RESETS)],
+                                    login_ends_at=end if known else agent_accounts.LoginEndUnknown())
+                    usage_store.save([report], READ)
+                    usage_store.save_timer_usage("selection", [report], READ)
+                    usage = usage_store.load()[usage_store.key(tool, report.email or "")]
+                    self.assertEqual(usage.get("login_ends_at"), RESETS.isoformat() if known and tool == "Claude" else None)
+                    recent = usage_store.recent_timer_usage("selection", READ + timedelta(minutes=1))
+                    assert isinstance(recent, usage_store.RecentTimerUsage)
+                    self.assertEqual(recent.reports[0].login_ends_at, agent_accounts.LoginEndKnown(RESETS)
+                                     if known and tool == "Claude" else agent_accounts.LoginEndUnknown())
+
+    def test_login_end_survives_a_stale_access_token_read(self) -> None:
+        report = Report("Claude", email="timer@example.invalid", login_ends_at=agent_accounts.LoginEndKnown(RESETS),
+                        weekly_read_skip=StaleTokenSkip(), usage_read_outcome=UsageReadOutcome.STALE_TOKEN)
+        usage_store.save([report], READ)
+        self.assertEqual(usage_store.load()["timer@example.invalid"].get("login_ends_at"), RESETS.isoformat())
 
     def test_timer_cache_rejects_expiry_clock_reversal_selection_change_and_damage(self) -> None:
         usage_store.save_timer_usage("selection", [], READ)
@@ -326,6 +393,35 @@ class UsageStoreTests(unittest.TestCase):
         self.assertEqual(usage_store.store_file().read_bytes(), before)
         self.assertEqual(stored["main@example.invalid"].get("attempted_at"), READ.isoformat())
         self.assertEqual(stored["main@example.invalid"].get("attempt_outcome"), UsageReadOutcome.RATE_LIMITED_429)
+
+    def test_scoped_read_cadence_preserves_rate_limit_backoff_and_restores_default(self) -> None:
+        login = "main@example.invalid"
+        with usage_store.read_cadence(45):
+            claim = usage_store.claim_read(login, READ)
+            assert isinstance(claim, agent_accounts.UsageReadClaim)
+            usage_store.finish_read(login, claim, Report("Claude", email=login,
+                usage_read_outcome=UsageReadOutcome.RATE_LIMITED_429))
+            self.assertIsInstance(usage_store.claim_read(login, READ + timedelta(seconds=60)),
+                                  agent_accounts.UsageReadHeld)
+            self.assertIsInstance(usage_store.claim_read(login, READ + timedelta(seconds=599)),
+                                  agent_accounts.UsageReadHeld)
+            self.assertIsInstance(usage_store.claim_read(login, READ + timedelta(seconds=600)),
+                                  agent_accounts.UsageReadClaim)
+        self.assertIsInstance(usage_store.claim_read(login, READ + timedelta(seconds=660)),
+                              agent_accounts.UsageReadHeld)
+        self.assertIsInstance(usage_store.claim_read(login, READ + timedelta(seconds=690)),
+                              agent_accounts.UsageReadClaim)
+
+    def test_unavailable_credentials_create_no_failure_or_directory_mapping(self) -> None:
+        report = Report("Claude", email="desktop@example.invalid",
+            source=agent_accounts.ClaudeDirectorySource(self.home / ".claude2"),
+            usage_read_outcome=UsageReadOutcome.CREDENTIALS_UNAVAILABLE)
+        stored = usage_store.UsageReadings()
+        self.assertFalse(usage_store.merge(stored, [report], READ))
+        self.assertEqual(stored, {})
+        self.assertEqual(stored.directory_logins, {})
+        usage_store.save([report], READ)
+        self.assertFalse(usage_store.store_file().exists())
 
     def test_a_late_save_of_a_good_read_keeps_a_newer_failed_attempt(self) -> None:
         login = "main@example.invalid"

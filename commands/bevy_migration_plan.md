@@ -1,5 +1,5 @@
 ---
-description: Generate project-specific Bevy migration plan by analyzing the current codebase against official migration guides
+description: Plan a Bevy version migration.
 ---
 
 # Bevy Migration Plan Generator
@@ -58,10 +58,12 @@ CODEBASE = [second argument or $PWD] (e.g., "~/rust/my_game" or current director
 BEVY_REPO_DIR = ${HOME}/rust/bevy-${VERSION} (global, reusable across projects)
 GUIDES_DIR = [resolved at clone time — captured from the final stdout line of bevy_migration_ensure_repo.sh in CloneRepository. The migration-guides directory moved from release-content/ (<= 0.18) to _release-content/ (0.19+), so do NOT hardcode it.]
 MIGRATION_PLAN = ${CODEBASE}/.claude/bevy_migration/bevy-${VERSION}-migration-plan.md
-PRODUCTION_DOC = [the one `*-production.md` under ${CODEBASE}/docs (`find "${CODEBASE}/docs" -name '*-production.md'`); none means the project is not in a production, and more than one means ask the user which]
+SHOWRUNNER_NAME = [the showrunner parent row's `name`; no showrunner parent means no production]
+PRODUCTION_DOC = [that showrunner row's `doc.path`]
+PLAYBOOK = ${CODEBASE}/docs/bevy_migration/playbook.md (earlier upgrades' lessons; may not exist)
 ```
 
-**Production and watch:** "a project in a production" below means PRODUCTION_DOC exists. The `/showrunner:bevy_upgrade` watch is open for it when `python3 ~/.claude/scripts/bevy_upgrade/bevy_upgrade.py --production "${PRODUCTION_DOC}" status` prints its record; `no Bevy upgrade is tracked` means no watch is open. The printed record holds the watch's current dependency table.
+**Production and watch:** A unit belongs to a production when its staff row has a showrunner parent. The `/showrunner:bevy_upgrade` watch is open for it when `~/.claude/scripts/lib/py ~/.claude/scripts/bevy_upgrade/bevy_upgrade.py --production "${SHOWRUNNER_NAME}" status` prints its record; `no Bevy upgrade is tracked` means no watch is open. The printed record holds the watch's current dependency table.
 
 **Path Expansion Note:**
 - When constructing bash commands, ensure tildes are expanded to actual paths
@@ -268,13 +270,15 @@ The output file will be `/tmp/claude/bevy_migration_deps_$(basename "${CODEBASE}
 
 <Pass1_ApplicabilityFilter>
 
-**Launch 10 parallel subagents for quick applicability filtering:**
+**Assign the applicability checks.**
 
-Use the Agent tool to launch 10 general-purpose subagents **in a single message** (parallel execution).
+When enrolled, assign read-only workers through `/showrunner:worker` within the worker limit.
+Keep orders and replies in the existing run directory. Send script work that writes to a unit.
+Before enrollment, launch the ten general-purpose helpers in one `Agent` message.
 
-**For each subagent (1-10):**
+**For each tranche (1–10):**
 
-Create an Agent tool call with description: `"Pass 1: Subagent ${N}"`
+Name the assignment `bevy-pass1-${N}`.
 
 **Agent prompt:**
 
@@ -373,7 +377,8 @@ If APPLICABLE_GUIDES_DATA is empty (no applicable guides found):
 
 APPLICABLE_GUIDES_DATA holds each guide's `guide_path`, `matched_patterns` and `total_occurrences` from Pass 1. Set PASS2_AGENT_COUNT to min(10, the number of applicable guides). Distribute every guide exactly once across balanced batches; each agent handles several guides when there are more than 10.
 
-Launch PASS2_AGENT_COUNT Agent tool calls in one message, with description `"Deep Analysis: Batch ${N} of ${PASS2_AGENT_COUNT}"`.
+Assign the batches through the Pass 1 route. Name each assignment `bevy-pass2-${N}`.
+Send any plan or code writes to a unit when enrolled.
 
 **Agent prompt (include the batch's complete guide objects):**
 
@@ -507,6 +512,10 @@ For each section, verify it contains a parseable "**Requirement Level:**" field 
    rm -f "/tmp/claude/bevy_migration_deps_$(basename "${CODEBASE}").md"
    ```
 
+2a. **Read the playbook:**
+
+   If PLAYBOOK exists, Read it and store each item, in order and in its words, as PLAYBOOK_STEPS. With no PLAYBOOK, change nothing.
+
 3. **Sort sections by requirement level and identify anomalies:**
    - REQUIRED guides first, then HIGH, then MEDIUM, then LOW
    - For each section, parse the occurrence counts from the header:
@@ -598,6 +607,16 @@ During the two-pass analysis, [N] guide(s) showed significant variance (>20%) be
 ---
 
 [Insert DEPENDENCY_OUTPUT content here]
+
+---
+
+[If PLAYBOOK_STEPS exist, insert this section; otherwise omit it:]
+
+## Playbook Steps
+
+Required steps from ${PLAYBOOK}.
+
+[One numbered step per PLAYBOOK_STEPS item]
 
 ---
 

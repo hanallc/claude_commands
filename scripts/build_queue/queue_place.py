@@ -1,0 +1,895 @@
+#!/usr/bin/env python3
+"""Choose admission from command arguments and manage the program scope."""
+from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
+
+import argparse
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, redirect_stdout
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from enum import Enum, auto
+import os
+from pathlib import Path
+import signal
+import shlex
+import subprocess
+import sys
+import threading
+import time
+from typing import BinaryIO, TypedDict, Unpack
+
+from scripts.lib import build_folders, atomic_file, cancellation, conf
+from scripts.lib.descendants import reap_exited_children
+from scripts.buildlog import store
+from scripts.build_queue import admission_records, placement
+from scripts.build_queue import program_start as startup
+from scripts.build_queue import step_estimator
+from scripts.lint import memory_admit
+from scripts.build_queue import admission_client, admission_protocol as wire
+import uuid
+
+
+DETACHED_SLICE_ENV = "DETACHED_RUN_SLICE"
+
+
+@dataclass(frozen=True)
+class ConfiguredFirstPeak:
+    pass
+
+
+CONFIGURED_FIRST_PEAK = ConfiguredFirstPeak()
+
+
+@dataclass(frozen=True)
+class ClaudeProgramRow:
+    """The row shows the ~/.claude repository and keeps the verify call of its shell."""
+
+
+@dataclass(frozen=True)
+class RepositoryProgramRow:
+    """The row shows this repository and holds no verify place."""
+    repository: str
+
+
+CLAUDE_PROGRAM_ROW = ClaudeProgramRow()
+_SCOPE_TRACE_SAMPLING = wire.ScopeTraceSampling()
+_NO_CARGO_FOLDER = placement.NoCargoFolder()
+
+
+class ProgramPurpose(Enum):
+    BATCH = auto()
+    PROBE = auto()
+    EDITOR_SERVER = auto()
+    RUNNER = auto()
+
+
+def program_purpose(argv: Sequence[str], *, batch: bool = False) -> ProgramPurpose:
+    """Classify the complete command before admission or scope startup."""
+    if not argv:
+        raise QueuePlaceRefused("the program command is empty")
+    if Path(argv[0]).name != "rust-analyzer":
+        return ProgramPurpose.BATCH
+    probes = conf.read("build_admission").words("program_probe_arguments.rust-analyzer")
+    if len(argv) == 2 and argv[1] in probes:
+        return ProgramPurpose.PROBE
+    if not batch and len(argv) == 1:
+        return ProgramPurpose.EDITOR_SERVER
+    return ProgramPurpose.BATCH
+
+
+@dataclass(frozen=True)
+class UnreservedProgram:
+    pass
+
+
+@dataclass(frozen=True)
+class UnmeasuredProbe:
+    pass
+
+
+class QueuePlaceRefused(Exception):
+    """The program cannot acquire or keep its queue place."""
+
+
+def no_hold_wait() -> None:
+    pass
+
+
+def in_builds_slice() -> bool:
+    if sys.platform != "linux":
+        return False
+    try:
+        return "/builds.slice/" in Path("/proc/self/cgroup").read_text()
+    except OSError:
+        return False
+
+
+def suite_scope_prefix() -> list[str]:
+    if os.environ.get("BUILDLOG_SCOPE") == "0":
+        print("Module scope skipped: BUILDLOG_SCOPE=0", flush=True)
+        return []
+    if not os.environ.get(DETACHED_SLICE_ENV) and in_builds_slice():
+        print("Module scope skipped: gate already runs in builds.slice", flush=True)
+        return []
+    return probe_scope_prefix()
+
+
+def probe_scope_prefix() -> list[str]:
+    """Check whether the user manager can start a separate program scope."""
+    if sys.platform != "linux":
+        return []
+    slice_name = os.environ.get(DETACHED_SLICE_ENV) or "builds.slice"
+    prefix = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+              "--expand-environment=no", f"--slice={slice_name}", "--"]
+    try:
+        probe = subprocess.run([*prefix, "true"], stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"Module scope skipped: probe failed ({error})", flush=True)
+        return []
+    if probe.returncode:
+        print(f"Module scope skipped: probe failed (exit {probe.returncode})", flush=True)
+        return []
+    print(f"Module scope: {slice_name}", flush=True)
+    return prefix
+
+
+def wait_reasons(result: admission_records.AdmissionWaitSnapshot) -> tuple[str, ...]:
+    return admission_client.wait_reasons(result)
+
+
+class PopenArguments(TypedDict, total=False):
+    cwd: str | Path
+    env: Mapping[str, str]
+    stdin: int | BinaryIO
+    stdout: int | BinaryIO
+    stderr: int | BinaryIO
+    bufsize: int
+    close_fds: bool
+    pass_fds: Sequence[int]
+    start_new_session: bool
+    preexec_fn: Callable[[], None]
+
+
+@dataclass(frozen=True)
+class ProgramNotStarted:
+    pass
+
+
+@dataclass
+class NoDescendantAdoption:
+    pass
+
+
+@dataclass
+class ProgramTree:
+    group: int
+    adopter: wire.Owner | NoDescendantAdoption = field(default_factory=NoDescendantAdoption)
+    observed: dict[int, str] = field(default_factory=dict[int, str])
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def live_members(self, scope_members: set[int]) -> dict[int, str]:
+        """Retain observed descendants after a session change or reparenting."""
+        with self.lock:
+            processes = memory_admit.process_table(Path("/proc"))
+            roots = dict(self.observed)
+            if isinstance(self.adopter, wire.Owner):
+                roots[self.adopter.pid] = self.adopter.start_time
+            members = memory_admit.process_tree(roots, processes)
+            members.update(scope_members)
+            for pid in processes:
+                try:
+                    if os.getpgid(pid) == self.group:
+                        members.add(pid)
+                except ProcessLookupError:
+                    continue
+            if isinstance(self.adopter, wire.Owner):
+                members.discard(self.adopter.pid)
+            live = {pid: processes[pid].start for pid in members if pid in processes}
+            self.observed = live
+            return live
+
+
+@dataclass
+class ScopedProgram:
+    """The published scope contains every program descendant."""
+
+
+@dataclass
+class StartedProgram:
+    process: subprocess.Popen[bytes]
+    stopped: threading.Event
+    sampler: threading.Thread | UnmeasuredProbe
+    tracking: ScopedProgram | ProgramTree
+    record: Path
+
+
+def program_starts() -> Path:
+    return store.root() / "program-starts"
+
+
+@contextmanager
+def queue_place_folder() -> Generator[Path]:
+    """Allocate and remove the folder without installing a signal handler."""
+    with ExitStack() as cleanup:
+        with cancellation.defer_cleanup_signals():
+            path = cleanup.enter_context(build_folders.tool_folder("queue-place"))
+        yield path
+
+
+def cleanup_queue_place_folders() -> None:
+    """Remove this account's temporary folders after their exact holders end."""
+    prefix = build_folders.FOLDER_PREFIXES["queue-place"]
+    for path in build_folders.inherited_temporary_parent().glob(prefix + "*"):
+        fields = path.name[len(prefix):].split("-", 2)
+        if len(fields) != 3 or not fields[0].isdigit() or not fields[1].isdigit():
+            continue
+        if admission_records.process_start_time(int(fields[0])) == fields[1]:
+            continue
+        try:
+            if not path.is_symlink() and path.is_dir() and path.stat().st_uid == os.getuid():
+                _ = build_folders.remove_build_folder(path)
+        except FileNotFoundError:
+            pass
+
+
+def cleanup_program_starts(configuration: admission_records.MemoryConfig | wire.RunnerExecutionTiming) -> None:
+    """Stop recorded programs whose exact holders have ended."""
+    directory = program_starts()
+    if not directory.exists():
+        return
+    for path in directory.iterdir():
+        target = atomic_file.temporary_target(path.name)
+        if target is not None:
+            atomic_file.remove_dead_temporary_files(directory / target)
+    for path in directory.glob("*.json"):
+        try:
+            record = wire.parse_record(path.read_text(), startup.ProgramStart)
+        except FileNotFoundError:
+            continue
+        if admission_records.process_start_time(record.holder.pid) == record.holder.start_time:
+            continue
+        deadline = time.monotonic() + configuration.program_stop_seconds
+        if record.scope:
+            stop_scope(Path(record.scope), deadline, configuration.program_sample_seconds)
+        else:
+            start = admission_records.process_start_time(record.program.pid)
+            if start is None or start == record.program.start_time:
+                tree = ProgramTree(record.program.pid)
+                tree.observed[record.program.pid] = record.program.start_time
+                while members := tree.live_members(set()):
+                    number = signal.SIGKILL if time.monotonic() >= deadline else signal.SIGTERM
+                    for pid, identity in members.items():
+                        try:
+                            if admission_records.process_start_time(pid) == identity:
+                                os.kill(pid, number)
+                        except ProcessLookupError:
+                            pass
+                    time.sleep(configuration.program_sample_seconds)
+        path.unlink(missing_ok=True)
+
+
+def stop_scope(scope: Path, deadline: float, sample_seconds: float) -> None:
+    """Stop scope members until the scope is empty."""
+    while members := memory_admit.scope_members(scope):
+        number = signal.SIGKILL if time.monotonic() >= deadline else signal.SIGTERM
+        killed_scope = False
+        if number == signal.SIGKILL:
+            try:
+                _ = (scope / "cgroup.kill").write_text("1\n")
+                killed_scope = True
+            except FileNotFoundError:
+                pass
+        if not killed_scope:
+            for pid in members:
+                try:
+                    os.kill(pid, number)
+                except ProcessLookupError:
+                    pass
+        time.sleep(min(sample_seconds, max(0, deadline - time.monotonic()))
+                   if number == signal.SIGTERM else sample_seconds)
+
+
+def program_members(tree: ProgramTree, sidecar: Path) -> dict[int, str]:
+    """Find observed tree members and scope members, including nested scopes."""
+    members: set[int] = set()
+    try:
+        scope = sidecar.read_text().strip()
+        if scope:
+            members = memory_admit.scope_members(Path(scope))
+    except FileNotFoundError:
+        pass
+    return tree.live_members(members)
+
+
+@dataclass
+class QueuePlace:
+    path: Path
+    sidecar: Path
+    peak_bytes: int = 0
+    wave_at: float = 0.0
+    status: int = 1
+    program: ProgramNotStarted | StartedProgram = field(default_factory=ProgramNotStarted, init=False)
+    on_started: Callable[[], None] = no_hold_wait
+    configuration: admission_records.MemoryConfig | wire.RunnerExecutionTiming = field(kw_only=True, repr=False)
+    purpose: ProgramPurpose = field(default=ProgramPurpose.BATCH, kw_only=True)
+    arguments: tuple[str, ...] = field(default=(), kw_only=True)
+    reservation: HeldReservation | UnreservedProgram = field(default_factory=UnreservedProgram, kw_only=True)
+    _samples: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+
+    def publish_sample(self, suffix: str, value: str) -> None:
+        path = self.path.with_suffix(suffix)
+        atomic_file.atomic_sample(path, value)
+        if self.purpose == ProgramPurpose.RUNNER:
+            path.chmod(0o644)
+
+    def observe(self, peak_bytes: int, current_bytes: int) -> None:
+        """Publish the existing peak and near-peak evidence in bytes."""
+        with self._samples:
+            now = datetime.now(UTC).timestamp()
+            if peak_bytes > self.peak_bytes:
+                self.publish_sample(".max", f"{peak_bytes}\n")
+                self.peak_bytes = peak_bytes
+                self.publish_sample(".wave", f"{peak_bytes} {int(now)}\n")
+                self.wave_at = now
+            elif self.peak_bytes and current_bytes >= self.peak_bytes / 2 and now - self.wave_at >= self.configuration.peak_wave_seconds:
+                self.publish_sample(".wave", f"{self.peak_bytes} {int(now)}\n")
+                self.wave_at = now
+
+    def child_environment(self, environment: Mapping[str, str]) -> dict[str, str]:
+        """Mark children that run under this reservation."""
+        child = dict(environment)
+        if isinstance(self.reservation, HeldReservation):
+            grant = self.reservation.grant
+            directory = Path(grant.max_path).parent.resolve()
+            socket_path = wire.admission_socket_path().resolve()
+            cpu_pool = admission_client.cpu_pool_path().resolve()
+            child[admission_client.RESERVED_STEP_ENV] = (
+                f"{grant.reservation}\t{os.getpid()}\t{directory}\t{socket_path}\t{cpu_pool}")
+        return child
+
+    def popen(self, argv: Sequence[str], **popen_arguments: Unpack[PopenArguments]) -> subprocess.Popen[bytes]:
+        if sys.platform != "linux":
+            raise QueuePlaceRefused("a queued program requires Linux")
+        if isinstance(self.program, StartedProgram):
+            raise QueuePlaceRefused("a queue place can start only one program")
+        if self.arguments and tuple(argv) != self.arguments:
+            raise QueuePlaceRefused("the program arguments changed after the purpose decision")
+        if not popen_arguments.get("start_new_session", True):
+            raise QueuePlaceRefused("a queued program must start in its own process group")
+        popen_arguments["start_new_session"] = True
+        if isinstance(self.reservation, HeldReservation):
+            environment = popen_arguments.get("env")
+            popen_arguments["env"] = self.child_environment(os.environ if environment is None else environment)
+        prefix: list[str] = []
+        if self.purpose not in (ProgramPurpose.PROBE, ProgramPurpose.RUNNER) and os.environ.get("BUILDLOG_SCOPE") != "0":
+            with redirect_stdout(sys.stderr):
+                prefix = probe_scope_prefix()
+            if not prefix:
+                raise QueuePlaceRefused(
+                    "the queued program requires a memory scope; set BUILDLOG_SCOPE=0 only for tests")
+        holder_pid = os.getpid()
+        holder_start = admission_records.process_start_time(holder_pid)
+        if holder_start is None:
+            raise QueuePlaceRefused("the queue place holder has no live process identity")
+        cleanup_program_starts(self.configuration)
+        directory = program_starts()
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        record = directory / (uuid.uuid4().hex + ".json")
+        wrapper = [sys.executable, str(Path(__file__).with_name("program_start.py").resolve())]
+        reservation = (startup.ScopeReservation.HELD if isinstance(self.reservation, HeldReservation)
+                       else startup.ScopeReservation.UNRESERVED)
+        command = ([*prefix, *wrapper, "--scope-start", *reservation.arguments(), str(self.sidecar), str(holder_pid),
+                    holder_start, str(record), *argv]
+                   if prefix else [*wrapper, "--program-start", str(record), str(holder_pid), holder_start, *argv])
+        with cancellation.defer_cleanup_signals():
+            process = subprocess.Popen(command, **popen_arguments)
+            stopped = threading.Event()
+            tracking: ScopedProgram | ProgramTree = ScopedProgram()
+            if not prefix:
+                tracking = ProgramTree(process.pid)
+                if self.purpose == ProgramPurpose.RUNNER:
+                    tracking.adopter = wire.Owner(holder_pid, holder_start)
+                start = admission_records.process_start_time(process.pid)
+                if start is not None:
+                    tracking.observed[process.pid] = start
+            sampler = (UnmeasuredProbe() if self.purpose == ProgramPurpose.PROBE else
+                       threading.Thread(target=self._sample, args=(tracking, stopped), daemon=True))
+            self.program = StartedProgram(process, stopped, sampler, tracking, record)
+            if isinstance(sampler, threading.Thread):
+                cancellation.start_masked_thread(sampler)
+            while not record.exists():
+                if process.poll() is not None and not record.exists():
+                    raise QueuePlaceRefused("the program exited before it published its ownership")
+                time.sleep(self.configuration.program_sample_seconds)
+            self.on_started()
+        return process
+
+    def _sample(self, tracking: ScopedProgram | ProgramTree, stopped: threading.Event) -> None:
+        while True:
+            try:
+                scope = self.sidecar.read_text().strip()
+                if scope:
+                    reading = memory_admit.slice_working_set(Path(scope))
+                    if isinstance(reading.anonymous, admission_records.AnonymousRunUse):
+                        self.observe(reading.anonymous.bytes, reading.anonymous.bytes)
+                elif isinstance(tracking, ProgramTree):
+                    members = program_members(tracking, self.sidecar)
+                    proc = Path(os.environ.get("BUILDLOG_PROC", "/proc"))
+                    matching = set(members)
+                    if proc != Path("/proc"):
+                        processes = memory_admit.process_table(proc)
+                        matching = {pid for pid, start in members.items()
+                                    if pid in processes and processes[pid].start == start}
+                    reading = memory_admit.process_memory(matching, proc)
+                    if self.purpose == ProgramPurpose.RUNNER:
+                        if isinstance(reading.anonymous, admission_records.AnonymousRunUse):
+                            self.observe(reading.anonymous.bytes, reading.anonymous.bytes)
+                    else:
+                        self.observe(reading.bytes, reading.bytes)
+            except (OSError, ValueError, StopIteration):
+                pass  # A process or scope can disappear between sampling reads.
+            if stopped.wait(self.configuration.program_sample_seconds):
+                return
+
+    def finish(self, *, failed: bool = False) -> None:
+        if not isinstance(self.program, StartedProgram):
+            return
+        program = self.program
+        process = program.process
+
+        def poll_program() -> int | None:
+            status = process.poll()
+            if status is not None and self.purpose == ProgramPurpose.RUNNER:
+                # Cargo's Popen has its status. The CI front owns the adopted children.
+                reap_exited_children()
+            return status
+
+        try:
+            completed = poll_program()
+            config = self.configuration
+            deadline = time.monotonic() + config.program_stop_seconds
+            if isinstance(program.tracking, ScopedProgram):
+                stop_scope(Path(self.sidecar.read_text().strip()), deadline, config.program_sample_seconds)
+            else:
+                members = program_members(program.tracking, self.sidecar)
+                while members:
+                    number = signal.SIGKILL if time.monotonic() >= deadline else signal.SIGTERM
+                    for pid, start in members.items():
+                        try:
+                            if admission_records.process_start_time(pid) == start:
+                                os.kill(pid, number)
+                        except ProcessLookupError:
+                            pass
+                    _ = poll_program()
+                    time.sleep(min(config.program_sample_seconds,
+                                   max(0, deadline - time.monotonic())) if number == signal.SIGTERM
+                               else config.program_sample_seconds)
+                    members = program_members(program.tracking, self.sidecar)
+            _ = process.wait()
+            if self.purpose == ProgramPurpose.RUNNER:
+                reap_exited_children()
+            if completed is not None and not failed:
+                self.status = completed
+            program.record.unlink(missing_ok=True)
+        finally:
+            program.stopped.set()
+            if isinstance(program.sampler, threading.Thread) and program.sampler.ident is not None:
+                program.sampler.join()
+
+
+@dataclass(frozen=True)
+class RefreshedRequest:
+    """A step or program request that the client rebuilds while it waits."""
+    refresh: Callable[[], wire.AdmitRequest]
+
+
+@dataclass(frozen=True)
+class RefreshedLaunch:
+    """A launch request: the service admits the start and keeps no reservation."""
+    refresh: Callable[[], wire.LaunchRequest]
+
+
+QueueRequest = RefreshedRequest | wire.ServiceEstimateRequest
+QueueReply = wire.Admitted | wire.LaunchAdmitted | wire.Refused | admission_client.LeftQueue
+
+
+def request_place(request: QueueRequest | RefreshedLaunch, output: admission_client.WaitOutput, *,
+                  before_check: Callable[[], None] = no_hold_wait) -> QueueReply:
+    """Send a queue request and wait for its answer.
+
+    This is the one place that requests a build queue place.
+    """
+    if isinstance(request, RefreshedRequest):
+        return admission_client.wait_for_admission(request.refresh, output, attempt=before_check)
+    if isinstance(request, RefreshedLaunch):
+        return admission_client.wait_for_launch(request.refresh, output)
+    return admission_client.service_admit(request, output)
+
+
+def local_context(local: wire.AdmitRequest) -> wire.LocalAdmissionContext:
+    """The local part of a placement request: what a local grant admits."""
+    return wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call, local.test_width,
+                                      local.fresh_test, local.token_back_at, trace_sampling=local.trace_sampling,
+                                      memory_kill_retry=local.memory_kill_retry)
+
+
+PlacementEnd = wire.LocalPlacementGranted | wire.Assignment | wire.DispatchStatus | admission_client.LeftQueue
+
+
+def refreshed_placement(request: wire.PlacementRequest, local: wire.LocalAdmissionContext) -> wire.PlacementRequest:
+    """The request with a new estimate for its local part. A program profile stays; a step profile comes from argv."""
+    profile = (request.profile if isinstance(request.profile, admission_records.ProgramProfile)
+               else admission_records.INFER_FROM_ARGV)
+    refreshed = admission_client.step_request(list(local.argv), local.cwd, wire.Owner(request.owner.pid, request.owner.start_time),
+                                              request.since, local.sidecar, request.episode, profile, run=request.run)
+    return replace(request, profile=refreshed.profile,
+                   local=replace(local_context(refreshed), trace_sampling=local.trace_sampling))
+
+
+def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str, *,
+                       team_hint: admission_client.TeamRunsHint | admission_client.NoTeamRunsHint
+                       = admission_client.NO_TEAM_RUNS_HINT) -> PlacementEnd:
+    """Send the placement request until the queue gives it a machine or ends its episode.
+
+    An expired estimate rebuilds the local part of the request with refreshed_placement. An answer that
+    gives no machine, and an error, cancel the episode with cancel_reason. A first-step wait names the
+    other waiting runs of its unit through team_hint.
+    """
+    output = admission_client.WaitOutput(team_hint=team_hint)
+    try:
+        with admission_client.placement_acquisition(), output.placement_wait():
+            while True:
+                answer = admission_client.acquire_placement(request)
+                if not isinstance(answer, wire.PlacementWait):
+                    break
+                output.placement_notices(answer, placement_events=False)
+                if isinstance(answer.wait, wire.Wait):
+                    output(answer.wait, since=answer.since)
+                    cause = answer.wait.reason
+                    if isinstance(cause, admission_records.HeadAdmissionStatus):
+                        cause = cause.cause
+                    if isinstance(request.local, wire.LocalAdmissionContext) and isinstance(cause, admission_records.EstimateExpired):
+                        request = refreshed_placement(request, request.local)
+                elif isinstance(answer.wait, wire.PlacementResourceWait):
+                    output.resource_wait(answer.wait)
+                time.sleep(admission_records.read_memory_config().waiting_pass_seconds)
+        if isinstance(answer, (wire.Assignment, wire.LocalPlacementGranted)):
+            output.placement_notices(answer, placement_events=False)
+            output.finished(left=isinstance(answer, wire.Assignment))
+            return answer
+    except admission_client.RunReplaced:
+        # The newer run holds this place now, so this run has no placement left to cancel.
+        raise
+    except BaseException:
+        _ = admission_client.cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, request.episode, request.owner,
+                                                                   cancel_reason))
+        raise
+    _ = admission_client.cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, request.episode, request.owner,
+                                                               cancel_reason))
+    return answer
+
+
+def release_place(reservation: str, status: int, timing: wire.CleanupTiming,
+                  ending: wire.ReleaseEnding = "result") -> wire.Ok | wire.Refused:
+    """End a reservation with its holder's status. This is the one place that releases."""
+    with cancellation.defer_cleanup_signals():
+        return admission_client.release(reservation, status, timing, ending)
+
+
+@dataclass
+class HeldReservation:
+    grant: wire.Admitted
+    status: int = 1
+
+
+@contextmanager
+def held_reservation(request: QueueRequest, *,
+                     before_check: Callable[[], None] = no_hold_wait) -> Generator[HeldReservation]:
+    """Wait for admission, then release the grant with the holder's status."""
+    # service_admit sets the service estimate timing on the output.
+    output = admission_client.WaitOutput()
+    reply = request_place(request, output, before_check=before_check)
+    if isinstance(reply, wire.Refused):
+        raise QueuePlaceRefused(reply.reason)
+    if not isinstance(reply, wire.Admitted):
+        raise QueuePlaceRefused("left the admission queue")
+    held = HeldReservation(reply)
+    try:
+        output.finished()
+        yield held
+    finally:
+        _ = release_place(reply.reservation, held.status, reply.cleanup_timing)
+
+
+@dataclass(frozen=True)
+class PlaceSetup:
+    """A queue place before its grant: its folder, its sidecar and the request for its reservation.
+
+    request is None for a program that takes no reservation.
+    """
+    folder: Path
+    sidecar: Path
+    configuration: admission_records.MemoryConfig
+    purpose: ProgramPurpose
+    arguments: tuple[str, ...]
+    request: Callable[[], wire.AdmitRequest] | None
+
+    @contextmanager
+    def place(self, grant: HeldReservation | UnreservedProgram) -> Generator[QueuePlace]:
+        """Start the program in the place of the grant, and stop what is left of it at the end."""
+        sample_path = (Path(grant.grant.max_path).with_suffix("") if isinstance(grant, HeldReservation)
+                       else self.folder / "program")
+        place = QueuePlace(sample_path, self.sidecar, configuration=self.configuration, purpose=self.purpose,
+                           arguments=self.arguments, reservation=grant)
+        failed = False
+        try:
+            yield place
+        except BaseException as error:
+            failed = True
+            place.status = (128 + signal.SIGINT if isinstance(error, KeyboardInterrupt) else
+                            error.code if isinstance(error, SystemExit) and isinstance(error.code, int) else 1)
+            raise
+        finally:
+            with cancellation.defer_cleanup_signals():
+                place.finish(failed=failed)
+                if isinstance(grant, HeldReservation):
+                    grant.status = place.status
+
+
+@contextmanager
+def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False,
+                sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK,
+                trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING,
+                row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW,
+                cargo_folder: placement.CargoFolder | placement.NoCargoFolder = _NO_CARGO_FOLDER,
+                ) -> Generator[PlaceSetup]:
+    """Use full commands for purpose selection; retain named batch reservations.
+
+    A complete Cargo command sizes from its step history, as each Cargo step does.
+    """
+    # A name requests a batch place. A complete command permits purpose selection.
+    try:
+        if isinstance(program, str):
+            arguments: tuple[str, ...] = ()
+            name, purpose = program, ProgramPurpose.BATCH
+        else:
+            arguments = tuple(program)
+            purpose = program_purpose(arguments, batch=batch)
+            name = Path(program[0]).name
+        config = step_estimator.memory_config()
+    except conf.Unusable as error:
+        raise QueuePlaceRefused(str(error)) from error
+    estimate: admission_records.HistoryPeakSizing | ConfiguredFirstPeak | admission_records.InferFromArgv = sizing
+    if purpose == ProgramPurpose.BATCH and arguments and name == "cargo" and isinstance(sizing, ConfiguredFirstPeak):
+        estimate = admission_records.INFER_FROM_ARGV
+    if purpose == ProgramPurpose.BATCH and isinstance(estimate, ConfiguredFirstPeak):
+        first = config.program_first_peaks.get(name)
+        if first is None:
+            raise QueuePlaceRefused(
+                f"{conf.path('build_admission')}: program_first_peak_gib.{name} is missing or invalid")
+        estimate = admission_records.HistoryPeakSizing(first, admission_records.FirstProgramPeak(first), 0.0)
+    cleanup_program_starts(config)
+    cleanup_queue_place_folders()
+    pid = os.getpid()
+    if admission_records.process_start_time(pid) is None:
+        raise QueuePlaceRefused("owner no longer exists")
+    with queue_place_folder() as temporary:
+        sidecar = temporary / "program.cgroup"
+        atomic_file.atomic_sample(sidecar, "")
+        request: Callable[[], wire.AdmitRequest] | None = None
+        if purpose == ProgramPurpose.BATCH:
+            assert not isinstance(estimate, ConfiguredFirstPeak)
+            shown = row.repository if isinstance(row, RepositoryProgramRow) else str(Path.home() / ".claude")
+            profile = (estimate if isinstance(estimate, admission_records.InferFromArgv) else
+                       admission_records.ProgramProfile(name, shown, str(repo.resolve()), estimate))
+            start = admission_records.process_start_time(pid)
+            if start is None:
+                raise QueuePlaceRefused("owner no longer exists")
+            owner, episode, since = wire.Owner(pid, start), uuid.uuid4().hex, time.time()
+
+            def refresh() -> wire.AdmitRequest:
+                request = admission_client.step_request(
+                    list(arguments) or [name], str(repo), owner, since, str(sidecar), episode, profile)
+                if isinstance(row, RepositoryProgramRow):
+                    request = replace(request, identity=replace(request.identity, verify=admission_records.NotVerifyCall()))
+                if isinstance(cargo_folder, placement.CargoFolder):
+                    # The request carries Cargo's resolved output path, including a path set by the environment.
+                    argv = (*request.argv[:2], "--target-dir", str(cargo_folder.path), *request.argv[2:])
+                    request = replace(request, argv=argv)
+                return replace(request, trace_sampling=trace_sampling)
+            request = refresh
+        yield PlaceSetup(temporary, sidecar, config, purpose, arguments, request)
+
+
+@contextmanager
+def queue_place(program: str | Sequence[str], repo: Path, *, batch: bool = False,
+                sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK,
+                before_check: Callable[[], None] = no_hold_wait,
+                trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING,
+                row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW,
+                cargo_folder: placement.CargoFolder | placement.NoCargoFolder = _NO_CARGO_FOLDER
+                ) -> Generator[QueuePlace]:
+    """Wait for the reservation of the program in the queue, and hold it while the program runs."""
+    # The reservation ends before its folder: the service can read the sidecar until release.
+    with (place_setup(program, repo, batch=batch, sizing=sizing, trace_sampling=trace_sampling, row=row,
+                      cargo_folder=cargo_folder) as setup,
+          ExitStack() as reservation):
+        grant: HeldReservation | UnreservedProgram = UnreservedProgram()
+        if setup.request is not None:
+            grant = reservation.enter_context(held_reservation(RefreshedRequest(setup.request), before_check=before_check))
+        with setup.place(grant) as place:
+            yield place
+
+
+class ShellArguments(argparse.Namespace):
+    command: str = ""
+    pid: int = 0
+    since: float = 0.0
+    sidecar: str = ""
+    shell_state: Path | None = None
+    wait_events: bool = False
+    argv: list[str] = []
+    reservation: str = ""
+    status: int = 0
+
+
+SHELL_ACTIONS = ("admit", "launch", "release")
+
+
+def shell_arguments(argv: list[str]) -> ShellArguments:
+    parser = argparse.ArgumentParser(prog="queue_place.py",
+                                     description="Wait for a shell step's queue place, or release it.")
+    actions = parser.add_subparsers(dest="command", required=True)
+    for name in ("admit", "launch"):
+        wait = actions.add_parser(name)
+        _ = wait.add_argument("--pid", type=int, default=os.getppid())
+        _ = wait.add_argument("--since", type=float, default=0.0)
+        _ = wait.add_argument("--sidecar", default="")
+        _ = wait.add_argument("--shell-state", type=Path)
+        _ = wait.add_argument("--wait-events", action="store_true")
+        _ = wait.add_argument("argv", nargs=argparse.REMAINDER)
+    release = actions.add_parser("release")
+    _ = release.add_argument("reservation")
+    _ = release.add_argument("status", type=int)
+    return parser.parse_args(argv, namespace=ShellArguments())
+
+
+def shell_wait(args: ShellArguments) -> int:
+    """Wait for a shell step's place and write the grant as shell assignments.
+
+    The step's shell releases the reservation later with the release action.
+    """
+    output = admission_client.WaitOutput(on_event=(lambda event: print(event, flush=True))
+                                         if args.wait_events else lambda _event: None)
+    launching = args.command == "launch"
+    outcome = "Refused"
+    replaced = ""
+    try:
+        owner_start = admission_records.process_start_time(args.pid)
+        if owner_start is None:
+            print("memory admission check failed (owner no longer exists); step refused", file=sys.stderr)
+            return 2
+        owner, episode = wire.Owner(args.pid, owner_start), uuid.uuid4().hex
+        since = args.since or admission_client.CLOCK.now()
+        run = admission_client.parse_run_identity(os.environ.get("BUILDLOG_RUN", ""))
+        step_argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+        unit = ""
+
+        def refresh() -> wire.AdmitRequest:
+            nonlocal unit
+            request = admission_client.step_request(step_argv, os.getcwd(), owner, since, args.sidecar, episode, run=run)
+            unit = request.identity.unit
+            return request
+
+        def refresh_launch() -> wire.LaunchRequest:
+            request = refresh()
+            return wire.LaunchRequest(episode, owner, since, request.identity, request.profile)
+
+        grant = request_place(RefreshedLaunch(refresh_launch) if launching else RefreshedRequest(refresh), output)
+        if isinstance(grant, admission_client.LeftQueue):
+            outcome = "LeftQueue"
+            output.finished(left=True)
+            if args.shell_state is not None:
+                _ = args.shell_state.write_text("BUILDLOG_MEM_OUTCOME=LeftQueue\nBUILDLOG_MEM_WAIT_S="
+                    + str(output.elapsed_seconds()) + "\n")
+            return 75
+        if isinstance(grant, wire.Refused):
+            output.deadline_reached = launching and grant.reason == admission_client.LAUNCH_WAIT_LIMIT_REASON
+            if (line := admission_client.replaced_line(grant.reason, unit)) is not None:
+                replaced = line
+                print(line, file=sys.stderr)
+            return 2
+        if args.shell_state is not None:
+            try:
+                admission_client.write_shell_grant(args.shell_state, grant, output.elapsed_seconds())
+            except BaseException:
+                if isinstance(grant, wire.Admitted):
+                    _ = release_place(grant.reservation, 1, grant.cleanup_timing)
+                raise
+        outcome = "Granted"
+        output.finished()
+        if not args.wait_events:
+            print(wire.encode_reply(grant), end="")
+        return 0
+    except wire.AdmissionUnavailable as error:
+        print(f"admission service unavailable: {error.reason}", file=sys.stderr)
+        return 2
+    except (ValueError, OSError) as error:
+        print(f"memory admission check failed ({str(error) or 'checker returned an error'}); step refused", file=sys.stderr)
+        return 2
+    finally:
+        if output.held:
+            output.on_event("done")
+        if args.shell_state is not None:
+            try:
+                with args.shell_state.open("a") as state:
+                    _ = state.write(f"BUILDLOG_MEM_WAIT_S={output.elapsed_seconds()}\n"
+                                    + f"BUILDLOG_MEM_OUTCOME={outcome}\n"
+                                    + f"BUILDLOG_MEM_REPLACED={shlex.quote(replaced)}\n")
+            except OSError:
+                pass
+
+
+WITHDRAW_USAGE = "usage: queue_place.py withdraw <run id>; the run id is pid:start, as the submit reply prints it"
+
+
+def withdraw(argv: list[str]) -> int:
+    """Remove one waiting run of the caller's unit from the line (List 590)."""
+    run = admission_client.parse_run_identity(argv[0]) if len(argv) == 1 else wire.NO_RUN
+    if isinstance(run, wire.NoRun):
+        print(WITHDRAW_USAGE, file=sys.stderr)
+        return 2
+    try:
+        unit = admission_client.step_identity("withdraw", os.getcwd()).unit
+        if not unit:
+            print("Refused: this folder belongs to no unit, so it has no runs to withdraw.", file=sys.stderr)
+            return 2
+        answer = admission_client.withdraw_run(run, unit)
+    except (wire.AdmissionUnavailable, OSError, ValueError) as error:
+        print(f"Refused: {error}.", file=sys.stderr)
+        return 2
+    if isinstance(answer, wire.Refused):
+        print(f"Refused: {answer.reason}.", file=sys.stderr)
+        return 2
+    print(f"Withdrawn: run {argv[0]} of {unit} left the line.")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run a program in its queue place, withdraw a waiting run, or serve a shell step's admit, launch or release."""
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["withdraw"]:
+        return withdraw(argv[1:])
+    # A run that loaded queue_place.py before this change still calls these actions.
+    if argv[:1] in (["--program-start"], ["--scope-start"]):
+        return startup.main(argv)
+    if argv[:1] and argv[0] in SHELL_ACTIONS:
+        args = shell_arguments(argv)
+        if args.command == "release":
+            reply = release_place(args.reservation, args.status, admission_client.saved_cleanup_timing())
+            if isinstance(reply, wire.Refused):
+                return 2
+            print(wire.encode_record(reply))
+            return 0
+        return shell_wait(args)
+    if argv[:1] == ["--"]:
+        argv = argv[1:]
+    try:
+        descriptor = os.environ.pop("CARGO_OUTPUT_LOCK_FD", "")
+        pass_fds = (int(descriptor),) if descriptor else ()
+        for fd in pass_fds:
+            os.set_inheritable(fd, False)
+        with queue_place(argv, Path.cwd()) as place:
+            return place.popen(argv, pass_fds=pass_fds).wait()
+    except (QueuePlaceRefused, OSError, ValueError) as error:
+        print(f"queue place: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

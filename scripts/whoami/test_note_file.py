@@ -9,7 +9,46 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest.mock import patch
 
-import note_file
+
+from scripts.whoami import note_file
+from scripts.accounts.home_test_support import scratch_accounts_config
+from scripts.lib import conf
+
+
+class NotesConfigurationTests(unittest.TestCase):
+    def test_many_note_reads_read_the_configured_folder_once(self) -> None:
+        with scratch_accounts_config() as config:
+            notes = config / "notes"
+            notes.mkdir()
+            _ = (notes / "claude1.md").write_text("---\nlogin: fixture\n---\n")
+            _ = (config / "accounts.conf").write_text(f"notes_directory={notes}\n")
+            with (patch.dict(os.environ, {"HOME": str(config)}),
+                  patch.object(conf, "read", wraps=conf.read) as read):
+                _ = os.environ.pop("AGENT_NOTES_DIR", None)
+                for _ in range(20):
+                    self.assertEqual(note_file.note_path("claude1"), notes / "claude1.md")
+                    self.assertEqual([note.label for note in note_file.read_notes()], ["claude1"])
+                read.assert_called_once_with("accounts")
+
+    def test_the_cached_notes_folder_uses_the_current_home(self) -> None:
+        with scratch_accounts_config() as config:
+            _ = (config / "accounts.conf").write_text("notes_directory=~/notes\n")
+            with patch.dict(os.environ), patch.object(conf, "read", wraps=conf.read) as read:
+                _ = os.environ.pop("AGENT_NOTES_DIR", None)
+                for home in (config / "first-home", config / "second-home"):
+                    os.environ["HOME"] = str(home)
+                    self.assertEqual(note_file.note_path("claude2"), home / "notes/claude2.md")
+                read.assert_called_once_with("accounts")
+
+    def test_the_notes_folder_follows_an_edit_to_the_configuration(self) -> None:
+        with scratch_accounts_config() as config, patch.dict(os.environ, {"HOME": str(config)}):
+            _ = os.environ.pop("AGENT_NOTES_DIR", None)
+            for folder in ("first-notes", "second-notes"):
+                edit = config / "accounts.conf.edit"
+                _ = edit.write_text(f"notes_directory={config / folder}\n")
+                os.replace(edit, config / "accounts.conf")
+                with self.subTest(folder=folder):
+                    self.assertEqual(config / folder, note_file.notes_dir())
 
 
 @final

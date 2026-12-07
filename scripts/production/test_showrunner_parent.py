@@ -1,27 +1,31 @@
-"""Parent writers keep staff identities and source edges in agreement."""
+"""Parent changes use staff rows and preserve pending notices."""
 from __future__ import annotations
+
+from scripts.production.staff_test_support import recorded_showrunner
 
 import io
 import os
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import cast
 from unittest import mock
 
-from scripts.lib.atomic_file import write_text_atomic
+
+
+
 from scripts.production import staff
-from scripts.production.staff_test_support import StaffTestCase
-from scripts.production.rename_test_support import stop_at_staff_write
-import showrunner_parent
-import showrunners
+from scripts.production.staff_test_support import StaffTestCase, stop_at_staff_write
+from scripts.production import showrunner_parent
+from scripts.production import showrunners
+from scripts.production import showrunner_tree
 
 
 class ShowrunnerParentTests(StaffTestCase):
     def members(self) -> tuple[staff.StaffRow, staff.StaffRow]:
-        _ = self.production("sdlc", workspace="tools")
-        _ = self.production("parent", workspace="umbrella")
-        child = staff.ensure("showrunner", name="tools")
-        parent = staff.ensure("showrunner", name="umbrella")
+        child_doc = self.production("sdlc", workspace="tools")
+        parent_doc = self.production("parent", workspace="umbrella")
+        child = recorded_showrunner("tools", child_doc)
+        parent = recorded_showrunner("umbrella", parent_doc)
         with staff.operation():
             pass
         return child, parent
@@ -30,14 +34,14 @@ class ShowrunnerParentTests(StaffTestCase):
         return {str(path.relative_to(self.root)): path.read_bytes()
                 for path in self.root.rglob("*") if path.is_file()}
 
-    def test_attach_and_detach_subprocesses_find_workspace_names(self) -> None:
+    def test_attach_and_detach_subprocesses_find_staff_names(self) -> None:
         child, parent = self.members()
         script = Path(showrunners.__file__)
-        _ = self.script(script, "attach", "sdlc", "parent")
-        self.assertEqual(staff.snapshot().by_id(child.id), staff.StaffRow(child.id, "showrunner", "tools", parent.id))
-        source = Path(os.environ["SHOWRUNNER_STATE_DIR"]) / "sdlc/parent"
-        self.assertEqual(source.read_text(), "parent\n")
-        _ = self.script(script, "detach", "sdlc")
+        _ = self.script(script, "attach", "tools", "umbrella")
+        self.assertEqual(staff.snapshot().by_id(child.id), staff.StaffRow(child.id, "showrunner", "tools", staff.ReportsTo(parent.id), current_session=child.id, doc=child.doc, showrunner_log=child.showrunner_log))
+        source = Path(os.environ["SHOWRUNNER_STATE_DIR"]) / child.id / "parent"
+        self.assertFalse(source.exists())
+        _ = self.script(script, "detach", "tools")
         self.assertEqual(staff.snapshot().by_id(child.id), child)
         self.assertFalse(source.exists())
 
@@ -46,119 +50,94 @@ class ShowrunnerParentTests(StaffTestCase):
         with redirect_stdout(io.StringIO()), mock.patch.object(showrunners, "tell_others", return_value=showrunners.NoticeDelivery()):
             for after in (False, True):
                 with self.subTest(after=after):
-                    _ = staff.move(child.id, None)
-                    _ = showrunners.detach("sdlc")
+                    _ = staff.move(child.id, staff.StaffRoot())
 
                     with stop_at_staff_write("move", after=after), self.assertRaises(OSError):
-                        showrunner_parent.attach("sdlc", "parent")
-                    showrunner_parent.attach("sdlc", "parent")
+                        showrunner_parent.attach_parent("tools", "umbrella")
+                    showrunner_parent.attach_parent("tools", "umbrella")
                     expected = self.source_files()
                     finished = io.StringIO()
                     with redirect_stdout(finished), mock.patch.object(showrunners, "tell_others") as notices:
-                        showrunner_parent.attach("sdlc", "parent")
+                        showrunner_parent.attach_parent("tools", "umbrella")
                     self.assertIn("done", finished.getvalue())
                     notices.assert_not_called()
                     self.assertEqual(self.source_files(), expected)
-                    self.assertEqual(staff.snapshot().by_id(child.id), staff.StaffRow(child.id, "showrunner", "tools", parent.id))
+                    self.assertEqual(staff.snapshot().by_id(child.id), staff.StaffRow(child.id, "showrunner", "tools", staff.ReportsTo(parent.id), current_session=child.id, doc=child.doc, showrunner_log=child.showrunner_log))
 
     def test_detach_rerun(self) -> None:
         child, parent = self.members()
         with redirect_stdout(io.StringIO()), mock.patch.object(showrunners, "tell_others", return_value=showrunners.NoticeDelivery()):
             for after in (False, True):
                 with self.subTest(after=after):
-                    _ = staff.move(child.id, parent.id)
-                    showrunners.attach("sdlc", "parent")
+                    _ = staff.move(child.id, staff.ReportsTo(parent.id))
 
                     with stop_at_staff_write("move", after=after), self.assertRaises(OSError):
-                        showrunner_parent.detach("sdlc")
-                    showrunner_parent.detach("sdlc")
+                        showrunner_parent.detach_parent("tools")
+                    showrunner_parent.detach_parent("tools")
                     expected = self.source_files()
-                    showrunner_parent.detach("sdlc")
+                    showrunner_parent.detach_parent("tools")
                     self.assertEqual(self.source_files(), expected)
                     self.assertEqual(staff.snapshot().by_id(child.id), child)
 
     def test_attach_loop_is_refused_before_either_source_changes(self) -> None:
         child, parent = self.members()
-        _ = staff.move(parent.id, child.id)
+        _ = staff.move(parent.id, staff.ReportsTo(child.id))
         before = self.source_files()
         with self.assertRaises(staff.StaffRefused):
-            showrunner_parent.attach("sdlc", "parent")
+            showrunner_parent.attach_parent("tools", "umbrella")
         self.assertEqual(self.source_files(), before)
 
     def test_source_parent_loop_exits_two_without_changing_either_record(self) -> None:
-        _ = self.members()
-        showrunners.attach("parent", "sdlc")
+        child, parent = self.members()
+        _ = staff.move(parent.id, staff.ReportsTo(child.id))
         before = self.source_files()
-        result = self.script(Path(showrunners.__file__), "attach", "sdlc", "parent", code=2)
+        result = self.script(Path(showrunners.__file__), "attach", "tools", "umbrella", code=2)
         self.assertIn("StaffRefused", result.stderr)
         self.assertEqual(len(result.stderr.splitlines()), 1)
         self.assertEqual(self.source_files(), before)
 
     def test_notice_recovery_uses_delivery_status_instead_of_output_wording(self) -> None:
-        _ = self.members()
-        pending = Path(os.environ["SHOWRUNNER_STATE_DIR"]) / "sdlc/parent_notice.json"
+        child, _ = self.members()
+        pending = Path(os.environ["SHOWRUNNER_STATE_DIR"]) / child.id / "parent_notice.json"
         with mock.patch.object(showrunners, "tell_others", return_value=showrunners.NoticeDelivery(
-                ("delivery deferred",), failed=("sdlc",))), \
+                ("delivery deferred",), failed=("tools",))), \
                 redirect_stdout(io.StringIO()):
-            showrunner_parent.attach("sdlc", "parent")
+            showrunner_parent.attach_parent("tools", "umbrella")
         self.assertTrue(pending.exists())
         with mock.patch.object(showrunners, "tell_others", return_value=showrunners.NoticeDelivery(("delivered",))), \
                 redirect_stdout(io.StringIO()):
-            showrunner_parent.attach("sdlc", "parent")
+            showrunner_parent.attach_parent("tools", "umbrella")
         self.assertFalse(pending.exists())
 
     def test_parent_change_retries_notices_after_the_source_step(self) -> None:
         child, parent = self.members()
-        source = Path(os.environ["SHOWRUNNER_STATE_DIR"]) / "sdlc/parent"
+        source = Path(os.environ["SHOWRUNNER_STATE_DIR"]) / child.id / "parent"
         pending = source.with_name("parent_notice.json")
         for action in ("attach", "detach"):
             with self.subTest(action=action), redirect_stdout(io.StringIO()):
                 if action == "detach":
-                    _ = staff.move(child.id, parent.id)
-                    showrunners.attach("sdlc", "parent")
-                arguments = ("sdlc", "parent") if action == "attach" else ("sdlc",)
-                run = showrunner_parent.attach if action == "attach" else showrunner_parent.detach
+                    _ = staff.move(child.id, staff.ReportsTo(parent.id))
+                arguments = ("tools", "umbrella") if action == "attach" else ("tools",)
+                run = showrunner_parent.attach_parent if action == "attach" else showrunner_parent.detach_parent
                 with mock.patch.object(showrunners, "tell_others", side_effect=OSError("before notices")), self.assertRaises(OSError):
                     run(*arguments)
                 self.assertTrue(pending.exists())
-                self.assertEqual(source.exists(), action == "attach")
-                with mock.patch.object(showrunners, "tell_others", return_value=showrunners.NoticeDelivery(("told sdlc", "told parent"))) as notices:
+                self.assertFalse(source.exists())
+                with mock.patch.object(showrunners, "tell_others", return_value=showrunners.NoticeDelivery(("told tools", "told umbrella"))) as notices:
                     run(*arguments)
-                self.assertEqual(set(cast(dict[str, str], notices.call_args.args[0])), {"sdlc", "parent"})
+                self.assertEqual(set(cast(dict[str, str], notices.call_args.args[0])), {"tools", "umbrella"})
                 self.assertFalse(pending.exists())
                 self.assertEqual(staff.snapshot().by_id(child.id),
-                                 staff.StaffRow(child.id, "showrunner", "tools", parent.id if action == "attach" else None))
+                                 staff.StaffRow(child.id, "showrunner", "tools", staff.ReportsTo(parent.id) if action == "attach" else staff.StaffRoot(), current_session=child.id, doc=child.doc, showrunner_log=child.showrunner_log))
 
-    def test_release_uses_the_capture_after_edges_have_been_removed(self) -> None:
-        _ = self.members()
+    def test_wrap_capture_keeps_staff_edges_without_parent_files(self) -> None:
+        child_row, parent_row = self.members()
+        leaf_doc = self.production("leaf")
+        leaf = recorded_showrunner("leaf", leaf_doc)
+        _ = staff.move(leaf.id, staff.ReportsTo(child_row.id))
+        _ = staff.move(child_row.id, staff.ReportsTo(parent_row.id))
+        capture = showrunner_tree.edges_to_release("tools")
+        self.assertEqual(capture, showrunner_tree.WrapRelease(showrunner_tree.ReportedTo(parent_row.id), (leaf.id,), ()))
+        self.assertEqual(showrunner_tree.edges_to_release("tools"), capture)
         state = Path(os.environ["SHOWRUNNER_STATE_DIR"])
-        for child, parent in (("sdlc", "parent"), ("leaf", "sdlc")):
-            path = state / child / "parent"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            write_text_atomic(path, parent + "\n")
-        capture = showrunners.edges_to_release("sdlc")
-        self.assertEqual(capture, showrunners.WrapRelease(showrunners.ReportedTo("parent"), ("leaf",), ()))
-        showrunners.release_edges("sdlc", capture)
-        showrunners.release_edges("sdlc", capture)
-        self.assertFalse((state / "sdlc/parent").exists())
-        self.assertFalse((state / "leaf/parent").exists())
-        self.assertEqual(capture.former_children, ("leaf",))
-
-    def test_release_retry_preserves_edges_attached_after_capture(self) -> None:
-        _ = self.members()
-        state = Path(os.environ["SHOWRUNNER_STATE_DIR"])
-        original = {"sdlc": "parent", "leaf": "sdlc"}
-        for child, parent in original.items():
-            write_text_atomic(state / child / "parent", parent + "\n")
-        capture = showrunners.edges_to_release("sdlc")
-        showrunners.release_edges("sdlc", capture)
-        for child in original:
-            write_text_atomic(state / child / "parent", "replacement\n")
-        errors = io.StringIO()
-        with redirect_stderr(errors):
-            showrunners.release_edges("sdlc", capture)
-        self.assertEqual({child: (state / child / "parent").read_text() for child in original},
-                         {child: "replacement\n" for child in original})
-        self.assertEqual(len(errors.getvalue().splitlines()), 2)
-        for child in original:
-            self.assertIn(child, errors.getvalue())
+        self.assertEqual(list(state.glob("*/parent")), [])

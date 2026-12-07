@@ -4,226 +4,991 @@ from __future__ import annotations
 import base64
 import fcntl
 import io
-from importlib import import_module
 import json
+import math
 import os
+import signal
+import socket
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
+from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
-from datetime import timezone
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
+from inspect import stack
 from pathlib import Path
-from typing import TYPE_CHECKING, TextIO, cast, override
-from unittest.mock import patch
+from types import ModuleType, SimpleNamespace
+from typing import TYPE_CHECKING, Literal, TextIO, cast, override
+from unittest.mock import Mock, patch
 
-from scripts.accounts import moves, worker_names
-from scripts.accounts import accounts
-from scripts.shutdown import test_account_move as move_fixture
-from scripts.shutdown.test_restart import STOPPED, entry
+from scripts.accounts.home_test_support import scratch_account_home
+from scripts.accounts.move_test_support import write_claude_move_credentials
+from scripts.accounts import accounts, moves, pane_moves, role_map, worker_names
+from scripts.herdr import herdr, pane_launch, worker_panes
+from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib import file_lock, machines, models_registry, operation_deadline, process_start as process_probe, unit_runs
+from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.message import process_identity, session_records, sessions
+from scripts.message.relay_identity import relay_senders_directory
+from scripts.production import staff, session_staff
+from scripts.production.staff_test_support import (
+    StaffTestCase, fixture_member, fixture_worker, fixture_runtime_id,
+)
+from scripts.agents import inventory, member_account, pane_record, remote, restart, stop_results, stop_resume, worker_lifecycle
+from scripts.whoami import account, agent_accounts, note_file
+from scripts.whoami.account_test_support import create_claude_account, write_codex_auth
+
 
 if TYPE_CHECKING:
-    from scripts.shutdown import inventory, shutdown_record, restart
-else:
-    inventory = import_module("inventory")
-    shutdown_record, restart = import_module("shutdown_record"), import_module("restart")
+    from scripts.accounts.test_accounts import PaneWorkerMoveTests
+    from scripts.accounts.test_stop_move import StopMoveTests
 
 
-class RunningRestartMoveTests(unittest.TestCase):
-    def __init__(self, methodName: str = "runTest") -> None:
-        super().__init__(methodName)
-        self.fixture: move_fixture.AccountMoveTests = move_fixture.AccountMoveTests("runTest")
+class SingleSessionMoveNoticeTests(unittest.TestCase):
+    home: Path = Path()
 
     @override
     def setUp(self) -> None:
-        # Reuse the isolated inventory, accounts and blocked send leaves used by
-        # account-move tests, without inheriting and rerunning their test methods.
-        self.addCleanup(self.fixture.doCleanups)
-        self.fixture.setUp()
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(scratch_account_home(self.home, {"XDG_STATE_HOME": str(self.home / "state")}, clear=True))
 
-    def save_record(self, progress: shutdown_record.SessionProgress) -> shutdown_record.SessionShutdown:
-        saved = entry(self.fixture.owner, state=progress)
-        saved["login"], saved["label"] = "current@example.invalid", "claude1"
-        saved["request_id"] = "old-unconfirmed-request"
-        self.assertTrue(shutdown_record.create_session(saved))
-        return saved
+    def move_lines(self, kind: Literal["unit", "showrunner", "top-level"], target: str, *, dry_run: bool) -> list[str]:
+        owner = inventory.ListedSession("session-alpha", 123, "fixture-start", "alpha", kind,
+                                        self.home / ".claude1", "fixture-login", "fixture", "")
+        checked = accounts.MoveTargetReady(accounts.NamedAccount(target, self.home / ("." + target)))
+        with (patch.object(accounts, "import_module", return_value=inventory),
+              patch.object(inventory, "listing", return_value=[owner]),
+              patch.object(accounts, "check_move_target", return_value=checked),
+              patch.object(accounts, "session_account_label", return_value="claude1"),
+              patch.object(accounts, "group_accounts", return_value=accounts.GroupAccounts(
+                  units="claude4", showrunners="claude4")),
+              patch.object(accounts, "move_sessions", return_value=(stop_results.ClaudeUp(
+                  owner.session_id, "w1:p1", target),)) as move):
+            result = accounts.move(owner.name, target, dry_run=dry_run)
+        if dry_run:
+            self.assertIsInstance(result, accounts.MoveDryRun)
+            assert isinstance(result, accounts.MoveDryRun)
+            move.assert_not_called()
+            return list(result.lines)
+        self.assertIsInstance(result, accounts.MoveStarted)
+        assert isinstance(result, accounts.MoveStarted)
+        move.assert_called_once()
+        return result.stdout.splitlines()
 
-    def archived_records(self) -> list[object]:
-        directory = Path(os.environ["SHUTDOWN_STATE_DIR"]) / "current@example.invalid" / "history"
-        return [cast(object, json.loads(path.read_text())) for path in directory.glob("*.json")]
+    def test_move_outside_the_group_account_keeps_the_target_until_the_next_group_move(self) -> None:
+        for kind in ("unit", "showrunner"):
+            group = "units" if kind == "unit" else "showrunners"
+            for dry_run in (False, True):
+                with self.subTest(kind=kind, dry_run=dry_run):
+                    lines = self.move_lines(kind, "claude3", dry_run=dry_run)
+                    if dry_run:
+                        notice = f"alpha would keep claude3 until the next move of {group}"
+                        self.assertEqual(lines[-1], notice)
+                        self.assertEqual(lines.count(notice), 1)
+                    else:
+                        self.assertEqual(lines[-1], "session-alpha: Claude is up on claude3 in w1:p1 (0.0 s)")
+                        self.assertFalse(any("returns to" in line for line in lines))
 
-    def failed_record(self) -> shutdown_record.SessionShutdown:
-        return self.save_record(shutdown_record.SessionRestartFailed(kind="restart failed",
-            at=STOPPED, reason="restart prompt not submitted"))
+    def test_move_to_the_group_account_has_no_return_notice(self) -> None:
+        for kind in ("unit", "showrunner"):
+            for dry_run in (False, True):
+                with self.subTest(kind=kind, dry_run=dry_run):
+                    lines = self.move_lines(kind, "claude4", dry_run=dry_run)
+                    self.assertFalse(any("returns to" in line for line in lines))
 
-    def assert_move_closes_record(self, *, automatic: bool) -> None:
-        saved = self.failed_record()
-        login, identity = saved["login"], saved["session"]["session_id"]
-        shutdown_record.write_snapshot(shutdown_record.RecoverySnapshot(machine="natedev",
-            login=login, label="claude1", taken_at=STOPPED, sessions=[
-                shutdown_record.SnapshotClaudeSession(agent="claude", session=saved["session"],
-                    workers=[], timers=[], last_seen=STOPPED, state="unresolved", crash="host gone")]))
-        previous_failure = moves.FailedMove(kind="failed", at=STOPPED, tool="claude",
-            subject=identity + ": kept name", move_id="old-failed-move", reason="restart prompt not submitted")
-        moves.append_move(previous_failure)
+    def test_ad_hoc_move_has_no_return_notice(self) -> None:
+        for dry_run in (False, True):
+            with self.subTest(dry_run=dry_run):
+                lines = self.move_lines("top-level", "claude3", dry_run=dry_run)
+                self.assertFalse(any("returns to" in line for line in lines))
 
-        def start(command: tuple[str, ...], **options: object) -> subprocess.CompletedProcess[str]:
-            # The old record must be closed before a new shutdown can claim the id.
-            self.assertIsNone(shutdown_record.find_session(login, identity))
-            self.assertEqual(self.archived_records(), [saved])
-            snapshot = shutdown_record.read_snapshot(login)
-            assert not isinstance(snapshot, shutdown_record.NoRecoverySnapshot)
-            self.assertEqual(snapshot["sessions"], [])
-            return self.fixture.start_one(command, **options)
+    def test_preview_reads_detached_context_only_for_listed_workers(self) -> None:
+        kinds: tuple[Literal["unit", "showrunner", "top-level", "worker"], ...] = (
+            "unit", "showrunner", "top-level", "worker")
+        for kind in kinds:
+            owner = inventory.ListedSession("session-alpha", 123, "fixture-start", "alpha", kind,
+                                           self.home / ".claude1", "", "fixture", "")
+            with (self.subTest(kind=kind),
+                  patch.object(accounts, "detached_move_context", return_value="fixture run context") as context):
+                line = accounts.move_preview_line(owner, "claude3")
+                self.assertEqual(line, "alpha: session-alpha · stop, then resume on claude3 (from claude1)"
+                                 + ("; fixture run context" if kind == "worker" else ""))
+                if kind == "worker":
+                    context.assert_called_once_with(owner.session_id)
+                else:
+                    context.assert_not_called()
 
-        with (patch.object(restart, "_owner_liveness",
-                           return_value=restart.SessionLive()),
-              patch.object(restart, "_session_liveness",
-                           return_value=restart.SessionLive()),
-              patch.object(subprocess, "run", side_effect=start) as launch,
-              redirect_stdout(io.StringIO()) as output):
-            if automatic:
-                results = accounts.move_sessions((identity,), "claude3", why="auto: exhausted",
-                    origin=accounts.AutoOrigin())
-                self.assertEqual(len(results), 1)
-                self.assertIsInstance(results[0], accounts.SessionMoveRequested)
-                outcome_text = results[0].stdout
+    def test_stopped_personal_session_preview_needs_no_staff_record(self) -> None:
+        checked = accounts.MoveTargetReady(accounts.NamedAccount("claude3", self.home / ".claude3"))
+        with (patch.object(inventory, "listing", return_value=[]),
+              patch.object(accounts, "check_move_target", return_value=checked)):
+            result = accounts.move("personal-session", "claude3", dry_run=True)
+        self.assertEqual(result, accounts.MoveDryRun("personal-session", (
+            "personal-session: would resume on claude3 if its saved tab is local",)))
+
+
+class GroupMoveLockTests(unittest.TestCase):
+    """A move by hand waits for the quota check and refuses only when a move runs."""
+
+    staff_file: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.staff_file = home / "staff.json"
+        _ = self.staff_file.write_text('{"schema": 2, "rows": []}', encoding="utf-8")
+        _ = cast(object, self.enterContext(scratch_account_home(home, {
+            "XDG_STATE_HOME": str(home / "state"), "STAFF_FILE": str(self.staff_file),
+        }, clear=True)))
+        _ = self.enterContext(redirect_stderr(io.StringIO()))
+
+    def add_director(self, name: str) -> staff.StaffId:
+        identity = staff.native_id(fixture_runtime_id(name))
+        parent_id = staff.native_id(fixture_runtime_id("i1716-gomez-4-parent-" + name))
+        parent = staff.StaffRow(parent_id, "showrunner", "i1716-gomez-4-parent", staff.STAFF_ROOT,
+                                current_session=parent_id)
+        row = staff.StaffRow(identity, "unit", name, staff.ReportsTo(parent_id), current_session=identity,
+                             unit_type=staff.UnitDetails("direct"))
+        write_text_atomic(self.staff_file, json.dumps({"schema": 2, "rows": [parent.to_json(), row.to_json()]}))
+        return identity
+
+    def hand_wait(self) -> moves.HandMoveWait:
+        return moves.HandMoveWait("units", "claude3", moves.MoveInitiator.CONSOLE)
+
+    def wait_for_record(self) -> moves.MoveProgress:
+        for _ in range(500):
+            if records := moves.read_move_progress():
+                return records[0]
+            _ = threading.Event().wait(0.01)
+        self.fail("The move by hand wrote no waiting record.")
+
+    def test_a_move_by_hand_waits_for_the_quota_check_and_then_starts(self) -> None:
+        def hand() -> tuple[file_lock.LockResult, str]:
+            with moves.group_move_lock("units", wait=self.hand_wait()) as claim:
+                return claim, moves.group_lock_holder("units")
+
+        with ThreadPoolExecutor(1) as pool:
+            with moves.group_move_lock("units", moves.GroupLockHolder.QUOTA_CHECK) as quota:
+                self.assertIs(quota, file_lock.LockResult.ACQUIRED)
+                self.assertEqual(moves.group_lock_holder("units"), "the quota check")
+                started = pool.submit(hand)
+                record = self.wait_for_record()
+                self.assertFalse(started.done())
+            claim, holder = started.result(timeout=10)
+        self.assertEqual((record.group, record.target, record.initiator), ("units", "claude3", moves.MoveInitiator.CONSOLE))
+        self.assertTrue(record.active)
+        row, = record.members
+        self.assertIs(row.kind, moves.MoveMemberKind.REQUEST)
+        assert isinstance(row.state, moves.MemberWaiting)
+        self.assertEqual(row.state.holder, "the quota check")
+        self.assertIs(claim, file_lock.LockResult.ACQUIRED)
+        self.assertEqual(holder, "a move")
+        self.assertEqual(moves.read_move_progress(), ())
+        self.assertEqual(moves.group_lock_holder("units"), moves.UNKNOWN_LOCK_HOLDER)
+
+    def test_a_move_by_hand_refuses_at_once_when_a_move_holds_the_lock(self) -> None:
+        with moves.group_move_lock("units") as first:
+            self.assertIs(first, file_lock.LockResult.ACQUIRED)
+            with moves.group_move_lock("units", wait=self.hand_wait()) as second:
+                self.assertIs(second, file_lock.LockResult.BUSY)
+        self.assertEqual(moves.read_move_progress(), ())
+
+    def test_a_move_by_hand_refuses_when_a_console_move_runs_during_the_quota_check(self) -> None:
+        now = datetime.now(timezone.utc)
+        member = moves.MoveMemberProgress(moves.MoveMember("unit", "unit"), moves.MoveQueued())
+        running = moves.MoveProgress("b" * 32, "units", "claude2", "", moves.MoveInitiator.CONSOLE, now, (member,))
+        moves.write_move_progress(moves.TrackedMove(running, moves.own_claim_owner(), now))
+        with moves.group_move_lock("units", moves.GroupLockHolder.QUOTA_CHECK):
+            with moves.group_move_lock("units", wait=self.hand_wait()) as claim:
+                self.assertIs(claim, file_lock.LockResult.BUSY)
+        self.assertEqual([record.batch_id for record in moves.read_move_progress()], ["b" * 32])
+
+    def test_a_waiting_record_of_an_ended_process_reads_as_failed(self) -> None:
+        now = datetime.now(timezone.utc)
+        member = moves.MoveMemberProgress(moves.MoveMember("units", "units"),
+                                          moves.MemberWaiting(now, "the quota check", "claude3"), moves.MoveMemberKind.REQUEST)
+        progress = moves.MoveProgress("c" * 32, "units", "claude3", "", moves.MoveInitiator.CONSOLE, now, (member,))
+        moves.write_move_progress(moves.TrackedMove(progress, moves.ClaimOwner(2 ** 22 + 1, "1"), now))
+        record, = moves.read_move_progress()
+        self.assertFalse(record.active)
+        self.assertIsInstance(record.members[0].state, moves.MemberMoveFailed)
+
+    def test_stopped_move_keeps_its_saved_end_and_member_counts(self) -> None:
+        now = datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
+        end = now + timedelta(minutes=1)
+        rows = (
+            moves.MoveMemberProgress(moves.MoveMember("moved", "moved"),
+                                      moves.MemberMoved(end, end - now, "start", "claude5")),
+            moves.MoveMemberProgress(moves.MoveMember("skipped", "skipped"),
+                                      moves.MemberMoveFailed(end, timedelta(), "Stopped by nate", "claude5",
+                                                             failure_kind=moves.MoveFailureKind.USER_STOP),
+                                      source_account="claude4"),
+        )
+        progress = moves.MoveProgress("d" * 32, "units", "claude5", "", moves.MoveInitiator.CONSOLE, now, rows,
+                                      selection_id="e" * 32, stopped=moves.StoppedGroupMove("claude6", end, restored=True))
+        moves.write_move_progress(moves.TrackedMove(progress, moves.own_claim_owner(), end, ended=end))
+
+        finished = moves.read_tracked_move(progress.batch_id)
+        self.assertEqual(finished.ended, end)
+        self.assertEqual(finished.progress.selection_id, "e" * 32)
+        self.assertEqual(finished.progress.stopped, moves.StoppedGroupMove("claude6", end, restored=True))
+        self.assertEqual((finished.progress.moved_count, finished.progress.not_moved_count), (1, 1))
+        self.assertFalse(finished.progress.active)
+        self.assertEqual(finished.progress.members[1].source_account, "claude4")
+        skipped = finished.progress.members[1].state
+        assert isinstance(skipped, moves.MemberMoveFailed)
+        self.assertEqual((skipped.failure_kind, skipped.reason), (moves.MoveFailureKind.USER_STOP, "Stopped by nate"))
+
+    def test_stopping_a_batch_clears_only_its_unchanged_latest_requests(self) -> None:
+        obsolete = moves.LatestMoveRequest("a" * 32, "group:units")
+        newer = moves.LatestMoveRequest("b" * 32, "group:units")
+        cleared, replaced, unrelated = (fixture_runtime_id(name) for name in ("cleared", "replaced", "unrelated"))
+        moves.write_latest_request(cleared, obsolete)
+        moves.write_latest_request(replaced, obsolete)
+        moves.write_latest_request(unrelated, newer)
+        before = moves.pending_move_requests()
+        moves.write_latest_request(replaced, newer)
+        with patch.object(moves, "pending_move_requests", return_value=before):
+            moves.remove_group_batch_requests(obsolete.request_id)
+        self.assertIsInstance(moves.read_latest_request(cleared), moves.NoLatestMoveRequest)
+        self.assertEqual(moves.read_latest_request(replaced), newer)
+        self.assertEqual(moves.read_latest_request(unrelated), newer)
+
+    def test_live_latest_request_replaces_the_file_without_reading_the_previous_request(self) -> None:
+        identity = self.add_director("director")
+        moves.write_latest_request(identity, moves.LatestMoveRequest("a" * 32, "claude5"), name="director")
+        path = moves.latest_request_path(identity)
+        read = Path.read_text
+        reads: list[Path] = []
+
+        def read_document(file: Path, encoding: str | None = None, errors: str | None = None,
+                          newline: str | None = None) -> str:
+            if file == path:
+                reads.append(file)
+            return read(file, encoding=encoding, errors=errors, newline=newline)
+
+        with patch.object(Path, "read_text", new=read_document):
+            moves.write_latest_request(identity, moves.LatestMoveRequest("b" * 32, "claude4"), name="director")
+        with self.subTest(evidence="reads"):
+            self.assertEqual(reads, [])
+        with self.subTest(evidence="content"):
+            self.assertEqual(json.loads(path.read_text()), {
+                "request_id": "b" * 32, "target": "claude4", "name": "director", "native_session": identity,
+            })
+
+    def test_live_latest_request_removal_ignores_a_non_string_generation(self) -> None:
+        identity = self.add_director("director")
+        batch = "a" * 32
+        path = moves.latest_request_path(identity)
+        write_text_atomic(path, json.dumps({
+            "request_id": batch, "target": "claude4", "name": "director",
+            "native_session": identity, "generation": 7,
+        }))
+
+        moves.remove_latest_request(identity, batch)
+
+        self.assertIsInstance(moves.read_latest_request(identity), moves.NoLatestMoveRequest)
+
+    def test_live_drain_only_locks_requests_from_the_stopped_batch(self) -> None:
+        identity = self.add_director("director")
+        batch = "a" * 32
+        unrelated = {
+            fixture_runtime_id("other-group"): moves.LatestMoveRequest("b" * 32, "group:showrunners"),
+            fixture_runtime_id("hand-move"): moves.LatestMoveRequest("c" * 32, "claude6"),
+        }
+        moves.write_latest_request(identity, moves.LatestMoveRequest(batch, "group:units"), name="director")
+        for native, request in unrelated.items():
+            moves.write_latest_request(native, request, name="other session")
+        request_path = moves.latest_request_path(identity)
+        unrelated_paths = {moves.latest_request_path(native) for native in unrelated}
+        at = datetime.now(timezone.utc)
+        member = moves.MoveMemberProgress(moves.MoveMember(identity, "director"), moves.MoveQueued(),
+                                          moves.MoveMemberKind.STAFF)
+        progress = moves.MoveProgress(batch, "units", "claude5", "", moves.MoveInitiator.CONSOLE, at, (member,))
+        moves.write_move_progress(moves.TrackedMove(progress, moves.own_claim_owner(), at))
+        record = moves.read_tracked_move(batch)
+        read = Path.read_text
+        claim_lock = moves.claim_lock
+        reads: list[Path] = []
+        takes: list[int] = []
+
+        def read_document(file: Path, encoding: str | None = None, errors: str | None = None,
+                          newline: str | None = None) -> str:
+            if file == request_path or file in unrelated_paths:
+                reads.append(file)
+            return read(file, encoding=encoding, errors=errors, newline=newline)
+
+        @contextmanager
+        def take_claim_lock() -> Generator[None]:
+            with claim_lock():
+                takes.append(len(reads))
+                yield
+
+        with (patch.object(Path, "read_text", new=read_document),
+              patch.object(moves, "claim_lock", new=take_claim_lock)):
+            moves.finish_stopped_group_batch(record, moves.GroupStopRequest("claude4", "", at))
+
+        scanned = sorted([request_path, *unrelated_paths])
+        with self.subTest(evidence="request reads"):
+            self.assertEqual(reads, [*scanned, request_path])
+        with self.subTest(evidence="claim lock takes"):
+            self.assertEqual(takes, [len(scanned)])
+        self.assertIsInstance(moves.read_latest_request(identity), moves.NoLatestMoveRequest)
+        for native, request in unrelated.items():
+            self.assertEqual(moves.read_latest_request(native), request)
+
+    def test_live_drain_and_clear_use_the_base_admission_receipt_without_staff_reads(self) -> None:
+        identity = self.add_director("director")
+        batch, target = "a" * 32, "claude5"
+        moves.write_latest_request(identity, moves.LatestMoveRequest(batch, "group:units"), name="director")
+        store = moves.store_file().parent
+        receipt = store / "move-progress" / "admissions" / batch / moves.native_row_key(identity)
+        write_text_atomic(receipt, json.dumps({"reference": identity, "identity": identity, "target": target}))
+        (store / "member-move-claims").mkdir()
+        at = datetime.now(timezone.utc)
+        member = moves.MoveMemberProgress(moves.MoveMember(identity, "director"), moves.MemberMoving(at, target),
+                                          moves.MoveMemberKind.STAFF)
+        progress = moves.MoveProgress(batch, "units", target, "", moves.MoveInitiator.CONSOLE, at, (member,))
+        stop_lines = cast(Callable[..., str], vars(accounts)["_stop_move_lines"])
+        with record_move_files() as trace:
+            self.assertIn("director: still resuming.", stop_lines(progress, "claude6", draining=True))
+            failed = moves.MemberMoveFailed(at, timedelta(), "Fixture start failed.", target, stopped=True)
+            finished = replace(progress, members=(replace(member, state=failed),))
+            moves.finish_move_progress(moves.TrackedMove(finished, moves.own_claim_owner(), at))
+            self.assertEqual(moves.clear_moves(batch), 1)
+        request = moves.read_latest_request(identity)
+        assert isinstance(request, moves.LatestMoveRequest)
+        self.assertNotEqual(request.request_id, batch)
+        self.assertEqual((request.target, request.explicit_group_scope), (target, True))
+        self.assertEqual(trace.staff_reads, [])
+
+    def test_live_clear_reports_a_missing_admission_directory(self) -> None:
+        identity = self.add_director("director")
+        batch, target = "a" * 32, "claude5"
+        receipts = moves.store_file().parent / "move-progress" / "admissions" / batch
+        write_text_atomic(receipts / moves.native_row_key(identity), json.dumps({
+            "reference": identity, "identity": identity, "target": target,
+        }))
+        at = datetime.now(timezone.utc)
+        member = moves.MoveMemberProgress(moves.MoveMember(identity, "director"),
+                                          moves.MemberMoved(at, timedelta(), "fixture", target),
+                                          moves.MoveMemberKind.STAFF)
+        progress = moves.MoveProgress(batch, "units", target, "", moves.MoveInitiator.CONSOLE, at, (member,))
+        moves.finish_move_progress(moves.TrackedMove(progress, moves.own_claim_owner(), at))
+        rmdir = Path.rmdir
+
+        def remove_directory(path: Path) -> None:
+            if path == receipts:
+                rmdir(path)
+            rmdir(path)
+
+        with (patch.object(Path, "rmdir", new=remove_directory), self.assertRaises(FileNotFoundError)):
+            _ = moves.clear_moves(batch)
+        self.assertEqual(moves.read_tracked_move(batch).ended, at)
+
+    def test_live_pin_write_validates_the_pin_store_before_the_workers_account(self) -> None:
+        identity = self.add_director("director")
+        with patch.object(role_map, "is_role_map_host", return_value=True):
+            role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.",
+                                                          datetime.now(timezone.utc).isoformat()))
+            path = role_map.groups_file()
+            malformed = '{"member_pins": []}'
+            write_text_atomic(path, malformed)
+            with (redirect_stderr(io.StringIO()) as errors,
+                  patch.object(worker_names, "read_accounts_document", wraps=worker_names.read_accounts_document) as read):
+                self.assertEqual(accounts.main(["member-pin-write", identity, "workers", "codex1"]), 2)
+            self.assertEqual(errors.getvalue(), f"accounts: {path}: member_pins must contain an object\n")
+            read.assert_not_called()
+            self.assertEqual(path.read_text(), malformed)
+
+    def test_remote_admission_releases_the_lock_and_rejects_a_replaced_generation(self) -> None:
+        name = "i1716-gomez-4-remote-director"
+        identity = fixture_runtime_id(name)
+        batch = "a" * 32
+        request = moves.LatestMoveRequest(batch, "group:units")
+        moves.write_latest_request(identity, request, name=name, test_role=True)
+        fence = moves.read_group_admission_fence(batch, identity, identity, "")
+        with moves.remote_member_check_lock("units"):
+            pass
+
+        def check_host(arguments: tuple[str, ...]) -> str:
+            self.assertEqual(arguments, ("group-move-check", "units", batch, batch))
+            lock = file_lock.take_exclusive(moves.store_file().parent / "move-progress" / "stops" / "units.signals.lock")
+            assert isinstance(lock, file_lock.ExclusiveLock)
+            try:
+                moves.write_latest_request(identity, moves.LatestMoveRequest("b" * 32, "group:units"),
+                                           name=name, test_role=True)
+                moves.write_latest_request(identity, request, name=name, test_role=True)
+            finally:
+                lock.release()
+            return ""
+
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=check_host)):
+            accounts.check_remote_group_admission(moves.SelectedGroupMove("units", batch), batch)
+            with self.assertRaisesRegex(moves.GroupAdmissionClosed, "no longer owns"):
+                moves.check_group_admission_fence(fence)
+
+    def test_group_admission_survives_loss_of_the_recovery_receipt(self) -> None:
+        name = "i1716-gomez-4-admitted-director"
+        identity = self.add_director(name)
+        batch, later = "a" * 32, "b" * 32
+        moves.write_latest_request(identity, moves.LatestMoveRequest(batch, "group:units"), name=name, test_role=True)
+        fence = moves.read_group_admission_fence(batch, identity, identity, "first selection")
+
+        make_directory = Path.mkdir
+
+        def exit_before_receipt(path: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False) -> None:
+            if path.name == batch:
+                raise SystemExit("Fixture exit before receipt.")
+            make_directory(path, mode, parents, exist_ok)
+
+        with (patch.object(Path, "mkdir", exit_before_receipt),
+              self.assertRaisesRegex(SystemExit, "Fixture exit before receipt")):
+            _ = moves.admit_group_member(fence, "claude2")
+        recovered = moves.native_group_claim(identity, identity)
+        assert isinstance(recovered, moves.MemberMoveClaim)
+        retry_fence = moves.read_group_admission_fence(batch, identity, identity, "first selection")
+        self.assertIs(moves.admit_group_member(retry_fence, "claude3"), moves.NoAdmittedMemberMove.NONE)
+
+        at = datetime.now(timezone.utc)
+        failed = moves.MemberMoveFailed(at, timedelta(), "Fixture move ended before the receipt.", "claude2", stopped=True)
+        member = moves.MoveMemberProgress(moves.MoveMember(identity, name), failed, moves.MoveMemberKind.STAFF)
+        progress = moves.MoveProgress(batch, "units", "claude2", "", moves.MoveInitiator.CONSOLE, at, (member,))
+        moves.finish_move_progress(moves.TrackedMove(progress, moves.own_claim_owner(), at))
+        self.assertEqual(moves.clear_moves(batch), 1)
+        self.assertEqual(moves.group_admission_target(batch, identity, development_member=identity), "claude2")
+        recovery = moves.read_latest_request(identity)
+        assert isinstance(recovery, moves.LatestMoveRequest)
+        self.assertNotEqual(recovery.request_id, batch)
+        self.assertEqual((recovery.target, recovery.explicit_group_scope), ("claude2", True))
+        self.assertEqual(moves.group_member_admissions(batch, development_members=(identity,)), {
+            identity: moves.GroupMemberAdmission(identity, identity, "claude2"),
+        })
+        pending = moves.LatestMoveRequest(later, "group:units")
+        moves.write_latest_request(identity, pending, name=name, test_role=True)
+        self.assertEqual(moves.group_admission_target(batch, identity, development_member=identity), "claude2")
+        later_fence = moves.read_group_admission_fence(later, identity, identity, "")
+        next_claim = moves.admit_group_member(later_fence, "claude3")
+        assert isinstance(next_claim, moves.MemberMoveClaim)
+        self.assertEqual(next_claim.request.operation, later)
+
+        self.assertFalse(moves.finish_member_move(staff.StaffId(identity), recovered))
+        self.assertTrue(moves.finish_member_move(staff.StaffId(identity), next_claim))
+        moves.remove_latest_request(identity, batch)
+        self.assertEqual(moves.read_latest_request(identity), pending)
+
+    def test_group_edit_supersedes_pending_and_recovery_keeps_one_admitted_account(self) -> None:
+        member = staff.StaffId(fixture_runtime_id("i1716-gomez-4-claim-director"))
+        with patch.object(role_map, "is_role_map_host", return_value=True):
+            role_map.write_role_map(role_map.RoleMapChange("units", "claude2", "Fixture selection.", "2026-12-06T22:00:00Z"))
+            first_revision = moves.member_move_revision("units")
+            superseded = moves.MemberMoveRequest("first", first_revision, "claude2")
+            replacement = replace(superseded, operation="replacement")
+            _ = moves.queue_member_move(member, superseded)
+            _ = moves.queue_member_move(member, replacement)
+
+            def admit(request: moves.MemberMoveRequest) -> moves.MemberMoveClaim | moves.NoAdmittedMemberMove:
+                return moves.admit_member_move(member, request, request.revision, selection_group="units")
+
+            role_map.write_role_map(role_map.RoleMapChange("units", "claude4", "Fixture edit before admission.",
+                                                         "2026-12-06T22:00:30Z"))
+            with ThreadPoolExecutor(2) as pool:
+                stalled = tuple(pool.map(admit, (superseded, replacement)))
+            self.assertEqual(stalled, (moves.NoAdmittedMemberMove.NONE, moves.NoAdmittedMemberMove.NONE))
+            fresh_revision = moves.member_move_revision("units")
+            superseded = replace(superseded, revision=fresh_revision, account="claude4")
+            replacement = replace(replacement, revision=fresh_revision, account="claude4")
+            _ = moves.queue_member_move(member, superseded)
+            _ = moves.queue_member_move(member, replacement)
+
+            with ThreadPoolExecutor(2) as pool:
+                results = tuple(pool.map(admit, (superseded, replacement)))
+            self.assertIs(results[0], moves.NoAdmittedMemberMove.NONE)
+            admitted = results[1]
+            assert isinstance(admitted, moves.MemberMoveClaim)
+
+            role_map.write_role_map(role_map.RoleMapChange("units", "claude3", "Fixture group edit.", "2026-12-06T22:01:00Z"))
+            next_revision = moves.member_move_revision("units")
+            pending = moves.MemberMoveRequest("later", next_revision, "claude3")
+            _ = moves.queue_member_move(member, pending)
+            self.assertIs(moves.admit_member_move(member, pending, next_revision), moves.NoAdmittedMemberMove.NONE)
+            saved = moves.read_member_move_claims(member)
+            self.assertEqual(saved.admitted, admitted)
+            self.assertEqual(saved.pending, pending)
+
+            recovered = moves.admit_member_move(member, admitted.request, next_revision, previous=admitted)
+            assert isinstance(recovered, moves.MemberMoveClaim)
+            self.assertEqual(recovered.request, replacement)
+            self.assertFalse(moves.finish_member_move(member, admitted))
+            self.assertTrue(moves.finish_member_move(member, recovered))
+            self.assertIs(moves.admit_member_move(member, pending, first_revision), moves.NoAdmittedMemberMove.NONE)
+            next_claim = moves.admit_member_move(member, pending, next_revision)
+            assert isinstance(next_claim, moves.MemberMoveClaim)
+            self.assertEqual(next_claim.request.account, "claude3")
+
+    def test_legacy_pin_survives_a_round_trip_through_the_default_codex_pool(self) -> None:
+        member = staff.StaffId(fixture_runtime_id("i1716-gomez-4-pin-director"))
+        at = "2026-12-06T22:00:00Z"
+        with patch.object(role_map, "is_role_map_host", return_value=True):
+            path = role_map.groups_file()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            legacy = {"group": "units", "selection": "claude1", "label": "claude2"}
+            write_text_atomic(path, json.dumps({"units": "claude1", "member_pins": {member: legacy}}))
+            self.assertEqual(moves.member_pin(member, "units", test_pin=True), note_file.NumberedAccountLabel("claude", 2))
+            role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.", at))
+            _ = moves.pin_member(member, "workers", "codex1", action=moves.MemberPinAction.ROLLBACK, test_pin=True)
+            self.assertEqual(moves.member_pin(member, "workers", test_pin=True), note_file.NumberedAccountLabel("codex", 1))
+            _ = moves.pin_member(member, "workers", "codex2", test_pin=True)
+            self.assertIsInstance(moves.member_pin(member, "workers", test_pin=True), moves.FollowMemberGroup)
+            self.assertEqual(moves.member_pin(member, "units", test_pin=True), note_file.NumberedAccountLabel("claude", 2))
+            self.assertEqual(json.loads(path.read_text())["test_member_pins"], {member: {"claude": legacy}})
+
+            _ = moves.pin_member(member, "workers", "codex1", action=moves.MemberPinAction.ROLLBACK, test_pin=True)
+            role_map.write_role_map(role_map.RoleMapChange("units", "claude1", "Fixture new selection.", at))
+            self.assertIsInstance(moves.member_pin(member, "units", test_pin=True), moves.FollowMemberGroup)
+            self.assertEqual(moves.member_pin(member, "workers", test_pin=True), note_file.NumberedAccountLabel("codex", 1))
+
+    def test_stopping_a_batch_keeps_recovery_on_its_original_destination(self) -> None:
+        at = datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
+        failure = moves.MemberMoveFailed(at, timedelta(), "The start failed.", "claude5", stopped=True)
+        interrupted = moves.MemberMoveFailed(at, timedelta(), "Stopped by nate", "claude5", stopped=True,
+                                             failure_kind=moves.MoveFailureKind.USER_STOP)
+        unconfirmed = moves.MemberMoveFailed(at, timedelta(), "The stop result was lost.", "claude5")
+        retained = moves.MemberRetainedOnAccount(at, timedelta(), "The replacement runs on claude3.", "claude5",
+                                                 account="claude3")
+        cases = (("resume failed", failure, False, failure),
+                 ("admission before the signal", moves.MemberMoving(at, "claude5"), True, interrupted),
+                 ("unconfirmed stop", unconfirmed, True, replace(unconfirmed, stopped=True)),
+                 ("replacement stays on its account", retained, True, retained))
+        stop_lines = cast(Callable[[moves.MoveProgress, str], str], vars(accounts)["_stop_move_lines"])
+        name = "i1716-gomez-4-stop-move-director"
+        identity = self.add_director(name)
+        for index, (case, state, receipt, expected) in enumerate(cases, start=1):
+            with self.subTest(case=case):
+                earlier = moves.native_group_claim(identity, identity)
+                batch = f"{index:032x}"
+                member = moves.MoveMemberProgress(moves.MoveMember(identity, "director"), state, source_account="claude4")
+                progress = moves.MoveProgress(batch, "units", "claude5", "", moves.MoveInitiator.CONSOLE, at, (member,))
+                moves.write_latest_request(identity, moves.LatestMoveRequest(batch, "group:units"),
+                                           name=name, test_role=True)
+                if isinstance(earlier, moves.MemberMoveClaim):
+                    self.assertEqual(moves.group_admission_target(earlier.request.operation, identity), "claude5")
+                    self.assertTrue(moves.finish_member_move(staff.StaffId(identity), earlier))
+                if receipt:
+                    fence = moves.read_group_admission_fence(batch, identity, identity, "")
+                    self.assertIsInstance(moves.admit_group_member(fence, "claude5"), moves.MemberMoveClaim)
+                    fence = moves.read_group_admission_fence(batch, identity, identity, "")
+                    self.assertIs(moves.admit_group_member(fence, "claude6"), moves.NoAdmittedMemberMove.NONE)
+                    self.assertEqual(moves.group_admission_target(batch, identity), "claude5")
+                moves.write_move_progress(moves.TrackedMove(progress, moves.own_claim_owner(), at))
+                moves.finish_stopped_group_batch(moves.read_tracked_move(batch),
+                                                moves.GroupStopRequest("claude6", "prior selection", at))
+
+                recovery = moves.read_latest_request(identity)
+                finished = moves.read_tracked_move(batch)
+                if isinstance(expected, moves.MemberRetainedOnAccount):
+                    self.assertIsInstance(recovery, moves.NoLatestMoveRequest)
+                    self.assertIn("director: not moved, stays on claude3.", stop_lines(finished.progress, "claude6"))
+                else:
+                    assert isinstance(recovery, moves.LatestMoveRequest)
+                    self.assertNotEqual(recovery.request_id, batch)
+                    self.assertEqual(recovery.target, "claude5")
+                self.assertEqual(finished.progress.members[0].state, expected)
+                self.assertEqual((finished.progress.moved_count, finished.progress.not_moved_count), (0, 1))
+
+
+class MoveRegistryTests(unittest.TestCase):
+    home: Path = Path()
+    directory: Path = Path()
+    identity: str = fixture_runtime_id("registry move")
+
+    @override
+    def setUp(self) -> None:
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(scratch_account_home(self.home, {"XDG_STATE_HOME": str(self.home / "state")}, clear=True))
+        self.directory = session_records.sessions_dir()
+        self.directory.mkdir(parents=True)
+        _ = self.enterContext(patch.object(session_records, "process_start", return_value="generation"))
+        _ = self.enterContext(patch.object(os, "kill"))
+
+    def register(self, pid: int, identity: str, *, started: str = "generation") -> Path:
+        path = self.directory / f"{pid}.json"
+        _ = path.write_text(json.dumps({"pid": pid, "sessionId": identity, "procStart": started,
+                                        "name": "fixture", "messagingSocketPath": "", "updatedAt": 1}))
+        return path
+
+    def test_hand_move_retry_keeps_the_queue_format_when_it_transfers(self) -> None:
+        request_id = "a" * 32
+        retry = moves.SavedMoveRequestKey("b" * 32, "group:showrunners", False)
+        owner = moves.ClaimOwner(123, "parent")
+        child = moves.ClaimOwner(456, "child")
+        saved = moves.latest_request_path(self.identity)
+        queue = saved.parent.with_name("hand-move-queues") / saved.name
+
+        self.assertEqual(moves.queue_hand_move(self.identity, request_id, owner, retry=retry), retry)
+        self.assertEqual(cast(object, json.loads(queue.read_text())), {request_id: [owner.pid, owner.start]})
+        self.assertTrue(moves.set_claim_owner(self.identity, request_id, child))
+        self.assertEqual(cast(object, json.loads(queue.read_text())), {request_id: [child.pid, child.start]})
+        self.assertEqual(moves.queue_hand_move(self.identity, request_id, child), retry)
+
+        moves.end_hand_move(self.identity, request_id)
+        self.assertIsInstance(moves.queue_hand_move(self.identity, request_id, owner), moves.NoSavedMoveRetry)
+
+    def test_invalid_retry_metadata_does_not_block_a_new_hand_move(self) -> None:
+        request_id = "a" * 32
+        saved = moves.latest_request_path(self.identity)
+        retries = saved.parent.with_name("hand-move-retries") / saved.name
+        retries.parent.mkdir(parents=True)
+        _ = retries.write_text("null")
+
+        _ = moves.queue_hand_move(self.identity, request_id, moves.ClaimOwner(123, "parent"))
+
+        self.assertTrue(moves.hand_move_is_queued(self.identity, request_id))
+        self.assertFalse(retries.exists())
+
+    def test_an_unreadable_other_record_cannot_hide_a_live_session(self) -> None:
+        other = self.directory / "123.json"
+        target = self.register(456, self.identity)
+        for contents in ("{", json.dumps({
+                "pid": 123, "sessionId": fixture_runtime_id("another move"), "procStart": "generation",
+        })):
+            _ = other.write_text(contents)
+            with (self.subTest(contents=contents),
+                  patch.object(Path, "iterdir", return_value=iter((other, target))),
+                  patch.object(time, "monotonic", return_value=0.25),
+                  patch.object(time, "sleep") as sleep):
+                self.assertEqual(session_records.session_liveness(self.identity, deadline=0.3),
+                                 session_records.LiveSessionProcess(456))
+            sleep.assert_not_called()
+        target.unlink()
+
+        def check_pid(pid: int, signal: int) -> None:
+            self.assertEqual(signal, 0)
+            if pid == 456:
+                raise ProcessLookupError()
+            self.fail(f"checked unrelated process {pid}")
+
+        with patch.object(os, "kill", side_effect=check_pid):
+            observed = session_records.session_liveness_at_process(
+                self.identity, session_records.LiveSessionProcess(456, "generation"), deadline=float("inf"))
+        self.assertEqual(observed, session_records.SessionNotLive())
+
+        policy = session_records.retry_policy()
+        after_two_scans = (2 * policy.registry_reads + 1) * policy.registry_delay_seconds
+        normal_deadline = after_two_scans + 1
+        config = Path(os.environ["CONF_DIR"])
+        _ = write_config_fixture(config / "shutdown.conf")
+        stop_move = cast(Callable[[stop_resume.MoveStopAttempt, float], stop_results.StopResult],
+                         vars(stop_resume)["_stop_move"])
+        member = stop_resume.ResolvedMoveMember(pane_launch.NativeLaunchReference(self.identity), "fixture")
+        attempt = stop_resume.MoveStopAttempt(
+            stop_resume.MoveStopTarget(member, self.identity, stop_resume.StoppedMoveSource()),
+            lambda: self.fail("a missing session must not record a stop"))
+        for written_at, deadline, via_worker, zero_delay, resume_at in (
+                (after_two_scans, normal_deadline, False, False, 0.0),
+                (None, normal_deadline, False, False, 0.0),
+                (after_two_scans, normal_deadline, True, False, 0.0),
+                (0.32, 0.35, False, False, 0.0),
+                (0.34, 0.35, False, False, 0.0),
+                (0.349, 0.35, False, False, 0.0),
+                (0.349, 0.35, False, False, 0.47),
+                (None, normal_deadline, False, True, 0.0)):
+            now = 0.0
+            _ = other.write_text("{")
+            if zero_delay:
+                _ = write_config_fixture(config / "session_retries.conf", "registry_reads=1\nregistry_delay_seconds=0\n")
+
+            def advance(delay: float) -> None:
+                nonlocal now
+                if zero_delay:
+                    self.fail("invalid retry settings must stop the lookup before a pause")
+                wake_at = now + delay
+                if wake_at >= deadline:
+                    wake_at = max(wake_at, resume_at)
+                if written_at is not None and now < written_at <= wake_at:
+                    now = written_at
+                    _ = self.register(123, fixture_runtime_id("another move"))
+                now = wake_at
+
+            with (self.subTest(written_at=written_at, deadline=deadline, via_worker=via_worker, zero_delay=zero_delay,
+                               resume_at=resume_at),
+                  patch.object(time, "monotonic", lambda: now),
+                  patch.object(stop_resume, "monotonic", lambda: now),
+                  patch.object(time, "sleep", advance),
+                  patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(())),
+                  patch.object(herdr, "shared_session", return_value="fixture"),
+                  patch.object(pane_record, "read_strict", return_value={})):
+                if via_worker:
+                    stopped = stop_move(attempt, float("inf"))
+                else:
+                    with operation_deadline.within(deadline):
+                        stopped = stop_resume.stop_target(self.identity, strict=True)
+                if zero_delay:
+                    assert isinstance(stopped, stop_results.StopFailed)
+                    self.assertIn("registry_delay_seconds='0': expected a finite delay greater than zero", stopped.reason)
+                elif written_at is not None:
+                    self.assertEqual(stopped, stop_results.SessionNotFound(self.identity))
+                    self.assertGreaterEqual(now, written_at)
+                else:
+                    self.assertIsInstance(stopped, stop_results.StopUnproved)
+                    self.assertGreaterEqual(now, deadline)
+
+    def test_a_move_waits_for_its_own_registry_write_past_the_short_retry_limit(self) -> None:
+        path = self.directory / "456.json"
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "shutdown.conf")
+        policy = session_records.retry_policy()
+        move = cast(Callable[[str, str, str, str, float, herdr.Herdr, float], stop_resume.ResumeResult],
+                    vars(stop_resume)["_resume_move"])
+        after_short_retries = (2 * policy.registry_reads + 1) * policy.registry_delay_seconds
+        iterdir = Path.iterdir
+        for written_at, confirming, deadline, scan_crosses_deadline in (
+                (after_short_retries, False, after_short_retries + 1, False),
+                (3.6, True, 4.6, False), (3.61, True, 3.625, False),
+                (3.61, False, 3.625, False), (3.61, False, 3.625, True)):
+            now = 0.0
+            _ = path.write_text("{")
+
+            def advance(delay: float) -> None:
+                nonlocal now
+                now += delay
+                if now >= written_at:
+                    _ = self.register(456, self.identity)
+
+            def scan(directory: Path) -> Iterator[Path]:
+                if scan_crosses_deadline and directory == self.directory and now == 0.0:
+                    advance(deadline)
+                return iterdir(directory)
+
+            with (self.subTest(written_at=written_at, confirming=confirming, deadline=deadline,
+                               scan_crosses_deadline=scan_crosses_deadline),
+                  patch.object(time, "monotonic", lambda: now),
+                  patch.object(stop_resume, "monotonic", lambda: now),
+                  patch.object(time, "sleep", advance),
+                  patch.object(Path, "iterdir", scan),
+                  patch.object(account, "process_config_dir", return_value=account.ConfiguredClaudeFolder(
+                      self.home / ".claude6"))):
+                if confirming:
+                    resumed = stop_results.ClaudeUp(self.identity, "w1:p1", "claude6", pid=456)
+
+                    def check_stay(*_arguments: object) -> str:
+                        self.assertEqual(worker_lifecycle.effective_deadline(), deadline)
+                        return ""
+
+                    with (patch.object(stop_resume, "resume", return_value=resumed),
+                          patch.object(stop_resume, "_check_stay", side_effect=check_stay) as stay,
+                          patch.object(stop_resume, "_early_exit") as early_exit,
+                          patch.object(Path, "iterdir", side_effect=AssertionError("scanned unrelated records"))):
+                        observed = move(self.identity, "claude6", "", "move", now, herdr.Herdr("fixture"), deadline)
+                    stay.assert_called_once_with(self.identity, "w1:p1", "claude6", 456, "generation", "", "move")
+                    early_exit.assert_not_called()
+                else:
+                    with operation_deadline.within(deadline):
+                        observed = stop_resume.running_on_account(self.identity, "w1:p1")
+                assert isinstance(observed, stop_results.ClaudeUp)
+                self.assertEqual((observed.session_id, observed.account, observed.pid), (self.identity, "claude6", 456))
+                self.assertGreaterEqual(now, written_at)
+                self.assertLessEqual(now, deadline)
+
+    def test_the_registry_limits_mac_process_reads_to_the_remaining_deadline(self) -> None:
+        other = self.directory / "123.json"
+        target = self.register(456, self.identity)
+        started = "Wed Dec  2 12:25:21 2026"
+        _ = target.write_text(target.read_text().replace("generation", started))
+        read_text = Path.read_text
+
+        def read_ps(arguments: list[str], *, timeout: float, **options: object) -> subprocess.CompletedProcess[str]:
+            self.assertTrue(options["capture_output"])
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, 0.05)
+            return subprocess.CompletedProcess(arguments, 0, f"{started} S", "")
+
+        for expired in (False, True):
+            _ = other.write_text("{" if expired else json.dumps({
+                "pid": 123, "sessionId": fixture_runtime_id("other mac session"), "procStart": started,
+            }))
+            now = 0.25
+
+            def read(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
+                nonlocal now
+                if path == other and expired:
+                    now = 0.3
+                return read_text(path, encoding=encoding, errors=errors)
+
+            with (self.subTest(expired=expired),
+                  patch.object(Path, "iterdir", return_value=iter((target, other))),
+                  patch.object(Path, "read_text", read),
+                  patch.object(time, "monotonic", lambda: now),
+                  patch.object(session_records, "sys", SimpleNamespace(platform="darwin")),
+                  patch.object(process_probe, "sys", SimpleNamespace(platform="darwin")),
+                  patch.object(subprocess, "run", side_effect=read_ps) as ps):
+                observed = session_records.session_liveness(self.identity, deadline=0.3)
+            if expired:
+                self.assertIsInstance(observed, session_records.SessionLivenessUnknown)
+                ps.assert_not_called()
             else:
-                code, outcome_text, error = self.fixture.cli()
-                self.assertEqual((code, error), (0, ""))
-        launch.assert_called_once()
-        self.assertIn("kept name: closed its unconfirmed restart record; the session is running",
-                      output.getvalue() + outcome_text)
-        current = shutdown_record.find_session(login, identity)
-        assert current is not None
-        self.assertEqual(current.get("target"), "claude3")
-        self.assertEqual(current["progress"]["kind"], "waiting")
-        self.assertNotEqual(current["request_id"], saved["request_id"])
-        self.assertEqual(self.archived_records(), [saved])
-        self.assertIn(previous_failure, moves.read_moves())
-        self.assertTrue(any(item["kind"] == "requested" and item.get("cause") == ("auto" if automatic else "by hand")
-                            for item in moves.read_moves()))
+                self.assertEqual(observed, session_records.LiveSessionProcess(456))
+                self.assertEqual(ps.call_count, 2)
 
-    def test_hand_move_archives_live_unconfirmed_restart_before_starting_the_new_move(self) -> None:
-        self.assert_move_closes_record(automatic=False)
+        same_process = cast(Callable[[int, str], bool], vars(stop_resume)["_same_process"])
+        with (self.subTest(inherited_stop_deadline=True),
+              patch.object(time, "monotonic", return_value=0.25),
+              patch.object(session_records, "sys", SimpleNamespace(platform="darwin")),
+              patch.object(session_records, "process_start", process_identity.process_start),
+              patch.object(process_identity, "sys", SimpleNamespace(platform="darwin")),
+              patch.object(process_probe, "sys", SimpleNamespace(platform="darwin")),
+              patch.object(subprocess, "run", side_effect=read_ps),
+              operation_deadline.within(0.3)):
+            self.assertTrue(same_process(456, started))
 
-    def test_auto_move_archives_live_unconfirmed_restart_before_starting_the_new_move(self) -> None:
-        self.assert_move_closes_record(automatic=True)
+        deadline = 0.35
+        delay = session_records.retry_policy().registry_delay_seconds
+        _ = other.write_text(json.dumps({"pid": 123, "sessionId": fixture_runtime_id("other mac session"),
+                                        "procStart": started}))
+        relay_directory = relay_senders_directory()
+        relay_directory.mkdir(parents=True)
+        for saved_relay in (False, True):
+            now = deadline + delay / 4
+            probed: list[int] = []
+            if saved_relay:
+                _ = (relay_directory / "456").write_text("fixture")
+                _ = (relay_directory / "456.identity").write_text(json.dumps({"sender": "fixture", "started": "old"}))
 
-    def test_move_retains_another_requests_record_replaced_during_the_liveness_check(self) -> None:
-        saved = self.failed_record()
+            def slow_ps(arguments: Sequence[str], *, timeout: float, **options: object) -> subprocess.CompletedProcess[str]:
+                nonlocal now
+                self.assertTrue(options["capture_output"])
+                pid = int(arguments[arguments.index("-p") + 1])
+                probed.append(pid)
+                if pid == 123:
+                    now += delay / 4
+                    return subprocess.CompletedProcess(arguments, 0, f"{started} S" if "stat=" in arguments else started)
+                now += timeout
+                raise subprocess.TimeoutExpired(arguments, timeout)
 
-        def replace_record(_owner: inventory.Session) -> restart.SessionLive:
-            def change(current: shutdown_record.SessionShutdown) -> None:
-                current["request_id"] = "replacement-request"
-                current["progress"] = shutdown_record.SessionNeedsManualRestart(
-                    kind="manual restart", command="scratch recovery")
-            _ = shutdown_record.update_session(saved["login"], "move-id", change)
-            return restart.SessionLive()
+            with (self.subTest(final_scan=True, saved_relay=saved_relay),
+                  patch.object(Path, "iterdir", return_value=iter((other, target))),
+                  patch.object(time, "monotonic", lambda: now),
+                  patch.object(stop_resume, "monotonic", lambda: now),
+                  patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(())),
+                  patch.object(session_records, "sys", SimpleNamespace(platform="darwin")),
+                  patch.object(session_records, "process_start", process_identity.process_start),
+                  patch.object(process_identity, "sys", SimpleNamespace(platform="darwin")),
+                  patch.object(process_probe, "sys", SimpleNamespace(platform="darwin")),
+                  patch.object(subprocess, "run", side_effect=slow_ps),
+                  operation_deadline.within(deadline)):
+                stopped = stop_resume.stop_target(self.identity, strict=True)
+                self.assertIsInstance(stopped, stop_results.StopUnproved)
+                self.assertEqual(probed, [123, 456])
+                self.assertAlmostEqual(now, deadline + delay)
 
-        with (patch.object(restart, "_owner_liveness", side_effect=replace_record) as observed,
-              patch.object(restart, "_session_liveness", return_value=restart.SessionLive()),
-              patch.object(subprocess, "run") as launch,
-              patch.object(shutdown_record, "acknowledge_snapshot") as acknowledge,
-              redirect_stdout(io.StringIO())):
-            outcome = accounts.move_sessions(("move-id",), "claude3", why="auto: exhausted",
-                origin=accounts.AutoOrigin())[0]
-        self.assertIsInstance(outcome, accounts.SessionMoveRefused)
-        assert isinstance(outcome, accounts.SessionMoveRefused)
-        self.assertIn("already has a shutdown in progress", outcome.reason)
-        observed.assert_called_once()
-        current = shutdown_record.find_session(saved["login"], "move-id")
-        assert current is not None
-        self.assertEqual(current["request_id"], "replacement-request")
-        self.assertEqual(current["progress"], {"kind": "manual restart", "command": "scratch recovery"})
-        self.assertEqual(self.archived_records(), [])
-        launch.assert_not_called()
-        acknowledge.assert_not_called()
+        with self.subTest(legacy=True), socket.socket(socket.AF_UNIX) as connection:
+            socket_path = self.home / "socket"
+            connection.bind(str(socket_path))
+            other.unlink()
+            _ = target.write_text(json.dumps({"pid": 456, "sessionId": self.identity, "name": "fixture",
+                "messagingSocketPath": str(socket_path), "updatedAt": 1}))
+            registry = session_records.read_registry()
+            now = 0.25
+            with patch.object(time, "monotonic", lambda: now), operation_deadline.within(0.3):
+                self.assertEqual(session_records.session_liveness(self.identity, registry=registry),
+                                 session_records.LiveSessionProcess(456))
+                now = 0.3
+                self.assertIsInstance(session_records.session_liveness(self.identity, registry=registry),
+                                      session_records.SessionLivenessUnknown)
+                self.assertIsInstance(session_records.session_liveness(self.identity),
+                                      session_records.SessionLivenessUnknown)
 
-    def test_shared_move_to_the_current_account_refuses_without_closing_its_record(self) -> None:
-        saved = self.failed_record()
-        with (patch.object(restart, "_owner_liveness", return_value=restart.SessionLive()),
-              patch.object(restart, "_session_liveness", return_value=restart.SessionLive()),
-              patch.object(subprocess, "run") as launch,
-              patch.object(shutdown_record, "acknowledge_snapshot") as acknowledge,
-              redirect_stdout(io.StringIO()) as output):
-            outcome = accounts.move_sessions(("move-id",), "claude1", why="auto: exhausted",
-                origin=accounts.AutoOrigin())[0]
-        self.assertIsInstance(outcome, accounts.SessionMoveRefused)
-        assert isinstance(outcome, accounts.SessionMoveRefused)
-        self.assertEqual(outcome.reason, "already on claude1")
-        self.assertNotIn("closed its unconfirmed", output.getvalue())
-        self.assertEqual(shutdown_record.find_session(saved["login"], "move-id"), saved)
-        self.assertEqual(self.archived_records(), [])
-        launch.assert_not_called()
-        acknowledge.assert_not_called()
+    def test_a_proved_target_repairs_a_saved_failure(self) -> None:
+        now = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        failure = moves.MemberMoveFailed(now, timedelta(seconds=1), "session registry unreadable", "claude6")
+        owner = staff.StaffRow(staff.StaffId(fixture_runtime_id("moved unit")), "unit", "fixture", staff.StaffRoot(),
+                               current_session=staff.native_id(self.identity), unit_type=staff.UnitDetails("direct"))
+        cases = (
+            (456, self.identity, ".claude6", "generation", True),
+            (457, fixture_runtime_id("on the source"), ".claude4", "generation", False),
+            (458, fixture_runtime_id("reused pid"), ".claude6", "old generation", False),
+            (459, fixture_runtime_id("moved native session"), ".claude6", "generation", True),
+            (460, fixture_runtime_id("different folder"), "example/.claude6", "generation", False),
+        )
+        members: list[moves.MoveMemberProgress] = []
+        expected: list[moves.MoveMemberState] = []
+        homes: dict[int, Path] = {}
+        for pid, identity, directory, started, recovered in cases:
+            reference, kind = ((owner.id, moves.MoveMemberKind.STAFF) if identity == owner.current_session
+                               else (identity, moves.MoveMemberKind.NATIVE))
+            members.append(moves.MoveMemberProgress(moves.MoveMember(reference, Path(directory).name[1:]), failure, kind))
+            expected.append(moves.MemberMoved(now, failure.elapsed, target="claude6") if recovered else failure)
+            homes[pid] = self.home / directory
+            _ = self.register(pid, identity, started=started)
+        move = moves.MoveProgress("b" * 32, "units", "claude6", "", moves.MoveInitiator.HAND, now, tuple(members))
+        tracked = moves.TrackedMove(move, moves.ClaimOwner(21, "move process"), now)
 
-    def test_move_keeps_unknown_dead_and_other_shutdown_records(self) -> None:
-        failed = shutdown_record.SessionRestartFailed(kind="restart failed", at=STOPPED,
-                                                  reason="restart prompt not submitted")
-        cases: list[tuple[shutdown_record.SessionProgress,
-                          restart.SessionLive | restart.SessionNotLive |
-                          restart.SessionLivenessUnknown]] = [
-            (failed, restart.SessionNotLive()),
-            (failed, restart.SessionLivenessUnknown("scratch liveness unreadable")),
-            (shutdown_record.SessionWaiting(kind="waiting"), restart.SessionLive()),
-            (shutdown_record.SessionReaping(kind="reaping", at=STOPPED, because="account out of usage", detail="exhausted"), restart.SessionLive()),
-            (shutdown_record.SessionReadyToStop(kind="ready", at=STOPPED), restart.SessionLive()),
-            (shutdown_record.SessionHeldByUsageLimit(kind="held by usage limit", at=STOPPED), restart.SessionLive()),
-            (shutdown_record.SessionStopping(kind="stopping", at=STOPPED), restart.SessionLive()),
-            (shutdown_record.SessionStopped(kind="stopped", at=STOPPED), restart.SessionLive()),
-            (shutdown_record.SessionAlreadyGone(kind="already gone", at=STOPPED), restart.SessionLive()),
-            (shutdown_record.ProcessIdentityLost(kind="process identity lost", at=STOPPED), restart.SessionLive()),
-            (shutdown_record.SessionStopFailed(kind="stop failed", at=STOPPED, reason="stop refused"), restart.SessionLive()),
-            (shutdown_record.SessionRestarted(kind="restarted", at=STOPPED), restart.SessionLive()),
-            (shutdown_record.SessionRestarting(kind="restarting", at=STOPPED, prior=failed), restart.SessionLive()),
-            (shutdown_record.SessionRestoredTimersPending(kind="timers pending", at=STOPPED,
-                timers=[shutdown_record.PendingTimer(instance="fixture.timer", reason="timer unavailable")]), restart.SessionLive()),
-            (shutdown_record.SessionNeedsManualRestart(kind="manual restart", command="manual recovery"), restart.SessionLive()),
-        ]
-        for index, (progress, observed) in enumerate(cases):
-            for automatic in (False, True):
-                with (self.subTest(progress=progress, liveness=observed, automatic=automatic),
-                      patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.fixture.root / f"refused-{index}-{automatic}")})):
-                    saved = self.save_record(progress)
-                    with (patch.object(restart, "_owner_liveness", return_value=observed),
-                          patch.object(restart, "_session_liveness", return_value=observed),
-                          patch.object(subprocess, "run") as launch,
-                          patch.object(shutdown_record, "acknowledge_snapshot") as acknowledge,
-                          redirect_stdout(io.StringIO())):
-                        if automatic:
-                            result = accounts.move_sessions(("move-id",), "claude3", why="auto: exhausted",
-                                origin=accounts.AutoOrigin())[0]
-                            self.assertIsInstance(result, accounts.SessionMoveRefused)
-                        else:
-                            result = accounts.move("move-id", "claude3")
-                            self.assertIsInstance(result, accounts.MoveRefused)
-                        assert isinstance(result, (accounts.SessionMoveRefused, accounts.MoveRefused))
-                        self.assertIn("already has a shutdown in progress", result.reason)
-                    launch.assert_not_called()
-                    acknowledge.assert_not_called()
-                    self.assertEqual(shutdown_record.find_session(saved["login"], "move-id"), saved)
-                    self.assertEqual(self.archived_records(), [])
+        def configured(pid: int) -> account.ConfiguredClaudeFolder:
+            return account.ConfiguredClaudeFolder(homes[pid])
 
-    def test_dry_run_previews_closing_live_failed_record_without_archiving_or_acknowledging(self) -> None:
-        saved = self.failed_record()
-        before = self.fixture.disk_state()
-        with (patch.object(restart, "_owner_liveness", return_value=restart.SessionLive()),
-              patch.object(restart, "_session_liveness", return_value=restart.SessionLive()),
-              patch.object(subprocess, "run") as launch,
-              patch.object(shutdown_record, "acknowledge_snapshot") as acknowledge):
-            outcome = accounts.move("move-id", "claude3", dry_run=True)
-        self.assertIsInstance(outcome, accounts.MoveDryRun)
-        assert isinstance(outcome, accounts.MoveDryRun)
-        preview = "\n".join(outcome.lines)
-        self.assertIn("would close", preview)
-        self.assertIn("unconfirmed restart record", preview)
-        self.assertIn("move-id", preview)
-        self.assertEqual(self.fixture.disk_state(), before)
-        self.assertEqual(shutdown_record.find_session(saved["login"], "move-id"), saved)
-        self.assertEqual(self.archived_records(), [])
-        launch.assert_not_called()
-        acknowledge.assert_not_called()
+        machine_config = Path(os.environ["CONF_DIR"]) / "machines.conf"
+        for machine, local_platform, hostname_fails, ended, writer, recovers in (
+                ("", "linux", False, False, process_probe.Started("move process"), False),
+                ("", "linux", False, False, process_probe.Unreadable("writer status unreadable"), False),
+                ("", "linux", False, True, process_probe.Started("move process"), True),
+                ("", "linux", False, False, process_probe.Gone(), True),
+                ("Nates-MacBook-Pro-2023", "linux", False, True, process_probe.Gone(), False),
+                ("Nates-MacBook-Pro-2023", "darwin", False, True, process_probe.Gone(), False),
+                ("", "linux", True, True, process_probe.Gone(), True),
+                (role_map.ROLE_MAP_HOST, "linux", True, True, process_probe.Gone(), False)):
+            _ = write_config_fixture(machine_config, f"{role_map.ROLE_MAP_HOST}.platform={local_platform}\n")
+            hostname = Mock(return_value=role_map.ROLE_MAP_HOST,
+                            side_effect=OSError("hostname unavailable") if hostname_fails else None)
+            with (self.subTest(machine=machine, local_platform=local_platform, hostname_fails=hostname_fails,
+                               ended=ended, writer=writer),
+                  patch.object(moves, "socket", SimpleNamespace(gethostname=hostname)),
+                  patch.object(sys, "platform", "linux"),
+                  patch.object(process_probe, "process_start", return_value=writer),
+                  patch.object(account, "process_config_dir", side_effect=configured),
+                  patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((owner,)))):
+                tracked = replace(tracked, progress=replace(move, machine=machine))
+                if ended:
+                    moves.finish_move_progress(tracked)
+                else:
+                    moves.write_move_progress(tracked)
+                visible, = moves.read_move_progress()
+                if not machine:
+                    hostname.assert_not_called()
+                self.assertEqual(moves.read_tracked_move(move.batch_id).progress, visible)
+                self.assertEqual([row.state for row in visible.members], expected if recovers else [failure] * len(members))
+                if machine:
+                    self.assertEqual(visible, tracked.progress)
+                    self.assertEqual(moves.recorded_retryable_members((visible,)),
+                                     {(move.batch_id, row.member.reference) for row in members})
+
+    def test_move_progress_reads_machine_settings_once_only_when_a_row_can_recover(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "machines.conf")
+        now = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        member = moves.MoveMember(self.identity, "fixture")
+        moved = moves.MoveMemberProgress(member, moves.MemberMoved(now, timedelta(), target="claude6"),
+                                        moves.MoveMemberKind.NATIVE)
+        finished = moves.MoveProgress("a" * 32, "sessions", "claude6", "", moves.MoveInitiator.HAND, now,
+                                      (moved,), machine="Nates-MacBook-Pro-2023")
+        owner = moves.ClaimOwner(21, "move process")
+        moves.finish_move_progress(moves.TrackedMove(finished, owner, now))
+        failure = moves.MemberMoveFailed(now, timedelta(), "session registry unreadable", "claude6")
+        with (patch.object(sys, "platform", "linux"),
+              patch.object(socket, "gethostname", return_value="fixture-host"),
+              patch.object(machines, "workstations", wraps=machines.workstations) as workstations):
+            self.assertEqual(moves.read_move_progress(), (finished,))
+            workstations.assert_not_called()
+            for batch, machine in (("b" * 32, role_map.ROLE_MAP_HOST), ("c" * 32, finished.machine)):
+                progress = replace(finished, batch_id=batch, machine=machine, members=(replace(moved, state=failure),))
+                moves.finish_move_progress(moves.TrackedMove(progress, owner, now))
+            self.assertEqual(len(moves.read_move_progress()), 3)
+            workstations.assert_called_once_with()
 
 
 class MoveJournalTests(unittest.TestCase):
@@ -232,7 +997,7 @@ class MoveJournalTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)}, clear=True)))
+        _ = cast(object, self.enterContext(scratch_account_home(self.home, {"XDG_STATE_HOME": str(self.home / "state")}, clear=True)))
 
     def common(self, *, tool: str = "codex", subject: str = "workers") -> moves.MoveCommon:
         self.assertIn(tool, ("claude", "codex"))
@@ -240,7 +1005,7 @@ class MoveJournalTests(unittest.TestCase):
             tool="claude" if tool == "claude" else "codex", subject=subject, move_id="transition-1")
 
     def requested(self) -> moves.RequestedMove:
-        return {**self.common(), "kind": "requested", "from": "codex1", "to": "codex2",
+        return {**self.common(), "kind": "requested", "scope": "group", "from": "codex1", "to": "codex2",
             "why": "quota refusal", "window": "unknown", "cause": "refusal"}
 
     def test_replay_evidence_excludes_failed_requests_and_includes_scheduled_claude_routes(self) -> None:
@@ -356,7 +1121,7 @@ class MoveJournalTests(unittest.TestCase):
         self.assertEqual(route["why"], "refusal")
 
     def test_every_transition_kind_round_trips_without_losing_its_semantics(self) -> None:
-        entries: list[moves.MoveEntry] = [
+        entries: list[moves.MoveWriteEntry] = [
             self.requested(),
             moves.ConfirmedMove(**self.common(), kind="confirmed", home="/temporary/codex2", worker="worker-a"),
             moves.ConfirmedMove(**self.common(tool="claude", subject="conversation: unit"),
@@ -463,23 +1228,23 @@ class MoveJournalTests(unittest.TestCase):
         self.assertNotIn("default", rendered)
         self.assertEqual(path.read_bytes(), original)
 
-    def test_historical_source_uses_matching_shutdown_login_not_later_cutover(self) -> None:
+    def test_historical_source_uses_the_move_login_and_ignores_stale_shutdown_state(self) -> None:
         path = moves.store_file()
         path.parent.mkdir(parents=True)
         notes = self.home / "rust/hanadocs/agents"
         notes.mkdir(parents=True)
         _ = (notes / "claude2.md").write_text("---\nlogin: source@example.invalid\n---\n")
         _ = (notes / "claude3.md").write_text("---\nlogin: later@example.invalid\n---\n")
-        configuration = self.home / ".claude/config/accounts.json"
-        configuration.parent.mkdir(parents=True)
+        configuration = worker_names.migrated_accounts_state(self.home).file
+        configuration.parent.mkdir(parents=True, exist_ok=True)
         _ = configuration.write_text(json.dumps({"home_cutovers": [{"at": "2026-10-14T00:00:00Z",
             "label": "claude3", "login": "later@example.invalid"}]}))
         record = self.home / ".local/state/shutdown/session.json"
         record.parent.mkdir(parents=True)
-        _ = record.write_text(json.dumps({"request_id": "attempt", "login": "source@example.invalid",
+        _ = record.write_text(json.dumps({"request_id": "attempt", "login": "later@example.invalid",
             "source_label": "default", "session": {"config_dir": str(self.home / ".claude")}, "target": "default"}))
         original = json.dumps({**self.common(tool="claude"), "request_id": "attempt", "kind": "requested",
-            "from": "default", "to": "default", "window": "unknown", "why": "fixture"}) + "\n"
+            "from": "default", "to": "default", "login": "source@example.invalid", "window": "unknown", "why": "fixture"}) + "\n"
         _ = path.write_text(original)
         loaded = moves.read_moves()
         self.assertEqual(loaded[0].get("from"), "claude2")
@@ -510,7 +1275,7 @@ class MoveJournalTests(unittest.TestCase):
         self.assertEqual(roles.read_bytes(), role_bytes)
 
     def test_codex_home_cutover_resolves_only_earlier_moves_and_never_uses_claude_evidence(self) -> None:
-        configuration = self.home / ".claude/config/accounts.json"
+        configuration = worker_names.legacy_accounts_state(self.home).file
         configuration.parent.mkdir(parents=True)
         evidence = {"home_cutovers": [
             {"at": "2026-10-12T00:00:00Z", "label": "claude4", "login": "claude@example.invalid"},
@@ -534,6 +1299,10 @@ class MoveJournalTests(unittest.TestCase):
         self.assertEqual(loaded[0].get("from"), "codex2")
         self.assertEqual(loaded[1].get("to"), "codex2")
         self.assertEqual(loaded[2].get("label"), "codex2")
+        replay = moves.read_replay_evidence()
+        self.assertIsInstance(replay, moves.MoveReplayEvidence)
+        assert isinstance(replay, moves.MoveReplayEvidence)
+        self.assertEqual(list(replay.entries), loaded)
         for entry, home in ((loaded[3], self.home / ".codex"), (loaded[4], self.home / ".codex"),
                             (loaded[5], self.home / ".claude")):
             unresolved = entry.get("label")
@@ -542,6 +1311,10 @@ class MoveJournalTests(unittest.TestCase):
             self.assertEqual(unresolved.home, home)
         self.assertEqual(path.read_text(), original)
         self.assertEqual(configuration.read_bytes(), config_before)
+        migrated = worker_names.migrate_accounts_state()
+        self.assertEqual(moves.read_journal(), loaded)
+        self.assertEqual(migrated.file.read_bytes(), config_before)
+        self.assertFalse(configuration.exists())
 
     def test_codex_home_spelling_without_a_cutover_remains_unresolved_despite_todays_login(self) -> None:
         path = moves.store_file()
@@ -581,17 +1354,6 @@ class MoveJournalTests(unittest.TestCase):
                          [("refusal", "quota refusal"), ("auto", "auto: units-low")])
         self.assertEqual(json.loads(path.read_text().splitlines()[1])["cause"], "auto")
 
-    def test_invalid_move_cause_is_refused_by_writer_and_skipped_by_reader(self) -> None:
-        valid = self.requested()
-        moves.append_move(valid)
-        for cause in ("credits on", "", None, 7, ["credits off"]):
-            with self.subTest(cause=cause):
-                malformed = {**valid, "cause": cause}
-                with self.assertRaisesRegex(ValueError, "invalid account move"):
-                    moves.append_move(cast(moves.RequestedMove, cast(object, malformed)))
-                with moves.store_file().open("a", encoding="utf-8") as output:
-                    _ = output.write(json.dumps(malformed) + "\n")
-        self.assertEqual(moves.read_moves(), [valid])
 
     def test_hand_and_refusal_causes_survive_storage_and_legacy_requests_read_as_refusals(self) -> None:
         legacy = self.requested()
@@ -823,6 +1585,1435 @@ class MoveJournalTests(unittest.TestCase):
         unchanged = roles.stat().st_mtime_ns
         self.assertEqual(moves.read_moves()[0].get("from"), "codex3")
         self.assertEqual(roles.stat().st_mtime_ns, unchanged)
+
+
+class WorkerGroupPendingTests(StaffTestCase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.stop_requests: list[str] = []
+        self.failed_worker: str = ""
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        _ = self.enterContext(patch.object(unit_runs, "RUN_ROOT", self.root / "runs"))
+        _ = self.enterContext(patch.object(unit_runs, "FORMER_RUN_ROOT", self.root / "former-runs"))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"UNIT_RUN_DIR": "", "PLAN_DELEGATE_BOARD_DIR": ""})))
+        home = Path(os.environ["HOME"])
+        home.mkdir(parents=True, exist_ok=True)
+        _ = self.enterContext(scratch_account_home(home, {"XDG_STATE_HOME": str(home / "state")}, clear=False))
+        Path(os.environ["NOTIFIER_SESSIONS_DIR"]).mkdir(parents=True, exist_ok=True)
+        _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
+        _ = (home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "fixture@example.invalid"}}))
+        create_claude_account("claude1", "claude@example.invalid")
+        write_claude_move_credentials(accounts.account_dir("claude1"))
+        notes = note_file.notes_dir()
+        _ = (notes / note_file.note_name("codex1")).write_text("---\nlogin: codex@example.invalid\n---\n")
+        binary = self.root / "bin"
+        binary.mkdir(exist_ok=True)
+        codex = binary / "codex"
+        _ = codex.write_text("#!" + sys.executable + "\n" +
+            "import json, sys\nfor line in sys.stdin:\n"
+            + "    request = json.loads(line)\n"
+            + "    if 'id' in request:\n"
+            + "        print(json.dumps({'id': request['id'], 'result': {}}), flush=True)\n")
+        codex.chmod(0o700)
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"PATH": str(binary) + os.pathsep + os.environ.get("PATH", "")})))
+        self.assertEqual(accounts.setup("codex1"), [])
+        write_codex_auth(home / ".codex1", "codex@example.invalid")
+        report = agent_accounts.Report("Codex", email="codex@example.invalid",
+            quotas=[agent_accounts.Quota("Weekly", 80, datetime.now(timezone.utc) + timedelta(days=1))])
+        _ = self.enterContext(patch.object(accounts, "_codex_live", return_value=report))
+        self.stop_requests.clear()
+        self.failed_worker = ""
+        patches = [
+            cast(object, self.enterContext(patch.object(pane_moves, "_move_locked", side_effect=self.stop_worker))),
+            cast(object, self.enterContext(patch.object(worker_panes, "worker_run", return_value=self.root / "pane-run"))),
+        ]
+        self.addCleanup(patches.clear)
+        _ = self.enterContext(patch.object(accounts, "SCRIPTS", self.root / "no-launchers"))
+        _ = self.enterContext(patch.object(herdr, "Herdr", autospec=True))
+        _ = self.enterContext(patch.object(worker_panes, "observe", side_effect=self.stopped_workers))
+
+    @staticmethod
+    def stopped_workers(parent: staff.StaffId, record: staff.StaffSnapshot) -> list[worker_panes.WorkerPane]:
+        return [worker_panes.StoppedWorker(row, "fixture-pane", "fixture-terminal")
+                for row in record.find(kind="worker", parent=parent)]
+
+    def stop_worker(self, move: pane_moves.WorkerMove,
+                    hold: worker_panes.WorkerLockHold, *, test_move: bool,
+                    prepared: object = ...
+                    ) -> accounts.SessionMoveOutcome | pane_moves.WorkerMoveNeedsAdmission:
+        del hold, prepared
+        if test_move and move.row.id == self.failed_worker:
+            return pane_moves.WorkerMoveNeedsAdmission(move, "claude2")
+        self.stop_requests.append(move.row.id)
+        if move.row.id == self.failed_worker:
+            return accounts.SessionMoveRefused(move.row.id, "source process could not stop")
+        return stop_results.ResumePending(move.row.id, move.target, "destination is not ready")
+
+    def worker(self, name: str, family: Literal["claude", "codex"]) -> tuple[staff.StaffRow, Path]:
+        owner = fixture_member("showrunner", name="history-owner")
+        unit = fixture_member("unit", name="history-unit", parent=owner.id,
+                              worktree=staff.PresentWorktree("natedev", self.root))
+        backend = staff.ClaudeBackend() if family == "claude" else staff.CodexBackend(Path(os.environ["HOME"]) / ".codex")
+        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(Path.home() / ".claude")}):
+            row = fixture_worker(name, unit.id, backend=backend)
+        if isinstance(backend, staff.CodexBackend):
+            transcript = backend.codex_home / "sessions" / f"{row.current_session}.jsonl"
+            _ = transcript.rename(transcript.with_name("rollout-" + transcript.name))
+        row = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
+        run = self.root / "old-runs" / name
+        run.mkdir(parents=True)
+        write_text_atomic(run / "progress_history_state.json", json.dumps({"owner_staff_id": unit.id}))
+        _ = staff.update_current_session(unit.current_session, staff.native_id(fixture_runtime_id("replacement director")))
+        return row, run
+
+
+    def test_account_moves_stop_fixed_workers_and_keep_pending_rows_in_both_families(self) -> None:
+        for family in ("claude", "codex"):
+            for target in ("codex1", "claude1"):
+                with self.subTest(family=family, target=target):
+                    self.stop_requests.clear()
+                    row, run = self.worker("worker-" + family + target, family)
+                    if target.startswith("codex"):
+                        role_map.write_role_map(role_map.RoleMapChange("workers", target, "fixture selection", datetime.now(timezone.utc).isoformat()))
+                    before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+                    result = accounts.move_workers(target, dry_run=True)
+                    assert isinstance(result, accounts.GroupMoveDryRun)
+                    same_family = target.startswith(family)
+                    preview = f"would close its idle pane; the next assign resumes it on {target}"
+                    self.assertEqual(result.lines, (f"{row.name} ({row.id}): {preview}",) if same_family else ())
+                    if same_family:
+                        self.assertIn(str(row.id), "\n".join(result.lines))
+                        self.assertIn(target, "\n".join(result.lines))
+                    self.assertEqual({path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}, before)
+                    self.assertEqual(staff.by_id(row.id), row)
+                    self.assertEqual(self.stop_requests, [])
+                    inbox = session_staff.inbox_path(row.id)
+                    inbox.parent.mkdir(parents=True, exist_ok=True)
+                    write_text_atomic(inbox, '{"messages": ["held assignment"], "accepting_messages": true}')
+                    reference = (run / "progress_history_state.json").read_bytes(), inbox.read_bytes()
+                    saved = self.staff_file.read_bytes()
+                    with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                        code = accounts.main(["move", "workers", target])
+                    self.assertEqual(code, 1 if same_family else 0, output.getvalue() + errors.getvalue())
+                    self.assertEqual(self.stop_requests, [row.id] if same_family else [])
+                    self.assertEqual(staff.by_id(row.id), row)
+                    self.assertEqual(self.staff_file.read_bytes(), saved)
+                    self.assertEqual(((run / "progress_history_state.json").read_bytes(), inbox.read_bytes()), reference)
+                    self.assertEqual(session_staff.worker_directory(staff.local_snapshot(), row.id), self.root)
+                    lines = (output.getvalue() + errors.getvalue()).splitlines()
+                    self.assertEqual(len(lines), 1 if same_family else 0, lines)
+                    if same_family:
+                        self.assertIn(str(row.id), lines[0])
+                        self.assertIn(target, lines[0])
+                        self.assertIn("pending", lines[0])
+                    self.assertEqual(staff.retire(row.id), row)
+
+    def test_one_failed_stop_reports_the_worker_and_keeps_other_moves_pending(self) -> None:
+        for failure in ("stop", "locked", "malformed-claim"):
+            with self.subTest(failure=failure):
+                self.stop_requests.clear()
+                name = "i1716-gomez-4-malformed-worker" if failure == "malformed-claim" else "first-fails-" + failure
+                failed, failed_run = self.worker(name, "claude")
+                healthy, healthy_run = self.worker("second-works-" + failure, "claude")
+                saved = {path: path.read_bytes() for run in (failed_run, healthy_run) for path in run.iterdir()}
+                before = self.staff_file.read_bytes()
+                self.failed_worker = failed.id
+                if failure == "malformed-claim":
+                    path = moves.store_file().parent / "member-move-claims" / moves.native_row_key(failed.id)
+                    path.parent.mkdir(parents=True)
+                    write_text_atomic(path, "{} invalid claim")
+                lock_path = self.staff_file.parent / "locks" / f"{failed.id}.lock"
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                with lock_path.open("a") as lock:
+                    if failure == "locked":
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                        code = accounts.main(["move", "workers", "claude1"])
+                self.assertEqual(code, 1)
+                self.assertEqual(set(self.stop_requests),
+                                 {failed.id, healthy.id} if failure == "stop" else {healthy.id})
+                self.assertEqual(len(self.stop_requests), 2 if failure == "stop" else 1)
+                self.assertEqual(staff.by_id(failed.id), failed)
+                self.assertEqual(staff.by_id(healthy.id), healthy)
+                self.assertEqual(self.staff_file.read_bytes(), before)
+                self.assertEqual({path: path.read_bytes() for run in (failed_run, healthy_run) for path in run.iterdir()}, saved)
+                lines = (output.getvalue() + errors.getvalue()).splitlines()
+                self.assertEqual(len(lines), 2, lines)
+                failed_line = next(line for line in lines if str(failed.id) in line)
+                healthy_line = next(line for line in lines if str(healthy.id) in line)
+                expected = {"stop": "source process could not stop", "locked": "dispatch lock is held",
+                            "malformed-claim": "Extra data"}
+                self.assertIn(expected[failure], failed_line)
+                self.assertIn("pending", healthy_line)
+                self.assertIn("claude1", healthy_line)
+                _ = staff.retire(failed.id)
+                _ = staff.retire(healthy.id)
+
+
+@dataclass
+class MoveFileTrace:
+    staff_reads: list[tuple[str, str]] = field(default_factory=list)
+    requests: list[dict[str, object]] = field(default_factory=list)
+    group_writes: list[dict[str, object]] = field(default_factory=list)
+
+
+@contextmanager
+def record_move_files() -> Generator[MoveFileTrace]:
+    trace = MoveFileTrace()
+    initial_snapshot = staff.initial_snapshot
+    local_snapshot = staff.local_snapshot
+    def initial() -> staff.StaffSnapshot:
+        trace.staff_reads.append(("initial", stack(context=0)[1].function))
+        return initial_snapshot()
+
+    def local() -> staff.StaffSnapshot:
+        trace.staff_reads.append(("local", stack(context=0)[1].function))
+        return local_snapshot()
+
+    def write(path: Path, content: str, *, new_file_mode: int | None = None,
+              before_replace: Callable[[], None] | None = None) -> None:
+        write_text_atomic(path, content, new_file_mode=new_file_mode, before_replace=before_replace)
+        if path.parent.name == "latest-requests":
+            trace.requests.append(cast(dict[str, object], json.loads(content)))
+        elif path.name == "groups.json":
+            trace.group_writes.append(cast(dict[str, object], json.loads(content)))
+
+    with (patch.object(staff, "initial_snapshot", new=initial), patch.object(staff, "local_snapshot", new=local),
+          patch.object(moves, "write_text_atomic", new=write)):
+        yield trace
+
+
+class WorkerGroupAdmissionTests(unittest.TestCase):
+    def test_live_worker_sends_the_base_pane_move_requests(self) -> None:
+        self.exercise_old_authority_worker("implementer", development=False)
+
+    def test_test_worker_move_falls_back_on_an_old_authority(self) -> None:
+        self.exercise_old_authority_worker("i1716-gomez-4-old-authority-worker", development=True)
+
+    def exercise_old_authority_worker(self, name: str, *, development: bool) -> None:
+        from scripts.accounts.test_accounts import PaneWorkerMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        worker = fixture.worker(name)
+        fixture.dispatch(worker)
+        role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture selection.",
+                                                     datetime.now(timezone.utc).isoformat()))
+        requests: list[tuple[str, ...]] = []
+        base_pin_write = ("member-pin-write", worker.id, "showrunners", "claude2")
+        base_pin_read = ("member-pin-read", worker.id, "showrunners")
+
+        def old_authority(arguments: tuple[str, ...]) -> str:
+            requests.append(arguments)
+            if arguments[0].startswith("member-") and arguments not in (base_pin_write, base_pin_read):
+                raise role_map.RemoteCommandRefused("accounts: invalid member pin request")
+            output = io.StringIO()
+            with patch.object(role_map, "is_role_map_host", return_value=True), redirect_stdout(output):
+                self.assertEqual(accounts.main(list(arguments)), 0)
+            return output.getvalue()
+
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=old_authority), record_move_files() as trace):
+            result = fixture.move("claude2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected: list[tuple[str, ...]] = [base_pin_write, base_pin_read]
+        if development:
+            expected.insert(0, (*base_pin_read, "test-role", "revision"))
+            expected.insert(2, (*base_pin_read, "test-role"))
+        self.assertEqual([request for request in requests if request[0].startswith("member-")], expected)
+        self.assertEqual([Path(request[2]["CLAUDE_CONFIG_DIR"]).name for request in fixture.world.requests], [".claude2"])
+        continuation, = [command for command in fixture.world.commands if command[:2] == ("agent", "prompt")]
+        self.assertIn("moved from claude1 to claude2", continuation[-1])
+        store = moves.store_file().parent / "member-move-claims"
+        self.assertEqual(list(store.glob(moves.native_row_key(worker.id))), [])
+        if not development:
+            document, = trace.group_writes
+            self.assertEqual(document["member_pins"], {worker.id: {
+                "group": "showrunners", "selection": document["showrunners"], "label": "claude2",
+            }})
+            self.assertEqual(trace.requests, [])
+            self.assertEqual(trace.staff_reads, [
+                ("local", "_run_worker_moves"), ("local", "_observe"), ("local", "worker_dispatch_state"),
+                ("local", "worker_pass"), ("local", "_observe"), ("local", "worker_pass"),
+                ("local", "worker_dispatch_state"), ("initial", "row_operation"), ("local", "configured_launch"),
+                ("local", "read_valid_entries"), ("initial", "agent_kind"), ("initial", "_record_home"),
+                ("initial", "write"), ("local", "worker_pass"), ("local", "_run_worker_moves"),
+            ])
+
+    def test_workers_move_includes_document_jobs(self) -> None:
+        from scripts.accounts.test_accounts import PaneWorkerMoveTests
+
+        for role in ("designer", "reviewer"):
+            with self.subTest(role=role), ExitStack() as scope:
+                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
+                name = f"i1716-gomez-4-{role}"
+                identity = staff.native_id(fixture_runtime_id(name))
+                design = staff.DesignWorkerClaim(identity, role)
+                row = staff.ensure_worker(identity, name, fixture.owner.id, design_claim=design)
+                fixture.world.add(row, "w1:p1", family="claude", live=True)
+                fixture.dispatch(row)
+                result = fixture.move("claude2")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([cast(staff.StaffRow, call.args[0]).id for call in fixture.stop.call_args_list], [row.id])
+                moved = staff.by_id(row.id)
+                assert moved is not None
+                self.assertEqual((moved.current_session, moved.design_claim), (row.current_session, design))
+                self.assertEqual(moved.home, staff.SessionHome(fixture.root / ".claude2"))
+
+    def test_worker_group_recovers_the_admitted_move(self) -> None:
+        from scripts.accounts.test_accounts import PaneWorkerMoveTests
+
+        boundaries = ((moves, "queue_member_move"), (moves, "admit_member_move"), (moves, "pin_member"),
+                      (restart, "stop_row"), (worker_panes, "start_or_resume"), (pane_moves, "_continue_pass"),
+                      (herdr, "prompt"), (herdr, "prompt-error"), (herdr, "prompt-exit"), (moves, "finish_member_move"))
+        for module, boundary in boundaries:
+            with self.subTest(boundary=boundary), ExitStack() as scope:
+                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
+                self.exercise_worker_restart(fixture, module, boundary)
+
+    def test_account_moves_race_a_new_workers_selection(self) -> None:
+        from scripts.accounts.test_accounts import PaneWorkerMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        worker = fixture.worker("i1716-gomez-4-racing-worker", family="codex")
+        fixture.dispatch(worker)
+        requests: list[tuple[str, ...]] = []
+        overlap: list[accounts.GroupMoveStarted | accounts.GroupMoveStartFailed] = []
+        pending: list[moves.MemberMoveRequest] = []
+
+        def authority(arguments: tuple[str, ...]) -> str:
+            requests.append(arguments)
+            if arguments[:4] == ("member-pin-write", worker.id, "workers", "codex2") and not overlap:
+                original = moves.read_member_move_claims(worker.id)
+                assert isinstance(original.pending, moves.MemberMoveRequest)
+                pending.append(original.pending)
+                self.assertIs(original.admitted, moves.NoAdmittedMemberMove.NONE)
+                fixture.stop.assert_not_called()
+                overlap.append(fixture.move("codex3"))
+            output = io.StringIO()
+            with patch.object(role_map, "is_role_map_host", return_value=True), redirect_stdout(output):
+                self.assertEqual(accounts.main(list(arguments)), 0)
+            return output.getvalue()
+
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=authority)):
+            result = fixture.move("codex2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        concurrent, = overlap
+        self.assertEqual(concurrent.returncode, 0, concurrent.stderr)
+        stale, = pending
+        self.assertEqual(stale.account, "codex2")
+        self.assertIn(("member-pin-read", worker.id, "workers", "test-role", "revision", "codex2"), requests)
+        self.assertEqual([Path(request[2]["CODEX_HOME"]).name for request in fixture.world.requests], [".codex3"])
+        fixture.stop.assert_called_once()
+        entries = [entry for entry in moves.read_moves() if entry["subject"] == worker.id]
+        requested, confirmed = entries
+        self.assertEqual((requested["kind"], requested.get("to"), confirmed["kind"]),
+                         ("requested", "codex3", "confirmed"))
+        self.assertEqual(requested["move_id"], confirmed["move_id"])
+        self.assertNotEqual(requested["move_id"], stale.operation)
+        self.assertIs(moves.read_member_move_claims(worker.id).admitted, moves.NoAdmittedMemberMove.NONE)
+
+    def test_remote_worker_pin_checks_release_the_run_and_worker_locks(self) -> None:
+        from scripts.accounts.test_accounts import PaneWorkerMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        worker = fixture.worker("i1716-gomez-4-remote-worker")
+        fixture.dispatch(worker)
+        name = staff.WorkerName.parse(worker.name)
+        checks: list[tuple[str, ...]] = []
+
+        def check(arguments: tuple[str, ...]) -> str:
+            command = arguments[0]
+            if command.startswith("member-"):
+                checks.append(arguments)
+                with accounts.hold_workers_move_for_stop() as run:
+                    self.assertIs(run, file_lock.LockResult.ACQUIRED)
+                with worker_panes.worker_lock(fixture.owner.id, name) as hold:
+                    self.assertIsInstance(hold, worker_panes.WorkerLockHold)
+            output = io.StringIO()
+            with patch.object(role_map, "is_role_map_host", return_value=True), redirect_stdout(output):
+                self.assertEqual(accounts.main(list(arguments)), 0)
+            return output.getvalue()
+
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=check)):
+            result = fixture.move("claude2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(("member-pin-read", worker.id, "showrunners", "test-role", "revision"), checks)
+        self.assertIn("member-pin-write", [arguments[0] for arguments in checks])
+        self.assertEqual(len(fixture.world.launches), 1)
+
+    def exercise_worker_restart(self, fixture: PaneWorkerMoveTests, module: ModuleType, boundary: str) -> None:
+        worker = fixture.worker(f"i1716-gomez-4-ordinary-{boundary}")
+        fixture.dispatch(worker)
+        prompt_boundary = boundary.startswith("prompt")
+        owner = fixture.world if prompt_boundary else module
+        method = "prompt" if prompt_boundary else boundary
+        run_boundary = cast(Callable[..., object], getattr(owner, method))
+        if prompt_boundary:
+            world_run = fixture.world.run
+            transcript = Path.home() / ".claude2" / "projects" / "fixture" / f"{worker.current_session}.jsonl"
+            transcript.parent.mkdir(parents=True, exist_ok=True)
+
+            def record_prompt(*arguments: str, deadline: float = math.inf) -> str:
+                result = world_run(*arguments, deadline=deadline)
+                if arguments[:2] == ("agent", "prompt"):
+                    with transcript.open("a", encoding="utf-8") as stream:
+                        _ = stream.write(json.dumps({"type": "user", "message": {"role": "user", "content": arguments[3]}}) + "\n")
+                return result
+
+            _ = fixture.enterContext(patch.object(fixture.world, "run", side_effect=record_prompt))
+
+        def exit_after_boundary(*args: object, **kwargs: object) -> None:
+            if boundary == "prompt-error":
+                raise OSError("Fixture transport refused the prompt.")
+            if boundary != "prompt-exit":
+                result = run_boundary(*args, **kwargs)
+                if boundary == "stop_row":
+                    self.assertTrue(result)
+            raise SystemExit("Fixture exit at the claim boundary.")
+
+        with patch.object(owner, method, side_effect=exit_after_boundary):
+            if boundary == "prompt-error":
+                failed = fixture.move("claude2")
+                self.assertIsInstance(failed, accounts.GroupMoveStartFailed)
+                self.assertIn("Fixture transport refused the prompt.", failed.stderr)
+            else:
+                with self.assertRaisesRegex(SystemExit, "Fixture exit at the claim boundary"):
+                    _ = fixture.move("claude2")
+        claims = moves.read_member_move_claims(worker.id)
+        if prompt_boundary:
+            assert isinstance(claims.admitted, moves.MemberMoveClaim)
+            self.assertFalse(claims.admitted.continued)
+            self.assertIsInstance(claims.admitted.continuation, moves.WorkerContinuationIntent)
+        if boundary == "stop_row":
+            self.assertIsInstance(claims.admitted, moves.MemberMoveClaim)
+            self.assertEqual([cast(staff.StaffRow, call.args[0]).id for call in fixture.stop.call_args_list], [worker.id])
+        if isinstance(claims.admitted, moves.MemberMoveClaim):
+            self.assertEqual(claims.admitted.request.account, "claude2")
+            operation = claims.admitted.request.operation
+        elif isinstance(claims.pending, moves.MemberMoveRequest):
+            self.assertEqual(claims.pending.account, "claude2")
+            operation = claims.pending.operation
+        else:
+            operation = next(entry["move_id"] for entry in moves.read_moves()
+                             if entry["subject"] == worker.id and entry["kind"] == "requested")
+
+        recovered = fixture.move("claude2")
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertIs(moves.read_member_move_claims(worker.id).admitted, moves.NoAdmittedMemberMove.NONE)
+        entries = [entry for entry in moves.read_moves() if entry["subject"] == worker.id]
+        self.assertEqual([(entry["kind"], entry["move_id"]) for entry in entries],
+                         [("requested", operation), ("confirmed", operation)])
+        prompts = [command for command in fixture.world.commands if command[:2] == ("agent", "prompt")]
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("moved from claude1 to claude2", prompts[0][-1])
+        self.assertEqual(len(fixture.world.launches), 1)
+        self.assertEqual([cast(staff.StaffRow, call.args[0]).id for call in fixture.stop.call_args_list], [worker.id])
+
+
+class NativeGroupAdmissionTests(unittest.TestCase):
+    @staticmethod
+    def private_staff(fixture: StopMoveTests) -> staff.StaffSnapshot:
+        record = cast(dict[str, object], json.loads(fixture.staff_file.read_text()))
+        rows = cast(list[object], record["rows"])
+        return staff.StaffSnapshot(tuple(staff.StaffRow.from_json(row) for row in rows))
+
+    @staticmethod
+    def unit(fixture: StopMoveTests, name: str) -> staff.StaffRow:
+        row = replace(fixture.group_members("units").live[0].row,
+                      name=name, id=staff.StaffId(fixture_runtime_id(name)),
+                      current_session=staff.StaffId(fixture_runtime_id(name + "-native")),
+                      worktree=staff.PresentWorktree(remote.local_machine(), fixture.home))
+        snapshot = NativeGroupAdmissionTests.private_staff(fixture)
+        write_text_atomic(fixture.staff_file, json.dumps({
+            "schema": 2, "rows": [member.to_json() for member in snapshot.rows if member.kind != "unit"]
+            + [row.to_json()],
+        }))
+        return row
+
+    def another_unit(self, fixture: StopMoveTests, unit: staff.StaffRow, name: str) -> staff.StaffRow:
+        checkout = fixture.home / name
+        checkout.mkdir()
+        row = replace(unit, name=name, id=staff.StaffId(fixture_runtime_id(name)),
+                      current_session=staff.StaffId(fixture_runtime_id(name + "-native")),
+                      worktree=staff.PresentWorktree(remote.local_machine(), checkout))
+        rows = (*self.private_staff(fixture).rows, row)
+        write_text_atomic(fixture.staff_file, json.dumps({"schema": 2, "rows": [member.to_json() for member in rows]}))
+        return row
+
+    @staticmethod
+    def admit(fixture_member: staff.StaffRow, batch: str, target: str, *,
+              active_owner: bool = False) -> moves.MemberMoveClaim | moves.NoAdmittedMemberMove:
+        identity = fixture_member.current_session
+        moves.write_latest_request(identity, moves.LatestMoveRequest(
+            batch, "group:units", owner=moves.own_claim_owner() if active_owner else None), name=fixture_member.name,
+            test_role=True)
+        fence = moves.read_group_admission_fence(batch, fixture_member.id, identity, "")
+        return moves.admit_group_member(fence, target)
+
+    @contextmanager
+    def native_attempts(self, home: Path, owner: staff.StaffRow, *, source: str,
+                        unavailable: str = "", family: Literal["claude", "codex"] = "claude",
+                        after_signal: Callable[[], None] | None = None,
+                        initially_stopped: bool = False,
+                        continuations: list[str] | None = None) -> Generator[list[str]]:
+        identity = owner.current_session
+        attempts: list[str] = []
+        current = source
+        stopped = initially_stopped
+
+        def read_source(member: stop_resume.ResolvedMoveMember, observed: str, record: staff.StaffSnapshot, *,
+                        check_presence: bool) -> stop_resume.LiveMoveSource | stop_resume.StoppedMoveSource:
+            del member, record, check_presence
+            self.assertEqual(observed, identity)
+            return (stop_resume.StoppedMoveSource() if stopped else
+                    stop_resume.LiveMoveSource(stop_results.ClaudeUp(identity, "w1:p1", current), 812, "fixture"))
+
+        def send_signal(pid: int, sent: signal.Signals) -> None:
+            nonlocal stopped
+            self.assertEqual((pid, sent), (812, signal.SIGTERM))
+            stopped = True
+            if after_signal is not None:
+                after_signal()
+
+        def resume(native: str, target: str, *args: object) -> stop_results.ClaudeUp | stop_results.ResumeFailed:
+            del args
+            nonlocal current, stopped
+            self.assertEqual(native, identity)
+            self.assertTrue(stopped)
+            attempts.append(target)
+            if target == unavailable:
+                return stop_results.ResumeFailed(native, "Fixture account cannot start.")
+            current, stopped = target, False
+            return stop_results.ClaudeUp(native, "w1:p1", target)
+
+        def start(target: str) -> None:
+            result = resume(identity, target)
+            if isinstance(result, stop_results.ResumeFailed):
+                raise OSError(result.reason)
+
+        def observed_account(native: str, pane: str, *, kind: str) -> stop_results.ClaudeUp | sessions.SessionNotLive:
+            self.assertEqual((native, kind), (identity, family))
+            return sessions.SessionNotLive() if stopped else stop_results.ClaudeUp(identity, pane, current, pid=812)
+
+        def liveness(native: str, **options: object) -> sessions.SessionNotLive | sessions.LiveSessionProcess:
+            del options
+            self.assertEqual(native, identity)
+            return sessions.SessionNotLive() if stopped else sessions.LiveSessionProcess(812, started="fixture")
+
+        def listing() -> list[inventory.ListedSession]:
+            return [inventory.ListedSession(identity, 812, "fixture", owner.name, owner.kind,
+                                            home / ("." + current), "fixture", "fixture", "")]
+
+        def conversation(*args: object, **kwargs: object) -> herdr.StoppedConversation | herdr.LiveConversation:
+            del args, kwargs
+            return herdr.StoppedConversation() if stopped else herdr.LiveConversation(family, (812,))
+
+        def still_running(pid: int, started: str) -> bool:
+            self.assertEqual((pid, started), (812, "fixture"))
+            return not stopped
+
+        def checked_target(target: str, now: datetime, **options: object) -> accounts.MoveTargetReady:
+            del now, options
+            return accounts.MoveTargetReady(accounts.NamedAccount(target, home / ("." + target)))
+
+        process = herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "fixture", {})
+        with ExitStack() as scope:
+            _ = scope.enter_context(patch.object(inventory, "listing", side_effect=listing))
+            _ = scope.enter_context(patch.object(accounts, "check_move_target", side_effect=checked_target))
+            _ = scope.enter_context(patch.object(stop_resume, "_stop_backend", return_value=family))
+            _ = scope.enter_context(patch.object(stop_resume, "_read_move_source", side_effect=read_source))
+            _ = scope.enter_context(patch.object(stop_resume, "_same_process", side_effect=still_running))
+            _ = scope.enter_context(patch.object(herdr, "read_conversation", side_effect=conversation))
+            _ = scope.enter_context(patch.object(herdr, "native_process", return_value=process))
+            _ = scope.enter_context(patch.object(herdr, "check_native_target", return_value=True))
+            _ = scope.enter_context(patch.object(stop_resume, "_signal_process", side_effect=send_signal))
+            if continuations is None:
+                _ = scope.enter_context(patch.object(stop_resume, "_resume_move", side_effect=resume))
+            else:
+                self.bind_native_launch(scope, home, owner, family, source, start, continuations)
+                _ = scope.enter_context(patch.object(stop_resume, "running_on_account", side_effect=observed_account))
+                _ = scope.enter_context(patch.object(stop_resume, "_resume_liveness", side_effect=liveness))
+            _ = scope.enter_context(patch.object(stop_resume, "_early_exit"))
+            yield attempts
+
+    def bind_native_launch(self, scope: ExitStack, home: Path, owner: staff.StaffRow,
+                           family: Literal["claude", "codex"], source: str,
+                           start: Callable[[str], None], continuations: list[str]) -> None:
+        from scripts.agents import codex_trust
+        from scripts.lib.test_models_registry import write_registry
+        from scripts.production import unit_lookup, worker
+        from scripts.worktree import worktree_links
+
+        pane = "w1:p1"
+        identity = owner.current_session
+        client = herdr.Herdr("fixture")
+        _ = scope.enter_context(patch.object(client, "panes", return_value=[{"pane_id": pane, "workspace_id": "w1"}]))
+        _ = scope.enter_context(patch.object(client, "native_session", return_value=identity))
+        _ = scope.enter_context(patch.object(client, "retitle"))
+        _ = scope.enter_context(patch.object(client, "producer_pane", return_value=True))
+
+        def run_in_pane(destination: str, command: list[str]) -> None:
+            self.assertEqual(destination, pane)
+            account_dir, = [Path(item.split("=", 1)[1]) for item in command if item.startswith("CLAUDE_CONFIG_DIR=")]
+            self.assertIn(identity, command)
+            start(account_dir.name.removeprefix("."))
+
+        def prompt(destination: str, opening: herdr.OpeningPrompt, at: datetime, timeout: int) -> herdr.PromptSubmitted:
+            del timeout
+            self.assertEqual(destination, pane)
+            continuations.append(opening.text)
+            return herdr.PromptSubmitted(at)
+
+        def prepare(native: str, directory: str, environment: dict[str, str], removals: object
+                    ) -> herdr.PreparedAgentEnvironment:
+            del removals
+            self.assertEqual(native, identity)
+            return herdr.PreparedAgentEnvironment(Path(directory), environment)
+
+        def launch_codex(session: str, destination: herdr.ExistingPane, environment: herdr.PreparedAgentEnvironment,
+                         kind: str, arguments: list[str], opening: herdr.NoOpeningPrompt, timeout: int,
+                         **options: object) -> herdr.AgentLaunched:
+            del opening, timeout, options
+            self.assertEqual((session, destination.pane, kind), (client.session, pane, "codex"))
+            self.assertEqual(arguments[arguments.index("resume") + 1], identity)
+            start(Path(environment.env["CODEX_HOME"]).name.removeprefix("."))
+            return herdr.AgentLaunched(pane, herdr.PromptSubmissionNotRequired())
+
+        def codex_prompt(destination: str, message: str, *, target: str) -> None:
+            self.assertEqual((destination, target), (pane, identity))
+            continuations.append(message)
+
+        _ = scope.enter_context(patch.object(client, "run_in_pane", side_effect=run_in_pane))
+        _ = scope.enter_context(patch.object(client, "submit_opening_prompt", side_effect=prompt))
+        _ = scope.enter_context(patch.object(client, "prompt", side_effect=codex_prompt))
+        label = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"
+        config = Path(os.environ["CONF_DIR"])
+        _ = cast(object, scope.enter_context(patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"})))
+        _ = write_registry(config / "models.conf")
+        settings = models_registry.LaunchSettings(family, "gpt-test" if family == "codex" else "opus", "high", "")
+        _ = scope.enter_context(patch.object(models_registry, "launch_settings", return_value=settings))
+        _ = scope.enter_context(patch.object(models_registry, "producer_launch_settings", return_value=settings))
+        _ = scope.enter_context(patch.object(pane_launch, "native_kind", return_value=family))
+        if family == "codex":
+            for account_label in ("codex1", "codex2"):
+                account_home = home / f".{account_label}"
+                account_home.mkdir(exist_ok=True)
+                login = f"{account_label}@example.invalid"
+                write_codex_auth(account_home, login)
+                _ = (home / "notes" / f"{account_label}.md").write_text(f"---\nlogin: {login}\n---\n")
+        entry = pane_record.launch(pane, identity, str(home), {label: str(home / f".{source}")}, [family], kind=family)
+        entry["name"] = owner.name
+        pane_record.save(client.session, {pane: entry})
+        _ = scope.enter_context(patch.object(herdr, "Herdr", return_value=client))
+        _ = scope.enter_context(patch.object(stop_resume, "_tab_of", return_value=herdr.TabSession(pane, owner.name, "w1", identity)))
+        _ = scope.enter_context(patch.object(stop_resume, "_resume_source_pane", return_value=pane_launch.ResumeSourcePane(pane)))
+        _ = scope.enter_context(patch.object(stop_resume, "_finish_saved_resume"))
+        _ = scope.enter_context(patch.object(stop_resume, "_check_stay", return_value=""))
+        _ = scope.enter_context(patch.object(session_records, "process_start_before", return_value="fixture"))
+        _ = scope.enter_context(patch.object(stop_resume, "_unit_resume_owner", return_value=unit_lookup.ProvedAbsentUnit()))
+        _ = scope.enter_context(patch.object(worker, "resume_workers", return_value=stop_resume.NO_WORKERS))
+        _ = scope.enter_context(patch.object(worktree_links, "place_conversation"))
+        _ = scope.enter_context(patch.object(herdr, "trust_claude_launch"))
+        _ = scope.enter_context(patch.object(herdr, "prepare_session_environment", side_effect=prepare))
+        _ = scope.enter_context(patch.object(herdr, "launch_prepared_agent", side_effect=launch_codex))
+        _ = scope.enter_context(patch.object(codex_trust, "_trusted_folders", return_value=(home,)))
+
+    def test_hand_move_supersedes_an_admitted_group_account_that_cannot_start(self) -> None:
+        from scripts.accounts.test_stop_move import StopMoveTests
+
+        for target, active_owner in (("claude6", False), ("claude4", False), ("claude4", True)):
+            with self.subTest(target=target, active_owner=active_owner), ExitStack() as scope:
+                fixture = set_up_fixture(scope.callback, StopMoveTests())
+                owner = self.unit(fixture, "i1716-gomez-4-hand-director")
+                identity = owner.current_session
+                source, destination = "claude6", "claude5"
+                batch = "a" * 32
+                self.assertIsInstance(self.admit(owner, batch, destination, active_owner=active_owner), moves.MemberMoveClaim)
+                continuations: list[str] = []
+                with (self.native_attempts(fixture.home, owner, source=source, unavailable=destination,
+                                           continuations=continuations) as attempts,
+                      patch.object(stop_resume, "_await_row_operation", return_value=False) as wait_for_row):
+                    result = accounts.move(identity, target)
+                wait_for_row.assert_not_called()
+                self.assertIsInstance(result, accounts.MoveStarted, result)
+                self.assertEqual(attempts, [] if target == source else [target])
+                if target == source:
+                    self.assertEqual(continuations, [])
+                else:
+                    continuation, = continuations
+                    self.assertIn(f"moved from {source} to {target}", continuation)
+                    self.assertIn("Continue where you stopped.", continuation)
+                self.assertEqual(moves.group_admission_target(batch, identity), destination)
+                self.assertIs(moves.native_group_claim(owner.id, identity), moves.NoAdmittedMemberMove.NONE)
+                self.assertIsInstance(moves.read_latest_request(identity), moves.NoLatestMoveRequest)
+
+    def test_hand_move_keeps_the_admitted_worker_group_request_for_retry(self) -> None:
+        from scripts.accounts.test_stop_move import StopMoveTests
+        from scripts.lib.test_models_registry import write_registry
+
+        fixture = set_up_fixture(self.addCleanup, StopMoveTests())
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf")
+        unit = self.unit(fixture, "i1716-gomez-4-worker-parent")
+        name = "i1716-gomez-4-hand-worker"
+        identity = staff.native_id(fixture_runtime_id(name + "-native"))
+        owner = staff.StaffRow(staff.StaffId(fixture_runtime_id(name)), "worker", name, staff.ReportsTo(unit.id),
+                               current_session=identity, role=staff.KnownWorkerRole("impl"),
+                               home=staff.SessionHome(fixture.home / ".claude6"))
+        rows = (*self.private_staff(fixture).rows, owner)
+        write_text_atomic(fixture.staff_file, json.dumps({"schema": 2, "rows": [row.to_json() for row in rows]}))
+        request = moves.MemberMoveRequest("a" * 32, "fixture-selection", "claude5")
+        _ = moves.queue_member_move(owner.id, request)
+        self.assertIsInstance(moves.admit_member_move(owner.id, request, request.revision), moves.MemberMoveClaim)
+        settings = models_registry.LaunchSettings("claude", "opus", "high", "")
+        with (self.native_attempts(fixture.home, owner, source="claude6") as attempts,
+              patch.object(models_registry, "worker_launch_settings", return_value=settings)):
+            result = accounts.move(identity, "claude4")
+        self.assertIsInstance(result, accounts.MoveStarted, result)
+        self.assertEqual(attempts, ["claude4"])
+        claims = moves.read_member_move_claims(owner.id)
+        self.assertIs(claims.admitted, moves.NoAdmittedMemberMove.NONE)
+        self.assertEqual(claims.pending, request)
+        retained = moves.retained_group_retry(owner)
+        assert isinstance(retained, moves.PendingMoveRequest)
+        self.assertEqual((retained.request.request_id, retained.request.target), (request.operation, request.account))
+
+    def test_retry_finds_the_group_request_after_an_exit_at_the_hand_request_write(self) -> None:
+        from scripts.accounts.test_stop_move import StopMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, StopMoveTests())
+        owner = self.unit(fixture, "i1716-gomez-4-hand-write-director")
+        identity, batch = owner.current_session, "a" * 32
+        self.assertIsInstance(self.admit(owner, batch, "claude5"), moves.MemberMoveClaim)
+        write_request = moves.write_latest_request
+        hand_owner = moves.ClaimOwner(2**30, "fixture hand move")
+        read_process = process_probe.process_start
+        exited = False
+
+        def process_start(pid: int, *, budget: process_probe.ProcessReadBudget = process_probe.STANDARD_PROCESS_READ_BUDGET
+                          ) -> process_probe.ProcessStart:
+            if pid == hand_owner.pid:
+                return process_probe.Gone() if exited else process_probe.Started(hand_owner.start)
+            return read_process(pid, budget=budget)
+
+        def exit_after_hand_request(native: str, request: moves.LatestMoveRequest, *, name: str = "",
+                                    test_role: bool = False) -> None:
+            nonlocal exited
+            write_request(native, request, name=name, test_role=test_role)
+            if native == identity and request.target == "claude4":
+                self.assertEqual(request.owner, hand_owner)
+                exited = True
+                raise SystemExit("Fixture exited after the hand request write.")
+
+        with (self.native_attempts(fixture.home, owner, source="claude6") as attempts,
+              patch.object(process_probe, "process_start", side_effect=process_start)):
+            with (patch.object(stop_resume, "_own_claim_owner", return_value=hand_owner),
+                  patch.object(moves, "write_latest_request", side_effect=exit_after_hand_request),
+                  self.assertRaisesRegex(SystemExit, "Fixture exited after the hand request write.")):
+                _ = accounts.move(identity, "claude4")
+            with (patch.object(stop_resume, "_await_row_operation", return_value=False) as wait_for_row,
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(stop_resume.main(["retry", batch, identity]), 0, output.getvalue() + errors.getvalue())
+            wait_for_row.assert_not_called()
+        self.assertEqual(attempts, ["claude5"])
+
+    def test_group_move_to_the_current_account_clears_a_test_director_pin(self) -> None:
+        from scripts.accounts.test_stop_move import StopMoveTests
+
+        for earlier_live_batch in (False, True):
+            with self.subTest(earlier_live_batch=earlier_live_batch), ExitStack() as scope:
+                fixture = set_up_fixture(scope.callback, StopMoveTests())
+                self.check_same_account_move_with_test_pin(fixture, earlier_live_batch=earlier_live_batch)
+
+    def check_same_account_move_with_test_pin(self, fixture: StopMoveTests, *, earlier_live_batch: bool) -> None:
+        selection, earlier_batch = "a" * 32, "b" * 32
+        owner = self.unit(fixture, "i1716-gomez-4-pinned-director")
+        source, destination = "claude6", "claude5"
+        _ = accounts.set_group_account("units", destination, why="Fixture group selection.", move_id=selection)
+        _ = moves.pin_member(owner.id, "units", source, test_pin=True)
+        self.assertEqual(member_account.resume_account("claude", owner).label, source)
+        intent = moves.SelectedGroupMove("units", selection, earlier_batch)
+        if earlier_live_batch:
+            director = self.another_unit(fixture, owner, "earlier-director")
+            moves.write_latest_request(director.current_session, moves.LatestMoveRequest(earlier_batch, "group:units"),
+                                       name=director.name)
+            with accounts.group_member_admission(intent, earlier_batch):
+                self.assertTrue(moves.save_group_member_admission(earlier_batch, director.id,
+                                                                  director.current_session, destination))
+        live = accounts.LiveGroupMember(owner.current_session, owner.name, "units", fixture.home / f".{source}")
+        members = accounts.GroupMoveMembers((accounts.LiveStaffMoveMember(owner, live),), (), False,
+                                            frozenset((owner.current_session,)))
+        with (self.native_attempts(fixture.home, owner, source=source) as attempts,
+              patch.object(accounts, "group_move_members", return_value=members),
+              patch.object(accounts, "_start_test_group_pin_cleanup") as cleanup):
+            result = accounts.move_group("units", destination)
+        self.assertIsInstance(result, accounts.GroupMoveStarted, result)
+        self.assertEqual(attempts, [destination])
+        cleanup.assert_called_once_with("units", selection, (owner.id,))
+        moves.expire_test_group_pins("units", selection, (owner.id,))
+        self.assertEqual(member_account.resume_account("claude", owner).label, destination)
+        if earlier_live_batch:
+            with accounts.group_member_admission(intent, earlier_batch):
+                self.assertEqual(moves.completion_selection_id(role_map.read_role_map(fresh=True).groups, "units"),
+                                 selection)
+
+    def test_group_move_reaches_its_live_member_when_test_pin_transport_fails(self) -> None:
+        from scripts.accounts.test_stop_move import StopMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, StopMoveTests())
+        owner = self.unit(fixture, "director")
+        test_director = self.another_unit(fixture, owner, "i1716-gomez-4-offline-director")
+        source, destination = "claude6", "claude5"
+        selection = "a" * 32
+        _ = accounts.set_group_account("units", destination, why="Fixture group selection.", move_id=selection)
+        _ = moves.pin_member(test_director.id, "units", source, test_pin=True)
+        live = accounts.LiveGroupMember(owner.current_session, owner.name, "units", fixture.home / f".{source}")
+        observed = accounts.LocalRoleSessions({}, {"units": [live]}, (), (), (), False,
+                                              frozenset((owner.current_session,)))
+        peer = fixture.home / "peer"
+        peer.mkdir()
+        failed_requests: list[tuple[str, ...]] = []
+
+        def send(arguments: tuple[str, ...]) -> str:
+            if (arguments[:3] == ("member-pins-current", "units", "test-role")
+                    or arguments[:4] == ("member-pin-write", "test-role", "units", "expire")):
+                failed_requests.append(arguments)
+                raise OSError("Fixture test pin transport failed.")
+            return fixture.host_command(arguments)
+
+        with (patch.dict(os.environ, {"HOME": str(peer), "XDG_STATE_HOME": str(peer / "state")}),
+              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=send),
+              patch.object(accounts, "_read_local_role_sessions", return_value=observed),
+              patch.object(accounts, "_start_test_group_pin_cleanup") as cleanup,
+              self.native_attempts(fixture.home, owner, source=source) as attempts):
+            result = accounts.move_group("units", destination)
+            self.assertIsInstance(result, accounts.GroupMoveStarted, result)
+            self.assertEqual(failed_requests, [])
+            cleanup.assert_called_once_with("units", selection, (test_director.id,))
+            with self.assertRaisesRegex(OSError, "Fixture test pin transport failed"):
+                moves.expire_test_group_pins("units", selection, (test_director.id,))
+        self.assertEqual(attempts, [destination])
+        self.assertEqual(failed_requests, [("member-pin-write", "test-role", "units", "expire", selection, test_director.id)])
+        self.assertEqual(member_account.resume_account("claude", test_director).label, source)
+
+    def test_expire_test_group_pins_command_preserves_the_live_pin(self) -> None:
+        from scripts.accounts.test_stop_move import StopMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, StopMoveTests())
+        live = self.unit(fixture, "director")
+        test_director = self.another_unit(fixture, live, "i1716-gomez-7-pinned-director")
+        selection, source, target = "a" * 32, "claude6", "claude5"
+        _ = accounts.set_group_account("units", target, why="Fixture group selection.", move_id=selection)
+        _ = moves.pin_member(live.id, "units", source, test_pin=False)
+        _ = moves.pin_member(test_director.id, "units", source, test_pin=True)
+        for request, expected in (("b" * 32, source), (selection, target)):
+            with self.subTest(selection=request):
+                self.assertEqual(accounts.main(["expire-test-group-pins", "units", request,
+                                                live.id, test_director.id]), 0)
+                self.assertEqual(member_account.resume_account("claude", test_director).label, expected)
+                self.assertEqual(moves.member_pin(live.id, "units", test_pin=False),
+                                 note_file.NumberedAccountLabel("claude", 6))
+
+    def test_hand_move_reaches_its_target_when_the_group_admission_receipt_is_corrupt(self) -> None:
+        from scripts.accounts.test_stop_move import StopMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, StopMoveTests())
+        owner = self.unit(fixture, "i1716-gomez-4-receipt-director")
+        batch = "a" * 32
+        self.assertIsInstance(self.admit(owner, batch, "claude5"), moves.MemberMoveClaim)
+        receipt = moves.store_file().parent / "move-progress" / "admissions" / batch / moves.native_row_key(owner.id)
+        corrupt = '{"target": 5}'
+        _ = receipt.write_text(corrupt)
+        with self.native_attempts(fixture.home, owner, source="claude6") as attempts:
+            result = accounts.move(owner.current_session, "claude4")
+        self.assertIsInstance(result, accounts.MoveStarted, result)
+        self.assertEqual(attempts, ["claude4"])
+        self.assertEqual(receipt.read_text(), corrupt)
+        self.assertIs(moves.native_group_claim(owner.id, owner.current_session), moves.NoAdmittedMemberMove.NONE)
+
+    def test_live_hand_move_ignores_a_corrupt_claim(self) -> None:
+        from scripts.accounts.test_stop_move import StopMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, StopMoveTests())
+        owner = self.unit(fixture, "director")
+        path = moves.store_file().parent / "member-move-claims" / moves.native_row_key(owner.id)
+        path.parent.mkdir(parents=True)
+        corrupt = b'{"generation": "invalid"}'
+        _ = path.write_bytes(corrupt)
+        with self.native_attempts(fixture.home, owner, source="claude6") as attempts:
+            result = accounts.move(owner.current_session, "claude5")
+            self.assertIsInstance(result, accounts.MoveStarted, result)
+        self.assertEqual(attempts, ["claude5"])
+        self.assertEqual(path.read_bytes(), corrupt)
+
+    def test_result_and_retry_report_other_members_when_a_test_claim_is_corrupt(self) -> None:
+        from scripts.accounts.test_stop_move import StopMoveTests
+
+        for command in ("result", "retry"):
+            with self.subTest(command=command), ExitStack() as scope:
+                fixture = set_up_fixture(scope.callback, StopMoveTests())
+                live = self.unit(fixture, "director")
+                parent = self.private_staff(fixture).parent_of(live)
+                assert parent is not None
+                corrupt_tree = fixture.home / "corrupt-worktree"
+                healthy_tree = fixture.home / "healthy-worktree"
+                corrupt_tree.mkdir()
+                healthy_tree.mkdir()
+                corrupt = replace(live, id=staff.native_id(fixture_runtime_id("corrupt-director")),
+                                  current_session=staff.native_id(fixture_runtime_id("corrupt-director-native")),
+                                  worktree=staff.PresentWorktree(remote.local_machine(), corrupt_tree),
+                                  name="i1716-gomez-4-corrupt-director")
+                healthy = replace(live, id=staff.native_id(fixture_runtime_id("healthy-director")),
+                                   current_session=staff.native_id(fixture_runtime_id("healthy-director-native")),
+                                   worktree=staff.PresentWorktree(remote.local_machine(), healthy_tree),
+                                   name="i1716-gomez-4-healthy-director")
+                write_text_atomic(fixture.staff_file, json.dumps({
+                    "schema": 2, "rows": [row.to_json() for row in (parent, live, corrupt, healthy)],
+                }))
+                moves.write_latest_request(live.current_session, moves.LatestMoveRequest("a" * 32, "claude4"), name=live.name)
+                batch = "b" * 32
+                self.assertIsInstance(self.admit(healthy, batch, "claude5"), moves.MemberMoveClaim)
+                moves.supersede_group_member_move(healthy.id, healthy.current_session)
+                moves.remove_latest_request(healthy.current_session, batch)
+                path = moves.store_file().parent / "member-move-claims" / moves.native_row_key(corrupt.id)
+                write_text_atomic(path, '{"generation": "invalid"}')
+                launches: list[tuple[str, str]] = []
+
+                def resume(native: str, target: str, *arguments: object) -> stop_results.ClaudeUp:
+                    del arguments
+                    launches.append((native, target))
+                    return stop_results.ClaudeUp(native, "w1:p1", target)
+
+                with (patch.object(stop_resume, "_read_move_source", return_value=stop_resume.StoppedMoveSource()),
+                      patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+                      patch.object(stop_resume, "_resume_move", side_effect=resume),
+                      redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                    code = stop_resume.main([command])
+                self.assertEqual(code, 0, errors.getvalue())
+                if command == "result":
+                    for row, target in ((live, "claude4"), (healthy, "claude5")):
+                        self.assertIn(f"{row.name}: {target}", output.getvalue())
+                else:
+                    self.assertCountEqual(launches, [(live.current_session, "claude4"), (healthy.current_session, "claude5")])
+                self.assertEqual(path.read_text(), '{"generation": "invalid"}')
+
+    def test_live_native_moves_send_the_base_group_and_hand_requests(self) -> None:
+        from scripts.accounts.test_stop_move import StopMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, StopMoveTests())
+        owner = self.unit(fixture, "director")
+        identity = owner.current_session
+        batch = "a" * 32
+        _ = accounts.set_group_account("units", "claude5", why="Fixture group move.", move_id=batch)
+        peer = fixture.home / "peer"
+        peer.mkdir()
+        commands: list[tuple[str, ...]] = []
+        continuations: list[str] = []
+
+        def send(arguments: tuple[str, ...]) -> str:
+            commands.append(arguments)
+            return fixture.host_command(arguments)
+
+        def check_signal() -> None:
+            store = moves.store_file().parent / "member-move-claims"
+            self.assertEqual(list(store.glob(moves.native_row_key(owner.id))), [])
+
+        with (patch.dict(os.environ, {"HOME": str(peer), "XDG_STATE_HOME": str(peer / "state")}),
+              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=send),
+              record_move_files() as trace,
+              self.native_attempts(fixture.home, owner, source="claude6", after_signal=check_signal,
+                                   continuations=continuations) as attempts):
+            group_result, = stop_resume.move_sessions([identity], "claude5", why="Fixture group move.",
+                                                       intent=moves.SelectedGroupMove("units", batch, batch))
+            self.assertIsInstance(group_result, stop_results.ClaudeUp, group_result)
+            group_continuation, = continuations
+            continuations.clear()
+            hand_result = accounts.move(identity, "claude4")
+        self.assertIsInstance(hand_result, accounts.MoveStarted, hand_result)
+        self.assertEqual(attempts, ["claude5", "claude4"])
+        self.assertIn("moved from claude6 to claude5", group_continuation)
+        hand_continuation, = continuations
+        self.assertIn("moved from claude5 to claude4", hand_continuation)
+        self.assertIn("Continue where you stopped.", hand_continuation)
+        self.assertEqual([command[:4] for command in commands], [
+            ("group-move-register", "units", batch, batch),
+            ("group-move-check", "units", batch, batch),
+            ("member-pin-read", owner.id, "units"),
+            ("role-map-read",),
+            ("group-move-close", "units", batch, batch),
+            ("member-pin-write", owner.id, "units", "claude4"),
+            ("member-pin-read", owner.id, "units"),
+        ])
+        for command in (commands[0], commands[4]):
+            payload = cast(dict[str, object], json.loads(command[4]))
+            self.assertEqual((payload["group"], payload["target"]), ("units", "claude5"))
+        with self.subTest(evidence="staff reads"):
+            self.assertEqual([caller for kind, caller in trace.staff_reads if kind == "local"],
+                             ["configured_launch", "configured_launch"])
+            self.assertEqual(sum(kind == "initial" for kind, _ in trace.staff_reads), 19, trace.staff_reads)
+        with self.subTest(evidence="latest requests"):
+            group_request, hand_request = trace.requests
+            self.assertEqual(group_request, {"request_id": batch, "target": "group:units",
+                                            "name": "fixture/director", "native_session": identity})
+            hand_id = hand_request["request_id"]
+            assert isinstance(hand_id, str)
+            self.assertRegex(hand_id, r"[0-9a-f]{32}\Z")
+            self.assertNotEqual(hand_id, batch)
+            claim_owner = moves.own_claim_owner()
+            self.assertEqual(hand_request, {"request_id": hand_id, "target": "claude4", "name": "fixture/director",
+                                           "native_session": identity, "pid": claim_owner.pid, "start": claim_owner.start})
+        with self.subTest(evidence="group pin"):
+            document, = trace.group_writes
+            self.assertEqual(document["member_pins"], {owner.id: {
+                "group": "units", "selection": document["units"], "label": "claude4",
+            }})
+
+    def test_a_test_role_hand_move_writes_the_base_pin_on_an_old_authority(self) -> None:
+        from scripts.accounts.test_stop_move import StopMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, StopMoveTests())
+        owner = self.unit(fixture, "i1716-gomez-6-old-authority-director")
+        _ = accounts.set_group_account("units", "claude5", why="Fixture selection.")
+        source, target = "claude6", "claude4"
+        base_write = ("member-pin-write", owner.id, "units", target)
+        base_read = ("member-pin-read", owner.id, "units")
+        commands: list[tuple[str, ...]] = []
+        continuations: list[str] = []
+
+        def old_authority(arguments: tuple[str, ...]) -> str:
+            commands.append(arguments)
+            if (arguments[:4] == base_write and arguments[4:5] == ("test-role",)
+                    or arguments == (*base_read, "test-role")):
+                raise role_map.RemoteCommandRefused("accounts: invalid member pin request")
+            return fixture.host_command(arguments)
+
+        peer = fixture.home / "peer"
+        peer.mkdir()
+        with (patch.dict(os.environ, {"HOME": str(peer), "XDG_STATE_HOME": str(peer / "state")}),
+              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=old_authority), record_move_files() as trace,
+              self.native_attempts(fixture.home, owner, source=source, continuations=continuations) as attempts):
+            result = accounts.move(owner.current_session, target)
+        self.assertIsInstance(result, accounts.MoveStarted, result)
+        self.assertEqual(attempts, [target])
+        continuation, = continuations
+        self.assertIn("Continue where you stopped.", continuation)
+        self.assertEqual(commands, [(*base_write, "test-role", "move", ""), base_write,
+                                   (*base_read, "test-role"), base_read])
+        document, = trace.group_writes
+        self.assertEqual(document["member_pins"], {owner.id: {
+            "group": "units", "selection": document["units"], "label": target,
+        }})
+        self.assertEqual([caller for kind, caller in trace.staff_reads if kind == "local"], ["configured_launch"])
+
+    def test_second_units_batch_uses_the_new_account_after_resume_pending(self) -> None:
+        from scripts.accounts.test_stop_move import StopMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, StopMoveTests())
+        owner = self.unit(fixture, "i1716-gomez-6-pending-director")
+        source, blocked, target = "claude6", "claude5", "claude4"
+        identity = owner.current_session
+        session = accounts.LiveGroupMember(identity, owner.name, "units", fixture.home / f".{source}")
+        live = accounts.GroupMoveMembers((accounts.LiveStaffMoveMember(owner, session),), (), False, frozenset((identity,)))
+        stopped = accounts.GroupMoveMembers((), (owner,), False, frozenset())
+        with (self.native_attempts(fixture.home, owner, source=source, unavailable=blocked) as attempts,
+              patch.object(accounts, "group_move_members", side_effect=[live, stopped]),
+              patch.object(accounts, "_start_test_group_pin_cleanup", create=True)):
+            first = accounts.move_group("units", blocked)
+            assert isinstance(first, accounts.GroupMoveStartFailed), first
+            outcome, = first.outcomes
+            self.assertIsInstance(outcome, stop_results.ResumePending)
+            with record_move_files() as result_trace, redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(stop_resume.main(["result"]), 0)
+            self.assertEqual(output.getvalue(), f"fixture/{owner.name}: group:units\n")
+            second = accounts.move_group("units", target)
+        self.assertIsInstance(second, accounts.GroupMoveStarted, second)
+        self.assertEqual(attempts, [blocked, target])
+        self.assertIsInstance(moves.read_latest_request(identity), moves.NoLatestMoveRequest)
+        self.assertEqual([caller for kind, caller in result_trace.staff_reads if kind == "initial"],
+                         ["session_operation", "session_operation"])
+
+    def test_second_producer_batch_uses_the_new_pool_after_resume_pending(self) -> None:
+        from scripts.accounts.test_stop_move import StopMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, StopMoveTests())
+        name = "i1716-gomez-4-pending-producer"
+        identity = staff.native_id(fixture_runtime_id(name))
+        owner = staff.StaffRow(identity, "producer", name, staff.STAFF_ROOT,
+                               current_session=identity, home=staff.SessionHome(fixture.home / ".codex1"))
+        write_text_atomic(fixture.staff_file, json.dumps({"schema": 2, "rows": [owner.to_json()]}))
+        with (self.native_attempts(fixture.home, owner, source="codex1", unavailable="codex2",
+                                   family="codex") as attempts,
+              patch.object(accounts, "eligible_producers", return_value=(owner,))):
+            for target in ("codex2", "codex3"):
+                role_map.write_role_map(role_map.RoleMapChange("workers", target, "Fixture pool.",
+                                                             datetime.now(timezone.utc).isoformat()))
+                result = accounts.move_workers(target, follow_role=True)
+                if target == "codex2":
+                    assert isinstance(result, accounts.GroupMoveStartFailed), result
+                    outcome, = result.outcomes
+                    self.assertIsInstance(outcome, stop_results.ResumePending)
+                    claim = moves.native_group_claim(owner.id, identity)
+                    assert isinstance(claim, moves.MemberMoveClaim)
+                    self.assertEqual(claim.request.account, target)
+                else:
+                    self.assertIsInstance(result, accounts.GroupMoveStarted, result)
+            self.assertEqual(attempts, ["codex2", "codex3"])
+        self.assertIs(moves.native_group_claim(owner.id, identity), moves.NoAdmittedMemberMove.NONE)
+
+    def test_live_producer_uses_the_base_workers_requests(self) -> None:
+        from scripts.accounts.test_stop_move import StopMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, StopMoveTests())
+        identity = staff.native_id(fixture_runtime_id("live-producer-control"))
+        owner = staff.StaffRow(identity, "producer", "producer", staff.STAFF_ROOT,
+                               current_session=identity, home=staff.SessionHome(fixture.home / ".codex1"))
+        write_text_atomic(fixture.staff_file, json.dumps({"schema": 2, "rows": [owner.to_json()]}))
+        role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.",
+                                                     datetime.now(timezone.utc).isoformat()))
+        calls: list[tuple[str, ...]] = []
+        continuations: list[str] = []
+
+        def send(arguments: tuple[str, ...]) -> str:
+            calls.append(arguments)
+            return fixture.host_command(arguments)
+
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=send),
+              patch.object(accounts, "eligible_producers", return_value=(owner,)),
+              record_move_files() as trace,
+              self.native_attempts(fixture.home, owner, source="codex1", family="codex",
+                                   continuations=continuations) as attempts):
+            result = accounts.move_workers("codex2", follow_role=True)
+        self.assertIsInstance(result, accounts.GroupMoveStarted, result)
+        self.assertEqual(attempts, ["codex2"])
+        continuation, = continuations
+        self.assertIn("moved from codex1 to codex2", continuation)
+        self.assertEqual(calls, [
+            ("role-map-read",), ("role-map-read",),
+            ("member-pin-read", owner.id, "workers"),
+            ("role-map-read",), ("role-map-read",),
+        ])
+        with self.subTest(evidence="staff reads"):
+            self.assertEqual(trace.staff_reads, [
+                ("initial", "_record_home"), ("local", "_run_worker_moves"), ("initial", "move_sessions"),
+                ("initial", "_lock_move_row"), ("initial", "session_operation"), ("initial", "session_operation"),
+                ("initial", "_run_move_pass"), ("initial", "read"), ("initial", "_stop"), ("initial", "read"),
+                ("local", "configured_launch"), ("local", "_run_worker_moves"),
+            ])
+        with self.subTest(evidence="latest requests"):
+            request, = trace.requests
+            request_id = request["request_id"]
+            assert isinstance(request_id, str)
+            self.assertRegex(request_id, r"[0-9a-f]{32}\Z")
+            self.assertEqual(request, {"request_id": request_id, "target": "codex2", "name": owner.name,
+                                       "native_session": identity, "explicit_group_scope": True})
+
+    def test_retry_resumes_on_the_admitted_group_target_and_finishes_the_admission(self) -> None:
+        from scripts.accounts.test_stop_move import StopMoveTests
+
+        for stopped in (False, True):
+            with self.subTest(stopped=stopped), ExitStack() as scope:
+                fixture = set_up_fixture(scope.callback, StopMoveTests())
+                owner = self.unit(fixture, "i1716-gomez-4-group-retry-director")
+                identity = owner.current_session
+                batch, later = "a" * 32, "b" * 32
+                self.assertIsInstance(self.admit(owner, batch, "claude5"), moves.MemberMoveClaim)
+                with self.native_attempts(fixture.home, owner, source="claude5", initially_stopped=stopped) as attempts:
+                    self.assertEqual(stop_resume.main(["retry", batch, identity]), 0)
+                self.assertEqual(attempts, ["claude5"] if stopped else [])
+                self.assertIs(moves.native_group_claim(owner.id, identity), moves.NoAdmittedMemberMove.NONE)
+                self.assertIsInstance(moves.read_latest_request(identity), moves.NoLatestMoveRequest)
+                self.assertIsInstance(self.admit(owner, later, "claude4"), moves.MemberMoveClaim)
+
+    def test_retry_after_a_hand_move_launches_on_the_saved_group_target(self) -> None:
+        from scripts.accounts.test_stop_move import StopMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, StopMoveTests())
+        owner = self.unit(fixture, "i1716-gomez-4-hand-retry-director")
+        identity = owner.current_session
+        batch = "a" * 32
+        _ = accounts.set_group_account("units", "claude5", why="Fixture group selection.", move_id=batch)
+        self.assertIsInstance(self.admit(owner, batch, "claude5"), moves.MemberMoveClaim)
+        continuations: list[str] = []
+        with self.native_attempts(fixture.home, owner, source="claude6", continuations=continuations) as attempts:
+            hand = accounts.move(identity, "claude4")
+            self.assertIsInstance(hand, accounts.MoveStarted, hand)
+            hand_continuation, = continuations
+            self.assertIn("moved from claude6 to claude4", hand_continuation)
+            self.assertIn("Continue where you stopped.", hand_continuation)
+            retained = moves.retained_group_retry(owner)
+            assert isinstance(retained, moves.PendingMoveRequest)
+            self.assertEqual((retained.request.request_id, retained.request.target), (batch, "claude5"))
+            self.assertEqual(stop_resume.main(["retry", batch, identity]), 0)
+        self.assertEqual(attempts, ["claude4", "claude5"])
+        self.assertIsInstance(moves.retained_group_retry(owner), moves.NoLatestMoveRequest)
+
+    def test_remote_group_checks_without_native_or_staff_row_locks(self) -> None:
+        from scripts.accounts.test_stop_move import StopMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, StopMoveTests())
+        owner = self.unit(fixture, "i1716-gomez-4-remote-director")
+        identity, batch = owner.current_session, "a" * 32
+        _ = accounts.set_group_account("units", "claude5", why="Fixture selection.", move_id=batch)
+        checked: list[str] = []
+        mac = fixture.home / "fixture-mac"
+
+        def check(arguments: tuple[str, ...], *, machine: str = role_map.ROLE_MAP_HOST) -> str:
+            if arguments[0] == "group-move-check":
+                self.assertIsInstance(staff.row_activity(moves.native_row_key(identity)), staff.RowAvailable)
+                self.assertIsInstance(staff.row_activity(owner.id), staff.RowAvailable)
+                prior = moves.read_latest_request(identity)
+                assert isinstance(prior, moves.LatestMoveRequest)
+                moves.write_latest_request(identity, replace(prior, request_id="b" * 32),
+                                           name=owner.name, test_role=True)
+                moves.write_latest_request(identity, prior, name=owner.name, test_role=True)
+                checked.append(prior.request_id)
+                return ""
+            return fixture.host_command(arguments, machine=machine)
+
+        with (patch.dict(os.environ, {"HOME": str(mac), "XDG_STATE_HOME": str(mac / "state")}),
+              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=check),
+              patch.object(stop_resume, "_read_move_source", return_value=stop_resume.StoppedMoveSource()),
+              patch.object(stop_resume, "_resume_move") as resume):
+            result, = stop_resume.move_sessions([identity], "claude5", why="Fixture remote move.",
+                                                intent=moves.SelectedGroupMove("units", batch, batch))
+        self.assertEqual(checked, [batch])
+        assert isinstance(result, stop_results.StopFailed)
+        self.assertIn("no longer owns this request", result.reason)
+        resume.assert_not_called()
+
+    def test_slow_peer_test_preflight_does_not_delay_the_live_stop(self) -> None:
+        from scripts.accounts.test_stop_move import StopMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, StopMoveTests())
+        live = self.unit(fixture, "director")
+        test_director = self.another_unit(fixture, live, "i1716-gomez-7-slow-director")
+        batch, source, destination = "a" * 32, "claude6", "claude5"
+        _ = accounts.set_group_account("units", destination, why="Fixture group selection.", move_id=batch)
+        group_reply = fixture.host_command(("role-map-read",))
+        peer = fixture.home / "peer"
+        peer.mkdir()
+        pids: dict[str, int] = {live.current_session: 812, test_director.current_session: 813}
+        native_ids = {pid: identity for identity, pid in pids.items()}
+        stopped: set[int] = set()
+        live_stop = threading.Event()
+        test_preflight: list[bool] = []
+        stop_attempt = cast(ContextVar[object], vars(stop_resume)["_move_stop_target"])
+
+        def send(arguments: tuple[str, ...]) -> str:
+            if arguments == ("role-map-read",):
+                return group_reply
+            if arguments[0] == "group-move-check":
+                self.assertEqual(arguments, ("group-move-check", "units", batch, batch))
+                if not isinstance(stop_attempt.get(), stop_resume.MoveStopAttempt):
+                    test_preflight.append(live_stop.wait(3))
+                return ""
+            return fixture.host_command(arguments)
+
+        def read_source(member: stop_resume.ResolvedMoveMember, identity: str, record: staff.StaffSnapshot, *,
+                        check_presence: bool) -> stop_resume.LiveMoveSource:
+            del member, record, check_presence
+            return stop_resume.LiveMoveSource(stop_results.ClaudeUp(identity, "w1:p1", source), pids[identity], "fixture")
+
+        def conversation(identity: str, kind: Literal["claude", "codex"]) -> herdr.LiveConversation:
+            return herdr.LiveConversation(kind, (pids[identity],))
+
+        def native_process(pid: int, kind: str) -> herdr.NativeAgentProcess:
+            self.assertEqual(kind, "claude")
+            return herdr.NativeAgentProcess(herdr.EnvironmentThread(native_ids[pid]), "fixture", {})
+
+        def send_signal(pid: int, number: int) -> None:
+            self.assertEqual(number, signal.SIGTERM)
+            stopped.add(pid)
+            if pid == pids[live.current_session]:
+                live_stop.set()
+
+        def still_running(pid: int, started: str) -> bool:
+            self.assertEqual(started, "fixture")
+            return pid not in stopped
+
+        def resume(identity: str, target: str, *arguments: object) -> stop_results.ClaudeUp:
+            del arguments
+            self.assertIn(pids[identity], stopped)
+            return stop_results.ClaudeUp(identity, "w1:p1", target)
+
+        selected: list[str] = [test_director.current_session, live.current_session]
+        listed = [inventory.ListedSession(row.current_session, pids[row.current_session], "fixture", row.name, row.kind,
+                                         fixture.home / f".{source}", "fixture", "fixture", "")
+                  for row in (live, test_director)]
+        with (patch.dict(os.environ, {"HOME": str(peer), "XDG_STATE_HOME": str(peer / "state")}),
+              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=send),
+              patch.object(inventory, "listing", return_value=listed),
+              patch.object(stop_resume, "_read_move_source", side_effect=read_source),
+              patch.object(stop_resume, "_signal_process", side_effect=send_signal),
+              patch.object(stop_resume, "_same_process", side_effect=still_running),
+              patch.object(stop_resume, "_resume_move", side_effect=resume),
+              patch.object(stop_resume, "_early_exit"),
+              patch.object(herdr, "read_conversation", side_effect=conversation),
+              patch.object(herdr, "native_process", side_effect=native_process),
+              patch.object(herdr, "check_native_target", return_value=True)):
+            outcomes = stop_resume.move_sessions(selected, destination, why="Fixture group move.",
+                                                intent=moves.SelectedGroupMove("units", batch, batch))
+
+        self.assertEqual(outcomes, [stop_results.ClaudeUp(identity, "w1:p1", destination) for identity in selected])
+        self.assertEqual(test_preflight, [True])
+
+    def test_codex_group_admits_a_producer_before_the_stop(self) -> None:
+        from scripts.accounts.test_stop_move import StopMoveTests
+
+        cases: tuple[Literal["selected", "stale", "after preflight", "blocked", "blocked retry"], ...] = (
+            "selected", "stale", "after preflight", "blocked", "blocked retry")
+        for case in cases:
+            with self.subTest(pool=case), ExitStack() as scope:
+                fixture = set_up_fixture(scope.callback, StopMoveTests())
+                name = f"i1716-gomez-4-codex-producer-{case.replace(' ', '-')}"
+                identity = staff.native_id(fixture_runtime_id(name))
+                owner = staff.StaffRow(identity, "producer", name, staff.STAFF_ROOT,
+                                       current_session=identity, home=staff.SessionHome(fixture.home / ".codex1"))
+                write_text_atomic(fixture.staff_file, json.dumps({"schema": 2, "rows": [owner.to_json()]}))
+                resumed = self.exercise_producer_move(fixture.home, owner, "codex1", "codex2", pool=case)
+                self.assertEqual(resumed, ["codex2"] if case in ("selected", "stale", "blocked retry") else [])
+                if case != "blocked":
+                    self.assertIs(moves.native_group_claim(owner.id, identity), moves.NoAdmittedMemberMove.NONE)
+
+    def exercise_producer_move(self, home: Path, owner: staff.StaffRow, source: str, destination: str, *,
+                               pool: Literal["selected", "stale", "after preflight", "blocked", "blocked retry"]
+                               ) -> list[str]:
+        current = source
+        stopped = False
+        identity = owner.current_session
+        original: moves.LatestMoveRequest | moves.NoLatestMoveRequest = moves.NoLatestMoveRequest()
+        fail_start = pool in ("blocked", "blocked retry")
+        # Simulate the native process and check the stored claim before a signal.
+        def read_source(member: stop_resume.ResolvedMoveMember, observed: str, record: staff.StaffSnapshot, *,
+                        check_presence: bool) -> stop_resume.LiveMoveSource | stop_resume.StoppedMoveSource:
+            del member, record, check_presence
+            self.assertEqual(observed, identity)
+            if stopped:
+                return stop_resume.StoppedMoveSource()
+            return stop_resume.LiveMoveSource(stop_results.ClaudeUp(identity, "w1:p1", current), 812, "fixture")
+
+        def send_signal(pid: int, sent: signal.Signals) -> None:
+            nonlocal stopped
+            self.assertNotEqual(pool, "after preflight")
+            self.assertEqual((pid, sent), (812, signal.SIGTERM))
+            claim = moves.native_group_claim(owner.id, identity)
+            assert isinstance(claim, moves.MemberMoveClaim)
+            self.assertEqual(claim.request.account, destination)
+            stopped = True
+
+        def still_running(pid: int, start: str) -> bool:
+            self.assertEqual((pid, start), (812, "fixture"))
+            return not stopped
+
+        resumed: list[str] = []
+
+        def resume(native: str, account: str, *arguments: object) -> stop_results.ClaudeUp | stop_results.ResumeFailed:
+            nonlocal current, stopped, fail_start
+            del arguments
+            self.assertEqual(native, identity)
+            self.assertTrue(stopped)
+            saved = moves.read_latest_request(identity)
+            assert isinstance(saved, moves.LatestMoveRequest)
+            if isinstance(original, moves.LatestMoveRequest):
+                self.assertEqual((saved.request_id, saved.generation), (original.request_id, original.generation))
+            if fail_start:
+                fail_start = False
+                self.assertEqual(account, destination)
+                return stop_results.ResumeFailed(native, "Fixture start is pending.")
+            current, stopped = account, False
+            resumed.append(account)
+            return stop_results.ClaudeUp(native, "w1:p1", account)
+
+        family = "codex"
+
+        def conversation(*args: object, **kwargs: object) -> herdr.StoppedConversation | herdr.LiveConversation:
+            del args, kwargs
+            return herdr.StoppedConversation() if stopped else herdr.LiveConversation(family, (812,))
+
+        native = herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "fixture", {})
+        listed = inventory.ListedSession(identity, 812, "fixture", owner.name, "top-level",
+                                         home / ("." + source), "fixture", "fixture", "")
+        with (patch.object(inventory, "listing", return_value=[listed]),
+              patch.object(stop_resume, "_stop_backend", return_value=family),
+              patch.object(stop_resume, "_read_move_source", side_effect=read_source),
+              patch.object(stop_resume, "_same_process", side_effect=still_running),
+              patch.object(herdr, "read_conversation", side_effect=conversation),
+              patch.object(herdr, "native_process", return_value=native),
+              patch.object(herdr, "check_native_target", return_value=True),
+              patch.object(stop_resume, "_signal_process", side_effect=send_signal),
+              patch.object(stop_resume, "_resume_move", side_effect=resume),
+              patch.object(stop_resume, "_early_exit")):
+            role_map.write_role_map(role_map.RoleMapChange("workers", destination, "Fixture selection.",
+                                                         datetime.now(timezone.utc).isoformat()))
+            if pool == "stale":
+                role_map.write_role_map(role_map.RoleMapChange("workers", "codex3", "Fixture edit.",
+                                                             datetime.now(timezone.utc).isoformat()))
+                result, = stop_resume.move_sessions([identity], destination, why="Fixture stale target.",
+                                                    intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT)
+                self.assertIsInstance(result, stop_results.ClaudeUp, result)
+                assert isinstance(result, stop_results.ClaudeUp)
+                self.assertEqual(result.account, destination)
+            elif pool == "after preflight":
+                admit = moves.admit_group_member
+                checked: list[moves.GroupAdmissionFence] = []
+
+                def edit_pool(fence: moves.GroupAdmissionFence, target: str, **options: object
+                              ) -> moves.MemberMoveClaim | moves.NoAdmittedMemberMove:
+                    checked.append(fence)
+                    role_map.write_role_map(role_map.RoleMapChange("workers", "codex3", "Fixture pool edit.",
+                                                                 datetime.now(timezone.utc).isoformat()))
+                    run_admission = cast(Callable[..., moves.MemberMoveClaim | moves.NoAdmittedMemberMove], admit)
+                    return run_admission(fence, target, **options)
+
+                with patch.object(moves, "admit_group_member", side_effect=edit_pool):
+                    refused, = stop_resume.move_sessions([identity], destination, why="Fixture pool edit.",
+                                                         intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT)
+                self.assertIsInstance(refused, stop_results.StopFailed)
+                self.assertEqual(len(checked), 1)
+                self.assertTrue(checked[0].revision)
+            else:
+                with patch.object(accounts, "eligible_producers", return_value=(owner,)):
+                    result = accounts.move_workers(destination, follow_role=True)
+                    if pool in ("blocked", "blocked retry"):
+                        self.assertIsInstance(result, accounts.GroupMoveStartFailed)
+                        original = moves.read_latest_request(identity)
+                        assert isinstance(original, moves.LatestMoveRequest)
+                        admitted = moves.native_group_claim(owner.id, identity)
+                        assert isinstance(admitted, moves.MemberMoveClaim)
+                        self.assertEqual(admitted.request.operation, original.request_id)
+                        self.assertEqual(original.target, destination)
+                        role_map.write_role_map(role_map.RoleMapChange("workers", "codex3", "Fixture pool edit.",
+                                                                     datetime.now(timezone.utc).isoformat()))
+
+                        def credits(label: str, now: datetime) -> accounts.TargetCanWork | accounts.CreditsOffTarget:
+                            del now
+                            return (accounts.CreditsOffTarget("Fixture credits are off.") if label == "codex3"
+                                    else accounts.TargetCanWork())
+
+                        with patch.object(accounts, "_codex_target_credit_block", side_effect=credits):
+                            if pool == "blocked retry":
+                                self.assertEqual(stop_resume.main(["retry", original.request_id, identity]), 0)
+                            refused = accounts.move_workers("codex3", follow_role=True)
+                        assert isinstance(refused, accounts.GroupMoveStartFailed)
+                        self.assertIn("Fixture credits are off.", refused.stderr)
+                        latest = moves.read_latest_request(identity)
+                        if pool == "blocked retry":
+                            self.assertIsInstance(latest, moves.NoLatestMoveRequest)
+                        else:
+                            self.assertEqual(latest, original)
+                    else:
+                        self.assertIsInstance(result, accounts.GroupMoveStarted)
+        return resumed
 
 
 if __name__ == "__main__":

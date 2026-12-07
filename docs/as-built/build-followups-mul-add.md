@@ -2,7 +2,7 @@
 
 ## What it is
 
-`verify.sh lint` runs `cargo clippy --fix` before its clippy judgment. The fix pass applies every automatic fix that clippy and rustc offer at the crate's own lint levels. Multiply-adds are one of these fixes: `a * b + c` becomes `a.mul_add(b, c)`. This fix pass is the only multiply-add correction mechanism. No Claude or Codex edit runs a multiply-add hook.
+`verify.sh lint` judges with clippy first. A judgment returning status 101 without a kill starts `cargo clippy --fix`. The fix pass applies every automatic fix that clippy and rustc offer at the crate's own lint levels. Multiply-adds are one of these fixes: `a * b + c` becomes `a.mul_add(b, c)`. This fix pass is the only multiply-add correction mechanism. No Claude or Codex edit runs a multiply-add hook.
 
 The nightly Rust release check enables FMA for its Linux clippy build. Buildlog records a Codex worker's own thread as its session. The last hana measurement passed both limits.
 
@@ -32,19 +32,27 @@ The release check sets `CARGO_INCREMENTAL=0` for clippy. It sets `CARGO_TARGET_X
 
 ### Lint-step fix
 
-The normal `verify.sh lint` path runs mend, fmt and Taplo first. Then the clippy stage runs this loop, at most three times:
+The normal `verify.sh lint` path runs mend, fmt, Taplo, and Clippy judgment.
+Only the judgment runs under the tree watch. The judgment uses `--workspace --all-targets --all-features --keep-going -- -D warnings`. A passing judgment ends the stage. Status 101 permits repairs for lint findings, compile errors, and unknown diagnostics. A kill, a compiler signal report, or a lint hold prevents repairs. Other initial statuses return directly.
 
-1. `invoke_clippy_fix --workspace --all-targets --all-features --keep-going`. This is `cargo clippy --fix --allow-dirty --allow-staged --allow-no-vcs <scope> -- -D warnings <extra clippy args>`, through `run`. It has the same scope, lint levels, gating and sandbox detection as the judgment.
-2. `fmt_cargo "${FMT_SCOPE[@]}"`, which formats what the fix wrote.
-3. A compare of `tree_key` before and after the pass. A pass that changes nothing ends the loop. So a clean tree costs one fix pass.
+The repair loop reads `clippy_fix_pass_limit` from `${CONF_DIR:-$HOME/.claude/config}/lint.conf` when repairs start. The default is 3. Valid values are integers from 1 through 9999.
+
+1. Run `invoke_clippy_fix --workspace --all-targets --all-features --keep-going`.
+2. Run `fmt_cargo "${FMT_SCOPE[@]}"` to format the changes.
+3. Compare `tree_key` before and after the pass.
+
+A pass with no changes ends the loop. The fix command uses `cargo clippy --fix --allow-dirty --allow-staged --allow-no-vcs` through `run`. It preserves the judgment scope, lint levels, configuration checks, and sandbox failure checks.
 
 After the loop, lint recomputes `VERDICT_KEY` when it records a run. Then it runs the judgment, `cargo clippy --workspace --all-targets --all-features --keep-going -- -D warnings`. The judgment's status is lint's status. Rustdoc runs separately through `verify.sh doc` at the checkpoint. The `style-lint: clippy start` and `passed` lines stay.
 
-The fix pass never sets lint's status. lint ignores its exit code. A tree with compile errors makes the fix pass fail, and the judgment reports those errors.
+The fix pass never sets lint's status. lint ignores its exit code and uses the final judgment's status, including errors introduced or exposed during repair.
 
-The loop repeats because one fix can expose a new fix. For example, a `mul_add` rewrite can make a function eligible for `const`. A failed judgment is cached under the fixed tree. With one pass only, every later call would hit that cache and never apply the second fix. If the third pass still changes the tree, lint sets `CLIPPY_FIX_LIMIT_REACHED`. Then `lint_failure_is_the_tree` does not cache a failed judgment, so the next call can fix more. A passing judgment at the limit is cached as usual. An empty `tree_key` never ends the loop early, because it cannot prove that the tree stopped changing.
+The loop repeats because one fix can expose a new fix. For example, a `mul_add` rewrite can make a function eligible for `const`. A failed judgment is cached under the fixed tree. With one pass only, every later call would hit that cache and never apply the second fix. If the last allowed pass still changes the tree, lint sets `CLIPPY_FIX_LIMIT_REACHED`. Then `lint_failure_is_the_tree` does not cache a failed judgment, so the next call can fix more. A passing judgment at the limit is cached as usual. An empty `tree_key` never ends the loop early, because it cannot prove that the tree stopped changing.
 
-`lint --workspace --check`, `example`, `check`, `test`, `final` and the release check never run a fix pass. Clippy off prints the existing single `SKIPPED` line and runs neither the fix nor the judgment. The cache key includes `verify.sh`, `invoke.sh` and the lint configuration.
+`lint [<package>] --check` never runs a fix pass.
+Neither do `example`, `check`, `test`, `final`, or the release check.
+Clippy off prints one `SKIPPED` line and runs neither the fix nor the judgment.
+The cache key includes `verify.sh`, `invoke.sh`, and the lint configuration.
 
 A fix enters the calling worktree as an uncommitted edit. Buildlog records each fix pass as a clippy step with `--fix` in its argv.
 
@@ -53,7 +61,7 @@ A fix enters the calling worktree as an uncommitted edit. Buildlog records each 
 - Keep `clippy::suboptimal_flops` enabled in Cargo.
 - The fix pass uses the judgment's scope and lint levels. Source `#[allow]` attributes hold: the fix pass does not change code under them.
 - The fix pass never sets lint's status. The judgment is unchanged and its status stands.
-- Run at most three fix passes. Do not cache a failure after a third pass that changed the tree.
+- Stop repairs at `clippy_fix_pass_limit`. Do not cache a failure when the last allowed pass changes the tree.
 - `--check` and the other verbs never rewrite.
 - Measurement uses the last judging step per call as its verdict. A judging step has no `--fix` in its argv.
 - Tests use fake Cargo and temporary state. They never inspect a live hana tree. Python interfaces have no `Any` or file-level type ignores. Shell stays Bash 3.2 compatible.
@@ -72,7 +80,7 @@ Count FMA references per function outside `compiler_builtins`. Its runtime imple
 
 - **Scope of fixes.** The fix pass applies every machine-applicable fix that fires at the crate's levels, not only multiply-adds. A probe on a deny-level crate also removed an unused import and a needless `return`, and added `const` to a function. A `MaybeIncorrect` suggestion, for example one inside a macro body, stays unchanged.
 - **Rollback.** When a target's fixes do not compile, cargo rolls back that target's fixes, keeps the other targets' fixes, and still exits 0. The judgment then reports what remains.
-- **Pass limit.** Three changing passes can leave fixes for the judgment to report. The next lint call continues from the changed tree.
+- **Pass limit.** The configured number of passes can leave findings for the judgment. The next lint call continues from the changed tree.
 - **Measurement.** Read a call's full sequence before selecting its final judgment. Exclude steps with `--fix` in the argv. The index can lag the log after a process exits. Do not measure a call until its completion record exists.
 
 ## Why

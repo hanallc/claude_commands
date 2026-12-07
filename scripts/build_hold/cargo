@@ -14,36 +14,187 @@ while :; do
     search_path=${search_path#*:}
 done
 
+# The cargo word lists. cargo_folder.py reads each list from its one line here, so keep each on one line.
+value_options=(-C --config -Z --color --manifest-path --lockfile-path --target-dir --target -j --jobs -p --package --exclude -F --features --profile --message-format --artifact-dir --out-dir)
+build_subcommands=(build b check c clippy test t nextest run r bench doc d rustc rustdoc fix install miri mend)
+
+cargo_word_in() {
+    local word=$1 item
+    shift
+    for item; do
+        [[ "$item" != "$word" ]] || return 0
+    done
+    return 1
+}
+
 subcommand=
+subcommand_index=0
 skip_value=0
 for arg in "$@"; do
+    (( subcommand_index += 1 ))
     if (( skip_value )); then
         skip_value=0
         continue
     fi
     case "$arg" in
         +*) ;;
-        -C|--config|-Z|--color|--manifest-path|--lockfile-path|--target-dir|--target|\
-        -j|--jobs|-p|--package|--exclude|-F|--features|--profile|--message-format|\
-        --artifact-dir|--out-dir) skip_value=1 ;;
-        -*) ;;
+        -*) if cargo_word_in "$arg" "${value_options[@]}"; then skip_value=1; fi ;;
         *) subcommand=$arg; break ;;
     esac
 done
-case "$subcommand" in
-    build|b|check|c|clippy|test|t|nextest|run|r|bench|doc|d|rustc|rustdoc|fix|install|miri|mend) ;;
-    *) exec "$real_cargo" "$@" ;;
-esac
 
-[[ "$OSTYPE" == linux* ]] || exec "$real_cargo" "$@"
+if [[ "$subcommand" == clean ]]; then
+    if [[ $# == 1 && "$1" == clean && ! ${CARGO_TARGET_DIR+x} &&
+          ! ${CARGO_BUILD_TARGET_DIR+x} && ! ${CARGO_BUILD_BUILD_DIR+x} ]]; then
+        wrapper_path=$(readlink -f -- "${BASH_SOURCE[0]}") || exit 1
+        wrapper_dir=${wrapper_path%/*}
+        if "$wrapper_dir/../lib/py" "$wrapper_dir/cargo_folder.py" --clean-output "$@"; then
+            exit 0
+        else
+            clean_status=$?
+        fi
+        # Status 3 means Cargo owns the output.
+        (( clean_status == 3 )) || exit "$clean_status"
+    fi
+    exec "$real_cargo" "$@"
+fi
 
-# The caller's scope has already passed hold admission. The override lets
-# checks use a saved cgroup record without reading the host's process state.
+cargo_word_in "$subcommand" "${build_subcommands[@]}" || exec "$real_cargo" "$@"
+
+for arg in "${@:subcommand_index+1}"; do
+    case "$arg" in
+        --) break ;;
+        -h|--help) exec "$real_cargo" "$@" ;;
+        -V|--version|--build-info)
+            if [[ "$subcommand" != install && ( "$arg" != --build-info || "$subcommand" == mend ) ]]; then
+                exec "$real_cargo" "$@"
+            fi
+            ;;
+    esac
+done
+
+# An agent runs its build commands through verify.sh, which places each step on an eligible target.
+# A direct call would become a queue job that only this host can take. An agent is a process in the
+# agents slice with a Claude or Codex process above it. The check reads the cgroup and the process tree,
+# so no variable turns it off: CARGO_WRAPPER_CGROUP_FILE can add the agents slice, never remove it.
+# The scripts in agent_scripts run cargo where they start. One passes when a bash process above this one
+# runs a copy equal to this checkout's script. run, bench, miri, install and mend keep the queue route.
+agent_scripts=(production/smoke_launch.sh release/update_workspace_deps.sh
+               new_rust_project/rust_generate.sh validate_and_push/validate_ci.sh)
+
+in_agents_slice() {
+    local file line
+    for file in /proc/self/cgroup "${CARGO_WRAPPER_CGROUP_FILE-}"; do
+        [[ -n "$file" && -r "$file" ]] || continue
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ "$line" != */app-agents.slice/* ]] || return 0
+        done < "$file"
+    done
+    return 1
+}
+
+# Succeed when the process runs a script of agent_scripts that is equal to this checkout's copy.
+runs_agent_script() {
+    local pid=$1 scripts_root=$2 argv=() script relative entry
+    mapfile -d '' -t argv < "/proc/$pid/cmdline" 2>/dev/null || return 1
+    [[ "${argv[0]-}" == bash || "${argv[0]-}" == */bash ]] || return 1
+    script=${argv[1]-}
+    [[ -n "$script" && "$script" != -* ]] || return 1
+    if [[ "$script" != /* ]]; then
+        script=$(readlink "/proc/$pid/cwd")/$script || return 1
+    fi
+    for relative in "${agent_scripts[@]}"; do
+        [[ "$script" == */"$relative" ]] || continue
+        # A startup file would run the caller's own commands inside the script's process.
+        while IFS= read -r -d '' entry; do
+            [[ "$entry" != BASH_ENV=* && "$entry" != ENV=* ]] || return 1
+        done < "/proc/$pid/environ"
+        [[ -r "$script" && "$(<"$script")" == "$(<"$scripts_root/$relative")" ]]
+        return
+    done
+    return 1
+}
+
+# Status 0: an agent script runs above this process. Status 1: an agent runs it. Status 2: neither.
+# The walk stays in this process's cgroup: a Claude or Codex tool call shares the cgroup of its session.
+agent_caller() {
+    local pid=$PPID own cgroup comm stat fields scripts_root
+    read -r own < /proc/self/cgroup || return 2
+    scripts_root=$(readlink -f -- "${BASH_SOURCE[0]}") || return 1
+    scripts_root=${scripts_root%/*/*}
+    while (( pid > 1 )); do
+        read -r cgroup < "/proc/$pid/cgroup" || return 1
+        [[ "$cgroup" == "$own" ]] || return 2
+        read -r comm < "/proc/$pid/comm" || return 1
+        case "$comm" in
+            claude|codex|codex-*) return 1 ;;
+        esac
+        runs_agent_script "$pid" "$scripts_root" && return 0
+        read -r stat < "/proc/$pid/stat" || return 1
+        fields=(${stat##*") "})
+        pid=${fields[1]}
+    done
+    return 2
+}
+
+verify_command() {
+    local verb=$1 package= filter= skip=0 seen_run=0 arg previous=
+    shift
+    for arg in "${@:subcommand_index+1}"; do
+        if (( skip )); then
+            skip=0
+            [[ -z "$package" && "$previous" =~ ^(-p|--package)$ ]] && package=$arg
+            continue
+        fi
+        previous=$arg
+        case "$arg" in
+            --) break ;;
+            --package=*) [[ -n "$package" ]] || package=${arg#--package=} ;;
+            -p?*) [[ -n "$package" ]] || package=${arg#-p} ;;
+            -*) if cargo_word_in "$arg" "${value_options[@]}" --test --bench --example --bin -E --filterset; then skip=1; fi ;;
+            run) if [[ "$subcommand" == nextest ]] && (( ! seen_run )); then seen_run=1; else [[ -n "$filter" ]] || filter=$arg; fi ;;
+            *) [[ -n "$filter" ]] || filter=$arg ;;
+        esac
+    done
+    local command="~/.claude/scripts/direct/verify.sh $verb"
+    [[ -z "$package" ]] || command+=" $package"
+    [[ "$verb" != test || -z "$filter" ]] || command+=" --filter $filter"
+    printf '%s' "$command"
+}
+
+if in_agents_slice; then
+    case "$subcommand" in
+        build|b) verb=build ;;
+        check|c) verb=check ;;
+        clippy|fix) verb=lint ;;
+        test|t|nextest) verb=test ;;
+        doc|d|rustdoc) verb=doc ;;
+        rustc) verb=check ;;
+        *) verb= ;;
+    esac
+    if [[ -n "$verb" ]]; then
+        agent_caller
+        agent_status=$?
+    fi
+    if [[ -n "$verb" && $agent_status == 1 ]]; then
+        printf 'cargo: an agent runs cargo %s through verify.sh, which places it on an eligible build target.\n' "$subcommand" >&2
+        printf 'Run: %s\n' "$(verify_command "$verb" "$@")" >&2
+        exit 2
+    fi
+fi
+
+# A builds.slice scope came from the build queue: a queued step or an editor.
+# Its Cargo calls start at once. A detached run lives under builds-detached.slice
+# and has no queue place, so its Cargo calls go to the queue.
+# A queued step of a detached run is different: invoke.sh, and each reserved
+# queue_place program scope, exports its scope folder as BUILDLOG_STEP_SCOPE. When that folder is this cgroup, Cargo starts at once.
+# The override selects a saved cgroup record instead of the host's process state.
 cgroup_file=${CARGO_WRAPPER_CGROUP_FILE:-/proc/self/cgroup}
 in_build_scope=0
 if [[ -r "$cgroup_file" ]]; then
     while IFS= read -r cgroup || [[ -n "$cgroup" ]]; do
-        if [[ "$cgroup" == */builds.slice/* ]]; then
+        if [[ "$cgroup" == */builds.slice/* && "$cgroup" != */builds.slice/builds-detached.slice/* ]] ||
+           [[ "$cgroup" == 0::* && "/sys/fs/cgroup${cgroup#0::}" == "${BUILDLOG_STEP_SCOPE-}" ]]; then
             in_build_scope=1
             break
         fi
@@ -51,23 +202,180 @@ if [[ -r "$cgroup_file" ]]; then
 fi
 (( in_build_scope )) && exec "$real_cargo" "$@"
 
-hold_dir=${BUILD_HOLD_DIR:-$HOME/.local/state/build-hold}
-shopt -s nullglob dotglob
-hold_entries=("$hold_dir"/*)
-if (( ${#hold_entries[@]} )); then
-    wrapper_path=$(readlink -f -- "${BASH_SOURCE[0]}")
-    if hold_message=$(python3 "${wrapper_path%/*}/hold_applies.py" 2>&1); then
-        printf '%s\n' "$hold_message" >&2
-        exit 1
+
+# Read the layout settings that the fast path can verify.
+cargo_output_roots() {
+    local CONF_DIR=${CONF_DIR-}
+    if [[ -n "$CONF_DIR" && ! -e "$CONF_DIR/build_folders.conf" && ! -L "$CONF_DIR/build_folders.conf" ]]; then
+        CONF_DIR="$wrapper_dir/../../config"
+    fi
+    local config="${CONF_DIR:-$HOME/.claude/config}/build_folders.conf"
+    [[ -f "$config" && -r "$config" ]] || return 1
+    # shellcheck source=/dev/null
+    source "$wrapper_dir/../lib/conf.sh" || return 1
+    build_root=$(conf_value build_folders roots.build) || return 1
+    workspace_root=$(conf_value build_folders roots.workspace) || return 1
+    if [[ "$checkout" == "$HOME/.claude" ]]; then
+        claude_repo_word=$(conf_value build_folders repo_word.claude_commands) || return 1
+    fi
+    [[ "$build_root" != '~/'* ]] || build_root="$HOME/${build_root:2}"
+    [[ "$workspace_root" != '~/'* ]] || workspace_root="$HOME/${workspace_root:2}"
+    [[ "$build_root" == /* && "$workspace_root" == /* ]] || return 1
+    build_root=$(cd -- "$build_root" && pwd -P) || return 1
+    workspace_root=$(cd -- "$workspace_root" && pwd -P) || return 1
+}
+
+cargo_one_link() {
+    if [[ "$OSTYPE" == darwin* ]]; then
+        [[ $(stat -f '%l' -- "$1") == 1 ]]
     else
-        hold_status=$?
-        if (( hold_status != 1 )); then
-            printf 'cargo: note: %s\n' "${hold_message//$'\n'/ }" >&2
+        [[ $(stat -c '%h' -- "$1") == 1 ]]
+    fi
+}
+
+cargo_git_config_current() {
+    local git_dir="$1/.git" stamp="$2" pointer common_dir
+    if [[ -f "$git_dir" && ! -L "$git_dir" ]]; then
+        [[ ! "$git_dir" -nt "$stamp" ]] || return 1
+        IFS= read -r pointer < "$git_dir" || return 1
+        [[ "$pointer" == 'gitdir: '?* ]] || return 1
+        git_dir=${pointer#gitdir: }
+        [[ "$git_dir" == /* ]] || git_dir="$1/$git_dir"
+    fi
+    common_dir=$git_dir
+    if [[ -e "$git_dir/commondir" || -L "$git_dir/commondir" ]]; then
+        [[ -f "$git_dir/commondir" && ! "$git_dir/commondir" -nt "$stamp" ]] || return 1
+        IFS= read -r common_dir < "$git_dir/commondir" || return 1
+        [[ -n "$common_dir" ]] || return 1
+        [[ "$common_dir" == /* ]] || common_dir="$git_dir/$common_dir"
+    fi
+    [[ -f "$common_dir/config" && ! "$common_dir/config" -nt "$stamp" &&
+       ! "$git_dir/config.worktree" -nt "$stamp" ]]
+}
+
+cargo_output_fast_path() {
+    [[ ! ${CARGO_TARGET_DIR+x} && ! ${CARGO_BUILD_TARGET_DIR+x} &&
+       ! ${CARGO_BUILD_BUILD_DIR+x} && ! ${CARGO_HOME+x} ]] || return 1
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --) break ;;
+            -C*|-Z*|--manifest-path*|--config*|--target-dir*|--out-dir*|--artifact-dir*) return 1 ;;
+        esac
+    done
+    command -v flock >/dev/null 2>&1 || return 1
+    local here manifest= checkout= output physical suffix repo stamp lock unit short line assignment
+    here=$(pwd -P) || return 1
+    while :; do
+        if [[ -e "$here/.cargo/config" || -L "$here/.cargo/config" ||
+              -e "$here/.cargo/config.toml" || -L "$here/.cargo/config.toml" ]]; then
+            return 1
         fi
+        if [[ -e "$here/Cargo.toml" || -L "$here/Cargo.toml" ]]; then
+            [[ -z "$manifest" && -f "$here/Cargo.toml" && ! -L "$here/Cargo.toml" ]] || return 1
+            manifest=$here
+        fi
+        if [[ -z "$checkout" && -e "$here/.git" ]]; then
+            checkout=$here
+        fi
+        [[ "$here" != / ]] || break
+        here=${here%/*}
+        here=${here:-/}
+    done
+    [[ -n "$checkout" && "$manifest" == "$checkout" && -r "$manifest/Cargo.toml" ]] || return 1
+    # Only accept a literal workspace header in the shell.
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" == *workspace* && ! "$line" =~ ^[[:space:]]*\[workspace\][[:space:]]*$ ]]; then
+            return 1
+        fi
+        [[ "$line" != *'\u'* && "$line" != *'\U'* ]] || return 1
+    done < "$manifest/Cargo.toml"
+    [[ ! -e "$HOME/.cargo/config" && ! -L "$HOME/.cargo/config" &&
+       ! -e "$HOME/.cargo/config.toml" && ! -L "$HOME/.cargo/config.toml" ]] || return 1
+    output=$(readlink -- "$checkout/target") || return 1
+    [[ "$output" == /* && -d "$output" ]] || return 1
+    local build_root workspace_root claude_repo_word=
+    cargo_output_roots || return 1
+    [[ "$output" == "$build_root/"* ]] || return 1
+    physical=$(cd -- "$output" && pwd -P) || return 1
+    [[ "$output" == "$physical" ]] || return 1
+    suffix=${output#"$build_root/"}
+    local metadata='\.(lock|lease\.json(\.[0-9a-f]{16}\.tmp)?)(/|$)'
+    [[ ! "$suffix" =~ $metadata ]] || return 1
+    if [[ "$suffix" == */main && "$suffix" != */*/* ]]; then
+        [[ -d "$checkout/.git" && ! -L "$checkout/.git" ]] || return 1
+        if [[ "$checkout" == "$HOME/.claude" ]]; then
+            repo=$claude_repo_word
+        else
+            [[ "$checkout" == "$HOME/rust/"* ]] || return 1
+            repo=${checkout#"$HOME/rust/"}
+        fi
+        [[ -n "$repo" && "$suffix" == "$repo/main" ]] || return 1
+    else
+        [[ "$suffix" =~ ^[^/]+/[^/]+/[^/]+$ && "$checkout" == "$workspace_root/$suffix" ]] || return 1
+        unit=${suffix#*/}
+        unit=${unit%/*}
+        short=${suffix##*/}
+        case "$unit:$short" in
+            main:*|ci:*) return 1 ;;
+        esac
+        [[ "$short" == *[!0-9]* ]] || return 1
+    fi
+    lock="$output.lock"
+    stamp="$output/.lint-sweep-used"
+    [[ -f "$lock" && ! -L "$lock" ]] || return 1
+    exec {cargo_output_fd}<> "$lock" || return 1
+    if flock -sn "$cargo_output_fd" &&
+       [[ -f "$lock" && ! -L "$lock" && "$lock" -ef "/dev/fd/$cargo_output_fd" &&
+          -d "$output" && ! -L "$output" && -f "$stamp" && ! -L "$stamp" && -r "$stamp" ]] &&
+       [[ $(readlink -- "$checkout/target") == "$output" ]] &&
+       cargo_one_link "$lock" && cargo_one_link "$stamp" &&
+       cargo_git_config_current "$checkout" "$stamp" &&
+       { ! IFS= LC_ALL=C read -r -d '' assignment &&
+         [[ "$assignment" == "$checkout"$'\n' ]]; } < "$stamp" &&
+       touch -h -- "$stamp"; then
+        return 0
+    fi
+    exec {cargo_output_fd}<&-
+    return 1
+}
+
+wrapper_path=$(readlink -f -- "${BASH_SOURCE[0]}") || exit 1
+wrapper_dir=${wrapper_path%/*}
+route=direct
+if [[ "$OSTYPE" == linux* ]]; then
+    hold_dir=${BUILD_HOLD_DIR:-$HOME/.local/state/build-hold}
+    shopt -s nullglob dotglob
+    hold_entries=("$hold_dir"/*)
+    if (( ${#hold_entries[@]} )); then
+        if hold_message=$("$wrapper_dir/../lib/py" "$wrapper_dir/hold_applies.py" 2>&1); then
+            printf '%s\n' "$hold_message" >&2
+            exit 1
+        else
+            hold_status=$?
+            if (( hold_status != 1 )); then
+                printf 'cargo: note: %s\n' "${hold_message//$'\n'/ }" >&2
+            fi
+        fi
+    fi
+
+    if [[ -S "${XDG_RUNTIME_DIR:-/nonexistent}/bus" ]] && command -v systemd-run >/dev/null 2>&1; then
+        route=queue
     fi
 fi
 
-if [[ -S "${XDG_RUNTIME_DIR:-/nonexistent}/bus" ]] && command -v systemd-run >/dev/null 2>&1; then
-    exec systemd-run --user --scope --quiet --collect --expand-environment=no --slice=builds.slice -- "$real_cargo" "$@"
+if [[ "$subcommand" != install && "${CARGO_FOLDER_CHECKED:-}" != 1 ]]; then
+    if ! cargo_output_fast_path "$@"; then
+        exec "$wrapper_dir/../lib/py" "$wrapper_dir/cargo_folder.py" --exec-checked "$route" "$real_cargo" "$@"
+    fi
+    export CARGO_FOLDER_CHECKED=1
+    if [[ "$route" == queue ]]; then
+        export CARGO_OUTPUT_LOCK_FD=$cargo_output_fd
+    fi
+fi
+
+# The queue admits the command and starts its scope.
+if [[ "$route" == queue ]]; then
+    exec "$wrapper_dir/../lib/py" "$wrapper_dir/../build_queue/queue_place.py" -- "$real_cargo" "$@"
 fi
 exec "$real_cargo" "$@"

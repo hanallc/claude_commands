@@ -1,0 +1,1097 @@
+"""Render one navigation shell for the administrative pages."""
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from contextlib import ExitStack
+from dataclasses import dataclass
+import html
+import importlib
+import json
+from pathlib import Path
+import re
+import sys
+from threading import Lock
+from time import monotonic
+from typing import Literal, NotRequired, TypedDict, cast
+from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
+
+from scripts.lib import atomic_file, conf, file_lock
+from scripts.production import staff
+from scripts.production.change_review import ChangeReviewError
+from scripts.production.production_doc import Refusal
+from scripts.review_links import (
+    change_page, console_theme, for_you, for_you_page, new_item_dialog, page_frame, quota_badge, record_table, review_link,
+    review_legacy, review_submissions,
+)
+from scripts.review_links.settings_page import PAGE_PATH as SETTINGS_PATH
+from scripts.for_you.action import FOR_YOU_QUERY
+
+PHONE_QUERY = "(max-width:680px)"
+
+PAGE_NAME = "console.html"
+# The console posts the open page here and reads which other pages hold new items.
+NEWS_NAME = "news"
+# The console script's placeKey uses the same prefix for the place it keeps for each page.
+PLACE_PREFIX = "at."
+REVIEW_PLACE_SCRIPT = review_legacy.SCRIPT + r"""function legacyReviewPlace(params, legacy=''){
+ if((params.get('legacy') || legacy)==='investigation' && params.get('type')==='investigation')
+  params.set('type','investigations');
+ reviewPlace(params,legacy);
+}
+"""
+ICON_NAMES = frozenset(("list-checks", "inbox", "hammer", "cloud", "server", "hard-drive", "image", "message-circle-question", "panel-left-close",
+                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell"))
+SETTINGS_ICON = ('<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+                 'stroke-width="1.8" stroke-linejoin="round"><path d="m9 3-.7 2.7-2 .9L3.8 6 2 9l1.9 1.9v2.2L2 15l1.8 3 '
+                 '2.5-.6 2 .9L9 21h6l.7-2.7 2-.9 2.5.6 1.8-3-1.9-1.9v-2.2L22 9l-1.8-3-2.5.6-2-.9L15 3Z"/>'
+                 '<circle cx="12" cy="12" r="3.2"/></svg>')
+REFERENCE = re.compile(r"python:([a-zA-Z_][\w.]*)\:([a-zA-Z_]\w*)")
+# The console folder keeps the items each page held when the user last opened it, for every browser.
+SEEN_NAME = ".review-link-seen.json"
+SEEN_LOCK = ".review-link-seen.lock"
+ITEM_ERRORS = (*review_link.SNAPSHOT_ERRORS, ChangeReviewError, Refusal)
+
+
+class NewsRequest:
+    """Supply the review root and share reads during one collection of item sets."""
+
+    def __init__(self, root: Path) -> None:
+        self.root: Path = root
+        self.results: dict[Callable[[Path], object], object] = {}
+
+    def shared[T](self, function: Callable[[Path], T]) -> T:
+        """Run a function of the root once per collection."""
+        if function not in self.results:
+            self.results[function] = function(self.root)
+        return cast(T, self.results[function])
+
+
+# A page's items function names the items that wait on the page, such as its waiting changes.
+ItemsFunction = Callable[[NewsRequest], frozenset[str]]
+
+
+@dataclass(frozen=True)
+class AvailablePage:
+    """A page has a same-origin path under the review root."""
+
+    path: str
+
+
+@dataclass(frozen=True)
+class UnavailablePage:
+    """The page's URL function could not supply a path."""
+
+
+@dataclass(frozen=True)
+class ConsolePage:
+    identity: str
+    label: str
+    icon: str
+    title: str
+    destination: AvailablePage | UnavailablePage
+    items: ItemsFunction | None = None
+
+
+def read_pages(*, fixture_paths: Mapping[str, str] | None = None) -> tuple[ConsolePage, ...]:
+    """Resolve configured pages in file order without hiding unavailable entries."""
+    values = conf.read("console").values()
+    identities = dict.fromkeys(key.split(".")[1] for key in values
+                               if re.fullmatch(r"page\.[a-z][a-z0-9_-]*\.(label|icon|title|url|items)", key))
+    pages: list[ConsolePage] = []
+    for identity in identities:
+        prefix = f"page.{identity}."
+        label, icon, title, reference, items = (values.get(prefix + key, "") for key in ("label", "icon", "title", "url", "items"))
+        if not label or not title or icon not in ICON_NAMES:
+            raise ValueError(f"{prefix}: provide a label, title, and supported Lucide icon")
+        if fixture_paths is None:
+            destination = resolve(prefix + "url", reference)
+        else:
+            path = fixture_paths.get(identity)
+            destination = AvailablePage(path) if path else UnavailablePage()
+        pages.append(ConsolePage(identity, label, icon, title, destination,
+                                 resolve_items(prefix + "items", items) if items else None))
+    if not pages:
+        raise ValueError("console.conf has no page entries")
+    return tuple(pages)
+
+
+def place_query(identity: str, place: str) -> str:
+    """Return the console query that opens a page at a place in it, such as one image."""
+    return "?" + urlencode({"page": identity, PLACE_PREFIX + identity: place})
+
+
+def read_rebuilds() -> AvailablePage | UnavailablePage:
+    """Resolve the page that lists open rebuild needs for the rebuild link."""
+    return resolve("rebuilds.url", conf.read("console").values().get("rebuilds.url", ""))
+
+
+def resolve(key: str, reference: str) -> AvailablePage | UnavailablePage:
+    """Call a configured URL function and keep its path under the review root."""
+    match = REFERENCE.fullmatch(reference)
+    if match is None:
+        raise ValueError(f"{key}: expected python:<module>:<function>")
+    module = importlib.import_module(match[1])
+    try:
+        resolver = cast(object, getattr(module, match[2]))
+    except AttributeError:
+        return UnavailablePage()
+    if not callable(resolver):
+        raise ValueError(f"{key}: the configured function is not callable")
+    try:
+        path = cast(Callable[[], str], resolver)()
+        parsed = urlsplit(path)
+        if parsed.scheme or parsed.netloc:
+            origin = f"{review_link.link_host()}:{conf.read('review_links').whole('server_port')}"
+            if parsed.scheme != "http" or parsed.netloc != origin:
+                raise ValueError("the page URL must use the configured review origin")
+            path = urlunsplit(("", "", parsed.path, parsed.query, parsed.fragment))
+        if (not path.startswith("/") or path.startswith("//")
+                or "\\" in unquote(path) or ".." in unquote(parsed.path).split("/")):
+            raise ValueError("the page path must stay under the review root")
+        return AvailablePage(path)
+    except review_link.SNAPSHOT_ERRORS:
+        return UnavailablePage()
+
+
+def resolve_items(key: str, reference: str) -> ItemsFunction:
+    """Load the function that names a page's waiting items."""
+    match = REFERENCE.fullmatch(reference)
+    if match is None:
+        raise ValueError(f"{key}: expected python:<module>:<function>")
+    function = cast(object, getattr(importlib.import_module(match[1]), match[2]))
+    if not callable(function):
+        raise ValueError(f"{key}: the configured function is not callable")
+    return cast(ItemsFunction, function)
+
+
+type NewsItemSets = Mapping[str, frozenset[str]]
+
+
+def read_news_items(root: Path, pages: tuple[ConsolePage, ...]) -> NewsItemSets:
+    """Collect the waiting item keys for each available page."""
+    request = NewsRequest(root)
+    item_sets: dict[str, frozenset[str]] = {}
+    for page in pages:
+        if page.items is None or not isinstance(page.destination, AvailablePage):
+            continue
+        try:
+            item_sets[page.identity] = page.items(request)
+        except ITEM_ERRORS as error:
+            print(f"review-links news: {page.identity}: {error}", file=sys.stderr)
+    return item_sets
+
+
+@dataclass(frozen=True)
+class NewsItemInterval:
+    """Retain one collection of item sets for the current refresh interval."""
+
+    pages: tuple[ConsolePage, ...]
+    finished_at: float
+    item_sets: NewsItemSets
+
+
+@dataclass(frozen=True)
+class NewsItemsUnread:
+    """No news request has collected item sets yet."""
+
+
+class NewsItemCache:
+    """Share item sets across the news requests of one server."""
+
+    def __init__(self, root: Path) -> None:
+        self._root: Path = root
+        self._lock: Lock = Lock()
+        self._interval: NewsItemInterval | NewsItemsUnread = NewsItemsUnread()
+
+    def report(self, pages: tuple[ConsolePage, ...], opened: str, *,
+               read_items: Callable[[tuple[ConsolePage, ...]], NewsItemSets]) -> tuple[str, ...]:
+        """Refresh the item sets when due and record what this tab has seen."""
+        seconds = conf.read("review_links").number("page_refresh_seconds")
+        with self._lock:
+            interval = self._interval
+            if (isinstance(interval, NewsItemsUnread) or interval.pages != pages
+                    or monotonic() - interval.finished_at >= seconds):
+                item_sets = read_items(pages)
+                interval = self._interval = NewsItemInterval(pages, monotonic(), item_sets)
+            # Finish marking seen before a later collection can supply newer item sets.
+            return _record_news(self._root, pages, opened, interval.item_sets)
+
+
+def news(root: Path, pages: tuple[ConsolePage, ...], opened: str) -> tuple[str, ...]:
+    """Collect the current item sets and record what the open page has seen."""
+    item_sets = read_news_items(root, pages)
+    return _record_news(root, pages, opened, item_sets)
+
+
+def _read_seen(folder: Path) -> dict[str, frozenset[str]]:
+    try:
+        stored = cast(object, json.loads((folder / SEEN_NAME).read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(stored, dict):
+        raise ValueError(f"{SEEN_NAME}: expected an object")
+    return {page: frozenset(str(key) for key in cast(list[object], keys))
+            for page, keys in cast(dict[str, object], stored).items() if isinstance(keys, list)}
+
+
+def _write_seen(folder: Path, seen: dict[str, frozenset[str]]) -> None:
+    atomic_file.write_text_atomic(folder / SEEN_NAME, json.dumps(
+        {page: sorted(keys) for page, keys in seen.items()}, indent=1) + "\n")
+
+
+def remove_delivered_state(root: Path) -> None:
+    """Remove the saved state of the retired Delivered page."""
+    folder = root / change_page.CONSOLE_FOLDER
+    with ExitStack() as version_cleanup:
+        _ = version_cleanup.callback((root / ".review-link-version.json.lock").unlink, missing_ok=True)
+        _ = version_cleanup.callback((root / ".review-link-version.json").unlink, missing_ok=True)
+        if not (folder / SEEN_NAME).exists():
+            return
+        with file_lock.exclusive(folder / SEEN_LOCK, wait=False) as result:
+            if result is file_lock.LockResult.BUSY:
+                _ = version_cleanup.pop_all()
+                print("review-links Delivered cleanup: the console seen lock is busy", file=sys.stderr)
+                return
+            seen = _read_seen(folder)
+            if seen.pop("delivered", None) is not None:
+                _write_seen(folder, seen)
+
+
+def _record_news(root: Path, pages: tuple[ConsolePage, ...], opened: str,
+                 item_sets: NewsItemSets) -> tuple[str, ...]:
+    """Record the open page's items and report new items on other pages."""
+    folder = change_page.console_folder(root)
+    with file_lock.exclusive(folder / SEEN_LOCK):
+        seen = _read_seen(folder)
+        fresh: list[str] = []
+        updated = dict(seen)
+        identities = {page.identity for page in pages}
+        if "list" in seen and "list" not in identities and "studio" in identities:
+            _ = updated.setdefault("studio", updated.pop("list"))
+        for identity, items in item_sets.items():
+            # A page with no record starts from its current item keys.
+            if identity == opened or identity not in updated:
+                updated[identity] = items
+            elif items - updated[identity]:
+                fresh.append(identity)
+        if updated != seen:
+            _write_seen(folder, updated)
+    return tuple(fresh)
+
+
+def icon_svg(name: str) -> str:
+    """Read only the vendored icons used by the console."""
+    if name not in ICON_NAMES:
+        raise ValueError(f"unsupported console icon: {name}")
+    return page_frame.icon_svg(name)
+
+
+class ForYouEntry(TypedDict):
+    """One short action entry with a console card link."""
+
+    key: str
+    kind: str
+    title: str
+    command: str
+    machine: str
+    requested_by: str
+    href: str
+
+
+class CompleteForYouPayload(TypedDict):
+    """The confirmed count and at most two open entries."""
+
+    available: Literal[True]
+    count: int
+    entries: list[ForYouEntry]
+    unavailable: NotRequired[list[str]]
+
+
+class StaleForYouPayload(TypedDict):
+    """The stale count and at most two open entries."""
+
+    available: Literal[True]
+    count: int
+    stale: Literal[True]
+    kept_parts: tuple[for_you.ForYouCountPart, ...]
+    entries: list[ForYouEntry]
+    unavailable: NotRequired[list[str]]
+
+
+class PartialForYouPayload(StaleForYouPayload):
+    """The count that includes an incomplete source read."""
+
+    partial: Literal[True]
+
+
+class UnavailableForYouPayload(TypedDict):
+    """The console has no count to show."""
+
+    available: Literal[False]
+    unavailable: NotRequired[list[str]]
+
+
+type ForYouPayload = CompleteForYouPayload | StaleForYouPayload | PartialForYouPayload | UnavailableForYouPayload
+
+
+def for_you_count_view(snapshot: for_you.ForYouSnapshot) -> dict[str, object]:
+    """Send the count from current stores and the native status line fields."""
+    status = snapshot.status_line_actions()
+    count = snapshot.count_with_current_stores()
+    payload: dict[str, object] = {"available": isinstance(count, for_you.KnownOpenCount) and not snapshot.unavailable,
+                                  "rebuild_machines": status.rebuild_machines}
+    if isinstance(count, for_you.KnownOpenCount) and not snapshot.unavailable:
+        payload["count"] = count.value
+    if status.rebuild_reasons:
+        payload["rebuild_reasons"] = dict(status.rebuild_reasons)
+    if isinstance(status.other_count, int):
+        payload["other_count"] = status.other_count
+    if status.partial:
+        payload["partial"] = True
+    return payload
+
+
+def for_you_payload() -> ForYouPayload:
+    """Read the cards and count for the console."""
+    # The badge skips one bad action file and names it; the Review page files its Bug.
+    snapshot = for_you.read_for_console()
+    count = snapshot.open_count
+    unavailable = list(dict.fromkeys(source.source for source in snapshot.unavailable))
+    if isinstance(count, for_you.UnavailableOpenCount):
+        if unavailable:
+            return {"available": False, "unavailable": unavailable}
+        return {"available": False}
+    entries: list[ForYouEntry] = []
+    for row in snapshot.open_rows[:2]:
+        entries.append({"key": row.key, "kind": row.kind, "title": row.title, "command": row.command,
+                        "machine": row.machine, "requested_by": row.requested_by, "href": FOR_YOU_QUERY})
+    payload: CompleteForYouPayload | StaleForYouPayload | PartialForYouPayload
+    if isinstance(count, for_you.PartialOpenCount):
+        payload = {"available": True, "count": count.value, "stale": True, "partial": True,
+                   "kept_parts": count.affected_parts, "entries": entries}
+    elif isinstance(count, for_you.StaleOpenCount):
+        payload = {"available": True, "count": count.value, "stale": True, "kept_parts": count.kept_parts,
+                   "entries": entries}
+    else:
+        payload = {"available": True, "count": count.value, "entries": entries}
+    if unavailable:
+        payload["unavailable"] = unavailable
+    return payload
+
+
+@dataclass(frozen=True)
+class PageOwnerControl:
+    shown: staff.StaffRow | page_frame.NoShownOwner
+    recipient: str | page_frame.OwnerNewItem
+
+
+def page_owner_control(page: str, settings: conf.ConfigRead, members: staff.StaffSnapshot) -> PageOwnerControl:
+    """Use the Studio owner or the preselected assignee for the New item label."""
+    owners = review_submissions.page_owners(page, settings, members)
+    routing = review_submissions.new_item_routing(page, settings, members)
+    name = next((choice["name"] for choice in routing["assignees"] if choice["id"] == routing["page_assignee"]), "")
+    recipient: str | page_frame.OwnerNewItem
+    if not routing["recipients"]:
+        recipient = page_frame.OwnerNewItem.UNAVAILABLE
+    elif page == "studio":
+        recipient = page_frame.OwnerNewItem.FOR_SHOWN_OWNER
+    elif name:
+        recipient = name
+    else:
+        recipient = page_frame.OwnerNewItem.CHOOSE_RECIPIENT
+    shown = owners.shown if isinstance(owners.shown, staff.StaffRow) else page_frame.NoShownOwner()
+    return PageOwnerControl(shown, recipient)
+
+
+def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
+    """Use the configured owners in the console's unavailable view."""
+    if not pages:
+        return ""
+    try:
+        members = staff.local_snapshot()
+        settings = conf.read_or_repository("console")
+    except (OSError, ValueError):
+        return ""
+    controls: list[str] = []
+    show_dialog = False
+    for page in pages:
+        if page not in page_frame.OWNER_PAGES:
+            continue
+        owner = page_owner_control(page, settings, members)
+        if isinstance(owner.shown, page_frame.NoShownOwner) and owner.recipient is page_frame.OwnerNewItem.UNAVAILABLE:
+            continue
+        control = page_frame.owner_control(page, owner.shown, members, recipient=owner.recipient)
+        controls.append(f'<div data-unavailable-owner="{page}" hidden>{control}</div>')
+        show_dialog |= owner.recipient is not page_frame.OwnerNewItem.UNAVAILABLE
+    if not controls:
+        return ""
+    try:
+        dialog = new_item_dialog.render() if show_dialog else ""
+    except conf.Unusable as error:
+        print(f"review-links New item limits: {error}", file=sys.stderr)
+        return ""
+    return '<div class="unavailable-owners">' + "".join(controls) + "</div>" + dialog
+
+
+def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage) -> bytes:
+    """Render the navigation entries and page frames."""
+    entries: list[str] = []
+    new_mark = icon_svg("sparkle")
+    for page in pages:
+        available = isinstance(page.destination, AvailablePage)
+        path = page.destination.path if isinstance(page.destination, AvailablePage) else ""
+        label = html.escape(page.label)
+        quota = available and page.identity == "accounts"
+        alerts = available and page.identity == "alerts"
+        entries.append(f'<a class="nav-entry" href="?page={page.identity}" data-page="{page.identity}" '
+                       + f'data-url="{html.escape(path, quote=True)}" data-title="{html.escape(page.title, quote=True)}" '
+                       + f'aria-label="{label}' + ('' if available else ' — Not available') + '"'
+                       + (' aria-describedby="nav-quota"' if quota else '')
+                       + (' aria-describedby="nav-alerts"' if alerts else '') + '>'
+                       + icon_svg(page.icon) + f'<span class="entry-label">{label}'
+                       + ('' if available else '<small>Not available</small>') + '</span>'
+                       + ('<span class="new-mark" hidden>' + new_mark + '</span>' if available
+                          else '<span class="unavailable-dot" aria-hidden="true"></span>')
+                       + ('<span id="nav-quota" role="img" aria-label="" hidden></span>' if quota else '')
+                       + ('<span id="nav-alerts" role="img" aria-label="" hidden></span>' if alerts else '') + '</a>')
+    position = next((index for index, page in enumerate(pages) if page.identity == "placement_disk"), len(pages))
+    entries.insert(position, f'<a class="nav-entry" href="{FOR_YOU_QUERY}" data-page="for-you" '
+                   + f'data-url="{for_you_page.PAGE_PATH}" data-title="For you" aria-label="For you" hidden>'
+                   + icon_svg("inbox") + '<span class="entry-label">For you</span><b data-for-you-count></b></a>')
+    content = (DOCUMENT.replace("<!-- ENTRIES -->", "\n".join(entries))
+               .replace("/* Quota tokens. */", console_theme.QUOTA_TOKENS).replace("/* Shell tokens. */", SHELL_TOKENS))
+    rebuilds_path = rebuilds.path if isinstance(rebuilds, AvailablePage) else ""
+    settings = conf.read("review_links")
+    content = content.replace("<!-- REBUILDS -->", f'data-url="{html.escape(rebuilds_path, quote=True)}"')
+    content = content.replace("<!-- SHELL -->", f'data-refresh-seconds="{settings.number("page_refresh_seconds")}" '
+                              + f'data-frame-retry-seconds="{settings.number("frame_retry_seconds")}" '
+                              + f'data-news="/{change_page.CONSOLE_FOLDER}/{NEWS_NAME}"')
+    content = content.replace("<!-- REBUILD -->", icon_svg("refresh-cw"))
+    content = content.replace("<!-- SETTINGS -->", '<a class="nav-entry" href="?page=settings" data-page="settings" '
+                              + f'data-url="{SETTINGS_PATH}" data-title="Settings" aria-label="Settings">'
+                              + SETTINGS_ICON + '<span class="entry-label">Settings</span></a>')
+    notifier = NAV_BADGES_SCRIPT
+    if any(page.identity == "accounts" and isinstance(page.destination, AvailablePage) for page in pages):
+        icons = {level: quota_badge.quota_icon(level)
+                 for level in (quota_badge.QuotaLevel.WARNING, quota_badge.QuotaLevel.URGENT)}
+        notifier = notifier.replace("/* Quota icons. */ {}", json.dumps(icons))
+    if any(page.identity == "alerts" and isinstance(page.destination, AvailablePage) for page in pages):
+        notifier = notifier.replace("/* Alert icon. */ ''", json.dumps(page_frame.icon_svg("octagon-alert")))
+    content = content.replace("<!-- NAV BADGES SCRIPT -->", notifier)
+    content = content.replace("/* Button states. */", page_frame.BUTTON_STATES)
+    content = content.replace("<!-- CLOSE -->", icon_svg("panel-left-close"))
+    content = content.replace("<!-- OPEN -->", icon_svg("panel-left-open"))
+    content = content.replace("<!-- MENU -->", icon_svg("menu") + '<span class="new-mark" id="menu-new" hidden>' + new_mark + '</span>')
+    content = content.replace('<script>', '<script>'+record_table.PLACE_SCRIPT+REVIEW_PLACE_SCRIPT, 1)
+    unavailable = tuple(page.identity for page in pages if isinstance(page.destination, UnavailablePage))
+    if isinstance(rebuilds, UnavailablePage):
+        unavailable += ("rebuilds",)
+    controls = _unavailable_owner_controls(unavailable)
+    content = content.replace("<!-- UNAVAILABLE OWNERS -->", controls)
+    if controls:
+        content = content.replace("</head>", page_frame.OWNER_STYLE + page_frame.PAGE_SCRIPT_ERRORS + "</head>", 1)
+    return content.replace("/* Phone query */", PHONE_QUERY).encode("utf-8")
+
+
+NAV_BADGES_SCRIPT = r'''
+function createNavBadges(showNavLabel){
+ const entries=document.querySelectorAll('[data-page=for-you],[data-mobile-page=for-you]');
+ const countKey='console.for-you.count';
+ const actionFrame=()=>document.querySelector('iframe[data-console-page=for-you]:is(:not([hidden]),[data-clear-pending])');
+ let count=0, fallbackCount=0, stale=false, reading=false, completionPending=false;
+ let source=0;
+ try{
+  const saved=JSON.parse(localStorage.getItem(countKey));
+  if(Number.isSafeInteger(saved) && saved>=0){count=fallbackCount=saved;stale=true;}
+ }catch(_){}
+ function draw(){
+  for(const entry of entries){
+   entry.hidden=count===0;
+   entry.querySelector('[data-for-you-count]').textContent=String(count);
+   entry.toggleAttribute('data-stale',stale);
+   entry.setAttribute('aria-label','For you: '+count+(stale ? ', stale' : ''));
+  }
+  showNavLabel();
+ }
+ function rememberCount(){
+  try{localStorage.setItem(countKey,String(count));}catch(_){}
+ }
+ function keepCount(){
+  count=fallbackCount;stale=true;
+ }
+ function updateFromFrame(event){
+  const frame=event.target;
+  if(!frame.matches?.('iframe[data-console-page=for-you]')) return;
+  const cards=frame.contentDocument?.querySelector('[data-for-you-cards]');
+  if(cards?.hasAttribute('data-count')){
+   const hidden=Number(cards.dataset.hiddenCount || 0);
+   count=Math.max(0,Number(cards.dataset.count)-hidden);stale=cards.hasAttribute('data-count-stale');
+   if(!hidden){
+    if(!cards.hasAttribute('data-count-partial')) fallbackCount=count;
+    if(cards.hasAttribute('data-count-confirmed')) rememberCount();
+   }
+  }else keepCount();
+  draw();
+ }
+ document.addEventListener('for-you-snapshot',updateFromFrame);
+ const quota=document.getElementById('nav-quota'),quotaIcons=/* Quota icons. */ {};
+ function drawQuota(alert){
+  if(!quota || !alert || !['none','warning','urgent'].includes(alert.level) || typeof alert.name!=='string') return;
+  quota.hidden=alert.level==='none';
+  quota.setAttribute('aria-label',alert.name);
+  if(quota.dataset.quotaLevel===alert.level) return;
+  quota.dataset.quotaLevel=alert.level;
+  quota.innerHTML=quotaIcons[alert.level] || '';
+ }
+ const alertMark=document.getElementById('nav-alerts'),alertIcon=/* Alert icon. */ '';
+ function drawAlerts(alert){
+  if(!alertMark || !alert || !['none','warning','urgent'].includes(alert.level) || typeof alert.name!=='string') return;
+  alertMark.hidden=alert.level==='none';
+  alertMark.setAttribute('aria-label',alert.name);
+  if(!alertMark.firstChild) alertMark.innerHTML=alertIcon;
+  alertMark.dataset.alertLevel=alert.level;
+ }
+ async function refresh(){
+  if(reading || document.visibilityState!=='visible') return;
+  // The open page or its held Clear supplies the count.
+  const readCount=!actionFrame(), own=source;
+  if(!readCount && !quota && !alertMark) return;
+  const query=readCount ? (quota || alertMark ? '?view=console' : '') : '?view=badges';
+  reading=true;completionPending=false;
+  try{
+   const response=await fetch('/console/for-you.json'+query,{cache:'no-store'});
+   const value=await response.json();
+   drawQuota(value?.accounts_quota);drawAlerts(value?.alerts);
+   if(!readCount || own!==source) return;
+   if(!response.ok || value?.available!==true || !Number.isSafeInteger(value.count) || value.count<0) throw Error('Invalid action count.');
+   count=value.count;
+   const partial=value.partial===true;
+   const comparisonOnly=Array.isArray(value.kept_parts) &&
+    value.kept_parts.length===1 && value.kept_parts[0]==='rebuild comparison';
+   stale=(value.stale===true || partial) && !comparisonOnly;
+   if(!partial) fallbackCount=count;
+   if(!value.stale && !partial) rememberCount();
+  }catch(error){
+   if(readCount && own===source) keepCount();
+  }
+  finally{
+   reading=false;draw();
+   if(completionPending) refresh();
+  }
+ }
+ addEventListener('message',event=>{
+  if(event.origin!==location.origin) return;
+  const frame=[...document.querySelectorAll('iframe')].find(item=>item.contentWindow===event.source);
+  if(frame && (event.data==='for-you-completed' || (event.data==='accounts-quota-cleared'
+      && frame.dataset.consolePage==='accounts'))){
+   if(event.data==='for-you-completed') actionFrame()?.contentWindow.postMessage(event.data,location.origin);
+   completionPending=true;refresh();
+  }
+ });
+ draw();
+ return {refresh,sourceChanged(){source++;completionPending=true;refresh();}};
+}
+'''
+
+_SHELL_LIGHT = ("--nav:#f8f9fc;--page:#fff;--text:#192339;--muted:#525c6e;--border:#e1e5ed;--active:#e8edfd;--accent:#2849a3;"
+                "--hover:#edf0f6;--notice:#fdf1dc;--notice-text:#7a4300;--notice-hover:#fae6c3;--scrollbar-thumb:#778399")
+_SHELL_DARK = ("--nav:#141b28;--page:#10151e;--text:#e4eaf4;--muted:#a4afc2;--border:#2d3748;--active:#253758;--accent:#c2d4ff;"
+               "--hover:#202b3c;--notice:#3a2b12;--notice-text:#ffd28f;--notice-hover:#4a3718;--scrollbar-thumb:#67768f")
+_SHELL_CONTRAST = ("--nav:#000000;--page:#000000;--text:#ffffff;--muted:#dedede;--border:#7c7c7c;--active:#1c1c1c;--accent:#8cd2ff;"
+                   "--hover:#1c1c1c;--notice:#2a2000;--notice-text:#ffe08a;--notice-hover:#3a2d00;--scrollbar-thumb:var(--text)")
+SHELL_TOKENS = console_theme.palette(_SHELL_LIGHT, _SHELL_DARK, _SHELL_CONTRAST, scheme=True)
+
+DOCUMENT = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Hana console</title>
+<style>
+/* Quota tokens. */
+/* Shell tokens. */
+:root{font:14px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+--bg:var(--page);--card:var(--nav);--line:var(--border);--ink:var(--text);--ink-2:var(--muted);--ink-3:var(--muted)}
+*{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--text);overflow:hidden}
+.shell{display:grid;grid-template-columns:244px minmax(0,1fr);height:100vh;height:100dvh}
+.shell.collapsed{grid-template-columns:72px minmax(0,1fr)}
+.sidebar{background:var(--nav);border-right:1px solid var(--border);display:flex;flex-direction:column;
+min-width:0;min-height:0;z-index:3;scrollbar-color:var(--scrollbar-thumb) var(--nav)}
+.brand{height:80px;flex:none;display:flex;align-items:center;gap:12px;padding:0 20px;border-bottom:1px solid var(--border)}
+h1{font-size:16px;letter-spacing:-.3px;margin:0;font-weight:650;white-space:nowrap;flex:1}
+button,a{-webkit-tap-highlight-color:transparent}button{font:inherit}
+.toggle{border:0;border-radius:8px;background:transparent;color:var(--muted);width:36px;height:36px;
+display:grid;place-items:center;cursor:pointer;flex:none;padding:8px}
+svg{width:20px;height:20px;flex:none}.open-icon{display:none}
+nav{padding:22px 12px 12px;flex:1;display:flex;flex-direction:column;gap:6px}
+@media(max-height:756px){.sidebar{overflow-y:auto}}
+.nav-entry{position:relative;display:flex;gap:12px;align-items:center;min-height:46px;padding:11px 14px;border-radius:9px;
+color:var(--muted);text-decoration:none;font-weight:550;white-space:nowrap}
+.nav-entry:hover{background:var(--hover);color:var(--text)}
+.entry-label{display:grid}.entry-label small{font-size:10px;font-weight:400;color:var(--muted)}
+.nav-entry[aria-current=page]{background:var(--active);color:var(--accent)}
+.nav-entry[aria-current=page]:before{content:"";position:absolute;left:-12px;top:13px;bottom:13px;width:3px;background:var(--accent);border-radius:0 3px 3px 0}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.unavailable-dot{width:6px;height:6px;border-radius:50%;background:var(--muted);margin:0 4px 0 auto}
+.new-mark{display:grid;place-items:center;margin-left:auto;color:var(--accent)}.new-mark svg{width:14px;height:14px;fill:currentColor}
+.collapsed .new-mark{position:absolute;top:7px;left:33px;margin:0}.collapsed .new-mark svg{width:11px;height:11px}
+#nav-quota{display:grid;place-items:center;margin-left:auto}
+#nav-quota svg{width:19px;height:19px;display:block}
+#nav-quota[data-quota-level=warning]{color:var(--warning)}#nav-quota[data-quota-level=urgent]{color:var(--error)}
+.collapsed #nav-quota{position:absolute;top:6px;left:31px;margin:0}.collapsed #nav-quota svg{width:13px;height:13px}
+#nav-alerts{display:grid;place-items:center;margin-left:auto}#nav-alerts svg{width:19px;height:19px;display:block}
+#nav-alerts[data-alert-level=warning]{color:var(--warning)}#nav-alerts[data-alert-level=urgent]{color:var(--error)}
+.collapsed #nav-alerts{position:absolute;top:6px;left:31px;margin:0}.collapsed #nav-alerts svg{width:13px;height:13px}
+.toggle{position:relative}#menu-new{position:absolute;top:4px;right:4px;left:auto;margin:0}#menu-new svg{width:11px;height:11px}
+.tooltip{display:none;position:absolute;left:calc(100% + 10px);top:50%;transform:translateY(-50%);padding:7px 11px;
+background:var(--text);color:var(--page);border-radius:6px;font-size:12px;font-weight:500;box-shadow:0 3px 12px #0002;z-index:5;pointer-events:none}
+.collapsed .brand{padding:0 18px}.collapsed .entry-label,.collapsed .unavailable-dot{display:none}
+.collapsed .brand h1{position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden;white-space:nowrap}
+.collapsed .nav-entry{padding:13px 14px}.collapsed .open-icon{display:block}.collapsed .close-icon{display:none}
+#nav-tooltip{display:block;position:fixed;left:var(--label-left);top:clamp(16px,var(--label-top),calc(100% - 16px));white-space:nowrap}
+.workspace{grid-column:2;display:flex;flex-direction:column;min-width:0;min-height:0}
+.frame-area{flex:1;min-height:0;position:relative}
+.frame-area iframe{position:absolute;inset:0;display:block;border:0;width:100%;height:100%;background:var(--page)}
+.frame-area iframe[hidden]{display:block!important;visibility:hidden;pointer-events:none}
+#page-unavailable{height:100%}
+#page-unavailable #review-new-item .new-item-page-capture{display:none}
+.unavailable-owners{position:absolute;inset:16px 24px auto;display:flex;justify-content:flex-end}
+.unavailable-owners>[data-unavailable-owner]{min-width:0}
+.empty{height:100%;display:grid;place-content:center;text-align:center;padding:24px;color:var(--muted)}
+.empty h3{font-size:20px;color:var(--text);margin:0 0 8px}.empty p{max-width:30ch;margin:0}
+.rebuild-slot{position:fixed;left:0;bottom:0;width:244px;padding:12px;z-index:4}.collapsed .rebuild-slot{width:72px}
+.rebuild-link{position:relative;display:flex;gap:12px;align-items:center;width:100%;min-height:46px;padding:11px 14px;border:0;border-radius:9px;
+background:var(--notice);color:var(--notice-text);font-weight:600;text-align:left;text-decoration:none;cursor:pointer}
+.rebuild-link[aria-current=page]{box-shadow:inset 0 0 0 2px var(--notice-text)}
+.rebuild-link .entry-label{min-width:0;overflow-wrap:anywhere}.rebuild-link .tooltip{white-space:nowrap}
+.rebuild-link:hover{background:var(--notice-hover)}.rebuild-count{display:none}
+.collapsed .rebuild-link .entry-label{display:none}
+.collapsed .rebuild-count{display:grid;place-items:center;position:absolute;top:5px;left:28px;min-width:17px;height:17px;padding:0 4px;
+border-radius:9px;background:var(--notice-text);color:var(--notice);font-size:11px;font-weight:700}
+.collapsed .rebuild-link:hover .tooltip,.collapsed .rebuild-link:focus .tooltip{display:block}
+[hidden]{display:none!important}.dismiss,.mobile-header{display:none}
+@media /* Phone query */{.shell,.shell.collapsed{display:flex;flex-direction:column}
+.mobile-header{height:56px;flex:none;display:flex;align-items:center;gap:12px;padding:0 12px;
+background:var(--nav);border-bottom:1px solid var(--border);z-index:4}
+.mobile-for-you{display:flex;align-items:center;gap:6px;flex:none;min-height:36px;margin-left:auto;padding:5px 8px;
+border-radius:9px;background:var(--hover);color:var(--text);font-size:12px;font-weight:600;text-decoration:none}
+.mobile-for-you[aria-current=page],.mobile-for-you:hover{background:var(--active);color:var(--accent)}
+.collapsed .mobile-for-you [data-for-you-count]{position:static}
+.sidebar{position:fixed;inset:56px auto 0 0;width:244px;box-shadow:10px 0 32px #0002;overflow-y:auto}
+.sidebar .brand,.collapsed .sidebar{display:none}
+.workspace{flex:1;width:100%}
+.shell:not(.collapsed) .dismiss{display:block;position:fixed;inset:56px 0 0;border:0;background:#0003;z-index:2}
+.rebuild-slot,.collapsed .rebuild-slot{position:static;order:1;width:auto;padding:0;border-top:1px solid var(--border);background:var(--nav)}
+.rebuild-slot:has(>[hidden]){display:none}
+.rebuild-link,.collapsed .rebuild-link{width:auto;max-width:none;margin:12px}
+.collapsed .rebuild-link .entry-label{display:inline}.collapsed .rebuild-count,.collapsed .rebuild-link .tooltip{display:none!important}}
+/* Button states. */
+.rebuild-slot{display:none!important}
+.nav-bottom{margin-top:auto}
+[data-for-you-count]{margin-left:auto;min-width:23px;padding:0 5px;line-height:23px;border-radius:999px;
+ background:var(--accent);color:var(--nav);text-align:center;font-size:12px;font-weight:700}
+[data-stale] [data-for-you-count]{outline:1px dotted var(--accent);outline-offset:2px}
+.collapsed [data-for-you-count]{position:absolute;top:4px;right:4px;min-width:17px;line-height:17px;font-size:10px}
+</style></head><body>
+<div class="shell" id="console-shell" <!-- SHELL -->>
+<header class="mobile-header"><button class="toggle" id="mobile-nav-toggle" type="button"
+aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><!-- MENU --></button><h1>Hana console</h1>
+<a class="mobile-for-you" href="?page=for-you" data-mobile-page="for-you" aria-label="For you" hidden>
+<span>For you</span><b data-for-you-count></b></a></header>
+<aside class="sidebar"><div class="brand"><h1>Hana console</h1>
+<button class="toggle" id="nav-toggle" type="button" aria-controls="console-nav" aria-expanded="true" aria-label="Collapse navigation">
+<span class="close-icon"><!-- CLOSE --></span><span class="open-icon"><!-- OPEN --></span></button></div>
+<nav id="console-nav" aria-label="Console pages"><!-- ENTRIES -->
+<div class="nav-bottom"><!-- SETTINGS --></div></nav></aside>
+<span class="tooltip" id="nav-tooltip" aria-hidden="true" hidden></span>
+<div class="rebuild-slot"><a class="rebuild-link" id="rebuild-link" href="?page=rebuilds" data-page="rebuilds"
+<!-- REBUILDS --> data-title="Rebuilds needed" hidden><!-- REBUILD --><span class="entry-label" id="rebuild-label"></span>
+<span class="rebuild-count" id="rebuild-count" aria-hidden="true"></span><span class="tooltip" id="rebuild-tooltip" aria-hidden="true"></span></a></div>
+<button class="dismiss" id="nav-dismiss" type="button" aria-label="Collapse navigation" tabindex="-1"></button>
+<main class="workspace">
+<div class="frame-area">
+<section id="page-unavailable" hidden>
+<div class="empty"><h3>Not available</h3><p>This page is not available. Try another page or open a new console link.</p></div>
+<!-- UNAVAILABLE OWNERS --></section></div></main>
+</div>
+<script>
+<!-- NAV BADGES SCRIPT -->
+(() => {
+  const shell = document.getElementById('console-shell');
+  const toggle = document.getElementById('nav-toggle');
+  const mobileToggle = document.getElementById('mobile-nav-toggle');
+  const phone = matchMedia('/* Phone query */');
+  const entries = [...document.querySelectorAll('.nav-entry')];
+  const sidebar = document.querySelector('.sidebar');
+  const mobileForYou = document.querySelector('[data-mobile-page=for-you]');
+  const tooltip = document.getElementById('nav-tooltip');
+  let hoveredEntry, keyboardEntry;
+  function showNavLabel() {
+    const entry = keyboardEntry || hoveredEntry || document.activeElement;
+    if (phone.matches || !shell.classList.contains('collapsed') || !entry?.matches('.nav-entry:not([hidden])')) {
+      tooltip.hidden = true;
+      return;
+    }
+    const bounds = entry.getBoundingClientRect(), viewport = sidebar.getBoundingClientRect();
+    const middle = (bounds.top + bounds.bottom) / 2;
+    tooltip.hidden = middle < viewport.top || middle > viewport.bottom;
+    if (tooltip.hidden) return;
+    const label = entry.querySelector('.entry-label').firstChild.textContent;
+    const suffix = !entry.dataset.url ? ' · Not available'
+      : entry.querySelector('.new-mark:not([hidden])') ? ' · New' : '';
+    tooltip.textContent = entry.querySelector('[data-for-you-count]') ? entry.getAttribute('aria-label') : label + suffix;
+    tooltip.style.setProperty('--label-left', (viewport.right + 10) + 'px');
+    tooltip.style.setProperty('--label-top', middle + 'px');
+  }
+  for (const entry of entries) {
+    entry.addEventListener('pointerenter', () => { hoveredEntry = entry; keyboardEntry = undefined; showNavLabel(); });
+    entry.addEventListener('pointerleave', () => { hoveredEntry = undefined; showNavLabel(); });
+    entry.addEventListener('focus', () => {
+      if (entry.matches(':focus-visible')) keyboardEntry = entry;
+      showNavLabel();
+    });
+    entry.addEventListener('blur', () => { keyboardEntry = undefined; showNavLabel(); });
+  }
+  sidebar.addEventListener('scroll', showNavLabel);
+  addEventListener('resize', showNavLabel);
+  const rebuildLink = document.getElementById('rebuild-link');
+  // The rebuild link opens its page as a navigation entry does, so it is one of the pages.
+  const pages = [...entries, rebuildLink];
+  const pageLinks = [...pages, mobileForYou];
+  const linkPage = link => link.dataset.page ?? link.dataset.mobilePage;
+  const frameArea = document.querySelector('.frame-area');
+  const unavailable = document.getElementById('page-unavailable');
+  const unavailableOwners = unavailable.querySelectorAll('[data-unavailable-owner]');
+  const unavailableScreenshot = unavailable.querySelector('input[name="include_page"]');
+  if (unavailableScreenshot) unavailableScreenshot.defaultChecked = false;
+  // Each opened page keeps a live frame, so a page keeps its filter, card, scroll and typed text.
+  const frames = new Map();
+  const frameNavigation = new WeakMap();
+  const placeKey = identity => 'at.' + identity;
+  const legacyTypes = new Map([['changes','change'],['questions','question'],['investigations','investigation']]);
+  const reviewEntry = entries.find(entry => entry.dataset.page === 'review');
+  const studioEntry = entries.find(entry => entry.dataset.page === 'studio');
+  const storageKey = 'admin-console.navigation-collapsed';
+  let desktopCollapsed = false;
+  try { desktopCollapsed = localStorage.getItem(storageKey) === 'true'; } catch (_) {}
+  let collapsed = phone.matches || desktopCollapsed;
+  function collapse(value, save = false) {
+    collapsed = value;
+    shell.classList.toggle('collapsed', value);
+    toggle.setAttribute('aria-expanded', String(!value));
+    toggle.setAttribute('aria-label', value ? 'Expand navigation' : 'Collapse navigation');
+    mobileToggle.setAttribute('aria-expanded', String(!value));
+    mobileToggle.setAttribute('aria-label', value ? 'Open navigation' : 'Close navigation');
+    document.querySelector('.workspace').inert = phone.matches && !value;
+    if (phone.matches && value && sidebar.contains(document.activeElement)) mobileToggle.focus();
+    showNavLabel();
+    if (save && !phone.matches) {
+      desktopCollapsed = value;
+      try { localStorage.setItem(storageKey, String(value)); } catch (_) {}
+    }
+  }
+  function validPlace(entry, stored, oldPath = '') {
+    const base = entry.dataset.url;
+    if (!base || !stored?.trim()) return;
+    try {
+      const target = new URL(stored, location.href);
+      // A recorded place stays on the page's own path, so a link cannot frame another page.
+      const path = new URL(base, location.href).pathname;
+      if (target.origin === location.origin && (target.pathname === path || target.pathname === oldPath)) {
+        return path + target.search + target.hash;
+      }
+    } catch (_) {}
+  }
+  const placeOf = (entry, stored) => validPlace(entry, stored) ?? entry.dataset.url;
+  function studioPlace(url) {
+    if (!studioEntry || entries.some(entry => entry.dataset.page === 'list')) return false;
+    const params = url.searchParams;
+    const openStudio = params.get('page') === 'list';
+    const oldKey = placeKey('list');
+    const key = placeKey('studio');
+    if (!openStudio && !params.has(oldKey)) return false;
+    const listPlace = validPlace(studioEntry, params.get(oldKey), '/console/list.html');
+    if (openStudio) {
+      params.set('page', 'studio');
+      const requested = listPlace ?? validPlace(studioEntry, params.get(key));
+      const place = requested ?? (frames.has('studio') ? '' : studioEntry.dataset.url);
+      if (place) params.set(key, place);
+      else params.delete(key);
+    } else if (listPlace && !params.has(key)) {
+      params.set(key, listPlace);
+    }
+    params.delete(oldKey);
+    return true;
+  }
+  function record(entry) {
+    let place, state = history.state;
+    try {
+      const frame = frames.get(entry.dataset.page);
+      if (!frameNavigation.get(frame)?.canRecord()) return;
+      const child = frame.contentWindow;
+      const at = child.location;
+      place = placeOf(entry, at.pathname + at.search + at.hash);
+      if (entry.dataset.page === 'review') {
+        const table = child.history.state?.recordTable;
+        state = table ? {reviewPlace: {place, table}} : null;
+      }
+    } catch (_) { return; }
+    const url = new URL(location.href);
+    if (place === entry.dataset.url) url.searchParams.delete(placeKey(entry.dataset.page));
+    else url.searchParams.set(placeKey(entry.dataset.page), place);
+    history.replaceState(state, '', url);
+  }
+  function frameFor(entry) {
+    let frame = frames.get(entry.dataset.page);
+    if (frame) return frame;
+    frame = document.createElement('iframe');
+    frame.dataset.consolePage = entry.dataset.page;
+    frame.hidden = true;
+    const savedPlace = () => placeOf(entry, new URL(location.href).searchParams.get(placeKey(entry.dataset.page)));
+    const target = savedPlace();
+    const restored = history.state?.reviewPlace;
+    if (entry.dataset.page === 'review' && restored?.place === target) frame.reviewPlace = restored;
+    let pendingPlace, readyDocument, retry;
+    let reloading = false;
+    const recordPlace = () => record(entry);
+    function applyPlace() {
+      const doc = frame.contentDocument;
+      if (!pendingPlace || !doc || doc !== readyDocument || reloading) return;
+      const child = frame.contentWindow;
+      const place = pendingPlace;
+      pendingPlace = undefined;
+      if (typeof child.consoleNavigate === 'function' && child.location.pathname === new URL(place, location.href).pathname) {
+        child.consoleNavigate(place);
+      } else {
+        reloading = true;
+        child.history.replaceState(null, '', place);
+        child.location.reload();
+      }
+    }
+    function connectDocument() {
+      const doc = frame.contentDocument;
+      if (!doc || doc === readyDocument) return;
+      clearTimeout(retry);
+      readyDocument = doc;
+      reloading = false;
+      doc.addEventListener('click', openFrameLink);
+      if (entry.dataset.page === 'studio') {
+        doc.addEventListener('console-document-ready', event => {
+          const card = event.target;
+          if (card.matches?.('[data-list-review-dialog] iframe')) {
+            card.contentDocument?.addEventListener('click', openFrameLink);
+          }
+        }, true);
+      }
+      frame.contentWindow.addEventListener('hashchange', recordPlace);
+      if (pendingPlace) applyPlace();
+      else record(entry);
+    }
+    frameNavigation.set(frame, {
+      request(place) {
+        pendingPlace = place;
+        applyPlace();
+      },
+      canRecord() {
+        const doc = frame.contentDocument;
+        return !pendingPlace && !reloading && doc === readyDocument;
+      }
+    });
+    frame.addEventListener('console-document-ready', connectDocument);
+    frame.addEventListener('load', () => {
+      let loaded = false;
+      try { loaded = frame.contentWindow.location.origin === location.origin; } catch (_) {}
+      if (!loaded) {
+        // Retry a browser error page at the latest place.
+        clearTimeout(retry);
+        retry = setTimeout(() => {
+          frame.src = pendingPlace || savedPlace();
+          pendingPlace = undefined;
+        }, Number(shell.dataset.frameRetrySeconds) * 1000);
+        return;
+      }
+      connectDocument();
+    });
+    frame.src = target;
+    frames.set(entry.dataset.page, frame);
+    frameArea.prepend(frame);
+    return frame;
+  }
+  addEventListener('message', event => {
+    if (event.origin !== location.origin || event.data !== 'console-place') return;
+    const entry = pages.find(item => frames.get(item.dataset.page)?.contentWindow === event.source);
+    if (entry) record(entry);
+  });
+  // The server keeps what each page held when it was last open, so every browser shows the same marks.
+  const marked = entries.filter(entry => entry.querySelector('.new-mark'));
+  const labels = new Map(marked.map(entry => [entry, entry.getAttribute('aria-label')]));
+  const menuNew = document.getElementById('menu-new');
+  let fresh = new Set();
+  function showNews() {
+    marked.forEach(entry => {
+      const value = fresh.has(entry.dataset.page) && !entry.hasAttribute('aria-current');
+      entry.querySelector('.new-mark').hidden = !value;
+      entry.setAttribute('aria-label', labels.get(entry) + (value ? ' — New items' : ''));
+    });
+    menuNew.hidden = !marked.some(entry => !entry.querySelector('.new-mark').hidden);
+    showNavLabel();
+  }
+  async function loadNews() {
+    const current = pages.find(entry => entry.hasAttribute('aria-current'));
+    if (!current?.dataset.url || document.visibilityState !== 'visible') return;
+    try {
+      // Rebuilds and For you do not have news marks.
+      // Linux browsers count a covered window as visible, so only a focused window marks its page seen.
+      const opened = current === rebuildLink || current.dataset.page === 'for-you' || !document.hasFocus()
+        ? '' : current.dataset.page;
+      const response = await fetch(shell.dataset.news, {method: 'POST', cache: 'no-store',
+        body: new URLSearchParams({open: opened})});
+      if (!response.ok) return;
+      fresh = new Set((await response.json()).new);
+      showNews();
+    } catch (_) {}
+  }
+  function select(identity, navigate = false, destination) {
+    const kind = legacyTypes.get(identity);
+    if (kind && reviewEntry) {
+      const url=new URL(location.href);
+      const previous=new URL((destination ?? url).searchParams.get(placeKey(identity)) || '/console/changes.html',location.origin);
+      const filters=recordPlaceParams(reviewPlaceOptions,previous);
+      filters.set('type',kind);legacyReviewPlace(filters,kind);
+      url.searchParams.set('at.review','/console/review.html#'+filters);
+      openConsolePlace(reviewEntry, url, navigate);
+      return;
+    }
+    const selected = pages.find(entry => entry.dataset.page === identity) || entries.find(entry => !entry.hidden);
+    if (!selected) return;
+    pageLinks.forEach(entry => {
+      if (linkPage(entry) === selected.dataset.page) entry.setAttribute('aria-current', 'page');
+      else entry.removeAttribute('aria-current');
+    });
+    const title = selected.dataset.title;
+    document.title = 'Hana console · ' + title;
+    const url = new URL(location.href);
+    url.searchParams.set('page', selected.dataset.page);
+    history.replaceState(history.state, '', url);
+    const path = selected.dataset.url;
+    const actionFrame = frames.get('for-you');
+    if (actionFrame && selected.dataset.page !== 'for-you' && !actionFrame.hasAttribute('data-clear-pending')) {
+      releaseForYouFrame(actionFrame);
+    }
+    frames.forEach((frame, page) => { if (page !== selected.dataset.page) frame.hidden = true; });
+    unavailable.hidden = Boolean(path);
+    unavailableOwners.forEach(owner => { owner.hidden = owner.dataset.unavailableOwner !== selected.dataset.page; });
+    if (path) {
+      const opened = frames.has(selected.dataset.page);
+      const frame = frameFor(selected);
+      frame.title = title;
+      if (frame.hidden) {
+        frame.hidden = false;
+        // A page that paused its refresh while hidden loads an update at once; a new page loads anyway.
+        if (opened) frame.contentWindow.postMessage('console-shown', location.origin);
+      }
+    }
+    if (Boolean(actionFrame) !== frames.has('for-you')) badges.sourceChanged();
+    // Opening a page clears its mark at once; the server records the open page.
+    showNews();
+    loadNews();
+    if (navigate && phone.matches) collapse(true);
+  }
+  function releaseForYouFrame(frame) {
+    frame.remove();
+    frames.delete('for-you');
+  }
+  function openConsolePlace(entry, destination, navigate = true) {
+    const identity = entry.dataset.page;
+    const key = placeKey(identity);
+    const requested = destination.searchParams.get(key);
+    if (requested && entry.dataset.url) {
+      const place = placeOf(entry, requested);
+      const url = new URL(location.href);
+      url.searchParams.set(key, place);
+      history.replaceState(history.state, '', url);
+      frameNavigation.get(frames.get(identity))?.request(place);
+    }
+    select(identity, navigate);
+  }
+  function openFrameLink(event) {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const link = event.target.closest?.('a[target="_top"][href]');
+    if (!link || link.hasAttribute('download')) return;
+    const url = new URL(link.href);
+    if (url.origin !== location.origin || url.pathname !== '/console/') return;
+    studioPlace(url);
+    const identity = url.searchParams.get('page');
+    if (reviewEntry && legacyTypes.has(identity)) {
+      event.preventDefault();
+      select(identity, true, url);
+      return;
+    }
+    const entry = pages.find(page => page.dataset.page === identity);
+    if (!entry) return;
+    event.preventDefault();
+    openConsolePlace(entry, url);
+  }
+  collapse(collapsed);
+  pageLinks.forEach(entry => entry.addEventListener('click', event => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault(); select(linkPage(entry), true);
+  }));
+  toggle.addEventListener('click', () => collapse(!collapsed, true));
+  mobileToggle.addEventListener('click', () => {
+    collapse(!collapsed);
+    if (!collapsed) (entries.find(entry => !entry.hidden && entry.hasAttribute('aria-current')) || entries.find(entry => !entry.hidden))?.focus();
+  });
+  phone.addEventListener('change', () => collapse(phone.matches || desktopCollapsed));
+  document.getElementById('nav-dismiss').addEventListener('click', () => collapse(true, true));
+  document.addEventListener('keydown', event => { if (event.key === 'Escape') collapse(true, true); });
+  // Space outside a control goes to the open page, so a page such as Builds can pause without a click in its frame first.
+  document.addEventListener('keydown', event => {
+    if (event.code !== 'Space' || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.target.closest?.('input, textarea, select, button, summary, [contenteditable]')) return;
+    const frame = [...frames.values()].find(candidate => !candidate.hidden);
+    if (!frame) return;
+    event.preventDefault();
+    frame.contentWindow.postMessage('console-space', location.origin);
+  });
+  let rebuildTimer;
+  async function loadRebuilds() {
+    if (!rebuildLink.dataset.url || !frames.get('rebuilds') || frames.get('rebuilds').hidden || document.visibilityState !== 'visible') return;
+    try {
+      const response = await fetch(rebuildLink.dataset.url, {cache: 'no-store'});
+      if (!response.ok) return;
+      const parsed = new DOMParser().parseFromString(await response.text(), 'text/html').querySelector('[data-rebuilds]');
+      if (!parsed) return;
+      const count = Number(parsed.dataset.count);
+      rebuildLink.hidden = count === 0;
+      rebuildLink.setAttribute('aria-label', parsed.dataset.label);
+      document.getElementById('rebuild-label').textContent = parsed.dataset.label;
+      document.getElementById('rebuild-tooltip').textContent = parsed.dataset.label;
+      document.getElementById('rebuild-count').textContent = String(count);
+      // The open Rebuilds page shows the same read, so it needs no refresh of its own.
+      const shown = frames.get(rebuildLink.dataset.page)?.contentDocument?.querySelector('[data-rebuilds]');
+      if (shown) shown.replaceWith(shown.ownerDocument.importNode(parsed, true));
+    } catch (_) {}
+  }
+  const badges = createNavBadges(showNavLabel);
+  document.addEventListener('for-you-snapshot', event => {
+    const frame = frames.get('for-you');
+    if (frame === event.target && frame.hidden && !frame.hasAttribute('data-clear-pending')) {
+      releaseForYouFrame(frame);
+      badges.sourceChanged();
+    }
+  });
+  const start = new URL(location.href);
+  if (studioPlace(start)) history.replaceState(history.state, '', start);
+  select(start.searchParams.get('page'));
+  function refresh() { loadRebuilds(); loadNews(); badges.refresh(); }
+  function scheduleRebuilds() {
+    clearInterval(rebuildTimer);
+    if (document.visibilityState === 'visible') rebuildTimer = setInterval(refresh, Number(shell.dataset.refreshSeconds) * 1000);
+  }
+  document.addEventListener('visibilitychange', () => { scheduleRebuilds(); refresh(); });
+  addEventListener('focus', refresh);
+  refresh();
+  scheduleRebuilds();
+})();
+</script></body></html>
+"""

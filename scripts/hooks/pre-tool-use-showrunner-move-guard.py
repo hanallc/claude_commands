@@ -1,30 +1,25 @@
 #!/usr/bin/env python3
-"""Refuse a showrunner's hand paths for stopping or moving a Claude session; name /showrunner:move.
+"""Direct showrunner stop and move commands through agents.
 
-A session is a showrunner's when an update timer is addressed to its session id. In one, a Bash
-call is refused when it sends `/exit` into a pane through tmux or herdr, runs `shutdown.py now`,
-kills a Claude process, or resumes `claude` with a CLAUDE_CONFIG_DIR of its own. Every other call,
-and every call in any other session, passes. A broken hook never blocks a call.
+Refuse manual pane exits, process kills, and Claude resumes with a configuration directory.
+A broken hook does not block a call.
 """
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import json
 import re
 import shlex
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict, cast
 
-if TYPE_CHECKING:
-    from ..production.showrunners import production_of
-else:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "production"))
-    from showrunners import production_of
+from typing import TypedDict, cast
 
-SKILL = ("Move or stop a session with /showrunner:move: it pauses the session first, proves the account it "
-         "comes back on and tells its showrunner. ")
+SKILL = "Use /agents move to move a session. Use /agents stop to stop it. "
 EXIT_REFUSAL = SKILL + "Sending /exit into another session's pane stops it in the middle of its turn."
-NOW_REFUSAL = SKILL + "shutdown.py now stops a working session without asking it to pause."
 KILL_REFUSAL = SKILL + "Killing a Claude process ends its turn and leaves no record to bring it back."
 RESUME_REFUSAL = SKILL + "A hand-launched claude --resume with CLAUDE_CONFIG_DIR is never checked for its account."
 SEGMENT_BREAK = re.compile(r"&&|\|\||[;|&\n]")
@@ -96,9 +91,6 @@ def refusal(command: str, proc: Path | None = None) -> str:
         program = Path(words[0]).name
         if program in {"tmux", "herdr"} and any(word.strip().startswith("/exit") for word in words[1:]):
             return EXIT_REFUSAL
-        if any(Path(word).name == "shutdown.py" and words[index + 1:index + 2] == ["now"]
-               for index, word in enumerate(words)):
-            return NOW_REFUSAL
         if _kills_claude(words, segment, proc):
             return KILL_REFUSAL
         if program == "claude" and setting_dir and RESUME_FLAGS.intersection(words[1:]):
@@ -114,7 +106,12 @@ def decide(raw: str, state_dir: Path | None = None, proc: Path | None = None) ->
     if not isinstance(command, str):
         return ""
     reason = refusal(command, proc)
-    if not reason or production_of(payload.get("session_id", ""), state_dir) is None:
+    if not reason:
+        return ""
+    # Each Bash call starts this hook cold. Import the staff reader only for a refused command.
+    from scripts.production.showrunners import production_of
+
+    if production_of(payload.get("session_id", ""), state_dir) is None:
         return ""
     return reason
 

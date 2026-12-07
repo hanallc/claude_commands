@@ -12,10 +12,8 @@ import unittest
 from collections.abc import Callable
 from pathlib import Path
 from typing import TypedDict, cast, override
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
-
-# Hang guards allow for load 136 on natedev (2026-10-29).
-TEST_HANG_GUARD_SECS = 300
 
 SCRIPT = Path(__file__).with_name("install_codex_agents.py")
 MESSAGING_TEXT = Path(__file__).parents[2] / "codex" / "AGENTS-messaging.md"
@@ -67,7 +65,8 @@ class InstallCodexAgentsTests(unittest.TestCase):
         return subprocess.run(
             [sys.executable, str(SCRIPT), *arguments],
             input="", capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
-            env={"HOME": str(self.home), "PATH": str(self.bin), "LC_ALL": "C"},
+            env={"HOME": str(self.home), "PATH": str(self.bin), "LC_ALL": "C",
+                 "CODEX_HOME": str(self.root / "inherited-account")},
             preexec_fn=preexec_fn,
         )
 
@@ -102,11 +101,15 @@ class InstallCodexAgentsTests(unittest.TestCase):
         self.assertEqual(self.ssh_calls(), [])
 
     def test_explicit_destination_is_created_without_writing_the_default_file(self) -> None:
-        self.assert_success(self.run_cli("--agents-file", str(self.target)))
-
-        self.assert_installed_block(self.target.read_bytes())
-        self.assertFalse((self.home / ".codex").exists())
-        self.assertEqual(self.ssh_calls(), [])
+        for option, destination, target in (
+            ("--agents-file", self.target, self.target),
+            ("--codex-home", self.root / "private-account", self.root / "private-account/AGENTS.md"),
+        ):
+            with self.subTest(option=option):
+                self.assert_success(self.run_cli(option, str(destination)))
+                self.assert_installed_block(target.read_bytes())
+                self.assertFalse((self.home / ".codex").exists())
+                self.assertEqual(self.ssh_calls(), [])
 
     def test_replacing_the_marked_block_keeps_every_outside_byte(self) -> None:
         prefix = b"# Rust rules\r\nKeep caf\xc3\xa9 examples.\r\n\r\n"

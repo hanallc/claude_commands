@@ -1,38 +1,14 @@
-# The status line command. settings.json's statusLine sources this file rather
-# than running it, naming its folder first:
-#
-#   statusline="$HOME/.claude/scripts/statusline"; . "$statusline/statusline.sh"
-#
-# It runs on every status line refresh, so it uses shell builtins only and ends
-# by exec'ing jq: one process. Running it as a script would start a second
-# shell, which measured 1.3 ms of a 4.3 ms render. The one exception is a
-# counts cache out of date, below: counts_row.py rebuilds it once per change.
-#
-# It hands jq everything statusline.jq cannot read for itself:
-#   account      the session's label, from its config dir's account-label.
-#   legacy_home  whether that cache needs the legacy home login to remain valid.
-#   home_config  the home JSON for that check, /dev/null for numbered folders.
-#   labels       agent_notes' readings by label, /dev/null when missing.
-#   colors       config/statusline.conf, /dev/null when missing or unreadable.
-#   TZ           the user's zone, as user_zone.py reads it: USER_ZONE, else the
-#                zone= line of USER_ZONE_CONF or config/user_zone.conf, else
-#                user_zone.py's default. jq's strflocaltime writes reset times in it.
-#   showrunners  the session ids every showrunner's update timer targets: the
-#                TARGET line of each notifier showrunner-<slug>/conf, which
-#                notifier.sh's write_conf always writes first.
-#   showrunner   the unit director's live showrunner record text, selected
-#                through SHOWRUNNER_UNIT's notifier TARGET, or empty.
-#                NOTIFIER_STATE_DIR and NOTIFIER_SESSIONS_DIR override the
-#                notifier and session folders. jq ignores damaged record text.
-#                Its name is read each refresh without reopening the record.
-#   counts       "<session id> <counts line>" lines: each showrunner's `For you: …`
-#                row, from the cache counts_row.py keeps in
-#                <showrunner state>/counts/<slug>. A cache is rebuilt only when a
-#                file it names is newer than it, or its deferred question's time
-#                has come; SHOWRUNNER_STATE_DIR overrides the state folder.
-# jq renders the session name, role and path, then the account, model, tokens and
-# quota windows, then the session's counts row, each part in its counts.<type> color;
-# a unit director with a live showrunner name reads "<session> unit for <name>".
+# shellcheck shell=sh
+# Source this file from the statusLine command with statusline set to this folder.
+# Read the account, colors, zone, and quota labels with shell builtins.
+# Use assignment.py when the saved session fields expire.
+
+: "${statusline:?}"
+
+if [ -n "${CONF_READ_LOG:-}" ]; then
+  # shellcheck source=/dev/null
+  . "$statusline/../lib/conf_record.sh"
+fi
 
 config="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 account=
@@ -45,105 +21,116 @@ fi
 legacy_home=
 [ "$config" != "$HOME/.claude" ] || legacy_home=1
 
+staff="${STAFF_FILE:-$HOME/.local/state/staff/staff.json}"
+[ -f "$staff" ] && [ -r "$staff" ] || staff=/dev/null
+
 labels="$HOME/.local/state/agent-notes/by-label.json"
 [ -r "$labels" ] || labels=/dev/null
 
-colors="$statusline/../../config/statusline.conf"
+config_dir="${CONF_DIR:-$statusline/../../config}"
+colors="$config_dir/statusline.conf"
 [ -r "$colors" ] || colors=/dev/null
+[ -z "${CONF_READ_LOG:-}" ] || [ "$colors" = /dev/null ] || conf_record statusline
 
 zone=${USER_ZONE:-}
 if [ -z "$zone" ]; then
+  zone_conf="$config_dir/user_zone.conf"
+  zone_stem=${zone_conf##*/}
+  [ -z "${CONF_READ_LOG:-}" ] || conf_record "${zone_stem%.conf}"
   {
     while IFS= read -r line; do
       case $line in zone=*) zone=${line#zone=}; break ;; esac
-    done < "${USER_ZONE_CONF:-$statusline/../../config/user_zone.conf}"
+    done < "$zone_conf"
   } 2>/dev/null
 fi
 export TZ="${zone:-America/New_York}"
 # NixOS's glibc finds zone files only through TZDIR; a bare environment would get UTC.
 [ -n "${TZDIR:-}" ] || [ ! -d /etc/zoneinfo ] || export TZDIR=/etc/zoneinfo
 
-showrunners=
-counts=
-# zsh otherwise aborts on an empty notifier glob before jq can render the line.
-[ -z "${ZSH_VERSION:-}" ] || setopt nonomatch
-# bash has EPOCHSECONDS built in; a shell with neither leaves a deferred question to the next change.
-[ -z "${ZSH_VERSION:-}" ] || zmodload -F zsh/datetime p:EPOCHSECONDS 2>/dev/null
-for conf in "${NOTIFIER_STATE_DIR:-$HOME/.local/state/notifier}"/showrunner-*/conf; do
-  target=
-  { read -r target < "$conf"; } 2>/dev/null
-  case $target in
-    TARGET=session:?*)
-      showrunners="$showrunners ${target#TARGET=session:}"
-      instance=${conf%/conf}
-      cache="${SHOWRUNNER_STATE_DIR:-$HOME/.local/state/showrunner}/counts/${instance##*/showrunner-}"
-      fresh=
-      if [ -f "$cache" ]; then
-        fresh=1
-        {
-          read -r row
-          read -r due
-          case $due in
-            ''|*[!0-9]*) ;;
-            *) [ "${EPOCHSECONDS:-0}" -lt "$due" ] || fresh= ;;
-          esac
-          while [ -n "$fresh" ] && IFS= read -r read_from; do
-            [ ! "$read_from" -nt "$cache" ] || fresh=
-          done
-        } < "$cache"
-      fi
-      [ -n "$fresh" ] || python3 -I "$statusline/counts_row.py" "$instance" >/dev/null 2>&1
-      row=
-      { read -r row < "$cache"; } 2>/dev/null
-      [ -z "$row" ] || counts="$counts${target#TARGET=session:} $row
-"
-      ;;
-  esac
-done
+set -- -r --arg pwd "$PWD" --arg account "$account" --arg legacy_home "$legacy_home" --rawfile home_config "$home_config" \
+  --slurpfile labels "$labels" \
+  --rawfile colors "$colors" -f "$statusline/statusline.jq"
 
-showrunner=
-if [ -n "${SHOWRUNNER_UNIT:-}" ] && [ -z "${UNIT_TEAM_ROLE:-${PLAN_DELEGATE_TEAM_ROLE:-}}" ]; then
-  target=
-  { read -r target < "${NOTIFIER_STATE_DIR:-$HOME/.local/state/notifier}/showrunner-$SHOWRUNNER_UNIT/conf"; } 2>/dev/null
-  case $target in
-    TARGET=session:?*)
-      showrunner_id=${target#TARGET=session:}
-      for session in "${NOTIFIER_SESSIONS_DIR:-$HOME/.claude/sessions}"/*.json; do
-        session_line=
-        if [ -n "${ZSH_VERSION:-}" ]; then
-          { session_line=$(<"$session"); } 2>/dev/null
-        else
-          { IFS= read -r session_line < "$session"; } 2>/dev/null
-        fi
-        case $session_line in
-          *'"sessionId":"'"$showrunner_id"'"'*)
-            pid=${session##*/}
-            pid=${pid%.json}
-            case $pid in ''|*[!0-9]*) continue ;; esac
-            if kill -0 "$pid" 2>/dev/null; then
-              showrunner=$session_line
-              break
-            fi
-            ;;
-        esac
-      done
-      ;;
-  esac
+newline='
+'
+tab='	'
+
+sources_match() {
+  sources=$(cat && printf '.') || return 1
+  case $sources in *"$newline.") ;; *) return 1 ;; esac
+  sources=${sources%"$newline."}
+
+  expected=$(printf '%s\n' "$sources" | LC_ALL=C STATUSLINE_ASSIGNMENT="$statusline/assignment.py" \
+    STATUSLINE_SOURCE_ROWS="$1" awk -F "$tab" '
+    $0 !~ /^\// || NF < 2 { exit 1 }
+    NF != 2 || $2 != "missing" {
+      print
+      if ($1 == ENVIRON["STATUSLINE_ASSIGNMENT"]) implementation = 1
+    }
+    END { if ("x" NR != "x" ENVIRON["STATUSLINE_SOURCE_ROWS"] || !implementation) exit 1 }
+  ') || return 1
+  observed=$(printf '%s\n' "$expected" | cut -f1 |
+    LC_ALL=C TZ=UTC0 xargs -d '\n' stat -L --printf='%n\t%d:%i:%y:%z\n' -- 2>/dev/null) || return 1
+  [ "$observed" = "$expected" ] || return 1
+
+  missing_paths=$(printf '%s\n' "$sources" | LC_ALL=C awk -F "$tab" 'NF == 2 && $2 == "missing" { print $1 }') || return 1
+  [ -n "$missing_paths" ] || return 0
+  missing_count=$(printf '%s\n' "$missing_paths" | wc -l) || return 1
+  # Do not follow links when checking for absent paths.
+  observed=$(printf '%s\n' "$missing_paths" |
+    LC_ALL=C xargs -d '\n' stat --printf='present\n' -- 2>&1) && return 1
+  printf '%s\n' "$observed" | LC_ALL=C awk -v count="$missing_count" '
+    !/^stat: cannot stat.*: No such file or directory$/ { exit 1 }
+    END { if (NR != count) exit 1 }
+  '
+}
+
+render_fresh() {
+  cache=$1
+  shift
+  [ -f "$cache" ] || return 1
+  {
+    IFS= read -r key && [ "$key" = "$render_key" ] &&
+      IFS= read -r deadline && IFS= read -r size && IFS= read -r fields &&
+      sources_match "$size" || return 1
+  } < "$cache" 2>/dev/null
+  case $deadline in ''|*[!0123456789]*) return 1 ;; esac
+  [ "$deadline" -lt 9223372036854775807 ] 2>/dev/null || return 1
+  # Keep the final newline from jq.
+  result=$(jq -n --argjson payload "$payload" --argjson render "$fields" "$@" 2>/dev/null && printf '.') || return 1
+  now=$(date +%s) && [ "$now" -lt "$deadline" ] 2>/dev/null || return 1
+  printf '%s' "${result%.}"
+}
+
+if [ "${STATUSLINE_SYSTEM:-$(uname -s)}" = Linux ]; then
+  # Keep trailing newlines from the input for the Python fallback.
+  prepared=$(jq -Rrs --arg pwd "$PWD" --arg staff "$staff" --arg runtime "$statusline" '
+    . as $raw | fromjson
+    | if type == "object" then . else error("Expected one status payload") end
+    | (if has("session_id") then .session_id else "" end) as $id
+    | ((try .workspace.current_dir catch null) // .cwd // "") as $folder
+    | (if ($id | type) == "string" and ($id | test("\\A[A-Za-z0-9_-]{0,128}\\z"))
+          and ($folder | type) == "string"
+          and ((.workspace // {}) | type) == "object" then "s-" + $id else "" end),
+      ([$id, $folder, $pwd, $staff, $runtime, $ENV.HOME, $ENV.FOR_YOU_ACTIONS_DIR, $ENV.REBUILD_NEEDS_DIR,
+        $ENV.SHOWRUNNER_STATE_DIR, $ENV.NOTIFIER_STATE_DIR, $ENV.CONF_DIR, $ENV.USER_ZONE]
+        | tojson),
+      ($raw + ".")
+  ') || exit 1
+  session=${prepared%%"$newline"*}
+  prepared=${prepared#*"$newline"}
+  render_key=${prepared%%"$newline"*}
+  payload=${prepared#*"$newline"}
+  payload=${payload%.}
+  state="${SHOWRUNNER_STATE_DIR:-$HOME/.local/state/showrunner}"
+  if [ -n "$session" ]; then
+    render_fresh "$state/counts/statusline-render-v2/$session" "$@" && exit 0
+  else
+    render_key=
+  fi
+  printf '%s' "$payload" | CONF_DIR="$config_dir" STAFF_FILE="$staff" STATUSLINE_RENDER_KEY="$render_key" \
+    "$statusline/../lib/py" --isolated "$statusline/assignment.py" "$@"
+  exit $?
 fi
 
-# This session's own record names it: Claude Code runs the status line command, so its pid is $PPID.
-# jq checks the record's session id against the session's own, so a reused pid names nobody.
-own=
-{
-  if [ -n "${ZSH_VERSION:-}" ]; then
-    own=$(<"${NOTIFIER_SESSIONS_DIR:-$HOME/.claude/sessions}/$PPID.json")
-  else
-    IFS= read -r own < "${NOTIFIER_SESSIONS_DIR:-$HOME/.claude/sessions}/$PPID.json"
-  fi
-} 2>/dev/null
-
-# shellcheck disable=SC2154 # statusline is set by the command that sources this.
-exec jq -r --arg pwd "$PWD" --arg account "$account" --arg showrunners "$showrunners" \
-  --arg legacy_home "$legacy_home" --rawfile home_config "$home_config" \
-  --arg showrunner "$showrunner" --arg own "$own" --arg counts "$counts" --slurpfile labels "$labels" \
-  --rawfile colors "$colors" -f "$statusline/statusline.jq"
+CONF_DIR="$config_dir" STAFF_FILE="$staff" exec "$statusline/../lib/py" --isolated "$statusline/assignment.py" "$@"

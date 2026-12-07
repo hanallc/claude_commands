@@ -1,29 +1,63 @@
 #!/usr/bin/env python3
-"""Pause scheduled updates while a session has an active conversation."""
+"""Pause configured reports while a session has an active conversation."""
 
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
-import fcntl
-import json
 import os
 import re
 import subprocess
 import sys
-import tempfile
-import time
-from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
+
+from scripts.hooks import hook_budget
+from scripts.hooks.pause_record import (
+    Asked as Asked,
+    KeptOff as KeptOff,
+    NoPauseRecord as NoPauseRecord,
+    PausePhase as PausePhase,
+    PauseRecord as PauseRecord,
+    QuestionNotRead as QuestionNotRead,
+    QuestionRead as QuestionRead,
+    QuestionReading as QuestionReading,
+    QuestionPending as QuestionPending,
+    Quiet as Quiet,
+    RecordLookup as RecordLookup,
+    Replying as Replying,
+    Returned as Returned,
+    ScheduledTaskPrompt as ScheduledTaskPrompt,
+    lookup_record as _record,
+    mark_reply_ended as mark_reply_ended,
+    now_epoch as now_epoch,
+    phase_kind as _phase_kind,
+    read_record as read_record,
+    read_scheduled_prompts as read_scheduled_prompts,
+    read_scheduled_task_prompts as read_scheduled_task_prompts,
+    record_lock as record_lock,
+    record_path as record_path,
+    record_scheduled_prompts as record_scheduled_prompts,
+    scheduled_prompts_path as scheduled_prompts_path,
+    write_record as write_record,
+    write_scheduled_task_prompts as write_scheduled_task_prompts,
+)
+from scripts.message import send_budget, send_result, session_send
+from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START
+from scripts.production import staff
 
 if TYPE_CHECKING:
-    from ..lib import script_prompts, unit_runs
+    from scripts.lib import script_prompts, unit_runs
+    from scripts.message.relay_identity import message_sender_name
 else:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-    import script_prompts
-    import unit_runs
+    from scripts.lib import script_prompts
+    from scripts.lib import unit_runs
+    from scripts.message.relay_identity import message_sender_name
 
 
 QUIET_SECONDS = 900
@@ -54,8 +88,17 @@ CROSS_SESSION_TAG = re.compile(r"^<cross-session-message\b[^>]*>")
 # Claude Code types these itself: a session it was asked to watch is idle, or a message was dropped.
 HARNESS_NOTICE = re.compile(r"^\[Cross-session [a-z]+ notice\]")
 USAGE_RESET = "Your claude.ai usage limit has reset."
+# Claude Code types a /loop timer's prompt itself, from ScheduleWakeup or a cron job.
+AUTONOMOUS_LOOP = re.compile(r"^# Autonomous loop (?:check|tick)\b")
 FROM_NAME = re.compile(r'\bfrom-name="([^"]*)"')
 CLIPPED_PROMPT_MARKER = re.compile(r"… \[\+\d+ chars\]")
+WHOLE_PASTE = re.compile(
+    r'<pasted_content id="(?P<id>[^"]+)">'
+    + rf'(?P<text>\s*{re.escape(SCRIPT_ENVELOPE_START)}'
+    + rf'(?:(?!{re.escape(SCRIPT_ENVELOPE_END)}).)*{re.escape(SCRIPT_ENVELOPE_END)}\s*'
+    + r'|(?:(?!</?pasted_content\b).)*)'
+    + r'</pasted_content(?: id="(?P=id)")?>\s*', re.DOTALL,
+)
 
 type ScheduledSenderLookup = Callable[[], frozenset[str]]
 type ScheduledPromptLookup = Callable[[], tuple[str, ...]]
@@ -67,61 +110,6 @@ class PromptSource(Enum):
     # A job's prompt, or one a script typed into the pane (script_prompts).
     SCHEDULED = "scheduled"
     NOTICE = "notice"
-
-
-@dataclass(frozen=True)
-class Replying:
-    user_wrote_at: int
-
-
-@dataclass(frozen=True)
-class Quiet:
-    user_wrote_at: int
-    reply_ended_at: int
-
-
-@dataclass(frozen=True)
-class QuestionPending:
-    due_at: int
-
-
-@dataclass(frozen=True)
-class QuestionNotRead:
-    pass
-
-
-@dataclass(frozen=True)
-class QuestionRead:
-    replies_ended: int
-
-
-QuestionReading = QuestionNotRead | QuestionRead
-
-
-@dataclass(frozen=True)
-class Asked:
-    asked_at: int
-    reading: QuestionReading
-
-
-@dataclass(frozen=True)
-class KeptOff:
-    pass
-
-
-@dataclass(frozen=True)
-class Returned:
-    returned_at: int
-
-
-PausePhase = Replying | Quiet | QuestionPending | Asked | KeptOff | Returned
-
-
-@dataclass(frozen=True)
-class PauseRecord:
-    session_id: str
-    instances: tuple[str, ...]
-    phase: PausePhase
 
 
 @dataclass(frozen=True)
@@ -179,13 +167,6 @@ class NotAnAnswer:
 PromptAnswer = Yes | No | NotAnAnswer
 
 
-class NoPauseRecord(Enum):
-    ABSENT = "no pause record"
-
-
-RecordLookup = PauseRecord | NoPauseRecord
-
-
 @dataclass(frozen=True)
 class Running:
     socket: str
@@ -206,26 +187,8 @@ class QuestionDelivery:
     due_at: int
 
 
-def state_root() -> Path:
-    return Path(os.environ.get("CONVERSATION_PAUSE_STATE_DIR")
-                or Path.home() / ".local/state/conversation-pause")
-
-
 def notifier_root() -> Path:
     return Path(os.environ.get("NOTIFIER_STATE_DIR") or Path.home() / ".local/state/notifier")
-
-
-def record_path(session_id: str) -> Path:
-    return state_root() / f"{session_id}.json"
-
-
-def scheduled_prompts_path(session_id: str) -> Path:
-    return state_root() / "scheduled-prompts" / f"{session_id}.json"
-
-
-def now_epoch() -> int:
-    override = os.environ.get("CONVERSATION_PAUSE_NOW_EPOCH")
-    return int(override) if override is not None else int(time.time())
 
 
 def notifier_command() -> list[str]:
@@ -244,9 +207,7 @@ def sessions_command() -> list[str]:
 
 def send_command() -> list[str]:
     override = os.environ.get("CONVERSATION_PAUSE_SEND")
-    if override:
-        return [override]
-    return [sys.executable, str(Path(__file__).resolve().parent.parent / "message" / "send.py")]
+    return [override] if override else session_send.send_argv()
 
 
 def first_error_line(message: str) -> str:
@@ -290,60 +251,37 @@ def scheduled_senders() -> frozenset[str]:
     return frozenset(senders)
 
 
-def record_scheduled_prompts(session_id: str, prompts: tuple[str, ...]) -> None:
-    destination = scheduled_prompts_path(session_id)
-    if not prompts:
-        destination.unlink(missing_ok=True)
-        return
-    root = destination.parent
-    root.mkdir(parents=True, exist_ok=True)
-    temporary_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            "w",
-            dir=root,
-            prefix=".scheduled-prompts-",
-            delete=False,
-            encoding="utf-8",
-        ) as temporary:
-            json.dump(list(prompts), temporary)
-            _ = temporary.write("\n")
-            temporary.flush()
-            os.fsync(temporary.fileno())
-            temporary_path = Path(temporary.name)
-        os.replace(temporary_path, destination)
-        temporary_path = None
-    finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+def consume_scheduled_prompt(session_id: str, prompt: str) -> None:
+    """Prefer exact matches. Retain recurring tasks and consume one-shot tasks."""
+    prompts = read_scheduled_task_prompts(session_id)
+    for allow_prefix in (False, True):
+        matched_recurring = False
+        for index, task in enumerate(prompts):
+            if not _is_recorded_scheduled_prompt(
+                prompt, (task.prompt,), allow_prefix=allow_prefix,
+            ):
+                continue
+            if task.recurring:
+                matched_recurring = True
+                continue
+            write_scheduled_task_prompts(session_id, prompts[:index] + prompts[index + 1:])
+            return
+        if matched_recurring:
+            return
 
 
-def read_scheduled_prompts(session_id: str) -> tuple[str, ...]:
-    try:
-        raw = cast(object, json.loads(
-            scheduled_prompts_path(session_id).read_text(encoding="utf-8")
-        ))
-    except (OSError, UnicodeError, ValueError):
-        return ()
-    if not isinstance(raw, list):
-        return ()
-    items = cast(list[object], raw)
-    if not all(isinstance(item, str) for item in items):
-        return ()
-    return tuple(cast(list[str], items))
-
-
-def _is_recorded_scheduled_prompt(prompt: str, recorded: tuple[str, ...]) -> bool:
+def _is_recorded_scheduled_prompt(prompt: str, recorded: tuple[str, ...], *, allow_prefix: bool = True) -> bool:
     prompt = prompt.strip()
     for scheduled in recorded:
         scheduled = scheduled.strip()
         if prompt == scheduled:
             return True
-        marker = CLIPPED_PROMPT_MARKER.search(scheduled)
-        if marker is not None:
-            prefix = scheduled[:marker.start()]
-            if prefix and prompt.startswith(prefix):
-                return True
+        if allow_prefix:
+            marker = CLIPPED_PROMPT_MARKER.search(scheduled)
+            if marker is not None:
+                prefix = scheduled[:marker.start()]
+                if prefix and prompt.startswith(prefix):
+                    return True
     return False
 
 
@@ -353,7 +291,7 @@ def is_return_question(prompt: str) -> bool:
         return False
     opening_tag = text.partition(">")[0]
     match = FROM_NAME.search(opening_tag)
-    return match is not None and match.group(1) == WATCHER
+    return match is not None and message_sender_name(match.group(1)) == WATCHER
 
 
 def prompt_source(
@@ -366,10 +304,16 @@ def prompt_source(
     text = prompt.lstrip()
     if not text:
         return PromptSource.NOTICE
+    # A complete script envelope can contain literal paste tags.
+    paste = WHOLE_PASTE.fullmatch(text)
+    script_text = paste.group("text").lstrip() if paste is not None else text
+    if script_text.startswith(SCRIPT_ENVELOPE_START):
+        return PromptSource.SCHEDULED
+    recorded_script = typed_by_script(script_text)
     if CROSS_SESSION_TAG.match(text) is not None:
         opening_tag = text.partition(">")[0]
         match = FROM_NAME.search(opening_tag)
-        name = match.group(1) if match is not None else ""
+        name = message_sender_name(match.group(1)) if match is not None else ""
         return (PromptSource.SCHEDULED if name in JOB_SENDERS or name in senders()
                 else PromptSource.PEER)
     if (NOTICE_TAG.match(text) is not None
@@ -378,7 +322,8 @@ def prompt_source(
             or HARNESS_NOTICE.match(text) is not None
             or text.startswith(USAGE_RESET)):
         return PromptSource.NOTICE
-    if _is_recorded_scheduled_prompt(text, scheduled_prompts()) or typed_by_script(text):
+    if (AUTONOMOUS_LOOP.match(text) is not None
+            or _is_recorded_scheduled_prompt(text, scheduled_prompts()) or recorded_script):
         return PromptSource.SCHEDULED
     return PromptSource.TYPED
 
@@ -394,31 +339,51 @@ def pauses(source: PromptSource) -> bool:
 
 
 def is_showrunner_session(session_id: str) -> bool:
-    import showrunner_footer
+    from scripts.hooks import showrunner_footer
 
     return bool(showrunner_footer.targeted_instances(session_id))
 
 
-def is_showrunner_or_unit_director(session_id: str) -> bool:
-    """A showrunner's dailies timer or a unit run's status timer targets it, or a unit run marks it."""
-    prefixes = ("showrunner-", *unit_runs.INSTANCE_PREFIXES)
-    if any(report.name.startswith(prefixes) for report in session_reports(session_id)):
+def session_staff(session_id: str) -> staff.StaffSnapshot:
+    """Read one staff row for the timer and open run lookups."""
+    try:
+        row = staff.local_by_current_session(session_id)
+    except (OSError, UnicodeError) as error:
+        print(f"conversation-pause: timer lookup: {first_error_line(str(error))}", file=sys.stderr)
+        row = None
+    return staff.StaffSnapshot((row,) if row is not None else ())
+
+
+def is_showrunner_or_unit_director(
+    session_id: str, *,
+    record: staff.StaffSnapshot | unit_runs.RunStaffAtUse = unit_runs.RunStaffAtUse.LOCAL,
+) -> bool:
+    """A timer targets the session, or its staff row names an open run."""
+    record = session_staff(session_id) if isinstance(record, unit_runs.RunStaffAtUse) else record
+    if unit_runs.open_run(session_id, record=record) is not None:
         return True
-    return unit_runs.marker(session_id, unit_runs.environ("ACTIVE_DIR") or None).is_file()
+    prefixes = ("showrunner-", *unit_runs.INSTANCE_PREFIXES)
+    return any(report.name.startswith(prefixes) for report in session_reports(session_id, record=record))
 
 
-def session_reports(session_id: str) -> list[Report]:
+def session_reports(session_id: str, *,
+                    record: staff.StaffSnapshot | unit_runs.RunStaffAtUse = unit_runs.RunStaffAtUse.LOCAL) -> list[Report]:
     reports: list[Report] = []
     try:
         entries = list(notifier_root().iterdir())
     except OSError:
         return reports
+    snapshot = session_staff(session_id) if isinstance(record, unit_runs.RunStaffAtUse) else record
+    row = snapshot.by_current_session(session_id)
+    reference = row.id if row is not None else session_id
     for entry in entries:
         try:
             if not entry.is_dir():
                 continue
             conf_lines = (entry / "conf").read_text(encoding="utf-8").splitlines()
-            if f"TARGET=session:{session_id}" not in conf_lines:
+            if (f"TARGET=session:{session_id}" not in conf_lines
+                    and not (entry.name.startswith("showrunner-")
+                             and f"TARGET=session:{reference}" in conf_lines)):
                 continue
             if any(line.startswith("RUN=") for line in conf_lines):
                 continue
@@ -429,155 +394,10 @@ def session_reports(session_id: str) -> list[Report]:
     return sorted(reports, key=lambda report: report.name)
 
 
-def _phase_json(phase: PausePhase) -> dict[str, object]:
-    if isinstance(phase, Replying):
-        return {"kind": "replying", "user_wrote_at": phase.user_wrote_at}
-    if isinstance(phase, Quiet):
-        return {"kind": "quiet", "user_wrote_at": phase.user_wrote_at,
-                "reply_ended_at": phase.reply_ended_at}
-    if isinstance(phase, QuestionPending):
-        return {"kind": "question_pending", "due_at": phase.due_at}
-    if isinstance(phase, Asked):
-        reading: dict[str, object]
-        if isinstance(phase.reading, QuestionNotRead):
-            reading = {"kind": "not_read"}
-        else:
-            reading = {"kind": "read", "replies_ended": phase.reading.replies_ended}
-        return {
-            "kind": "asked",
-            "asked_at": phase.asked_at,
-            "reading": reading,
-        }
-    if isinstance(phase, KeptOff):
-        return {"kind": "kept_off"}
-    return {"kind": "returned", "returned_at": phase.returned_at}
-
-
-def _phase_kind(phase: PausePhase) -> str:
-    return cast(str, _phase_json(phase)["kind"])
-
-
-def _integer(value: object, field: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"invalid {field}")
-    return value
-
-
-def _string_tuple(value: object, field: str) -> tuple[str, ...]:
-    if not isinstance(value, list):
-        raise ValueError(f"invalid {field}")
-    items = cast(list[object], value)
-    if not all(isinstance(item, str) for item in items):
-        raise ValueError(f"invalid {field}")
-    return tuple(cast(list[str], items))
-
-
-def _question_reading_from_json(value: object) -> QuestionReading:
-    if not isinstance(value, dict):
-        raise ValueError("invalid reading")
-    fields = cast(dict[str, object], value)
-    kind = fields.get("kind")
-    if kind == "not_read":
-        return QuestionNotRead()
-    if kind == "read":
-        return QuestionRead(_integer(fields.get("replies_ended"), "replies_ended"))
-    raise ValueError("invalid reading kind")
-
-
-def _phase_from_json(value: object) -> PausePhase:
-    if not isinstance(value, dict):
-        raise ValueError("invalid phase")
-    fields = cast(dict[str, object], value)
-    kind = fields.get("kind")
-    if kind == "replying":
-        return Replying(_integer(fields.get("user_wrote_at"), "user_wrote_at"))
-    if kind == "quiet":
-        return Quiet(_integer(fields.get("user_wrote_at"), "user_wrote_at"),
-                     _integer(fields.get("reply_ended_at"), "reply_ended_at"))
-    if kind == "question_pending":
-        return QuestionPending(_integer(fields.get("due_at"), "due_at"))
-    if kind == "asked":
-        reading = (
-            _question_reading_from_json(fields.get("reading"))
-            if "reading" in fields
-            else QuestionRead(_integer(fields.get("replies_ended_since_question", 1),
-                                       "replies_ended_since_question"))
-        )
-        return Asked(
-            _integer(fields.get("asked_at"), "asked_at"),
-            reading,
-        )
-    if kind == "kept_off":
-        return KeptOff()
-    if kind == "returned":
-        return Returned(_integer(fields.get("returned_at"), "returned_at"))
-    raise ValueError("invalid phase kind")
-
-
-def read_record(path: Path) -> PauseRecord:
-    raw = cast(object, json.loads(path.read_text(encoding="utf-8")))
-    if not isinstance(raw, dict):
-        raise ValueError(f"invalid conversation pause record: {path}")
-    fields = cast(dict[str, object], raw)
-    session_id = fields.get("session_id")
-    if not isinstance(session_id, str):
-        raise ValueError(f"invalid conversation pause record: {path}")
-    try:
-        # A record written while reply footers existed also has `footers`, which nothing reads now.
-        return PauseRecord(session_id, _string_tuple(fields["instances"], "instances"),
-                           _phase_from_json(fields["phase"]))
-    except (KeyError, ValueError) as error:
-        raise ValueError(f"invalid conversation pause record: {path}") from error
-
-
-def write_record(record: PauseRecord) -> None:
-    root = state_root()
-    root.mkdir(parents=True, exist_ok=True)
-    destination = record_path(record.session_id)
-    payload: dict[str, object] = {
-        "session_id": record.session_id,
-        "instances": list(record.instances),
-        "phase": _phase_json(record.phase),
-    }
-    temporary_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile("w", dir=root, prefix=".conversation-pause-", delete=False,
-                                         encoding="utf-8") as temporary:
-            json.dump(payload, temporary)
-            _ = temporary.write("\n")
-            temporary.flush()
-            os.fsync(temporary.fileno())
-            temporary_path = Path(temporary.name)
-        os.replace(temporary_path, destination)
-        temporary_path = None
-    finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
-
-
-@contextmanager
-def record_lock() -> Generator[None, None, None]:
-    root = state_root()
-    root.mkdir(parents=True, exist_ok=True)
-    with (root / ".lock").open("a+", encoding="utf-8") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-
-
-def _record(session_id: str) -> RecordLookup:
-    path = record_path(session_id)
-    return read_record(path) if path.exists() else NoPauseRecord.ABSENT
-
-
 def user_words(instances: tuple[str, ...] | list[str]) -> tuple[str, ...]:
     instance_set = set(instances)
     words: list[str] = []
-    if any(name.startswith("showrunner-") for name in instance_set):
-        words.append("dailies")
-    if any(name.startswith(unit_runs.INSTANCE_PREFIXES) for name in instance_set):
+    if any(name.startswith(("showrunner-", *unit_runs.INSTANCE_PREFIXES)) for name in instance_set):
         words.append("status reports")
     known = {name for name in instance_set
              if name.startswith(("showrunner-", *unit_runs.INSTANCE_PREFIXES))}
@@ -608,9 +428,9 @@ def ensure_watcher() -> None:
     _ = run_notifier("new", WATCHER, "--every", "1", "--run", command)
 
 
-def _pause_locked(session_id: str, now: int) -> PauseResult:
+def _pause_locked(session_id: str, now: int, staff_record: staff.StaffSnapshot) -> PauseResult:
     current = _record(session_id)
-    reports = session_reports(session_id)
+    reports = session_reports(session_id, record=staff_record)
     if isinstance(current, NoPauseRecord) and not any(report.enabled for report in reports):
         return NothingToPause()
     ensure_watcher()
@@ -652,7 +472,7 @@ def _pause_locked(session_id: str, now: int) -> PauseResult:
 
 def pause(session_id: str, now: int) -> PauseResult:
     with record_lock():
-        return _pause_locked(session_id, now)
+        return _pause_locked(session_id, now, session_staff(session_id))
 
 
 def _resume_items(record: PauseRecord) -> tuple[str, ...]:
@@ -707,30 +527,6 @@ def release(session_id: str) -> RecordLookup:
         )
 
 
-def mark_reply_ended(session_id: str, now: int) -> None:
-    with record_lock():
-        current = _record(session_id)
-        if not isinstance(current, PauseRecord):
-            return
-        phase = current.phase
-        if isinstance(phase, Replying):
-            write_record(replace(
-                current,
-                phase=Quiet(phase.user_wrote_at, now),
-            ))
-        elif isinstance(phase, Asked) and isinstance(phase.reading, QuestionRead):
-            write_record(replace(
-                current,
-                phase=replace(
-                    phase,
-                    reading=replace(
-                        phase.reading,
-                        replies_ended=phase.reading.replies_ended + 1,
-                    ),
-                ),
-            ))
-
-
 def answer(prompt: str) -> PromptAnswer:
     text = prompt.strip().rstrip(".! ").lower()
     if text in {"yes", "y"}:
@@ -775,9 +571,36 @@ def _keep_context() -> str:
     )
 
 
-def message_arrived(session_id: str, source: PromptSource, prompt: str, now: int) -> HookReply:
+class DirectorTurn(Enum):
+    ACTIVE = "active"
+    HOLD = "hold"
+
+
+DIRECTOR_HOLD_CONTEXT = "This unit is paused. Hold at the prompt. Do not start new work. Wait for agents resume."
+
+
+def director_turn(
+    session_id: str, *,
+    record: staff.StaffSnapshot | unit_runs.RunStaffAtUse = unit_runs.RunStaffAtUse.LOCAL,
+) -> DirectorTurn:
+    """Read the staff hold before a director starts another turn."""
+    row = (staff.local_by_current_session(session_id) if isinstance(record, unit_runs.RunStaffAtUse)
+           else record.by_current_session(session_id))
+    return (DirectorTurn.HOLD if row is not None and
+            isinstance(row.paused, staff.Paused) else DirectorTurn.ACTIVE)
+
+
+def message_arrived(
+    session_id: str, source: PromptSource, prompt: str, now: int, *,
+    record: staff.StaffSnapshot | unit_runs.RunStaffAtUse = unit_runs.RunStaffAtUse.LOCAL,
+) -> HookReply:
+    record = session_staff(session_id) if isinstance(record, unit_runs.RunStaffAtUse) else record
+    if director_turn(session_id, record=record) is DirectorTurn.HOLD:
+        return ContextOnly(DIRECTOR_HOLD_CONTEXT)
     response = answer(prompt) if source is PromptSource.TYPED else NotAnAnswer()
     return_question = is_return_question(prompt)
+    if not return_question and not pauses(source):
+        return NoReply.NOTHING
     with record_lock():
         current = _record(session_id)
         if return_question:
@@ -815,7 +638,7 @@ def message_arrived(session_id: str, source: PromptSource, prompt: str, now: int
                     f"Automatic updates stay off. {_ask_again()}",
                     _keep_context(),
                 )
-            _ = _pause_locked(session_id, now)
+            _ = _pause_locked(session_id, now, record)
             if source is not PromptSource.TYPED:
                 return NoReply.NOTHING
             return ContextOnly(
@@ -833,7 +656,7 @@ def message_arrived(session_id: str, source: PromptSource, prompt: str, now: int
                     "Automatic updates already returned on their own. Tell the user that in one line."
                 )
             if late_answer and isinstance(response, No):
-                result = _pause_locked(session_id, now)
+                result = _pause_locked(session_id, now, record)
                 refreshed = _record(session_id)
                 if isinstance(refreshed, PauseRecord):
                     write_record(replace(refreshed, phase=KeptOff()))
@@ -844,8 +667,8 @@ def message_arrived(session_id: str, source: PromptSource, prompt: str, now: int
                     _keep_context(),
                 )
             record_path(session_id).unlink(missing_ok=True)
-            return _pause_reply(_pause_locked(session_id, now))
-        return _pause_reply(_pause_locked(session_id, now))
+            return _pause_reply(_pause_locked(session_id, now, record))
+        return _pause_reply(_pause_locked(session_id, now, record))
 
 
 def _keep(session_id: str) -> bool:
@@ -874,13 +697,13 @@ def _send_question(delivery: QuestionDelivery) -> bool:
         result = subprocess.run(
             [*send_command(), "--to", f"uds:{delivery.socket}", "--from", WATCHER,
              "--key", f"conversation-pause-{delivery.session_id}", "--text", QUESTION],
-            capture_output=True, text=True, check=False, timeout=90,
+            capture_output=True, text=True, check=False, timeout=send_budget.seconds(),
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         print(f"conversation-pause: send for {delivery.session_id}: {error}", file=sys.stderr)
         return False
     first_output = first_error_line(result.stdout)
-    if result.returncode == 0 and first_output.startswith("SENT:"):
+    if send_result.delivered_or_kept(result.returncode, result.stdout):
         return True
     message = first_error_line(result.stderr) or first_output or str(result.returncode)
     print(f"conversation-pause: send for {delivery.session_id}: {message}", file=sys.stderr)
@@ -891,11 +714,6 @@ def _return_after_timeout(record: PauseRecord, now: int) -> tuple[str, ...]:
     words = _resume_items(record)
     write_record(PauseRecord(record.session_id, (), Returned(now)))
     return words
-
-
-def _review_slugs(record: PauseRecord) -> frozenset[str]:
-    return frozenset(name.removeprefix("showrunner-")
-                     for name in record.instances if name.startswith("showrunner-"))
 
 
 def _timer_paused(instance: Path) -> bool:
@@ -923,14 +741,12 @@ def _prune_unscheduled(record: PauseRecord) -> PauseRecord | None:
     return kept
 
 
-def _advance(path: Path, record: PauseRecord, now: int, session: SessionLookup, review_open: bool,
+def _advance(path: Path, record: PauseRecord, now: int, session: SessionLookup,
              questions: list[QuestionDelivery], actions: list[str]) -> None:
     if session is NotRunning.GONE:
         words = _resume_items(record)
         path.unlink(missing_ok=True)
         actions.append(f"session ended: {record.session_id}: {', '.join(words)}")
-        return
-    if review_open:
         return
     if not isinstance(record.phase, Returned):
         kept = _prune_unscheduled(record)
@@ -971,9 +787,8 @@ def _advance(path: Path, record: PauseRecord, now: int, session: SessionLookup, 
 
 
 def tick(now: int) -> tuple[str, ...]:
-    import showrunner_footer
-
-    scheduled_root = state_root() / "scheduled-prompts"
+    root = hook_budget.pause_state_root()
+    scheduled_root = root / "scheduled-prompts"
     try:
         scheduled_paths = list(scheduled_root.glob("*.json"))
     except OSError:
@@ -985,7 +800,7 @@ def tick(now: int) -> tuple[str, ...]:
         except OSError:
             continue
 
-    paths = sorted(state_root().glob("*.json"))
+    paths = sorted(root.glob("*.json"))
     lookups = [(path, _session_lookup(path.stem)) for path in paths]
     questions: list[QuestionDelivery] = []
     actions: list[str] = []
@@ -993,17 +808,13 @@ def tick(now: int) -> tuple[str, ...]:
         for path, session in lookups:
             try:
                 record = read_record(path)
-                review_open = any(
-                    showrunner_footer.review_pause_path(slug).exists()
-                    for slug in _review_slugs(record)
-                )
-                _advance(path, record, now, session, review_open, questions, actions)
+                _advance(path, record, now, session, questions, actions)
             except FileNotFoundError:
                 continue
             except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
                 print(f"conversation-pause: {path.name}: {first_error_line(str(error))}",
                       file=sys.stderr)
-        if not any(state_root().glob("*.json")) and _watcher_conf().exists():
+        if not any(root.glob("*.json")) and _watcher_conf().exists():
             _ = run_notifier("remove", WATCHER)
             actions.append("watcher removed")
     for delivery in questions:

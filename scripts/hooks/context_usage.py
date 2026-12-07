@@ -9,16 +9,23 @@ never drift onto different thresholds.
 """
 
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import json
 import os
 import re
+import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import NamedTuple, TypedDict, cast
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from scripts.lib import agents_registry  # noqa: E402
+from scripts.agents import pane_record  # noqa: E402
+from scripts.lib import autocompact, conf, models_registry  # noqa: E402
+from scripts.lib.agent_program import is_claude_process  # noqa: E402
 
 # Auto-compaction does NOT wait for the window. Reconstructed from the 2.1.220
 # binary (`Hds`/`Sfo`/`CSe`, still `W9`/`Bye`/`SQo` in 2.1.233), the trigger is
@@ -39,14 +46,12 @@ PRECOMPUTE_RESERVE_TOKENS = 13_000
 # looks like a 225_000 trigger while compaction actually fires at 167_000.
 #
 # Which models have which window is registry data, not code: the
-# `[claude.context]` section of agents.conf lists each family with the version
+# `[claude.context]` section of models.conf lists each family with the version
 # its 1M window starts at, plus a `default`. This module only parses model ids
 # and applies those rows. An exact-id table once lived here, listed
 # `claude-fable-5`, and missed `claude-fable-5-1`: the hook quoted a 167k
 # trigger on a 1M model and a live unit run stalled at "100% full" with
 # over 800k tokens of headroom.
-AGENTS_CONFIG_ENV = "AGENTS_CONFIG_FILE"
-DEFAULT_AGENTS_CONFIG_PATH = Path("~/.claude/config/agents.conf").expanduser()
 CONTEXT_SECTION = "claude.context"
 
 # Used only when the registry itself cannot be read. The small window warns
@@ -125,8 +130,7 @@ RESPONSE_TOKENS_CAP = 25_000
 BASE64_RUN = re.compile(r"[A-Za-z0-9+/=]{4096,}")
 IMAGE_TOKENS = 1_600
 
-# Bytes of transcript tail to scan for the most recent usage record.
-TAIL_BYTES = 512 * 1024
+# Maximum bytes for the retry scan.
 TAIL_BYTES_RETRY = 4 * 1024 * 1024
 
 # A compaction writes two adjacent entries: a `system` record carrying
@@ -223,7 +227,7 @@ def parse_window(text: str) -> int | None:
         multiplier, value = 1_000_000, value[:-1]
     try:
         number = int(float(value) * multiplier)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
     # Bare small numbers are the CLI's k-shorthand ("200" means 200k).
     if multiplier == 1 and number < 10_000:
@@ -258,39 +262,23 @@ def parse_version(text: str) -> tuple[int, int] | None:
 
 
 def read_context_rules() -> tuple[int, dict[str, ContextRule]]:
-    """The `[claude.context]` section: the default window and one rule per family.
+    """Read context windows through the shared registry parser.
 
-    Same file and env override as agents_config.sh, same syntax: `#` comments,
-    inline or whole-line, and `key=value` rows. A row that does not parse is
-    skipped rather than fatal -- a hook must never break the tool it follows.
+    Invalid context values are skipped so the hook can continue.
     """
-    path = Path(os.environ.get(AGENTS_CONFIG_ENV) or DEFAULT_AGENTS_CONFIG_PATH)
+    path = models_registry.registry_path()
     try:
-        text = agents_registry.registry_text(path)
+        text = models_registry.registry_text(path)
     except OSError:
-        # An override that has gone away -- a deleted scratch copy a long-lived
-        # `--bg` daemon still names -- falls back to the default registry, not
-        # to the small window.
+        # A removed override uses the shared default registry.
         try:
-            text = agents_registry.registry_text(DEFAULT_AGENTS_CONFIG_PATH)
+            text = models_registry.registry_text(models_registry.DEFAULT_PATH)
         except OSError:
             return FALLBACK_CONTEXT_TOKENS, {}
     default = FALLBACK_CONTEXT_TOKENS
     rules: dict[str, ContextRule] = {}
-    in_section = False
-    for raw in text.splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
-        if line.startswith("["):
-            in_section = line == f"[{CONTEXT_SECTION}]"
-            continue
-        if not in_section:
-            continue
-        key, separator, value = line.partition("=")
-        if not separator:
-            continue
-        key, value = key.strip(), value.strip()
+    section = models_registry.parse_registry(text).get(CONTEXT_SECTION, {})
+    for key, value in section.items():
         if key == "default":
             parsed_default = parse_window(value)
             if parsed_default is not None:
@@ -330,13 +318,13 @@ def model_context_window(model: str | None) -> int:
     return rule["window"] if version >= rule["floor"] else default
 
 
-def auto_compact_window(model: str | None = None) -> int | None:
+def auto_compact_window(model: str | None = None, *, pid: int | None = None) -> int | None:
     """Effective auto-compact window for `model`.
 
-    Env override wins over settings.json, then the result is clamped to the
-    model's own context window exactly as the CLI clamps it.
+    The session's `--autocompact` wins over the env override, which wins over settings.json.
+    The result is clamped to the model's own context window exactly as the CLI clamps it.
     """
-    configured = configured_window()
+    configured = configured_window(pid=pid)
     if configured is None:
         return None
     return min(configured, model_context_window(model))
@@ -351,8 +339,84 @@ def read_settings() -> Settings:
         return {}
 
 
-def configured_window() -> int | None:
-    """The raw configured window, before the model clamp."""
+# Allow the hook dispatcher, its child, and shell wrappers between the hook and Claude.
+ANCESTOR_LIMIT = 6
+
+
+class ProcessRow(NamedTuple):
+    parent: int
+    arguments: list[str]
+
+
+ProcessRead = Callable[[int], ProcessRow | None]
+
+
+def _process(pid: int) -> ProcessRow | None:
+    try:
+        return ProcessRow(pane_record.process_parent(pid), pane_record.process_arguments(pid))
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+
+
+def _process_reader() -> ProcessRead:
+    if sys.platform != "darwin":
+        return _process
+    try:
+        listing = subprocess.run([os.environ.get("HERDR_PS", "ps"), "-axww", "-o", "pid=,ppid=,args="],
+                                 capture_output=True, text=True, errors="replace", check=True, timeout=2).stdout
+    except (OSError, subprocess.SubprocessError):
+        listing = ""
+    parents: dict[int, int] = {}
+    for line in listing.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) >= 2 and fields[0].isdigit() and fields[1].isdigit():
+            parents[int(fields[0])] = int(fields[1])
+
+    def read(pid: int) -> ProcessRow | None:
+        if pid not in parents:
+            return None
+        try:
+            # Use the kernel argument reader to preserve spaces in each argument.
+            return ProcessRow(parents[pid], pane_record.process_arguments(pid))
+        except (OSError, ValueError, IndexError):
+            return None
+
+    return read
+
+
+def launched_window(processes: ProcessRead, start: int) -> int | None:
+    """The `--autocompact` window of the nearest Claude process at or above `start`, or None.
+
+    None when no Claude process is near, or when it runs without the option or with `auto`.
+    """
+    pid = start
+    for _ in range(ANCESTOR_LIMIT):
+        row = processes(pid)
+        if row is None:
+            return None
+        if is_claude_process(row.arguments):
+            value = pane_record.parse_claude_arguments(row.arguments).value(frozenset({"--autocompact"}))
+            if not value or value == autocompact.AUTO:
+                return None
+            try:
+                return parse_window(autocompact.checked(value))
+            except autocompact.BadAutocompact:
+                return None
+        if row.parent <= 1:
+            return None
+        pid = row.parent
+    return None
+
+
+def configured_window(*, pid: int | None = None) -> int | None:
+    """The raw configured window, before the model clamp.
+
+    Check Claude at or above the given PID, or above this hook.
+    Then check `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and settings.json.
+    """
+    launched = launched_window(_process_reader(), os.getppid() if pid is None else pid)
+    if launched is not None:
+        return launched
     from_env = os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
     if from_env:
         parsed = parse_window(from_env)
@@ -438,7 +502,7 @@ def pending_line_bytes(text: str) -> int:
     return len(stripped) + 1 + images * IMAGE_TOKENS * int(PENDING_BYTES_PER_TOKEN)
 
 
-def latest_reading(path: Path) -> Reading | None:
+def latest_reading(path: Path, configuration: conf.ConfigRead) -> Reading | None:
     """Tokens in the context window as of the most recent assistant turn.
 
     Usage records only exist for turns that have already been sent, so the raw
@@ -461,7 +525,11 @@ def latest_reading(path: Path) -> Reading | None:
     refuses to err in everywhere else. Staying silent costs exactly one tool
     call, because the next assistant turn writes a real post-compaction record.
     """
-    for size in (TAIL_BYTES, TAIL_BYTES_RETRY):
+    try:
+        scan_sizes = (configuration.whole("transcript.tail_bytes"), TAIL_BYTES_RETRY)
+    except conf.Unusable:
+        scan_sizes = (TAIL_BYTES_RETRY,)
+    for size in scan_sizes:
         lines = read_tail(path, size)
         for offset, line in enumerate(reversed(lines)):
             if any(marker in line for marker in COMPACT_MARKERS):
@@ -536,7 +604,7 @@ def measure(payload: HookInput) -> Measurement | None:
     transcript = resolve_transcript(payload)
     if transcript is None:
         return None
-    reading = latest_reading(transcript)
+    reading = latest_reading(transcript, conf.read("context_usage"))
     if reading is None:
         return None
     return {

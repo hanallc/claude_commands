@@ -13,16 +13,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
 
+from scripts.lib import conf
+
 
 class AlertLedgerEntry(TypedDict):
     state: Literal["claimed", "delivered"]
     token: str
     pid: NotRequired[int]
     at: NotRequired[float]
-
-
-# Fifteen minutes exceeds the review, send and remote transport deadlines (under five minutes).
-CLAIM_LEASE_SECONDS = 15 * 60
 
 
 @dataclass(frozen=True)
@@ -103,19 +101,23 @@ def claim(session_id: str) -> AlertClaim | AlertInFlight | AlertDelivered:
             if existing["state"] == "delivered":
                 return AlertDelivered()
             # Entries from before owner leases have no active owner.
-            if (time.time() - existing.get("at", 0) < CLAIM_LEASE_SECONDS
+            if (time.time() - existing.get("at", 0) < conf.read("accounts").whole("outage_claim_lease_seconds")
                     and _owner_alive(existing.get("pid", 0))):
+                print(f"already claimed by {existing["token"]}")
                 return AlertInFlight()
         token = uuid.uuid4().hex
         entries[session_id] = AlertLedgerEntry(state="claimed", token=token, pid=os.getpid(), at=time.time())
         return AlertClaim(session_id, token)
 
 
-def delivered(claimed: AlertClaim) -> None:
+def delivered(claimed: AlertClaim, *, sent_at: float | None = None) -> None:
     with _locked_entries() as entries:
         existing = entries.get(claimed.session_id)
         if existing is not None and existing["state"] == "claimed" and existing["token"] == claimed.token:
-            entries[claimed.session_id] = {**existing, "state": "delivered"}
+            entry: AlertLedgerEntry = {**existing, "state": "delivered"}
+            if sent_at is not None:
+                entry["at"] = sent_at
+            entries[claimed.session_id] = entry
 
 
 def release(claimed: AlertClaim) -> None:
@@ -133,6 +135,17 @@ def clear(session_id: str, observed_at: float) -> bool:
             return False
         _ = entries.pop(session_id, None)
         return True
+
+
+def clear_prefix(prefix: str, observed_at: float, *, delivered_only: bool = False) -> int:
+    """Remove matching entries that predate the observation."""
+    with _locked_entries() as entries:
+        keys = [key for key, entry in entries.items()
+                if key.startswith(prefix) and entry.get("at", 0) < observed_at
+                and (not delivered_only or entry["state"] == "delivered")]
+        for key in keys:
+            del entries[key]
+        return len(keys)
 
 
 @contextmanager

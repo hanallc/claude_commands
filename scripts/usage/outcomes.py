@@ -6,6 +6,7 @@ import math
 import re
 import sqlite3
 import subprocess
+import sys
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from enum import Enum
@@ -13,16 +14,26 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO, Literal, cast
 
+from scripts.production import session_staff, staff
+from scripts.production.production_doc import Refusal
 from scripts.accounts.worker_names import journal_entry
 from scripts.usage.rollouts import parse_timestamp
 from scripts.whoami import run_out
+from scripts.agents import remote
+
+
+class AllStaffProductions(Enum):
+    CURRENT = "all recorded production documents"
+
+
+ProductionScope = Path | AllStaffProductions
 
 
 @dataclass(frozen=True)
 class ReportSources:
     baseline_readings: Path
     claude_repo: Path
-    production_docs: Path
+    production_docs: ProductionScope
 
 
 def git_text(repo: Path, *arguments: str) -> str | None:
@@ -38,53 +49,60 @@ def git_text(repo: Path, *arguments: str) -> str | None:
     return result.stdout if result.returncode == 0 else None
 
 
-def cell_value(value: str) -> str:
-    quoted = re.search(r"`([^`]+)`", value)
-    return quoted.group(1) if quoted else value.split(" — ", 1)[0].strip()
+def production_owners(production_docs: ProductionScope, record: staff.StaffSnapshot) -> Iterator[staff.StaffRow]:
+    """Yield showrunners with a recorded document in the selected scope."""
+    return (owner for owner in record.find(kind="showrunner")
+            if isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc))
+            and (isinstance(production_docs, AllStaffProductions)
+                 or owner.doc.path.parent.resolve() == production_docs.resolve()))
 
 
-def production_paths(path: Path) -> tuple[Path, ...]:
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
-        return ()
+def production_paths(owner: staff.StaffRow, *, resolver: session_staff.RowResolver | None = None) -> tuple[Path, ...]:
+    """Read the worktrees for a showrunner with a recorded document."""
     paths: list[Path] = []
-    for line in lines:
-        if line.startswith("- **Repository:** "):
-            value = cell_value(line.removeprefix("- **Repository:** "))
-            if value:
-                paths.append(Path(value).expanduser())
+    if isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc)) and owner.doc.machine == remote.local_machine():
+        try:
+            paths.append(session_staff.showrunner_folder(owner.doc.path))
+        except Refusal as error:
+            print(f"outcomes: {error}", file=sys.stderr)
     try:
-        units = lines.index("## Units")
-    except ValueError:
+        resolver = resolver if resolver is not None else session_staff.RowResolver(staff.snapshot())
+        rows = resolver.record.find(kind="unit", parent=owner.id)
+    except staff.StaffUnreadable as error:
+        print(f"outcomes: {owner.name}: {error}", file=sys.stderr)
         return tuple(paths)
-    headings: list[str] = []
-    for line in lines[units + 1:]:
-        if not line.startswith("|"):
-            if headings:
-                break
+    for row in rows:
+        tree = resolver.unit_worktree(row)
+        if isinstance(tree, staff.WorktreeUnfilled):
+            print(f"outcomes: {row.name}: the worktree is not recorded", file=sys.stderr)
             continue
-        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-        if not headings:
-            headings = cells
+        if tree.machine != remote.local_machine():
             continue
-        if all(set(cell) <= {"-", ":", " "} for cell in cells):
-            continue
-        if "Worktree" not in headings:
-            break
-        values = dict(zip(headings, cells, strict=False))
-        worktree = cell_value(values.get("Worktree", ""))
-        if worktree:
-            paths.append(Path(worktree).expanduser())
+        folder = tree.path
+        worktrees = git_text(folder, "worktree", "list", "--porcelain")
+        if worktrees:
+            first = worktrees.splitlines()[0]
+            if first.startswith("worktree "):
+                main = Path(first.removeprefix("worktree "))
+                if main not in paths:
+                    paths.append(main)
+        if folder not in paths:
+            paths.append(folder)
     return tuple(paths)
 
 
-def repositories(claude_repo: Path, production_docs: Path) -> tuple[Path, ...]:
+def repositories(claude_repo: Path, production_docs: ProductionScope, *,
+                 resolver: session_staff.RowResolver | None = None) -> tuple[Path, ...]:
+    try:
+        resolver = resolver if resolver is not None else session_staff.RowResolver(staff.snapshot())
+    except staff.StaffUnreadable as error:
+        print(f"outcomes: {error}", file=sys.stderr)
+        resolver = session_staff.RowResolver(staff.StaffSnapshot(()))
     candidates = [claude_repo]
     candidates.extend(
         path
-        for document in sorted(production_docs.glob("*-production.md"))
-        for path in production_paths(document)
+        for owner in production_owners(production_docs, resolver.record)
+        for path in production_paths(owner, resolver=resolver)
     )
     unique: dict[str, Path] = {}
     for candidate in candidates:
@@ -112,7 +130,7 @@ def default_sources() -> ReportSources:
     return ReportSources(
         baseline / "readings-2026-10-10.jsonl",
         claude,
-        claude / "docs" / "plans",
+        AllStaffProductions.CURRENT,
     )
 
 
@@ -161,7 +179,7 @@ class LocalOutcomeSources:
     baseline_readings: Path
     account_roles: Path
     claude_repo: Path
-    production_docs: Path
+    production_docs: ProductionScope
 
 
 @dataclass(frozen=True)
@@ -259,6 +277,8 @@ def save_reading(db: sqlite3.Connection, record: dict[str, object], *,
     at = parse_timestamp(record.get("at"))
     if not isinstance(account, str) or at is None:
         return 0
+    if "fable_remaining" in record and record.get("remaining") is None and record.get("credits") is None:
+        return 0
     reading = AccountReading(account, at, account_amount(record.get("remaining"), remaining=True),
                              account_amount(record.get("credits"), remaining=False))
     conflict = ("" if origin is ReadingOrigin.BASELINE else
@@ -343,18 +363,25 @@ def mapping_columns(mapping: CheckpointMapping) -> tuple[str, str | None, str | 
     return "unmapped", None, None, None
 
 
-def collect_checkpoints(db: sqlite3.Connection, claude_repo: Path, production_docs: Path) -> LocalSourceResult:
+def collect_checkpoints(db: sqlite3.Connection, claude_repo: Path, production_docs: ProductionScope) -> LocalSourceResult:
     state: LocalReadState = CompleteSourceRead()
     added = 0
     try:
-        candidates = (claude_repo, *(path for document in sorted(production_docs.glob("*-production.md"))
-                                     for path in production_paths(document)))
+        try:
+            record = staff.snapshot()
+        except staff.StaffUnreadable as error:
+            print(f"outcomes: {error}", file=sys.stderr)
+            record = staff.StaffSnapshot(())
+            state = PartialSourceRead()
+        resolver = session_staff.RowResolver(record)
+        candidates = (claude_repo, *(path for owner in production_owners(production_docs, record)
+                                   for path in production_paths(owner, resolver=resolver)))
         # Repository discovery omits failures; retain them in this source's state.
         # A worktree removed after its merge is no failure: its commits stay in the shared repository.
         for candidate in candidates:
             if candidate.exists() and git_text(candidate, "rev-parse", "--git-common-dir") is None:
                 state = PartialSourceRead()
-        repos = repositories(claude_repo, production_docs)
+        repos = repositories(claude_repo, production_docs, resolver=resolver)
         if not repos:
             state = PartialSourceRead()
         for repo in repos:
@@ -404,7 +431,7 @@ def collect_checkpoints(db: sqlite3.Connection, claude_repo: Path, production_do
 
 
 def collect(db: sqlite3.Connection, readings: Path, baseline_readings: Path, account_roles: Path,
-            claude_repo: Path, production_docs: Path, reader: IncrementalLogReader) -> tuple[LocalSourceResult, ...]:
+            claude_repo: Path, production_docs: ProductionScope, reader: IncrementalLogReader) -> tuple[LocalSourceResult, ...]:
     return (collect_account_file(db, baseline_readings, "baseline_readings",
                                  lambda ledger, record: save_reading(ledger, record, origin=ReadingOrigin.BASELINE), reader),
             collect_account_file(db, readings, "readings", save_reading, reader),

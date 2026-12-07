@@ -10,11 +10,11 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import override
 
-import test_build_hold
+from scripts.build_hold import test_build_hold
+from scripts.lib import test_hang_guard
+from scripts.lib.py_floor_test_support import seed_interpreter_cache
+from scripts.lint.memory_test_support import memory_gate_shell_environment
 
-
-# Hang guards allow for load 136 on natedev (2026-10-29).
-TEST_HANG_GUARD_SECS = 300
 
 MEMORY_GATE = Path(__file__).resolve().parent.parent / "lint" / "memory_gate.sh"
 BASH = shutil.which("bash") or "/bin/bash"
@@ -44,12 +44,17 @@ class HoldShortcutTests(test_build_hold.IsolatedBuildHoldTest):
             + 'exit "$TEST_STATUS"\n'
         )
         python.chmod(0o755)
+        cache = self.scratch / "cache"
+        seed_interpreter_cache(cache, python)
         self.environment = {
-            **os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            **memory_gate_shell_environment(), "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "XDG_CACHE_HOME": str(cache), "CLAUDE_PYTHON": "",
             "BUILDLOG_CALL_ID": "c1", "BUILDLOG_CALLER": "verify",
             "BUILDLOG_HOLD_PID": "12345", "BUILDLOG_HOLD_WAIT_FILE": str(self.wait_file),
+            "BUILD_TARGETS_SCRIPT": str(MEMORY_GATE.parent.parent / "build_targets" / "build_targets.py"),
             "TEST_STARTS": str(self.starts), "TEST_STATUS": "0", "GLOBIGNORE": "",
         }
+        _ = self.environment.pop("CLAUDE_PYTHON", None)
 
     def run_checks(self, setting: str = "", *, extra: Mapping[str, str] = EMPTY_ENVIRONMENT) -> subprocess.CompletedProcess[str]:
         self.starts.unlink(missing_ok=True)
@@ -63,7 +68,7 @@ printf '%s %s %s\\n' "$shortcut" "$wait_status" "$admission"
 '''
         return subprocess.run([BASH, "-c", script, "bash", str(MEMORY_GATE)],
                               cwd=self.scratch, env={**self.environment, **extra},
-                              capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+                              capture_output=True, text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
 
     def assert_checks(self, *, shortcut: int, status: int = 0, setting: str = "",
                       extra: Mapping[str, str] = EMPTY_ENVIRONMENT, starts: bool = True) -> None:
@@ -85,6 +90,16 @@ printf '%s %s %s\\n' "$shortcut" "$wait_status" "$admission"
         (release / cycle_id).mkdir(parents=True, exist_ok=True)
         _ = (release / "current").write_text(cycle_id)
         _ = (release / cycle_id / "cycle.json").write_text('{"release_started_at":"2026-10-13T00:00:00+00:00"}')
+
+    def test_sourcing_memory_gate_without_a_hold_starts_no_python(self) -> None:
+        result = subprocess.run(
+            [BASH, "-c", 'set -euo pipefail; source "$1"', "bash", str(MEMORY_GATE)],
+            cwd=self.scratch, env={**self.environment, "BUILD_HOLD_DIR": str(self.holders),
+                                  "BUILDLOG_ADMISSION_CODE_VERSION": ""},
+            capture_output=True, text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.starts.exists(), "Sourcing memory_gate.sh starts no Python process")
 
     def test_empty_holder_directory_starts_no_hold_check(self) -> None:
         self.assert_checks(shortcut=0, starts=False)
@@ -188,7 +203,7 @@ trap 'if (( BASH_SUBSHELL > 0 )); then printf "%s\\n" "$BASH_SUBSHELL" >&3; fi' 
 for ((n=0; n<2000; n++)); do build_hold_nothing_held; done
 [[ "$n" -eq 2000 ]]
 ''', "bash", str(MEMORY_GATE), str(empty_path), str(forks)], cwd=self.scratch,
-                                env=self.environment, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+                                env=self.environment, capture_output=True, text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
         self.assertEqual(forks.read_text(), "", "the shortcut must not fork subshells")

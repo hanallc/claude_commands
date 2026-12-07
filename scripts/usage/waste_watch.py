@@ -1,12 +1,16 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
 """Tell a unit's showrunner when its agents spend their usage waiting, or a Codex worker stops compacting.
 
 The collector runs this script after each good pass. By hand:
-`python3 scripts/usage/waste_watch.py [--db PATH] [--production-docs DIR] [--dry-run] [--now ISO]`.
+`~/.claude/scripts/lib/py scripts/usage/waste_watch.py [--db PATH] [--production-docs DIR] [--dry-run] [--now ISO]`.
 Only the default store sends; a run over any other store prints what it would send.
 """
 
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import argparse
 import json
@@ -22,34 +26,31 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import cast
 
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from scripts.alerts import switch
 from scripts.usage import collect, outcomes, usage_report, weights
 from scripts.usage.agents_log import state_dir
 from scripts.usage.usage_report import UnitWorktree
+from scripts.production import session_staff, showrunners, staff
+from scripts.agents import remote
+from scripts.message import send_budget, session_send
+from scripts.lib import conf
+from scripts.lib.codex_models_cache import ModelsCacheUnreadable, read_models_cache
 
 
 WINDOW = timedelta(hours=2)
-WAIT_SHARE_LIMIT = 0.10
 # At the measured median of 2.1M weighted tokens per folder per 2 hours and about 19K weighted per
-# request, 1M is about 50 requests. Below it a folder is mostly idle and a handful of polls sets the
-# share; at 10% the waste at the minimum is at least 100K weighted tokens, about five requests, more
-# than the showrunner turn the alert costs.
+# request, 1M is about 50 requests. Below that minimum, a few waiting requests can dominate the share.
 MINIMUM_WEIGHTED = 1_000_000
-# Codex compacts workers at 200,000 tokens (codex_mesh.py AUTO_COMPACT_TOKENS), so five requests in
-# a row above 250,000 mean compaction is not happening.
-CONTEXT_LIMIT = 250_000
+# Codex uses each model's compaction limit. Five consecutive requests above that limit trigger an alert.
+# The usage ledger cannot distinguish historical launch settings from pane settings.
 CONTEXT_RUN = 5
 WORKER_ROLES = frozenset({"impl", "test", "fix", "review", "worker"})
 ALERT_INTERVAL = timedelta(hours=6)
 WORST_THREADS = 3
 SENDER = "usage-waste-watch"
-REPOSITORY = Path(__file__).resolve().parents[2]
-
-
-def send_script() -> Path:
-    return Path(os.environ.get("WASTE_WATCH_SEND") or REPOSITORY / "scripts/message/send.py")
+# The Waste watch row on the Alerts page (scripts/alerts/registry.py).
+WASTE_ALERT = 39
 
 
 def state_file() -> Path:
@@ -70,7 +71,8 @@ class Thread:
 
 @dataclass(frozen=True)
 class ContextRun:
-    longest: int
+    model_limits: dict[str, int]
+    requests: int
     peak: int
 
 
@@ -82,18 +84,48 @@ class ThreadUsage:
     weighted: float
     wait_weighted: float
     wait_actions: dict[str, int]
-    context_run: ContextRun | None
+    context_runs: tuple[ContextRun, ...]
 
     def codex_worker(self) -> bool:
         return self.thread.family == "codex" and (self.role is None or self.role in WORKER_ROLES)
 
     def context_flagged(self) -> bool:
-        return self.context_run is not None and self.codex_worker()
+        return bool(self.context_runs) and self.codex_worker()
 
 
 def row_thread(row: sqlite3.Row) -> Thread:
     return Thread(cast(str, row["machine"]), cast(str, row["family"]), cast(str, row["parent_id"]),
                   cast(str, row["agent_id"]))
+
+
+def model_context_limits() -> dict[str, int]:
+    """Read compaction limits from the Codex models cache. Omit models with unreadable values."""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        snapshot = read_models_cache(home / "models_cache.json", retry_delays=())
+    except ModelsCacheUnreadable:
+        return {}
+    limits: dict[str, int] = {}
+    for model in cast(list[object], snapshot["models"]):
+        if not isinstance(model, dict):
+            continue
+        entry = cast(dict[str, object], model)
+        slug = entry.get("slug")
+        window = entry.get("context_window")
+        if window is None:
+            window = entry.get("max_context_window")
+        configured = entry.get("auto_compact_token_limit")
+        if not isinstance(slug, str) or type(window) is not int:
+            continue
+        # Codex 0.166.0: protocol/src/openai_models.rs, ModelInfo::auto_compact_token_limit.
+        # The 95% effective input window does not change this 90% compaction threshold.
+        limit = window * 9 // 10
+        if configured is not None:
+            if type(configured) is not int:
+                continue
+            limit = min(limit, configured)
+        limits[slug] = limit
+    return limits
 
 
 def thread_usage(db: sqlite3.Connection, start: datetime, end: datetime) -> list[ThreadUsage]:
@@ -102,7 +134,7 @@ def thread_usage(db: sqlite3.Connection, start: datetime, end: datetime) -> list
     prefix = f"""
         WITH weight_entries AS ({relation.entries}),
         window_turns AS MATERIALIZED (
-            SELECT t.machine, t.family, t.parent_id, t.agent_id, t.at, t.turn_key, t.role, t.activity,
+            SELECT t.machine, t.family, t.parent_id, t.agent_id, t.at, t.turn_key, t.role, t.activity, t.model,
                    t.wait_action, t.input + t.cache_read AS context, {usage_report.weighted_sql('t')} AS weighted
             FROM turns t LEFT JOIN weight_entries w ON w.weight_entry = {relation.active_entry}
             WHERE t.at >= ? AND t.at < ?)
@@ -127,34 +159,37 @@ def thread_usage(db: sqlite3.Connection, start: datetime, end: datetime) -> list
     """, bounds)):
         thread = row_thread(row)
         actions.setdefault(thread, {})[cast(str, row["wait_action"])] = cast(int, row["requests"])
-    runs: dict[Thread, ContextRun] = {}
-    # Gaps and islands: requests above the limit that are consecutive share one position difference.
+    runs: dict[Thread, list[ContextRun]] = {}
+    # Number all requests first. Unknown models and requests below the limit interrupt a run.
     for row in cast(Iterable[sqlite3.Row], db.execute(prefix + f"""
-        , numbered AS (SELECT *, row_number() OVER (PARTITION BY machine, family, parent_id, agent_id
+        , context_limits AS (SELECT key AS model, value AS context_limit FROM json_each(?)),
+        numbered AS (SELECT *, row_number() OVER (PARTITION BY machine, family, parent_id, agent_id
                                                     ORDER BY at, turn_key) AS position
                        FROM window_turns WHERE family = 'codex'),
         above AS (SELECT *, position - row_number() OVER (PARTITION BY machine, family, parent_id, agent_id
                                                           ORDER BY at, turn_key) AS island
-                  FROM numbered WHERE context > {CONTEXT_LIMIT})
-        SELECT machine, family, parent_id, agent_id, max(requests) AS longest, max(peak) AS peak FROM (
-            SELECT machine, family, parent_id, agent_id, count(*) AS requests, max(context) AS peak
-            FROM above GROUP BY machine, family, parent_id, agent_id, island HAVING count(*) >= {CONTEXT_RUN})
-        GROUP BY machine, family, parent_id, agent_id
-    """, bounds)):
+                  FROM numbered JOIN context_limits USING (model) WHERE context > context_limit)
+        SELECT machine, family, parent_id, agent_id, json_group_object(model, context_limit) AS model_limits,
+               count(*) AS requests, max(context) AS peak
+        FROM above GROUP BY machine, family, parent_id, agent_id, island
+        HAVING count(*) >= {CONTEXT_RUN}
+        ORDER BY machine, family, parent_id, agent_id, island
+    """, (*bounds, json.dumps(model_context_limits())))):
         thread = row_thread(row)
-        runs[thread] = ContextRun(cast(int, row["longest"]), cast(int, row["peak"]))
+        limits = cast(dict[str, int], json.loads(cast(str, row["model_limits"])))
+        runs.setdefault(thread, []).append(ContextRun(limits, cast(int, row["requests"]), cast(int, row["peak"])))
     found: list[ThreadUsage] = []
     for row in totals:
         thread = row_thread(row)
         found.append(ThreadUsage(thread, cast(str | None, row["folder"]), cast(str | None, row["role"]),
                                  cast(float, row["weighted"]), cast(float, row["wait_weighted"]),
-                                 actions.get(thread, {}), runs.get(thread)))
+                                 actions.get(thread, {}), tuple(runs.get(thread, ()))))
     return found
 
 
 @dataclass(frozen=True)
 class Showrunner:
-    slug: str
+    name: str
     # `uds:<socket>`, or empty while the showrunner is not running.
     address: str
     units: tuple[UnitWorktree, ...]
@@ -173,24 +208,39 @@ class ShowrunnerLookupFailed:
 ShowrunnerLookup = ShowrunnersFound | ShowrunnerLookupFailed
 
 
-def registered_showrunners() -> ShowrunnerLookup:
-    """Every registered showrunner with its production doc's units, as the production tooling finds them."""
-    from scripts.production import showrunners
+def registered_showrunners(*, resolver: session_staff.RowResolver | None = None) -> ShowrunnerLookup:
+    """Read registered showrunners and their unit rows from staff."""
+    from scripts.message import unit_labels
 
     try:
-        runners = showrunners.registered_showrunners()
-    except OSError as error:
+        resolver = resolver if resolver is not None else session_staff.RowResolver(staff.snapshot())
+        record = resolver.record
+        problems: list[str] = []
+        diagnostics = unit_labels.StaffDiagnostics(problems)
+        runners = unit_labels.registered_showrunners(diagnostics, membership=record, resolver=resolver)
+        for warning in diagnostics.warnings:
+            print(f"warning: {warning}", file=sys.stderr)
+        found = tuple(Showrunner(runner["name"], f"uds:{runner['socket']}" if runner["socket"] else "",
+                                usage_report.document_units(
+                                    showrunners.owner_for(runner["name"], record=record), resolver=resolver))
+                      for runner in runners)
+        if problems:
+            return ShowrunnerLookupFailed("; ".join(problems))
+        return ShowrunnersFound(found)
+    except (OSError, ValueError) as error:
         return ShowrunnerLookupFailed(f"showrunner lookup failed: {' '.join(str(error).split())}")
-    return ShowrunnersFound(tuple(
-        Showrunner(runner["slug"], f"uds:{runner['socket']}" if runner["socket"] else "",
-                   usage_report.document_units(Path(runner["doc"]))) for runner in runners))
 
 
-def folder_unit(folder: str | None, worktrees: tuple[UnitWorktree, ...]) -> str:
+def folder_unit(folder: str | None, worktrees: tuple[UnitWorktree, ...],
+                *, resolver: session_staff.RowResolver | None = None) -> str:
     if folder is None:
         return "unknown"
+    resolver = resolver if resolver is not None else session_staff.RowResolver(staff.snapshot())
     path = Path(folder)
-    return next((row.unit for row in worktrees if path.is_relative_to(row.worktree)), path.name or "unknown")
+    member = resolver.member_by_folder(remote.local_machine(), path)
+    if isinstance(member, session_staff.MemberFound):
+        return member.row.name
+    return next((row.unit for row in worktrees if path.is_relative_to(row.worktree)), "unknown")
 
 
 @dataclass
@@ -213,8 +263,9 @@ class UnitUsage:
     def wait_weighted(self) -> float:
         return sum(thread.wait_weighted for thread in self.worker_threads)
 
-    def wait_alert(self) -> bool:
-        return self.weighted >= MINIMUM_WEIGHTED and self.wait_weighted > WAIT_SHARE_LIMIT * self.weighted
+    def wait_alert(self, max_wait_share: float) -> bool:
+        weighted = self.weighted
+        return weighted >= MINIMUM_WEIGHTED and self.wait_weighted > max_wait_share * weighted
 
     def context_threads(self) -> list[ThreadUsage]:
         return [thread for thread in self.threads if thread.context_flagged()]
@@ -224,11 +275,11 @@ def thousands(value: float) -> str:
     return f"{value:,.0f}"
 
 
-def alert_text(usage: UnitUsage, start: datetime) -> str:
+def alert_text(usage: UnitUsage, start: datetime, *, wait_alert: bool) -> str:
     since = start.astimezone(timezone.utc).isoformat(timespec="seconds")
     flagged = usage.context_threads()
     lines: list[str] = []
-    if usage.wait_alert():
+    if wait_alert:
         share = usage.wait_weighted / usage.weighted
         lines.append(f"Message from {SENDER}: {usage.unit} spent {share:.0%} of its weighted usage in the last "
                      + "2 hours on requests that only waited")
@@ -248,16 +299,18 @@ def alert_text(usage: UnitUsage, start: datetime) -> str:
             lines.append(f"Most common waiting action: {action} ({requests} requests).")
     else:
         lines.append(f"Message from {SENDER}: {usage.unit} has {len(flagged)} Codex worker "
-                     + f"thread{'s' if len(flagged) != 1 else ''} whose context stayed above "
-                     + f"{thousands(CONTEXT_LIMIT)} tokens for {CONTEXT_RUN} or more requests in a row "
-                     + "in the last 2 hours")
+                     + f"thread{'s' if len(flagged) != 1 else ''} above the model compaction limit.")
     if flagged:
-        lines.append(f"Context above {thousands(CONTEXT_LIMIT)} tokens, so compaction is not happening:")
+        lines.append(f"Context exceeded the model compaction limit for {CONTEXT_RUN} or more consecutive requests "
+                     + "in the last 2 hours:")
         for thread in flagged:
-            run = cast(ContextRun, thread.context_run)
-            lines.append(f"- {thread.role or 'unassigned'} {thread.thread.label()}: {run.longest} requests "
-                         + f"in a row, peak {thousands(run.peak)} tokens")
-    lines.append("See more: python3 ~/.claude/scripts/usage/usage_report.py wait_share --by unit,role "
+            for run in thread.context_runs:
+                limits = ", ".join(f"{model}: {thousands(limit)} tokens"
+                                   for model, limit in sorted(run.model_limits.items()))
+                lines.append(f"- {thread.role or 'unassigned'} {thread.thread.label()}: limits {limits}; "
+                             + f"{run.requests} consecutive requests; "
+                             + f"peak {thousands(run.peak)} tokens.")
+    lines.append("See more: ~/.claude/scripts/lib/py ~/.claude/scripts/usage/usage_report.py wait_share --by unit,role "
                  + f"--since {since}")
     return "\n".join(lines)
 
@@ -303,10 +356,16 @@ class NotSent:
 
 
 def send(address: str, text: str) -> Delivered | NotSent:
-    """send.py exit 0 is delivered and exit 1 is queued for the session; both count as delivered."""
+    """send.py exit 0 is delivered and exit 1 is queued for the session; both count as delivered.
+
+    A switched-off alert counts as delivered.
+    """
+    if not switch.allowed(WASTE_ALERT):
+        return Delivered()
     try:
-        result = subprocess.run([sys.executable, str(send_script()), "--to", address, "--from", SENDER,
-                                 "--text", text], capture_output=True, text=True, check=False, timeout=120)
+        result = subprocess.run(session_send.send_argv("--to", address, "--from", SENDER, "--text", text,
+                                 send_script=Path(os.environ.get("WASTE_WATCH_SEND") or session_send.SEND_SCRIPT)),
+                                capture_output=True, text=True, check=False, timeout=send_budget.seconds())
     except (OSError, subprocess.TimeoutExpired) as error:
         return NotSent(f"send.py failed: {' '.join(str(error).split())}")
     if result.returncode in (0, 1):
@@ -319,7 +378,8 @@ def default_store(db: Path) -> bool:
     return db.absolute() == collect.store_path().absolute()
 
 
-def watch(db: Path, production_docs: Path, *, now: datetime | None = None, dry_run: bool | None = None) -> None:
+def watch(db: Path, production_docs: outcomes.ProductionScope, *,
+          now: datetime | None = None, dry_run: bool | None = None) -> None:
     """Alert each unit over a threshold in the last 2 hours, at most once per unit per 6 hours.
 
     `dry_run` None sends only for the default store; dry runs print, write no state and ignore the 6 hours.
@@ -330,28 +390,41 @@ def watch(db: Path, production_docs: Path, *, now: datetime | None = None, dry_r
     with closing(usage_report.open_read_store(db)) as store:
         usage_report.check_store_version(store)
         threads = thread_usage(store, start, moment)
-    # A unit alerts on waiting only above 10% of at least 1M, so less waiting in total cannot alert.
-    if (sum(thread.wait_weighted for thread in threads if thread.codex_worker())
-            <= WAIT_SHARE_LIMIT * MINIMUM_WEIGHTED
-            and not any(thread.context_flagged() for thread in threads)):
+    max_wait_share: float | conf.Unusable
+    try:
+        max_wait_share = conf.read("waste_watch").number("alert.max_wait_share")
+    except conf.Unusable as error:
+        # Finish context delivery before returning the config error.
+        max_wait_share = error
+    # A unit needs more waiting usage than the configured share of the minimum.
+    has_enough_waiting_usage = (
+        not isinstance(max_wait_share, conf.Unusable)
+        and sum(thread.wait_weighted for thread in threads if thread.codex_worker())
+        > max_wait_share * MINIMUM_WEIGHTED
+    )
+    if not has_enough_waiting_usage and not any(thread.context_flagged() for thread in threads):
+        if isinstance(max_wait_share, conf.Unusable):
+            raise max_wait_share
         return
-    lookup = registered_showrunners()
+    resolver = session_staff.RowResolver(staff.snapshot())
+    lookup = registered_showrunners(resolver=resolver)
     runners = lookup.showrunners if isinstance(lookup, ShowrunnersFound) else ()
     worktrees = usage_report.longest_first([
-        *(row for runner in runners for row in runner.units), *usage_report.unit_worktrees(production_docs)])
+        *(row for runner in runners for row in runner.units), *usage_report.unit_worktrees(production_docs, resolver=resolver)])
     units: dict[str, UnitUsage] = {}
     for thread in threads:
-        unit = folder_unit(thread.folder, worktrees)
+        unit = folder_unit(thread.folder, worktrees, resolver=resolver)
         units.setdefault(unit, UnitUsage(unit)).threads.append(thread)
     path = state_file()
     alerts = read_state(path)
     changed = False
     for usage in sorted(units.values(), key=lambda usage: usage.unit):
-        if not usage.wait_alert() and not usage.context_threads():
+        wait_alert = not isinstance(max_wait_share, conf.Unusable) and usage.wait_alert(max_wait_share)
+        if not wait_alert and not usage.context_threads():
             continue
         if not printing and alerted_recently(alerts, usage.unit, moment):
             continue
-        text = alert_text(usage, start)
+        text = alert_text(usage, start, wait_alert=wait_alert)
         listing = [runner for runner in runners if any(row.unit == usage.unit for row in runner.units)]
         # A running showrunner that lists the unit wins over one that is not running.
         runner = next((runner for runner in listing if runner.address), listing[0] if listing else None)
@@ -360,7 +433,7 @@ def watch(db: Path, production_docs: Path, *, now: datetime | None = None, dry_r
         elif runner is None:
             reason = f"no registered showrunner lists unit {usage.unit}"
         elif not runner.address:
-            reason = f"showrunner {runner.slug} is not running"
+            reason = f"showrunner {runner.name} is not running"
         else:
             reason = ""
         if printing:
@@ -372,12 +445,19 @@ def watch(db: Path, production_docs: Path, *, now: datetime | None = None, dry_r
         else:
             sent = send(runner.address, text)
             if isinstance(sent, NotSent):
-                print(f"waste_watch: could not tell {runner.slug}: {sent.reason}; alert for the journal:\n{text}")
+                print(f"waste_watch: could not tell {runner.name}: {sent.reason}; alert for the journal:\n{text}")
                 continue
         alerts[usage.unit] = moment.isoformat()
         changed = True
     if changed:
-        write_state(path, alerts)
+        try:
+            write_state(path, alerts)
+        except OSError:
+            if isinstance(max_wait_share, conf.Unusable):
+                print("waste_watch: " + " ".join(str(max_wait_share).split()), file=sys.stderr)
+            raise
+    if isinstance(max_wait_share, conf.Unusable):
+        raise max_wait_share
 
 
 class WatchArguments(argparse.Namespace):
@@ -411,7 +491,7 @@ def main(argv: Sequence[str] = ()) -> int:
     production_docs = args.production_docs or outcomes.default_sources().production_docs
     try:
         watch(db, production_docs, now=now, dry_run=True if args.dry_run else None)
-    except (OSError, sqlite3.Error, usage_report.StoreVersionMismatch) as error:
+    except (OSError, sqlite3.Error, usage_report.StoreVersionMismatch, conf.Unusable) as error:
         print("waste_watch: " + " ".join(str(error).split()), file=sys.stderr)
         return 1
     return 0

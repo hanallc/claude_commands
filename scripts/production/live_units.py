@@ -1,102 +1,168 @@
 #!/usr/bin/env python3
-"""List a showrunner's units: the live rows of its production doc, each with its session now."""
+"""List a showrunner's recorded units, each with its session now."""
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import sys
-from pathlib import Path
-from typing import NamedTuple
+from collections.abc import Callable
+from dataclasses import replace
+from typing import Literal, NamedTuple
 
-import showrunners
-import unit_lookup
-from production_units import Refusal, cell_value, live_unit_table
+from scripts.production import session_staff, showrunners, staff
+from scripts.production import unit_lookup
+from scripts.accounts import session_state
+from scripts.herdr import herdr
 
 
 class LiveUnit(NamedTuple):
     unit: str
-    # None when no herdr session carries the unit's mark.
-    session: unit_lookup.MarkedUnit | None
+    # None when no observed herdr session has the unit identity.
+    session: unit_lookup.LabeledSession | None
+    status: session_state.SessionState | Literal["unknown"] = "exited"
+    member: staff.StaffRow | session_state.UnrecordedStaff = session_state.UnrecordedStaff()
+    machine: str = ""
+    owner: session_staff.UnitOwner = session_staff.ProvedAbsentUnit()
+    lifecycle: session_state.StaffState = "active"
 
     @property
     def name(self) -> str:
         """The unit's session name now; empty when no Claude is known to run in it."""
-        claude = self.session.claude if self.session is not None else None
-        return claude.name if isinstance(claude, unit_lookup.LiveClaude) else ""
+        if isinstance(self.owner, session_staff.ProvedLiveUnit):
+            owner = self.owner.owner
+            claude = owner.claude if isinstance(owner, unit_lookup.LabeledSession) else owner
+            if isinstance(claude, unit_lookup.LiveClaude):
+                return claude.name
+        return ""
 
 
-def production_units(doc: Path) -> list[LiveUnit]:
-    """Every unit the doc's Units table lists and has not retired, found by its mark.
+class UnitListing(NamedTuple):
+    units: list[LiveUnit]
+    anomalies: tuple[str, ...]
+    unassigned_panes: tuple[session_staff.UnassignedPaneObservation, ...] = ()
+    unreadable_pane_lists: tuple[session_staff.UnreadablePaneList, ...] = ()
+    failures: tuple[str, ...] = ()
 
-    Raises OSError when the doc cannot be read or herdr cannot say which sessions exist.
-    """
-    slug, units = _listed(doc)
-    return _joined(slug, units, unit_lookup.every_marked_unit())
-
-
-def units_in(doc: Path, every: unit_lookup.MarkedProductions) -> list[LiveUnit]:
-    """The doc's units, as `production_units` finds them, from one read of every production's marks.
-
-    Raises OSError when the doc cannot be read or its production's marks are at fault.
-    """
-    slug, units = _listed(doc)
-    return _joined(slug, units, every)
+    def checked_unit(self, name: str) -> session_staff.UnitOwner:
+        for unit in self.units:
+            if unit.unit == name:
+                return unit.owner
+        return session_staff.UnknownUnit(self.failures[0] if self.failures else "unit liveness is unavailable")
 
 
-def _listed(doc: Path) -> tuple[str, list[str]]:
-    """The doc's production slug and the units its Units table lists and has not retired."""
-    slug = showrunners.production_slug(str(doc))
-    try:
-        rows = live_unit_table(doc.read_text(encoding="utf-8").splitlines(), slug)
-    except (UnicodeError, Refusal) as error:
-        raise OSError(f"{doc}: {error}") from error
-    units = [cell_value(cells.get("Unit", "")) for cells in rows]
-    return slug, [unit for unit in units if unit]
+def read_units(production_name: str, *,
+               record: staff.StaffSnapshot | None = None,
+               check: Callable[[int, str], session_staff.ReportProcessIdentity] | None = None) -> UnitListing:
+    """Return staff units and every anomaly from this observation."""
+    record = staff.snapshot() if record is None else record
+    sources = unit_lookup.member_sources()
+    metadata = unit_lookup.unit_metadata(record, name=production_name)
+    for problem in metadata.problems:
+        print(f"live_units: {problem.name}: unavailable: {problem.reason}", file=sys.stderr)
+    return _observe_units(production_name, record, sources, check)
 
 
-def _joined(slug: str, units: list[str], every: unit_lookup.MarkedProductions) -> list[LiveUnit]:
-    if fault := every.production_fault(slug):
-        raise OSError(fault)
-    marked = every.units.get(slug, {})
-    return [LiveUnit(unit, marked.get(unit)) for unit in units]
+def _observe_units(production_name: str, record: staff.StaffSnapshot, sources: unit_lookup.MemberSources,
+                   check: Callable[[int, str], session_staff.ReportProcessIdentity] | None = None) -> UnitListing:
+    with session_staff.anomalies(check) as lines, herdr.observation_snapshot():
+        every = unit_lookup.every_labeled_session(record=record, sources=sources)
+        units = _with_status(production_name, every, record=record, owner_of=every.reported_unit)
+    return UnitListing(units, tuple(lines), every.unassigned_panes, every.unreadable_pane_lists, every.report_failures)
 
 
-def units_of(runner: showrunners.Showrunner) -> list[LiveUnit]:
-    """The showrunner's units. A showrunner whose update timer names no doc has none to list."""
-    return production_units(Path(runner["doc"])) if runner["doc"] else []
+def units_of(production_name: str) -> list[LiveUnit]:
+    """List recorded unit children with their current panes."""
+    listing = read_units(production_name)
+    for line in listing.anomalies:
+        print(line, file=sys.stderr)
+    return listing.units
 
 
-def live_unit_names(runner: showrunners.Showrunner) -> list[str]:
-    """The session names, as they are now, of the showrunner's units that have a live Claude.
-
-    A herdr that cannot say which sessions exist leaves the list empty and says why.
-    """
-    try:
-        return [unit.name for unit in units_of(runner) if unit.name]
-    except OSError as error:
-        print(f"live_units: the units of {runner['slug']} could not be listed: {error}", file=sys.stderr)
+def _with_status(production_name: str, every: unit_lookup.LabeledProductions, *,
+                 record: staff.StaffSnapshot, owner_of: Callable[[str, str], session_staff.UnitOwner]) -> list[LiveUnit]:
+    names = every.members.get(production_name, ())
+    if not names:
         return []
+    rows = session_staff.production_members(record).get(production_name, ())
+    detached = session_state.running_detached_work(replace(record, rows=rows))
+    members = {row.name: row for row in rows}
+    result: list[LiveUnit] = []
+    panes = every.units.get(production_name, {})
+    for name in names:
+        row = members.get(name)
+        observed = panes.get(name)
+        owner = owner_of(production_name, name)
+        activity: session_state.LiveActivity | session_state.NoLiveSession
+        match owner:
+            case session_staff.ProvedLiveUnit(owner=unit_lookup.LabeledSession(
+                    claude=unit_lookup.LiveClaude(activity=state))) | session_staff.ProvedLiveUnit(
+                        owner=unit_lookup.LiveClaude(activity=state)):
+                activity = session_state.LiveActivity(state)
+            case session_staff.ProvedLiveUnit():
+                activity = session_state.LiveActivity("idle")
+            case session_staff.ProvedAbsentUnit() | session_staff.UnknownUnit():
+                activity = session_state.NoLiveSession()
+        member = row if row is not None else session_state.UnrecordedStaff()
+        lifecycle = session_state.staff_state(member)
+        state = ("unknown" if isinstance(owner, session_staff.UnknownUnit)
+                 else session_state.classify(member, activity, detached=detached))
+        machine = staff.worktree_machine(row) if row is not None else ""
+        result.append(LiveUnit(name, observed, state, member, machine, owner, lifecycle))
+    return result
+
+
+def units_in(production_name: str, every: unit_lookup.LabeledProductions) -> list[LiveUnit]:
+    """Join the named production to the caller's session snapshot."""
+    if not every.members.get(production_name):
+        return []
+    return _with_status(production_name, every, record=staff.snapshot(), owner_of=every.checked_unit)
+
+
+def listing_in(production_name: str, every: unit_lookup.LabeledProductions) -> UnitListing:
+    """Keep report failures with the resulting units."""
+    return UnitListing(units_in(production_name, every), every.failures, every.unassigned_panes,
+                       every.unreadable_pane_lists, every.failures)
 
 
 def main(arguments: list[str]) -> int:
     """Print one line per unit: unit id, pane, whether Claude runs (live, stopped, unknown, gone), name."""
+    status = arguments[:1] == ["--status"]
+    if status:
+        arguments = arguments[1:]
     try:
         match arguments:
-            case ["--production", doc]:
-                units = production_units(Path(doc))
-            # An update prompt written before a production was named by its doc names the showrunner.
+            case ["--production", name]:
+                listing = _observe_units(name, staff.snapshot(), unit_lookup.member_sources())
+                for line in listing.anomalies:
+                    print(line, file=sys.stderr)
+                units = listing.units
             case [showrunner] if not showrunner.startswith("-"):
-                units = units_of(showrunners.named(showrunner))
+                units = units_of(showrunners.named(showrunner)["name"])
             case _:
-                print("usage: live_units.py --production <production doc>", file=sys.stderr)
+                print("usage: live_units.py --production <staff name>", file=sys.stderr)
                 return 2
     except (OSError, ValueError) as error:
         print(error, file=sys.stderr)
         return 1
     for unit in units:
-        claude = unit.session.claude if unit.session is not None else None
-        running = ("gone" if unit.session is None else "live" if isinstance(claude, unit_lookup.LiveClaude)
-                   else "unknown" if isinstance(claude, unit_lookup.ClaudeUnknown) else "stopped")
-        print("\t".join((unit.unit, unit_lookup.place_text(unit.session.place) if unit.session is not None else "",
-                         running, unit.name)))
+        session_id = ""
+        match unit.owner:
+            case session_staff.ProvedLiveUnit(owner=unit_lookup.LabeledSession(identity=unit_lookup.LiveSession(id=identity))):
+                running, session_id = "live", identity
+            case session_staff.ProvedLiveUnit(owner=unit_lookup.LiveClaude(session_id=identity)):
+                running, session_id = "live", identity
+            case session_staff.ProvedLiveUnit():
+                running = "unknown"
+            case session_staff.ProvedAbsentUnit():
+                running = "gone" if unit.session is None else "stopped"
+            case session_staff.UnknownUnit():
+                running = "unknown"
+        columns = (unit.unit, unit_lookup.place_text(unit.session.place) if unit.session is not None else "", running, unit.name)
+        if status:
+            columns += (session_id,)
+        print("\t".join(columns))
     return 0
 
 

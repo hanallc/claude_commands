@@ -28,14 +28,14 @@ This ledger replaces the counter with state:
 Convergence advisories, all computed from recorded state and all reported
 rather than enforced:
 
-  * a finding failed to close `MAX_FIX_ATTEMPTS` times
-  * a finding reopened `MAX_REOPENS` times after being accepted
-  * the gating open count failed to decrease across `STALLED_ROUNDS` rounds
+  * a finding failed to close `max_fix_attempts` times
+  * a finding reopened `max_reopens` times after being accepted
+  * the gating open count failed to decrease across `stalled_rounds` rounds
   * the phase spent its repair budget, which is the first round's gating count
-    times `REPAIR_ROUNDS_PER_FINDING`, never below `MIN_REPAIR_BUDGET`
-  * one worker ran `MAX_CONSECUTIVE_SAME_KIND_PASSES` passes of one kind in a row
-  * one worker had a review canceled more than `MAX_REVIEW_CANCELLATIONS` times
-  * a runaway backstop at `RUNAWAY_ROUNDS` rounds
+    times `repair_rounds_per_finding`, never below `min_repair_budget`
+  * one worker ran `max_consecutive_same_kind_passes` passes of one kind in a row
+  * one worker had a review canceled more than `max_review_cancellations` times
+  * a runaway backstop at `runaway_rounds` rounds
 
 Every one of those limits is set in `~/.claude/config/direct.conf`, which is
 authoritative: no limit has a compiled default, and a missing or unusable value
@@ -48,6 +48,10 @@ the run's durable event stream when `progress_history.py` has started a run.
 """
 
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import argparse
 import fcntl
@@ -64,9 +68,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TypedDict, cast
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from scripts.lib import unit_runs  # noqa: E402
-from scripts.history.rounds import phase_rounds  # noqa: E402
+from scripts.direct import recorder_state  # noqa: E402
+from scripts.lib import conf, unit_runs  # noqa: E402
+from scripts.history.rounds import pass_ledger_round, phase_rounds, refunded_batches  # noqa: E402
 from scripts.usage.agents_log import LENSES as REVIEW_LENSES  # noqa: E402
 
 # What history written before the rename records for a finding a worker caught.
@@ -75,9 +79,7 @@ FORMER_WORKER = "delegate"
 
 SCHEMA_VERSION = 1
 STATE_FILENAME = "findings_state.json"
-PROGRESS_STATE_FILENAME = "progress_history_state.json"
-# The progress recorder's key for the older open phases (progress_history.OPEN_PHASES_KEY).
-OPEN_PHASES_KEY = "open_phases"
+PROGRESS_STATE_FILENAME = recorder_state.STATE_FILENAME
 PHASE_HELP = "the plan phase id this call is for; required when more than one phase is open"
 
 SEVERITIES = ("blocker", "minor", "nit")
@@ -89,125 +91,16 @@ LATER_ROUND_GATING = ("blocker",)
 LEGACY_BOTH_LENS = "both"
 
 STATE_OPEN = "open"
-# Dispatching a repair proves an attempt was launched, never that it landed, so
-# these are two states rather than one. A repair that dies -- killed, crashed,
-# or abandoned mid-edit -- leaves its findings `repair_in_flight`, and both the
-# gate and the closure verdict refuse that state. Collapsing them would let a
-# dead repair present its findings to the next review already labelled fixed,
-# which is a request to confirm work nobody did.
+# Dispatch reserves an attempt before launch. It never proves that the repair landed.
+# These are two states rather than one. A killed, crashed, or abandoned repair
+# leaves its findings `repair_in_flight`. The gate and the closure verdict refuse
+# that state. One shared state would present a dead repair's findings as fixed.
+# The next reviewer would then confirm work that nobody completed.
 STATE_IN_FLIGHT = "repair_in_flight"
 STATE_PENDING = "fixed_pending_review"
 STATE_ACCEPTED = "accepted"
 STATE_ROUTED = "routed"
 KEEP_CATEGORIES = ("regression", "broken", "gate", "ruling")
-
-# Every convergence limit is set in `~/.claude/config/direct.conf` and nowhere
-# else -- there are no compiled defaults, so a missing key or an unusable value
-# stops the run instead of quietly substituting a limit nobody chose. Problems
-# accumulate and are reported together, so one run fixes the whole file rather
-# than one key per attempt. `UNIT_CONFIG` overrides the path so the
-# tests read a fixture rather than the machine's live settings.
-DEFAULT_CONFIG_PATH = Path("~/.claude/config/direct.conf").expanduser()
-
-_CONFIG_PROBLEMS: list[str] = []
-
-
-def _config_path() -> Path:
-    configured = os.environ.get("UNIT_CONFIG") or os.environ.get("PLAN_DELEGATE_CONFIG")
-    return Path(configured) if configured else DEFAULT_CONFIG_PATH
-
-
-def _config_values() -> dict[str, str]:
-    path = _config_path()
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as error:
-        # Stop here: a file nobody can read would otherwise report every key as
-        # unset, burying the one problem that matters.
-        _CONFIG_PROBLEMS.append(f"the file cannot be read ({error.strerror})")
-        _require_usable_config()
-        return {}
-    values: dict[str, str] = {}
-    for line in text.splitlines():
-        statement = line.split("#", 1)[0].strip()
-        key, separator, value = statement.partition("=")
-        if separator:
-            values[key.strip()] = value.strip()
-    return values
-
-
-def _configured_int(values: dict[str, str], key: str, minimum: int = 1) -> int:
-    """Read one integer limit. Records a problem and returns a placeholder when unusable."""
-    raw = values.get(key)
-    if raw is None:
-        _CONFIG_PROBLEMS.append(f"{key} is not set")
-        return minimum
-    try:
-        parsed = int(raw)
-    except ValueError:
-        _CONFIG_PROBLEMS.append(f"{key}={raw} is not a whole number")
-        return minimum
-    if parsed < minimum:
-        _CONFIG_PROBLEMS.append(f"{key}={raw} is below the minimum of {minimum}")
-        return minimum
-    return parsed
-
-
-def _configured_float(values: dict[str, str], key: str) -> float:
-    """Read one rate. Records a problem and returns a placeholder when unusable."""
-    raw = values.get(key)
-    if raw is None:
-        _CONFIG_PROBLEMS.append(f"{key} is not set")
-        return 1.0
-    try:
-        parsed = float(raw)
-    except ValueError:
-        _CONFIG_PROBLEMS.append(f"{key}={raw} is not a number")
-        return 1.0
-    if parsed <= 0:
-        _CONFIG_PROBLEMS.append(f"{key}={raw} is not greater than 0")
-        return 1.0
-    return parsed
-
-
-def _require_usable_config() -> None:
-    """Exit before any command runs when the configuration cannot be trusted."""
-    if not _CONFIG_PROBLEMS:
-        return
-    print(f"direct.conf ({_config_path()}) is not usable:", file=sys.stderr)
-    for problem in _CONFIG_PROBLEMS:
-        print(f"  - {problem}", file=sys.stderr)
-    print("Every convergence limit must be set; there are no defaults.", file=sys.stderr)
-    raise SystemExit(2)
-
-
-_CONFIG = _config_values()
-
-MAX_FIX_ATTEMPTS = _configured_int(_CONFIG, "MAX_FIX_ATTEMPTS")
-MAX_REOPENS = _configured_int(_CONFIG, "MAX_REOPENS")
-STALLED_ROUNDS = _configured_int(_CONFIG, "STALLED_ROUNDS")
-RUNAWAY_ROUNDS = _configured_int(_CONFIG, "RUNAWAY_ROUNDS")
-ROUTING_FROM_ROUND = _configured_int(_CONFIG, "ROUTING_FROM_ROUND")
-ASTRA_AFTER_FAILED_FIXES = _configured_int(_CONFIG, "ASTRA_AFTER_FAILED_FIXES")
-
-# Repairs are dispatched one batch per round, so N confirmed findings should
-# close in about N/2 rounds. A phase that needs materially more than that is
-# bleeding slowly rather than converging -- the stalled-count test never trips
-# on 8 -> 7 -> 6 -> 5, and that pattern is what used to run to the backstop.
-# The floor is what a phase gets regardless of its first-round count.
-REPAIR_ROUNDS_PER_FINDING = _configured_float(_CONFIG, "REPAIR_ROUNDS_PER_FINDING")
-MIN_REPAIR_BUDGET = _configured_int(_CONFIG, "MIN_REPAIR_BUDGET")
-
-# Re-dispatching the same pass kind over and over inside one phase is itself a
-# convergence failure: observed as six consecutive implementation passes and as
-# back-to-back failed fix passes, neither of which the ledger could see.
-MAX_CONSECUTIVE_SAME_KIND_PASSES = _configured_int(_CONFIG, "MAX_CONSECUTIVE_SAME_KIND_PASSES")
-
-# <DualReview/> may preempt one obsolete blind review per phase. A second
-# cancellation means the broad review is never completing.
-MAX_REVIEW_CANCELLATIONS = _configured_int(_CONFIG, "MAX_REVIEW_CANCELLATIONS", minimum=0)
-
-_require_usable_config()
 
 
 def _now_epoch() -> float:
@@ -294,10 +187,8 @@ def _state_path(session_dir: Path) -> Path:
 def _parked_path(session_dir: Path, instance_id: str) -> Path:
     """Where a phase's ledger waits while another open phase is current.
 
-    Phases can be open together, and the current one owns `findings_state.json`
-    (implement.sh reads it there). The ledger it displaces is kept here rather
-    than discarded, so the older phase finds its findings when it is current
-    again.
+    The current phase owns `findings_state.json`, which assign_claude.py reads.
+    Keep the previous ledger here until its phase becomes current again.
     """
     return session_dir / f"findings_state-{instance_id}.json"
 
@@ -313,16 +204,19 @@ def _ledger_instance(path: Path) -> str:
 def _write_state(session_dir: Path, state: dict[str, object]) -> None:
     """Write a phase's ledger where its readers look for it.
 
-    The newest open phase owns `findings_state.json`. An older open phase named
-    with `--phase` writes its parked file instead, so its repair never displaces
-    the newest phase's ledger from the file implement.sh checks.
+    The newest open phase owns `findings_state.json`, which assign_claude.py checks.
+    An older open phase named with `--phase` writes its parked file.
+    A closed phase writes its parked file unless the live file already holds it.
     """
     session_dir.mkdir(parents=True, exist_ok=True)
     live = _state_path(session_dir)
     instance_id = _string(state.get("phase_instance_id"))
     displaced = _ledger_instance(live) if live.exists() else ""
-    newest = _newest_open_instance(session_dir)
-    if live.exists() and displaced != instance_id and instance_id and newest and newest != instance_id:
+    open_instances = _open_instances(session_dir)
+    newest = open_instances[-1] if open_instances else ""
+    # A closed phase never takes the live file from another phase.
+    closed = bool(instance_id) and instance_id not in open_instances and displaced != instance_id
+    if closed or (live.exists() and displaced != instance_id and instance_id and newest and newest != instance_id):
         target = _parked_path(session_dir, instance_id)
     else:
         target = live
@@ -342,64 +236,83 @@ def _write_state(session_dir: Path, state: dict[str, object]) -> None:
 
 
 def _progress_state(session_dir: Path) -> dict[str, object] | None:
-    path = session_dir / PROGRESS_STATE_FILENAME
-    if not path.exists():
-        return None
     try:
-        return _json_object(path.read_text(encoding="utf-8"))
-    except OSError:
+        return recorder_state.read_state(session_dir / PROGRESS_STATE_FILENAME)
+    except (OSError, ValueError):
         return None
 
 
-def _open_phases(progress: dict[str, object]) -> list[dict[str, object]]:
-    """Every open phase, oldest first: the older ones the recorder parks, then the newest."""
-    phases = _object_list(progress.get(OPEN_PHASES_KEY))
-    current = _object_dict(progress.get("phase"))
-    if current is not None and _string(current.get("status")) == "active":
-        phases.append(current)
-    return phases
-
-
-def _newest_open_instance(session_dir: Path) -> str:
+def _open_instances(session_dir: Path) -> list[str]:
     progress = _progress_state(session_dir)
-    phases = _open_phases(progress) if progress is not None else []
-    return _string(phases[-1].get("instance_id")) if phases else ""
+    phases = recorder_state.open_phases(progress) if progress is not None else []
+    return [_string(phase.get("instance_id")) for phase in phases]
 
 
-def _phase_identity(session_dir: Path, phase_id: str = "") -> tuple[str, str]:
-    """The phase this ledger call is for, so two open phases keep separate ledgers.
+def _started_instance(session_dir: Path, phase_id: str) -> str:
+    """Return the newest instance the run started for the named phase."""
+    history_file = _history_file(session_dir)
+    try:
+        lines = history_file.read_text(encoding="utf-8").splitlines() if history_file is not None else []
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        event = _json_object(line)
+        if (event is not None and _string(event.get("event_type")) == "phase_started"
+                and _string(event.get("phase_id")) == phase_id):
+            return _string(event.get("phase_instance_id"))
+    return ""
 
-    A named phase must be open. With none named, the one open phase is meant;
-    with several open the call is refused, since picking one would act on the
-    newest phase's ledger whatever the caller meant.
+
+def _newest_ledger_instance(session_dir: Path, phase_id: str) -> str:
+    """Return the newest ledger instance for the named phase."""
+    ledgers: list[dict[str, object]] = []
+    for path in [_state_path(session_dir), *sorted(session_dir.glob(_parked_path(session_dir, "*").name))]:
+        if path.is_file():
+            ledger = _json_object(path.read_text(encoding="utf-8"))
+            if ledger is not None and _string(ledger.get("phase_id")) == phase_id:
+                ledgers.append(ledger)
+    if not ledgers:
+        return ""
+    newest = max(ledgers, key=lambda ledger: _number(ledger.get("started_at")))
+    return _string(newest.get("phase_instance_id"))
+
+
+def _phase_identity(
+    session_dir: Path, phase_id: str = "", *, closed_phase_ok: bool = False, late_finding: bool = False,
+) -> tuple[str, str]:
+    """Resolve the phase for this ledger command.
+
+    A named phase must be open unless the caller permits a closed phase.
+    A late finding goes to the newest instance the run started, the one review-trial reads.
+    An unnamed command selects the only open phase.
+    Several open phases require an explicit name.
     """
     progress = _progress_state(session_dir)
     if progress is None:
         return "", phase_id
-    phases = _open_phases(progress)
+    phases = recorder_state.open_phases(progress)
     if phase_id:
         for phase in phases:
             if _string(phase.get("id")) == phase_id:
                 return _string(phase.get("instance_id")), phase_id
+        if late_finding or closed_phase_ok:
+            instance_id = (_started_instance(session_dir, phase_id) if late_finding
+                           else _newest_ledger_instance(session_dir, phase_id))
+            if instance_id:
+                return instance_id, phase_id
         open_ids = ", ".join(_string(phase.get("id")) for phase in phases) or "none"
         raise SystemExit(f"Phase {phase_id} is not open (open phases: {open_ids})")
     if len(phases) > 1:
         open_ids = ", ".join(_string(phase.get("id")) for phase in phases)
         raise SystemExit(f"{len(phases)} phases are open ({open_ids}); name one with --phase")
-    phase = phases[0] if phases else _object_dict(progress.get("phase"))
-    if phase is None:
+    if not phases:
         return "", ""
+    phase = phases[0]
     return _string(phase.get("instance_id")), _string(phase.get("id"))
 
 
 def _history_file(session_dir: Path) -> Path | None:
-    path = session_dir / PROGRESS_STATE_FILENAME
-    if not path.exists():
-        return None
-    try:
-        progress = _json_object(path.read_text(encoding="utf-8"))
-    except OSError:
-        return None
+    progress = _progress_state(session_dir)
     if progress is None:
         return None
     value = _string(progress.get("history_file"))
@@ -443,10 +356,40 @@ def _fresh_state(instance_id: str, phase_id: str, now: float) -> dict[str, objec
     }
 
 
-def _read_state(session_dir: Path, now: float, phase: str = "") -> dict[str, object]:
+def _read_state(
+    session_dir: Path, now: float, phase: str = "", *, closed_phase_ok: bool = False, late_finding: bool = False,
+) -> dict[str, object]:
     """Load the phase's ledger: the live file, a parked one, or a fresh one."""
+    instance_id, phase_id = _phase_identity(session_dir, phase, closed_phase_ok=closed_phase_ok,
+                                            late_finding=late_finding)
+    state = _read_saved_ledger(session_dir, instance_id, phase_id, now)
+    if not (closed_phase_ok or late_finding) and not instance_id and _string(state.get("phase_instance_id")):
+        ledger_phase = _string(state.get("phase_id"))
+        raise SystemExit(f"Phase {ledger_phase} is not open (open phases: none)")
+    return state
+
+
+def read_phase_ledger(
+    session_dir: Path, instance_id: str, phase_id: str, now: float,
+) -> dict[str, object]:
+    """Read the selected ledger with the current finding states and lenses."""
+    state = _read_saved_ledger(session_dir, instance_id, phase_id, now)
+    current: dict[str, object] = {}
+    for finding_id, value in _findings(state).items():
+        entry = _object_dict(value)
+        if entry is not None and not _retired_finding(entry):
+            current[finding_id] = {**entry, "lens": _current_lenses(entry)}
+    return {**state, "findings": current}
+
+
+def _read_saved_ledger(
+    session_dir: Path, instance_id: str, phase_id: str, now: float,
+) -> dict[str, object]:
+    """Read the saved ledger without changing the current phase."""
     path = _state_path(session_dir)
-    instance_id, phase_id = _phase_identity(session_dir, phase)
+    parked = _parked_path(session_dir, instance_id)
+    if not path.exists() and instance_id and parked.exists():
+        path = parked
     if not path.exists():
         return _fresh_state(instance_id, phase_id, now)
     try:
@@ -456,7 +399,6 @@ def _read_state(session_dir: Path, now: float, phase: str = "") -> dict[str, obj
     if state is None:
         raise SystemExit(f"Invalid findings state: {path}")
     if instance_id and _string(state.get("phase_instance_id")) != instance_id:
-        parked = _parked_path(session_dir, instance_id)
         if parked.exists():
             try:
                 kept = _json_object(parked.read_text(encoding="utf-8"))
@@ -476,28 +418,37 @@ def _findings(state: dict[str, object]) -> dict[str, object]:
     return findings
 
 
+def _retired_finding(entry: object) -> bool:
+    saved = _object_dict(entry)
+    return saved is not None and saved.get("state") in ("held_for_decision", "decided")
+
+
+def _finding_ids(state: dict[str, object]) -> list[str]:
+    return sorted(key for key, entry in _findings(state).items() if not _retired_finding(entry))
+
+
 def _finding(state: dict[str, object], finding_id: str) -> dict[str, object]:
     entry = _object_dict(_findings(state).get(finding_id))
-    if entry is None:
+    if entry is None or _retired_finding(entry):
         raise SystemExit(f"Unknown finding id: {finding_id}")
     return entry
 
 
 def _rounds(state: dict[str, object]) -> list[dict[str, object]]:
-    """Every round ever dispatched, abandoned ones included.
+    """Every batch ever dispatched, including abandoned batches.
 
-    This is the audit trail and the source of round numbers, which stay
-    monotonic so no two entries in the event stream share one.
+    This is the audit trail and the source of dispatch numbers. The numbers
+    stay monotonic, so no two entries in the event stream share one.
     """
     return _object_list(state.get("rounds"))
 
 
 def _live_rounds(state: dict[str, object]) -> list[dict[str, object]]:
-    """The rounds that actually ran, which are the ones convergence counts.
+    """The batches whose attempts remain charged, which convergence counts.
 
-    An abandoned round consumed no repair: its worker died before finishing, so
-    charging it against the repair budget or reading it as a stalled round would
-    stop a phase for work that never happened.
+    A refunded batch consumed no repair. Its worker died before it made edits.
+    Charging it against the repair budget would stop a phase for work that
+    never happened. Reading it as a stalled round would have the same effect.
     """
     return [entry for entry in _rounds(state) if not entry.get("abandoned")]
 
@@ -512,25 +463,25 @@ def _history_root() -> Path:
 
 
 def _repair_round(state: dict[str, object], session_dir: Path) -> int:
-    """The next repair interval, using the same join as `history.py rounds`."""
+    """The next repair round, counting each started ledger batch once."""
     path = _history_root() / "runs" / f"{session_dir.name}.jsonl"
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
-        return len(_rounds(state)) + 1
+        return 1
     except OSError as error:
         raise SystemExit(f"Unable to read repair history {path}: {error}") from error
     instance = _string(state.get("phase_instance_id"))
     events = [event for line in lines if (event := _json_object(line)) is not None
               and _string(event.get("phase_instance_id")) == instance]
-    return len(phase_rounds(events)) + 1
+    return len({number for repair in phase_rounds(events) for number in repair["ledger_rounds"]}) + 1
 
 
-def _astra_due(entry: dict[str, object], repair_round: int) -> bool:
+def _astra_due(entry: dict[str, object], repair_round: int, settings_read: conf.ConfigRead) -> bool:
     if _string(entry.get("state")) != STATE_OPEN:
         return False
     attempts = _integer(entry.get("fix_attempts"))
-    triggered = repair_round >= ROUTING_FROM_ROUND or attempts >= ASTRA_AFTER_FAILED_FIXES
+    triggered = repair_round >= settings_read.whole("routing_from_round") or attempts >= settings_read.whole("astra_after_failed_fixes")
     return triggered and not any(
         _integer(record.get("fix_attempts"), -1) == attempts
         for record in _object_list(entry.get("astra_reviews"))
@@ -555,11 +506,16 @@ class PhasePass(TypedDict):
     who ran it. `slot` is the worker: a stable worker identity for the length of
     one launcher, not the role that worker is performing, which changes during a
     phase and lives on the coordination board.
+
+    `ledger_round` identifies relaunches of one batch. `repair_refunded` records
+    an explicit refund without a later landing. Both use the history reader's rules.
     """
 
     kind: str
     slot: str
     status: str
+    ledger_round: int
+    repair_refunded: bool
 
 
 def _event_slot(event: dict[str, object]) -> str:
@@ -591,15 +547,10 @@ def _phase_passes(session_dir: Path, instance_id: str) -> list[PhasePass]:
         return []
     opened_at: dict[str, int] = {}
     passes: dict[str, PhasePass] = {}
-    for order, line in enumerate(lines):
-        line = line.strip()
-        if not line:
-            continue
-        event = _json_object(line)
-        if event is None:
-            continue
-        if _string(event.get("phase_instance_id")) != instance_id:
-            continue
+    events = [event for line in lines if (event := _json_object(line)) is not None
+              and _string(event.get("phase_instance_id")) == instance_id]
+    refunded = refunded_batches(events)
+    for order, event in enumerate(events):
         event_type = _string(event.get("event_type"))
         if event_type not in ("pass_started", "pass_finished"):
             continue
@@ -610,36 +561,38 @@ def _phase_passes(session_dir: Path, instance_id: str) -> list[PhasePass]:
         slot = _event_slot(event)
         status = _string(event.get("status")) if event_type == "pass_finished" else ""
         existing = passes.get(pass_id)
+        ledger_round = existing["ledger_round"] if existing and event_type == "pass_finished" else pass_ledger_round(event)
         _ = opened_at.setdefault(pass_id, order)
         passes[pass_id] = PhasePass(
             kind=kind or (existing["kind"] if existing else ""),
             slot=slot or (existing["slot"] if existing else ""),
             status=status,
+            ledger_round=ledger_round,
+            repair_refunded=ledger_round > 0 and ledger_round in refunded,
         )
     return [passes[pass_id] for pass_id in sorted(passes, key=lambda key: opened_at[key])]
 
 
 def _passes_by_slot(passes: list[PhasePass]) -> dict[str, list[PhasePass]]:
-    """The phase's passes split into one sequence per worker, order preserved.
+    """Group the phase's passes by worker and exclude refunded repairs.
 
-    Passes with no worker land in one bucket together, which is every pass the
-    back corpus recorded and every pass of a phase run by a single launcher --
-    the sequence those see is the flat one, exactly as before workers existed.
+    Preserve the recorded order. Passes without a worker share one sequence.
+    This preserves the sequence for legacy records and phases with one launcher.
     """
     by_slot: dict[str, list[PhasePass]] = {}
     for entry in passes:
+        if entry["kind"] == "fix" and entry["repair_refunded"]:
+            continue
         by_slot.setdefault(entry["slot"], []).append(entry)
     return by_slot
 
 
 def _consecutive_same_kind(passes: list[PhasePass]) -> tuple[str, int]:
-    """The longest run of one kind ending at some worker's most recent pass.
+    """Count the longest sequence of one kind ending at a worker's latest pass.
 
-    Counted within a worker, never across workers. A phase team runs its launchers
-    at once, so two impl passes in the event stream are one round with two
-    workers; what this limit guards against is one worker being handed the same
-    kind of work over and over while the phase fails to advance, and only that
-    worker's own sequence shows it.
+    Count each worker separately. Concurrent workers do not extend each other's
+    sequence. Fix relaunches of one ledger batch add only one repair to the count.
+    Other passes retain the existing count, including legacy fix passes.
     """
     longest_kind = ""
     longest_run = 0
@@ -648,9 +601,15 @@ def _consecutive_same_kind(passes: list[PhasePass]) -> tuple[str, int]:
         worker_passes = by_slot[slot]
         kind = worker_passes[-1]["kind"]
         run = 0
+        ledger_rounds: set[int] = set()
         for entry in reversed(worker_passes):
             if entry["kind"] != kind:
                 break
+            # Relaunches of one batch spend one fix round for this advisory.
+            if kind == "fix" and entry["ledger_round"] > 0:
+                if entry["ledger_round"] in ledger_rounds:
+                    continue
+                ledger_rounds.add(entry["ledger_round"])
             run += 1
         if run > longest_run:
             longest_kind, longest_run = kind, run
@@ -671,19 +630,26 @@ def _review_cancellations(passes: list[PhasePass]) -> int:
     return max(per_slot.values(), default=0)
 
 
-def _repair_budget(state: dict[str, object]) -> int:
+def _repair_budget(state: dict[str, object], settings_read: conf.ConfigRead) -> int:
     """How many fix rounds this phase's original finding count justifies."""
-    rounds = _rounds(state)
+    rounds = _live_rounds(state)
     if not rounds:
         return 0
     initial = _integer(rounds[0].get("gating_open_before"), 0)
-    return max(MIN_REPAIR_BUDGET, math.ceil(initial * REPAIR_ROUNDS_PER_FINDING))
+    return max(settings_read.whole("min_repair_budget"), math.ceil(initial * settings_read.number("repair_rounds_per_finding")))
 
 
 def _gating_severities(state: dict[str, object]) -> tuple[str, ...]:
     # Live rounds only: a round that was abandoned before it ran must not spend
     # the first round's wider gate, which is the only one that gates minors.
     return FIRST_ROUND_GATING if not _live_rounds(state) else LATER_ROUND_GATING
+
+
+def _current_lenses(entry: dict[str, object]) -> str:
+    lens = _string(entry.get("lens"))
+    if lens == LEGACY_BOTH_LENS:
+        return lens
+    return ",".join(part for part in lens.split(",") if part in REVIEW_LENSES)
 
 
 def _summarize(entry: dict[str, object]) -> dict[str, object]:
@@ -694,7 +660,7 @@ def _summarize(entry: dict[str, object]) -> dict[str, object]:
         "file": _string(entry.get("file")),
         "title": _string(entry.get("title")),
         "caught_by": _string(entry.get("caught_by")),
-        "lens": _string(entry.get("lens")),
+        "lens": _current_lenses(entry),
         "fix_attempts": _integer(entry.get("fix_attempts")),
         "reopen_count": _integer(entry.get("reopen_count")),
     }
@@ -704,7 +670,7 @@ def _summarize(entry: dict[str, object]) -> dict[str, object]:
     detail = _string(entry.get("detail"))
     if detail:
         summary["detail"] = detail
-    for key in ("route", "astra_reviews"):
+    for key in ("route", "astra_reviews", "decision", "decision_history"):
         if key in entry:
             summary[key] = entry[key]
     return summary
@@ -712,7 +678,7 @@ def _summarize(entry: dict[str, object]) -> dict[str, object]:
 
 def _open_entries(state: dict[str, object], severities: tuple[str, ...]) -> list[dict[str, object]]:
     selected: list[dict[str, object]] = []
-    for finding_id in sorted(_findings(state)):
+    for finding_id in _finding_ids(state):
         entry = _finding(state, finding_id)
         if _string(entry.get("state")) != STATE_OPEN:
             continue
@@ -732,14 +698,14 @@ def _in_flight_ids(state: dict[str, object]) -> list[str]:
 def _ids_in_state(state: dict[str, object], wanted: str) -> list[str]:
     return [
         finding_id
-        for finding_id in sorted(_findings(state))
+        for finding_id in _finding_ids(state)
         if _string(_finding(state, finding_id).get("state")) == wanted
     ]
 
 
 def _open_counts(state: dict[str, object]) -> dict[str, int]:
     counts = {severity: 0 for severity in SEVERITIES}
-    for finding_id in sorted(_findings(state)):
+    for finding_id in _finding_ids(state):
         entry = _finding(state, finding_id)
         if _string(entry.get("state")) == STATE_OPEN:
             severity = _string(entry.get("severity"))
@@ -752,6 +718,7 @@ def _advisory_reason(
     state: dict[str, object],
     gating_open: int,
     passes: list[PhasePass],
+    settings_read: conf.ConfigRead,
 ) -> str:
     """The convergence pattern worth reporting this round, or "" for none.
 
@@ -764,53 +731,56 @@ def _advisory_reason(
     # Reopens are checked first: a finding that was accepted and then invalidated
     # again says more about the repair than its raw dispatch count does, and the
     # two thresholds are reached on the same round in the ordinary flow.
-    for finding_id in sorted(_findings(state)):
+    for finding_id in _finding_ids(state):
         entry = _finding(state, finding_id)
         if _string(entry.get("state")) != STATE_OPEN:
             continue
-        if _integer(entry.get("reopen_count")) >= MAX_REOPENS:
+        if _integer(entry.get("reopen_count")) >= settings_read.whole("max_reopens"):
             return f"{finding_id} reopened {_integer(entry.get('reopen_count'))} times after being accepted"
-    for finding_id in sorted(_findings(state)):
+    for finding_id in _finding_ids(state):
         entry = _finding(state, finding_id)
         if _string(entry.get("state")) != STATE_OPEN:
             continue
-        if _integer(entry.get("fix_attempts")) >= MAX_FIX_ATTEMPTS:
+        if _integer(entry.get("fix_attempts")) >= settings_read.whole("max_fix_attempts"):
             attempts = _integer(entry.get("fix_attempts"))
             return f"{finding_id} failed to close after {attempts} repair attempts"
     kind, run = _consecutive_same_kind(passes)
-    if run >= MAX_CONSECUTIVE_SAME_KIND_PASSES:
+    if run >= settings_read.whole("max_consecutive_same_kind_passes"):
         return f"{run} consecutive {kind} passes ran without the phase advancing"
     cancellations = _review_cancellations(passes)
-    if cancellations > MAX_REVIEW_CANCELLATIONS:
+    if cancellations > settings_read.whole("max_review_cancellations"):
         return f"the blind review was canceled {cancellations} times, so it is never completing"
     # Stall and budget read live rounds: an abandoned round repaired nothing, so
     # counting it would stop the phase for a repair that never ran.
     rounds = _live_rounds(state)
-    if len(rounds) >= STALLED_ROUNDS:
+    if len(rounds) >= settings_read.whole("stalled_rounds"):
         previous = _integer(rounds[-1].get("gating_open_before"), -1)
         earlier = _integer(rounds[-2].get("gating_open_before"), -1)
         if previous >= 0 and earlier >= 0 and gating_open >= previous >= earlier:
             trend = f"({earlier} -> {previous} -> {gating_open})"
-            return f"the gating open count has not decreased for {STALLED_ROUNDS} rounds {trend}"
-    budget = _repair_budget(state)
+            return f"the gating open count has not decreased for {settings_read.whole("stalled_rounds")} rounds {trend}"
+    budget = _repair_budget(state, settings_read)
     if budget and len(rounds) >= budget:
         initial = _integer(rounds[0].get("gating_open_before"), 0)
         return (
             f"{len(rounds)} fix rounds have run for {initial} original findings, "
             f"past the {budget}-round repair budget, with {gating_open} still open"
         )
-    # The backstop counts every dispatch, abandoned ones included: a loop that
-    # keeps launching repairs that keep dying is exactly the runaway it guards.
-    if len(_rounds(state)) >= RUNAWAY_ROUNDS:
-        return f"the runaway backstop of {RUNAWAY_ROUNDS} fix rounds was reached"
+    # Refunded batches spend no repair round, including this advisory threshold.
+    if len(rounds) >= settings_read.whole("runaway_rounds"):
+        return f"the runaway backstop of {settings_read.whole("runaway_rounds")} fix rounds was reached"
     return ""
 
 
 def _open(args: argparse.Namespace) -> None:
     session_dir = _session_dir(args)
     now = _now_epoch()
-    state = _read_state(session_dir, now, _arg_string(args, "phase"))
+    phase = _arg_string(args, "phase")
+    state = _read_state(session_dir, now, phase, late_finding=bool(phase))
     severity = _arg_string(args, "severity")
+    accepted = bool(getattr(args, "accepted", False))
+    if accepted and (not phase or _string(state.get("phase_instance_id")) in _open_instances(session_dir)):
+        raise SystemExit("--accepted records a late finding in a closed phase; an open phase accepts a finding after review")
     ordinal = _integer(state.get("next_ordinal"), 1)
     finding_id = f"F{ordinal:03d}"
     entry: dict[str, object] = {
@@ -822,12 +792,14 @@ def _open(args: argparse.Namespace) -> None:
         "detail": _arg_string(args, "detail"),
         "caught_by": _caught_by(args),
         "lens": _arg_string(args, "lens"),
-        "state": STATE_OPEN,
+        "state": STATE_ACCEPTED if accepted else STATE_OPEN,
         "opened_at": now,
         "opened_round": len(_rounds(state)),
         "fix_attempts": 0,
         "reopen_count": 0,
     }
+    if accepted:
+        entry["accepted_at"] = now
     _findings(state)[finding_id] = entry
     state["next_ordinal"] = ordinal + 1
     _write_state(session_dir, state)
@@ -845,9 +817,27 @@ def _open(args: argparse.Namespace) -> None:
             "title": _arg_string(args, "title"),
             "caught_by": _caught_by(args),
             "lens": _arg_string(args, "lens"),
+            "state": entry["state"],
             "round": len(_rounds(state)),
         },
     )
+    if accepted:
+        # A late fixed finding counts as accepted in the round tally, as a verdict would make it.
+        _append_event(
+            session_dir,
+            state,
+            {
+                "event_type": "finding_verdict",
+                "timestamp": _iso_time(now),
+                "timestamp_epoch": now,
+                "finding_id": finding_id,
+                "verdict": "accepted",
+                "resulting_state": STATE_ACCEPTED,
+                "fix_attempts": 0,
+                "reopen_count": 0,
+                "round": len(_rounds(state)),
+            },
+        )
     print(finding_id)
 
 
@@ -908,7 +898,7 @@ def _verdict(args: argparse.Namespace) -> None:
     print(f"{finding_id} {_string(entry.get('state'))}")
 
 
-def _gate_payload(state: dict[str, object], session_dir: Path) -> dict[str, object]:
+def _gate_payload(state: dict[str, object], session_dir: Path, settings_read: conf.ConfigRead) -> dict[str, object]:
     gating = _gating_severities(state)
     batch = _open_entries(state, gating)
     counts = _open_counts(state)
@@ -920,7 +910,7 @@ def _gate_payload(state: dict[str, object], session_dir: Path) -> dict[str, obje
         "round": len(_rounds(state)) + 1,
         "repair_round": repair_round,
         "astra_review_due": [_string(entry.get("id")) for entry in batch
-                             if _astra_due(entry, repair_round)],
+                             if _astra_due(entry, repair_round, settings_read)],
         "gating_severities": list(gating),
         "open_counts": counts,
         "batch": [_summarize(entry) for entry in batch],
@@ -928,7 +918,7 @@ def _gate_payload(state: dict[str, object], session_dir: Path) -> dict[str, obje
             _summarize(entry)
             for entry in _open_entries(state, tuple(s for s in SEVERITIES if s not in gating))
         ],
-        "repair_budget": _repair_budget(state),
+        "repair_budget": _repair_budget(state, settings_read),
         "passes_run": len(passes),
         "consecutive_same_kind": {"kind": kind, "count": run} if run else None,
         "review_cancellations": _review_cancellations(passes),
@@ -941,11 +931,12 @@ def _gate_payload(state: dict[str, object], session_dir: Path) -> dict[str, obje
     # one finding still gets its fifth; the difference is that the gate says so
     # out loud instead of refusing.
     payload["verdict"] = "dispatch"
-    payload["advisory"] = _advisory_reason(state, gating_open, passes) or None
+    payload["advisory"] = _advisory_reason(state, gating_open, passes, settings_read) or None
     return payload
 
 
 def _gate(args: argparse.Namespace) -> None:
+    settings_read = _command_settings(args)
     session_dir = _session_dir(args)
     now = _now_epoch()
     state = _read_state(session_dir, now, _arg_string(args, "phase"))
@@ -964,7 +955,7 @@ def _gate(args: argparse.Namespace) -> None:
             + ", ".join(pending)
             + " before gating the next round"
         )
-    payload = _gate_payload(state, session_dir)
+    payload = _gate_payload(state, session_dir, settings_read)
     _write_state(session_dir, state)
     _append_event(
         session_dir,
@@ -981,7 +972,7 @@ def _gate(args: argparse.Namespace) -> None:
             "open_counts": payload.get("open_counts"),
         },
     )
-    if _integer(payload.get("repair_round")) >= ROUTING_FROM_ROUND and any(
+    if _integer(payload.get("repair_round")) >= settings_read.whole("routing_from_round") and any(
         _integer(entry.get("fix_attempts")) >= 1
         for entry in _open_entries(state, _gating_severities(state))
     ):
@@ -1014,6 +1005,7 @@ def _required_text(args: argparse.Namespace, name: str) -> str:
 
 
 def _route(args: argparse.Namespace) -> None:
+    settings_read = _command_settings(args)
     session_dir = _session_dir(args)
     now = _now_epoch()
     state = _read_state(session_dir, now, _arg_string(args, "phase"))
@@ -1022,7 +1014,7 @@ def _route(args: argparse.Namespace) -> None:
     if _string(entry.get("state")) != STATE_OPEN:
         raise SystemExit(f"{finding_id} is {entry.get('state')}; only open findings can be routed")
     repair_round = _repair_round(state, session_dir)
-    if _string(entry.get("severity")) in _gating_severities(state) and _astra_due(entry, repair_round):
+    if _string(entry.get("severity")) in _gating_severities(state) and _astra_due(entry, repair_round, settings_read):
         raise SystemExit(f"Astra review due for {finding_id}; record it with findings.py astra before routing")
     records = _object_list(entry.get("astra_reviews"))
     route: dict[str, object] = {
@@ -1098,17 +1090,18 @@ def _close_route(args: argparse.Namespace) -> None:
 
 
 def _dispatch(args: argparse.Namespace) -> None:
+    settings_read = _command_settings(args)
     session_dir = _session_dir(args)
     now = _now_epoch()
     state = _read_state(session_dir, now, _arg_string(args, "phase"))
-    payload = _gate_payload(state, session_dir)
+    payload = _gate_payload(state, session_dir, settings_read)
     verdict = _string(payload.get("verdict"))
     if verdict != "dispatch":
         raise SystemExit(f"gate says {verdict}; there is nothing to dispatch")
     gating = _gating_severities(state)
     expected = {_string(entry.get("id")) for entry in _open_entries(state, gating)}
     covered = {value.strip() for value in _arg_string(args, "covers").split(",") if value.strip()}
-    unknown = sorted(covered - set(_findings(state)))
+    unknown = sorted(covered - set(_finding_ids(state)))
     if unknown:
         raise SystemExit("Unknown finding ids in --covers: " + ", ".join(unknown))
     missing = sorted(expected - covered)
@@ -1130,11 +1123,11 @@ def _dispatch(args: argparse.Namespace) -> None:
         raise SystemExit('--accepted-checks "none:" requires a reason')
     repair_round = _integer(payload.get("repair_round"))
     due = sorted(finding_id for finding_id in covered & expected
-                 if _astra_due(_finding(state, finding_id), repair_round))
+                 if _astra_due(_finding(state, finding_id), repair_round, settings_read))
     if due:
         raise SystemExit("Astra review due for " + ", ".join(due) + "; record it with findings.py astra")
     kept = _kept_evidence(args, covered)
-    if repair_round >= ROUTING_FROM_ROUND:
+    if repair_round >= settings_read.whole("routing_from_round"):
         missing_kept = sorted(covered - set(kept))
         if missing_kept:
             raise SystemExit(
@@ -1146,8 +1139,8 @@ def _dispatch(args: argparse.Namespace) -> None:
     round_number = len(_rounds(state)) + 1
     for finding_id in sorted(covered):
         entry = _finding(state, finding_id)
-        # In flight, not fixed: launching a repair is all that has happened.
-        # `landed` promotes these to review once a worker exits cleanly.
+        # In flight, not fixed: dispatch reserves an attempt before launch.
+        # `landed` promotes these findings to review after the worker exits cleanly.
         entry["state"] = STATE_IN_FLIGHT
         entry["fix_attempts"] = _integer(entry.get("fix_attempts")) + 1
         entry["last_dispatch_round"] = round_number
@@ -1192,108 +1185,105 @@ def _in_flight_round(state: dict[str, object]) -> dict[str, object] | None:
     return None
 
 
-def _landed(args: argparse.Namespace) -> None:
-    """Promote an in-flight round to review after its worker exited cleanly.
-
-    `implement.sh` calls this, not the unit director, for the same reason the
-    launcher owns its own pass records: the launcher is the only party that
-    watches the worker exit. A unit director can be killed, compacted, or simply
-    distracted between the repair finishing and the ledger hearing about it, and
-    every one of those gaps used to resolve as "fixed".
-
-    A session with no round in flight is the ordinary case for an implementation
-    dispatch, so it succeeds quietly rather than failing the launcher.
-    """
-    session_dir = _session_dir(args)
-    now = _now_epoch()
+def _resolve_round(args: argparse.Namespace) -> None:
+    """Resolve the repair round in flight."""
+    session_dir, now = _session_dir(args), _now_epoch()
     state = _read_state(session_dir, now, _arg_string(args, "phase"))
     round_entry = _in_flight_round(state)
+    landed = _arg_string(args, "resolution") == "landed"
     in_flight = _in_flight_ids(state)
     if round_entry is None or not in_flight:
+        if not landed:
+            raise SystemExit("No repair round is in flight, so there is nothing to abandon")
         print("no repair round in flight")
         return
-    for finding_id in in_flight:
-        entry = _finding(state, finding_id)
-        entry["state"] = STATE_PENDING
-        entry["landed_at"] = now
-    round_entry["outcome"] = "landed"
-    round_entry["landed_at"] = now
-    _write_state(session_dir, state)
-    _append_event(
-        session_dir,
-        state,
-        {
-            "event_type": "finding_batch_landed",
-            "timestamp": _iso_time(now),
-            "timestamp_epoch": now,
-            "round": _integer(round_entry.get("round")),
-            "landed": in_flight,
-        },
-    )
-    print(f"round {_integer(round_entry.get('round'))} landed: {', '.join(in_flight)}")
-
-
-def _abandon(args: argparse.Namespace) -> None:
-    """Return an in-flight round's findings to open because its repair died.
-
-    This is what a killed, crashed, or errored repair actually leaves: the
-    findings are open again, unreviewed, and the reason is appended to the event
-    stream. It never edits history, and it never accepts anything.
-
-    Without `--edits-landed` the round is refunded -- the attempt is uncounted
-    and the round stops counting toward the repair budget -- because a worker
-    that died before writing anything consumed no repair. Pass `--edits-landed`
-    when partial edits are in the tree: that work was real, the next reviewer has
-    to read it, and the attempt stands.
-    """
-    session_dir = _session_dir(args)
-    now = _now_epoch()
-    state = _read_state(session_dir, now, _arg_string(args, "phase"))
-    round_entry = _in_flight_round(state)
-    in_flight = _in_flight_ids(state)
-    if round_entry is None or not in_flight:
-        raise SystemExit("No repair round is in flight, so there is nothing to abandon")
     reason = _arg_string(args, "reason").strip()
-    if not reason:
+    if not landed and not reason:
         raise SystemExit("--reason is required: name how the repair ended")
     edits_landed = bool(getattr(args, "edits_landed", False))
     for finding_id in in_flight:
         entry = _finding(state, finding_id)
-        entry["state"] = STATE_OPEN
-        if not edits_landed:
+        entry["state"] = STATE_PENDING if landed else STATE_OPEN
+        if landed:
+            entry["landed_at"] = now
+        elif not edits_landed:
             entry["fix_attempts"] = max(0, _integer(entry.get("fix_attempts")) - 1)
-    round_entry["outcome"] = "abandoned"
-    round_entry["abandoned_at"] = now
-    round_entry["abandoned_reason"] = reason
-    round_entry["edits_landed"] = edits_landed
-    if not edits_landed:
-        round_entry["abandoned"] = True
+    outcome = "landed" if landed else "abandoned"
+    round_entry.update(outcome=outcome, **{f"{outcome}_at": now})
+    details: dict[str, object] = {"landed": in_flight}
+    if not landed:
+        round_entry.update(abandoned_reason=reason, edits_landed=edits_landed)
+        if not edits_landed:
+            round_entry["abandoned"] = True
+        details = {"reopened": in_flight, "reason": reason, "edits_landed": edits_landed}
     _write_state(session_dir, state)
-    _append_event(
-        session_dir,
-        state,
-        {
-            "event_type": "finding_batch_abandoned",
-            "timestamp": _iso_time(now),
-            "timestamp_epoch": now,
-            "round": _integer(round_entry.get("round")),
-            "reopened": in_flight,
-            "reason": reason,
-            "edits_landed": edits_landed,
-        },
-    )
+    _append_event(session_dir, state, {
+        "event_type": f"finding_batch_{outcome}", "timestamp": _iso_time(now), "timestamp_epoch": now,
+        "round": _integer(round_entry.get("round")), **details,
+    })
     refund = "attempt stands" if edits_landed else "attempt refunded"
-    print(
-        f"round {_integer(round_entry.get('round'))} abandoned ({refund}): "
-        + ", ".join(in_flight)
-    )
+    label = "landed" if landed else f"abandoned ({refund})"
+    print(f"round {_integer(round_entry.get('round'))} {label}: {', '.join(in_flight)}")
+
+
+def _record_decision_event(session_dir: Path, state: dict[str, object], entry: dict[str, object]) -> None:
+    """Record the saved decision once, including its withdrawn ruling."""
+    decision = _object_dict(entry.get("decision")) or {}
+    event: dict[str, object] = {
+        "event_type": "finding_decision", "finding_id": entry["id"],
+        "timestamp": _iso_time(_number(decision.get("timestamp_epoch"))), **decision,
+        "phase_instance_id": _string(state.get("phase_instance_id")),
+    }
+    history = _object_list(entry.get("decision_history"))
+    if history:
+        event["withdrew"] = history[-1]
+    history_file = _history_file(session_dir)
+    if history_file is not None and history_file.exists():
+        for line in history_file.read_text(encoding="utf-8").splitlines():
+            recorded = _json_object(line)
+            if recorded is not None and all(recorded.get(key) == value for key, value in event.items()):
+                return
+    _append_event(session_dir, state, event)
+
+
+def _decision(args: argparse.Namespace) -> None:
+    """Record the user's answer and keep the accepted finding's state."""
+    session_dir = _session_dir(args)
+    now = _now_epoch()
+    state = _read_state(session_dir, now, _arg_string(args, "phase"), closed_phase_ok=True)
+    entry = _finding(state, _arg_string(args, "id"))
+    withdrawing = hasattr(args, "withdraw")
+    if entry.get("state") != STATE_ACCEPTED:
+        raise SystemExit("Only an accepted finding can receive an answer")
+    previous = _object_dict(entry.get("decision"))
+    if previous is None and withdrawing:
+        raise SystemExit("--withdraw requires an existing ruling")
+    answer = _arg_string(args, "answer")
+    words = _arg_string(args, "user_words").strip()
+    repeated = (previous is not None and previous.get("answer") == answer
+                and previous.get("user_words") == words)
+    if previous is not None and not withdrawing and not repeated:
+        raise SystemExit("The finding has a ruling. To replace it, use --withdraw.")
+    decision: dict[str, object] = {
+        "answer": answer,
+        "user_words": _required_text(args, "user_words"),
+        "timestamp_epoch": now,
+    }
+    if not repeated:
+        if previous is not None:
+            withdrew = {**previous, "withdrawn_epoch": now, "withdraw_reason": _required_text(args, "withdraw")}
+            entry["decision_history"] = [*_object_list(entry.get("decision_history")), withdrew]
+        entry["decision"] = decision
+        _write_state(session_dir, state)
+    _record_decision_event(session_dir, state, entry)
+    print(f"{entry['id']} decided: {decision['answer']}")
 
 
 def _status(args: argparse.Namespace) -> None:
     session_dir = _session_dir(args)
     now = _now_epoch()
-    state = _read_state(session_dir, now, _arg_string(args, "phase"))
-    findings = [_summarize(_finding(state, key)) for key in sorted(_findings(state))]
+    state = _read_state(session_dir, now, _arg_string(args, "phase"), closed_phase_ok=True)
+    findings = [_summarize(_finding(state, key)) for key in _finding_ids(state)]
     payload: dict[str, object] = {
         "phase_id": _string(state.get("phase_id")),
         "rounds_completed": len(_live_rounds(state)),
@@ -1338,7 +1328,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     opened = subparsers.add_parser("open", help="record a confirmed finding and print its id")
     _ = opened.add_argument("--session-dir", required=True)
-    _ = opened.add_argument("--phase", default="", help=PHASE_HELP)
+    _ = opened.add_argument("--phase", default="", help=PHASE_HELP + "; a closed phase takes a late finding")
     _ = opened.add_argument("--severity", choices=SEVERITIES, required=True)
     _ = opened.add_argument("--title", required=True)
     _ = opened.add_argument("--file", default="")
@@ -1353,7 +1343,19 @@ def _build_parser() -> argparse.ArgumentParser:
     # quality, and `ux` is the UX screenshot reviewer's. Empty for a closure
     # review or the main review alone.
     _ = opened.add_argument("--lens", type=_lens_list, default="")
+    _ = opened.add_argument("--accepted", action="store_true",
+                            help="record a late finding in a closed phase as already fixed")
     opened.set_defaults(handler=_open)
+
+    decision = subparsers.add_parser("decision", help="record the user's answer to an accepted finding")
+    _ = decision.add_argument("--session-dir", required=True)
+    _ = decision.add_argument("--phase", default="", help=PHASE_HELP)
+    _ = decision.add_argument("--id", required=True)
+    _ = decision.add_argument("--answer", choices=("approved", "declined"), required=True)
+    _ = decision.add_argument("--user-words", required=True)
+    _ = decision.add_argument("--withdraw", default=argparse.SUPPRESS,
+                              help="explain why the current ruling no longer stands")
+    decision.set_defaults(handler=_decision)
 
     verdict = subparsers.add_parser("verdict", help="record a closure review's outcome")
     _ = verdict.add_argument("--session-dir", required=True)
@@ -1410,25 +1412,15 @@ def _build_parser() -> argparse.ArgumentParser:
         _ = command.add_argument("--session-dir", required=True)
         _ = command.add_argument("--phase", default="", help=PHASE_HELP)
 
-    landed = subparsers.add_parser(
-        "landed", help="promote an in-flight round to review after a clean worker exit"
-    )
-    _ = landed.add_argument("--session-dir", required=True)
-    _ = landed.add_argument("--phase", default="", help=PHASE_HELP)
-    landed.set_defaults(handler=_landed)
+    for verb in ("landed", "abandon"):
+        resolution = subparsers.add_parser(verb, help="resolve a repair round after its worker exits")
+        _ = resolution.add_argument("--session-dir", required=True)
+        _ = resolution.add_argument("--phase", default="", help=PHASE_HELP)
+        resolution.set_defaults(handler=_resolve_round, resolution=verb, reason="", edits_landed=False)
+        if verb == "abandon":
+            _ = resolution.add_argument("--reason", required=True)
+            _ = resolution.add_argument("--edits-landed", action="store_true", help="keep the repair attempt")
 
-    abandon = subparsers.add_parser(
-        "abandon", help="return an in-flight round to open because its repair died"
-    )
-    _ = abandon.add_argument("--session-dir", required=True)
-    _ = abandon.add_argument("--phase", default="", help=PHASE_HELP)
-    _ = abandon.add_argument("--reason", required=True)
-    _ = abandon.add_argument(
-        "--edits-landed",
-        action="store_true",
-        help="partial edits are in the tree, so the attempt stands rather than being refunded",
-    )
-    abandon.set_defaults(handler=_abandon)
 
     status = subparsers.add_parser("status", help="print the whole ledger")
     _ = status.add_argument("--session-dir", required=True)
@@ -1438,21 +1430,66 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _command_settings(args: argparse.Namespace) -> conf.ConfigRead:
+    """Use the file read that main made for this command."""
+    value = cast(object, getattr(args, "config_read"))
+    if not isinstance(value, conf.ConfigRead):
+        raise TypeError("command configuration must be a ConfigRead")
+    return value
+
+
+def require_configuration(settings_read: conf.ConfigRead) -> None:
+    problems: list[str] = []
+    for key in ("max_fix_attempts", "max_reopens", "stalled_rounds", "runaway_rounds",
+                "routing_from_round", "astra_after_failed_fixes", "min_repair_budget",
+                "max_consecutive_same_kind_passes", "max_review_cancellations", "repair_rounds_per_finding"):
+        try:
+            if key == "repair_rounds_per_finding":
+                _ = settings_read.number(key)
+            else:
+                _ = settings_read.whole(key)
+        except conf.Unusable as error:
+            message = str(error)
+            if "key is missing" in message:
+                message = f"{key} is not set: {message}"
+            elif "expected a whole number" in message or "expected a finite number" in message:
+                raw = conf.effective_line("direct", key)[1]
+                message = f"{key}={raw} is not a whole number: {message}"
+            elif not conf.path("direct").is_file():
+                message = f"cannot be read: {message}"
+            problems.append(message)
+    if problems:
+        raise conf.Unusable("\n".join(problems))
+
+
 def main() -> None:
     args = _build_parser().parse_args()
+    settings_read = conf.read("direct")
+    require_configuration(settings_read)
+    args.config_read = settings_read
     handler_value: object = getattr(args, "handler")  # pyright: ignore[reportAny]
     if not callable(handler_value):
         raise SystemExit("No command handler selected")
     handler = cast(Callable[[argparse.Namespace], None], handler_value)
     session_dir = _session_dir(args)
     session_dir.mkdir(parents=True, exist_ok=True)
-    with (session_dir / ".findings.lock").open("a+", encoding="utf-8") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        try:
-            handler(args)
-        finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    lock_path = session_dir / ".findings.lock"
+    try:
+        if not lock_path.exists():
+            _ = _progress_state(session_dir)
+        with lock_path.open("a+", encoding="utf-8") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                handler(args)
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    except recorder_state.OldRecorderState as error:
+        raise SystemExit(str(error)) from error
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except conf.Unusable as error:
+        print(str(error), file=sys.stderr)
+        raise SystemExit(2) from error

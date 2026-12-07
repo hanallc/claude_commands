@@ -2,26 +2,78 @@
 """Keep a terminal available while its Claude child stops and resumes."""
 
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import json
 import os
-import signal
 import subprocess
 import sys
 import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from types import FrameType
-from typing import TypedDict, cast
+from queue import SimpleQueue
+from threading import Lock, Thread
+from typing import NotRequired, TypedDict, cast
+
+from scripts.production import staff
+from scripts.agents import pane_record
+from scripts.agents.launch_names import LaunchNames
+from scripts.lib.agent_program import resolve_program
+from scripts.lib.models_registry import agent_environment, claude_arguments
+from scripts.lib.resume_message import NO_WORKERS, ResumeWorkers, WorkersHeld, resume_message, worker_mode
+from scripts.whoami.account import NAMED_ACCOUNT_VARIABLES
 
 HOLD_SECONDS = 300
 POLL_SECONDS = 0.5
 
 
+def restored_launch(argv: list[str], environment: dict[str, str]) -> tuple[list[str], dict[str, str]]:
+    """Restore only this pane's resumed conversation; explicit prompts remain unchanged."""
+    if not argv or Path(argv[0]).name != "claude" or environment.get("HERDR_ENV") != "1":
+        return argv, environment
+    parsed = pane_record.parse_claude_arguments(argv)
+    identity = parsed.value(pane_record.RESUME_FLAGS)
+    if not identity:
+        return argv, environment
+    # herdr and worker cost about half of this file's start; only a restored Claude pane uses them.
+    from scripts.herdr import herdr
+    place = herdr.HerdrPlace(environment.get("HERDR_SESSION", "default"),
+                            environment.get("HERDR_PANE_ID", ""))
+    entry = pane_record.matching_launch(place, identity)
+    if entry is None:
+        return argv, environment
+    restored = {**environment, **LaunchNames.read().environment(entry)}
+    restored.update({key: environment[key] for key in NAMED_ACCOUNT_VARIABLES if key in environment})
+    if not parsed.has_prompt and environment.get("RELAUNCH_PROMPT_DELIVERY") != "pane":
+        workers: ResumeWorkers | WorkersHeld = NO_WORKERS
+        pause: staff.Paused | staff.Active = staff.Active()
+        row: staff.StaffRow | None = None
+        try:
+            record = staff.snapshot()
+            row = record.by_current_session(identity)
+            if row is not None:
+                if row.kind in ("unit", "showrunner") and isinstance(row.paused, staff.Paused):
+                    pause = row.paused
+                else:
+                    workers = worker_mode()
+                    if not isinstance(workers, WorkersHeld):
+                        from scripts.production import worker
+                        workers = worker.resume_workers(row.id, record)
+        except (OSError, ValueError) as error:
+            print(f"{identity}: workers anomaly: {error}", file=sys.stderr)
+        why = ("the terminal is restoring your saved conversation" if isinstance(pause, staff.Paused)
+               else "you were stopped and resumed")
+        argv = [*argv, resume_message(why, pause=pause, workers=workers, unit=row)]
+    return argv, restored
+
+
 class RelaunchRequest(TypedDict):
     argv: list[str]
-    cwd: str
+    cwd: NotRequired[str]
     environment: dict[str, str]
     unset: list[str]
     written_at: str
@@ -76,9 +128,11 @@ def _request(value: object) -> RelaunchRequest:
         for key, item in cast(dict[object, object], environment).items()
     ):
         raise ValueError("relaunch request environment must contain strings")
-    for key in ("cwd", "written_at", "note"):
+    for key in ("written_at", "note"):
         if not isinstance(values.get(key), str):
             raise ValueError(f"relaunch request {key} must be a string")
+    if "cwd" in values and not isinstance(values["cwd"], str):
+        raise ValueError("relaunch request cwd must be a string")
     return cast(RelaunchRequest, cast(object, values))
 
 
@@ -90,47 +144,72 @@ def _execute_request(path: Path) -> None:
     for key in request["unset"]:
         _ = environment.pop(key, None)
     environment.update(request["environment"])
-    os.chdir(request["cwd"])
+    if "cwd" in request:
+        from scripts.worktree.worktree_records import resolve_saved_path
+
+        os.chdir(resolve_saved_path(Path(request["cwd"])))
     print(" ".join(request["note"].splitlines()), flush=True)
     script = str(Path(__file__).resolve())
     os.execvpe(sys.executable, [sys.executable, script, "run", "--", *request["argv"]], environment)
 
 
+def child_launch(argv: list[str], environment: dict[str, str]) -> tuple[list[str], dict[str, str]]:
+    """Build the exact child arguments and environment for a supervisor launch."""
+    program = ""
+    if argv and argv[0] in ("claude", "codex"):
+        program = resolve_program("claude" if argv[0] == "claude" else "codex")
+    argv, environment = restored_launch(argv, environment)
+    if program:
+        argv = [program, *argv[1:]]
+    if argv and Path(argv[0]).name == "claude":
+        argv = [argv[0], *claude_arguments(argv[1:], environment)]
+    return argv, environment
+
+
 def run(argv: list[str]) -> int:
     """Run a child on this terminal, then consume a restart or wait under a hold."""
-    if argv and argv[0] in ("claude", "codex"):
-        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-        from scripts.accounts.accounts import resolve_program
+    family = os.environ.get("RELAUNCH_AGENT_TOOL", Path(argv[0]).name if argv else "")
+    argv, environment = child_launch(argv, dict(os.environ))
+    environment = agent_environment({**environment, "RELAUNCH_SUPERVISED": "1"})
+    _ = environment.pop("RELAUNCH_AGENT_TOOL", None)
+    if family in ("claude", "codex"):
+        gate = Path(__file__).resolve().parents[1] / "accounts/accounts.py"
+        argv = [sys.executable, str(gate), "exec-prepared", family, *argv]
+    launch: SimpleQueue[bool] = SimpleQueue()
+    finished = Lock()
+    _ = finished.acquire()
+    result: list[int | BaseException] = []
 
-        argv = [resolve_program("claude" if argv[0] == "claude" else "codex"), *argv[1:]]
-    child: subprocess.Popen[bytes] | None = None
+    def launch_and_wait() -> None:
+        try:
+            if launch.get():
+                child = subprocess.Popen(argv, env=environment, restore_signals=False)
+                result.append(child.wait())
+        except BaseException as error:
+            result.append(error)
+        finally:
+            finished.release()
 
-    def ignore(_number: int, _frame: FrameType | None) -> None:
-        pass
-
-    def forward(number: int, _frame: FrameType | None) -> None:
-        if child is not None:
-            try:
-                child.send_signal(number)
-            except ProcessLookupError:
-                pass
-
-    previous = {number: signal.getsignal(number) for number in (
-        signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP, signal.SIGTERM, signal.SIGHUP,
-    )}
+    # Python raises KeyboardInterrupt in the main thread. The other thread owns the child.
     try:
-        # A caught handler becomes the default on exec; SIG_IGN would also make
-        # the child ignore keyboard signals.
-        for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP):
-            _ = signal.signal(number, ignore)
-        for number in (signal.SIGTERM, signal.SIGHUP):
-            _ = signal.signal(number, forward)
-        child = subprocess.Popen(argv, env={**os.environ, "RELAUNCH_SUPERVISED": "1"})
-        code = child.wait()
-    finally:
-        for number, handler in previous.items():
-            _ = signal.signal(number, handler)
-    code = code if code >= 0 else 128 - code
+        Thread(target=launch_and_wait, daemon=True).start()
+    except BaseException:
+        launch.put(False)
+        raise
+    published = False
+    # SIGINT can interrupt the retry jump, and the worker takes only one token even if publication repeats.
+    while not result:
+        try:
+            if not published:
+                launch.put(True)
+                published = True
+            _ = finished.acquire()
+        except KeyboardInterrupt:
+            continue
+    status, = result
+    if isinstance(status, BaseException):
+        raise status
+    code = status if status >= 0 else 128 - status
     request = request_path(os.getpid())
     hold = hold_path(os.getpid())
     announced = False

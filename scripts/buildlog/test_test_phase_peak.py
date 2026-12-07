@@ -10,19 +10,17 @@ import unittest
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, cast, override
+from typing import cast, override
 from unittest import mock
 
-import launches
-import record
-import store
-import test_record as record_tests
-import test_record_rerun as recovery_tests
 
-if TYPE_CHECKING:
-    from ..lint import test_invoke_scope as scope_tests
-else:
-    from scripts.lint import test_invoke_scope as scope_tests
+from scripts.buildlog import launches
+from scripts.buildlog import record
+from scripts.buildlog import store
+from scripts.buildlog import test_record as record_tests
+from scripts.buildlog import test_record_rerun as recovery_tests
+
+from scripts.lint import test_invoke_scope as scope_tests
 
 
 @dataclass(frozen=True)
@@ -36,7 +34,7 @@ class SampleTimeline:
 class SampledTestPhase:
     source: Path
     timeline: SampleTimeline
-    reservation: Path
+    sampling_context: str
 
 
 class PhaseRecordingStop(Enum):
@@ -50,19 +48,22 @@ def sample_timeline(root: Path, repository: Path, *, marked: bool = True) -> Sam
     proc = root / "proc"
     ticks = root / "ticks"
     ticks.mkdir()
-    for pid, executable in ((101, repository / "tools" / "rustc"),
-                            (201, repository / "target" / "debug" / "deps" / "one-ab12"),
-                            (202, repository / "target" / "debug" / "deps" / "two-cd34"),
-                            (999, repository / "target" / "release" / "deps" / "unrelated-ef56")):
+    for pid, executable, args in (
+        (101, repository / "tools" / "rustc", b"--crate-name\0hana\0"),
+        (201, repository / "target" / "debug" / "deps" / "one-ab12", b"--exact\0one\0"),
+        (202, repository / "target" / "debug" / "deps" / "two-cd34", b"--exact\0two\0"),
+        (999, repository / "target" / "release" / "deps" / "unrelated-ef56", b"--exact\0unrelated\0"),
+    ):
         process = proc / str(pid)
         process.mkdir(parents=True)
         executable.parent.mkdir(parents=True, exist_ok=True)
         executable.touch()
         (process / "exe").symlink_to(executable)
+        _ = (process / "cmdline").write_bytes(os.fsencode(executable) + b"\0" + args)
     for index, anon in enumerate((9000, 500, 1700, 800)):
         tick = ticks / str(index)
         tick.mkdir()
-        _ = (tick / "memory.stat").write_text(f"anon {anon}\nfile 900000\n")
+        _ = (tick / "memory.stat").write_text(f"anon {anon}\nshmem 0\nfile 900000\n")
         pids = "101\n" if not marked or index == 0 else ("201\n" if index == 1 else "201\n202\n")
         _ = (tick / "cgroup.procs").write_text(pids)
     return SampleTimeline(files, proc, ticks)
@@ -75,8 +76,7 @@ advance_tick() {
     cp "$ticks/$tick/memory.stat" "$scope/memory.stat"
     cp "$ticks/$tick/cgroup.procs" "$scope/cgroup.procs"
 }
-sleep() {
-    [[ "$1" == 1 ]] || exit 91
+buildlog_wait_sample_tick() {
     printf '%s:%s\n' "$tick" "$(cat "$maximum")" >> "$ticks/observed"
     tick=$((tick + 1))
     if (( tick == 4 )); then
@@ -96,35 +96,31 @@ class TestPhasePeakTests(unittest.TestCase):
         self.recovery = recovery_tests.RecordRerunTests()
         self.addCleanup(self.recovery.doCleanups)
         self.recovery.setUp()
-        launcher = self.recovery.fixture.base / ".claude" / "scripts" / "lib" / "py"
-        launcher.parent.mkdir(parents=True)
-        launcher.symlink_to(sys.executable)
 
     def timeline(self, *, marked: bool = True, name: str = "admission") -> SampleTimeline:
         root = self.recovery.fixture.root / name
-        root.mkdir(parents=True)
+        root.mkdir(parents=True, exist_ok=True)
         return sample_timeline(root, self.recovery.fixture.repo, marked=marked)
 
-    def reservation(self, timeline: SampleTimeline, *, filtered: bool = True, width: int = 8) -> Path:
-        path = timeline.files.maximum.with_suffix(".reservation")
+    def sampling_context(self, timeline: SampleTimeline, *, filtered: bool = True, width: int = 8) -> str:
         fields: dict[str, object] = {
             "pid": 101, "start_time": "original-process", "need": 987654321,
             "repo": "hana", "step": "nextest", "worktree": str(self.recovery.fixture.repo),
             "sidecar": str(timeline.files.scope_path), "test_threads": width,
             "repo_identity": "original-repository", "test_scope": "filtered" if filtered else "full",
             "package": "hana" if filtered else "", "filters": ["one", "two"] if filtered else [],
-            "call_id": "original-phase-call",
+            "call_id": "original-phase-call", "admitted_at": "2026-10-02T12:00:00Z",
         }
-        _ = path.write_text(json.dumps(fields))
-        return path
+        self.assertFalse(list(timeline.files.maximum.parent.glob("*.reservation")))
+        return json.dumps(fields)
 
     def invoke_environment(self, timeline: SampleTimeline, *, caller: str = "verify") -> dict[str, str]:
         return self.recovery.fixture.environment(
             HOME=str(self.recovery.fixture.base), BUILDLOG_PROC=str(timeline.proc),
             BUILDLOG_SYNC="1", BUILDLOG_OFF="0", LINT_INVOKE_SOURCED="",
             TEST_PHASE_RECORDER=str(Path(record.__file__).resolve()),
-            CODEX_THREAD_ID="original-step-worker", BUILDLOG_CALLER=caller,
-            BUILDLOG_CALL_ID="original-phase-call", USER_ZONE="UTC", TZ="UTC",
+            **self.recovery.runner_sessions, BUILDLOG_CALLER=caller,
+            BUILDLOG_CALL_ID="original-phase-call", USER_ZONE="UTC", TZ="UTC", OSTYPE="linux-gnu",
         )
 
     def sample(self, *, marked: bool = True, filtered: bool = True) -> SampledTestPhase:
@@ -132,7 +128,7 @@ class TestPhasePeakTests(unittest.TestCase):
 
     def sample_scope(self, timeline: SampleTimeline, *, filtered: bool = True,
                      argv: tuple[str, ...] = ("cargo", "nextest", "run", "--test-threads", "8")) -> SampledTestPhase:
-        reservation = self.reservation(timeline, filtered=filtered)
+        reservation = self.sampling_context(timeline, filtered=filtered)
         source = timeline.files.scope.parent / "test-phase.json"
         shell = TIMELINE_SHELL + r'''
 BUILDLOG_RECORD=$TEST_PHASE_RECORDER
@@ -175,17 +171,28 @@ buildlog_sample_anon "$scope_path" "$maximum" "$BASHPID" "$phase_file" "$reserva
         self.assertEqual(fields["call_id"], "original-phase-call")
 
     def remove_admission_sources(self, sampled: SampledTestPhase) -> None:
-        for path in (sampled.reservation, sampled.timeline.files.maximum,
+        for path in (sampled.timeline.files.maximum,
                      sampled.timeline.files.maximum.with_suffix(".wave"), sampled.timeline.files.scope_path):
             path.unlink()
 
     def test_first_scoped_test_opens_the_window_and_parallel_tests_share_its_peak(self) -> None:
-        sampled = self.sample()
-        fields = cast(dict[str, object], json.loads(sampled.source.read_text()))
-        self.assertEqual(fields["test_phase_started_at"], 1001)
-        self.assertEqual(fields["test_phase_peak_bytes"], 1700)
-        self.assert_phase_context(fields)
-        self.assertEqual(sampled.timeline.files.maximum.read_text(), "9000\n")
+        for name, argv, args, start, peak in (
+            ("nextest-list", ("cargo", "nextest", "run"), b"--list\0--format\0terse\0", None, None),
+            ("nextest-test", ("cargo", "nextest", "run"), b"--exact\0one\0", 1001, 1700),
+            ("cargo-test", ("cargo", "test", "--"), b"--test-threads\08\0", 1001, 1700),
+        ):
+            with self.subTest(name=name):
+                timeline = self.timeline(name=name)
+                for pid in (201, 202):
+                    process = timeline.proc / str(pid)
+                    executable = (process / "exe").readlink()
+                    _ = (process / "cmdline").write_bytes(os.fsencode(executable) + b"\0" + args)
+                sampled = self.sample_scope(timeline, argv=(*argv, "--test-threads", "8"))
+                fields = cast(dict[str, object], json.loads(sampled.source.read_text()))
+                self.assertEqual(fields["test_phase_started_at"], start)
+                self.assertEqual(fields["test_phase_peak_bytes"], peak)
+                self.assert_phase_context(fields)
+                self.assertEqual(timeline.files.maximum.read_text(), "9000\n")
 
     def test_build_script_beneath_a_deps_ancestor_does_not_open_the_test_window(self) -> None:
         repository = self.recovery.fixture.repo
@@ -269,7 +276,7 @@ buildlog_sample_anon "$scope_path" "$maximum" "$BASHPID" "$phase_file" "$reserva
 
     def test_reading_phase_context_repeatedly_leaves_the_import_search_path_unchanged(self) -> None:
         timeline = self.timeline()
-        reservation = self.reservation(timeline)
+        reservation = self.sampling_context(timeline)
         original_path = sys.path.copy()
         self.addCleanup(setattr, sys, "path", original_path)
         for attempt in range(2):
@@ -366,7 +373,7 @@ buildlog_sample_anon "$scope_path" "$maximum" "$BASHPID" "$phase_file" "$reserva
     def assert_scoped_record(self, *, caller: str, filtered: bool, terminal: bool) -> None:
         name = f"{caller}-{'filtered' if filtered else 'full'}-{'terminal' if terminal else 'tee'}"
         timeline = self.timeline(name=name)
-        reservation = self.reservation(timeline, filtered=filtered, width=32)
+        reservation = self.sampling_context(timeline, filtered=filtered, width=32)
         peak = timeline.files.scope.parent / "record.peak"
         completion = timeline.files.scope.parent / "sample-completed"
         os.mkfifo(completion)
@@ -377,7 +384,7 @@ BUILDLOG_RECORD=$TEST_PHASE_RECORDER
 scope_path=$1 scope=$2 maximum=$3 ticks=$4 reservation=$5 peak=$6 completion_pipe=$7
 shift 7
 exec 7<>"$completion_pipe"
-LINT_NEXTEST_SHARE="${reservation%/*}/share"
+LINT_NEXTEST_POOL="$ticks/pool"
 build_hold_wait_local() { :; }
 build_hold_check_local() { return 0; }
 buildlog_now() { BUILDLOG_NOW=1790942400; }
@@ -387,28 +394,45 @@ buildlog_begin() {
     printf '%s\n' "$scope" > "$peak.cgroup"
 }
 buildlog_wait_for_memory() {
-    BUILDLOG_MEM_RESERVATION=$reservation BUILDLOG_MEM_WAIT_S=17 BUILDLOG_MEM_OUTCOME=Granted
+    BUILDLOG_MEM_RESERVATION=fixture-grant BUILDLOG_MEM_WAIT_S=17 BUILDLOG_MEM_OUTCOME=Granted
+    BUILDLOG_MEM_MAX_PATH=$maximum BUILDLOG_MEM_WAVE_PATH="${maximum%.max}.wave"
+    BUILDLOG_MEM_SAMPLING_CONTEXT=$reservation
 }
 buildlog_memory_python() {
-    if [[ "${2:-}" == claim ]]; then
-        printf '8\n'
+    if [[ "${2:-}" == release ]]; then
+        rm -f "$maximum" "${maximum%.max}.wave"
     else
-        if [[ "${2:-}" == test-phase-context ]]; then printf 'context\n' >> "$ticks/context-calls"; fi
-        "$HOME/.claude/scripts/lib/py" "$@"
+        if [[ "${2:-}" == test-phase-context ]]; then
+            printf 'context %s\n' "${8:-}" >> "$ticks/context-calls"
+            # The sampler starts before the holder; hold its first tick until the width is known.
+            local attempt
+            for attempt in {1..200}; do [[ -s "$LINT_NEXTEST_WIDTH_FILE" ]] && break; command sleep 0.05; done
+        fi
+        "$BUILD_HELPER_ROOT/lib/py" "$@"
     fi
 }
 buildlog_exec() {
+    # Act as nextest_tokens.py: the pool has 8 tokens free for a run 32 wide.
+    local width_file=""
+    [[ "$1" != cargo ]] || return 94
+    while [[ "$1" != -- ]]; do
+        [[ "$1" != --width-file ]] || width_file=$2
+        shift
+    done
+    shift
+    printf '8\n' > "$width_file"
+    set -- "${@:1:4}" 8 "${@:6}"
     printf '%s\n' "$@" > "$ticks/executed-argv"
     local completed
     read -r -t 10 completed <&7 || return 92
     [[ "$completed" == done ]] || return 93
-    cp "$reservation" "$ticks/released-reservation.json"
+    "$BUILD_HELPER_ROOT/lib/py" "$TEST_PHASE_RECORDER" test-phase-context "$BUILDLOG_MEM_SAMPLING_CONTEXT" "$@" > "$ticks/released-reservation.json"
     printf 'fake nextest completed\n'
 }
 sweep_after_step() { :; }
 advance_tick
 run_once "$@"
-test ! -e "$reservation"
+test -z "${BUILDLOG_MEM_RESERVATION:-}"
 test ! -e "$maximum"
 test ! -e "${maximum%.max}.wave"
 '''
@@ -438,16 +462,17 @@ test ! -e "${maximum%.max}.wave"
         self.assertEqual((timeline.ticks / "executed-argv").read_text().splitlines(), expected_argv)
         released = cast(dict[str, object], json.loads((timeline.ticks / "released-reservation.json").read_text()))
         self.assertEqual(released["test_threads"], 8)
-        self.assertEqual((timeline.ticks / "context-calls").read_text().splitlines(), ["context"])
+        # The first context has the step's width; the context at the test phase start has the tokens' width.
+        self.assertEqual((timeline.ticks / "context-calls").read_text().splitlines(), ["context 32", "context 8"])
         self.assertEqual((timeline.ticks / "observed").read_text().splitlines(),
                          ["0:9000", "1:9000", "2:9000", "3:9000"])
-        self.assertFalse(reservation.exists())
+        self.assertFalse(list(timeline.files.maximum.parent.glob("*.reservation")))
         self.assertFalse(timeline.files.maximum.exists())
         self.assertFalse(timeline.files.maximum.with_suffix(".wave").exists())
         self.assertFalse(peak.exists())
         self.assertFalse(Path(str(peak) + ".test-phase.json").exists())
 
-    def test_terminal_and_tee_steps_keep_the_actual_shared_width_after_admission_release(self) -> None:
+    def test_terminal_and_tee_steps_keep_the_token_width_after_admission_release(self) -> None:
         for caller in ("verify", "cargo-port", "validate_ci"):
             for filtered in (False, True):
                 for terminal in (False, True):

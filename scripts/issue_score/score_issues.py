@@ -1,6 +1,10 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
 """Score open issues; keep payloads and decisions in local JSONL run files."""
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import argparse
 from collections.abc import Mapping, Sequence
@@ -21,20 +25,47 @@ from tempfile import NamedTemporaryFile
 from typing import cast
 from uuid import uuid4
 
-# Support the documented direct script invocation and package imports in tests.
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.issue_score import client, decide, questions, vault
+from scripts.lib.conf import UseConfiguredValue
 from scripts.issue_score import experiment as wording
 from scripts.issue_score.blind import blind, blind_score
 from scripts.issue_score.evaluate import Split, compare, in_split, load_run
 from scripts.issue_score.records import (AgentProposal, AgentProposals, AwaitingAgentProposals, FailedIssue,
                                         ReadyForBandRouting, Reassessment, RequestPayload, ReviewRow,
-                                        ScoredIssue, ScoreRun, STATE_DIR)
+                                        ScoredIssue, ScoreRun, state_dir as configured_state_dir)
 from scripts.prioritize import renumber
+from scripts.lib import conf
 
-WORKERS = 8
+
+def workers(scoring_config: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> int:
+    scoring_config = conf.read("issue_score") if isinstance(scoring_config, UseConfiguredValue) else scoring_config
+    return scoring_config.whole("workers")
+
+
+@dataclass(frozen=True)
+class ScoringStorage:
+    state_dir: Path
+    ledger_path: Path
+
+
+def _scoring_storage(selection: Path | UseConfiguredValue, issues_dir: Path, *, scoring_config: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> ScoringStorage:
+    """Keep explicit directories isolated and reject all writes inside the vault."""
+    scoring_config = conf.read("issue_score") if isinstance(scoring_config, UseConfiguredValue) else scoring_config
+    if isinstance(selection, UseConfiguredValue):
+        state_dir = configured_state_dir(scoring_config=scoring_config)
+        ledger_path = client.spend_ledger(scoring_config=scoring_config)
+    else:
+        state_dir = selection
+        ledger_path = selection / "spend.jsonl"
+    storage = ScoringStorage(state_dir.expanduser().resolve(), ledger_path.expanduser().resolve())
+    forbidden = (vault.vault_root(scoring_config=scoring_config).resolve(), issues_dir.resolve())
+    if any(storage.state_dir.is_relative_to(root) for root in forbidden):
+        raise ValueError("Result files must be outside the issue vault")
+    if any(storage.ledger_path.is_relative_to(root) for root in forbidden):
+        raise ValueError("Spend ledger must be outside the issue vault")
+    return storage
+
 
 @dataclass(frozen=True)
 class GoalCandidate:
@@ -66,7 +97,7 @@ class CommandArguments(argparse.Namespace):
     repeat: str = ""
     baseline: str = ""
     variants: str = ""
-    count: int = 20
+    count: int | UseConfiguredValue = UseConfiguredValue.CURRENT
     seed: int = 0
     sheet: str = ""
     project: str = ""
@@ -74,17 +105,22 @@ class CommandArguments(argparse.Namespace):
     body_file: str = ""
 
 
-def content_hash(issue: vault.Issue, areas: Sequence[str], definitions: Mapping[str, str]) -> str:
+def content_hash(issue: vault.Issue, areas: Sequence[str], definitions: Mapping[str, str], *,
+                 request_state: questions.IssueState | UseConfiguredValue = UseConfiguredValue.CURRENT, scoring_config: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> str:
     """Hash content plus area context, excluding all current field labels."""
+    scoring_config = conf.read("issue_score") if isinstance(scoring_config, UseConfiguredValue) else scoring_config
+    request_state = vault.build_state(issue, scoring_config=scoring_config) if isinstance(request_state, UseConfiguredValue) else request_state
     text = json.dumps({"title": issue.title, "project": issue.project,
-                       "body": issue.body, "areas": areas,
+                       "body": issue.body, "request_state": request_state, "areas": areas,
                        "style_inputs": asdict(issue.style_inputs),
                        "area_definitions": {area: definitions[area] for area in areas if area in definitions}},
                       sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def load_cache(state_dir: Path, model: str = questions.MODEL) -> dict[tuple[str, str], ScoredIssue]:
+def load_cache(state_dir: Path, model: str | UseConfiguredValue = UseConfiguredValue.CURRENT, *, scoring_config: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> dict[tuple[str, str], ScoredIssue]:
+    scoring_config = conf.read("issue_score") if isinstance(scoring_config, UseConfiguredValue) else scoring_config
+    model = questions.model(scoring_config=scoring_config) if isinstance(model, UseConfiguredValue) else model
     cache: dict[tuple[str, str], ScoredIssue] = {}
     for path in sorted((state_dir / "runs").glob("*.jsonl")):
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -112,15 +148,18 @@ def _decided_fields(main: client.Response, area: client.Response) -> dict[str, o
     return {name: asdict(decision) for name, decision in decisions.items()}
 
 
-def _score_issue(issue: vault.Issue, areas: list[str], model: str, state_dir: Path,
-                 budget_exhausted: Event, definitions: Mapping[str, str]) -> ScoredIssue:
-    return _issue_judgments(issue, areas, model, state_dir, budget_exhausted, {}, "", definitions)["production"]
+def _score_issue(issue: vault.Issue, areas: list[str], model: str, ledger_path: Path,
+                 budget_exhausted: Event, definitions: Mapping[str, str], *, scoring_config: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> ScoredIssue:
+    scoring_config = conf.read("issue_score") if isinstance(scoring_config, UseConfiguredValue) else scoring_config
+    return _issue_judgments(issue, areas, model, ledger_path, budget_exhausted, {}, "", definitions, scoring_config=scoring_config)["production"]
 
 
-def _issue_judgments(issue: vault.Issue, areas: list[str], model: str, state_dir: Path,
+def _issue_judgments(issue: vault.Issue, areas: list[str], model: str, ledger_path: Path,
                      budget_exhausted: Event, variants: wording.VariantSets, experiment_id: str,
-                     definitions: Mapping[str, str]) -> dict[str, ScoredIssue]:
-    state = vault.build_state(issue)
+                     definitions: Mapping[str, str], *, scoring_config: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> dict[str, ScoredIssue]:
+    scoring_config = conf.read("issue_score") if isinstance(scoring_config, UseConfiguredValue) else scoring_config
+    state = vault.build_state(issue, scoring_config=scoring_config)
+    digest = content_hash(issue, areas, definitions, request_state=state, scoring_config=scoring_config)
     area_state: questions.AreaState = {"issue": state["issue"], "areas": list(areas)}
     main_payload: RequestPayload = {"model": model, "state": state, "questions": wording.build_questions(questions.main_questions(), variants)}
     area_payload: RequestPayload = {"model": model, "state": area_state, "questions": wording.build_questions(questions.area_questions(areas, definitions), variants)}
@@ -130,7 +169,7 @@ def _issue_judgments(issue: vault.Issue, areas: list[str], model: str, state_dir
             raise client.BudgetExceeded("TypeSafe run stopped because its budget was exhausted")
         try:
             return client.system_one(payload["state"], payload["questions"], model,
-                                     ledger_path=state_dir / "spend.jsonl")
+                                     ledger_path=ledger_path, scoring_config=scoring_config)
         except client.BudgetExceeded:
             budget_exhausted.set()
             raise
@@ -144,7 +183,7 @@ def _issue_judgments(issue: vault.Issue, areas: list[str], model: str, state_dir
         selected_main = wording.project_response(main, variant, variants)
         selected_area = wording.project_response(area, variant, variants)
         record: ScoredIssue = {
-            "issue_path": str(issue.path), "content_hash": content_hash(issue, areas, definitions),
+            "issue_path": str(issue.path), "content_hash": digest,
             "question_set_version": questions.QUESTION_SET_VERSION, "model": main["model"],
             "payloads": {"main": main_payload, "area": area_payload},
             "answers": {"main": selected_main, "area": selected_area},
@@ -162,18 +201,21 @@ def _issue_judgments(issue: vault.Issue, areas: list[str], model: str, state_dir
 
 
 def experiment(variants: wording.VariantSets, only: str = "*", limit: int = 0, *,
-               issues_dir: Path = vault.ISSUES_DIR, state_dir: Path = STATE_DIR,
-               model: str = questions.MODEL,
-               area_definitions_path: Path = vault.AREA_DEFINITIONS_PATH) -> dict[str, ScoreRun]:
+               issues_dir: Path | UseConfiguredValue = UseConfiguredValue.CURRENT, state_dir: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
+               model: str | UseConfiguredValue = UseConfiguredValue.CURRENT,
+               area_definitions_path: Path | UseConfiguredValue = UseConfiguredValue.CURRENT, scoring_config: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> dict[str, ScoreRun]:
     """Ask production and variants together, freshly, on tuning issues only."""
+    scoring_config = conf.read("issue_score") if isinstance(scoring_config, UseConfiguredValue) else scoring_config
+    issues_dir = vault.issue_directory(scoring_config=scoring_config) if isinstance(issues_dir, UseConfiguredValue) else issues_dir
+    storage = _scoring_storage(state_dir, issues_dir, scoring_config=scoring_config)
+    state_dir, ledger_path = storage.state_dir, storage.ledger_path
+    model = questions.model(scoring_config=scoring_config) if isinstance(model, UseConfiguredValue) else model
+    area_definitions_path = vault.area_definitions_path(scoring_config=scoring_config) if isinstance(area_definitions_path, UseConfiguredValue) else area_definitions_path
     if limit < 0 or not variants:
         raise ValueError("Experiments require variants and a nonnegative limit")
-    state_dir = state_dir.expanduser().resolve()
-    if state_dir.is_relative_to(vault.VAULT_ROOT.resolve()) or state_dir.is_relative_to(issues_dir.resolve()):
-        raise ValueError("Result files must be outside the issue vault")
-    issues = vault.load_open_issues(issues_dir)
+    issues = vault.load_open_issues(issues_dir, scoring_config=scoring_config)
     areas = vault.area_vocabulary(issues)
-    definitions = vault.load_area_definitions(area_definitions_path)
+    definitions = vault.load_area_definitions(area_definitions_path, scoring_config=scoring_config)
     known = questions.main_questions() | questions.area_questions(areas, definitions)
     if any(name not in known for replacements in variants.values() for name in replacements):
         raise ValueError("Variant references an unknown production question")
@@ -193,12 +235,13 @@ def experiment(variants: wording.VariantSets, only: str = "*", limit: int = 0, *
     # Open all run files before requests so even an empty experiment has artifacts.
     with ExitStack() as stack:
         outputs = {variant: stack.enter_context(path.open("x", encoding="utf-8")) for variant, path in paths.items()}
-        with ThreadPoolExecutor(max_workers=WORKERS) as executor:
-            for start in range(0, len(selected), WORKERS):
+        batch_size = workers(scoring_config=scoring_config)
+        with ThreadPoolExecutor(max_workers=batch_size) as executor:
+            for start in range(0, len(selected), batch_size):
                 if budget_exhausted.is_set():
                     break
-                pending = {executor.submit(_issue_judgments, issue, areas, model, state_dir,
-                                           budget_exhausted, variants, identifier, definitions): issue for issue in selected[start:start + WORKERS]}
+                pending = {executor.submit(_issue_judgments, issue, areas, model, ledger_path,
+                                           budget_exhausted, variants, identifier, definitions, scoring_config=scoring_config): issue for issue in selected[start:start + batch_size]}
                 for future in as_completed(pending):
                     try:
                         results = future.result()
@@ -214,24 +257,28 @@ def experiment(variants: wording.VariantSets, only: str = "*", limit: int = 0, *
     return {variant: ScoreRun(path, failures[variant]) for variant, path in paths.items()}
 
 
-def score(only: str = "*", limit: int = 0, *, issues_dir: Path = vault.ISSUES_DIR,
-          state_dir: Path = STATE_DIR, model: str = questions.MODEL,
+def score(only: str = "*", limit: int = 0, *, issues_dir: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
+          state_dir: Path | UseConfiguredValue = UseConfiguredValue.CURRENT, model: str | UseConfiguredValue = UseConfiguredValue.CURRENT,
           split: Split = "all", fresh: bool = False,
-          area_definitions_path: Path = vault.AREA_DEFINITIONS_PATH,
-          rules_dirs: tuple[Path, ...] = vault.STYLE_RULES_DIRS) -> ScoreRun:
+          area_definitions_path: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
+          rules_dirs: tuple[Path, ...] | UseConfiguredValue = UseConfiguredValue.CURRENT, scoring_config: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> ScoreRun:
+    scoring_config = conf.read("issue_score") if isinstance(scoring_config, UseConfiguredValue) else scoring_config
+    issues_dir = vault.issue_directory(scoring_config=scoring_config) if isinstance(issues_dir, UseConfiguredValue) else issues_dir
+    storage = _scoring_storage(state_dir, issues_dir, scoring_config=scoring_config)
+    state_dir, ledger_path = storage.state_dir, storage.ledger_path
+    model = questions.model(scoring_config=scoring_config) if isinstance(model, UseConfiguredValue) else model
+    area_definitions_path = vault.area_definitions_path(scoring_config=scoring_config) if isinstance(area_definitions_path, UseConfiguredValue) else area_definitions_path
+    rules_dirs = vault.style_rules_dirs(scoring_config=scoring_config) if isinstance(rules_dirs, UseConfiguredValue) else rules_dirs
     if limit < 0:
         raise ValueError("--limit must be nonnegative")
-    state_dir = state_dir.expanduser().resolve()
-    if state_dir.is_relative_to(vault.VAULT_ROOT.resolve()) or state_dir.is_relative_to(issues_dir.resolve()):
-        raise ValueError("Result files must be outside the issue vault")
-    issues = vault.load_scoring_issues(issues_dir, rules_dirs=rules_dirs)
-    areas = vault.area_vocabulary(vault.load_open_issues(issues_dir))
-    definitions = vault.load_area_definitions(area_definitions_path)
+    issues = vault.load_scoring_issues(issues_dir, rules_dirs=rules_dirs, scoring_config=scoring_config)
+    areas = vault.area_vocabulary(vault.load_open_issues(issues_dir, scoring_config=scoring_config))
+    definitions = vault.load_area_definitions(area_definitions_path, scoring_config=scoring_config)
     selected = [issue for issue in issues if in_split(issue.path, split) and (fnmatch.fnmatch(issue.path.name, only)
                 or fnmatch.fnmatch(issue.path.stem, only) or fnmatch.fnmatch(str(issue.path), only))]
     if limit:
         selected = selected[:limit]
-    cache = {} if fresh else load_cache(state_dir, model)
+    cache = {} if fresh else load_cache(state_dir, model, scoring_config=scoring_config)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ") + "-" + uuid4().hex[:8]
     runs = state_dir / "runs"
     runs.mkdir(parents=True, exist_ok=True)
@@ -240,20 +287,21 @@ def score(only: str = "*", limit: int = 0, *, issues_dir: Path = vault.ISSUES_DI
     failure_count = 0
 
     def result(issue: vault.Issue) -> ScoredIssue:
-        key = (str(issue.path), content_hash(issue, areas, definitions))
+        key = (str(issue.path), content_hash(issue, areas, definitions, scoring_config=scoring_config))
         if key in cache:
             record = cache[key].copy()
             record["decided_fields"] = _decided_fields(record["answers"]["main"], record["answers"]["area"])
             return record
-        return _score_issue(issue, areas, model, state_dir, budget_exhausted, definitions)
+        return _score_issue(issue, areas, model, ledger_path, budget_exhausted, definitions, scoring_config=scoring_config)
 
     with result_path.open("x", encoding="utf-8") as output:
-        with ThreadPoolExecutor(max_workers=WORKERS) as executor:
+        batch_size = workers(scoring_config=scoring_config)
+        with ThreadPoolExecutor(max_workers=batch_size) as executor:
             # Submit bounded batches rather than queuing the entire vault.
-            for start in range(0, len(selected), WORKERS):
+            for start in range(0, len(selected), batch_size):
                 if budget_exhausted.is_set():
                     break
-                pending = {executor.submit(result, issue): issue for issue in selected[start:start + WORKERS]}
+                pending = {executor.submit(result, issue): issue for issue in selected[start:start + batch_size]}
                 for future in as_completed(pending):
                     record: ScoredIssue | FailedIssue
                     try:
@@ -353,22 +401,26 @@ def _proposal_lines(main: Mapping[str, client.Answer], decisions: Mapping[str, d
     return ranking + ("\nAlternatives: " + " · ".join(alternatives) if alternatives else "")
 
 
-def propose(project: str, title: str, body: str = "", *, issues_dir: Path = vault.ISSUES_DIR,
-            state_dir: Path = STATE_DIR, model: str = questions.MODEL,
-            area_definitions_path: Path = vault.AREA_DEFINITIONS_PATH,
-            project_bases_dir: Path = vault.PROJECT_BASES_DIR) -> str:
+def propose(project: str, title: str, body: str = "", *, issues_dir: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
+            state_dir: Path | UseConfiguredValue = UseConfiguredValue.CURRENT, model: str | UseConfiguredValue = UseConfiguredValue.CURRENT,
+            area_definitions_path: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
+            project_bases_dir: Path | UseConfiguredValue = UseConfiguredValue.CURRENT, scoring_config: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> str:
     """Render a single-valued ranking and separate unsure alternatives without writing them."""
-    project_names = vault.load_project_names(project_bases_dir)
+    scoring_config = conf.read("issue_score") if isinstance(scoring_config, UseConfiguredValue) else scoring_config
+    issues_dir = vault.issue_directory(scoring_config=scoring_config) if isinstance(issues_dir, UseConfiguredValue) else issues_dir
+    storage = _scoring_storage(state_dir, issues_dir, scoring_config=scoring_config)
+    ledger_path = storage.ledger_path
+    model = questions.model(scoring_config=scoring_config) if isinstance(model, UseConfiguredValue) else model
+    area_definitions_path = vault.area_definitions_path(scoring_config=scoring_config) if isinstance(area_definitions_path, UseConfiguredValue) else area_definitions_path
+    project_bases_dir = vault.project_bases_dir(scoring_config=scoring_config) if isinstance(project_bases_dir, UseConfiguredValue) else project_bases_dir
+    project_names = vault.load_project_names(project_bases_dir, scoring_config=scoring_config)
     if project not in project_names:
         raise ValueError(f"Unknown project shorthand: {project}")
     issue = vault.Issue(Path("__new_issue__.md"), title, project_names[project], body, {})
-    _ = vault.build_state(issue)
-    state_dir = state_dir.expanduser().resolve()
-    if state_dir.is_relative_to(vault.VAULT_ROOT.resolve()) or state_dir.is_relative_to(issues_dir.resolve()):
-        raise ValueError("Result files must be outside the issue vault")
-    areas = vault.area_vocabulary(vault.load_open_issues(issues_dir))
-    definitions = vault.load_area_definitions(area_definitions_path)
-    record = _score_issue(issue, areas, model, state_dir, Event(), definitions)
+    _ = vault.build_state(issue, scoring_config=scoring_config)
+    areas = vault.area_vocabulary(vault.load_open_issues(issues_dir, scoring_config=scoring_config))
+    definitions = vault.load_area_definitions(area_definitions_path, scoring_config=scoring_config)
+    record = _score_issue(issue, areas, model, ledger_path, Event(), definitions, scoring_config=scoring_config)
     main = record["answers"]["main"]["answers"]
     decisions = decide.decide_answers(main, record["answers"]["area"]["answers"])
     return _proposal_lines(main, decisions)
@@ -465,16 +517,22 @@ def _provisional_score(values: Mapping[str, str], goals_path: Path, goals: dict[
     return float(renumber.calculate_score(goals[goal_label], {field: values[field].count("⭐") for field in vault.RATING_FIELDS}))
 
 
-def reassess(run_id: str, *, issues_dir: Path = vault.ISSUES_DIR, state_dir: Path = STATE_DIR,
-             area_definitions_path: Path = vault.AREA_DEFINITIONS_PATH,
-             rules_dirs: tuple[Path, ...] = vault.STYLE_RULES_DIRS,
-             goals_path: Path = vault.VAULT_ROOT / "prioritization goals.md") -> Path:
+def reassess(run_id: str, *, issues_dir: Path | UseConfiguredValue = UseConfiguredValue.CURRENT, state_dir: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
+             area_definitions_path: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
+             rules_dirs: tuple[Path, ...] | UseConfiguredValue = UseConfiguredValue.CURRENT,
+             goals_path: Path | UseConfiguredValue = UseConfiguredValue.CURRENT, scoring_config: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> Path:
     """Rebuild saved judgments under today's policy; write review artifacts only."""
+    scoring_config = conf.read("issue_score") if isinstance(scoring_config, UseConfiguredValue) else scoring_config
+    issues_dir = vault.issue_directory(scoring_config=scoring_config) if isinstance(issues_dir, UseConfiguredValue) else issues_dir
+    state_dir = configured_state_dir(scoring_config=scoring_config) if isinstance(state_dir, UseConfiguredValue) else state_dir
+    area_definitions_path = vault.area_definitions_path(scoring_config=scoring_config) if isinstance(area_definitions_path, UseConfiguredValue) else area_definitions_path
+    rules_dirs = vault.style_rules_dirs(scoring_config=scoring_config) if isinstance(rules_dirs, UseConfiguredValue) else rules_dirs
+    goals_path = vault.vault_root(scoring_config=scoring_config) / "prioritization goals.md" if isinstance(goals_path, UseConfiguredValue) else goals_path
     name = run_id.removesuffix(".jsonl")
     if not name or Path(name).name != name or name in (".", ".."):
         raise ValueError("run-id must be a run filename without a directory")
     state_dir = state_dir.expanduser().resolve()
-    if state_dir.is_relative_to(vault.VAULT_ROOT.resolve()) or state_dir.is_relative_to(issues_dir.resolve()):
+    if state_dir.is_relative_to(vault.vault_root(scoring_config=scoring_config).resolve()) or state_dir.is_relative_to(issues_dir.resolve()):
         raise ValueError("Review files must be outside the issue vault")
     reports = state_dir / "reports"
     agent_path = reports / (name + "-agent-proposals.json")
@@ -482,7 +540,7 @@ def reassess(run_id: str, *, issues_dir: Path = vault.ISSUES_DIR, state_dir: Pat
     agent_form: AgentProposals = {"run_id": name, "issues": []}
     goals: dict[str, renumber.Goal] = {}
     run = load_run(state_dir / "runs" / (name + ".jsonl"), allow_partial_last_line=True)
-    issues = vault.load_scoring_issues(issues_dir, rules_dirs=rules_dirs)
+    issues = vault.load_scoring_issues(issues_dir, rules_dirs=rules_dirs, scoring_config=scoring_config)
     by_path = {str(issue.path): issue for issue in issues}
     # Approval changes labels, including the live vocabulary. Keep the request's
     # vocabulary so an interrupted label batch can still use the same review.
@@ -496,8 +554,8 @@ def reassess(run_id: str, *, issues_dir: Path = vault.ISSUES_DIR, state_dir: Pat
     areas = list(vocabularies[0]) if vocabularies else []
     if any(vocabulary != areas for vocabulary in vocabularies):
         raise ValueError("Run has inconsistent area vocabularies; rescore needed")
-    definitions = vault.load_area_definitions(area_definitions_path)
-    labels = vault.load_rated_issues(issues_dir)
+    definitions = vault.load_area_definitions(area_definitions_path, scoring_config=scoring_config)
+    labels = vault.load_rated_issues(issues_dir, scoring_config=scoring_config)
     skips = {str(skipped.path): skipped.reason for skipped in labels.skipped}
     rows: list[ReviewRow] = []
     failed: list[FailedIssue] = []
@@ -512,13 +570,13 @@ def reassess(run_id: str, *, issues_dir: Path = vault.ISSUES_DIR, state_dir: Pat
             unscored.append(path)
             continue
         record = run.scored[path]
-        digest = content_hash(issue, areas, definitions)
+        digest = content_hash(issue, areas, definitions, scoring_config=scoring_config)
         if record["content_hash"] != digest or record["question_set_version"] != questions.QUESTION_SET_VERSION:
             failed.append({"issue_path": path, "error": "content hash or question version changed; rescore needed"})
             continue
         main = record["answers"]["main"]["answers"]
         decisions = decide.decide_answers(main, record["answers"]["area"]["answers"])
-        current = {field: issue.labels.get(field, "") for field in questions.THRESHOLDS}
+        current = {field: issue.labels.get(field, "") for field in questions.thresholds(scoring_config=scoring_config)}
         proposed = {field: _proposal_value(field, decision.value) for field, decision in decisions.items()}
         taken = [field for field, decision in decisions.items()
                  if field in questions.JEV_FIELDS and decide.is_sure(field, decision)]
@@ -599,7 +657,7 @@ def reassess(run_id: str, *, issues_dir: Path = vault.ISSUES_DIR, state_dir: Pat
     high = [row for row in rows if row["routing"]["status"] == "ready" and row["routing"]["band"] == "Score >= 20"]
     lines += ["## Score >= 20 — field results", "", f"Issues: {len(high)}. Evaluate this group separately from the whole backlog.", "",
               "| Field | Taken | Routed to user | Changed from current |", "| --- | --- | --- | --- |"]
-    for field in questions.THRESHOLDS:
+    for field in questions.thresholds(scoring_config=scoring_config):
         taken_count = sum(field in row["taken"] for row in high)
         changed = sum(row["current"][field] != row["proposed"][field] for row in high)
         lines.append(f"| {field} | {taken_count} | {len(high) - taken_count} | {changed} |")
@@ -636,12 +694,21 @@ def main(argv: list[str] | None = None) -> int:
     _ = experiment_command.add_argument("--variants", required=True, help="JSON variant sets")
     _ = experiment_command.add_argument("--only", default="*")
     _ = experiment_command.add_argument("--limit", type=int, default=0)
-    blind_command = commands.add_parser("blind", help="Write a held-out A/B preference sheet")
-    _ = blind_command.add_argument("run_id")
-    _ = blind_command.add_argument("--count", type=int, default=20)
-    _ = blind_command.add_argument("--seed", type=int, default=0)
-    blind_score_command = commands.add_parser("blind-score", help="Tally a completed A/B preference sheet")
-    _ = blind_score_command.add_argument("sheet")
+    blind_command = commands.add_parser(
+        "blind", help="Write a held-out A/B preference sheet",
+        description=("Write a shuffled A/B sheet from held-out issues where Jev and the vault disagree. "
+                     "Each item shows the issue and two unlabeled answers. Set each pick to A, B or same, "
+                     "then run blind-score with the sheet path to see which source you preferred."))
+    _ = blind_command.add_argument("run_id", help="Saved run filename, with or without .jsonl")
+    _ = blind_command.add_argument("--count", type=int, default=UseConfiguredValue.CURRENT,
+                                   help="Most items to write; fewer when eligible issues run out; default blind_sample_count in issue_score.conf")
+    _ = blind_command.add_argument("--seed", type=int, default=0, help="Shuffle seed; the same run, issues, --count and seed give the same items, order and A/B sides")
+    blind_score_command = commands.add_parser(
+        "blind-score", help="Tally a completed A/B preference sheet",
+        description=("Tally a sheet that blind wrote, after each pick is set to A, B or same. "
+                     "Writes the results beside the sheet, with .results.md in place of .json, as Jev, vault and same counts per field, "
+                     "and prints its path."))
+    _ = blind_score_command.add_argument("sheet", help="Path of the sheet that blind printed")
     args = parser.parse_args(argv, namespace=CommandArguments())
     try:
         if args.command == "propose":

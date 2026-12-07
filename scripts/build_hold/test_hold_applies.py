@@ -14,15 +14,19 @@ from pathlib import Path
 from typing import override
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import hold_applies
-import build_hold
-import build_targets
+from scripts.build_hold.override_guard import require_checkout
+
+require_checkout(Path(__file__))
+
+
+from scripts.build_hold import hold_applies
+from scripts.build_hold import build_hold
+from scripts.build_targets import build_targets
 
 SCRIPT = Path(__file__).with_name("hold_applies.py")
 REFUSAL = ("natedev builds are held by builder (for app test, release eta unknown). "
            "Keep working, writes included. Use verify.sh: eligible steps go to the Mac; other steps wait. "
-           "Raw cargo and merge gates must wait for the hold to end.")
+           "Raw cargo and gate jobs must wait for the hold to end.")
 
 
 class TemporaryHoldTest(unittest.TestCase):
@@ -33,8 +37,9 @@ class TemporaryHoldTest(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.holders = self.root / "holders"
-        targets = self.root / "targets.conf"
-        _ = targets.write_text("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+        targets = self.root / "build_targets.conf"
+        _ = targets.write_text("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                               + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         self.enterContext(mock.patch.dict(os.environ, {
             "HOME": str(self.root),
             "BUILD_HOLD_DIR": str(self.holders),
@@ -43,10 +48,10 @@ class TemporaryHoldTest(unittest.TestCase):
             "MAC_TEST_STATE_DIR": str(self.root / "mac"),
             "VERIFY_STEPS_DIR": str(self.root / "steps"),
             "VERIFY_PROC_ROOT": str(self.root / "proc"),
-            "BUILD_TARGETS_CONFIG": str(targets),
+            "CONF_DIR": str(Path(targets).parent),
             "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"),
             "CLAUDE_CODE_SESSION_ID": "caller",
-            "UNIT_ACTIVE_DIR": str(self.root / "active"),
+            "STAFF_FILE": str(self.root / "staff.json"),
             "UNIT_RUN_DIR": "", "UNIT_SESSION_DIR": "",
             "PLAN_DELEGATE_BOARD_DIR": "", "PLAN_DELEGATE_SESSION_DIR": "",
         }))
@@ -78,49 +83,62 @@ class TemporaryHoldTest(unittest.TestCase):
         _ = (release / "current").write_text(cycle_id + "\n")
 
 
-class CargoVerbTests(unittest.TestCase):
-    def test_build_verbs_match_the_wrapper_and_lookup_verbs_pass(self) -> None:
-        wrapper = SCRIPT.with_name("cargo").read_text()
-        branch = wrapper.split('case "$subcommand" in', 1)[1].split(') ;;', 1)[0].strip()
-        self.assertEqual(hold_applies.BUILDING_CARGO_VERBS, frozenset(branch.split("|")))
-        for verb in hold_applies.BUILDING_CARGO_VERBS | {"metadata", "locate-project", "tree", "version", "search"}:
-            with self.subTest(verb=verb):
-                self.assertEqual(hold_applies.cargo_verb(("+nightly", "--config=term.color=never", verb)), verb)
-        self.assertEqual(hold_applies.cargo_verb(("+stable", "-v")), "")
-
-    def test_option_values_cannot_turn_a_lookup_into_a_build(self) -> None:
-        for option in hold_applies.CARGO_OPTIONS_WITH_VALUES:
-            with self.subTest(option=option):
-                self.assertEqual(hold_applies.cargo_verb((option, "build", "metadata")), "metadata")
-                self.assertEqual(hold_applies.cargo_verb((option, "metadata", "check")), "check")
-        self.assertEqual(hold_applies.cargo_verb(("--config",)), "")
-
-
 class HoldAppliesTest(TemporaryHoldTest):
-    def assert_cli(self, status: int, refusal: str = "") -> None:
-        done = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True, check=False)
-        self.assertEqual(done.returncode, status, done.stderr)
-        self.assertEqual(done.stdout, refusal + "\n" if refusal else "")
-        if status == 2:
-            self.assertIn("natedev hold state cannot be read:", done.stderr)
+    def assert_cli(self, status: int, refusal: str = "", *, in_process: bool = False) -> None:
+        """Check the exit, output and errors of the command.
+
+        One test for each exit status starts the script as a new process; it proves the entry.
+        The other tests call the same main in the test process.
+        """
+        if in_process:
+            output, errors = io.StringIO(), io.StringIO()
+            with redirect_stdout(output), redirect_stderr(errors):
+                returncode = hold_applies.main()
+            stdout, stderr = output.getvalue(), errors.getvalue()
         else:
-            self.assertEqual(done.stderr, "")
+            done = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True, check=False)
+            returncode, stdout, stderr = done.returncode, done.stdout, done.stderr
+        self.assertEqual(returncode, status, stderr)
+        self.assertEqual(stdout, refusal + "\n" if refusal else "")
+        if status == 2:
+            self.assertIn("natedev hold state cannot be read:", stderr)
+        else:
+            self.assertEqual(stderr, "")
 
     def test_no_hold(self) -> None:
         self.assertEqual(hold_applies.hold_applies(), "")
         self.assert_cli(1)
         self.holders.mkdir()
-        self.assert_cli(1)
+        self.assert_cli(1, in_process=True)
 
     def test_caller_is_the_only_holder(self) -> None:
         self.hold("caller")
         self.assertEqual(hold_applies.hold_applies(), "")
-        self.assert_cli(1)
+        self.assert_cli(1, in_process=True)
 
     def test_another_session_holds(self) -> None:
         self.hold()
         self.assertEqual(hold_applies.hold_applies(), REFUSAL)
         self.assert_cli(0, REFUSAL)
+        proc = self.root / "proc"
+        for pid, parent in ((10, 1), (20, 10), (30, 1), (40, 1)):
+            directory = proc / str(pid)
+            directory.mkdir(parents=True)
+            fields = ["S", str(parent), *(["0"] * 17), str(pid * 100)]
+            _ = (directory / "stat").write_text(f"{pid} (gate) " + " ".join(fields))
+        holder = self.holders / "other"
+        _ = holder.write_text(json.dumps({
+            "holder": "builder", "since": "2026-10-28T12:00:00+00:00",
+            "for": "app test", "release_eta": "unknown",
+            "keep": [{"pid": 10, "start_time": "1000"}, {"pid": 40, "start_time": "3999"}],
+        }))
+        for pid, refusal in ((10, ""), (20, ""), (30, REFUSAL), (40, REFUSAL), (50, REFUSAL)):
+            with self.subTest(caller_pid=pid), mock.patch.object(build_hold, "PROC_ROOT", proc), \
+                 mock.patch.object(os, "getpid", return_value=pid):
+                self.assertEqual(hold_applies.hold_applies(), refusal)
+                holds = build_hold.home_holds(self.holders)
+                self.assertTrue(holds.in_force)
+                self.assertEqual(build_targets.caller_waits_on_hold(holds, self.holders), bool(refusal))
 
     def test_another_holder_alongside_caller(self) -> None:
         self.hold("caller", "caller builder")
@@ -128,14 +146,14 @@ class HoldAppliesTest(TemporaryHoldTest):
         refusal = hold_applies.hold_applies()
         self.assertIn("caller builder (for app test, release eta unknown)", refusal)
         self.assertIn("builder (for app test, release eta unknown)", refusal)
-        self.assert_cli(0, refusal)
+        self.assert_cli(0, refusal, in_process=True)
 
     def test_release_record_never_admits_while_holder_file_exists(self) -> None:
         self.hold()
         self.releasing("other")
         self.assertTrue((self.holders / "other").is_file())
         self.assertEqual(hold_applies.hold_applies(), REFUSAL)
-        self.assert_cli(0, REFUSAL)
+        self.assert_cli(0, REFUSAL, in_process=True)
 
     def test_refusal_names_every_present_holder_despite_release_record(self) -> None:
         self.hold()
@@ -144,7 +162,7 @@ class HoldAppliesTest(TemporaryHoldTest):
         refusal = hold_applies.hold_applies()
         self.assertIn("released builder", refusal)
         self.assertIn("builder (for app test", refusal)
-        self.assert_cli(0, refusal)
+        self.assert_cli(0, refusal, in_process=True)
 
     def test_another_present_holder_blocks_the_caller_despite_release_record(self) -> None:
         self.hold("caller")
@@ -152,7 +170,7 @@ class HoldAppliesTest(TemporaryHoldTest):
         self.releasing("released")
         refusal = hold_applies.hold_applies()
         self.assertIn("released builder", refusal)
-        self.assert_cli(0, refusal)
+        self.assert_cli(0, refusal, in_process=True)
 
     def test_unreadable_state(self) -> None:
         self.unreadable()
@@ -165,13 +183,13 @@ class HoldAppliesTest(TemporaryHoldTest):
         release = self.root / "release"
         release.mkdir()
         _ = (release / "current").write_text("missing-cycle\n")
-        self.assert_cli(1)
+        self.assert_cli(1, in_process=True)
 
     def test_uses_wait_local_decision(self) -> None:
         self.hold()
-        with mock.patch.object(build_targets, "caller_holds_only_own", return_value=True) as own:
+        with mock.patch.object(build_targets, "caller_waits_on_hold", return_value=False) as waits:
             self.assertEqual(hold_applies.hold_applies(), "")
-            own.assert_called_once_with()
+            waits.assert_called_once_with(build_hold.home_holds(self.holders), self.holders)
 
     def test_main_returns_diagnostic(self) -> None:
         self.unreadable()

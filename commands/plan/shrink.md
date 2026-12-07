@@ -1,5 +1,5 @@
 ---
-description: Rewrite completed plan phases into short as-built records; closeout mode shrinks one phase after its code commit.
+description: Reduce completed phases to as-built facts.
 ---
 
 # Plan Shrink
@@ -61,11 +61,11 @@ This command does not change code and does not commit.
 
 <ArchiveOnly>
 **Shrinking touches `done` phases and nothing else.** Not the title, not the
-status line, not the `As-built disposition`, `Production` or `Issues` lines,
+status line, not the `As-built disposition` or `Issues` lines,
 not `## Delegation Context`
 (including `Project started`, which `/unit:direct`'s recorder treats as
 authoritative),
-not `## Gates` or any other doc-level section, and above all not a single byte of
+not any doc-level section, and above all not a single byte of
 any `todo` phase. The live zone is the dispatch contract `/unit:direct` reads;
 this command has no opinion about it.
 
@@ -101,15 +101,11 @@ start; read that record.
 
 1. **The argument**, when one is given.
 
-2. **The `/unit:direct` run active in this session.** `/unit:direct` writes
-   `/tmp/claude/unit/active/${CLAUDE_CODE_SESSION_ID}` (under `delegate/` for a run
-   started before the folder rename) containing the run's
-   session directory, whose basename is the run id:
+2. **The open `/unit:direct` run in this session.** The director's staff row
+   records the run folder in `run`. `unit_runs.open_run` selects the row by
+   `current_session`.
 
-   The marker is keyed by Claude session id, so a hit means *this* session's run —
-   the currently executing plan, unambiguously.
-
-3. **The most recent run in this working directory**, when no marker exists
+3. **The most recent run in this working directory**, when the staff row has no run
    (the run already ended, or this is a fresh session in the same repo). State
    the run's timestamp when falling back to this, so a stale match is visible:
    `No active run — using the plan from the <timestamp> run in this directory:
@@ -120,15 +116,17 @@ start; read that record.
    `no run record`:
 
    ```python
-   import json, os, pathlib, sys
-   sys.path.insert(0, str(pathlib.Path.home() / ".claude/scripts/lib"))
-   from unit_runs import history_root
-   sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-   markers = [pathlib.Path(f"/tmp/claude/{name}/active/{sid}") for name in ("unit", "delegate")]
-   marker = next((path for path in markers if path.is_file()), markers[0])
+   import json, os, pathlib
+   try:
+       with open(pathlib.Path.home() / ".claude/scripts/lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+   except FileNotFoundError:
+       pass
+   from scripts.lib.unit_runs import history_root, open_run
+   from scripts.production import staff
+   sid = staff.runtime_id()
+   opened = open_run(sid)
    runs = history_root() / "runs"
-   active = runs / f"{pathlib.Path(marker.read_text().strip()).name}.jsonl" \
-       if sid and marker.is_file() else None
+   active = runs / f"{opened.name}.jsonl" if opened is not None else None
 
    def started(rec):
        for line in rec.read_text().splitlines():
@@ -151,10 +149,10 @@ start; read that record.
        print("no run record")
    ```
 
-   The `(active is not None and i == 0)` guard decides the match: the marker's run
-   is authoritative regardless of directory, but without a marker only a run whose
-   `working_dir` **is** the cwd may match. Dropping the guard makes the newest run
-   on the machine win from any directory.
+   The `(active is not None and i == 0)` guard selects the match.
+   The staff row's run takes priority in any directory.
+   Without that pointer, a run matches only when its `working_dir` equals the cwd.
+   Without the guard, the newest run on the machine can match from any directory.
 
 4. **A single plan doc in conversation**, if the durable lookup found nothing.
 
@@ -247,7 +245,9 @@ for the current `As-built` block.
 
 Otherwise skip this step when no `todo` phase remains; the floor is empty.
 
-Dispatch ONE `Explore` (or `general-purpose`) subagent. Its prompt must include:
+Assign one read-only worker through `/showrunner:worker` when enrolled.
+Keep its order and reply in the existing run directory. Before enrollment, use one built-in helper.
+Give it these instructions:
 
 - The absolute plan-doc path and the line ranges of the **`todo` phases** and
   `## Delegation Context` (from `<Locate/>`'s heading map). Directive: read those
@@ -276,7 +276,9 @@ Capture it as ${FLOOR}. It is small; it goes into every later prompt.
 **Goal:** one replacement block per `done` phase, produced without the archive
 text ever entering the orchestrator's context.
 
-In closeout mode, dispatch one `general-purpose` subagent for the single target.
+When enrolled, send each replacement write to the unit that owns the plan.
+Use the unit for assembly and the final plan edit.
+In closeout mode, assign one helper for the single target.
 It reads only that phase span plus
 `phase_review_retrospective_<id>.md` and `phase_review_outcomes_<id>.md`; it must
 not read another phase. The artifacts provide shipped behavior, deviations,
@@ -284,9 +286,8 @@ files, gotchas, rejected choices, and already-applied forward edits. Produce one
 replacement under `<KeepDrop/>` with no review, finding, pass, or approval prose.
 
 In standalone mode, group the `done` phases into **chunks** of at most 6 phases or ~1,000 original
-lines, whichever comes first. Dispatch one `general-purpose` subagent per chunk,
-**in parallel** — each writes only its own scratch files and never touches the
-plan doc, so there is no write race.
+lines, whichever comes first. Assign one helper per chunk within the worker limit.
+Give each helper its own output files. Let assembly install the replacements.
 
 Each prompt must include:
 
@@ -463,8 +464,8 @@ heading, and no Work Order, Retrospective, or Phase Review heading in that span.
 Compare the backup outside that span byte-for-byte. This completes verification;
 do not dispatch another subagent.
 
-**Standalone content check:** dispatch ONE `general-purpose` subagent with ${FLOOR}, the
-plan path, and the new spans of the shrunk phases. Its job: confirm every
+**Standalone content check.** Use the read-only route in <IndexLiveDependencies/>.
+Supply ${FLOOR}, the plan path, and the new spans of the shrunk phases. Its job: confirm every
 floor item survives in the phase that owns it, verbatim for signatures and type
 names. Return `missing` — floor item, owning phase, one line — and nothing else.
 

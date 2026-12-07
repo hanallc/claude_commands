@@ -3,26 +3,36 @@
 from __future__ import annotations
 
 import dataclasses
+import io
 import json
+import multiprocessing
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
 
 from scripts.usage import agents_log
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.fork_test_support import ForkChild, ForkChildren
+from scripts.production import staff
+from scripts.production.staff_test_support import fixture_runtime_id
 
 
-# Hang guards allow for load 136 on natedev (2026-10-29).
-TEST_HANG_GUARD_SECS = 300
-
-REPOSITORY = Path(__file__).resolve().parents[2]
 SCRIPT = Path(__file__).with_name("agents_log.py")
+REPOSITORY = Path(__file__).resolve().parents[2]
 AT = datetime(2026, 10, 11, 17, 30, tzinfo=timezone.utc)
+ARCHIVED_THREAD = fixture_runtime_id("archived-thread")
+LIVE_THREAD = fixture_runtime_id("live-thread")
+FORMER_THREAD = fixture_runtime_id("former-thread")
+CONTRACT_THREAD = fixture_runtime_id("contract-thread")
+ADVERSARY_THREAD = fixture_runtime_id("adversary-thread")
 
 
 class AgentsLogTests(unittest.TestCase):
@@ -38,11 +48,23 @@ class AgentsLogTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.state = self.root / "state"
         self.log_path = self.state / "agents.jsonl"
-        self.enterContext(patch.dict(os.environ, {"USAGE_STATE_DIR": str(self.state)}))
+        self.enterContext(patch.dict(os.environ, {
+            "USAGE_STATE_DIR": str(self.state), "STAFF_FILE": str(self.root / "staff.json"),
+        }))
 
     def cli(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        # The CLI runs in the test process with the same environment, so a call starts no Python.
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+            try:
+                code = agents_log.main(list(arguments))
+            except SystemExit as exit_status:
+                code = exit_status.code if isinstance(exit_status.code, int) else 1
+        return subprocess.CompletedProcess([str(SCRIPT), *arguments], code, output.getvalue(), errors.getvalue())
+
+    def cli_line(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        # One test keeps the real start, so the script entry and the lib/py start stay tested.
         return subprocess.run(
-            [sys.executable, str(SCRIPT), *arguments],
+            [str(Path(__file__).resolve().parents[1] / "lib/py"), str(SCRIPT), *arguments],
             cwd=REPOSITORY,
             env=os.environ.copy(),
             capture_output=True,
@@ -55,51 +77,67 @@ class AgentsLogTests(unittest.TestCase):
         return [cast("dict[str, object]", json.loads(line))
                 for line in self.log_path.read_text(encoding="utf-8").splitlines()]
 
-    def backfill_fixture(self) -> tuple[Path, Path, datetime, datetime]:
+    def director_run(self, label: str, run: Path) -> None:
+        identity = staff.native_id(fixture_runtime_id(label))
+        row = staff.StaffRow(identity, "showrunner", label, staff.StaffRoot(),
+                             current_session=identity, run=staff.OpenRun(run))
+        path = self.root / "staff.json"
+        fields = cast(dict[str, object], json.loads(path.read_text()))
+        rows = cast(list[object], fields["rows"])
+        rows.append(row.to_json())
+        _ = path.write_text(json.dumps(fields))
+
+    def run_workers(self, run: Path, workers: dict[str, str]) -> None:
+        path = self.root / "staff.json"
+        fields = cast(dict[str, object], json.loads(path.read_text()))
+        rows = cast(list[dict[str, object]], fields["rows"])
+        parent = staff.native_id(fixture_runtime_id("run-owner:" + str(run)))
+        if not any(row["id"] == parent for row in rows):
+            rows.append(staff.StaffRow(staff.native_id(parent), "showrunner", run.name,
+                                      staff.StaffRoot(), current_session=parent).to_json())
+        for row in rows:
+            for name, identity in workers.items():
+                if row["id"] == identity:
+                    row.update(name=name, parent=parent)
+                    _ = (run / f"impl_worker_{name}.json").write_text(json.dumps({"staff_id": identity, "slot": name}))
+        _ = path.write_text(json.dumps(fields))
+        _ = (run / "progress_history_state.json").write_text(json.dumps({"owner_staff_id": parent}))
+
+    def backfill_fixture(self) -> tuple[Path, Path]:
+        rows: list[staff.StaffRow] = []
+        for identity, role in ((ARCHIVED_THREAD, "review"), (LIVE_THREAD, "test"),
+                               (FORMER_THREAD, "fix"), (CONTRACT_THREAD, "review"),
+                               (ADVERSARY_THREAD, "review")):
+            parent = staff.native_id(fixture_runtime_id("owner:" + identity))
+            rows.append(staff.StaffRow(parent, "showrunner", "owner-" + identity,
+                                       staff.StaffRoot(), current_session=parent))
+            member = staff.native_id(identity)
+            rows.append(staff.StaffRow(member, "worker", role, staff.ReportsTo(parent),
+                                       current_session=member, role=staff.KnownWorkerRole(cast(staff.WorkerRole, role))))
+        _ = (self.root / "staff.json").write_text(json.dumps({
+            "schema": 2, "rows": [row.to_json() for row in rows],
+        }), encoding="utf-8")
         archive = self.root / "archive"
         archived_run = archive / "archived-run"
         archived_run.mkdir(parents=True)
-        roster = archived_run / "mesh_roster.json"
-        _ = roster.write_text(json.dumps({
-            "project-test": {
-                "thread_id": "archived-thread", "role": "review",
-                "previous_role": "impl", "status": "done",
-            },
-        }), encoding="utf-8")
-        roster_stamp = 1_700_000_000
-        os.utime(roster, (roster_stamp, roster_stamp))
-        _ = (archived_run / "review_status_adversary").write_text("reviewed\n", encoding="utf-8")
+        self.run_workers(archived_run, {"project-test": ARCHIVED_THREAD})
+        state_path = archived_run / "progress_history_state.json"
+        recorded_at = 1_700_000_000
+        os.utime(state_path, (recorded_at, recorded_at))
         _ = (archived_run / "review_agent_adversary.log").write_text(
             "Review worker project-test starts\n", encoding="utf-8")
-        workers = archived_run / "workers"
-        _ = workers.write_text("claude-one\tworker-one\nclaude-two\tworker-two\n", encoding="utf-8")
-        ledger_stamp = roster_stamp + 100
-        os.utime(workers, (ledger_stamp, ledger_stamp))
-
         live = self.root / "live"
         live_run = live / "live-run"
         live_run.mkdir(parents=True)
-        _ = (live_run / "mesh_roster.json").write_text(json.dumps({
-            "project-impl": {"thread_id": "live-thread", "role": "test", "status": "done"},
-        }), encoding="utf-8")
-        active = live / "active"
-        active.mkdir()
-        _ = (active / "director-session").write_text(f"{live_run}\n", encoding="utf-8")
-        # active/ is metadata, never another run to scan.
-        _ = (active / "mesh_roster.json").write_text(json.dumps({
-            "fake": {"thread_id": "not-a-run", "role": "impl"},
-        }), encoding="utf-8")
-        return (
-            archive, live,
-            datetime.fromtimestamp(roster_stamp, timezone.utc),
-            datetime.fromtimestamp(ledger_stamp, timezone.utc),
-        )
+        self.run_workers(live_run, {"project-impl": LIVE_THREAD})
+        self.director_run("director-session", live_run)
+        return archive, live
 
     def test_rerun_assignment_survives_cli_append_and_show(self) -> None:
         result = self.cli("append", "--id", "rerun-worker", "--role", "review", "--lens", "rerun")
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(self.records()[0]["lens"], "rerun")
-        shown = self.cli("show", "--id", "rerun-worker")
+        shown = self.cli_line("show", "--id", "rerun-worker")
         self.assertEqual(shown.returncode, 0, shown.stderr)
         self.assertIn("| rerun-worker | review | rerun |", shown.stdout)
 
@@ -303,44 +341,44 @@ class AgentsLogTests(unittest.TestCase):
         self.assertTrue(result.stderr.startswith("agents_log: "), result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
+    def assignment_processes(self, count: int, action: Callable[[int], None]) -> list[subprocess.CompletedProcess[str]]:
+        context = multiprocessing.get_context("fork")
+        ready = context.Barrier(count + 1)
+
+        def write(index: int, announcement: int) -> int:
+            _ = os.write(announcement, b"ready\n")
+            os.close(announcement)
+            _ = ready.wait(timeout=TEST_HANG_GUARD_SECS)
+            action(index)
+            return 0
+
+        with ForkChildren() as children:
+            processes: list[ForkChild] = []
+            announcements: list[int] = []
+            for index in range(count):
+                reader, writer = children.pipe()
+                processes.append(children.start(
+                    lambda index=index, writer=writer: write(index, writer), pass_fds=(writer,)))
+                announcements.append(reader)
+            for announcement in announcements:
+                self.assertEqual(os.read(announcement, 6).decode(), "ready\n")
+            _ = ready.wait(timeout=TEST_HANG_GUARD_SECS)
+            return [process.result() for process in processes]
+
     def test_concurrent_default_registration_writes_one_assignment_and_returns_one_true(self) -> None:
-        script = """
-import json
-import sys
-from datetime import datetime, timezone
-from scripts.usage.agents_log import register_default
-print('ready', flush=True)
-sys.stdin.readline()
-print(json.dumps(register_default('shared-session', 'interactive', datetime.now(timezone.utc))))
-"""
-        processes: list[subprocess.Popen[str]] = []
+        def register(index: int) -> None:
+            del index
+            print(json.dumps(agents_log.register_default(
+                "shared-session", "interactive", datetime.now(timezone.utc))))
+
+        processes = self.assignment_processes(6, register)
         outcomes: list[bool] = []
-        try:
-            for _worker in range(6):
-                processes.append(subprocess.Popen(
-                    [sys.executable, "-c", script],
-                    cwd=REPOSITORY, env=os.environ.copy(),
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                ))
-            for process in processes:
-                assert process.stdout is not None
-                self.assertEqual(process.stdout.readline(), "ready\n")
-            for process in processes:
-                assert process.stdin is not None
-                _ = process.stdin.write("go\n")
-                process.stdin.flush()
-            for process in processes:
-                output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual((process.returncode, errors), (0, ""))
-                wrote = cast(object, json.loads(output))
-                self.assertIsInstance(wrote, bool)
-                assert isinstance(wrote, bool)
-                outcomes.append(wrote)
-        finally:
-            for process in processes:
-                if process.poll() is None:
-                    process.kill()
-                _ = process.communicate()
+        for process in processes:
+            self.assertEqual((process.returncode, process.stderr), (0, ""))
+            wrote = cast(object, json.loads(process.stdout))
+            self.assertIsInstance(wrote, bool)
+            assert isinstance(wrote, bool)
+            outcomes.append(wrote)
 
         self.assertEqual(outcomes.count(True), 1)
         self.assertEqual(outcomes.count(False), 5)
@@ -434,20 +472,28 @@ print(json.dumps(register_default('shared-session', 'interactive', datetime.now(
     def test_role_at_selects_before_between_exactly_and_after_assignments(self) -> None:
         agents_log.append("thread-1", "review", "adversary", AT + timedelta(hours=1), approximate=True)
         agents_log.append("thread-1", "impl", None, AT)
+        retired_at = AT + timedelta(minutes=45)
+        with self.log_path.open("a", encoding="utf-8") as handle:
+            _ = handle.write(json.dumps({"id": "thread-1", "role": "review", "lens": "simplify",
+                                         "at": retired_at.isoformat()}) + "\n")
         log = agents_log.assignments(self.log_path)
 
+        self.assertEqual(log.problems, ())
         self.assertEqual(agents_log.role_at(log, "thread-1", AT - timedelta(seconds=1)),
                          agents_log.Unassigned())
         self.assertEqual(agents_log.role_at(log, "absent", AT + timedelta(days=1)),
                          agents_log.Unassigned())
-        for query in (AT, AT + timedelta(minutes=30)):
+        implement = agents_log.Assignment(AT, "impl", None, False)
+        review = agents_log.Assignment(AT + timedelta(hours=1), "review", "adversary", True)
+        for query, expected in (
+            (AT, implement),
+            (AT + timedelta(minutes=30), implement),
+            (retired_at, agents_log.Assignment(retired_at, "review", None)),
+            (review.at, review),
+            (AT + timedelta(days=1), review),
+        ):
             with self.subTest(query=query):
-                self.assertEqual(agents_log.role_at(log, "thread-1", query),
-                                 agents_log.Assignment(AT, "impl", None, False))
-        for query in (AT + timedelta(hours=1), AT + timedelta(days=1)):
-            with self.subTest(query=query):
-                self.assertEqual(agents_log.role_at(log, "thread-1", query),
-                                 agents_log.Assignment(AT + timedelta(hours=1), "review", "adversary", True))
+                self.assertEqual(agents_log.role_at(log, "thread-1", query), expected)
 
     def test_role_at_merges_full_and_prefix_histories_by_time_and_keeps_prefix_lookup(self) -> None:
         prefix = "a1b2c3d4"
@@ -492,37 +538,14 @@ print(json.dumps(register_default('shared-session', 'interactive', datetime.now(
             setattr(agents_log.Unassigned(), "role", "impl")
 
     def test_concurrent_processes_append_complete_json_lines(self) -> None:
-        script = """
-import sys
-from datetime import datetime, timezone
-from scripts.usage.agents_log import append
-sys.stdin.readline()
-for index in range(20):
-    append(f'{sys.argv[1]}-{index}-' + 'x' * 32768, 'worker', None,
-           datetime.now(timezone.utc))
-"""
-        processes: list[subprocess.Popen[str]] = []
-        try:
-            for worker in range(4):
-                processes.append(subprocess.Popen(
-                    [sys.executable, "-c", script, str(worker)],
-                    cwd=REPOSITORY, env=os.environ.copy(),
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    text=True,
-                ))
-            # Release every writer before waiting for any of them.
-            for process in processes:
-                assert process.stdin is not None
-                _ = process.stdin.write("go\n")
-                process.stdin.flush()
-            for process in processes:
-                output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual((process.returncode, output, errors), (0, "", ""))
-        finally:
-            for process in processes:
-                if process.poll() is None:
-                    process.kill()
-                _ = process.communicate()
+        def append(worker: int) -> None:
+            for index in range(20):
+                agents_log.append(f"{worker}-{index}-" + "x" * 32768, "worker", None,
+                                  datetime.now(timezone.utc))
+
+        processes = self.assignment_processes(4, append)
+        for process in processes:
+            self.assertEqual((process.returncode, process.stdout, process.stderr), (0, "", ""))
 
         records = self.records()
         self.assertEqual(len(records), 80)
@@ -533,49 +556,30 @@ for index in range(20):
         self.assertEqual(agents_log.assignments(self.log_path).problems, ())
 
     def test_backfill_reads_runs_and_directors_under_both_run_folder_names(self) -> None:
-        archive, live, _roster_at, _ledger_at = self.backfill_fixture()
+        archive, live = self.backfill_fixture()
         former = self.root / "former"
         former_run = former / "former-run"
         former_run.mkdir(parents=True)
-        _ = (former_run / "mesh_roster.json").write_text(json.dumps({
-            "project-fix": {"thread_id": "former-thread", "role": "fix", "status": "done"},
-        }), encoding="utf-8")
-        (former / "active").mkdir()
-        _ = (former / "active" / "former-director").write_text(f"{former_run}\n", encoding="utf-8")
+        self.run_workers(former_run, {"project-fix": FORMER_THREAD})
+        self.director_run("former-director", former_run)
+        path = self.root / "staff.json"
+        fields = cast(dict[str, object], json.loads(path.read_text()))
+        rows = cast(list[dict[str, object]], fields["rows"])
+        owner = cast(str, json.loads((former_run / "progress_history_state.json").read_text())["owner_staff_id"])
+        for role in ("astra-designer", "astra-reviewer"):
+            identity = staff.native_id(fixture_runtime_id(role))
+            rows.insert(0, staff.StaffRow(identity, "worker", role, staff.ReportsTo(staff.StaffId(owner)),
+                        current_session=identity, role=staff.KnownWorkerRole(cast(staff.WorkerRole, role))).to_json())
+            _ = (former_run / f"impl_worker_{role}.json").write_text(json.dumps({"staff_id": identity, "slot": role}))
+        _ = path.write_text(json.dumps(fields))
 
         result = self.cli("backfill", "--archive", str(archive), "--live", str(live), "--live", str(former))
 
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         log = agents_log.assignments(self.log_path)
-        self.assertEqual(log.assignments["former-thread"][0].role, "fix")
-        self.assertEqual(log.assignments["former-director"][0].role, "director")
-        self.assertEqual(log.assignments["director-session"][0].role, "director")
-
-    def test_backfill_recovers_previous_role_workers_director_and_review_lens(self) -> None:
-        archive, live, roster_at, ledger_at = self.backfill_fixture()
-
-        result = self.cli("backfill", "--archive", str(archive), "--live", str(live))
-
-        self.assertEqual((result.returncode, result.stderr), (0, ""))
-        log = agents_log.assignments(self.log_path)
-        self.assertEqual(log.problems, ())
-        self.assertEqual(set(log.assignments), {
-            "archived-thread", "live-thread", "claude-one", "claude-two", "director-session",
-        })
-        previous, current = log.assignments["archived-thread"]
-        self.assertEqual((previous.role, previous.lens), ("impl", None))
-        self.assertEqual((current.role, current.lens, current.at), ("review", "adversary", roster_at))
-        self.assertLess(previous.at, current.at)
-        self.assertEqual(agents_log.role_at(log, "archived-thread", roster_at), current)
-        for worker in ("claude-one", "claude-two"):
-            self.assertEqual(log.assignments[worker], (
-                agents_log.Assignment(ledger_at, "worker", None, True),
-            ))
-        self.assertEqual(log.assignments["director-session"][0].role, "director")
-        self.assertEqual(log.assignments["live-thread"][0].role, "test")
-        self.assertTrue(all(assignment.approximate for assignments in log.assignments.values()
-                            for assignment in assignments))
-        self.assertTrue(all(record["approximate"] is True for record in self.records()))
+        self.assertEqual(log.assignments[FORMER_THREAD][0].role, "fix")
+        self.assertEqual(log.assignments[fixture_runtime_id("former-director")][0].role, "director")
+        self.assertEqual(log.assignments[fixture_runtime_id("director-session")][0].role, "director")
 
     def test_remote_role_reader_loads_without_a_worker_checkout(self) -> None:
         program = """import sys, types
@@ -594,31 +598,24 @@ exec(compile(sys.stdin.read(), module.__file__, 'exec'), module.__dict__)
                                 capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_archive_backfill_links_the_old_ledger_and_preserves_its_timestamp(self) -> None:
-        archive, live, _, ledger_at = self.backfill_fixture()
-        run = archive / "archived-run"
-        current = run / "workers"
-        previous = run / "seats"
-        _ = current.rename(previous)
-        result = self.cli("backfill", "--archive", str(archive), "--live", str(live))
-        self.assertEqual((result.returncode, result.stderr), (0, ""))
-        self.assertTrue(previous.samefile(current))
-        log = agents_log.assignments(self.log_path)
-        self.assertEqual(log.assignments["claude-one"],
-                         (agents_log.Assignment(ledger_at, "worker", None, True),))
-        before = self.log_path.read_bytes()
-        result = self.cli("backfill", "--archive", str(archive), "--live", str(live))
-        self.assertEqual((result.returncode, result.stderr), (0, ""))
-        self.assertEqual(self.log_path.read_bytes(), before)
-
     def test_backfill_rerun_adds_nothing_even_if_mtime_changes(self) -> None:
-        archive, live, _, _ = self.backfill_fixture()
+        archive, live = self.backfill_fixture()
+        state = cast(dict[str, object], json.loads((archive / "archived-run/progress_history_state.json").read_text()))
+        later = staff.native_id(fixture_runtime_id("later-worker"))
+        path = self.root / "staff.json"
+        fields = cast(dict[str, object], json.loads(path.read_text()))
+        rows = cast(list[object], fields["rows"])
+        rows.append(staff.StaffRow(later, "worker", "later", staff.ReportsTo(staff.StaffId(cast(str, state["owner_staff_id"]))),
+                    current_session=later, role=staff.KnownWorkerRole("impl")).to_json())
+        _ = path.write_text(json.dumps(fields))
         arguments = ("backfill", "--archive", str(archive), "--live", str(live))
         first = self.cli(*arguments)
         self.assertEqual((first.returncode, first.stderr), (0, ""))
+        self.assertEqual(set(agents_log.assignments(self.log_path).assignments),
+                         {ARCHIVED_THREAD, LIVE_THREAD, fixture_runtime_id("director-session")})
         before = self.log_path.read_bytes()
-        roster = archive / "archived-run/mesh_roster.json"
-        os.utime(roster, (1_700_001_000, 1_700_001_000))
+        state_path = archive / "archived-run/progress_history_state.json"
+        os.utime(state_path, (1_700_001_000, 1_700_001_000))
 
         second = self.cli(*arguments)
 
@@ -626,59 +623,47 @@ exec(compile(sys.stdin.read(), module.__file__, 'exec'), module.__dict__)
         self.assertEqual(self.log_path.read_bytes(), before)
 
     def test_backfill_preserves_exact_history_despite_a_newer_roster(self) -> None:
-        archive, live, _, _ = self.backfill_fixture()
-        agents_log.append("archived-thread", "review", "adversary", AT)
-        roster = archive / "archived-run/mesh_roster.json"
+        archive, live = self.backfill_fixture()
+        agents_log.append(ARCHIVED_THREAD, "review", "adversary", AT)
+        state_path = archive / "archived-run/progress_history_state.json"
         rewritten_at = (AT + timedelta(minutes=1)).timestamp()
-        os.utime(roster, (rewritten_at, rewritten_at))
+        os.utime(state_path, (rewritten_at, rewritten_at))
 
         result = self.cli("backfill", "--archive", str(archive), "--live", str(live))
 
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         log = agents_log.assignments(self.log_path)
         exact = agents_log.Assignment(AT, "review", "adversary", False)
-        self.assertEqual(log.assignments["archived-thread"], (exact,))
-        self.assertEqual(agents_log.role_at(log, "archived-thread", AT + timedelta(minutes=2)), exact)
+        self.assertEqual(log.assignments[ARCHIVED_THREAD], (exact,))
+        self.assertEqual(agents_log.role_at(log, ARCHIVED_THREAD, AT + timedelta(minutes=2)), exact)
         before = self.log_path.read_bytes()
         rerun = self.cli("backfill", "--archive", str(archive), "--live", str(live))
         self.assertEqual((rerun.returncode, rerun.stderr), (0, ""))
         self.assertEqual(self.log_path.read_bytes(), before)
 
     def test_backfill_skips_worker_and_director_ids_with_exact_history(self) -> None:
-        archive, live, _, _ = self.backfill_fixture()
-        for agent_id in ("claude-one", "director-session"):
+        archive, live = self.backfill_fixture()
+        for agent_id in (LIVE_THREAD, fixture_runtime_id("director-session")):
             agents_log.append(agent_id, "showrunner", None, AT)
 
         result = self.cli("backfill", "--archive", str(archive), "--live", str(live))
 
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         log = agents_log.assignments(self.log_path)
-        for agent_id in ("claude-one", "director-session"):
+        for agent_id in (LIVE_THREAD, fixture_runtime_id("director-session")):
             self.assertEqual(log.assignments[agent_id], (
                 agents_log.Assignment(AT, "showrunner", None, False),
             ))
 
-    def test_backfill_fills_missing_roles_for_ids_with_only_approximate_history(self) -> None:
-        archive, live, _, _ = self.backfill_fixture()
-        agents_log.append("archived-thread", "review", "adversary", AT, approximate=True)
-
-        result = self.cli("backfill", "--archive", str(archive), "--live", str(live))
-
-        self.assertEqual((result.returncode, result.stderr), (0, ""))
-        log = agents_log.assignments(self.log_path)
-        entries = log.assignments["archived-thread"]
-        self.assertEqual([assignment.role for assignment in entries], ["impl", "review"])
-        self.assertTrue(all(assignment.approximate for assignment in entries))
-        self.assertEqual(entries[1].at, AT)
-
     def test_backfill_recovers_swapped_review_lenses_from_logs_naming_each_worker(self) -> None:
-        archive, live, _, _ = self.backfill_fixture()
+        archive, live = self.backfill_fixture()
         run = archive / "archived-run"
-        _ = (run / "mesh_roster.json").write_text(json.dumps({
-            "project-test": {"thread_id": "contract-thread", "role": "review"},
-            "project-impl": {"thread_id": "adversary-thread", "role": "review"},
-        }), encoding="utf-8")
-        _ = (run / "review_status_contract").write_text("reviewed\n", encoding="utf-8")
+        fields = cast(dict[str, object], json.loads((self.root / "staff.json").read_text()))
+        rows = cast(list[dict[str, object]], fields["rows"])
+        archived = next(row for row in rows if row["id"] == ARCHIVED_THREAD)
+        archived["parent"] = fixture_runtime_id("owner:" + ARCHIVED_THREAD)
+        _ = (self.root / "staff.json").write_text(json.dumps(fields))
+        self.run_workers(run, {"project-test": CONTRACT_THREAD, "project-impl": ADVERSARY_THREAD})
         _ = (run / "review_agent_adversary.log").write_text(
             "Review worker project-impl starts\n", encoding="utf-8")
         _ = (run / "review_agent_1_contract.log").write_text(
@@ -688,11 +673,11 @@ exec(compile(sys.stdin.read(), module.__file__, 'exec'), module.__dict__)
 
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         log = agents_log.assignments(self.log_path)
-        self.assertEqual(log.assignments["contract-thread"][0].lens, "contract")
-        self.assertEqual(log.assignments["adversary-thread"][0].lens, "adversary")
+        self.assertEqual(log.assignments[CONTRACT_THREAD][0].lens, "contract")
+        self.assertEqual(log.assignments[ADVERSARY_THREAD][0].lens, "adversary")
 
     def test_backfill_uses_the_newest_review_log_that_names_the_full_worker(self) -> None:
-        archive, live, _, _ = self.backfill_fixture()
+        archive, live = self.backfill_fixture()
         run = archive / "archived-run"
         old_log = run / "review_agent_adversary.log"
         newest_matching = run / "review_agent_2_contract.log"
@@ -706,11 +691,11 @@ exec(compile(sys.stdin.read(), module.__file__, 'exec'), module.__dict__)
         result = self.cli("backfill", "--archive", str(archive), "--live", str(live))
 
         self.assertEqual((result.returncode, result.stderr), (0, ""))
-        self.assertEqual(agents_log.assignments(self.log_path).assignments["archived-thread"][-1].lens,
+        self.assertEqual(agents_log.assignments(self.log_path).assignments[ARCHIVED_THREAD][-1].lens,
                          "contract")
 
     def test_backfill_reads_review_logs_in_phase_directories(self) -> None:
-        archive, live, _, _ = self.backfill_fixture()
+        archive, live = self.backfill_fixture()
         run = archive / "archived-run"
         old_log = run / "review_agent_adversary.log"
         # A worker seat's log carries its slot after the lens.
@@ -724,11 +709,11 @@ exec(compile(sys.stdin.read(), module.__file__, 'exec'), module.__dict__)
         result = self.cli("backfill", "--archive", str(archive), "--live", str(live))
 
         self.assertEqual((result.returncode, result.stderr), (0, ""))
-        self.assertEqual(agents_log.assignments(self.log_path).assignments["archived-thread"][-1].lens,
+        self.assertEqual(agents_log.assignments(self.log_path).assignments[ARCHIVED_THREAD][-1].lens,
                          "contract")
 
     def test_backfill_leaves_review_lens_absent_without_a_log_naming_the_worker(self) -> None:
-        archive, live, _, _ = self.backfill_fixture()
+        archive, live = self.backfill_fixture()
         run = archive / "archived-run"
         _ = (run / "review_agent_adversary.log").write_text(
             "Review worker another-test starts\n", encoding="utf-8")
@@ -737,42 +722,12 @@ exec(compile(sys.stdin.read(), module.__file__, 'exec'), module.__dict__)
 
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         log = agents_log.assignments(self.log_path)
-        self.assertIsNone(log.assignments["archived-thread"][-1].lens)
+        self.assertIsNone(log.assignments[ARCHIVED_THREAD][-1].lens)
         review_rows = [row for row in self.records() if row["role"] == "review"]
         self.assertTrue(all("lens" not in row for row in review_rows))
 
-    def test_backfill_recovers_workers_when_the_same_runs_roster_is_truncated(self) -> None:
-        archive, live, _, _ = self.backfill_fixture()
-        roster = archive / "archived-run/mesh_roster.json"
-        _ = roster.write_text('{"project-test":', encoding="utf-8")
-
-        result = self.cli("backfill", "--archive", str(archive), "--live", str(live))
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(result.stderr.splitlines()), 1)
-        self.assertIn(str(roster), result.stderr)
-        log = agents_log.assignments(self.log_path)
-        self.assertEqual(log.problems, ())
-        self.assertNotIn("archived-thread", log.assignments)
-        self.assertEqual(log.assignments["claude-one"][0].role, "worker")
-        self.assertEqual(log.assignments["claude-two"][0].role, "worker")
-
-    def test_backfill_recovers_roster_when_the_same_runs_workers_ledger_is_unreadable(self) -> None:
-        archive, live, _, _ = self.backfill_fixture()
-        workers = archive / "archived-run/workers"
-        _ = workers.write_bytes(b"\xff")
-
-        result = self.cli("backfill", "--archive", str(archive), "--live", str(live))
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(result.stderr.splitlines()), 1)
-        self.assertIn(str(workers), result.stderr)
-        log = agents_log.assignments(self.log_path)
-        self.assertEqual(len(log.assignments["archived-thread"]), 2)
-        self.assertNotIn("claude-one", log.assignments)
-
     def test_backfill_separates_a_truncated_tail_and_remains_idempotent(self) -> None:
-        archive, live, _, _ = self.backfill_fixture()
+        archive, live = self.backfill_fixture()
         agents_log.append("exact-thread", "impl", None, AT)
         with self.log_path.open("a", encoding="utf-8") as handle:
             _ = handle.write('{"id":"broken')
@@ -783,9 +738,9 @@ exec(compile(sys.stdin.read(), module.__file__, 'exec'), module.__dict__)
         log = agents_log.assignments(self.log_path)
         self.assertEqual(len(log.problems), 1)
         self.assertEqual(set(log.assignments), {
-            "exact-thread", "archived-thread", "live-thread", "claude-one", "claude-two", "director-session",
+            "exact-thread", ARCHIVED_THREAD, LIVE_THREAD, fixture_runtime_id("director-session"),
         })
-        self.assertEqual(len(log.assignments["archived-thread"]), 2)
+        self.assertEqual(len(log.assignments[ARCHIVED_THREAD]), 1)
         before = self.log_path.read_bytes()
         rerun = self.cli("backfill", "--archive", str(archive), "--live", str(live))
         self.assertEqual((rerun.returncode, rerun.stderr), (0, ""))

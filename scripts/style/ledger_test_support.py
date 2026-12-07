@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from scripts.agents import remote
+
 import io
 import json
 import os
@@ -11,24 +13,145 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from pathlib import Path
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TypedDict, cast, override
+from typing import TYPE_CHECKING, ClassVar, TypedDict, cast, override
 from unittest import mock
-import rules
-import style_ledger
-from approved_renames import AppliedCheck
-import style_plan
-import style_rules
-import declarations
+from scripts.style import rules
+from scripts.style.style_config import StyleUnitAssignment
+from scripts.style import style_ledger
+from scripts.style.approved_renames import AppliedCheck
+from scripts.style import style_rules
+from scripts.style.style_reader_test_support import oracle_reader
+from scripts.production import staff
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
+
+if TYPE_CHECKING:
+    from scripts.style import declarations
 
 
-# Hang guards allow for load 136 on natedev (2026-10-29).
-TEST_HANG_GUARD_SECS = 300
+def merged_not_built(result: style_ledger.TicketMergeResult) -> tuple[style_ledger.FindingNotBuilt, ...]:
+    """Return the findings of a merge that held no reservation."""
+    if not isinstance(result, tuple):
+        raise AssertionError(f"expected a plain merge, got {result!r}")
+    return result
+
+
+STYLE_UNIT_NAMES = (
+    "ancestor", "batch", "build", "built", "judge", "judging", "later", "legacy", "listed",
+    "machine-read", "modules", "names", "names-second", "new", "other", "other-names",
+    "other-values", "probe", "proposal", "queued", "read", "read-extra", "reader", "scope",
+    "types", "values", "values-read", "reader1", "reader2", "reader3",
+    "assigned", "candidate", "restamp", "worker", "drop", "holder-a", "holder-b",
+    "other-crate", "third-names", "judge-values", "first-clean-1", "first-clean-2", "assign", "vanished", "merged", "dropped", "live",
+)
+
+
+DEFAULT_STYLE_ASSIGNMENTS = tuple(StyleUnitAssignment(family, (family,)) for family in (
+    cast(rules.Family, "names"), cast(rules.Family, "values"),
+    cast(rules.Family, "types"), cast(rules.Family, "modules"),
+))
+
+
+def write_style_units(document: Path, assignments: tuple[StyleUnitAssignment, ...] = DEFAULT_STYLE_ASSIGNMENTS) -> None:
+    """Write the fixture's family assignments with the specified staff names."""
+    table = "\n## Style units\n\n| Unit | Families | Open tickets |\n| --- | --- | --- |\n"
+    table += "".join(f"| {row.unit} | {', '.join(row.families)} | {row.open_tickets} |\n" for row in assignments)
+    text = document.read_text()
+    section = re.search(r"(?m)^## Style units\s*$", text)
+    if section:
+        following = re.search(r"(?m)^#{1,2} ", text[section.end():])
+        end = section.end() + following.start() if following else len(text)
+        text = text[:section.start()] + table.lstrip("\n") + "\n" + text[end:]
+    else:
+        text += table
+    _ = document.write_text(text)
+
+
+def style_unit_id(name: str) -> str:
+    """Return the native id supplied by the private style backend."""
+    return fixture_runtime_id("style:" + name)
+
+
+def ticket_owner_id(reference: str) -> str:
+    """Resolve a unit name supplied by a private test fixture."""
+    record = staff.initial_snapshot()
+    if record.by_id(staff.StaffId(reference)) is not None:
+        return reference
+    rows = [row for row in record.find(kind="unit") if row.name == reference]
+    if len(rows) == 1:
+        return str(rows[0].id)
+    return reference
+
+
+def add_saved_reservation_path(ledger: style_ledger.Ledger, ticket: str, path: str,
+                               role: style_ledger.ReservationRole) -> None:
+    """Add an overlap to a saved plan to test later checks."""
+    with closing(sqlite3.connect(ledger.database)) as connection, connection:
+        _ = connection.execute("UPDATE ticket_reservations SET plan=json_insert(plan,'$.paths[#]',json(?)) WHERE ticket=?",
+                               (json.dumps([path, role]), ticket))
+
+
+@contextmanager
+def legacy_overlapping_tickets() -> Generator[None]:
+    """Seed ticket combinations that an earlier ledger allowed."""
+    with mock.patch.object(style_ledger.Ledger, "_check_reservation_overlap"):
+        yield
+
+
+@dataclass(frozen=True)
+class _StaffRecordTemplate:
+    """A written style staff record and the folders that its paths name."""
+    root: Path
+    repo: Path
+    text: str
+
+
+# The first fixture of each assignment set writes the record through the staff API (about 50 writes).
+# Later fixtures write the same record with their own folders in its paths.
+_staff_records: dict[tuple[StyleUnitAssignment, ...], _StaffRecordTemplate] = {}
+
+
+@contextmanager
+def style_staff_fixture(root: Path, repo: Path,
+                        assignments: tuple[StyleUnitAssignment, ...] = DEFAULT_STYLE_ASSIGNMENTS) -> Generator[None]:
+    """Create private ticket owners for the copied repository."""
+    record_file = root / "staff.json"
+    with isolated_staff_file(record_file, {}), mock.patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN}):
+        document = repo / ".fixture-style-production.md"
+        alias = repo / ".git/style-production.md"
+        if not alias.is_symlink():
+            alias.symlink_to(Path("..") / document.name)
+        excludes = repo / ".git/info/exclude"
+        with excludes.open("a", encoding="utf-8") as stream:
+            _ = stream.write(f"\n/{document.name}\n")
+        _ = document.write_text("# Style production\n- **Kind:** style\n- **Branch point:** main\n" +
+                                "- **Merge branch:** main\n")
+        write_style_units(document, assignments)
+        template = _staff_records.get(assignments)
+        if template is None:
+            owner = fixture_member("showrunner", name="sample-style")
+            members = (staff.SeedMember("owner", "showrunner", owner.name, owner.id, staff.RootSeedParent()), *(
+                staff.SeedMember(name, "unit", name, staff.NewSeedMember(), staff.SeedParent("owner"), style_unit_id(name))
+                for name in dict.fromkeys((*STYLE_UNIT_NAMES, *(row.unit for row in assignments)))
+            ))
+            record = staff.apply_seed(staff.SeedInput(tuple(members)))
+            for row in record.find(kind="unit", parent=owner.id):
+                _ = staff.set_worktree(row.id, staff.RemovedWorktree(remote.local_machine(), root / ("unused-" + row.name)),
+                                      expected=row.worktree)
+            _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), document))
+            _staff_records[assignments] = _StaffRecordTemplate(root, repo, record_file.read_text(encoding="utf-8"))
+        else:
+            text = template.text.replace(json.dumps(str(template.repo))[1:-1], json.dumps(str(repo))[1:-1])
+            _ = record_file.write_text(text.replace(json.dumps(str(template.root))[1:-1], json.dumps(str(root))[1:-1]),
+                                       encoding="utf-8")
+        yield
 
 
 # A release checkpoints the current worktree; each fake berth keeps its own board.
@@ -80,6 +203,58 @@ class SummaryReport(TypedDict):
     synced_at: str
     synced_tip: str
 
+def remove_generation_schema(connection: sqlite3.Connection) -> None:
+    """Reconstruct the pre-30 judgment schema before a fixture tests an older upgrade."""
+    _ = connection.execute("DROP VIEW active_judgments")
+    _ = connection.execute("DROP TABLE rule_generations")
+    _ = connection.execute("ALTER TABLE judgments DROP COLUMN generation")
+    remove_finding_anchor_schema(connection)
+    # Migration 29's view exists on copies that have already run it.
+    for statement in style_ledger.MIGRATIONS[29].split(";"):
+        if statement.strip():
+            _ = connection.execute(statement)
+
+
+def remove_finding_anchor_schema(connection: sqlite3.Connection) -> None:
+    """A pre-32 fixture has no recorded source anchors."""
+    _ = connection.execute("DROP TABLE ticket_counter")
+    _ = connection.execute("ALTER TABLE held_findings DROP COLUMN anchor_commit")
+    _ = connection.execute("ALTER TABLE held_findings DROP COLUMN followed_from_commit")
+
+
+def _copy_fixture_file(source: str, destination: str) -> str:
+    """Link a Git object file, which Git never changes in place; copy each other file, which a test can change."""
+    if f"{os.sep}.git{os.sep}objects{os.sep}" in source:
+        os.link(source, destination)
+        return destination
+    return shutil.copy2(source, destination)
+
+
+def seeded_ledger_init(seed: Path) -> Callable[..., None]:
+    """Copy a migrated empty ledger to where a writable ledger would create a new one.
+
+    The seed holds the bytes that the migrations write to a new database, so the ledger opens the same schema.
+    """
+    create = cast(Callable[..., None], style_ledger.Ledger.__init__)
+    migrations = dict(style_ledger.MIGRATIONS)
+
+    def init(ledger: style_ledger.Ledger, repo: Path, database: Path, **options: object) -> None:
+        writable = options.get("access", style_ledger.LedgerAccess.READ_WRITE) == style_ledger.LedgerAccess.READ_WRITE
+        if writable and style_ledger.MIGRATIONS == migrations and not database.exists():
+            database.parent.mkdir(parents=True, exist_ok=True)
+            staged = database.with_name(f".{database.name}.seed")
+            _ = shutil.copyfile(seed, staged)
+            try:
+                os.link(staged, database)
+            except FileExistsError:
+                pass
+            finally:
+                staged.unlink()
+        create(ledger, repo, database, **options)
+
+    return init
+
+
 class LedgerTestCase(unittest.TestCase):
     root: Path = Path()
 
@@ -96,16 +271,27 @@ class LedgerTestCase(unittest.TestCase):
 
     template_repo: Path = Path()
     template_tip: str = ""
+    staff_seed: ClassVar[str] = ""
+    ledger_seed: ClassVar[Path] = Path()
 
     @classmethod
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
+        # One oracle serves the class: no test changes its binary or the selected reader.
+        _ = cls.enterClassContext(oracle_reader())
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "sample"
+        config = cls.template_repo.parent / "config"
+        _ = write_config_fixture(config / "style_ledger.conf", "# whole: 1..\nwrite.lock_attempts=3\n")
+        _ = config_environment(config)
+        _ = cast(object, cls.enterClassContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)})))
         cls.template_repo.mkdir()
         fixture = cls(methodName="runTest")
         fixture.repo = cls.template_repo
         _ = fixture.git("init", "-q", "--initial-branch=main")
+        for sample in (cls.template_repo / ".git/hooks").glob("*.sample"):
+            sample.unlink()  # Git never runs a sample hook, and each test copies fewer files.
+        _ = fixture.git("config", "maintenance.auto", "false")
         _ = fixture.git("config", "user.name", "Ledger tests")
         _ = fixture.git("config", "user.email", "ledger-tests@example.invalid")
         fixture.write("Cargo.toml", '[workspace]\nmembers = ["crates/alpha", "crates/beta"]\nresolver = "2"\n')
@@ -121,20 +307,35 @@ class LedgerTestCase(unittest.TestCase):
         fixture.write("crates/alpha/vendor/embedded.rs", "pub fn embedded() {}\n")
         fixture.write("README.md", "A sample workspace\n")
         cls.template_tip = fixture.commit("Create workspace")
+        with style_staff_fixture(cls.template_repo.parent, cls.template_repo):
+            cls.staff_seed = (cls.template_repo.parent / "staff.json").read_text(encoding="utf-8")
+        cls.ledger_seed = cls.template_repo.parent / "ledger-seed.sqlite"
+        style_ledger.Ledger(cls.template_repo, cls.ledger_seed).close()
 
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.repo = self.root / "sample"
         self.rule_dir = self.root / "nate_style" / "rust"
-        _ = shutil.copytree(self.template_repo, self.repo, symlinks=True)
+        _ = shutil.copytree(self.template_repo, self.repo, symlinks=True, copy_function=_copy_fixture_file)
         self.rule_dir.mkdir(parents=True)
         self.initial_tip = self.template_tip
+        record = cast(dict[str, object], json.loads(self.staff_seed))
+        for member in cast(list[dict[str, object]], record["rows"]):
+            for field in ("doc", "worktree"):
+                if field in member:
+                    location = cast(dict[str, str], member[field])
+                    relative = Path(location["path"]).relative_to(self.template_repo.parent)
+                    location["path"] = str(self.root / relative)
+        _ = (self.root / "staff.json").write_text(json.dumps(record), encoding="utf-8")
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "HERDR_BIN": MISSING_HERDR_BIN,
             "STYLE_LEDGER_STATE_DIR": str(self.root / "state"),
             "STYLE_HISTORY_NATE_STYLE_DIR": str(self.rule_dir.parent),
         })))
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", self.rule_dir.parent))
+        _ = self.enterContext(mock.patch.object(style_ledger.Ledger, "__init__", seeded_ledger_init(self.ledger_seed)))
 
     def git(self, *arguments: str) -> str:
         return subprocess.run(
@@ -151,8 +352,12 @@ class LedgerTestCase(unittest.TestCase):
 
     def commit(self, message: str) -> str:
         _ = self.git("add", "--all")
-        _ = self.git("commit", "-q", "-m", message)
-        return self.git("rev-parse", "HEAD")
+        summary = self.git("-c", "core.abbrev=no", "commit", "-m", message)
+        # The summary line names the new commit in full, so no rev-parse process is needed.
+        named = re.match(r"\[.*? ([0-9a-f]{40,64})\] ", summary)
+        if named is None:
+            raise AssertionError(f"git commit printed no commit id: {summary}")
+        return named.group(1)
 
     def rule(self, name: str, metadata: str = "tier: C\nfamily: names\ninput_scope: file\n") -> str:
         _ = (self.rule_dir / f"{name}.md").write_text(f"---\n{metadata}---\n# {name}\n")
@@ -164,8 +369,21 @@ class LedgerTestCase(unittest.TestCase):
 
     def cli_command(self, arguments: tuple[str, ...]) -> list[str]:
         prefix = 2 if arguments[0] in ("ticket", "handoff", "tip", "held", "unit") else 1
-        return [sys.executable, str(Path(style_ledger.__file__)), *arguments[:prefix],
+        return [str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(style_ledger.__file__)), *arguments[:prefix],
                 "--repo", str(self.repo), *arguments[prefix:]]
+
+    def forget_tips(self) -> None:
+        """Drop the process tip cache, as a new ledger process starts with none."""
+        read_tip = cast(Callable[[Path, str], style_ledger.RepositoryTip], vars(style_ledger)["_read_tip"])
+        cast(Callable[[], None], getattr(read_tip, "cache_clear"))()
+
+    @contextmanager
+    def tip_builds(self) -> Generator[mock.MagicMock]:
+        """Spy on each tip build. Drop the process tip cache first, so the spy sees each read."""
+        self.forget_tips()
+        builder = cast(Callable[[Path, str], style_ledger.RepositoryTip], vars(style_ledger)["_tip"])
+        with mock.patch.object(style_ledger, "_tip", wraps=builder) as builds:
+            yield builds
 
     def cli(self, *arguments: str, success: bool = True) -> subprocess.CompletedProcess[str]:
         # main owns and closes its ledger each call; only argparse's argv is process-global.
@@ -198,7 +416,7 @@ class LedgerTestCase(unittest.TestCase):
 
     def record(
         self, rule_id: str, path: str, commit: str, verdict: str = "clean", *,
-        rule_blob: str = "", detail: str = "", ticket: str = "unit-1",
+        rule_blob: str = "", detail: str = "", ticket: str = "27001",
         input_scope: style_ledger.DeclaredInputScope = style_ledger.DeclaredInputScope.RULE,
     ) -> None:
         _ = self.cli(
@@ -213,26 +431,28 @@ class LedgerTestCase(unittest.TestCase):
         return ledger
 
     def judgment_rows(self, database: Path) -> list[tuple[object, ...]]:
-        with sqlite3.connect(database) as connection:
+        with closing(sqlite3.connect(database)) as connection, connection:
             return cast(list[tuple[object, ...]], connection.execute("SELECT * FROM judgments ORDER BY id").fetchall())
 
     def site_fixture(self, family: rules.Family = "names", *, rule_name: str = "site-rule",
                      scope: str = "file", source: str = "fn work() {\n    let old = 791;\n}\n",
                      line: int = 2, before: str = "old", kind: style_ledger.FindingKind = "rename",
+                     keep_ticket_open: bool = False,
                      ) -> tuple[style_ledger.Ledger, str, style_ledger.HeldFinding]:
         rule = self.rule(rule_name, f"tier: C\nfamily: {family}\ninput_scope: {scope}\n")
         self.write(PARENT_FILE, source)
         tip = self.commit("Source site")
         ledger = self.ledger()
         ledger.set_tip(tip)
-        ledger.ticket_add("judge-1", "judge", "read", family, "crates/alpha", [PARENT_FILE], [rule])
-        ledger.ticket_assign("judge-1", "main")
-        _ = ledger.ticket_base("judge-1")
+        ledger.ticket_add("4001", ticket_owner_id("judge"), "read", family, "crates/alpha", [PARENT_FILE], [rule])
+        ledger.ticket_assign("4001", "main")
+        _ = ledger.ticket_base("4001")
         finding = ledger.hold(rule, PARENT_FILE, line, source.splitlines()[line - 1], kind, before, "fresh",
-                              self.blob(rule), "judge-1")
-        ledger.record(rule, PARENT_FILE, tip, self.blob(rule), "held", ticket="judge-1", worker="test",
+                              self.blob(rule), "4001")
+        ledger.record(rule, PARENT_FILE, tip, self.blob(rule), "held", ticket="4001", worker="test",
                       input_scope=style_ledger.DeclaredInputScope.RULE)
-        ledger.ticket_drop("judge-1")
+        if not keep_ticket_open:
+            ledger.ticket_drop("4001")
         ledger.file_held(finding.finding_id, self.root / "decision.md")
         return ledger, rule, ledger.named_held([finding.finding_id])[0]
 
@@ -242,13 +462,30 @@ class LedgerTestCase(unittest.TestCase):
         proof = cast(Callable[[style_ledger.HeldFinding, str], style_ledger.SiteEvidence], getattr(ledger, "_site_proof"))
         return proof(finding, at)
 
+    def expected_site(self, ledger: style_ledger.Ledger, finding: style_ledger.HeldFinding,
+                      path: str, line: int) -> style_ledger.UnchangedSite:
+        anchor = ledger.finding_anchor(finding)
+        self.assertIsInstance(anchor, style_ledger.FindingAnchor)
+        assert isinstance(anchor, style_ledger.FindingAnchor)
+        return style_ledger.UnchangedSite(path, line, anchor)
+
+    def site_with_comment_checkpoint(self) -> tuple[style_ledger.Ledger, style_ledger.HeldFinding, str, str]:
+        """A real judgment at base, before its read ticket adds a leading comment."""
+        ledger, _, finding = self.site_fixture(
+            source="fn work(old: usize) -> usize { old }\n", line=1, keep_ticket_open=True)
+        base = self.git("rev-parse", "HEAD")
+        checkpoint = self.commit_tip(ledger, {PARENT_FILE: "// Judging ticket's comment.\nfn work(old: usize) -> usize { old }\n"})
+        ledger.ticket_checkpoint("4001", checkpoint)
+        ledger.ticket_drop("4001")
+        return ledger, finding, base, checkpoint
+
     def assert_extern_owner_move_refused(self, work: str) -> None:
         source = ("fn container() {\n    extern fn first() {\n        " + work
                   + " work() {\n            let old = 791;\n        }\n    }\n    extern fn second() {}\n}\n")
         ledger, _, finding = self.site_fixture(source=source, line=4)
         # Establish that the qualified items are readable, rather than merely refusing the whole file.
         tip = self.commit_tip(ledger, {PARENT_FILE: "// header\n" + source})
-        self.assertEqual(self.strict_site(ledger, finding, tip), style_ledger.UnchangedSite(PARENT_FILE, 5))
+        self.assertEqual(self.strict_site(ledger, finding, tip), self.expected_site(ledger, finding, PARENT_FILE, 5))
         moved = ("fn container() {\n    extern fn first() {}\n    extern fn second() {\n        " + work
                  + " work() {\n            let old = 791;\n        }\n    }\n}\n")
         tip = self.commit_tip(ledger, {PARENT_FILE: moved})
@@ -292,7 +529,7 @@ class LedgerTestCase(unittest.TestCase):
             "--files", json.dumps(list(self.sources[:2])), "--rules", json.dumps(rule_ids),
         )
 
-    def hold_finding(self, rule: str, line: int, *, ticket: str = "external-1", rule_blob: str = "") -> str:
+    def hold_finding(self, rule: str, line: int, *, ticket: str = "36001", rule_blob: str = "") -> str:
         return self.cli(
             "held", "add", "--rule", rule, "--path", self.sources[0], "--line", str(line),
             "--text", f"pub fn old_name_{line}() {{}}", "--kind", "rename", "--before", "old_name",
@@ -318,13 +555,40 @@ class LedgerTestCase(unittest.TestCase):
             ).fetchone())
         return row[0]
 
+    def checkpointed_decision_ticket(self) -> tuple[style_ledger.Ledger, str, Path, tuple[str, ...], str]:
+        """A checkpointed proposal that applied both of its approved enum renames."""
+        rule, issue, ids = self.decision_findings()
+        ledger = self.ledger()
+        ledger.set_tip(self.initial_tip, "main")
+        ledger.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "crates/alpha", list(self.sources[:2]), [rule],
+                          proposal=str(issue), finding_ids=ids)
+        ledger.ticket_assign("1", "main")
+        for path in self.sources[:2]:
+            self.write(path, "pub enum Outcome { New }\n")
+        checkpoint = self.commit("Apply both approved renames")
+        ledger.set_tip(checkpoint, "main")
+        ledger.ticket_checkpoint("1", checkpoint)
+        return ledger, rule, issue, ids, checkpoint
+
+    def withdrawn_checkpointed_ticket(self) -> tuple[style_ledger.Ledger, str, Path, tuple[str, ...], str]:
+        """Reproduce the old withdrawal transaction's durable evidence after a checkpoint."""
+        ledger, rule, issue, ids, checkpoint = self.checkpointed_decision_ticket()
+        ledger.ticket_drop("1")
+        with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            _ = connection.execute("UPDATE tickets SET updated_at='withdrawal-time' WHERE id='1'")
+            _ = connection.executemany(
+                "UPDATE held_findings SET state='withdrawn',build_ticket='',updated_at='withdrawal-time' WHERE finding_id=?",
+                [(id,) for id in ids])
+            _ = connection.executemany("INSERT INTO rule_body_withdrawals VALUES (?,?)", [(id, "new-body") for id in ids])
+        return ledger, rule, issue, ids, checkpoint
+
     def assert_build_time_survives_reading(self, ledger: style_ledger.Ledger, finding_id: str) -> None:
         self.assertEqual(self.built_time(ledger, finding_id), "2026-10-27T10:00:00+00:00")
         with mock.patch.object(style_ledger, "_now", return_value="2026-10-28T11:00:00+00:00"):
             ledger.record_person_applied({finding_id: style_ledger.ReadByPerson("reader")})
         self.assertEqual(self.built_time(ledger, finding_id), "2026-10-27T10:00:00+00:00")
 
-    def refill_result(self, database: Path, unit: str = "names-unit") -> tuple[str, str, str, int, int, int, int]:
+    def refill_result(self, database: Path, unit: str = "names") -> tuple[str, str, str, int, int, int, int]:
         with closing(sqlite3.connect(database)) as connection:
             return cast(tuple[str, str, str, int, int, int, int], connection.execute(
                 "SELECT at,outcome,split_at,ready,changed,structure,other FROM refill_results WHERE unit=?", (unit,),
@@ -345,6 +609,14 @@ class LedgerTestCase(unittest.TestCase):
         ledger.file_held(finding.finding_id, issue)
         return finding, issue
 
+    def judging_ticket(self, ledger: style_ledger.Ledger, rule: str, path: str) -> str:
+        """Record the source revision before holding a fixture finding, independently of its build ticket."""
+        identity = ledger.next_ticket_id()
+        ledger.ticket_add(identity, ticket_owner_id("judging"), "read", "names", ".", [path], [rule])
+        ledger.ticket_assign(identity, "main")
+        _ = ledger.ticket_base(identity)
+        return identity
+
     def binding_ticket(self, source: str, pairs: tuple[tuple[int, str, str], ...]) -> tuple[style_ledger.Ledger, Path, str]:
         rule = self.rule("prefer-type-named-fields-and-bindings")
         path = self.sources[0]
@@ -352,15 +624,18 @@ class LedgerTestCase(unittest.TestCase):
         base = self.commit("Binding declarations before the ticket")
         ledger = self.ledger()
         issue = self.root / "bindings.md"
+        _ = ledger.next_ticket_id()
+        judging = self.judging_ticket(ledger, rule, path)
         ids: list[str] = []
         for line, old, new in pairs:
-            finding = ledger.hold(rule, path, line, source.splitlines()[line - 1], "rename", old, new, self.blob(rule), "outside")
+            finding = ledger.hold(rule, path, line, source.splitlines()[line - 1], "rename", old, new, self.blob(rule), judging)
             ledger.file_held(finding.finding_id, issue)
             ids.append(finding.finding_id)
-        ledger.ticket_add("names-1", "names", "proposal", "names", "crates/alpha", [path], [rule],
+        ledger.ticket_drop(judging)
+        ledger.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "crates/alpha", [path], [rule],
                           proposal=str(issue), finding_ids=tuple(ids))
-        ledger.ticket_assign("names-1", "main")
-        self.assertEqual(ledger.ticket_base("names-1"), base)
+        ledger.ticket_assign("1", "main")
+        self.assertEqual(ledger.ticket_base("1"), base)
         return ledger, issue, base
 
     def held_rows(self, database: Path) -> list[tuple[object, ...]]:
@@ -368,7 +643,7 @@ class LedgerTestCase(unittest.TestCase):
             return cast(list[tuple[object, ...]], connection.execute("SELECT * FROM held_findings ORDER BY finding_id").fetchall())
 
     def checkpointed_type_findings(self) -> tuple[style_ledger.Ledger, str, str, str]:
-        """Two filed type findings; names-1 holds the first and merged at a checkpoint after the initial tip."""
+        """Two filed type findings; 1 holds the first and merged at a checkpoint after the initial tip."""
         rule, issue, _ = self.decision_findings()
         self.write(self.sources[2], "pub fn checkpoint() {}\n")
         checkpoint = self.commit("Build the type change")
@@ -378,10 +653,10 @@ class LedgerTestCase(unittest.TestCase):
                                     "outside") for line in (1, 2))
         for finding in (built, other):
             ledger.file_held(finding.finding_id, issue)
-        ledger.ticket_add("names-1", "names", "proposal", "names", "crates/beta", [self.sources[2]], [rule],
+        ledger.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "crates/beta", [self.sources[2]], [rule],
                           proposal=str(issue), finding_ids=(built.finding_id,))
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
-            _ = connection.execute("UPDATE tickets SET state='merged',checkpoint=? WHERE id='names-1'", (checkpoint,))
+            _ = connection.execute("UPDATE tickets SET state='merged',checkpoint=? WHERE id='1'", (checkpoint,))
         return ledger, built.finding_id, other.finding_id, checkpoint
 
     def assert_refused_after_a_write_during_the_check(self, ledger: style_ledger.Ledger, finding_id: str,
@@ -407,7 +682,7 @@ class LedgerTestCase(unittest.TestCase):
         self.assertEqual(self.held_rows(ledger.database), before)
 
     def judged_type_finding(self) -> tuple[style_ledger.Ledger, str, str]:
-        """A filed type finding judged by the read ticket names-1, which starts at the initial tip; and a later tip."""
+        """A filed type finding judged by the read ticket 1, which starts at the initial tip; and a later tip."""
         rule, issue, _ = self.decision_findings()
         self.write(self.sources[2], "pub fn judged() {}\n")
         judged = self.commit("Judge the finding")
@@ -415,26 +690,28 @@ class LedgerTestCase(unittest.TestCase):
         ledger.set_tip(judged, "main")
         finding = ledger.hold(rule, self.sources[2], 1, "value", "type", "u32", "u64", self.blob(rule), "outside")
         ledger.file_held(finding.finding_id, issue)
-        ledger.ticket_add("names-1", "names", "read", "names", "crates/beta", [self.sources[2]], [rule])
+        ledger.ticket_add("1", ticket_owner_id("names"), "read", "names", "crates/beta", [self.sources[2]], [rule])
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
-            _ = connection.execute("UPDATE tickets SET base=? WHERE id='names-1'", (self.initial_tip,))
-            _ = connection.execute("UPDATE held_findings SET ticket='names-1' WHERE finding_id=?",
+            _ = connection.execute("UPDATE tickets SET base=? WHERE id='1'", (self.initial_tip,))
+            _ = connection.execute("UPDATE held_findings SET ticket='1' WHERE finding_id=?",
                                    (finding.finding_id,))
         return ledger, finding.finding_id, judged
 
     def widen_ticket(self) -> tuple[style_ledger.Ledger, Path]:
-        """An approved proposal ticket names-1 that builds the finding in the first source, and its ledger."""
+        """An approved proposal ticket 1 that builds the finding in the first source, and its ledger."""
         rule, issue, ids = self.decision_findings()
         _ = issue.write_text("---\nstatus: open\ntags: [proposal, style]\nunit: names\nplan: approved\n"
                              + f"style_rule: {rule}\nstyle_crate: crates/alpha\n"
                              + f"style_rule_blob: {self.blob(rule)}\n---\n")
         ledger = self.ledger()
-        ledger.ticket_add("names-1", "names", "proposal", "names", "crates/alpha", [self.sources[0]], [rule],
+        ledger.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "crates/alpha", [self.sources[0]], [rule],
                           proposal=str(issue), finding_ids=ids[:1])
         return ledger, issue
 
-    def widen(self, *paths: str, ticket: str = "names-1", reason: str = "the move needs a new file",
+    def widen(self, *paths: str, ticket: str = "1", reason: str = "the move needs a new file",
               by: str = "showrunner") -> tuple[int, str]:
+        from scripts.style import style_plan
+
         output = io.StringIO()
         with redirect_stdout(output), redirect_stderr(output):
             result = style_plan.main(["widen", "--repo", str(self.repo), "--ticket", ticket, "--files", *paths,
@@ -463,8 +740,8 @@ class LedgerTestCase(unittest.TestCase):
         """Unfiled findings in path (a.rs unless named), renames of Parent::old unless named, that a dropped read ticket
         judged at the head of main."""
         rule = self.rule("names")
-        ticket = f"judge-{len(ledger.held_findings(style_ledger.AllHeldFindings()))}"
-        ledger.ticket_add(ticket, "judge", "read", "names", "crates/alpha", [path], [rule])
+        ticket = f"{4000 + len(ledger.held_findings(style_ledger.AllHeldFindings()))}"
+        ledger.ticket_add(ticket, ticket_owner_id("judge"), "read", "names", "crates/alpha", [path], [rule])
         ledger.ticket_assign(ticket, "main")
         _ = ledger.ticket_base(ticket)
         findings = tuple(ledger.hold(rule, path, line, text, kind, before, after, self.blob(rule), ticket)
@@ -519,8 +796,8 @@ class LedgerTestCase(unittest.TestCase):
             if updated != (self.repo / path).read_text():
                 _ = self.commit_tip(ledger, {path: updated})
         rule = self.rule("names")
-        ticket = f"built-{len(ledger.held_findings(style_ledger.AllHeldFindings()))}"
-        ledger.ticket_add(ticket, "built", "read", "names", "/".join(path.split("/")[:2]), [path], [rule])
+        ticket = f"{25000 + len(ledger.held_findings(style_ledger.AllHeldFindings()))}"
+        ledger.ticket_add(ticket, ticket_owner_id("built"), "read", "names", "/".join(path.split("/")[:2]), [path], [rule])
         ledger.ticket_assign(ticket, "main")
         _ = ledger.ticket_base(ticket)
         finding_id = ledger.hold(rule, path, line, f"built {before} to {after}", kind, before, after, self.blob(rule), ticket).finding_id
@@ -589,9 +866,9 @@ class LedgerTestCase(unittest.TestCase):
         if case == "fork":
             _ = self.built_finding(ledger, PARENT_FILE, "Trait::old", "Trait::other")
         if case == "open build":
-            ledger.ticket_add("names-1", "names", "proposal", "names", "crates/alpha", [PARENT_FILE], [self.rule("names")],
+            ledger.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "crates/alpha", [PARENT_FILE], [self.rule("names")],
                               proposal=str(self.root / "decision.md"), finding_ids=(finding_id,))
-            ledger.ticket_assign("names-1", "main")
+            ledger.ticket_assign("1", "main")
         _ = self.commit_tip(ledger, {PARENT_FILE: source.replace("fn old", "fn new")})
         before = self.held_rows(ledger.database)
         answers = iter((True,))
@@ -603,7 +880,7 @@ class LedgerTestCase(unittest.TestCase):
         self.assertNotIsInstance(outcome, style_ledger.DeclarationMoved)
         self.assertEqual(self.held_rows(ledger.database), before)
         if case == "open build":
-            ledger.ticket_drop("names-1")
+            ledger.ticket_drop("1")
 
     def assert_changed_trait_membership_is_left(self, before_header: str, after_header: str) -> None:
         ledger = self.ledger()
@@ -626,6 +903,8 @@ class LedgerTestCase(unittest.TestCase):
     def renamed_binding(self, ledger: style_ledger.Ledger, built_path: str, before: str, after: str) -> str:
         """A filed rename of the binding ws in fn old, a built rename of fn old at built_path, and a tip that renames
         only the fn. The step follows the finding to fn new."""
+        from scripts.style import declarations
+
         function = "pub fn old() {\n    let ws = 1;\n}\n"
         _ = self.commit_tip(ledger, {PARENT_FILE: function, MOVED_FILE: "pub fn caller() {\n    crate::a::old();\n}\n"})
         _, (finding_id,) = self.judge_parent(ledger, ((2, "let ws = 1;"),), before="ws", after="workspace")
@@ -640,6 +919,8 @@ class LedgerTestCase(unittest.TestCase):
 
     def assert_gone_from_file(self, ledger: style_ledger.Ledger, finding_id: str, approved: Callable[[Path], bool]) -> None:
         """The declaration step leaves the filed finding on struct Parent gone from its file and writes nothing."""
+        from scripts.style import declarations
+
         filed = ledger.held_findings(style_ledger.HeldFindingsInState("filed"))[0]
         before = self.held_rows(ledger.database)
         left, = ledger.follow_declarations([finding_id], ledger.synced_commit(), approved).outcomes
@@ -671,6 +952,8 @@ class LedgerTestCase(unittest.TestCase):
 
     def assert_method_rename_built_in_place(self, ledger: style_ledger.Ledger, finding_id: str) -> None:
         """The step builds the filed rename of Parent::old to Parent::new at fn new in impl Parent in a.rs."""
+        from scripts.style import declarations
+
         filed = next(finding for finding in ledger.held_findings(style_ledger.AllHeldFindings()) if finding.finding_id == finding_id)
         renamed, = self.follow_approved(ledger, [finding_id])
         self.assertEqual(renamed, style_ledger.DeclarationRenamed(
@@ -712,54 +995,16 @@ class LedgerTestCase(unittest.TestCase):
         content = (self.repo / relative).read_text()
         self.write(relative, "// A note.\n/// Returns the value.\n" + content.replace("{ 1 }", "{\n    // One.\n    1\n}"))
 
-    def record_while_stalled(self, stalled: str, write: Callable[[style_ledger.Ledger], object]) -> None:
-        """A second ledger records a verdict before write may leave style_ledger.<stalled>."""
-        original = cast(Callable[..., object], getattr(style_ledger, stalled))
-        started, release = threading.Event(), threading.Event()
-
-        def stall(*arguments: object) -> object:
-            if not started.is_set():
-                started.set()
-                self.assertTrue(release.wait(TEST_HANG_GUARD_SECS), "stalled writer was not released")
-            return original(*arguments)
-
-        _ = self.enterContext(mock.patch.object(style_ledger, "BUSY_TIMEOUT_SECONDS", 0.5))
-        rule = self.rule("concurrent")
-        recorder = self.ledger()
-        failures: list[BaseException] = []
-
-        def run() -> None:
-            # A connection serves only the thread that opened it.
-            try:
-                with style_ledger.open_ledger(self.repo) as writer:
-                    _ = write(writer)
-            except BaseException as error:
-                failures.append(error)
-
-        with mock.patch.object(style_ledger, stalled, side_effect=stall):
-            thread = threading.Thread(target=run)
-            thread.start()
-            try:
-                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS), "writer did not reach its stalled operation")
-                recorder.record(rule, self.sources[2], self.initial_tip, self.blob(rule), "clean",
-                                ticket="unit-1", worker="test-worker")
-            finally:
-                release.set()
-                thread.join(timeout=TEST_HANG_GUARD_SECS)
-            self.assertFalse(thread.is_alive(), "released writer did not finish")
-        self.assertEqual(failures, [])
-        self.assertEqual(self.states(rule)[self.sources[2]], "current")
-
     def judge_while_loading_rules(self, changes: int) -> tuple[style_ledger.Ledger, str, mock.MagicMock]:
-        """A names-1 ticket ready to checkpoint, and a catalog load whose first changes calls record a newer verdict for it."""
+        """A 1 ticket ready to checkpoint, and a catalog load whose first changes calls record a newer verdict for it."""
         rule = self.rule("read")
         path = self.sources[0]
         ledger = self.ledger()
         ledger.set_tip(self.initial_tip, "main")
-        ledger.ticket_add("names-1", "names", "read", "names", "crates/alpha", [path], [rule])
-        ledger.ticket_assign("names-1", "main")
-        _ = ledger.ticket_base("names-1")
-        self.record(rule, path, self.initial_tip, "fixed", ticket="names-1")
+        ledger.ticket_add("1", ticket_owner_id("names"), "read", "names", "crates/alpha", [path], [rule])
+        ledger.ticket_assign("1", "main")
+        _ = ledger.ticket_base("1")
+        self.record(rule, path, self.initial_tip, "fixed", ticket="1")
         self.write(path, "pub fn renamed() -> u32 { 1 }\n")
         checkpoint = self.commit("Ticket checkpoint")
         original = rules.load_rules
@@ -773,22 +1018,22 @@ class LedgerTestCase(unittest.TestCase):
                     _ = connection.execute(
                         'INSERT INTO judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",verdict,verdict_detail,ticket,worker,recorded_at,declared_scope) '
                         + 'SELECT rule,rule_blob,input_scope,input_fingerprint,path,"commit",verdict,verdict_detail,ticket,?,?,declared_scope '
-                        + "FROM judgments WHERE ticket='names-1' LIMIT 1",
+                        + "FROM judgments WHERE ticket='1' LIMIT 1",
                         (f"worker-{len(loads)}", datetime.now(timezone.utc).isoformat()))
             return original(repo)
 
         return ledger, checkpoint, self.enterContext(mock.patch.object(rules, "load_rules", side_effect=load))
 
     def removed_ticket(self) -> tuple[style_ledger.Ledger, str, str]:
-        """An assigned names-1 read ticket on the first two sources under a crate-scope rule, started at the initial tip."""
+        """An assigned 1 read ticket on the first two sources under a crate-scope rule, started at the initial tip."""
         rule = self.rule("read", "tier: C\nfamily: names\ninput_scope: crate\n")
         ledger = self.ledger()
         ledger.set_tip(self.initial_tip, "main")
-        ledger.ticket_add("names-1", "names", "read", "names", "crates/alpha", list(self.sources[:2]), [rule])
-        ledger.ticket_assign("names-1", "main")
-        return ledger, rule, ledger.ticket_base("names-1")
+        ledger.ticket_add("1", ticket_owner_id("names"), "read", "names", "crates/alpha", list(self.sources[:2]), [rule])
+        ledger.ticket_assign("1", "main")
+        return ledger, rule, ledger.ticket_base("1")
 
-    def record_removed(self, ledger: style_ledger.Ledger, rule: str, path: str, commit: str, ticket: str = "names-1") -> None:
+    def record_removed(self, ledger: style_ledger.Ledger, rule: str, path: str, commit: str, ticket: str = "1") -> None:
         ledger.record(rule, path, commit, self.blob(rule), "removed", ticket=ticket, worker="test-worker")
 
     def cell_rows(self, ledger: style_ledger.Ledger, path: str) -> list[tuple[str, str]]:
@@ -797,17 +1042,18 @@ class LedgerTestCase(unittest.TestCase):
                 'SELECT "commit",verdict FROM judgments WHERE path=? ORDER BY id', (path,)).fetchall())
 
     def removed_by_another_ticket(self) -> tuple[style_ledger.Ledger, str, str, str]:
-        """names-1 judges both sources at the initial tip; other-names-1 deletes the second source, and the file comes back."""
+        """1 judges both sources at the initial tip; 8001 deletes the second source, and the file comes back."""
         ledger, rule, _ = self.removed_ticket()
         kept, path = self.sources[:2]
         for source in (kept, path):
-            self.record(rule, source, self.initial_tip, ticket="names-1")
-        ledger.ticket_add("other-names-1", "other-names", "read", "names", "crates/alpha", [path], [rule])
-        ledger.ticket_assign("other-names-1", "main")
-        _ = ledger.ticket_base("other-names-1")
+            self.record(rule, source, self.initial_tip, ticket="1")
+        ledger.ticket_add("8001", ticket_owner_id("other-names"), "read", "names", "crates/alpha", [path], [rule])
+        with legacy_overlapping_tickets():
+            ledger.ticket_assign("8001", "main")
+        _ = ledger.ticket_base("8001")
         original = (self.repo / path).read_text()
         (self.repo / path).unlink()
-        self.record_removed(ledger, rule, path, self.commit("Another ticket deletes the file"), ticket="other-names-1")
+        self.record_removed(ledger, rule, path, self.commit("Another ticket deletes the file"), ticket="8001")
         self.write(path, original)
         return ledger, rule, path, self.commit("The file comes back")
 
@@ -838,7 +1084,7 @@ class LedgerTestCase(unittest.TestCase):
         rule = self.rule(f"structure-{ticket}", "tier: D\nfamily: modules\n")
         ledger = self.ledger()
         ledger.set_tip(self.initial_tip, "main")
-        ledger.ticket_add(ticket, "modules-unit", "structure", "modules", "crates/alpha", [], [rule])
+        ledger.ticket_add(ticket, ticket_owner_id("modules"), "structure", "modules", "crates/alpha", [], [rule])
         ledger.ticket_assign(ticket, "main")
         self.record(rule, "crates/alpha", self.initial_tip, "waived", detail="accepted", ticket=ticket)
 
@@ -852,8 +1098,9 @@ class LedgerTestCase(unittest.TestCase):
                 "SELECT state,reservation_session_dir,reservation_phase FROM tickets WHERE id=?", (ticket,)).fetchone())
 
     def yield_proposal(self, kept: tuple[str, str, str, str], freed: tuple[str, str, str, str],
-                       files: dict[str, str] | None = None) -> tuple[str, str, Path]:
-        """Add an assigned proposal ticket proposal-1 with one finding at each (path, kind, before, after), at a tip
+                       files: dict[str, str] | None = None, *,
+                       companions: tuple[tuple[str, str, str, str], ...] = ()) -> tuple[str, str, Path]:
+        """Add an assigned proposal ticket 7001 with one finding at each (path, kind, before, after), at a tip
         that adds files; return the kept finding, the finding to yield and the decision."""
         rule = self.rule("decision")
         for path, text in (files or {}).items():
@@ -862,14 +1109,15 @@ class LedgerTestCase(unittest.TestCase):
         ledger = self.ledger()
         issue = self.root / "issues/decision.md"
         identities: list[str] = []
-        for line, (path, kind, before, after) in enumerate((kept, freed), 1):
+        for line, (path, kind, before, after) in enumerate((kept, freed, *companions), 1):
             finding = ledger.hold(rule, path, line, "change", cast(style_ledger.FindingKind, kind), before, after,
                                   self.blob(rule), "outside")
             ledger.file_held(finding.finding_id, issue)
             identities.append(finding.finding_id)
-        ledger.ticket_add("proposal-1", "proposal", "proposal", "names", "crates/alpha", sorted({kept[0], freed[0]}),
+        paths = sorted({path for path, _, _, _ in (kept, freed, *companions)})
+        ledger.ticket_add("7001", ticket_owner_id("proposal"), "proposal", "names", "crates/alpha", paths,
                           [rule], proposal=str(issue), finding_ids=tuple(identities))
-        ledger.ticket_assign("proposal-1", "main")
+        ledger.ticket_assign("7001", "main")
         return identities[0], identities[1], issue
 
     yield_files: dict[str, str] = {

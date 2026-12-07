@@ -22,7 +22,7 @@ else
 fi
 
 die() { print -u2 -r -- "notifier.sh: $*"; exit 2 }
-usage() { die 'usage: notifier.sh new <instance> --every <min> (--run <cmd> | --to <target> (--command <text> | --prompt-file <path>)) [--from <sender>] [--check <cmd>] [--hold] [--aligned] [--timeout <s>]; start|resume|stop|pause|unpause|status|fire|restart|remove|health <instance>; interval <instance> <min>; align <instance> on|off; status|tick' }
+usage() { die 'usage: notifier.sh new <instance> --every <min> (--run <cmd> | --to <target> (--command <text> | --prompt scheduled)) [--from <sender>] [--check <cmd>] [--hold] [--aligned] [--timeout <s>]; start|resume|stop|pause|unpause|status|fire|restart|remove|health <instance>; interval <instance> <min>; align <instance> on|off; status|tick' }
 
 [[ $NOW == <0-> ]] || die "invalid clock: $NOW"
 
@@ -55,9 +55,9 @@ write_conf() {
     print -r -- "TARGET=${conf[TARGET]}"
     print -r -- "EVERY=${conf[EVERY]}"
     [[ -n ${conf[COMMAND]:-} ]] && print -r -- "COMMAND=${conf[COMMAND]}"
-    [[ -n ${conf[PROMPT_FILE]:-} ]] && print -r -- "PROMPT_FILE=${conf[PROMPT_FILE]}"
+    [[ -n ${conf[PROMPT]:-} ]] && print -r -- "PROMPT=${conf[PROMPT]}"
     [[ -n ${conf[RUN]:-} ]] && print -r -- "RUN=${conf[RUN]}"
-    print -r -- "FROM=${conf[FROM]}"
+    [[ ${conf[PROMPT]:-} != scheduled ]] && print -r -- "FROM=${conf[FROM]}"
     print -r -- "CHECK=${conf[CHECK]:-}"
     print -r -- "HOLD=${conf[HOLD]}"
     print -r -- "ALIGN=${conf[ALIGN]:-0}"
@@ -126,19 +126,19 @@ log_error() { print -r -- "$fired | $1" >> "$STATE_DIR/notifier.log" }
 
 cmd_new() {
   (( $# >= 2 )) || usage
-  local name=$1 dir lock_fd target='' every='' command='' prompt_file='' run='' sender='' check='' hold=0 align=0 timeout=120
+  local name=$1 dir lock_fd target='' every='' command='' prompt='' run='' sender='' check='' hold=0 align=0 timeout=120
   local command_given=0 prompt_given=0 run_given=0 state_created=0
   shift
   valid_name "$name"
   while (( $# )); do
     case $1 in
-      --to|--every|--command|--prompt-file|--run|--from|--check|--timeout)
+      --to|--every|--command|--prompt|--run|--from|--check|--timeout)
         (( $# >= 2 )) || usage
         case $1 in
           --to) target=$2 ;;
           --every) every=$2 ;;
           --command) command=$2; command_given=1 ;;
-          --prompt-file) prompt_file=$2; prompt_given=1 ;;
+          --prompt) prompt=$2; prompt_given=1 ;;
           --run) run=$2; run_given=1 ;;
           --from) sender=$2 ;;
           --check) check=$2 ;;
@@ -159,9 +159,8 @@ cmd_new() {
     (( command_given + prompt_given == 1 )) || usage
   fi
   (( command_given )) && [[ -z $command ]] && usage
-  (( prompt_given )) && [[ -z $prompt_file ]] && usage
+  (( prompt_given )) && [[ $prompt != scheduled ]] && usage
   [[ $timeout == <1-> ]] || die "timeout must be whole seconds above 0: $timeout"
-  [[ -z $prompt_file || $prompt_file == /* ]] || die 'prompt file must be absolute'
   [[ -n $sender ]] || sender=$name
   dir=$(instance_dir "$name")
   mkdir -p -- "$dir" || die "cannot create $dir"
@@ -170,7 +169,7 @@ cmd_new() {
   typeset -A conf state
   conf=(TARGET "$target" EVERY "$every" FROM "$sender" CHECK "$check" HOLD "$hold" ALIGN "$align" TIMEOUT "$timeout")
   (( command_given )) && conf[COMMAND]=$command
-  (( prompt_given )) && conf[PROMPT_FILE]=$prompt_file
+  (( prompt_given )) && conf[PROMPT]=$prompt
   (( run_given )) && conf[RUN]=$run
   if [[ ! -e $dir/state ]]; then
     state=(ENABLED 1 NEXT_DUE 0 LAST_SENT 0 LAST_RESTART 0 LAST_TARGET '')
@@ -223,7 +222,7 @@ cmd_state() {
 # Claim before checking or sending. A concurrent tick or manual fire cannot
 # claim the same scheduled slot twice.
 instance_tick() {
-  local name=$1 forced=$2 show_next=$3 dir lock_fd fired result rc socket
+  local name=$1 forced=$2 show_next=$3 dir lock_fd fired result rc socket prompt sender
   local check_pid watchdog_pid timeout_marker
   local -a check_words run_words send_args
   typeset -A conf state
@@ -258,12 +257,12 @@ instance_tick() {
     rc=$?
     kill -TERM "$watchdog_pid" 2>/dev/null
     wait "$watchdog_pid" 2>/dev/null
+    result="exit $rc"
     if [[ -e $timeout_marker ]]; then
       rm -f -- "$timeout_marker"
-      print -r -- "$fired | run timeout" >> "$dir/fire.log"
-    elif (( rc != 0 )); then
-      print -r -- "$fired | run exit $rc" >> "$dir/fire.log"
+      result=timeout
     fi
+    print -r -- "$fired | run result $result" >> "$dir/fire.log"
     return 0
   fi
 
@@ -300,7 +299,7 @@ instance_tick() {
     fi
   fi
 
-  socket=$(NOTIFIER_SESSIONS_DIR="$SESSIONS_DIR" "$PY" "$SESSIONS" socket "${conf[TARGET]}" 2>/dev/null)
+  socket=$(NOTIFIER_SESSIONS_DIR="$SESSIONS_DIR" "$PY" "$SESSIONS" member-socket "${conf[TARGET]}" 2>/dev/null)
   rc=$?
   if [[ -z $socket ]]; then
     # Exit 1 is no such live session. Any other failure is the lookup itself failing.
@@ -319,6 +318,23 @@ instance_tick() {
     fi
   fi
 
+  if [[ ${conf[PROMPT]:-} == scheduled ]]; then
+    prompt=$("$PY" "${SCRIPT:h:h}/production/update_registration.py" delivery --owner "${conf[TARGET]#session:}" 2>&1)
+    rc=$?
+    if (( rc != 0 )); then
+      print -u2 -r -- "notifier.sh: scheduled prompt failed for $name: ${(j: :)${(f)prompt}}"
+      return 0
+    fi
+    if [[ $prompt != *$'\n'* || -z ${prompt#*$'\n'} ]]; then
+      print -u2 -r -- "notifier.sh: scheduled prompt failed for $name: empty prompt or missing sender separator"
+      return 0
+    fi
+    sender=${prompt%%$'\n'*}
+    prompt=${prompt#*$'\n'}
+  else
+    sender=${conf[FROM]}
+  fi
+
   zsystem flock -f lock_fd "$dir/lock" || { log_error "lock failed: $name"; return 1; }
   read_state
   state[LAST_SENT]=$NOW
@@ -326,11 +342,11 @@ instance_tick() {
   write_state
   zsystem flock -u "$lock_fd"
 
-  send_args=(--to "uds:$socket" --from "${conf[FROM]}" --key "notifier-$name" --summary 'scheduled update' --timeout "${conf[TIMEOUT]}")
+  send_args=(--to "uds:$socket" --from "$sender" --key "notifier-$name" --summary 'scheduled update' --timeout "${conf[TIMEOUT]}")
   if [[ -n ${conf[COMMAND]:-} ]]; then
     send_args+=(--text "${conf[COMMAND]}")
   else
-    send_args+=(--file "${conf[PROMPT_FILE]}")
+    send_args+=(--text "$prompt")
   fi
   if [[ -n ${NOTIFIER_SEND:-} ]]; then
     result=$("$NOTIFIER_SEND" "${send_args[@]}" 2>&1)
@@ -394,8 +410,9 @@ cmd_status_all() {
 }
 
 cmd_health() {
-  local name=$1 dir last=0 line rc previous='' latest=''
-  typeset -A state
+  local name=$1 dir last=0 line previous='' latest=''
+  local result_pattern='\| exit ([0-9]+) \|'
+  typeset -A conf state
   valid_name "$name"
   if ! require_instance "$name" 2>/dev/null; then
     print -r -- 'failing: no instance'
@@ -416,15 +433,25 @@ cmd_health() {
     print -r -- 'ok: stopped'
     return 0
   fi
+  read_conf
+  if [[ -n ${conf[RUN]:-} ]]; then
+    # Older run logs omitted successes.
+    result_pattern='^[^|]+ \| run result (exit [0-9]+|timeout)$'
+  fi
   if [[ -r $dir/fire.log ]]; then
     while IFS= read -r line; do
-      if [[ $line =~ '\| exit ([0-9]+) \|' ]]; then
+      if [[ $line =~ $result_pattern ]]; then
         previous=$latest
         latest=$match[1]
       fi
     done < "$dir/fire.log"
   fi
-  if [[ -n $previous && -n $latest ]] && (( previous != 0 && latest != 0 )); then
+  if [[ -n ${conf[RUN]:-} ]]; then
+    if [[ -n $latest && $latest != 'exit 0' ]]; then
+      print -r -- "failing: last run $latest"
+      return 1
+    fi
+  elif [[ -n $previous && $previous != 0 && $latest != 0 ]]; then
     print -r -- "failing: last two sends exit $previous, $latest"
     return 1
   fi
@@ -443,10 +470,19 @@ launch_run() {
   local -a command
   command=(/usr/bin/env "HOME=$HOME" "PATH=$PATH" "NOTIFIER_STATE_DIR=$STATE_DIR"
     "NOTIFIER_SESSIONS_DIR=$SESSIONS_DIR" "NOTIFIER_NOW_EPOCH=$NOW" "$SCRIPT" run-due "$name")
+  launch_job "$label" "${command[@]}"
+}
+
+# One detached service launcher for scheduled runs and the repeat-notice drain.
+launch_job() {
+  local label=$1
+  shift
+  local -a command
+  command=("$@")
   case ${NOTIFIER_PLATFORM:-$OSTYPE} in
     linux*) systemd-run --user --collect --quiet --no-block --unit "$label" -- "${command[@]}" >/dev/null 2>&1 ;;
     darwin*)
-      command[-2,-1]=(run-due-and-remove "$name" "$label")
+      command=(/bin/sh -c '"$@"; launchctl remove "$0"' "$label" "${command[@]}")
       launchctl submit -l "$label" -- "${command[@]}" >/dev/null 2>&1 || return 1
       # macOS only registers a submitted job; kickstart starts it.
       launchctl kickstart "gui/$UID/$label" >/dev/null 2>&1 && return 0
@@ -469,6 +505,36 @@ clear_check() {
   log_error "clear-check: ${output//$'\n'/ / }"
 }
 
+question_push_job() {
+  local job=$1 output fired
+  if [[ -n ${NOTIFIER_SEND:-} ]]; then
+    output=$("$NOTIFIER_SEND" "$job" 2>&1)
+  else
+    output=$("$PY" "$SEND" "$job" 2>&1)
+  fi
+  if (( $? != 0 )) && [[ -n $output ]]; then
+    fired=$(fired_stamp)
+    log_error "$job: ${output//$'\n'/ / }"
+  fi
+}
+
+ensure_production_backup() {
+  [[ -z ${NOTIFIER_STATE_DIR:-} && $(hostname -s) == natedev ]] || return 0
+  local name=production-backup command backup_script="${SCRIPT:h:h}/production/log_backup.py"
+  [[ ! -r $STATE_DIR/$name/conf || ! -r $STATE_DIR/$name/state ]] || return 0
+  # The first successful hourly run ends the legacy LOG backup route.
+  command="${(q)PY} ${(q)backup_script} --hourly"
+  cmd_new "$name" --every 60 --run "$command" >/dev/null
+}
+
+ensure_refused_actions() {
+  [[ -z ${NOTIFIER_STATE_DIR:-} || ${NOTIFIER_REFUSED_ACTIONS:-} == 1 ]] || return 0
+  [[ $(hostname -s) == natedev ]] || return 0
+  local name=refused-actions
+  [[ ! -r $STATE_DIR/$name/conf || ! -r $STATE_DIR/$name/state ]] || return 0
+  cmd_new "$name" --every 1 --run "${(q)PY} -m scripts.production.refused_actions scan" >/dev/null
+}
+
 cmd_tick() {
   local tick_fd dir name fired
   local -a deferred_runs
@@ -477,12 +543,15 @@ cmd_tick() {
   [[ -e $STATE_DIR/.tick.lock ]] || : > "$STATE_DIR/.tick.lock"
   zsystem flock -t 0 -f tick_fd "$STATE_DIR/.tick.lock" || return 0
   print -r -- "$NOW" > "$STATE_DIR/.last_tick"
+  ensure_refused_actions || { fired=$(fired_stamp); log_error "cannot register the refusal scan"; }
+  ensure_production_backup || log_error "cannot register the production backup job"
   for dir in "$STATE_DIR"/*(/N); do
     [[ -r $dir/conf && -r $dir/state ]] || continue
     read_state
     [[ ${state[ENABLED]:-0} == 1 && ${state[NEXT_DUE]:-0} == <0-> ]] || continue
     (( NOW >= state[NEXT_DUE] )) || continue
     name=${dir:t}
+    [[ $name != refused-actions || $(hostname -s) == natedev ]] || continue
     read_conf
     if [[ -n ${conf[RUN]:-} ]]; then
       if ! launch_run "$name"; then
@@ -499,7 +568,40 @@ cmd_tick() {
   for name in "${deferred_runs[@]}"; do
     run_due "$name"
   done
+  if [[ -z ${NOTIFIER_STATE_DIR:-} ]]; then
+    launch_job "unit-run-end-recovery" "$PY" "${SCRIPT:h:h}/direct/progress_history.py" recover-run-ends
+  fi
   # After the unlock, so a slow check never holds the scheduled messages back.
+  local repeat_state=${NOTIFIER_REPEAT_STATE:-}
+  if [[ -z $repeat_state && -z ${NOTIFIER_STATE_DIR:-} ]]; then
+    repeat_state=${XDG_STATE_HOME:-$HOME/.local/state}/message/repeats
+  fi
+  if [[ -n $repeat_state && -d $repeat_state ]]; then
+    local -a drain_command
+    drain_command=(/usr/bin/env "HOME=$HOME" "PATH=$PATH"
+      "XDG_STATE_HOME=${XDG_STATE_HOME:-$HOME/.local/state}"
+      "SEND_REPEAT_STATE=$repeat_state")
+    [[ -z ${CONF_DIR:-} ]] || drain_command+=("CONF_DIR=$CONF_DIR")
+    drain_command+=("$PY" "${SEND:h}/repeat_guard.py" notices)
+    if [[ -n ${NOTIFIER_SEND:-} ]]; then
+      drain_command+=("$NOTIFIER_SEND" repeat-notices)
+    else
+      drain_command+=("$PY" "$SEND" repeat-notices)
+    fi
+    launch_job "send-repeat-notices-$$-$RANDOM" "${drain_command[@]}" || log_error "repeat drain launcher unavailable"
+
+  fi
+  local notify_state=${NOTIFY_STATE_DIR:-$HOME/.local/state/notify}
+  if [[ -z ${NOTIFIER_STATE_DIR:-} || -n ${NOTIFY_STATE_DIR:-} ]]; then
+    local question_pushes=$notify_state/question-pushes
+    local -a bindings=("$question_pushes"/*.json(N))
+    if (( ${#bindings} )) || [[ -s $notify_state/silence-kept.jsonl ]]; then
+      question_push_job question-push-drain
+    fi
+    if [[ -s $notify_state/silence-kept.jsonl && ! -e $notify_state/silence.json ]]; then
+      question_push_job question-push-release
+    fi
+  fi
   [[ -n $EMERGENCIES && -s $EMERGENCIES ]] && clear_check
   return 0
 }

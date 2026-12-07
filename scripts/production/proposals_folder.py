@@ -1,95 +1,94 @@
-"""Where a production's proposal issues live and which of them are its own.
-
-A leaf, so readers such as the footer counts import no cycle. Productions can share one issues
-folder, so a production's own proposals are those its proposer field names: the production or
-one of its units. A production below it answers for its own (user, 2026-10-27); `below` adds
-each production below it at any depth, and its units.
-"""
+"""Find proposal stores and join their proposers to the production's staff members."""
 from __future__ import annotations
 
-import re
+from collections.abc import Callable
 from pathlib import Path
 
-import showrunners
-from issues import Issue, open_issues
-# Callers such as rename_unit read the tag here.
-from issues import PROPOSAL_TAG as PROPOSAL_TAG
-from production_units import Refusal, production_field, unit_table
 
-PROPOSALS_FIELD = "Proposals"
+from scripts.agents.remote import local_machine
+from scripts.production import proposal_issue, record_store, staff, unit_lookup
+from scripts.production import showrunner_tree
+from scripts.production.issues import ALL_FIELDS, Issue
+# Callers such as rename read the tag here.
+from scripts.production.issues import PROPOSAL_TAG as PROPOSAL_TAG
+from scripts.production.production_doc import Refusal, production_field
+from scripts.production.record_store import issues_folder as issues_folder
+
 IMPROVEMENT_QUEUE_FIELD = "Improvement queue"
-PRODUCTION_SUFFIX = "-production.md"
-# `types-unit (cargo-liner-style)`: a unit with the production it works in.
-UNIT_IN_PRODUCTION = re.compile(r".+?\s*\((?P<production>[^()]+)\)")
 
 
 def ledger(doc: Path) -> Path | None:
-    """The ledger the doc's Improvement queue line names, or None when it names none."""
-    try:
-        return Path(production_field(doc.read_text(encoding="utf-8").splitlines(),
-                                     IMPROVEMENT_QUEUE_FIELD)).expanduser()
-    except Refusal:
-        return None
-
-
-def issues_folder(doc: Path) -> Path | None:
-    """The folder the production doc's Proposals line names, or None when it names none."""
+    """Return the configured ledger, or None when the document has no ledger field."""
     try:
         lines = doc.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
-        lines = []
+    except UnicodeError as error:
+        raise OSError(f"{doc}: {error}") from error
     try:
-        folder = Path(production_field(lines, PROPOSALS_FIELD)).expanduser()
+        return Path(production_field(lines, IMPROVEMENT_QUEUE_FIELD)).expanduser()
     except Refusal:
         return None
-    # The doc lives at `<checkout>/docs/plans/<name>.md`; a relative folder is under the checkout.
-    return folder if folder.is_absolute() else doc.parent.parent.parent / folder
 
 
-def slug_of(doc: Path) -> str:
-    """The production's slug: its doc's name without `-production.md`, or without `.md` for another doc."""
-    return doc.name.removesuffix(PRODUCTION_SUFFIX) if doc.name.endswith(PRODUCTION_SUFFIX) else doc.stem
+def owner_docs(doc: Path, *, record: staff.StaffSnapshot | None = None) -> list[Path]:
+    """Return this owner's document and the documents of its descendants."""
+    record = staff.snapshot() if record is None else record
+    owner = unit_lookup.doc_owner(doc, record)
+    docs = {row.name: row.doc.path for row in record.find(kind="showrunner")
+            if isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc))}
+    return [doc, *(docs[child] for child in showrunner_tree.descendants_of(owner.name, record=record) if child in docs)]
 
 
-def owner_docs(doc: Path) -> list[Path]:
-    """This production's doc, then the doc of each production below it, the nearest level first."""
-    if not doc.name.endswith(PRODUCTION_SUFFIX):
-        return [doc]
-    slug = slug_of(doc)
-    docs = showrunners.timer_docs()
-    below = (docs[child] for child in showrunners.descendants_of(slug) if child in docs)
-    return [doc, *below]
+def scope_docs(doc: Path, below: bool = False, *,
+               record: staff.StaffSnapshot | None = None) -> list[Path]:
+    """Return the production document and the selected descendant documents."""
+    return owner_docs(doc, record=record) if below else [doc]
 
 
-def scope_docs(doc: Path, below: bool = False) -> list[Path]:
-    """The docs whose items the production's showrunner shows: its own, and with `below` each one below it."""
-    return owner_docs(doc) if below else [doc]
+def owners(doc: Path, below: bool = False, *, record: staff.StaffSnapshot | None = None) -> frozenset[str]:
+    """Read the fixed ids of each production and its units."""
+    record = staff.snapshot() if record is None else record
+    identities: set[str] = set()
+    for production in scope_docs(doc, below, record=record):
+        owner = unit_lookup.doc_owner(production, record)
+        identities.add(owner.id)
+        identities.update(row.id for row in record.find(kind="unit", parent=owner.id))
+    return frozenset(identities)
 
 
-def owners(doc: Path, below: bool = False) -> frozenset[str]:
-    """The proposer names whose proposals are this production's: each production and unit its docs name."""
-    names: set[str] = set()
-    for production in scope_docs(doc, below):
-        names.add(slug_of(production))
-        try:
-            rows = unit_table(production.read_text(encoding="utf-8").splitlines())
-        except (OSError, UnicodeError, Refusal):
-            continue
-        names.update(row["Unit"] for row in rows if row.get("Unit"))
-    return frozenset(names)
+def proposal_issues(doc: Path, *, sources: list[Path] | None = None,
+                    select: Callable[[Issue], bool] | None = None, keys: frozenset[str] = ALL_FIELDS,
+                    record: staff.StaffSnapshot | None = None) -> list[Issue]:
+    """Read open proposals, including records in former folders."""
+    try:
+        row = (staff.snapshot() if record is None else record).by_doc(local_machine(), doc.resolve())
+    except (staff.StaffUnreadable, staff.StaffRefused, OSError):
+        if sources is not None:
+            raise
+        row = None
+    owner = row.id if row is not None else staff.StaffId("")
+    roots = record_store.known_folders(record_store.RecordKind.PROPOSAL, owner, document=doc,
+                                       strict=sources is not None)
+
+    def wanted(issue: Issue) -> bool:
+        return (issue.value("status") == "open" and PROPOSAL_TAG in issue.fields.get("tags", [])
+                and issue.value("record_type") != "question"
+                and record_store.record_owner(record_store.RecordKind.PROPOSAL, issue, owner) == owner
+                and (select is None or select(issue)))
+
+    found: list[Issue] = []
+    for path in sorted(record_store.stored_paths(roots, sources=sources, strict=sources is not None)):
+        fields = record_store.read_header(path, sources=sources, keys=keys | {"status", "tags", "record_type", "production_id"}, select=wanted)
+        if fields:
+            found.append(Issue(path, fields))
+    return found
 
 
-def proposer(issue: Issue) -> str:
-    """The name that owns a proposal: the production of `unit (production)`, else the proposer field."""
-    named = issue.value("proposed_by")
-    found = UNIT_IN_PRODUCTION.fullmatch(named)
-    return found["production"].strip() if found else named
-
-
-def open_proposals(doc: Path, names: frozenset[str] | None = None) -> list[Issue]:
-    """The open proposal issues in the production's folder that are its own, or that `names` own."""
-    folder = issues_folder(doc)
-    if folder is None or not folder.is_dir():
+def open_proposals(doc: Path, *, sources: list[Path] | None = None) -> list[Issue]:
+    """The open proposal issues in the production's folder that are its own. Staff is read only when issues exist."""
+    found = proposal_issues(doc, sources=sources)
+    if not found:
         return []
-    names = owners(doc) if names is None else names
-    return [issue for issue in open_issues(folder, PROPOSAL_TAG) if proposer(issue) in names]
+    record = staff.snapshot()
+    names = owners(doc, record=record)
+    return [issue for issue in found
+            if issue.value("production_id") or proposal_issue.proposal_proposer(issue, record) in names]

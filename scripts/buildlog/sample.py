@@ -2,31 +2,34 @@
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
 import time
-from enum import Enum
 from pathlib import Path
-from typing import Literal, NamedTuple, overload
+from typing import Literal, NamedTuple, TypedDict, cast
 
-import store
+from scripts.buildlog import store
+from scripts.buildlog import cgroup_capture, filesystem
+from scripts.lib.boot_identity import parse_boot_id as parse_boot_id
+from scripts.lib.cargo_output import CargoOutputRoots, read_cargo_output_roots
+from scripts.buildlog.cgroup_capture import (Unmeasured as Unmeasured, StallTotals as StallTotals,
+                            PartialStallTotals as PartialStallTotals, read_pressure as read_pressure,
+                            parse_pressure as parse_pressure)
 
+PROC = Path("/proc")
 MEMINFO = Path("/proc/meminfo")
 PRESSURE = Path("/proc/pressure/memory")
 CPU_PRESSURE = Path("/proc/pressure/cpu")
 IO_PRESSURE = Path("/proc/pressure/io")
 STAT = Path("/proc/stat")
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
-CI_CGROUP = Path("/sys/fs/cgroup/hana.slice/hana-ci.slice")
 POWER_PROFILE_STATE = Path("/var/lib/power-profiles-daemon/state.ini")
 
 
 class MachineMemoryUse(NamedTuple):
     memory_bytes: int
     swap_bytes: int
-
-
-class Unmeasured(Enum):
-    VALUE = "unmeasured"
 
 
 class PowerProfile(NamedTuple):
@@ -57,20 +60,19 @@ def read_power_profile(path: Path) -> PowerProfile | Unmeasured:
     return Unmeasured.VALUE
 
 
-class StallTotals(NamedTuple):
-    some_us: int
-    full_us: int
-
-
-class PartialStallTotals(NamedTuple):
-    some_us: int | Unmeasured
-    full_us: int | Unmeasured
-
-
 class CpuTicks(NamedTuple):
+    user: int
+    nice: int
+    system: int
     idle: int
     iowait: int
-    total: int
+    irq: int
+    softirq: int
+    steal: int
+
+    @property
+    def total(self) -> int:
+        return sum(self)
 
 
 def parse_cpu_ticks(text: str) -> CpuTicks:
@@ -80,8 +82,7 @@ def parse_cpu_ticks(text: str) -> CpuTicks:
             fields = line.split()[1:]
             if len(fields) < 8:
                 raise ValueError("cpu stat lacks the first eight counters")
-            ticks = [int(value) for value in fields[:8]]
-            return CpuTicks(ticks[3], ticks[4], sum(ticks))
+            return CpuTicks(*(int(value) for value in fields[:8]))
     raise ValueError("cpu stat lacks aggregate cpu line")
 
 
@@ -90,13 +91,6 @@ def read_cpu_ticks(path: Path) -> CpuTicks | Unmeasured:
         return parse_cpu_ticks(path.read_text())
     except (OSError, ValueError):
         return Unmeasured.VALUE
-
-
-def read_pressure(path: Path) -> PartialStallTotals:
-    try:
-        return parse_pressure(path.read_text(), require_both=False)
-    except (OSError, ValueError):
-        return PartialStallTotals(Unmeasured.VALUE, Unmeasured.VALUE)
 
 
 def parse_meminfo(text: str) -> MachineMemoryUse:
@@ -114,52 +108,11 @@ def parse_meminfo(text: str) -> MachineMemoryUse:
     return MachineMemoryUse(values["MemTotal"] - values["MemAvailable"], values["SwapTotal"] - values["SwapFree"])
 
 
-@overload
-def parse_pressure(text: str, *, require_both: Literal[True] = True) -> StallTotals: ...
-
-
-@overload
-def parse_pressure(text: str, *, require_both: Literal[False]) -> PartialStallTotals: ...
-
-
-def parse_pressure(text: str, *, require_both: bool = True) -> StallTotals | PartialStallTotals:
-    """Read PSI totals; require both for machine memory, allow partial readings otherwise."""
-    totals: dict[str, int] = {}
-    for line in text.splitlines():
-        words = line.split()
-        if not words or words[0] not in ("some", "full"):
-            continue
-        total = next((word.removeprefix("total=") for word in words[1:] if word.startswith("total=")), None)
-        if total is not None:
-            try:
-                totals[words[0]] = int(total)
-            except ValueError:
-                if require_both:
-                    raise
-    if require_both and len(totals) != 2:
-        raise ValueError("memory pressure lacks some or full total")
-    if require_both:
-        return StallTotals(totals["some"], totals["full"])
-    return PartialStallTotals(totals.get("some", Unmeasured.VALUE), totals.get("full", Unmeasured.VALUE))
-
-
-def parse_boot_id(text: str) -> str:
-    """Return the kernel boot ID, rejecting an empty value."""
-    boot_id = text.strip()
-    if not boot_id:
-        raise ValueError("empty boot ID")
-    return boot_id
-
-
 def anon_bytes(cgroup: Path) -> int | Unmeasured:
     """Read process memory from a slice, or mark an absent slice unmeasured."""
-    try:
-        for line in (cgroup / "memory.stat").read_text().splitlines():
-            key, _, value = line.partition(" ")
-            if key == "anon":
-                return int(value)
-    except (OSError, ValueError):
-        pass
+    reading = cgroup_capture.read_cgroup(cgroup)
+    if reading["state"] == "present":
+        return reading["stat"].get("anon", Unmeasured.VALUE)
     return Unmeasured.VALUE
 
 
@@ -172,6 +125,145 @@ def sccache_in_service(builds: Path) -> int | Unmeasured:
         return 0
 
 
+class SccacheStats(TypedDict):
+    rust_compile_requests: int
+    rust_hits: int
+    rust_misses: int
+    rust_hit_rate: float | None
+    cache_size: int | None
+    max_cache_size: int | None
+
+
+class SccacheSample(SccacheStats):
+    kind: Literal["sccache_sample"]
+    host: str
+    at: str
+    boot_id: str
+    server_started_us: int
+
+
+def sccache_object(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ValueError("Expected an sccache JSON object.")
+    return cast(dict[str, object], value)
+
+
+def sccache_counter(value: object) -> int:
+    if type(value) is not int or not 0 <= value < 2**63:
+        raise ValueError("Expected a nonnegative SQLite integer.")
+    return value
+
+
+def rust_cache_count(stats: dict[str, object], key: str) -> int:
+    counts = sccache_object(sccache_object(stats[key])["counts"])
+    return sccache_counter(counts.get("Rust", 0))
+
+
+def parse_sccache_stats(text: str) -> SccacheStats:
+    result = sccache_object(cast(object, json.loads(text)))
+    stats = sccache_object(result["stats"])
+    hits = rust_cache_count(stats, "cache_hits")
+    misses = rust_cache_count(stats, "cache_misses")
+    requests = sccache_counter(hits + misses)
+    size, maximum = result["cache_size"], result["max_cache_size"]
+    return {"rust_compile_requests": requests, "rust_hits": hits, "rust_misses": misses,
+            "rust_hit_rate": hits / requests if requests else None,
+            "cache_size": sccache_counter(size) if size is not None else None,
+            "max_cache_size": sccache_counter(maximum) if maximum is not None else None}
+
+
+def sccache_service() -> tuple[int, int]:
+    command = ["systemctl", "--user", "show", "sccache.service",
+               "--property=ActiveState", "--property=ExecMainStartTimestampMonotonic", "--property=MainPID"]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=2, check=True)
+    values = {key: value for key, _, value in (line.partition("=") for line in result.stdout.splitlines())}
+    pid = int(values["MainPID"])
+    start = sccache_counter(int(values["ExecMainStartTimestampMonotonic"]))
+    if values["ActiveState"] != "active" or pid <= 0 or start == 0:
+        raise ValueError("The sccache service is inactive.")
+    return pid, start
+
+
+def sccache_sample() -> int:
+    """Record one hourly reading from the active server."""
+    try:
+        boot_id = parse_boot_id(BOOT_ID.read_text())
+        pid, start = sccache_service()
+        server = PROC / str(pid)
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("SCCACHE_")}
+        for item in (server / "environ").read_bytes().split(b"\0"):
+            name, separator, value = item.partition(b"=")
+            if separator and name.startswith(b"SCCACHE_"):
+                environment[os.fsdecode(name)] = os.fsdecode(value)
+        # The server start flag conflicts with --show-stats.
+        _ = environment.pop("SCCACHE_START_SERVER", None)
+        environment.update(SCCACHE_LOG="sccache::commands=debug", RUST_LOG_STYLE="never")
+        at = time.time()
+        result = subprocess.run(["sccache", "--show-stats", "--stats-format", "json"],
+                                capture_output=True, text=True, timeout=2, check=True,
+                                cwd=server / "cwd", env=environment)
+        # sccache v0.15 prints default counters when the connection fails.
+        # Only the server request path logs this message.
+        if not any(line.endswith(" DEBUG sccache::commands] request_stats") for line in result.stderr.splitlines()):
+            return 0
+        stats = parse_sccache_stats(result.stdout)
+        if sccache_service() != (pid, start):
+            return 0
+    except (OSError, ValueError, KeyError, RecursionError, subprocess.SubprocessError):
+        return 0
+    host = store.host_name()
+    record: SccacheSample = {**stats, "kind": "sccache_sample", "host": host, "at": store.utc_iso(at),
+                             "boot_id": boot_id, "server_started_us": start}
+    store.append_line(store.sample_file(host, at), record)
+    return 0
+
+
+class PoolTokensMeasured(TypedDict):
+    state: Literal["measured"]
+    free_pool_tokens: int
+
+
+def free_pool_tokens(pool: str) -> PoolTokensMeasured | cgroup_capture.ReadingUnavailable:
+    command = ["stevie", "-t"] if pool == "/dev/steve" else ["stevie", "-s", pool, "-t"]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=0.5, check=False)
+        value = int(result.stdout.strip())
+        if result.returncode == 0 and value >= 0:
+            return {"state": "measured", "free_pool_tokens": value}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return {"state": "unavailable"}
+
+
+class FilesystemMeasured(TypedDict):
+    state: Literal["measured"]
+    path: str
+    total: int | Literal["unavailable"]
+    used: int
+    free: int
+    device: str
+    device_name: str
+
+
+def filesystem_reading() -> FilesystemMeasured | cgroup_capture.ReadingUnavailable:
+    path = os.environ.get("BUILDLOG_TARGET_FILESYSTEM", "")
+    if not path:
+        roots = read_cargo_output_roots(Path(os.environ.get("BUILDLOG_WORKSPACE", os.getcwd())))
+        if not isinstance(roots, CargoOutputRoots):
+            return {"state": "unavailable"}
+        path = str(roots.build_directory)
+    existing = Path(path)
+    while not existing.exists() and existing != existing.parent:
+        existing = existing.parent
+    path = str(existing)
+    try:
+        reading = filesystem.filesystem_usage(path)
+        return {"state": "measured", "path": path, "total": reading.total, "used": reading.used,
+                "free": reading.free, "device": reading.device, "device_name": reading.device_name}
+    except OSError:
+        return {"state": "unavailable"}
+
+
 class SampleTaken(NamedTuple):
     at: float
     host: str
@@ -181,6 +273,8 @@ def sample() -> SampleTaken:
     """Append the current machine counters to a separate monthly JSONL file."""
     if not all(path.exists() for path in (MEMINFO, PRESSURE, BOOT_ID)):
         raise SystemExit("buildlog sample is Linux only (requires /proc).")
+    from scripts.buildlog.memory import read_zram
+
     at = time.time()
     host = store.host_name()
     boot_id = parse_boot_id(BOOT_ID.read_text())
@@ -189,16 +283,21 @@ def sample() -> SampleTaken:
     cpu_stalls = read_pressure(CPU_PRESSURE)
     io_stalls = read_pressure(IO_PRESSURE)
     ticks = read_cpu_ticks(STAT)
-    builds_path = Path(os.environ.get("BUILDLOG_BUILDS_CGROUP", f"/sys/fs/cgroup/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/builds.slice"))
-    builds = anon_bytes(builds_path)
-    sccache = sccache_in_service(builds_path)
-    ci = anon_bytes(Path(os.environ.get("BUILDLOG_CI_CGROUP", str(CI_CGROUP))))
+    slices = cgroup_capture.read_slices()
+    builds_slice, ci_slice = slices["builds"], slices["ci"]
+    builds = builds_slice["stat"].get("anon") if builds_slice["state"] == "present" else None
+    ci = ci_slice["stat"].get("anon") if ci_slice["state"] == "present" else None
+    sccache = sccache_in_service(cgroup_capture.builds_path())
     profile = read_power_profile(POWER_PROFILE_STATE)
     record: dict[str, object] = {
         "kind": "sample",
         "host": host,
         "at": store.utc_iso(at),
         "boot_id": boot_id,
+        "slices": slices,
+        "zram": read_zram(),
+        "filesystem": filesystem_reading(),
+        "jobserver": {"builds": free_pool_tokens("/dev/steve"), "ci": free_pool_tokens("/dev/steve-ci")},
         "mem_used_bytes": memory.memory_bytes,
         "swap_used_bytes": memory.swap_bytes,
         "builds_anon_bytes": builds if isinstance(builds, int) else None,

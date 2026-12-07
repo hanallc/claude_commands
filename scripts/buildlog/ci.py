@@ -14,26 +14,39 @@ Paging: the first full pass reads every page (515 runs on 2026-10-02). Once a
 pass has completed, a poll stops at the first page that is entirely known and
 older than STOP_AGE_S. At most REQUEST_CAP requests for jobs and attempts per
 poll; what is left over waits for the next one.
+
+The minute sampler lists recent runs and can request one rerun for a run with
+confirmed runner loss.
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import subprocess
 import time
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import NotRequired, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
-import store
+from scripts.buildlog import store
+from scripts.lib.atomic_file import write_locked_atomic
 
-REPOS = ("natepiano/hana",)
+REPOS = ("hanallc/hana",)
 PER_PAGE = 100
 REQUEST_CAP = 1000
 STOP_AGE_S = 3 * 24 * 3600
 GH_TIMEOUT_S = 60
 STATE_NAME = "ci_state.json"
+_RERUN_SECONDS = 5 * 60
+_RERUN_PASS_SECONDS = 20
+_RECENT_RUN_SECONDS = 30 * 60
+_RUNNER_LOST = "The self-hosted runner lost communication with the server."
+_SAFE_CONCLUSIONS = {"success", "skipped", "neutral"}
 
 
 class GhRun(TypedDict):
@@ -87,6 +100,34 @@ class RepoState(TypedDict):
     backfill_complete: bool
 
 
+class _RerunJob(TypedDict):
+    job_id: int
+    name: str
+
+
+class _RerunEvidence(TypedDict):
+    attempt: int
+    jobs: list[_RerunJob]
+    at: float
+
+
+_AttemptVerdict = Literal["rejected", "requested"]
+_AttemptEvidence = Literal["disqualified", "incomplete", "confirmed"]
+
+
+class _RepoRecovery(TypedDict):
+    # Each value is the last attempt with a saved request or a logged loss.
+    requested: dict[str, int]
+    verdicts: NotRequired[dict[str, dict[str, _AttemptVerdict]]]
+    unwritten: NotRequired[dict[str, _RerunEvidence]]
+    queue: NotRequired[list[list[int]]]
+
+
+class _JobAnnotation(TypedDict):
+    annotation_level: str
+    message: str
+
+
 @dataclass(frozen=True)
 class CompletedPoll:
     polled_at: str
@@ -110,19 +151,28 @@ class GhError(Exception):
 
 
 def warm() -> bool:
+    return _credentials_warm(30)
+
+
+def _credentials_warm(timeout: float) -> bool:
     try:
-        result = subprocess.run(["github-warm-status"], capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+        result = subprocess.run(["github-warm-status"], capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return False
     return result.returncode == 0
 
 
 def gh_get(path: str, fields: dict[str, str]) -> object:
+    return _gh_get(path, fields, GH_TIMEOUT_S)
+
+
+def _gh_get(path: str, fields: dict[str, str], timeout: float) -> object:
     args = ["gh", "api", "-X", "GET", path]
     for name, value in fields.items():
         args += ["-f", f"{name}={value}"]
     try:
-        result = subprocess.run(args, capture_output=True, text=True, timeout=GH_TIMEOUT_S, stdin=subprocess.DEVNULL)
+        result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
+                                env={**os.environ, "GH_PROMPT_DISABLED": "1"})
     except (OSError, subprocess.SubprocessError) as error:
         raise GhError(f"gh api {path}: {error}") from error
     if result.returncode != 0:
@@ -140,7 +190,7 @@ def known_attempts() -> set[tuple[int, int]]:
                 except ValueError:
                     continue
                 run_id, attempt = line.get("run_id"), line.get("attempt")
-                if isinstance(run_id, int) and isinstance(attempt, int):
+                if line.get("kind") == "ci_run" and isinstance(run_id, int) and isinstance(attempt, int):
                     known.add((run_id, attempt))
     return known
 
@@ -208,6 +258,21 @@ def epoch(stamp: str) -> float:
     return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
 
 
+def _attempt_jobs(repo: str, run_id: int, attempt: int,
+                  get: Callable[[str, dict[str, str]], object]) -> tuple[list[GhJob], int]:
+    jobs: list[GhJob] = []
+    total = 0
+    page = 1
+    while True:
+        data = cast(GhJobs, get(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs",
+                                {"per_page": str(PER_PAGE), "page": str(page)}))
+        jobs += data["jobs"]
+        total = max(total, data.get("total_count", 0))
+        if len(data["jobs"]) < PER_PAGE or len(jobs) >= data["total_count"]:
+            return jobs, total
+        page += 1
+
+
 class Poll:
     """One poll of one repo, counting its requests against REQUEST_CAP."""
 
@@ -222,21 +287,12 @@ class Poll:
         return self.requests >= REQUEST_CAP
 
     def jobs_of(self, run_id: int, attempt: int) -> list[GhJob]:
-        jobs: list[GhJob] = []
-        page = 1
-        while True:
+        def counted_get(path: str, fields: dict[str, str]) -> object:
             self.requests += 1
-            data = cast(
-                GhJobs,
-                gh_get(
-                    f"repos/{self.repo}/actions/runs/{run_id}/attempts/{attempt}/jobs",
-                    {"per_page": str(PER_PAGE), "page": str(page)},
-                ),
-            )
-            jobs += data["jobs"]
-            if len(data["jobs"]) < PER_PAGE or len(jobs) >= data["total_count"]:
-                return jobs
-            page += 1
+            return gh_get(path, fields)
+
+        jobs, _ = _attempt_jobs(self.repo, run_id, attempt, counted_get)
+        return jobs
 
     def write(self, run: GhRun, attempt: int) -> None:
         if attempt != run["run_attempt"]:
@@ -328,6 +384,267 @@ class Poll:
             if len(runs) < PER_PAGE:
                 return True
             page += 1
+
+
+def _recovery_path() -> Path:
+    return store.root() / "ci_recovery.json"
+
+
+@contextmanager
+def _locked_recovery(path: Path) -> Generator[dict[str, _RepoRecovery]]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            state = cast(dict[str, _RepoRecovery], json.loads(path.read_text()))
+        except FileNotFoundError:
+            state = {}
+        yield state
+
+
+class _BudgetExhausted(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class _RerunBudget:
+    deadline: float
+
+    def timeout(self) -> float:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise _BudgetExhausted
+        return min(GH_TIMEOUT_S, remaining)
+
+    def get(self, path: str, fields: dict[str, str]) -> object:
+        return _gh_get(path, fields, self.timeout())
+
+    def warm(self) -> bool:
+        return _credentials_warm(self.timeout())
+
+
+def _annotation_evidence(repo: str, job: GhJob, budget: _RerunBudget) -> _AttemptEvidence:
+    path = f"repos/{repo}/check-runs/{job['id']}/annotations"
+    found_loss = False
+    page = 1
+    while True:
+        annotations = cast(list[_JobAnnotation], budget.get(path, {"per_page": str(PER_PAGE), "page": str(page)}))
+        for annotation in annotations:
+            if annotation["annotation_level"] != "failure":
+                continue
+            if not annotation["message"].startswith(_RUNNER_LOST):
+                return "disqualified"
+            found_loss = True
+        if len(annotations) < PER_PAGE:
+            return "confirmed" if found_loss else "incomplete"
+        page += 1
+
+
+def _attempt_evidence(repo: str, run_id: int, attempt: int, budget: _RerunBudget,
+                      first_request: bool) -> tuple[_AttemptEvidence, list[GhJob]]:
+    all_jobs, total = _attempt_jobs(repo, run_id, attempt, budget.get)
+    jobs = [job for job in all_jobs if job["status"] == "completed"
+            and job["conclusion"] is not None and job["conclusion"] not in _SAFE_CONCLUSIONS]
+    if any(job["conclusion"] != "failure" or not job["runner_name"]
+           or any(step["conclusion"] is not None and step["conclusion"] not in _SAFE_CONCLUSIONS
+                  for step in job.get("steps", [])) for job in jobs):
+        return "disqualified", jobs
+    if (len({job["id"] for job in all_jobs}) != total or not jobs
+            or any(job["status"] != "completed" or job["conclusion"] is None for job in all_jobs)):
+        return "incomplete", jobs
+    cutoff = time.time() - _RERUN_SECONDS
+    if first_request and all(job["completed_at"] is not None and epoch(job["completed_at"]) < cutoff for job in jobs):
+        return "disqualified", jobs
+
+    evidence: _AttemptEvidence = "confirmed"
+    for job in jobs:
+        result = _annotation_evidence(repo, job, budget)
+        if result == "disqualified":
+            return result, jobs
+        if result == "incomplete":
+            evidence = result
+    return evidence, jobs
+
+
+def _request_rerun(repo: str, run_id: int, timeout: float) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["gh", "run", "rerun", str(run_id), "--failed", "--repo", repo],
+                          timeout=timeout, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          env={**os.environ, "GH_PROMPT_DISABLED": "1"})
+
+
+def _rerun_evidence(attempt: int, jobs: list[GhJob]) -> _RerunEvidence:
+    return {"attempt": attempt, "at": time.time(),
+            "jobs": [{"job_id": job["id"], "name": job["name"]} for job in jobs]}
+
+
+def _rerun_log(evidence: _RerunEvidence) -> Path:
+    return store.root() / store.CI_DIR / f"{store.month(evidence['at'])}.jsonl"
+
+
+def _log_rerun(repo: str, run_id: int, evidence: _RerunEvidence, outcome: str) -> None:
+    store.append_line(_rerun_log(evidence), {
+        "kind": "ci_rerun", "v": 1, "at": store.utc_iso(evidence["at"]), "repo": repo,
+        "run_id": run_id, "attempt": evidence["attempt"], "jobs": evidence["jobs"],
+        "reason": _RUNNER_LOST, "outcome": outcome,
+    })
+
+
+def _remove_queued_attempt(recovery: _RepoRecovery, run_id: int, attempt: int) -> None:
+    queue = recovery.get("queue", [])
+    pair = [run_id, attempt]
+    if pair in queue:
+        queue.remove(pair)
+
+
+def _restore_rerun_logs(state: dict[str, _RepoRecovery], path: Path) -> None:
+    for repo, recovery in state.items():
+        unwritten = recovery.get("unwritten", {})
+        if not unwritten:
+            continue
+        for key, evidence in unwritten.items():
+            run_id = int(key)
+            log = _rerun_log(evidence)
+            # A stop after the append can leave the request marked as unwritten.
+            if any(row.get("kind") == "ci_rerun" and row.get("repo") == repo and row.get("run_id") == run_id
+                   and row.get("attempt") == evidence["attempt"] for row in store.streamed_rows(log)):
+                with log.open("rb") as stream:
+                    os.fsync(stream.fileno())
+            else:
+                _log_rerun(repo, run_id, evidence, "unconfirmed")
+            _remove_queued_attempt(recovery, run_id, evidence["attempt"])
+        unwritten.clear()
+        write_locked_atomic(path, json.dumps(state))
+
+
+def _submit_rerun(repo: str, run_id: int, evidence: _RerunEvidence, budget: _RerunBudget,
+                  state: dict[str, _RepoRecovery], path: Path) -> None:
+    key = str(run_id)
+    recovery = state[repo]
+    requested = recovery["requested"]
+    unwritten = recovery.setdefault("unwritten", {})
+    requested[key] = evidence["attempt"]
+    unwritten[key] = evidence
+    write_locked_atomic(path, json.dumps(state))
+    try:
+        timeout = budget.timeout()
+    except _BudgetExhausted:
+        del requested[key]
+        del unwritten[key]
+        write_locked_atomic(path, json.dumps(state))
+        raise
+    outcome = "unconfirmed"
+    try:
+        result = _request_rerun(repo, run_id, timeout)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"buildlog ci rerun: {repo}/{run_id}: {error}")
+    else:
+        if result.returncode == 0:
+            outcome = "requested"
+        elif "gh auth login" in result.stderr:
+            del requested[key]
+            del unwritten[key]
+            write_locked_atomic(path, json.dumps(state))
+            return
+        else:
+            print(f"buildlog ci rerun: {repo}/{run_id}: {result.stderr.strip()}")
+    _log_rerun(repo, run_id, evidence, outcome)
+    del unwritten[key]
+    _remove_queued_attempt(recovery, run_id, evidence["attempt"])
+    if outcome == "requested":
+        recovery.setdefault("verdicts", {}).setdefault(key, {})[str(evidence["attempt"])] = "requested"
+    write_locked_atomic(path, json.dumps(state))
+
+
+def _jobs_in_rerun_window(jobs: list[GhJob]) -> bool:
+    cutoff = time.time() - _RERUN_SECONDS
+    return all(job["completed_at"] is not None and epoch(job["completed_at"]) >= cutoff for job in jobs)
+
+
+def _recover_run(repo: str, run: GhRun, budget: _RerunBudget, state: dict[str, _RepoRecovery], path: Path) -> None:
+    run_id = run["id"]
+    key, attempt = str(run_id), run["run_attempt"]
+    recovery = state[repo]
+    requested = recovery["requested"]
+    verdicts = recovery.setdefault("verdicts", {})
+    first_request = key not in requested
+    evidence, jobs = _attempt_evidence(repo, run_id, attempt, budget, first_request)
+    if evidence == "incomplete":
+        return
+    if evidence == "disqualified":
+        verdicts.setdefault(key, {})[str(attempt)] = "rejected"
+    elif not first_request:
+        # Check a later attempt only to log its loss.
+        _log_rerun(repo, run_id, _rerun_evidence(attempt, jobs), "already_requested")
+        requested[key] = max(requested[key], attempt)
+    else:
+        if not _jobs_in_rerun_window(jobs) or not budget.warm():
+            return
+        current = cast(GhRun, budget.get(f"repos/{repo}/actions/runs/{run_id}", {}))
+        if current["run_attempt"] == attempt and current["status"] == "completed" and _jobs_in_rerun_window(jobs):
+            _submit_rerun(repo, run_id, _rerun_evidence(attempt, jobs), budget, state, path)
+        return
+    _remove_queued_attempt(recovery, run_id, attempt)
+    write_locked_atomic(path, json.dumps(state))
+
+
+def _check_recovery_repo(repo: str, budget: _RerunBudget, state: dict[str, _RepoRecovery], path: Path) -> None:
+    try:
+        runs = cast(GhRuns, budget.get(f"repos/{repo}/actions/runs",
+                                      {"per_page": str(PER_PAGE)}))["workflow_runs"]
+    except GhError as error:
+        if budget.warm():
+            print(f"buildlog ci rerun: {repo}: {error}")
+        return
+    recovery = state.setdefault(repo, {"requested": {}})
+    verdicts = recovery.setdefault("verdicts", {})
+    requested = recovery["requested"]
+    listed = {str(run["id"]) for run in runs}
+    expired = verdicts.keys() - listed
+    for key in expired:
+        del verdicts[key]
+    cutoff = time.time() - _RECENT_RUN_SECONDS
+    eligible: dict[tuple[int, int], GhRun] = {}
+    for run in runs:
+        run_id, attempt = run["id"], run["run_attempt"]
+        key = str(run_id)
+        if (run["status"] == "completed" and run["conclusion"] == "failure" and epoch(run["updated_at"]) >= cutoff
+                and requested.get(key, 0) < attempt and str(attempt) not in verdicts.get(key, {})):
+            _ = eligible.setdefault((run_id, attempt), run)
+
+    queue = recovery.get("queue", [])
+    saved = ((run_id, attempt) for run_id, attempt in queue if (run_id, attempt) in eligible)
+    ordered = list(dict.fromkeys([*saved, *eligible]))
+    if ordered:
+        _ = budget.timeout()
+        recovery["queue"] = [list(pair) for pair in [*ordered[1:], ordered[0]]]
+        write_locked_atomic(path, json.dumps(state))
+    elif queue or expired:
+        recovery["queue"] = []
+        write_locked_atomic(path, json.dumps(state))
+
+    for pair in ordered:
+        try:
+            _ = budget.timeout()
+            _recover_run(repo, eligible[pair], budget, state, path)
+        except _BudgetExhausted:
+            return
+        except GhError as error:
+            if budget.warm():
+                print(f"buildlog ci rerun: {repo}: {error}")
+
+
+def check_runner_losses() -> None:
+    """List the newest runs and check recent failures within one time budget."""
+    budget = _RerunBudget(time.monotonic() + _RERUN_PASS_SECONDS)
+    path = _recovery_path()
+    try:
+        with _locked_recovery(path) as state:
+            _restore_rerun_logs(state, path)
+            if budget.warm():
+                for repo in REPOS:
+                    _check_recovery_repo(repo, budget, state, path)
+    except _BudgetExhausted:
+        return
 
 
 def ci() -> int:

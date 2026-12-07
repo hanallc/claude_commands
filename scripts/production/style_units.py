@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Read style ledgers and run records for the showrunner's ticket table."""
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import json
 import sqlite3
-import sys
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -13,15 +16,15 @@ from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import NamedTuple, cast
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "style"))
-
-import live_units
-import rules
-import style_ledger
-import unit_table_cells
-from issues import Issue, frontmatter
-from proposal_issue import ApprovedDecision, decision_answer
+from scripts.production import live_units
+from scripts.style import rules, style_config
+from scripts.style import style_ledger
+from scripts.production import display_cells
+from scripts.production import staff, session_staff, unit_lookup
+from scripts.production.issues import Issue, frontmatter
+from scripts.production.proposal_issue import ApprovedDecision, decision_answer
 from scripts.direct import plan_history
+from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 
 DECISION_FOLDER = Path()
@@ -96,17 +99,18 @@ def parsed_time(value: str) -> datetime | TimeUnavailable:
 
 def clock(value: str, zone: tzinfo) -> str:
     at = parsed_time(value)
-    return at.astimezone(zone).strftime("%H:%M") if isinstance(at, datetime) else unit_table_cells.NONE
+    return at.astimezone(zone).strftime("%H:%M") if isinstance(at, datetime) else display_cells.NONE
 
 
-def decision_family(path: Path) -> DecisionFamily | DecisionFileMissing:
+def decision_family(path: Path, rule_families: Mapping[str, rules.Family]) -> DecisionFamily | DecisionFileMissing:
     if not path.is_file():
         return DecisionFileMissing()
     try:
         issue = Issue(path, frontmatter(path))
     except (OSError, UnicodeError):
         return DecisionFileMissing()
-    return DecisionFamily(rules.style_family(issue.value("unit")), isinstance(decision_answer(issue), ApprovedDecision))
+    family = rule_families.get(issue.value("style_rule_blob"), rules.NotStyleUnit())
+    return DecisionFamily(family, isinstance(decision_answer(issue), ApprovedDecision))
 
 
 def columns(connection: sqlite3.Connection, table_name: str) -> set[str]:
@@ -148,6 +152,11 @@ def read_snapshot(database: Path, now: datetime, decision_folder: Path,
             }
         if not finding_columns:
             return snapshot
+        pinned = cast(list[tuple[str, bytes]], connection.execute("SELECT blob,text FROM rule_texts").fetchall())
+        rule_families: dict[str, rules.Family] = {
+            blob: family for blob, text in pinned
+            if isinstance(family := rules.pinned_family(text.decode(errors="replace")), str)
+        }
         built_at = "h.built_at" if "built_at" in finding_columns else "h.updated_at"
         if "built_at" not in finding_columns and ticket_columns and "build_ticket" in finding_columns:
             built_at = style_ledger.legacy_built_at_sql("h")
@@ -166,7 +175,7 @@ def read_snapshot(database: Path, now: datetime, decision_folder: Path,
                 snapshot.total_filed += finding.findings
             path = (decision_folder / Path(finding.proposal).expanduser()).resolve()
             if path not in decisions:
-                decisions[path] = decision_family(path)
+                decisions[path] = decision_family(path, rule_families)
             decision = decisions[path]
             if isinstance(decision, DecisionFamily):
                 family = decision.family
@@ -210,7 +219,7 @@ def ticket_cell(ticket: Ticket) -> str:
     rule = Path(ticket.rule).stem
     if not rule:
         stems = [Path(value).stem for value in json_items(ticket.rules) if isinstance(value, str)]
-        rule = stems[0] + (f"+{len(stems) - 1}" if len(stems) > 1 else "") if stems else unit_table_cells.NONE
+        rule = stems[0] + (f"+{len(stems) - 1}" if len(stems) > 1 else "") if stems else display_cells.NONE
     number = ticket.id.removeprefix(ticket.unit + "-")
     return f"#{number} · {rule} · {ticket.crate} · {ticket_work(ticket)}"
 
@@ -219,14 +228,14 @@ def record_fields(record: object) -> dict[str, object]:
     return cast(dict[str, object], record) if isinstance(record, dict) else {}
 
 
-def newest_step(record: object) -> unit_table_cells.OpenStep | unit_table_cells.NoOpenStep:
+def newest_step(record: object) -> display_cells.OpenStep | display_cells.NoOpenStep:
     fields = record_fields(record)
     plan = fields.get("plan")
     runs = plan_history.plan_runs(Path(plan)) if isinstance(plan, str) else []
-    return unit_table_cells.open_step(unit_table_cells.run_events(runs[-1])) if runs else unit_table_cells.NoOpenStep()
+    return display_cells.open_step(display_cells.run_events(runs[-1])) if runs else display_cells.NoOpenStep()
 
 
-def format_step(step: unit_table_cells.OpenStep | unit_table_cells.NoOpenStep,
+def format_step(step: display_cells.OpenStep | display_cells.NoOpenStep,
                 ticket: Ticket | NoTicket, idle: str) -> str:
     wording = {
         "impl": f"writing {ticket_work(ticket)}" if isinstance(ticket, Ticket) else "writing",
@@ -235,12 +244,12 @@ def format_step(step: unit_table_cells.OpenStep | unit_table_cells.NoOpenStep,
         "test": "testing",
         "checkpoint sent": "waiting for the showrunner to merge",
     }
-    if isinstance(step, unit_table_cells.OpenStep):
+    if isinstance(step, display_cells.OpenStep):
         label, activity = step.label.strip(), step.text.strip()
         generic = {*wording, *wording.values(), "writing"}
         if activity and activity.casefold() not in generic:
             return activity
-        return wording.get(label.casefold(), label or unit_table_cells.NONE)
+        return wording.get(label.casefold(), label or display_cells.NONE)
     if isinstance(ticket, Ticket):
         return wording["checkpoint sent"] if ticket.state == "checkpointed" else f"starting {ticket_work(ticket)}"
     return idle
@@ -248,11 +257,11 @@ def format_step(step: unit_table_cells.OpenStep | unit_table_cells.NoOpenStep,
 
 def eta_cell(record: object, zone: tzinfo) -> str:
     eta = record_fields(record_fields(record_fields(record).get("current")).get("eta")).get("time")
-    return clock(eta, zone) if isinstance(eta, str) else unit_table_cells.NONE
+    return clock(eta, zone) if isinstance(eta, str) else display_cells.NONE
 
 
 def unit_steps(units: list[live_units.LiveUnit], records: dict[str, object]
-               ) -> dict[str, unit_table_cells.OpenStep | unit_table_cells.NoOpenStep]:
+               ) -> dict[str, display_cells.OpenStep | display_cells.NoOpenStep]:
     return {unit.unit: newest_step(records.get(unit.unit)) for unit in units}
 
 
@@ -272,7 +281,7 @@ def left_cell(approved: int, filed: int, split: style_ledger.RecordedSplit | sty
             + f"structure {split.structure:,} · other {split.other:,} ({age})")
 
 
-def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
+def table(units: list[live_units.LiveUnit], records: dict[str, object], *, doc: Path,
           ledger_paths: Mapping[str, Path],
           now: datetime | None = None, zone: tzinfo | None = None,
           decision_folder: Path = DECISION_FOLDER) -> str:
@@ -280,6 +289,9 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
     now = now if now is not None else datetime.now(UTC)
     zone = zone if zone is not None else user_zone()
     paths = ledger_paths
+    resolver = session_staff.RowResolver(staff.snapshot())
+    holders = {row.name: row for row in unit_lookup.doc_units(doc, resolver.record)}
+    config = style_config.read_config(doc)
     decisions: dict[Path, DecisionFamily | DecisionFileMissing] = {}
     snapshots: dict[Path, LedgerSnapshot] = {}
     with ThreadPoolExecutor(max_workers=1) as reads:
@@ -289,21 +301,34 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
             if path not in snapshots:
                 snapshots[path] = read_snapshot(path, now, decision_folder, decisions)
         open_steps = steps.result()
-    lines = ["| Unit | Ticket | Step | ETA | Findings built | Last 24 h | Findings left |",
-             "| --- | --- | --- | --- | ---: | ---: | ---: |"]
-    for unit in units:
+    machines = display_cells.machine_column([unit.machine for unit in units])
+    headers = ("Unit", "Status", *(("Machine",) if machines else ()), "Ticket", "Step", "ETA", "Findings built", "Last 24 h", "Findings left")
+    table_rows: list[tuple[str, ...]] = []
+    for index, unit in enumerate(units):
         snapshot = snapshots[paths[unit.unit].resolve()] if unit.unit in paths else LedgerSnapshot()
-        family = rules.style_family(unit.unit)
-        counts = snapshot.counts.get(family, FamilyCounts()) if isinstance(family, str) else FamilyCounts()
-        ticket = snapshot.tickets.get(unit.unit, NoTicket())
+        owned = [snapshot.counts.get(family, FamilyCounts()) for family in config.assignment(unit.unit).families]
+        counts = FamilyCounts(sum(item.built for item in owned), sum(item.left for item in owned),
+                              sum(item.recent for item in owned), sum(item.filed for item in owned))
+        holder = holders.get(unit.unit)
+        if holder is None:
+            session_staff.report_anomaly(f"{unit.unit}: staff ticket ownership is unavailable under {doc}")
+        ticket = snapshot.tickets.get(str(holder.id), NoTicket()) if holder is not None else NoTicket()
         refill = snapshot.refills.get(unit.unit)
         idle = f"idle ({clock(refill.at, zone)})" if refill else "idle"
         idle_step = f"idle — {refill.outcome}" if refill else "idle"
         left = left_cell(counts.left, counts.filed, snapshot.splits.get(unit.unit, style_ledger.NoSplitRecorded()), now)
-        cells = (unit_table_cells.session_cell(unit), ticket_cell(ticket) if isinstance(ticket, Ticket) else idle,
+        cells = (holder.name if holder is not None else unit.unit, unit.status, *((machines[index],) if machines else ()), ticket_cell(ticket) if isinstance(ticket, Ticket) else idle,
                  format_step(open_steps[unit.unit], ticket, idle_step), eta_cell(records.get(unit.unit), zone),
                  f"{counts.built:,}", f"{counts.recent:,}", left)
-        lines.append("| " + " | ".join(unit_table_cells.escaped(cell) for cell in cells) + " |")
+        table_rows.append(cells)
+    ticket_column = 3 if machines else 2
+    headers, table_rows = display_cells.fitted(
+        headers, table_rows, cuttable=(ticket_column + 1, ticket_column),
+        columns=conf.read_or_repository("production").whole("units_table_columns"))
+    number_headers = ("Findings built", "Last 24 h", "Findings left")
+    lines = ["| " + " | ".join(display_cells.escaped(header) for header in headers) + " |",
+             "| " + " | ".join("---:" if header in number_headers else "---" for header in headers) + " |"]
+    lines.extend("| " + " | ".join(display_cells.escaped(cell) for cell in cells) + " |" for cells in table_rows)
     all_counts = [counts for snapshot in snapshots.values() for counts in snapshot.counts.values()]
     totals = FamilyCounts(sum(counts.built for counts in all_counts), sum(counts.left for counts in all_counts),
                           sum(counts.recent for counts in all_counts),

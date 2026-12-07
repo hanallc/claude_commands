@@ -1,0 +1,352 @@
+# The List
+
+The List tracks work that needs more than one action.
+Each item has a number, owner, producer, and state.
+The owner is a showrunner, a unit or a producer (List 1114).
+A unit or showrunner can use `the_list.py update` on its own item (List 1674).
+It can change only the latest status, next step and ETA.
+The List checks the saved owner under the write lock and names the caller in the log.
+If the configured List folder has no such item, an owner update uses a unique legacy folder that holds it.
+The owner update counts links to the same folder once.
+It reads and saves the item with the physical folder's keeper.
+When no keeper's List folder is the physical folder, it keeps the keeper whose link it followed.
+The owner cannot select a folder with `--keeper`.
+An owner or producer update marks a work item unread.
+On a Question, a field update from the owner or producer leaves the unread mark and unread updates unchanged.
+The List sends no message for this update.
+The item producer can also update the other fields that `the_list.py update` permits for producers.
+Morty can update any item with its full set of update fields.
+Producers and Morty must use `--keeper` to update an item in a legacy folder.
+Use `the_list.py update --description "<text>"` to save the Description as the item's producer or Morty (List 2272).
+The command trims the text and refuses an empty Description.
+The CLI checks the text and uses the character limit for the latest status.
+Studio and the CLI save line breaks as LF.
+The CLI checks that the encoded Studio form can hold the saved Description and a one-character replacement.
+The update logs the producer's name or Morty's `--source`.
+Only nate can change a Description that he saved in Studio.
+Before the first save, Description shows the report words or the words that filed the item.
+The model can refuse each CLI List field once. The next save of that field can use revised text.
+The List keeps its character limits and fixed text checks.
+After model feedback, repeat `/new_item`, List `add`, or Change `add` with the same or revised words.
+For Change `add` with an explicit `--request-id`, keep that ID on the repeat.
+The model sees the first line as a title once. The saved item keeps nate's words.
+The shared Console text check allows one model refusal per draft. Use the feedback to edit the draft.
+The fixed text rules and length limits apply on each call. A successful save clears the refusal.
+Review answers use the saved item and exchange as the draft identity.
+Image captions, change text, nightly candidates, and For You decision text also use the shared check.
+The List commands save the unit name when `add` or `update` receives a known unit staff ID.
+The List keeps any other unit text as written.
+Studio and List show the staff name for a stored unit ID when the staff snapshot has that row.
+An After link sets the Blocked mark and keeps the state.
+When only completed After links hold the item, the List clears Blocked and starts the item.
+The List then sends its owner one message with the done items (List 1114). A failed send keeps the item Working.
+An item with a start delay (`start_delay_hours`, List 1126) goes to Scheduled instead, the delay after that time.
+The scheduled run does the next step of the item, and the message names the start time.
+`the_list.save_start_delay` sets the delay.
+A running clock moves its start by the change. The start cannot move before now.
+Removing the last After link sets the delay to 0.
+
+The Studio Sequence uses the connected group of After and Related links (List 2257).
+An After link is a `blocked_by` entry with the condition Delivered.
+A Related link is a `related_to` entry.
+Each After link places the waiting item in a later step.
+An item with only Related links joins the step of its nearest item with an After link.
+A group with only Related links has one step.
+`the_list.save_sequence_add` saves links on the added item.
+Add after sets an After link to each item in the selected step.
+Add in parallel checks that the new item and all items in the selected step will share that step.
+It saves a Related link to a readable item in that step.
+`the_list.save_sequence_unlink` removes the links to and from the removed item.
+If removal splits a group, a readable item gets Related links to keep its other members in the group.
+The writes check the links shown by the page.
+Each changed record keeps its request receipt for a retry.
+If an unlink write fails, the List tries to restore every record it tried to write before it releases the lock.
+The error names each record the List could not restore.
+
+Bug, Enhancement, Investigation, Change, and Validation use one report workflow.
+The report type names the work in the List details.
+The details keep the user's words and the source evidence.
+The item shows when it entered its current state.
+
+Studio reuses each producer's availability check for `list.producer_availability_seconds`.
+A session change requires a new check.
+Ask checks live availability before it saves a new question.
+It uses the producer when available and the List keeper otherwise.
+Ask a follow-up sends to the item owner. If the owner is unavailable, it sends to the List keeper.
+Mark read with words and Tell use the same recipient in the same box.
+A question stays Working while it waits for the reply.
+The saved recipient can answer from the List command.
+
+The producer starts work in Working.
+After testing, the producer sets Delivered and records one line on how to check the result.
+The Delivered chip shows those instructions with **Works** and **Not fixed**.
+**Works** sets Closed with the closing words `Works` and writes the fixed Done status.
+How is the repair instruction. When is the time the item became Delivered. Proof is the time nate pressed Works.
+A record from before item 941 reads Repaired as Delivered and Done as Closed at its last update.
+**Not fixed** sets Working and sends the user's words to the owner and producer.
+A producer records Not fixed said outside the Studio with `the_list.py not-fixed`. The latest status quotes the user's words.
+
+Review files a Change when the user sends feedback or returns the change to a team.
+**Ask showrunner to check** files a Validation with the showrunner as owner.
+The native record keeps the reply and the source log.
+Standalone change review links file the same reports.
+Review files a **Does not work** report before it saves the verdict.
+Review files on the item that holds the review key.
+A close of an Efficiency or Proposal report item records `declined` in its source record while the record is open.
+A new owner of an open Efficiency or Proposal report item records it as approved.
+The List saves the item first; a failed record write prints a warning and keeps the item as saved.
+If no item holds the key, Review uses the `Item` cell when it names an open item.
+If the cell has no open item, Review uses an open report for the same change or creates an item.
+When Review adds a report to an item, it keeps the New, Working, and Closed states.
+An item in any other state moves to Working.
+A retry updates the Change report with the same source key.
+If List filing fails, the user can submit the verdict again.
+The current review key identifies the report across retries.
+A change review row stores its primary List item number in its Item cell.
+The change review writer saves the row key in that item's `reviews` field.
+A List link assigns a change review row key to one item.
+The same List write removes that key from other items.
+Report filing keeps existing review links on their items.
+When a Review action files on the new holder, it updates the saved `Item` cell.
+A join records that it moved the List links for an old key.
+Publication can then reuse a link added after the join.
+The link can point to an open or Closed item.
+The item in the `Item` cell records the user's **Does not work** words in its log.
+An item with a report for another source keeps that report.
+A report for the same row stays on its original item.
+When a join moves a change row, it updates the review key used for its reports and verdicts.
+It also updates the keys in each "Linked reviews" and "Unlinked reviews" log event.
+Plain log notes keep their old text.
+Each report keeps its original evidence key in storage.
+Destination rows keep their numbers in a join, so an old destination key never names another change.
+A source row takes a new number when the destination used that number.
+A dropped duplicate row gives its number to the retained row.
+A join keeps a same-title row as its own row when either row is the evidence of a List report.
+Then each report shows only its own reply and check result.
+A reply or verdict command written before a join follows `joined_rows` to the moved row.
+If a join drops a duplicate row, it uses the holder of the retained row's original key.
+If the retained row's original key has no holder, the joined row has no holder.
+The retained row keeps its own `Item` cell.
+The join skips unreadable List records with no known link to the joined rows.
+If an unreadable item names any joined row in its review links, the join stops before it saves any changes.
+The add request ID follows the row through a join.
+The `unlink` command can remove the review key from the item in the `Item` cell.
+The backfill reports proposed item links without writing files.
+When standalone Review files a report, it clears the **Needs me** mark.
+A **Delivered** item moves to **Working**.
+If the verdict save fails, the next attempt updates the report with the new verdict words.
+A failed validation shows the validator's words under **Validation result** on the item with the Validation report.
+The item with the report shows its reply regardless of the review link location.
+
+The Studio shows a **Changes** section after **Done when** on an open item with linked changes.
+The section counts the changes with a **Works** verdict.
+Both verdicts stay available while a change waits for a reply.
+A verdict ends a pending showrunner check.
+An open question can still receive its reply after either verdict.
+**Works** closes the change and keeps the List item in its current state.
+**Does not work** keeps the change open and returns the List item to **Working**.
+The List shows a failed standalone Review verdict as an open change.
+A verdict preserves the linked change's image and other row fields.
+Each new **Does not work** verdict sends the user's words to the item owner and producer, even when the words repeat.
+Each verdict record sends the words once.
+The linked item dialog updates the selected thumb, the count of closed changes, and the item state after the save.
+While the dialog is open, List refreshes update its Changes section and keep the current draft.
+The change card keeps each question and shows its answer below it, including questions from older logs.
+A follow-up preserves the earlier exchange and its saved read state.
+An unread change answer marks the change and the List item with **New answer**.
+An unparked item appears under **Answers** until the user selects **Mark read** on the item.
+**Mark read** reads the item's answers and the linked change answers shown on the item.
+Reading a linked change answer keeps the item state and saves no next-step notice.
+When a save fails with a refusal, the linked item dialog refreshes in place and keeps the draft.
+After a title conflict, the next save uses the current title as its starting value.
+A title states the work to do. A Bug title states the fix.
+An Enhancement title states the new ability. Put results and details in the status.
+The List checks new and changed titles against `max_chars.title`. The default limit is 200 characters.
+New item checks the first line with words before it creates a Review record.
+A List item from Review uses at most 120 characters from that line.
+A Scheduled item uses the instruction as its title.
+
+| Type | Bad title | Good title |
+| --- | --- | --- |
+| Bug | Bug: more than one start route exists for a Codex worker | Bug: allow only one start route for a Codex worker |
+| Enhancement | Enhancement: the List shows only open items | Enhancement: add a filter for closed List items |
+
+A Question that waits for nate offers **Mark read** when either source has an unread answer.
+The List refuses **Mark read** if a new answer arrives after the form loads.
+A parked item with an unread change answer appears under **Needs me**.
+
+The command to answer or withdraw a staff question checks for a pending follow-up on the source and its linked List row.
+A saved reply clears only its own follow-up. The command checks both records for that reply.
+Studio saves its follow-ups and their replies on the List row.
+If a follow-up is pending, the command gives its words and who can answer it.
+Studio actions can still save while a follow-up is pending.
+A command close saves the name of the registered caller. Use `--source` to give a staff name or ID.
+A reopen clears the closing words, time, and caller.
+A closed question to nate reopens as **Answered** if it has a saved answer.
+Without a saved answer, it reopens as **New**.
+Ask a follow-up on a reopened New question moves it to Working.
+Filing the same closed source again keeps the item open.
+For both directions, Studio shows each question and answer once in the card or log.
+If an update removes the Ask button during a send, Studio shows an error and keeps the draft.
+
+`investigation.py file` files an Investigation on the List.
+The command prints the native ID for the answer command.
+An interrupted command with the same words resumes the filing until it prints the ID.
+
+Run `the_list.py model-move` from the Morty session to see what the item model move (item 941) changes.
+It is a dry run and writes no record. It counts the state renames and lists each open item that needs a check:
+a Needs me item without a sentence, a Working item without an owner or ETA (a date or `No ETA yet`),
+a Blocked item without item numbers, an Efficiency item without the tag `efficiency`, and each tag that goes away.
+
+Run `the_list.py eta-move` from the Morty session to preview the ETA changes and requests.
+Use `--write` to replace retired ETA words and missing Working ETAs with `No ETA yet`.
+The move keeps marks and old log entries.
+Before the move, routine edits keep retired ETA words in the record. The List shows them as `No ETA yet`.
+Picture answers keep retired ETA words for the move.
+An explicit ETA replaces the retired word in the record.
+The move checks the current state of records saved with an old wait state.
+The move asks for an ETA only on Working items without the Paused mark.
+It groups requests by recipient and includes a `start` command for each item.
+The producer receives the request when the owner has no active staff row.
+The move reports a missing recipient and keeps its request pending.
+A repeat run sends requests that the sender did not accept.
+
+Clear Paused with `update --clear-mark Paused` or **Unpause** in Studio.
+Without an explicit ETA, the tool saves `No ETA yet` and sends a request to the producer.
+The request names the owner who gives the new ETA and includes an update command with `--keeper` and `--id`.
+Studio includes the words from the box in the producer's notice.
+Studio Unpause keeps the unread state.
+
+Run `the_list.py move-review-waits` from the Morty session to move open Waiting and Validating Review records.
+The command retains the native record and adds `moved to List item <n>` to its log.
+A repeat run uses the saved List number for an interrupted move.
+The command checks the current state while it holds the source lock.
+Native replies appear with the List report and stay out of Review counts and `/next`.
+
+Studio shows readable List rows when a record fails to load.
+The page names the unavailable source and offers **Retry**.
+A refresh clears a failed action notice when the saved row changes or leaves the List.
+
+## Work queue
+
+Each owner has one queue of List items (List 1103).
+The item record holds the **Queued** state. `<state root>/<owner>/queue.json` holds only the order.
+An item can hold a `work_group` line, the branch it shares with other items. Start sets it.
+Studio shows a Queued item with the New chip until the queue view comes.
+Any staff session can run the queue commands. The item log names the caller.
+
+- `the_list.py queue <item> [--top]` puts a New, Queued or Working item of its owner at the bottom or the top.
+  The item needs an owner. A Working item goes back to Queued.
+- `the_list.py move <item> --before <item>` changes the order. Both items are Queued for the same owner.
+  The move writes only the order file.
+- `the_list.py start <item> --eta <eta> [--work-group <branch>]` sets Working and takes the item out of the order.
+  Both `start` and `update` accept `No ETA yet` for a Working item.
+- `the_list.py update` refuses a move to Queued and names the queue command.
+- `the_list.py queue --owner <staff id> [--json]` reads the queue. It needs no staff session.
+  The read lists Working items, then Queued items in queue order, then New items.
+  The read leaves out Question items. A question has no work.
+  A marked item keeps its state and place. The read shows the first mark in this order: Needs me, New answer, Blocked, Paused.
+  Queued items not in the order file come after the ordered ones, by number.
+  The JSON form is fixed: `{"owner": "<staff id>", "items": [{"id", "title", "state", "place", "work_group", "mark", "top"}]}`.
+  `state` is Working, Queued or New. `place` counts from 1 in the Queued part and is null in the other parts.
+  `work_group` and `mark` are null when empty. `top` is true for the producer's top priority item.
+
+### Marks
+
+Use `--mark` and `--clear-mark` on `the_list.py add` and `the_list.py update`.
+Set marks on New, Queued or Working items. Delivered and Closed clear all marks.
+Needs me requires `--needs-me-sentence`. Clearing Needs me clears the sentence.
+Blocked requires `--blocked-by`.
+A question to nate marks a work item Needs me. An unread reply to nate marks it New answer until Mark read.
+The record and its log save the `marks` field. Answered is a state of Question items.
+
+`the_list.py mark-move` prints the changes. Add `--write` to save them under the List lock.
+The reader and the move restore the work state from before the wait. Both use Working if the log has no prior work state.
+An old Answered work item gets New answer if the answer is unread.
+A second write prints `unchanged`.
+
+`the_list.py owner-move` lists each item whose owner has no staff row. It writes nothing.
+Add `--to REMOVED_ID=SHOWRUNNER` for each removed owner and `--write` to move those items to a live showrunner.
+The move changes only the owner and keeps the state, also Closed. Each moved item gets one `owner-move` log entry.
+
+### Owner move
+
+`scripts/production/owner_move.py --out <folder>` reads the List and changes no record (List 1103 Phase 3).
+It writes `<holder>.md` for each showrunner or producer that owns open items.
+- Each row proposes an owner: the member that the unit field names by name or staff ID, else the holder.
+- A unit of the item's own holder wins over a unit of the same name elsewhere.
+- A unit field that names no single unit or showrunner keeps the holder and gets a note.
+- A New item with a new owner goes to Queued. A Working item stays Working. Other states stay until the marks phase.
+- The Owner cell holds the name, or the path (`show/unit`) when two members have the same name.
+
+It writes `producers.md`: each open item whose producer field disagrees with `producer_map.producer_for` of the owner after the move.
+Each holder corrects its Owner and State cells. morty settles the producer rows.
+
+`owner_move.py --write <folder> --backup <file>` applies the corrected lists, except `producers.md`, as the List keeper.
+- It checks every row first. One bad owner or state refuses the write, and no record changes.
+- Before the first change, it saves the owner, state and work group of each row, and the queue order of each owner, to the new backup file. A file that exists refuses the write.
+- `owner_move.py --restore <file>` puts back each owner and queue order. It puts back a state only when the item is still Queued; the result names each other row.
+- A row can only keep its state or move New or Working to Queued. It skips a Closed item.
+- A state that changed after the dry run (the Now cell) stays as it is. The row sets only the owner, and the result names it.
+- In item number order, it sets each new owner and puts each Queued item at the bottom of its owner's queue.
+- It changes no producer field. morty changes a producer field on a producer's word.
+- A rerun changes nothing.
+
+## Go requests
+
+The List stores a Go request in the item's `asks` field with `kind` set to `go`.
+The request keeps `ask_id`, `target`, `opened`, `what`, `why`, and the `config` flag.
+`target` names the staff session that can use the grant.
+`team` names the team by staff ID. `stops` describes what waits in one line.
+`command` holds the refused command and its refusal on one line of at most 200 characters.
+An empty `command` means the request has no refused command.
+An approval ask keeps its existing fields and format.
+
+| `state` | Status type | Saved data |
+| --- | --- | --- |
+| `open` | `AskOpen` | The request waits for nate. |
+| `given` | `AskGiven` | `go_id` and the grant time in `closed`. |
+| `running` | `GoRunning` | The grant ID and time. |
+| `done` | `GoDone` | The grant, one line of `result`, and `result_at`. |
+| `refused` | `GoRefused` | The grant, one line of `result`, and `result_at`. |
+| `closed_in_tab` | `GoClosedInTab` | The close time. |
+| `closed_no` | `GoClosedNo` | The close time. |
+| `withdrawn` | `AskWithdrawnState` | The close time. The withdrawal reason stays in the item log. |
+
+An older Go ask with no close time reads as `open`.
+An older closed Go ask reads as `given` when it holds a grant, or as `withdrawn` when the record says so.
+Older asks have no team details. A read leaves the saved bytes intact.
+The `details` field holds `GoRequestDetails` for a request with a team.
+An older Go ask holds `NoGoDetails.LEGACY`.
+The stored `closed` and `go_id` fields are empty in states that do not use them.
+Only `done` and `refused` store `result` and `result_at`.
+
+### Commands and callers
+
+- `the_list.py ask <item> --kind go --target <staff id> --what <step> --why <reason> --team <staff id> --stops <line> [--command <line>]` opens a Go request.
+  The List keeper, the item producer, or the named team that owns the item can open it.
+  The CLI reads the List keeper from `page.list.owner`.
+  The existing Go command form without the three new flags still works for producers.
+- The existing Go button calls `give_go` to save the grant. Approval uses the existing Approved button.
+- `undo_go` reopens the request with the current grant ID during the first 10 seconds.
+  Undo clears the grant ID. A check of that ID then fails.
+- `go_check.py <go id>` verifies the target and uses the grant once.
+  For new Go grants, the server saves `running` in the List before it returns `go ok`.
+  A request with team details starts after the 10-second Undo period.
+  Older ledger entries keep their existing one-use check.
+- `the_list.py go-result <item> <ask> --state done|refused --result <line>` saves a running request's result.
+  The team or the target can save the result. The List records the time in `result_at`.
+- `the_list.py go-close-in-tab <item> <ask>` records the Go that nate gave in the team tab.
+  The team or the target can close an open request.
+- `close_go_no` records a No on an open request.
+- `the_list.py withdraw-ask <item> --ask <ask> --reason <line>` keeps the existing withdrawal path.
+
+A picture answer closes a matching Go request with team details.
+Approval saves `closed_in_tab`. Other answers save `closed_no`.
+Older asks and approval asks keep the picture answer's reference.
+
+The List calls `go_notice.changed` after each saved Go state change.
+The key is `<item>/<ask>`, such as `L12/A1`.
+The List holds the item lock during the call to keep notice order.
+The hook has no delivery implementation yet.
+Its contract calls for a notice on `open` and retirement on `given`, `closed_in_tab`, `closed_no`, and `withdrawn`.

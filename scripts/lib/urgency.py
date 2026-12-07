@@ -24,10 +24,12 @@ items, one small JSON file per queue under NEXT_STATE_DIR (default ~/.local/stat
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -54,6 +56,7 @@ Item = TypeVar("Item")
 
 # The /next word that adds every production below the showrunner's own.
 ALL_BELOW = "all-below"
+CHANGE_QUEUE_PREFIX = "change-"
 
 
 def scope_queue(name: str, below: bool) -> str:
@@ -251,7 +254,20 @@ def state_dir() -> Path:
     return Path(os.environ.get("NEXT_STATE_DIR") or Path.home() / ".local/state/next")
 
 
-def _pin_file(queue: str) -> Path:
+@contextmanager
+def locked() -> Generator[None, None, None]:
+    """Serialize queue selection and updates across threads and processes."""
+    folder = state_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / ".lock").open("a+", encoding="utf-8") as stream:
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+def queue_state_path(queue: str) -> Path:
     return state_dir() / f"{_UNSAFE.sub('_', queue)}.json"
 
 
@@ -264,11 +280,17 @@ class QueueState:
     ended: Mapping[str, datetime] = field(default_factory=dict[str, datetime])
 
 
-def _read_state(queue: str) -> QueueState:
+def read_queue_state(queue: str, *, strict: bool = False) -> QueueState:
     try:
-        value = cast(object, json.loads(_pin_file(queue).read_text(encoding="utf-8")))
-    except (OSError, ValueError):
+        value = cast(object, json.loads(queue_state_path(queue).read_text(encoding="utf-8")))
+    except FileNotFoundError:
         return QueueState()
+    except (OSError, ValueError):
+        if strict:
+            raise
+        return QueueState()
+    if strict and not isinstance(value, dict):
+        raise ValueError('Expected a queue state object.')
     fields = cast(dict[str, object], value) if isinstance(value, dict) else {}
     current, source, stored = fields.get("current"), fields.get("source"), fields.get("ended")
     ended: dict[str, datetime] = {}
@@ -277,12 +299,14 @@ def _read_state(queue: str) -> QueueState:
             try:
                 ended[key] = datetime.fromisoformat(when)
             except ValueError:
+                if strict:
+                    raise
                 continue
     return QueueState(current if isinstance(current, str) else "", source if isinstance(source, str) else "", ended)
 
 
 def _write_state(queue: str, state: QueueState) -> None:
-    path = _pin_file(queue)
+    path = queue_state_path(queue)
     path.parent.mkdir(parents=True, exist_ok=True)
     stored: dict[str, object] = {"current": state.current}
     if state.source:
@@ -296,43 +320,47 @@ def _write_state(queue: str, state: QueueState) -> None:
 
 def pinned(queue: str) -> str:
     """The key of the item /next last showed from this queue, or the empty string."""
-    return _read_state(queue).current
+    return read_queue_state(queue).current
 
 
 def ended(queue: str) -> dict[str, datetime]:
     """The items the user moved to the end of this queue, with when."""
-    return dict(_read_state(queue).ended)
+    return dict(read_queue_state(queue).ended)
 
 
 def pin(queue: str, key: str, source: str = "") -> None:
-    state = _read_state(queue)
-    _write_state(queue, QueueState(key, source, state.ended))
+    with locked():
+        state = read_queue_state(queue)
+        _write_state(queue, QueueState(key, source, state.ended))
 
 
 def queue_order(entries: Iterable[Entry[Item]], queue: str) -> list[Entry[Item]]:
     """The queue in the urgent order, with its pin and its moved items: the order its table shows."""
-    state = _read_state(queue)
+    state = read_queue_state(queue)
     return order(entries, state.current, URGENT, state.ended)
 
 
 def _pin_first(queue: str, ranked: Sequence[Entry[Item]], source: str = "") -> None:
-    """Pin the first item and forget a moved item that left the queue; write only on a change."""
-    state = _read_state(queue)
-    present = {entry.key for entry in ranked}
-    kept = {key: when for key, when in state.ended.items() if key in present}
-    if ranked[0].key != state.current or source != state.source or kept != dict(state.ended):
+    """Pin the first item. Keep move times for change rows that can reopen."""
+    state = read_queue_state(queue)
+    kept = state.ended
+    if kept and not queue.startswith(CHANGE_QUEUE_PREFIX):
+        present = {entry.key for entry in ranked}
+        kept = {key: when for key, when in kept.items() if key in present}
+    if ranked[0].key != state.current or source != state.source or kept != state.ended:
         _write_state(queue, QueueState(ranked[0].key, source, kept))
 
 
 def top(entries: Iterable[Entry[Item]], queue: str, by: str = URGENT) -> Entry[Item] | None:
     """The item /next shows, which is then pinned: in the urgent order the pinned one while it is
     in the queue, else the first; in the oldest or newest order the first."""
-    state = _read_state(queue)
-    ranked = order(entries, state.current if _checked(by) == URGENT else "", by, state.ended)
-    if not ranked:
-        return None
-    _pin_first(queue, ranked)
-    return ranked[0]
+    with locked():
+        state = read_queue_state(queue)
+        ranked = order(entries, state.current if _checked(by) == URGENT else "", by, state.ended)
+        if not ranked:
+            return None
+        _pin_first(queue, ranked)
+        return ranked[0]
 
 
 def top_across(queues: Mapping[str, Sequence[Entry[Item]]], name: str, by: str = URGENT) -> tuple[str, Entry[Item]] | None:
@@ -342,33 +370,35 @@ def top_across(queues: Mapping[str, Sequence[Entry[Item]]], name: str, by: str =
     Else each queue's first item in the order `by` competes: one moved to the end last, then by age
     for oldest or newest, then by level, then the oldest. A value never compares across queues.
     """
-    state = _read_state(name)
-    firsts: list[tuple[tuple[bool, float, tuple[bool, float], tuple[int, float], float], str, Entry[Item]]] = []
-    for queue, entries in queues.items():
-        ends = ended(queue)
-        ranked = order(entries, "", by, ends)
-        if not ranked:
-            continue
-        if _checked(by) == URGENT and queue == state.source:
-            kept = next((entry for entry in ranked if entry.key == state.current and _moved(entry, ends) is None), None)
-            if kept is not None:
-                _pin_first(queue, [kept, *ranked])
-                return queue, kept
-        first = ranked[0]
-        moved = _moved(first, ends)
-        firsts.append(((moved is not None, _stamp(moved, 0.0), _age(first, by), _level(first),
-                        _stamp(first.since, float("inf"))), queue, first))
-    if not firsts:
-        return None
-    _, queue, shown = min(firsts, key=lambda found: found[0])
-    _pin_first(queue, [shown, *queues[queue]])
-    _write_state(name, QueueState(shown.key, queue))
-    return queue, shown
+    with locked():
+        state = read_queue_state(name)
+        firsts: list[tuple[tuple[bool, float, tuple[bool, float], tuple[int, float], float], str, Entry[Item]]] = []
+        for queue, entries in queues.items():
+            ends = ended(queue)
+            ranked = order(entries, "", by, ends)
+            if not ranked:
+                continue
+            if _checked(by) == URGENT and queue == state.source:
+                kept = next((entry for entry in ranked if entry.key == state.current and _moved(entry, ends) is None), None)
+                if kept is not None:
+                    _pin_first(queue, [kept, *ranked])
+                    return queue, kept
+            first = ranked[0]
+            moved = _moved(first, ends)
+            firsts.append(((moved is not None, _stamp(moved, 0.0), _age(first, by), _level(first),
+                            _stamp(first.since, float("inf"))), queue, first))
+        if not firsts:
+            return None
+        _, queue, shown = min(firsts, key=lambda found: found[0])
+        _pin_first(queue, [shown, *queues[queue]])
+        _write_state(name, QueueState(shown.key, queue))
+        return queue, shown
 
 
 def move_to_end(queue: str, key: str, now: datetime) -> None:
     """Move the item `key` to the end of its queue; it is no longer current there."""
-    state = _read_state(queue)
-    ends = dict(state.ended)
-    ends[key] = now.replace(microsecond=0)
-    _write_state(queue, QueueState("" if state.current == key else state.current, state.source, ends))
+    with locked():
+        state = read_queue_state(queue)
+        ends = dict(state.ended)
+        ends[key] = now.replace(microsecond=0)
+        _write_state(queue, QueueState("" if state.current == key else state.current, state.source, ends))

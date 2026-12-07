@@ -4,20 +4,24 @@
   zone.py                   the zone, its label and offset, and the time now; sends a queued Mac change
   zone.py set NAME          change it. NAME is an IANA zone (America/Curacao), the city of one
                             (Curacao, "New York"), or a label (AST) that only one zone uses
-  zone.py drain [--pulled]  send a change queued while the Mac was offline
+  zone.py drain [--pulled PATH]  send a change queued while the Mac was offline
 
-`set` writes config/user_zone.conf, commits it on main and pushes it, pulls the Mac's ~/.claude,
-and tells every session on both machines with broadcast.py --all. It runs on natedev, whose
-~/.claude main the Mac pulls from. When the Mac cannot be reached, its pull and its sessions'
-message wait in the queue (<state>/zone/mac.json); a bare `zone.py` and each promotion's Mac pull
-(merge_checkpoint.promote) send them. A name that is not a zone, or that names more than one,
+`set` writes config/user_zone.conf live at once on natedev and on the Mac, as /tune does, and
+tells every session on both machines with broadcast.py --all. The commit on main, the push and
+the Mac pull follow through live_settings; none of them comes before the write. It runs on
+natedev, whose ~/.claude main the Mac pulls from. When the Mac cannot be reached, its sessions'
+message waits in the queue (<state>/zone/mac.json); a bare `zone.py` and each promotion's Mac
+pull (merge_checkpoint.promote) send it. A name that is not a zone, or that names more than one,
 is refused with exit 2 and the zones it could mean.
 
 ZONE_SSH, ZONE_BROADCAST and ZONE_STATE replace ssh, broadcast.py and the state folder in tests.
 """
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
-import json
 import os
 import platform
 import re
@@ -26,29 +30,19 @@ import subprocess
 import sys
 import unicodedata
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from typing import TypedDict, cast
+from pathlib import Path, PurePosixPath
 from zoneinfo import ZoneInfo, available_timezones
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib import user_zone  # noqa: E402
+from scripts.lib import conf as config, live_settings, mac_wake, main_publish, user_zone  # noqa: E402
+from scripts.lib.main_publish import Refusal as Refusal
+from scripts.lib.main_publish import checkout_of, first_line as _first_line, queue, read_queue
 
 MAC = "mac"
 SENDER = "zone"
-SUBJECT = "user zone: "
+SUBJECT = "zone("
+STEM = "user_zone"
+KEY = "zone"
 SHOWN_CANDIDATES = 3
-
-
-class Refusal(Exception):
-    """A name or a checkout state that /zone cannot act on; nothing was changed."""
-
-
-class QueuedChange(TypedDict):
-    zone: str
-    text: str
-    since: str
-    reason: str
 
 
 def _words(text: str) -> list[str]:
@@ -107,109 +101,27 @@ def describe(zone: str) -> str:
 
 
 def stored(conf: Path) -> str:
-    """The file's zone= value, or the default when the file or the line is missing."""
-    try:
-        lines = conf.read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        return user_zone.DEFAULT_ZONE
-    return next((line.split("=", 1)[1].strip() for line in lines if line.startswith("zone=")),
-                user_zone.DEFAULT_ZONE)
-
-
-def write_zone(conf: Path, zone: str) -> None:
-    """Set the zone= line of `conf`, keeping its comments; add the line when it has none."""
-    lines = conf.read_text(encoding="utf-8").splitlines() if conf.exists() else []
-    written = [f"zone={zone}" if line.startswith("zone=") else line for line in lines]
-    if written == lines and not any(line.startswith("zone=") for line in lines):
-        written.append(f"zone={zone}")
-    write_text_atomic(conf, "\n".join(written) + "\n")
-
-
-def git(checkout: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", "-C", str(checkout), *arguments], capture_output=True, text=True, check=False)
-
-
-def _first_line(result: subprocess.CompletedProcess[str]) -> str:
-    text = (result.stderr or result.stdout).strip()
-    return text.splitlines()[0] if text else f"exit {result.returncode}"
-
-
-def checkout_of(conf: Path) -> Path:
-    found = git(conf.parent, "rev-parse", "--show-toplevel")
-    if found.returncode:
-        raise Refusal(f"{conf.parent} is not in a git checkout: {_first_line(found)}")
-    return Path(found.stdout.strip())
-
-
-def _ready(checkout: Path) -> None:
-    """Refuse unless the checkout is on main and holds origin/main."""
-    branch = git(checkout, "branch", "--show-current").stdout.strip()
-    if branch != "main":
-        raise Refusal(f"{checkout} is on {branch or 'no branch'}, not main")
-    fetched = git(checkout, "fetch", "-q", "origin", "main")
-    if fetched.returncode:
-        raise Refusal(f"git fetch origin main: {_first_line(fetched)}")
-    merged = git(checkout, "merge", "-q", "--ff-only", "origin/main")
-    if merged.returncode:
-        raise Refusal(f"{checkout} main does not take origin/main as a fast-forward: {_first_line(merged)}")
-
-
-def _commit(checkout: Path, conf: Path, zone: str, before_text: str | None) -> str:
-    """Commit the new conf; on a failure put the old text back and refuse."""
-    label = datetime.now(ZoneInfo(zone)).tzname() or zone
-    committed = git(checkout, "commit", "-q", "--only", "-m", f"{SUBJECT}{zone} ({label}), set with /zone",
-                    "--", str(conf))
-    if committed.returncode:
-        if before_text is None:
-            conf.unlink(missing_ok=True)
-        else:
-            write_text_atomic(conf, before_text)
-        raise Refusal(f"git commit: {_first_line(committed)}; the zone is unchanged")
-    return git(checkout, "rev-parse", "--short", "HEAD").stdout.strip()
-
-
-def _push(checkout: Path) -> tuple[bool, str]:
-    """Push main when every commit origin lacks is a zone commit."""
-    unpushed = git(checkout, "log", "--format=%s", "origin/main..main").stdout.splitlines()
-    if not unpushed:
-        return True, "origin has it"
-    others = [subject for subject in unpushed if not subject.startswith(SUBJECT)]
-    if others:
-        return False, f"not pushed: main holds {len(others)} other commit(s) origin does not have"
-    pushed = git(checkout, "push", "-q", "origin", "main")
-    if pushed.returncode:
-        return False, f"not pushed: {_first_line(pushed)}"
-    return True, "pushed"
+    """Read the file's zone or recover a committed zone."""
+    return user_zone.configured_zone_name(conf)
 
 
 def _ssh(remote: str) -> subprocess.CompletedProcess[str] | str:
-    """Run `remote` on the Mac; a string says why it could not run."""
-    command = [os.environ.get("ZONE_SSH") or "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", MAC, remote]
-    try:
-        return subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
-    except subprocess.TimeoutExpired:
-        return "timed out"
-    except OSError as error:
-        return str(error)
+    return main_publish.ssh(remote, ssh_program=os.environ.get("ZONE_SSH") or "ssh", host=MAC)
 
 
-def pull_mac(checkout: Path) -> str | None:
-    """Pull natedev's main into the Mac's ~/.claude, as a promotion does. None when it worked, else why not."""
-    done = _ssh(f'cd "$HOME"/.claude && git pull -q --ff-only natedev:{shlex.quote(str(checkout))} main; '
-                + "printf 'rc=%s\\n' \"$?\"")
-    if isinstance(done, str):
-        return done
-    match = re.search(r"(?:^|\n)rc=(\d+)", done.stdout)
-    if done.returncode or match is None or int(match.group(1)):
-        return _first_line(done)
-    return None
+def pull_mac(checkout: Path) -> main_publish.MacPulled | main_publish.MacPullFailed:
+    return main_publish.pull_mac(checkout, ssh_program=os.environ.get("ZONE_SSH") or "ssh")
 
 
 def _counted(output: str) -> tuple[bool, str]:
-    """broadcast.py's recipient lines as counts, with each line that did not arrive."""
-    lines = output.splitlines()
-    sent = sum(1 for line in lines if re.search(r" - sent\b", line))
-    missed = [line for line in lines if "NOT sent" in line]
+    """Count deliveries and name the missed recipients."""
+    sent = 0
+    missed: list[str] = []
+    for line in output.splitlines():
+        if "NOT sent" in line or re.search(r" - skipped(?=: |$)", line):
+            missed.append(line)
+        elif re.search(r" - sent\b", line):
+            sent += 1
     return not missed, f"{sent} sent" + "".join(f"\n  {line}" for line in missed)
 
 
@@ -233,101 +145,91 @@ def broadcast_on_mac(text: str) -> tuple[bool, str]:
     return delivered and done.returncode == 0, summary
 
 
-def notice(zone: str, before: str, commit: str) -> str:
+def notice(zone: str, before: str) -> str:
     now = datetime.now(ZoneInfo(zone))
     label = now.tzname() or zone
-    return (f"From /zone ({now:%H:%M} {label}): the user's time zone is now {zone} ({label}, {_offset(now)}); "
-            + f"it was {before}. config/user_zone.conf says so ({commit}). Write every time you give the user "
-            + f"in {label}, with its label. Read the clock with TZ=$(python3 ~/.claude/scripts/lib/user_zone.py) "
-            + "date '+%H:%M %Z', never with bare date, because each machine's clock keeps its own zone. "
+    return (f"The user's time zone is now {zone} ({label}, {_offset(now)}) as of {now:%H:%M} {label}; it was {before}. "
+            + "config/user_zone.conf says so on both machines. Write every time you give the user "
+            + f"in {label}, with its label. Write no present time. Write only future times, such as an ETA. "
+            + "The tools add the present time. "
             + "Scripts that read user_zone.py change by themselves. Change any note of yours that names the old zone.")
 
 
-def queue_path() -> Path:
-    state = os.environ.get("ZONE_STATE") or str(
-        Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "zone")
-    return Path(state) / "mac.json"
-
-
-def read_queue() -> QueuedChange | None:
-    try:
-        value = cast(object, json.loads(queue_path().read_text(encoding="utf-8")))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(value, dict):
-        return None
-    fields = cast(dict[str, object], value)
-    if not all(isinstance(fields.get(key), str) for key in ("zone", "text", "since", "reason")):
-        return None
-    return cast(QueuedChange, cast(object, fields))
-
-
-def queue(change: QueuedChange) -> None:
-    path = queue_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_text_atomic(path, json.dumps(change, indent=2) + "\n")
-
-
-def drain(checkout: Path | None, *, pulled: bool) -> list[str]:
-    """Send the queued Mac change: pull (unless `pulled`), then tell the Mac's sessions."""
+def drain(checkout: Path | None, *, pulled: PurePosixPath | None) -> list[str]:
+    """Pull each pending checkout, then send its queued zone notice."""
     change = read_queue()
-    if change is None:
+    if isinstance(change, main_publish.NoPendingMacPull):
         return []
-    if not pulled:
-        if checkout is None:
-            return [f"mac: the {change['zone']} change waits since {change['since']}; run /zone on natedev"]
-        reason = pull_mac(checkout)
-        if reason is not None:
-            return [f"mac: the {change['zone']} change still waits since {change['since']}: {reason}"]
-    delivered, summary = broadcast_on_mac(change["text"])
+    ssh_program = os.environ.get("ZONE_SSH") or "ssh"
+    messages: list[str] = []
+    for pull in sorted(change.pulls, key=lambda item: isinstance(item, main_publish.MacCheckoutPull)):
+        if isinstance(pull, main_publish.MacPullAwaitingPublication):
+            messages.append(f"mac {pull.mac}: rerun production promotion to record the published commit")
+            continue
+        if isinstance(pull, main_publish.ProductionMacPull):
+            outcome = main_publish.run_mac_pull(main_publish.production_pull_command(pull), ssh_program=ssh_program)
+        elif pull.mac == pulled:
+            main_publish.clear_mac_pull(pull)
+            continue
+        else:
+            source = pull.source if isinstance(pull.source, Path) else checkout
+            if source is None:
+                messages.append(f"mac: the {change.label} change waits since {change.since}; run /zone on natedev")
+                continue
+            outcome = main_publish.pull_mac(source, mac=pull.mac, ssh_program=ssh_program)
+        if isinstance(outcome, main_publish.MacPullFailed):
+            messages.append(f"mac: the {change.label} change still waits since {change.since}: {outcome.reason}")
+            continue
+        main_publish.clear_mac_pull(pull)
+    if messages:
+        return messages
+    delivered, summary = broadcast_on_mac(change.text) if change.text else (True, "no message")
     if not delivered:
-        return [f"mac: pulled the {change['zone']} change; its message still waits: {summary}"]
-    queue_path().unlink(missing_ok=True)
-    return [f"mac: took the {change['zone']} change queued at {change['since']}; message {summary}"]
+        return [f"mac: pulled the {change.label} change; its message still waits: {summary}"]
+    main_publish.clear_zone_notice(change)
+    return [f"mac: took the {change.label} change queued at {change.since}; message {summary}"]
 
 
 def set_zone(name: str) -> int:
+    """Write the zone live on both machines and tell every session; the row waits for main."""
     if platform.system() == "Darwin":
         raise Refusal("run /zone on natedev: the Mac pulls ~/.claude main from there")
     zone = resolve(name)
-    conf = user_zone.CONF
-    checkout = checkout_of(conf)
-    _ready(checkout)
-    before = stored(conf)
+    checkout = checkout_of(config.path(STEM))
     print(f"zone: {describe(zone)}")
-    before_text = conf.read_text(encoding="utf-8") if conf.exists() else None
-    if before != zone:
+    delivered = True
+    label = datetime.now(ZoneInfo(zone)).tzname() or zone
+    message = f"{SUBJECT}{zone}): set with /zone ({label})"
+    saved = live_settings.stage_save(live_settings.WaitingChange(STEM, KEY, zone, message))
+    if isinstance(saved, live_settings.UnchangedSave):
+        print("was: the same; nothing to change")
+    else:
+        before = saved.replaced_value
         print(f"was: {before}")
-        write_zone(conf, zone)
-    changed = git(checkout, "diff", "HEAD", "--", str(conf))
-    if changed.returncode:
-        raise Refusal(f"git diff: {_first_line(changed)}")
-    if changed.stdout:
-        commit = _commit(checkout, conf, zone, before_text)
-    else:
-        print("was: the same; nothing to commit")
-        commit = git(checkout, "rev-parse", "--short", "HEAD").stdout.strip()
-    pushed, push_line = _push(checkout)
-    print(f"main: {commit}, {push_line}")
-    text = notice(zone, before, commit)
-    reason = pull_mac(checkout)
-    if reason is None:
-        print("mac: pulled")
-        queue_path().unlink(missing_ok=True)
-        delivered, summary = broadcast(text, here=False)
-    else:
-        since = datetime.now(ZoneInfo(zone)).strftime("%Y-%m-%d %H:%M %Z")
-        queue(QueuedChange(zone=zone, text=text, since=since, reason=reason))
-        print(f"mac: queued ({reason}); a bare /zone or the next promotion sends it")
-        delivered, summary = broadcast(text, here=True)
-    print(f"broadcast: {summary}")
-    return 0 if pushed and delivered else 1
+        print(f"live now: {KEY}={zone}")
+        mac = live_settings.write_mac(STEM, KEY, zone, order=saved.order)
+        print(mac)
+        if not isinstance(mac, live_settings.MacWriteSuperseded):
+            text = notice(zone, before)
+            if mac.startswith("mac: live now"):
+                delivered, summary = broadcast(text, here=False)
+            else:
+                since = datetime.now(ZoneInfo(zone)).strftime("%Y-%m-%d %H:%M %Z")
+                queue(main_publish.PendingMacPull(label=zone, text=text, since=since, reason=mac))
+                _ = mac_wake.start()
+                delivered, summary = broadcast(text, here=True)
+            print(f"broadcast: {summary}")
+    if not isinstance(saved, live_settings.UnchangedSave):
+        print("main: waiting; the next merge or the notes timer adds this row")
+    for line in drain(checkout, pulled=None):
+        print(line)
+    return 0 if delivered else 1
 
 
 def show() -> int:
     print(f"zone: {describe(user_zone.user_zone_name())}")
-    checkout = None if platform.system() == "Darwin" else checkout_of(user_zone.CONF)
-    for line in drain(checkout, pulled=False):
+    checkout = None if platform.system() == "Darwin" else checkout_of(config.path(STEM))
+    for line in drain(checkout, pulled=None):
         print(line)
     return 0
 
@@ -339,13 +241,14 @@ def main(arguments: list[str]) -> int:
                 return show()
             case ["set", name]:
                 return set_zone(name)
-            case ["drain", *pulled] if pulled in ([], ["--pulled"]):
-                checkout = None if pulled or platform.system() == "Darwin" else checkout_of(user_zone.CONF)
-                for line in drain(checkout, pulled=bool(pulled)):
+            case ["drain"] | ["drain", "--pulled", _]:
+                checkout = None if platform.system() == "Darwin" else checkout_of(config.path(STEM))
+                pulled = PurePosixPath(arguments[2]) if len(arguments) == 3 else None
+                for line in drain(checkout, pulled=pulled):
                     print(line)
                 return 0
             case _:
-                print("usage: zone.py [set NAME | drain [--pulled]]", file=sys.stderr)
+                print("usage: zone.py [set NAME | drain [--pulled PATH]]", file=sys.stderr)
                 return 2
     except (Refusal, ValueError) as error:
         print(f"zone: {error}", file=sys.stderr)

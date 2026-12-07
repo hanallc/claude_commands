@@ -1,55 +1,34 @@
-# The whole status line, computed in one jq process.
-#
-# This runs on every status line refresh -- a few times a second across all open
-# sessions -- so process count is the thing to minimise. The shell version it
-# replaced spawned seven processes per refresh (sh, cat, four jq, basename) and
-# was the second largest source of short-lived processes on this machine, behind
-# only cargo-tile. statusline.sh reads its inputs with builtins and execs this:
-# one process.
-#
-# Called as:  jq -r --arg pwd "$PWD" --arg account "$account" --arg showrunners "<ids>"
-#                --arg showrunner "<session JSON>" --arg own "<session JSON>" --arg counts "<id> <row> lines"
-#                --slurpfile labels <by-label.json> --rawfile colors <statusline.conf> -f statusline.jq
-# Input:      the status line JSON on stdin; labels, showrunner, own, showrunners, counts and
-#             colors are optional; /dev/null stands in for missing input files.
-#             Empty or damaged showrunner text leaves the unit director unnamed.
-#             $own is this session's record; its name is used only when its sessionId
-#             is this session's.
-# Output:     Line 1: "<role> | <path>", the path with "~" for the home folder (user, 2026-10-19).
-#             A showrunner reads "<session> showrunner", a unit director "<session> unit for
-#             <showrunner name>"; the session name comes only from this session's record, and
-#             " for <name>" only when the live showrunner record has a name.
-#             Line 2: "<account> | <model [effort]> | <tokens with thousands separators> |
-#             5-hour <N>% left until <HH:MM zone> | weekly <M>% left until <Day HH:MM zone>",
-#             each piece only when present, the 5-hour piece only when under 10% is left,
-#             each " until ..." only when its window carries a reset time.
-#             Line 3, when present: this session's "For you: …" counts row, from
-#             the "<session id> <row>" lines in $counts that statusline.sh reads
-#             from each showrunner's counts cache, with each count in bold. Each
-#             part ("2 changes") takes its type's counts.<type> color, matched by
-#             its word, so the user learns each type by its color (user, 2026-10-20).
-#             ANSI colors wrap the role (with the session name before it), account, tokens,
-#             percentages and the counts row's parts only.
+# Render the assignment, path, account, model, usage, actions and the adhoc review count.
+# The shell or assignment.py supplies the session fields.
+# Direct callers can supply the input payload through stdin.
 
 def trim: gsub("^\\s+|\\s+$"; "");
 
 # Parse once per render. Values remain text until their field validates them.
 def color_config:
-  reduce (split("\n")[] | (split("#")[0] // "") | trim
+  reduce (split("\n")[] | sub("(^|\\s)#.*$"; "") | trim
           | select(. != "") | index("=") as $equals
           | select($equals != null)
           | {key: (.[:$equals] | trim), value: (.[$equals + 1:] | trim)}) as $entry
     ({}; .[$entry.key] = $entry.value);
 
+# Convert the six validated hex digits to three decimal channels.
+def rgb_code:
+  ascii_downcase | .[1:] | explode
+  | map(if . >= 97 then . - 87 else . - 48 end)
+  | "38;2;\(.[0] * 16 + .[1]);\(.[2] * 16 + .[3]);\(.[4] * 16 + .[5])";
+
 def color($config; $key):
   . as $text
-  | ({black: 30, red: 31, green: 32, yellow: 33, blue: 34, magenta: 35,
+  | ($config[$key] // "") as $value
+  | (if ($value | test("^#[0-9a-fA-F]{6}$")) then ($value | rgb_code)
+     else {black: 30, red: 31, green: 32, yellow: 33, blue: 34, magenta: 35,
       cyan: 36, white: 37, "bright-black": 90, "bright-red": 91,
       "bright-green": 92, "bright-yellow": 93, "bright-blue": 94,
       "bright-magenta": 95, "bright-cyan": 96, "bright-white": 97,
       orange: "38;5;208", purple: "38;5;141", pink: "38;5;211",
       teal: "38;5;30", brown: "38;5;137", mauve: "38;5;139"}
-     [($config[$key] // "")]) as $code
+     [$value] end) as $code
   | if $code == null then $text else "\u001b[\($code)m\($text)\u001b[0m" end;
 
 def level_color($config; $family; $value):
@@ -71,22 +50,6 @@ def level_color($config; $family; $value):
 def commas: tostring | explode | reverse | to_entries
   | map(if .key > 0 and .key % 3 == 0 then [44, .value] else [.value] end)
   | flatten | reverse | implode;
-
-# The part this session plays, from the signals the production scripts use
-# (shutdown's session kinds, docs/as-built/shutdown-and-restart.md), first match wins.
-# showrunner:    its session id is one a showrunner update timer targets.
-# worker:        agent_bg.sh hands a worker UNIT_TEAM_ROLE through
-#                --settings. It comes before unit director because a background
-#                session inherits the daemon's environment, and a daemon a unit
-#                director started carries SHOWRUNNER_UNIT.
-# unit director: add_unit.py launches the unit director's tmux session with SHOWRUNNER_UNIT.
-def role:
-  (.session_id // "") as $id
-  | if $id != "" and ($ARGS.named.showrunners // "" | split(" ") | any(. == $id)) then "showrunner"
-    elif ($ENV.UNIT_TEAM_ROLE // $ENV.PLAN_DELEGATE_TEAM_ROLE // "") != "" then "worker"
-    elif ($ENV.SHOWRUNNER_UNIT // "") != "" then "unit director"
-    else "unassigned"
-    end;
 
 def remaining($window):
   ($window.used_percentage? // null) as $used
@@ -140,18 +103,19 @@ def usage($config; $label; $window; $fmt):
   | $label + " " + ("\($left)% left" | level_color($config; "left"; $left))
     + (if ($reset | type) == "number" then " until " + ($reset | user_time($fmt)) else "" end);
 
-($ARGS.named.colors // "" | color_config) as $colors
+($ARGS.named.payload // .)
+| (if $ARGS.named | has("render") then $ARGS.named.render else $ARGS.named end) as $render
+| if ($ARGS.named | has("render")) and
+     ($render | type != "object" or
+      any(.assignment, .role, .branch, .adhoc, .for_you, .rebuild;
+          type != "string" or index("\u0000") != null) or
+      (.for_you | test("\\A(unavailable|[0-9]+)\\z") | not))
+  then error("Invalid session fields") else . end
+| ($ARGS.named.colors // "" | color_config) as $colors
 | (if ($ARGS.named.legacy_home // "") == "1" then
      ($ARGS.named.home_config // "" | try (fromjson | .oauthAccount.emailAddress // "") catch "") as $login
      | if ($login | type) == "string" and $login != "" then ($ARGS.named.account // "") else "" end
    else ($ARGS.named.account // "") end) as $account
-| ($ARGS.named.showrunner // "" | try fromjson catch null
-   | if type == "object" then .name else null end
-   | if type == "string" and . != "" then . else null end) as $showrunner_name
-| (.session_id // "") as $session_id
-| ($ARGS.named.own // "" | try fromjson catch null
-   | if type == "object" and $session_id != "" and .sessionId == $session_id then .name else null end
-   | if type == "string" and . != "" then . else null end) as $session_name
 | ((.workspace.current_dir // .cwd // "") | if . == "" then $pwd else . end) as $d
 # Trailing slashes stripped first, so "/etc/nixos/" gives "/etc/nixos"; "/" stays "/".
 | ($d | sub("(?<=.)/+$"; "")) as $full
@@ -163,16 +127,9 @@ def usage($config; $label; $window; $fmt):
 | ((.model.display_name // "")
    + (if (.effort.level // "") == "" then "" else " " + .effort.level end)) as $m
 | ([
-     (role as $role
-      | (if $role == "unit director" then "unit" else $role end)
-      | (if $role == "unit director" and ($showrunner_name | type) == "string"
-            and $showrunner_name != ""
-         then . + " for " + $showrunner_name else . end)
-      | if $session_name != null and ($role == "showrunner" or $role == "unit director")
-        then $session_name + " " + . else . end
-      # The session name takes the role's color.
-      | color($colors; "role." + ($role | gsub(" "; "-")))),
-     $path
+     ($render.assignment // "" | select(. != "") | color($colors; "role." + $render.role)),
+     $path,
+     ($render.branch // "" | select(. != ""))
    ] | join(" | ")) as $first_line
 | ([
      # A label is a note name; an address never reaches the line.
@@ -194,15 +151,18 @@ def usage($config; $label; $window; $fmt):
       | usage($colors; "5-hour"; $five_hour; "%H:%M")),
      usage($colors; "weekly"; window("weekly"; .rate_limits.seven_day?); "%a %H:%M")
    ] | join(" | ")) as $second_line
-| ((.session_id // "") as $id
-   | [$ARGS.named.counts // "" | split("\n")[]
-      | select($id != "" and startswith($id + " ")) | .[($id | length) + 1:]
-      # The key is the plural word: counts.questions, counts.efficiency and so on.
-      | gsub("(?<count>[0-9]+)(?: (?<word>question|change|efficiency|proposal|project)(?<s>s?))?";
-             . as $part | "\u001b[1m\($part.count)\u001b[22m"
-             | if $part.word == null then .
-               else (. + " " + $part.word + $part.s)
-                 | color($colors; "counts." + $part.word + (if $part.word == "efficiency" then "" else "s" end))
-               end)]
-   | join("\n")) as $counts_row
-| [$first_line, $second_line, $counts_row] | map(select(. != "")) | join("\n")
+# List 1096 (nate, 2026-12-01): the Review row shows only the adhoc review items.
+| ($render.adhoc // ""
+   | if . == "" then ""
+     else "Review: " + (sub("(?<count>[0-9]+) (?<word>adhoc items?)";
+                            "\u001b[1m\(.count)\u001b[22m \(.word)" | color($colors; "counts.adhoc_items")))
+     end) as $review_row
+| ($render.for_you // "") as $actions
+| ([($render.rebuild // ""),
+    (if $actions == "unavailable" then "Unavailable"
+     elif ($actions | test("\\A([1-9][0-9]*|[0-9]+\\+)\\z")) then
+       "\u001b[1m" + $actions + "\u001b[22m" + (if $actions == "1" then " action" else " actions" end)
+     else "" end)]
+   | map(select(. != ""))
+   | if length == 0 then "" else "For you: " + join(", ") end) as $action_row
+| [$first_line, $second_line, $action_row, $review_row] | map(select(. != "")) | join("\n")

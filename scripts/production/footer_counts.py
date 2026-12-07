@@ -1,26 +1,21 @@
-"""The counts line: how much waits on the user, read at render time and never stored.
-
-The status line and the dailies report's own footer show it; no reply carries it (user,
-2026-10-18). Each count is the production's own: the showrunners above and below it count their
-own (user, 2026-10-27). Changes are the production's open rows from its current and earlier
-lists (change_review.scope_rows), proposals the issues and plan-backlog lines that /next proposal
-lists for review (proposals_table.waiting_entries), and efficiency the proposed or deferred
-lines in its Efficiency ledger. Accepted plan-backlog lines are work in progress and do not count.
-"""
+"""Count the user's waiting items through the same staff routing as the change page."""
 from __future__ import annotations
 
-import re
+import sys
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
-import change_review
-import proposals_folder
-import proposals_table
-from production_units import Refusal, production_field
+from scripts.production import change_review
+from scripts.review_links.review_items import NoEfficiencyLedger
+from scripts.lib import conf
+from scripts.production import change_routing, staff
+from scripts.production import proposals_folder
+from scripts.production.issues import Issue, source_paths
 
-EFFICIENCY_LEDGER_FIELD = "Efficiency ledger"
-COUNTS_HEAD = "For you: "
-EFFICIENCY_LINE = re.compile(r"^- \d{4}-\d\d-\d\d .*? — (?P<status>.*)$")
+if TYPE_CHECKING:
+    from scripts.production.update_registration import QuestionStaff
+
+COUNTS_HEAD = "Review: "
 
 
 class FooterCounts(NamedTuple):
@@ -28,83 +23,139 @@ class FooterCounts(NamedTuple):
     proposals: int = 0
     questions: int = 0
     efficiency: int = 0
+    unrouted: int = 0
 
 
 def total(each: list[FooterCounts]) -> FooterCounts:
     return FooterCounts(*(sum(column) for column in zip(FooterCounts(), *each)))
 
 
+def change_counts(doc: Path, record: staff.StaffSnapshot, *, source: str = "",
+                  sources: list[Path] | None = None) -> tuple[int, int]:
+    """Read change counts through the shared review reader."""
+    from scripts.review_links import review_items
+    return review_items.change_counts(doc, record, source=source, sources=sources)
+
 def changes(doc: Path) -> int:
+    return change_counts(doc, staff.snapshot())[0]
+
+
+def unrouted_changes(doc: Path) -> int:
+    """Count the same global unrouted tab as the change page."""
+    return change_counts(doc, staff.snapshot())[1]
+
+
+def proposals(doc: Path, *, source: str = "", sources: list[Path] | None = None,
+              own: list[Issue] | None = None, record: staff.StaffSnapshot | None = None) -> int:
+    """Read proposal counts through the shared review reader."""
+    from scripts.review_links import review_items
+    return review_items.proposals(doc, source=source, sources=sources, own=own, record=record)
+
+def open_efficiency(line: str, *, source: str = "") -> bool:
+    """Read an efficiency line through the shared review reader."""
+    from scripts.review_links import review_items
+    return review_items.open_efficiency(line, source=source)
+
+def efficiency_ledger(doc: Path) -> Path | NoEfficiencyLedger:
+    """Find the ledger through the shared review reader."""
+    from scripts.review_links import review_items
+    return review_items.efficiency_ledger(doc)
+
+def efficiency(doc: Path, *, source: str = "", sources: list[Path] | None = None,
+               record: staff.StaffSnapshot | None = None) -> int:
+    """Read efficiency counts through the shared review reader."""
+    from scripts.review_links import review_items
+    return review_items.efficiency(doc, source=source, sources=sources, record=record)
+
+def read_counts(doc: Path, *, questions: int = 0, record: staff.StaffSnapshot | None = None,
+                source: str = "", sources: list[Path] | None = None,
+                own: list[Issue] | None = None) -> FooterCounts:
+    """Read counts. A source collector requires complete reads; other callers retain available counts.
+
+    `own` is the doc's `open_proposals` when the caller already read them.
+    """
     try:
-        return len(change_review.scope_rows(change_review.scope_list(doc), doc))
-    except (change_review.ChangeReviewError, OSError):
-        return 0
-
-
-def proposals(doc: Path) -> int:
-    return len(proposals_table.waiting_entries(doc)[0])
-
-
-def open_efficiency(line: str) -> bool:
-    """A dated efficiency ledger line whose first status is proposed or deferred."""
-    match = EFFICIENCY_LINE.match(line)
-    return match is not None and match.group("status").strip().startswith(("proposed", "deferred"))
-
-
-def _field_path(doc: Path, field: str) -> Path | None:
-    try:
-        return Path(production_field(doc.read_text(encoding="utf-8").splitlines(), field)).expanduser()
-    except Refusal:
-        return None
-
-
-def efficiency_ledger(doc: Path) -> Path | None:
-    """The ledger the doc's Efficiency ledger line names, or None when it names none."""
-    return _field_path(doc, EFFICIENCY_LEDGER_FIELD)
-
-
-def efficiency(doc: Path) -> int:
-    """Proposed and deferred efficiency proposals in the doc's ledger."""
-    try:
-        path = efficiency_ledger(doc)
-        if path is None:
-            return 0
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
-        return 0
-    return sum(open_efficiency(line) for line in lines)
-
-
-def read_counts(doc: Path, *, questions: int = 0) -> FooterCounts:
-    """Each count for one production doc; a source that cannot be read counts nothing."""
-    try:
-        return FooterCounts(changes(doc), proposals(doc), questions, efficiency(doc))
+        record = record if record is not None else staff.snapshot()
+        change_count, unrouted_count = change_counts(doc, record, source=source, sources=sources)
+        return FooterCounts(change_count, proposals(doc, source=source, sources=sources, own=own, record=record), questions,
+                            efficiency(doc, source=source, sources=sources, record=record), unrouted_count)
     except OSError:
+        if sources is not None:
+            raise
         return FooterCounts(questions=questions)
 
 
-def sources(doc: Path) -> list[Path]:
-    """The files the counts read, so a copy of them can tell when it is out of date.
+def routing_sources(record: staff.StaffSnapshot | None = None, *, sources: list[Path] | None = None) -> list[Path]:
+    """Watch configuration, staff, review lists, and delivery records for count changes."""
+    root = change_routing.review_root() if sources is None else change_routing.review_root(sources=sources)
+    record = record if record is not None else staff.snapshot()
+    lists = change_review.lists_directory() if sources is None else change_review.lists_directory(sources=sources)
+    return [conf.path("change_review"), conf.path("review_links"), lists,
+            *source_paths(lists, change_review.PREFIX + "*.md", sources=sources),
+            *(Path(path) for path in record.inputs), root,
+            *source_paths(root, ".review-link-delivery-*", sources=sources)]
 
-    A proposal closes in place, so each open one is named beside its folder, which a new one
-    changes.
+
+def sources(doc: Path, *, identities: QuestionStaff | None = None,
+            read_sources: list[Path] | None = None, own: list[Issue] | None = None) -> list[Path]:
+    """Watch count sources. A supplied collector retains paths and requires complete reads.
+
+    `own` is the doc's `open_proposals` when the caller already read them.
     """
+    from scripts.production.update_registration import (QuestionFolder, QuestionStaff, RegistrationFailure,
+                                     question_folder, question_records_for_document)
+
+    found = [] if read_sources is None else read_sources
+    found.append(doc)
     try:
-        listed = [item.path for item in change_review.scope_lists(change_review.scope_list(doc), doc)]
-    except (change_review.ChangeReviewError, OSError):
+        if identities is None:
+            identities = QuestionStaff.read() if read_sources is None else QuestionStaff.read(sources=read_sources)
+        listing = (change_review.scope_list(doc, record=identities.record) if read_sources is None
+                   else change_review.scope_list(doc, record=identities.record, sources=read_sources))
+        listed = [item.path for item in change_review.scope_lists(
+            listing, doc, record=identities.record, sources=read_sources)]
+    except change_review.ChangeReviewError:
         listed = []
+    except (staff.StaffRefused, OSError) as error:
+        if read_sources is not None:
+            raise ValueError(str(error)) from error
+        listed = []
+    found.extend(listed)
     folder = proposals_folder.issues_folder(doc)
+    if folder is not None:
+        found.append(folder)
+    queue = proposals_folder.ledger(doc)
+    if queue is not None:
+        found.append(queue)
     try:
-        queue = proposals_folder.ledger(doc)
         efficiency_queue = efficiency_ledger(doc)
     except OSError:
-        queue = None
-        efficiency_queue = None
-    found = [doc, *listed, *(path for path in (folder, queue, efficiency_queue) if path is not None)]
+        if read_sources is not None:
+            raise
+        efficiency_queue = NoEfficiencyLedger()
+    if isinstance(efficiency_queue, Path):
+        found.append(efficiency_queue)
+    if own is not None:
+        found.extend(issue.path for issue in own)
+    elif folder is not None:
+        try:
+            found.extend(issue.path for issue in proposals_folder.open_proposals(doc, sources=read_sources))
+        except OSError:
+            if read_sources is not None:
+                raise
     try:
-        found.extend(issue.path for issue in proposals_folder.open_proposals(doc))
-    except OSError:
-        pass
+        if identities is None:
+            identities = QuestionStaff.read() if read_sources is None else QuestionStaff.read(sources=read_sources)
+        questions = question_folder(doc, identities)
+        if isinstance(questions, QuestionFolder):
+            if questions.path not in found:
+                found.append(questions.path)
+            found.extend(record.path for record in question_records_for_document(doc, identities, sources=read_sources, statuses=("open",))
+                         if record.status == "open")
+    except (staff.StaffRefused, RegistrationFailure, OSError) as error:
+        if read_sources is not None:
+            raise ValueError(str(error)) from error
+        print(f"questions: unavailable — {error}", file=sys.stderr)
     return found
 
 
@@ -113,14 +164,15 @@ def plural(count: int, word: str) -> str:
 
 
 def counts_line(counts: FooterCounts) -> str | None:
-    """`For you: 1 question, 2 changes, 130 efficiency, 2 proposals`.
+    """`Review: 1 question, 2 changes, 130 efficiency, 2 proposals`.
 
-    Questions come first because they need the user most (user, 2026-10-20). "efficiency" has
-    no plural. Zero counts are left out; None when all are zero.
+    Put questions first because they need the user's attention most (user, 2026-10-20).
+    Use "efficiency" for all counts. Omit zero counts. Return None when all counts are zero.
     """
     parts = [text for count, text in (
         (counts.questions, plural(counts.questions, "question")),
         (counts.changes, plural(counts.changes, "change")),
         (counts.efficiency, f"{counts.efficiency} efficiency"),
-        (counts.proposals, plural(counts.proposals, "proposal"))) if count]
+        (counts.proposals, plural(counts.proposals, "proposal")),
+        (counts.unrouted, f"{counts.unrouted} unrouted")) if count]
     return COUNTS_HEAD + ", ".join(parts) if parts else None

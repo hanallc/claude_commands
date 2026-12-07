@@ -1,29 +1,49 @@
 #!/usr/bin/env python3
-"""Read the shared Codex daemon's live sessions and queue a message to one."""
+"""Read each account's live Codex daemon and queue through its control socket."""
 
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import base64
 import json
 import os
 import socket
 import struct
-import subprocess
 import time
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import cast, final
 
-TIMEOUT_SECONDS = 5.0
-QUEUE_TIMEOUT_SECONDS = 30
+from scripts.lib import conf
+
 _clock = time.monotonic
+
+
+def timeout_seconds() -> float:
+    """Daemon discovery budget in seconds."""
+    return conf.read("codex_daemon").number("timeout_seconds")
+
+
+def queue_timeout_seconds() -> float:
+    """Queue request budget in seconds."""
+    return conf.read("codex_daemon").number("queue_timeout_seconds")
+
+
+@dataclass(frozen=True)
+class CodexDaemon:
+    home: Path
+    socket: Path
 
 
 @dataclass(frozen=True)
 class DaemonSession:
     thread_id: str
-    name: str
     cwd: str
     status: str
 
@@ -31,6 +51,12 @@ class DaemonSession:
 @dataclass(frozen=True)
 class DaemonUnreadable:
     reason: str
+
+
+@dataclass(frozen=True)
+class DaemonRead:
+    owner: CodexDaemon
+    sessions: list[DaemonSession] | DaemonUnreadable
 
 
 @dataclass(frozen=True)
@@ -48,7 +74,12 @@ class QueueTimedOut:
     seconds: float
 
 
-QueueResult = Queued | QueueFailed | QueueTimedOut
+@dataclass(frozen=True)
+class QueueUnconfirmed:
+    reason: str
+
+
+QueueResult = Queued | QueueFailed | QueueTimedOut | QueueUnconfirmed
 
 
 @dataclass(frozen=True)
@@ -71,20 +102,35 @@ class _OperationDeadline:
         return remaining
 
 
-def daemon_socket(environment: Mapping[str, str]) -> Path:
+@dataclass(frozen=True)
+class _StartReadDeadline:
+    """A standalone daemon read starts its own discovery budget."""
+
+
+_START_READ_DEADLINE = _StartReadDeadline()
+
+
+def daemons(environment: Mapping[str, str]) -> list[CodexDaemon]:
+    """Use the account registry; a test socket replaces the entire discovery set."""
     configured = environment.get("ROSTER_CODEX_SOCKET")
     if configured:
-        return Path(configured).expanduser()
-    home = _daemon_home(environment)
-    return home / "app-server-control/app-server-control.sock"
+        path = Path(configured).expanduser()
+        return [CodexDaemon(path.parent.parent, path)]
+    from scripts.whoami import agent_accounts
+
+    return [CodexDaemon(home, home / "app-server-control/app-server-control.sock")
+            for home in agent_accounts.codex_homes(agent_accounts.observe_workers_home())]
 
 
-def _daemon_home(environment: Mapping[str, str]) -> Path:
-    """The freestanding daemon's home, independent of the `workers` account role."""
-    configured = environment.get("CODEX_HOME")
-    if configured:
-        return Path(configured).expanduser()
-    return Path(environment.get("HOME", str(Path.home()))).expanduser() / ".codex"
+def read_daemons(environment: Mapping[str, str]) -> list[DaemonRead]:
+    """Read every account concurrently within one discovery budget, in registry order."""
+    owners = daemons(environment)
+    if not owners:
+        return []
+    deadline = _OperationDeadline.starting_now(timeout_seconds())
+    with ThreadPoolExecutor(max_workers=len(owners)) as readers:
+        pending = [readers.submit(loaded_sessions, owner.socket, deadline=deadline) for owner in owners]
+        return [DaemonRead(owner, result.result()) for owner, result in zip(owners, pending)]
 
 
 def _as_dict(value: object) -> dict[str, object]:
@@ -107,26 +153,31 @@ class _WebSocket:
 
     def __init__(self, path: Path, deadline: _OperationDeadline) -> None:
         self._deadline = deadline
+        self.writes = 0
         self._socket = socket.socket(socket.AF_UNIX)
-        self._prepare_operation()
-        self._socket.connect(str(path))
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        self._send_bytes(
-            (
-                "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
-                f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
-                "Sec-WebSocket-Version: 13\r\n\r\n"
-            ).encode("ascii")
-        )
-        response = bytearray()
-        while not response.endswith(b"\r\n\r\n"):
-            if len(response) >= 64 * 1024:
-                raise ConnectionError("WebSocket handshake was too large")
-            response.extend(self._receive_exact(1))
-        first_line = bytes(response).split(b"\r\n", 1)[0]
-        if not first_line.startswith(b"HTTP/1.1 101 "):
-            detail = first_line.decode("utf-8", errors="replace")
-            raise ConnectionError(f"WebSocket upgrade was refused: {detail}")
+        try:
+            self._prepare_operation()
+            self._socket.connect(str(path))
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            self._send_bytes(
+                (
+                    "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                    "Sec-WebSocket-Version: 13\r\n\r\n"
+                ).encode("ascii")
+            )
+            response = bytearray()
+            while not response.endswith(b"\r\n\r\n"):
+                if len(response) >= 64 * 1024:
+                    raise ConnectionError("WebSocket handshake was too large")
+                response.extend(self._receive_exact(1))
+            first_line = bytes(response).split(b"\r\n", 1)[0]
+            if not first_line.startswith(b"HTTP/1.1 101 "):
+                detail = first_line.decode("utf-8", errors="replace")
+                raise ConnectionError(f"WebSocket upgrade was refused: {detail}")
+        except BaseException:
+            self._socket.close()
+            raise
 
     def close(self) -> None:
         self._socket.close()
@@ -137,6 +188,7 @@ class _WebSocket:
     def _send_bytes(self, payload: bytes) -> None:
         self._prepare_operation()
         self._socket.sendall(payload)
+        self.writes += 1
         _ = self._deadline.remaining_seconds()
 
     def _receive_exact(self, size: int) -> bytes:
@@ -191,11 +243,19 @@ class _WebSocket:
             return cast("dict[str, object]", cast("object", parsed))
 
 
+class _RequestRejected(ConnectionError):
+    """The daemon returned a JSON-RPC error for this request."""
+
+
 @final
 class _DaemonClient:
     def __init__(self, path: Path, deadline: _OperationDeadline) -> None:
         self._websocket = _WebSocket(path, deadline)
         self._next_id = 1
+
+    @property
+    def writes(self) -> int:
+        return self._websocket.writes
 
     def close(self) -> None:
         self._websocket.close()
@@ -219,7 +279,7 @@ class _DaemonClient:
             error = _as_dict(response.get("error"))
             if error:
                 reason = _as_string(error.get("message")) or "unknown JSON-RPC error"
-                raise ConnectionError(f"{method}: {reason}")
+                raise _RequestRejected(f"{method}: {reason}")
             result = response.get("result")
             if not isinstance(result, dict):
                 raise ValueError(f"{method}: response has no result object")
@@ -262,14 +322,18 @@ def _read_thread(client: _DaemonClient, thread_id: str) -> DaemonSession:
         raise ValueError(f"thread/read: thread {thread_id} has no id")
     return DaemonSession(
         thread_id=returned_id,
-        name=_as_string(thread.get("name")) or returned_id,
         cwd=_as_string(thread.get("cwd")),
         status=_as_string(_as_dict(thread.get("status")).get("type")) or "unknown",
     )
 
 
-def loaded_sessions(socket_path: Path) -> list[DaemonSession] | DaemonUnreadable:
-    deadline = _OperationDeadline.starting_now(TIMEOUT_SECONDS)
+def loaded_sessions(
+    socket_path: Path,
+    *,
+    deadline: _OperationDeadline | _StartReadDeadline = _START_READ_DEADLINE,
+) -> list[DaemonSession] | DaemonUnreadable:
+    if isinstance(deadline, _StartReadDeadline):
+        deadline = _OperationDeadline.starting_now(timeout_seconds())
     if not socket_path.exists():
         return []
     client: _DaemonClient | None = None
@@ -286,6 +350,9 @@ def loaded_sessions(socket_path: Path) -> list[DaemonSession] | DaemonUnreadable
         return sessions
     except TimeoutError:
         return DaemonUnreadable(deadline.timeout_reason)
+    except (ConnectionRefusedError, FileNotFoundError):
+        # A socket file with no listener is left by a stopped daemon, and a stopped daemon has no sessions.
+        return []
     except (ConnectionError, OSError, ValueError, json.JSONDecodeError) as error:
         reason = str(error).splitlines()[0] if str(error).splitlines() else type(error).__name__
         return DaemonUnreadable(reason)
@@ -294,9 +361,11 @@ def loaded_sessions(socket_path: Path) -> list[DaemonSession] | DaemonUnreadable
             client.close()
 
 
-def _queue_socket(socket_path: Path, thread_id: str, text: str, timeout: float) -> QueueResult:
+def _queue_socket(socket_path: Path, thread_id: str, text: str, timeout: float,
+                  *, message_id: str = "") -> QueueResult:
     deadline = _OperationDeadline.starting_now(timeout)
     client: _DaemonClient | None = None
+    before_queue: int | None = None
     try:
         client = _DaemonClient(socket_path, deadline)
         _ = client.call("initialize", {
@@ -304,46 +373,43 @@ def _queue_socket(socket_path: Path, thread_id: str, text: str, timeout: float) 
             "capabilities": {"experimentalApi": True},
         })
         client.notify("initialized")
+        before_queue = client.writes
         _ = client.call("thread/queue/add", {
             "threadId": thread_id,
-            "clientUserMessageId": f"message-{os.urandom(16).hex()}",
+            "clientUserMessageId": message_id or f"message-{os.urandom(16).hex()}",
             "input": [{"type": "text", "text": text}],
         })
         _ = deadline.remaining_seconds()
         return Queued()
-    except TimeoutError:
-        return QueueTimedOut(timeout)
-    except (ConnectionError, OSError, ValueError, json.JSONDecodeError) as error:
+    except (OSError, ValueError) as error:
+        submitted = before_queue is not None and client is not None and client.writes > before_queue
+        if isinstance(error, TimeoutError):
+            if message_id and submitted:
+                return QueueUnconfirmed(f"Codex queue acceptance is unconfirmed after {timeout:g} s")
+            return QueueTimedOut(timeout)
         reason = str(error).splitlines()[0] if str(error).splitlines() else type(error).__name__
+        if message_id and submitted and not isinstance(error, _RequestRejected):
+            return QueueUnconfirmed(reason)
         return QueueFailed(reason)
     finally:
         if client is not None:
             client.close()
 
 
+class ConfiguredQueueTimeout(Enum):
+    CURRENT = "current"
+
+
 def queue(
+    daemon: CodexDaemon,
     thread_id: str,
     text: str,
-    timeout: float = QUEUE_TIMEOUT_SECONDS,
+    timeout: float | ConfiguredQueueTimeout = ConfiguredQueueTimeout.CURRENT,
+    *,
+    message_id: str = "",
 ) -> QueueResult:
-    """Queue through the process home, or the exact socket used for discovery."""
-    if os.environ.get("ROSTER_CODEX_SOCKET"):
-        return _queue_socket(daemon_socket(os.environ), thread_id, text, timeout)
-    try:
-        completed = subprocess.run(
-            ["codex", "queue", "--thread", thread_id, "--message", text],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-            env={**os.environ, "CODEX_HOME": str(_daemon_home(os.environ))},
-        )
-    except subprocess.TimeoutExpired:
-        return QueueTimedOut(timeout)
-    except OSError as error:
-        reason = str(error).splitlines()[0] if str(error).splitlines() else type(error).__name__
-        return QueueFailed(reason)
-    if completed.returncode == 0:
-        return Queued()
-    reason = next((line.strip() for line in completed.stderr.splitlines() if line.strip()), "")
-    return QueueFailed(reason or f"exit {completed.returncode}")
+    """Queue only through the live daemon that supplied the recipient's row."""
+    seconds = queue_timeout_seconds() if isinstance(timeout, ConfiguredQueueTimeout) else timeout
+    if message_id:
+        return _queue_socket(daemon.socket, thread_id, text, seconds, message_id=message_id)
+    return _queue_socket(daemon.socket, thread_id, text, seconds)

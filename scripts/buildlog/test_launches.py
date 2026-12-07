@@ -6,18 +6,17 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta
 from pathlib import Path
+from scripts.lib.transcript_test_support import compressed_copy
 from typing import cast, override
 
-import launches
-from test_index import Record, point_root_at
-
-# Hang guards allow for load 136 on natedev (2026-10-29).
-TEST_HANG_GUARD_SECS = 300
+from scripts.buildlog import launches
+from scripts.buildlog.test_index import Record, point_root_at
+from scripts.lib import test_hang_guard
 
 CLI = Path(__file__).with_name("cli.py")
 ENDED = "2026-10-02T16:40:18+00:00"
@@ -26,7 +25,7 @@ ENDED = "2026-10-02T16:40:18+00:00"
 def result_line(session: str, target: str, worktree: Path, *, duration_ms: int = 600_000,
                 profile: str = "debug", tool: str = "brp_launch", ended_at: str = ENDED,
                 binary_path: str = "", launched_as: str = "example", include_path: bool = True,
-                include_working_directory: bool = True) -> str:
+                include_working_directory: bool = True, target_directory: str = "") -> str:
     # The nested keys follow a real brp_launch transcript result from widget-examples.
     result: Record = {
         "status": "success",
@@ -42,6 +41,8 @@ def result_line(session: str, target: str, worktree: Path, *, duration_ms: int =
         },
         "parameters": {"target_name": target, "path": str(worktree)},
     }
+    if target_directory:
+        cast(Record, result["metadata"])["target_directory"] = target_directory
     if binary_path:
         cast(Record, result["metadata"])["binary_path"] = binary_path
     if not include_path:
@@ -104,8 +105,8 @@ class LaunchTests(unittest.TestCase):
 
     def run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [sys.executable, str(CLI), *args], env=self.environment, capture_output=True,
-            text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
+            [str(CLI.resolve().parents[1] / "lib/py"), str(CLI), *args], env=self.environment, capture_output=True,
+            text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
         )
 
     def records(self) -> list[Record]:
@@ -123,6 +124,23 @@ class LaunchTests(unittest.TestCase):
             },
         }
         _ = (self.root / launches.STATE_NAME).write_text(json.dumps(state))
+
+    def test_compressed_transcripts_keep_launches_and_their_resume_cursor(self) -> None:
+        entry = cast(Record, json.loads(result_line("session-one", "font_features", self.worktree)))
+        del entry["sessionId"]
+        _ = self.transcript.write_text(json.dumps(entry) + "\n")
+        first = self.run_cli("launches")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        records = self.records()
+        self.assertEqual(records[0]["session"], "session-one")
+        _ = compressed_copy(self.transcript)
+        second = self.run_cli("launches")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(self.records(), records)
+        (self.root / launches.STATE_NAME).unlink()
+        third = self.run_cli("launches")
+        self.assertEqual(third.returncode, 0, third.stderr)
+        self.assertEqual(self.records(), records)
 
     def test_launches_record_nested_result_and_only_new_complete_lines(self) -> None:
         first = result_line("session-one", "font_features", self.worktree, duration_ms=1_468_425)
@@ -428,6 +446,26 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(counts.unresolved, 0)
         self.assertEqual(self.records()[0]["worktree"], str(self.worktree))
         self.assertEqual(self.records()[0]["repo_path"], str(self.worktree.parent / "repository"))
+
+    def test_saved_launch_folders_use_only_transcript_evidence(self) -> None:
+        cases = (
+            ("", "/saved/output", "/saved/output"),
+            (str(self.worktree / "target/debug/examples/sample"), "", str(self.worktree / "target")),
+            ("/saved/custom/debug/examples/sample", "", "unresolved"),
+            ("", "", "unresolved"),
+        )
+        for number, (binary, target, expected) in enumerate(cases):
+            with self.subTest(binary=binary, target=target):
+                line = cast(Record, json.loads(result_line(str(number), "sample", self.worktree,
+                                                         binary_path=binary, target_directory=target)))
+                _ = self.transcript.write_text(json.dumps(line) + "\n")
+                with mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": "/collector/wrong"}):
+                    found = launches.launch_record(line, self.transcript)
+                self.assertIsInstance(found, launches.RecordedLaunch)
+                if isinstance(found, launches.RecordedLaunch):
+                    self.assertTrue(launches.save_launch(found.step))
+                    row = next(row for row in self.records() if row["id"] == found.step["id"])
+                    self.assertEqual(row["target_dir"], expected)
 
     def test_app_launch_records_binary_target(self) -> None:
         app_binary = str(self.worktree / "target" / "debug" / "editor")

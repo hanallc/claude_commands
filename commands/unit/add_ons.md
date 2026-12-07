@@ -1,5 +1,5 @@
 ---
-description: Review the add-ons a /unit:direct run has collected for later.
+description: Review a unit run's pending add-ons.
 ---
 
 # Direct — next items
@@ -73,7 +73,7 @@ check, when `${NEXT_ITEMS_PENDING}` holds an item not yet sent, send the
 showrunner one message and keep working:
 
 ```
-From <unit>: <n> add-ons for your call.
+<n> add-ons for your call.
 1. <title> — recommend current|next|drop: <reason>
 ```
 

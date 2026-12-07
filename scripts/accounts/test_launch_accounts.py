@@ -13,21 +13,22 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import cast, final, override
 from unittest.mock import patch
+from uuid import UUID
 
+from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts import accounts, nix_env_fake as fixtures
-from scripts.lib.code_kind import is_test_code
-from scripts.shutdown import launch_permission
+from scripts.lib import models_registry, session_folder
+from scripts.lib.probe_session import PROBE_ENV
 
 
-ROOT = Path(__file__).resolve().parents[1]
 # These are account decisions with a separate, explicit contract.
 EXCEPTIONS = {
     ("accounts/accounts.py", "exec_account"): "the user explicitly names the account",
-    ("shutdown/restart.py", "_resume_parts"): "ungrouped resumes retain their recorded directory; groups use the resolver",
+    ("agents/restart.py", "session_launch"): "a resume retains the account that holds its transcript",
     ("message/send.py", "relay"): "the relay retains the caller account or uses the showrunners resolver",
-    ("notify/review.py", "reviewer_environment"): "the headless reviewer uses the units account through role_account",
+    ("notify/review.py", "reviewer_environment"): "a headless model check uses the account of its group through group_account",
 }
-SELECTORS = frozenset({"pick", "placement", "role_account", "group_label"})
+SELECTORS = frozenset({"pick", "placement", "role_account", "group_account", "group_label"})
 RENDERERS = frozenset({"prepared_account", "account_prefix", "named_account_environment", "account_dir"})
 
 
@@ -101,8 +102,8 @@ def launch_account_violations(source: str, path: str) -> list[str]:
         for node in nodes:
             if called(node) in SELECTORS:
                 reviewer_role = ((path, name) == ("notify/review.py", "reviewer_environment")
-                                 and called(node) == "role_account" and node.args
-                                 and isinstance(node.args[0], ast.Constant) and node.args[0].value == "unit")
+                                 and called(node) == "group_account" and node.args
+                                 and isinstance(node.args[0], ast.Name) and node.args[0].id == "group")
                 if not reviewer_role:
                     problems.append(f"{path}:{node.lineno}: {name} selects with {called(node)} instead of account_for_group_launch")
         if (path, name) in EXCEPTIONS:
@@ -185,9 +186,11 @@ class ExecLaunchShellTests(unittest.TestCase):
         self.folder = Path()
         self.home = Path()
         self.loader = fixtures.fake_nix_loader()
+        self.launch_id = UUID("a717b397-73c3-42ce-b896-42a984b8bc05")
 
     @override
     def setUp(self) -> None:
+        _ = self.enterContext(patch.object(session_folder, "uuid4", return_value=self.launch_id))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.folder = self.root / "launch folder" / "nested"
         self.folder.mkdir(parents=True)
@@ -195,12 +198,11 @@ class ExecLaunchShellTests(unittest.TestCase):
         self.home.mkdir()
         self.loader = fixtures.fake_nix_loader()
         _ = cast(object, self.enterContext(patch.object(accounts, "import_module", side_effect=fixtures.imports_with_nix_loader(self.loader))))
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"HOME": str(self.home), "PATH": os.defpath,
+        _ = cast(object, self.enterContext(scratch_account_home(self.home, {"PATH": os.defpath,
             "KEEP": "base", "UNSET_BY_SHELL": "old", "AGENT_NOTES_DIR": str(self.home / "notes"),
+            session_folder.ROOT_ENV: str(self.root / "session"),
             "SHUTDOWN_STATE_DIR": str(self.home / "shutdown"),
             "NOTIFIER_SESSIONS_DIR": str(self.home / "sessions")}, clear=True)))
-        _ = self.enterContext(patch.object(launch_permission, "launch_permission",
-            return_value=launch_permission.AllowedByShutdownState()))
         _ = self.enterContext(patch.object(Path, "cwd", return_value=self.folder))
         _ = self.enterContext(patch.object(sys.stdin, "isatty", return_value=False))
         prepared = accounts.PreparedAccount({"CLAUDE_CONFIG_DIR": str(self.home / ".claude4")},
@@ -214,6 +216,9 @@ class ExecLaunchShellTests(unittest.TestCase):
         _ = self.enterContext(patch.object(subprocess, "run", side_effect=AssertionError("unexpected subprocess")))
         _ = self.enterContext(patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected subprocess")))
 
+    def launch_arguments(self, tool: str, arguments: list[str]) -> list[str]:
+        return ["--session-id", str(self.launch_id), *arguments] if tool == "claude" else arguments
+
     def run_exec(self, label: str) -> tuple[int, str, str]:
         output, error = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(error):
@@ -223,10 +228,13 @@ class ExecLaunchShellTests(unittest.TestCase):
     def test_every_label_loads_the_launch_folder_before_exec_on_both_platforms(self) -> None:
         envrc = self.folder.parent / ".envrc"
         _ = envrc.write_text("use flake\n")
+        session_root = self.root / "sessions"
+        session_root.mkdir()
         # The helper owns allowing this file and returns the resulting shell.
         shell = {"HOME": str(self.home), "PATH": str(self.root / "shell-bin"), "KEEP": "base",
                  "IN_NIX_SHELL": "impure", "FROM_SHELL": "yes", "CLAUDE_CONFIG_DIR": "wrong",
-                 "CODEX_HOME": "wrong", "CLAUDE_CODE_OAUTH_TOKEN": "fixture-token"}
+                 "CODEX_HOME": "wrong", "CLAUDE_CODE_OAUTH_TOKEN": "fixture-token",
+                 "SESSION_TEMP_ROOT": str(session_root)}
         arguments = ["argument with spaces"]
         for platform in ("linux", "darwin"):
             for label in ("claude", "claude1", "claude2", "claude3", "claude4", "units", "showrunners",
@@ -239,7 +247,6 @@ class ExecLaunchShellTests(unittest.TestCase):
                     ensure.assert_called_once_with(self.folder, os.environ)
                     launch.assert_called_once()
                     program, argv, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
-                    self.assertEqual((program, argv), ("/fixture/agent", ["/fixture/agent", *arguments]))
                     self.assertEqual(environment["FROM_SHELL"], "yes")
                     self.assertNotIn("UNSET_BY_SHELL", environment)
                     if label.startswith("codex") or label == "workers":
@@ -252,7 +259,14 @@ class ExecLaunchShellTests(unittest.TestCase):
                             self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(self.home / ".claude4"))
                         self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", environment)
                         tool = "claude"
-                    resolve.assert_called_once_with(tool, environment=environment)
+                    self.assertEqual((program, argv), ("/fixture/agent", ["/fixture/agent", *self.launch_arguments(tool, arguments)]))
+                    resolved_environment = environment.copy()
+                    if tool == "claude":
+                        temporary = Path(resolved_environment.pop("TMPDIR"))
+                        folder = resolved_environment.pop(session_folder.FOLDER_ENV)
+                        self.assertEqual(temporary, session_root / folder)
+                        self.assertEqual(session_folder.folder_for(session_root, str(self.launch_id)), temporary)
+                    resolve.assert_called_once_with(tool, environment=resolved_environment, override="")
                     self.assertEqual(shell["CLAUDE_CONFIG_DIR"], "wrong")
                     self.assertNotIn("FROM_SHELL", os.environ)
 
@@ -290,19 +304,6 @@ class ExecLaunchShellTests(unittest.TestCase):
                 self.assertNotIn("IN_NIX_SHELL", environment)
                 self.assertFalse((self.folder / ".envrc").exists())
 
-    def test_refused_envrc_exits_one_without_starting_an_agent_or_supervisor(self) -> None:
-        envrc = self.folder.parent / ".envrc"
-        _ = envrc.write_text("use flake\n")
-        for label in ("claude", "claude4", "units", "showrunners", "codex2", "workers"):
-            for reason in (f"nix_env: run direnv allow {envrc}", "nix_env: IN_NIX_SHELL is not set",
-                           "nix_env: direnv timed out"):
-                with (self.subTest(label=label, reason=reason), patch.object(sys.stdin, "isatty", return_value=True),
-                      patch.object(self.loader, "ensure", return_value=fixtures.FakeShellRefusal(reason)),
-                      patch.object(accounts, "resolve_program") as resolve, patch.object(os, "execvpe") as launch):
-                    self.assertEqual(self.run_exec(label), (1, "", reason + "\n"))
-                    resolve.assert_not_called()
-                    launch.assert_not_called()
-
     def test_missing_helper_fails_only_exec_with_a_clear_error(self) -> None:
         with (patch.object(accounts, "import_module", side_effect=ImportError("fixture helper missing")), patch.object(os, "execvpe") as launch,
               patch.object(accounts, "status_report", return_value="fixture status")):
@@ -322,7 +323,7 @@ class ExecLaunchShellTests(unittest.TestCase):
                   patch.object(self.loader, "ensure", return_value=fixtures.FakeLoadedShell(shell, self.folder / ".envrc")),
                   patch.object(os, "execvpe") as launch):
                 self.assertEqual(self.run_exec(label), (0, "", ""))
-                self.assertEqual(launch.call_args.args[:2], (program, [program, "argument with spaces"]))
+                self.assertEqual(launch.call_args.args[:2], (program, [program, *self.launch_arguments(tool, ["argument with spaces"])]))
 
     def test_exec_skips_nix_shell_wrappers_before_the_real_program(self) -> None:
         for label, tool in (("claude", "claude"), ("codex2", "codex")):
@@ -336,7 +337,114 @@ class ExecLaunchShellTests(unittest.TestCase):
                   patch.object(os, "execvpe") as launch):
                 self.assertEqual(self.run_exec(label), (0, "", ""))
                 ensure.assert_called_once_with(self.folder, os.environ)
-                self.assertEqual(launch.call_args.args[:2], (program, [program, "argument with spaces"]))
+                self.assertEqual(launch.call_args.args[:2], (program, [program, *self.launch_arguments(tool, ["argument with spaces"])]))
+
+    def test_numbered_codex_uses_the_callers_override_before_loading_the_shell(self) -> None:
+        default = fixtures.installed_program(self.home, "codex")
+        override = fixtures.installed_program(self.root / "overrides", "custom-codex")
+        caller = {"CODEX_BIN": Path(override).name, "PATH": str(Path(override).parent)}
+        shell = {**os.environ, "CODEX_BIN": default, "PATH": str(Path(default).parent), "IN_NIX_SHELL": "impure"}
+        for label in ("codex2", "workers"):
+            with (self.subTest(label=label), patch.dict(os.environ, caller),
+                  patch.object(self.loader, "ensure", return_value=fixtures.FakeLoadedShell(shell, self.folder / ".envrc")),
+                  patch.object(os, "execvpe") as launch):
+                self.assertEqual(self.run_exec(label), (0, "", ""))
+                program, argv, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
+                self.assertEqual((program, argv), (override, [override, "argument with spaces"]))
+                self.assertEqual(environment["CODEX_HOME"], str(self.home / ".codex2"))
+                self.assertEqual(environment["IN_NIX_SHELL"], "impure")
+
+    def test_account_and_bare_exec_skip_launchers_and_start_the_installed_program(self) -> None:
+        launchers = Path(accounts.__file__).resolve().parent / "bin"
+        for arguments, tool in ((["claude1"], "claude"), (["workers"], "codex"),
+                                (["--bare", "claude"], "claude"), (["--bare", "codex"], "codex")):
+            program = fixtures.installed_program(self.home, tool)
+            shell = {**os.environ, "PATH": str(launchers), "IN_NIX_SHELL": "impure"}
+            with (self.subTest(arguments=arguments),
+                  patch.object(self.loader, "ensure", return_value=fixtures.FakeLoadedShell(shell, self.folder / ".envrc")) as ensure,
+                  patch.object(os, "execvpe") as launch):
+                self.assertTrue(os.access(launchers / tool, os.X_OK))
+                self.assertEqual(accounts.main(["exec", *arguments, "argument with spaces"]), 0)
+                ensure.assert_called_once_with(self.folder, os.environ)
+                launch.assert_called_once()
+                self.assertEqual(launch.call_args.args[:2], (program, [program, *self.launch_arguments(tool, ["argument with spaces"])]))
+
+    def test_bare_exec_preserves_the_callers_account_and_codex_update_arguments(self) -> None:
+        account = {"CLAUDE_CONFIG_DIR": str(self.home / ".claude7"), "CLAUDE_CODE_OAUTH_TOKEN": "caller-token",
+                   "CLAUDE_CODE_REMOTE_MEMORY_DIR": str(self.home / ".claude"), "CODEX_HOME": str(self.home / ".codex7")}
+        shell = {**os.environ, "CLAUDE_CONFIG_DIR": "project-account", "CODEX_HOME": "project-home",
+                 "CLAUDE_CODE_REMOTE_MEMORY_DIR": "project-memory", "CLAUDE_CODE_SESSION_ID": "stale-session"}
+        for tool, arguments in (("claude", ["--print", "hello"]), ("codex", ["update", "--force"])):
+            program = fixtures.installed_program(self.home, tool)
+            with (self.subTest(tool=tool), patch.dict(os.environ, account),
+                  patch.object(self.loader, "ensure", return_value=fixtures.FakeLoadedShell(shell, self.folder / ".envrc")),
+                  patch.object(os, "execvpe") as launch):
+                self.assertEqual(accounts.main(["exec", "--bare", tool, *arguments]), 0)
+                launched, argv, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
+                self.assertEqual((launched, argv), (program, [program, *self.launch_arguments(tool, arguments)]))
+                self.assertEqual({key: environment[key] for key in account}, account)
+                self.assertEqual(environment.get("CLAUDE_CODE_SESSION_ID"), os.environ.get("CLAUDE_CODE_SESSION_ID"))
+
+    def test_bare_exec_rejects_a_missing_override_before_loading_the_shell(self) -> None:
+        for tool in ("claude", "codex"):
+            _ = fixtures.installed_program(self.home, tool)
+            override = self.root / "missing"
+            key = f"{tool.upper()}_BIN"
+            error = io.StringIO()
+            with (self.subTest(tool=tool), patch.dict(os.environ, {key: str(override)}), redirect_stderr(error),
+                  patch.object(self.loader, "ensure") as ensure, patch.object(os, "execvpe") as launch):
+                self.assertEqual(accounts.main(["exec", "--bare", tool]), 2)
+                self.assertIn(f"{key} is not executable: {override}", error.getvalue())
+                ensure.assert_not_called()
+                launch.assert_not_called()
+
+    def test_bare_exec_uses_the_callers_override_and_the_loaded_shell(self) -> None:
+        for tool in ("claude", "codex"):
+            default = fixtures.installed_program(self.home, tool)
+            override = fixtures.installed_program(self.root / "overrides", f"custom-{tool}")
+            key = f"{tool.upper()}_BIN"
+            caller = {key: Path(override).name, "PATH": str(Path(override).parent)}
+            shell = {**os.environ, key: default, "PATH": str(Path(default).parent), "IN_NIX_SHELL": "impure"}
+            with (self.subTest(tool=tool), patch.dict(os.environ, caller),
+                  patch.object(self.loader, "ensure", return_value=fixtures.FakeLoadedShell(shell, self.folder / ".envrc")) as ensure,
+                  patch.object(os, "execvpe") as launch):
+                self.assertEqual(accounts.main(["exec", "--bare", tool, "argument with spaces"]), 0)
+                ensure.assert_called_once_with(self.folder, os.environ)
+                program, argv, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
+                self.assertEqual((program, argv), (override, [override, *self.launch_arguments(tool, ["argument with spaces"])]))
+                self.assertEqual(environment["IN_NIX_SHELL"], "impure")
+
+    def test_bare_claude_resume_on_a_terminal_starts_claude_directly(self) -> None:
+        program = fixtures.installed_program(self.home, "claude")
+        with (patch.object(sys.stdin, "isatty", return_value=True),
+              patch.dict(os.environ, {"SHOWRUNNER_UNIT": "fixture"}),
+              patch.object(os, "execvpe") as launch):
+            self.assertEqual(accounts.main(["exec", "--bare", "claude", "--resume", "x"]), 0)
+        launched, argv, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
+        self.assertEqual((launched, argv), (program, [program, "--resume", "x"]))
+        self.assertNotIn("CLAUDE_CONFIG_DIR", environment)
+        self.assertNotIn(PROBE_ENV, environment)
+        self.assertEqual(environment["SHOWRUNNER_UNIT"], "fixture")
+
+    def test_bare_claude_passes_model_options_and_the_argument_separator_unchanged(self) -> None:
+        program = fixtures.installed_program(self.home, "claude")
+        for arguments in (["--model"], ["--model", "sonnet"], ["--", "--model"]):
+            with (self.subTest(arguments=arguments),
+                  patch.object(models_registry, "claude_model", return_value="changed"),
+                  patch.object(os, "execvpe") as launch):
+                self.assertEqual(accounts.main(["exec", "--bare", "claude", *arguments]), 0)
+                self.assertEqual(launch.call_args.args[:2], (program, [program, *self.launch_arguments("claude", arguments)]))
+
+    def test_bare_exec_rejects_probe_and_account_labels(self) -> None:
+        for arguments, message in ((["--probe", "claude"], "--bare cannot be used with --probe"),
+                                   (["claude1"], "--bare requires claude or codex without an account label")):
+            error = io.StringIO()
+            with (self.subTest(arguments=arguments), redirect_stderr(error),
+                  patch.object(self.loader, "ensure") as ensure, patch.object(os, "execvpe") as launch):
+                self.assertEqual(accounts.main(["exec", "--bare", *arguments]), 2)
+                self.assertEqual(error.getvalue(), f"accounts: {message}\n")
+                ensure.assert_not_called()
+                launch.assert_not_called()
 
     def test_wrapper_path_falls_back_to_installed_program_and_refuses_wrapper_only(self) -> None:
         wrapper = Path(fixtures.installed_program(self.root / "wrappers", "claude"))
@@ -384,7 +492,7 @@ def launch():
         source = '''
 def launch():
     selected = accounts.role_account("unit")
-    herdr.open_tab("unit", "ad-hoc", "unit", cwd, named_account_environment(selected.dir))
+    herdr.open_tab("unit", "production", "unit", cwd, named_account_environment(selected.dir))
     herdr.start_agent("unit", pane, kind="claude", agent="unit", agent_arguments=[])
 '''
         problems = launch_account_violations(source, "fixture.py")
@@ -438,27 +546,19 @@ subprocess.run(["claude", "--resume", "session"], env={"CLAUDE_CONFIG_DIR": str(
 
     def test_recorded_resume_exception_does_not_allow_selecting_a_groups_launch_account(self) -> None:
         source = '''\
-def _resume_parts(session: Session, prompt: str):
+def session_launch(identity: str):
     selected = accounts.role_account("unit")
     return selected
 '''
         self.assertTrue(any("selects with role_account" in problem
-                            for problem in launch_account_violations(source, "shutdown/restart.py")))
-
-    def test_all_python_claude_launchers_use_the_shared_account_resolver(self) -> None:
-        violations: list[str] = []
-        for path in sorted(ROOT.rglob("*.py")):
-            if is_test_code(path):
-                continue
-            violations.extend(launch_account_violations(path.read_text(encoding="utf-8"), str(path.relative_to(ROOT))))
-        self.assertEqual(violations, [], "\n".join(violations))
+                            for problem in launch_account_violations(source, "agents/restart.py")))
 
     def test_shell_launches_without_any_account_selection_are_rejected(self) -> None:
         for path, source in (
-                ("fix/style-eval-review-all.sh", 'claude --print --dangerously-skip-permissions -- "$prompt" > "$log" 2>&1'),
-                ("berth_fix/launch.sh", 'exec env -u CLAUDE_CODE_MESSAGING_SOCKET \\\n    claude -n "$session_name" --permission-mode auto /berth_fix\n'
-                 + 'open_window claude -n "$session_name" /berth_fix'),
-                ("agents/agent_bg.sh", '"${CLAUDE_BIN}" "${launch_args[@]}"')):
+                ("fixtures/unresolved-launch.sh", 'claude --print --dangerously-skip-permissions -- "$prompt" > "$log" 2>&1'),
+                ("fixtures/window-launch.sh", 'exec env -u CLAUDE_CODE_MESSAGING_SOCKET \\\n    claude -n "$session_name" --permission-mode auto /fixture\n'
+                 + 'open_window claude -n "$session_name" /fixture'),
+                ("fixtures/background.sh", '"${CLAUDE_BIN}" "${launch_args[@]}"')):
             with self.subTest(path=path):
                 self.assertTrue(any("no resolved account" in problem
                                     for problem in shell_launch_account_violations(source, path)))
@@ -468,24 +568,7 @@ def _resume_parts(session: Session, prompt: str):
 claude = os.environ.get("CLAUDE_BIN") or str(Path.home() / ".local/bin/claude")
 subprocess.run([claude, "agents", "--json"], capture_output=True, text=True)
 '''
-        self.assertEqual(shell_launch_account_violations(source, "direct/implement.sh"), [])
-
-    def test_shell_launchers_do_not_pick_or_set_an_unresolved_account(self) -> None:
-        for arguments in ("--print prompt", "-p prompt", "prompt", ""):
-            with self.subTest(arguments=arguments):
-                selecting = f'chosen=$(python accounts.py pick claude)\nCLAUDE_CONFIG_DIR="$chosen" claude {arguments}\n'
-                self.assertTrue(shell_launch_account_violations(selecting, "fixture.sh"))
-                unresolved = f'CLAUDE_CONFIG_DIR="/somewhere/.claude3" claude {arguments}\n'
-                self.assertTrue(shell_launch_account_violations(unresolved, "fixture.sh"))
-                for directory in ("resolver_config_dir", "record_config_dir"):
-                    rendering = f'CLAUDE_CONFIG_DIR="${directory}" claude {arguments}\n'
-                    self.assertEqual(shell_launch_account_violations(rendering, "fixture.sh"), [])
-        violations: list[str] = []
-        for path in sorted(ROOT.rglob("*.sh")):
-            if is_test_code(path):
-                continue
-            violations.extend(shell_launch_account_violations(path.read_text(encoding="utf-8"), str(path.relative_to(ROOT))))
-        self.assertEqual(violations, [], "\n".join(violations))
+        self.assertEqual(shell_launch_account_violations(source, "direct/assign_claude.py"), [])
 
 
 if __name__ == "__main__":

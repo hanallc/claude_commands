@@ -6,7 +6,7 @@ set -uo pipefail
 # by VERSION rather than by path. These scripts used to pin "$PY" --
 # Apple 3.9 on the Mac, nonexistent on NixOS. The pin was never load-bearing:
 # the tests in tests/ import typing.override and cannot run under 3.9 at all.
-PY="$HOME/.claude/scripts/lib/py"
+PY="${BASH_SOURCE[0]%/*}/../lib/py"
 SNAPSHOT_TOOL="$HOME/.claude/scripts/prioritize/snapshot.py"
 RENUMBER_TOOL="$HOME/.claude/scripts/prioritize/renumber.py"
 WRITER_LOCK_TOOL="$HOME/.claude/scripts/prioritize/writer_lock.py"
@@ -120,53 +120,64 @@ settled_state_is_current() {
     return 2
 }
 
-# Make `git status` in the vault agree with `git diff` after a re-rank.
-#
-# THE PROBLEM. The vault's .gitattributes runs issues/*.md through a
-# `hanadocs-strip-generated` clean filter that drops the backlog_score and
-# backlog_rank lines this watcher writes, so a global re-rank is invisible to
-# git and produces no commit churn. `git diff` honours that and correctly
-# reports nothing. `git status` does NOT: an index entry records the size of the
-# FILTERED blob, so a note whose unfiltered size no longer matches reads as
-# modified on stat data alone, and status will not run a filter to find out
-# otherwise. After a re-rank that is every open issue at once -- 336 of them on
-# this vault -- which buries any real edit and makes the vault look unsafe to
-# commit.
-#
-# WHY HERE. This script is what makes those writes happen, so it is the one
-# place that knows a re-rank just finished. The alternative -- a filesystem
-# watcher on the vault, the way ~/.claude drives refresh_filtered_index.sh from
-# a launchd WatchPaths job and a systemd .path unit -- would need new machine
-# state on two platforms to rediscover a fact already known right here.
-#
-# WHY `git add --renormalize` AND NOT `git update-index --refresh`, which is the
-# obvious candidate and does not work. `--refresh` re-reads stat data but does
-# not put the file through the clean filter, so it cannot discover that a note
-# is unchanged in git's terms; it reports "needs update", exits 1, and leaves
-# the entry exactly as dirty as it found it. `--renormalize` re-runs the filter,
-# writes the resulting blob -- byte-identical to the one already stored, so the
-# index content does not move -- and records the WORKING TREE stat alongside it,
-# which is the part that makes status quiet and keeps it quiet.
-#
-# WHY IT CANNOT STAGE WORK YOU DID NOT ASK IT TO STAGE, which matters because
-# nothing reviews what a background daemon does to your index. `--renormalize`
-# on its own would stage a genuine edit, so it is never pointed at one: the
-# pathspec first EXCLUDES every note `git diff` reports as really changed. That
-# diff is the filter-aware comparison of working tree against index, so a note
-# whose change survives the filter is excluded by construction and stays visible
-# in status, unstaged. Everything else is provably identical to its stored blob,
-# and re-adding it is a no-op for content.
-#
-# `:(exclude,literal)` rather than a plain exclude: issue filenames are free
-# text and several contain glob characters, which pathspec would otherwise
-# interpret rather than match.
-#
-# This touches .git/index alone, never a watched file, so it cannot perturb the
-# signature this daemon polls and cannot wake itself in a loop.
+list_stale_vault_paths() (
+    local vault=$1 issues=$2 state_dir=$3 index snapshot
+
+    index=$(git -C "$vault" rev-parse --path-format=absolute --git-path index) || return 1
+    [[ -e "$index" ]] || return 0
+    snapshot=$(mktemp "$state_dir/.vault-index.XXXXXX") || return 1
+    trap 'rm -f -- "$snapshot"' EXIT
+    cp -- "$index" "$snapshot" || return 1
+
+    # Git uses the index timestamp to decide when to check content despite matching stat data.
+    # A zero timestamp on this copy disables that check and its clean filter.
+    TZ=UTC0 touch -t 197001010000 "$snapshot" || return 1
+    GIT_INDEX_FILE="$snapshot" git -C "$vault" diff-files --no-renames --name-only -z -- "$issues"
+)
+
+refresh_stale_vault_paths() (
+    local vault=$1 issues=$2 state_dir=$3 temp_dir path pathspec stale_count=0
+
+    temp_dir=$(mktemp -d "$state_dir/.vault-refresh.XXXXXX") || return 1
+    trap 'rm -rf -- "$temp_dir"' EXIT
+    trap 'exit 1' HUP INT TERM
+    pathspec="$temp_dir/pathspec"
+
+    list_stale_vault_paths "$vault" "$issues" "$state_dir" > "$temp_dir/stale" || return 1
+    while IFS= read -r -d '' path; do
+        [[ -n "$path" ]] || return 1
+        printf ':(literal)%s\0' "$path" || return 1
+        stale_count=$(( stale_count + 1 ))
+    done < "$temp_dir/stale" > "$pathspec" || return 1
+    [[ -z "$path" ]] || return 1
+    if (( stale_count == 0 )); then
+        printf '0\n'
+        return 0
+    fi
+
+    # Git diff takes pathspec arguments. Limit the size of each batch.
+    # Read the edits only after all batches succeed.
+    xargs -0 -n 64 git --no-optional-locks -C "$vault" diff --no-renames --name-only -z -- \
+        < "$pathspec" > "$temp_dir/edited" || return 1
+    while IFS= read -r -d '' path; do
+        [[ -n "$path" ]] || return 1
+        printf ':(exclude,literal)%s\0' "$path" || return 1
+    done < "$temp_dir/edited" >> "$pathspec" || return 1
+    [[ -z "$path" ]] || return 1
+    git -C "$vault" add --renormalize --pathspec-from-file="$pathspec" --pathspec-file-nul >&2 || return 1
+    printf '%s\n' "$stale_count"
+)
+
+# The clean filter removes the generated ranking fields from issue notes.
+# Ranking writes can leave the index stat data stale and make `git status` report changes.
+# `git diff-files` checks for stale entries before the watcher takes the lock.
+# The watcher repeats the check under the lock because another writer can update the index.
+# `git diff` applies the filter to find real edits among the stale entries.
+# `git add --renormalize` updates the remaining entries with the current stat data.
+# Literal pathspecs protect filenames that contain glob characters.
 refresh_vault_git_index() {
-    local configured
-    local path
-    local -a pathspec=("$VAULT_ISSUES_PATHSPEC")
+    local configured stale_bytes stale_count
+    local refresh_warning="warning: vault git index refresh failed; status may report ranking churn"
 
     [[ -d "$VAULT_DIR/.git" ]] || return 0
     command -v git >/dev/null 2>&1 || return 0
@@ -180,16 +191,30 @@ refresh_vault_git_index() {
         return 0
     fi
 
-    while IFS= read -r -d '' path; do
-        pathspec+=(":(exclude,literal)$path")
-    done < <(
-        git -C "$VAULT_DIR" diff --name-only -z -- "$VAULT_ISSUES_PATHSPEC" 2>/dev/null
-    )
+    if ! stale_bytes=$(list_stale_vault_paths "$VAULT_DIR" "$VAULT_ISSUES_PATHSPEC" "$STATE_DIR" 2>> "$EVENT_LOG" | wc -c); then
+        log "$refresh_warning"
+        return 0
+    fi
+    if (( stale_bytes == 0 )); then
+        log "vault git index already current; no refresh needed"
+        return 0
+    fi
 
-    if git -C "$VAULT_DIR" add --renormalize -- "${pathspec[@]}" >> "$EVENT_LOG" 2>&1; then
-        log "refreshed vault git index after ranking writes; real edits left alone=$(( ${#pathspec[@]} - 1 ))"
+    if stale_count=$(
+        export -f list_stale_vault_paths refresh_stale_vault_paths
+        # Expand the variables in the shell that runs under the lock.
+        # shellcheck disable=SC2016
+        "$PY" -m scripts.lib.main_push_lock --checkout "$VAULT_DIR" -- \
+            bash -c 'refresh_stale_vault_paths "$@"' bash "$VAULT_DIR" "$VAULT_ISSUES_PATHSPEC" "$STATE_DIR" \
+            2>> "$EVENT_LOG"
+    ); then
+        if (( stale_count == 0 )); then
+            log "vault git index already current; no refresh needed"
+        else
+            log "refreshed vault git index after ranking writes; stale entries=$stale_count"
+        fi
     else
-        log "warning: vault git index refresh failed; status may report ranking churn"
+        log "$refresh_warning"
     fi
     return 0
 }

@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+from scripts.production import staff
+from scripts.production.cli_fixture import process_boundary
+
 import json
 import subprocess
 import sys
 import unittest
-from pathlib import Path
 from typing import cast, final
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 # Importable once merge_checkpoint has put scripts/lib on the path.
 
 
 from scripts.production.merge_checkpoint_test_support import MergeCheckpointFixture, SCRIPT, configure_test_environment
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 def setUpModule() -> None:
@@ -23,6 +25,8 @@ def setUpModule() -> None:
 
 @final
 class MergeCheckpointTests(MergeCheckpointFixture):
+    # Keep the unit CLI process boundary.
+    @process_boundary
     def test_checkpoint_receipt_names_pushed_merge_and_source_once_on_retry(self) -> None:
         checkpoint = self.checkpoint()
         first = self.run_checkpoint(checkpoint)
@@ -39,7 +43,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(self.receipts(), [receipt])
         readback = subprocess.run([sys.executable, str(SCRIPT.parent.parent / "direct" / "progress_history.py"),
                                    "receipts", "--project", "hana", "--merge-commit", merge], cwd=self.checkout, env=self.env,
-                                  capture_output=True, text=True, check=False, timeout=300)
+                                  capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(readback.returncode, 0, readback.stderr)
         report = cast(dict[str, object], json.loads(readback.stdout))
         self.assertEqual((report["covered_n"], report["missing_n"], report["receipts"]), (1, 0, [receipt]))
@@ -96,25 +100,26 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         merge = self.git("rev-parse", "HEAD")
         result = subprocess.run([sys.executable, str(SCRIPT.parent.parent / "direct" / "progress_history.py"),
                                  "receipts", "--merge-commit", merge], cwd=self.checkout, env=self.env,
-                                capture_output=True, text=True, check=False, timeout=300)
+                                capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stderr)
         report = cast(dict[str, object], json.loads(result.stdout))
         self.assertEqual((report["covered_n"], report["missing_n"], report["missing"]),
                          (0, 1, [{"state": "ReceiptMissing", "merge_commit": merge}]))
     def test_gate_wait_uses_the_units_named_phase_and_closes_on_red(self) -> None:
+        director = next(row for row in staff.local_snapshot().find(kind="unit") if row.name == "alpha")
         checkpoint = self.checkpoint()
         session = self.root / "unit-runs" / "alpha-run"
         recorder = SCRIPT.parent.parent / "direct" / "progress_history.py"
         for arguments in (
             ["start-run", "--session-dir", str(session), "--working-dir", str(self.unit),
              "--main-family", "codex", "--main-model", "fixture", "--main-effort", "high",
-             "--main-session-id", "unit-director"],
+             "--main-session-id", str(director.current_session)],
             ["start-phase", "--session-dir", str(session), "--phase-id", "2", "--phase-title", "Gate"],
             ["checkpoint", "--session-dir", str(session), "--phase", "2", "--commit", checkpoint],
             ["start-phase", "--session-dir", str(session), "--phase-id", "3", "--phase-title", "Parallel"],
         ):
             result = subprocess.run([sys.executable, str(recorder), *arguments], cwd=self.unit, env=self.env,
-                                    capture_output=True, text=True, check=False, timeout=300)
+                                    capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(result.returncode, 0, result.stderr)
         _ = (self.state / "fail-checkpoint-test").touch()
         failed = self.run_checkpoint(checkpoint)
@@ -127,7 +132,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         finished, = [row for row in rows if row["event_type"] == "wait_finished"]
         phase, = [row for row in rows if row["event_type"] == "phase_started" and row["phase_id"] == "2"]
         self.assertEqual((started["wait_kind"], started["phase_instance_id"], started["unit"], started["owner_session"]),
-                         ("WaitingForMergeGate", phase["phase_instance_id"], "alpha-unit", "unit-director"))
+                         ("WaitingForMergeGate", phase["phase_instance_id"], "alpha", director.current_session))
         self.assertEqual(started["wait_id"], finished["wait_id"])
         self.assertEqual(cast(dict[str, object], finished["wait_end"])["state"], "Finished")
     def test_merge_after_phase_finish_records_the_checkpoint_instances_gate_wait(self) -> None:
@@ -142,12 +147,12 @@ class MergeCheckpointTests(MergeCheckpointFixture):
             ["finish-phase", "--session-dir", str(session), "--phase-id", "2", "--status", "completed"],
         ):
             recorded = subprocess.run([sys.executable, str(recorder), *arguments], env=self.env, cwd=self.unit,
-                                      capture_output=True, text=True, check=False, timeout=300)
+                                      capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(recorded.returncode, 0, recorded.stderr)
         merged = self.run_checkpoint(checkpoint)
         self.assertEqual(merged.process.returncode, 0, merged.process.stdout + merged.process.stderr)
         read = subprocess.run([sys.executable, str(recorder), "waits", "--session-dir", str(session)],
-                              env=self.env, cwd=self.unit, capture_output=True, text=True, check=False, timeout=300)
+                              env=self.env, cwd=self.unit, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(read.returncode, 0, read.stderr)
         report = cast(dict[str, object], json.loads(read.stdout))
         wait, = cast(list[dict[str, object]], report["waits"])

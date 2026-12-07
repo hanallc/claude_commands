@@ -6,21 +6,22 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 import tempfile
+import time
 import unittest
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from io import StringIO
 from unittest import mock
 from pathlib import Path
-from typing import TYPE_CHECKING, cast, override
+from typing import cast, override
 
-# Hang guards allow for load 136 on natedev (2026-10-29).
-TEST_HANG_GUARD_SECS = 300
+from scripts.lint.memory_test_support import config_environment
 
-if TYPE_CHECKING:
-    from ..direct.test_verify_untested_examples import FIXED_RUSTC, rust_tool_path
-else:
-    from scripts.direct.test_verify_untested_examples import FIXED_RUSTC, rust_tool_path
-from test_index import Record, call, encode, point_root_at, sample, step
+from scripts.direct.test_verify_untested_examples import FIXED_RUSTC, rust_tool_path
+from scripts.buildlog import cli as buildlog_cli, machine_facts, sample as sample_reader
+from scripts.buildlog import ci
+from scripts.buildlog.test_index import Record, call, encode, point_root_at, sample, step
+from scripts.lib import test_hang_guard
 
 HERE = Path(__file__).parent
 CLI = HERE / "cli.py"
@@ -30,6 +31,8 @@ AT = "2026-10-04T21:00:00.000Z"
 
 def setUpModule() -> None:
     """The times these tests expect are Pacific; the user's zone setting must not change them."""
+    fixture_root = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory()))
+    unittest.enterModuleContext(mock.patch.dict(os.environ, config_environment(fixture_root)))
     unittest.enterModuleContext(mock.patch.dict(os.environ, {"USER_ZONE": "America/Los_Angeles"}))
 
 
@@ -40,24 +43,34 @@ class MemoryRecordTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        # An in-process CLI call sets the zone of this process; the zone comes back after the environment.
+        self.addCleanup(time.tzset)
         tools = rust_tool_path(self.base / "tools")
         self.enterContext(mock.patch.dict(os.environ, {"PATH": tools}))
         self.root = self.base / "buildlog"
         point_root_at(self, self.root)
+        _ = self.enterContext(mock.patch.object(ci, "check_runner_losses"))
 
     def env(self, **extra: str) -> dict[str, str]:
         return {**os.environ, "BUILDLOG_DIR": str(self.root), "TZ": "America/New_York", **extra}
 
     def run_script(self, script: Path, *args: str, extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [sys.executable, str(script), *args],
+            [str(HERE.parent / "lib/py"), str(script), *args],
             cwd=self.base,
             env=self.env(**(extra or {})),
             capture_output=True,
             text=True,
             check=False,
-            timeout=TEST_HANG_GUARD_SECS,
+            timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
         )
+
+    def run_cli(self, *args: str, extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        """Run the CLI in the test process. One query call in this module keeps the real process."""
+        stdout, stderr = StringIO(), StringIO()
+        with mock.patch.dict(os.environ, self.env(**(extra or {}))), redirect_stdout(stdout), redirect_stderr(stderr):
+            code = buildlog_cli.main(list(args))
+        return subprocess.CompletedProcess([str(CLI), *args], code, stdout.getvalue(), stderr.getvalue())
 
     def records(self) -> list[Record]:
         return [
@@ -82,21 +95,18 @@ class MemoryRecordTests(unittest.TestCase):
         service = builds / "sccache.service"
         service.mkdir(parents=True)
         _ = (service / "cgroup.procs").write_text("123\n")
-        command = (
-            "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
-            "import sample, cli; proc = Path(sys.argv[2]); "
-            "sample.MEMINFO = proc / 'meminfo'; sample.PRESSURE = proc / 'pressure'; "
-            "sample.CPU_PRESSURE = proc / 'cpu_pressure'; sample.IO_PRESSURE = proc / 'io_pressure'; "
-            "sample.STAT = proc / 'stat'; "
-            "sample.BOOT_ID = proc / 'boot_id'; sys.exit(cli.main(['sample']))"
-        )
-        env = self.env(BUILDLOG_BUILDS_CGROUP=str(builds), BUILDLOG_CI_CGROUP=str(self.base / "absent-ci"),
-                       BUILDLOG_ZRAM=str(self.base / "absent-zram"))
+        readings = {
+            "MEMINFO": proc / "meminfo", "PRESSURE": proc / "pressure", "CPU_PRESSURE": proc / "cpu_pressure",
+            "IO_PRESSURE": proc / "io_pressure", "STAT": proc / "stat", "BOOT_ID": proc / "boot_id",
+        }
+        extra = {"BUILDLOG_BUILDS_CGROUP": str(builds), "BUILDLOG_CI_CGROUP": str(self.base / "absent-ci"),
+                 "BUILDLOG_ZRAM": str(self.base / "absent-zram")}
         def take_sample() -> None:
-            result = subprocess.run(
-                [sys.executable, "-c", command, str(HERE), str(proc)],
-                env=env, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
-            )
+            with ExitStack() as patches:
+                for name, path in readings.items():
+                    _ = patches.enter_context(mock.patch.object(sample_reader, name, path))
+                _ = patches.enter_context(mock.patch.object(machine_facts, "sample_once"))
+                result = self.run_cli("sample", extra=extra)
             self.assertEqual(result.returncode, 0, result.stderr)
 
         take_sample()
@@ -132,7 +142,7 @@ class MemoryRecordTests(unittest.TestCase):
         query = self.run_script(CLI, "query", "--json", "SELECT slice FROM steps ORDER BY rowid")
         self.assertEqual(query.returncode, 0, query.stderr)
         self.assertEqual([row["slice"] for row in cast(list[dict[str, object]], json.loads(query.stdout))], ["builds", "fallback", "none"])
-        calls = self.run_script(CLI, "query", "--json", "SELECT mem_kills, mem_kill_stopped FROM calls ORDER BY rowid")
+        calls = self.run_cli("query", "--json", "SELECT mem_kills, mem_kill_stopped FROM calls ORDER BY rowid")
         self.assertEqual(calls.returncode, 0, calls.stderr)
         self.assertEqual(cast(list[dict[str, object]], json.loads(calls.stdout)), [
             {"mem_kills": 1, "mem_kill_stopped": 0},
@@ -156,7 +166,7 @@ class MemoryRecordTests(unittest.TestCase):
             call("once", started_at=AT, mem_kills=1, mem_kill_stopped=False),
             call("twice", started_at=AT, mem_kills=2, mem_kill_stopped=True),
         )
-        result = self.run_script(CLI, "report", "2026-10-04")
+        result = self.run_cli("report", "2026-10-04")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("sccache outside its service: 3 min — 14:00–14:01 PDT, 14:04 PDT", result.stdout)
         self.assertIn("unsliced steps: 1 fell back to a plain run, 1 never tried a scope", result.stdout)
@@ -164,7 +174,7 @@ class MemoryRecordTests(unittest.TestCase):
 
     def test_daily_report_marks_unavailable_service_and_no_events(self) -> None:
         self.write(self.root / "natedev" / "samples-2026-10.jsonl", sample(AT, sccache_in_service=None))
-        result = self.run_script(CLI, "report", "2026-10-04")
+        result = self.run_cli("report", "2026-10-04")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("sccache service: unavailable", result.stdout)
         self.assertIn("unsliced steps: none", result.stdout)
@@ -172,7 +182,7 @@ class MemoryRecordTests(unittest.TestCase):
 
     def test_daily_report_marks_every_sampled_minute_in_service(self) -> None:
         self.write(self.root / "natedev" / "samples-2026-10.jsonl", sample(AT, sccache_in_service=1))
-        result = self.run_script(CLI, "report", "2026-10-04")
+        result = self.run_cli("report", "2026-10-04")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("sccache in its service: every sampled minute", result.stdout)
 

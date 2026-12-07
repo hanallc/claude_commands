@@ -5,8 +5,13 @@ Usage: candidates.py                   print the table
        candidates.py next              print the one candidate /next efficiency shows, and pin it
        candidates.py record <report>   add a night's report to the ledger: its proposal and each
                                        Also found and Noted item, one line each
+       candidates.py outcome E<n> <state> [--applied '<repo> <sha>'] [--ledger <path>] [--waiting-why '<reason>']
+                                       write the outcome on ledger line n: accepted (with
+                                       --applied), declined, deferred, done or relayed
 
 The ledger is the one record, and every candidate is a line of its own:
+
+Deferred outcomes require --waiting-why. The existing review file beside the ledger stores the reason.
 
     - <night> <scope>: <title> [gain/week: <gain>] — <state>
     - <night> <scope>, also found: <title> [gain/week: <gain>] — <state>
@@ -22,31 +27,50 @@ The note at ~/rust/hanadocs/nightly improvement list.md copies the ledger's tabl
 NIGHTLY_REVIEW_NOTE replaces that path; both commands rewrite the note.
 """
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import os
 import re
 import socket
 import sys
+from collections.abc import Callable
 from datetime import datetime
+from importlib import import_module
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts.console_text import check as console_text
+from scripts.notify import review
+
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib import conf
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-import urgency  # noqa: E402
-from user_zone import user_zone  # noqa: E402
+from scripts.lib import urgency  # noqa: E402
+from scripts.lib.user_zone import user_zone  # noqa: E402
+from scripts.production import staff
+from scripts.review_links import efficiency_reviews, review_events
 
-ROOT = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "nightly-review"
-# A title longer than this is cut, so one long sentence cannot widen the whole table.
-TITLE_WIDTH = 90
+
+# The List item side imports the Review reader, which imports this module.
+DECISION_ITEMS = "scripts.review_links.decision_items"
+
+
+def state_root() -> Path:
+    settings = conf.read("nightly_review")
+    override = os.environ.get("XDG_STATE_HOME")
+    base = Path(override) if override else Path(settings.text("state_directory")).expanduser()
+    return base / settings.text("state_folder")
+
 
 LINE = re.compile(
     r"^- (?P<night>\d{4}-\d{2}-\d{2}(?:-[a-z]+)?) (?P<scope>[^:,]+)(?:, (?P<kind>also found|noted))?: (?P<body>.+)$"
 )
 OPEN_END = re.compile(r" — (?P<state>proposed|deferred)\s*$")
 TAG = re.compile(r"\s*\[gain/week: (?P<gain>[^\]]+)\]\s*$")
+BY = re.compile(r"\s*\[by: (?P<by>[^\]]+)\]\s*$")
 GAIN = re.compile(r"^(?P<number>\d[\d,]*(?:\.\d+)?)\s*(?:(?P<minutes>min(?:utes?)?\b)|(?P<hours>h(?:ours?)?\b)|(?P<percent>%))")
 REPORT_FIELD = re.compile(r"^\*\*(?P<name>[^*:]+):\*\*\s*(?P<value>.*)$")
 # A night writes its Also found and Noted items as a bulleted or a numbered list.
@@ -84,6 +108,8 @@ class Candidate(NamedTuple):
     # The tag's words as written; empty when the line carries no tag.
     gain_text: str
     state: str
+    # The source unit's fixed staff id; empty when the source is unknown.
+    by: str = ""
 
     @property
     def area(self) -> str:
@@ -97,7 +123,8 @@ class Candidate(NamedTuple):
     @property
     def line(self) -> str:
         tag = f" [gain/week: {self.gain_text}]" if self.gain_text else ""
-        return f"{self.head}{tag} — {self.state}"
+        source = f" [by: {self.by}]" if self.by else ""
+        return f"{self.head}{tag}{source} — {self.state}"
 
 
 def read_gain(text: str) -> Gain:
@@ -128,11 +155,15 @@ def open_candidate(line: str) -> Candidate | None:
     if found is None or ending is None:
         return None
     title = OPEN_END.sub("", found["body"])
+    source = BY.search(title)
+    by = source["by"].strip() if source else ""
+    if source is not None:
+        title = title[: source.start()]
     tag = TAG.search(title)
     gain_text = tag["gain"].strip() if tag else ""
     if tag is not None:
         title = title[: tag.start()]
-    return Candidate(found["night"], found["scope"].strip(), found["kind"] or "", title.strip(), gain_text, ending["state"])
+    return Candidate(found["night"], found["scope"].strip(), found["kind"] or "", title.strip(), gain_text, ending["state"], by)
 
 
 def read_lines(path: Path) -> list[str]:
@@ -166,18 +197,19 @@ def ordered(lines: list[str]) -> list[Candidate]:
     return [entry.item for entry in urgency.queue_order(entries(lines), QUEUE)]
 
 
-def escaped(cell: str) -> str:
+def escaped(cell: str, width: int) -> str:
     text = " ".join(cell.split()).replace("|", "\\|")
-    return text if len(text) <= TITLE_WIDTH else text[: TITLE_WIDTH - 1].rstrip() + "…"
+    return text if len(text) <= width else text[: width - 1].rstrip() + "…"
 
 
 def table(candidates: list[Candidate]) -> str:
+    width = conf.read("nightly_review").whole("title_characters")
     lines = ["| Pick | Night | Area | Candidate | Gain per week | State |", "| --- | --- | --- | --- | --- | --- |"]
     for index, candidate in enumerate(candidates):
         # With nothing measured there is no basis for a pick, so no row is marked.
         pick = "recommended" if index == 0 and rank(candidate)[0] < UNMEASURED_RANK else ""
         cells = (pick, candidate.night, candidate.area, candidate.title, candidate.gain_text, candidate.state)
-        lines.append("| " + " | ".join(escaped(cell) for cell in cells) + " |")
+        lines.append("| " + " | ".join(escaped(cell, width) for cell in cells) + " |")
     return "\n".join(lines)
 
 
@@ -187,9 +219,9 @@ def now() -> datetime:
 
 def write_note(body: str) -> None:
     value = os.environ.get("NIGHTLY_REVIEW_NOTE")
-    note = Path(value).expanduser() if value else Path.home() / "rust" / "hanadocs" / "nightly improvement list.md"
+    note = Path(value).expanduser() if value else Path(conf.read("nightly_review").text("note_path")).expanduser()
     try:
-        if not note.parent.is_dir() or not (ROOT / "ledger.md").is_file():
+        if not note.parent.is_dir() or not (state_root() / "ledger.md").is_file():
             return
         moment = now().astimezone(user_zone())
         host = socket.gethostname().split(".", 1)[0]
@@ -242,56 +274,170 @@ def report_candidates(night: str, lines: list[str]) -> list[Candidate]:
     return [proposal, *(item_candidate(night, scope, kind, text) for kind, text in items)]
 
 
+def _recorded(candidate: Candidate, lines: list[str]) -> bool:
+    complete = re.compile(re.escape(candidate.head)
+                          + r"(?: \[gain/week: [^\]]+\])?(?: \[by: [^\]]+\])? — "
+                          + r"(?:proposed|deferred|accepted|declined|done|relayed)(?:[ ,].*)?")
+    return any(complete.fullmatch(line) is not None for line in lines)
+
+
 def record(report: Path) -> int:
     lines = read_lines(report)
     candidates = report_candidates(report.parent.name, lines)
     if not candidates:
         print(f"candidates: {report} has no `# <title>` and `**Target:**` to record", file=sys.stderr)
         return 1
-    ledger = ROOT / "ledger.md"
-    known = read_lines(ledger)
-    new: list[str] = []
-    for candidate in candidates:
-        # The outcome follows this exact heading and its optional gain, never words in the title.
-        complete_record = re.compile(re.escape(candidate.head)
-                                     + r"(?: \[gain/week: [^\]]+\])? — (?:proposed|deferred|accepted|declined|done|relayed)(?:[ ,].*)?")
-        if any(complete_record.fullmatch(line) is not None for line in known):
-            continue
-        # A stopped append can leave just the heading or part of its final state.
-        known = [line for line in known if not candidate.line.startswith(line) or not line]
-        known.append(candidate.line)
-        new.append(candidate.line)
-    if not new:
-        print("nothing new to record")
-    else:
-        print("\n".join(new), flush=True)
-        try:
-            write_text_atomic(ledger, "\n".join(known) + "\n")
-        except OSError as error:
-            print(f"candidates: {error}", file=sys.stderr)
-            return 1
-    open_candidates = ordered(read_lines(ledger))
-    write_note(table(open_candidates) if open_candidates else "no open candidates")
+    identity = staff.caller_identity()
+    caller = staff.snapshot().by_current_session(identity) if identity else None
+    by = caller.id if caller is not None and caller.kind == "unit" else ""
+    ledger = state_root() / "ledger.md"
+    try:
+        known = read_lines(ledger)
+        reviewed: list[tuple[Candidate, review.QuestionKey]] = []
+        reasons: list[str] = []
+        for index, candidate in enumerate(candidates):
+            if _recorded(candidate, known):
+                continue
+            console_text.require((candidate.title, candidate.scope, candidate.gain_text),
+                                 "efficiency candidate")
+            key = console_text.draft_key("nightly-candidate", str(ledger.resolve()), str(report.resolve()), str(index))
+            draft = f"{candidate.scope}\n\n{candidate.gain_text}".strip()
+            outcome = console_text.check(draft, "efficiency candidate", key=key, title=candidate.title)
+            if reason := console_text.refusal_reason(outcome, "efficiency candidate"):
+                reasons.append(f"{candidate.title}: {reason}")
+            else:
+                reviewed.append((candidate._replace(by=by), key))
+        if reasons:
+            raise ValueError("\n".join(reasons))
+        with efficiency_reviews.ledger_lock(ledger):
+            known = read_lines(ledger)
+            new: list[str] = []
+            for candidate, _ in reviewed:
+                if _recorded(candidate, known):
+                    continue
+                # Remove an incomplete line before adding the full record.
+                known = [line for line in known if not candidate.line.startswith(line) or not line]
+                known.append(candidate.line)
+                new.append(candidate.line)
+            if not new:
+                print("nothing new to record")
+            else:
+                print("\n".join(new), flush=True)
+                write_text_atomic(ledger, "\n".join(known) + "\n")
+            for _, key in reviewed:
+                console_text.clear_refusal(key)
+            open_candidates = ordered(known)
+            write_note(table(open_candidates) if open_candidates else "no open candidates")
+    except (ValueError, OSError) as error:
+        print(f"candidates: {error}", file=sys.stderr)
+        return 1
     return 0
+
+
+OUTCOMES = ("accepted", "declined", "deferred", "done", "relayed")
+EFFICIENCY_ID = re.compile(r"^(?:.*/)?E(?P<number>[1-9]\d*)$")
+
+
+def outcome_words(state: str, applied: str, today: str) -> str:
+    """The ledger ending that /next efficiency names for each outcome."""
+    return {"accepted": f"accepted {today}, applied ({applied})", "done": f"done {today}",
+            "relayed": f"relayed {today}"}.get(state, state)
+
+
+class OutcomeRefused(ValueError):
+    """The ledger line is not an open candidate."""
+
+
+def record_outcome(identity: str, state: str, applied: str, ledger: Path, *, waiting_why: str = "") -> tuple[bool, str]:
+    """Write one candidate's outcome on its own ledger line; E<n> is the line's number.
+
+    A final outcome also closes the line's List item. Returns whether the line changed, and the line.
+    """
+    changed, line = record_ledger_outcome(identity, state, applied, ledger, waiting_why=waiting_why)
+    if state != "deferred":
+        close_line = cast(Callable[[Path, int, str], None], import_module(DECISION_ITEMS).close_ledger_line)
+        found = EFFICIENCY_ID.match(identity)
+        assert found is not None
+        close_line(ledger, int(found["number"]) - 1, line)
+    return changed, line
+
+
+def record_ledger_outcome(identity: str, state: str, applied: str, ledger: Path, *,
+                          waiting_why: str = "") -> tuple[bool, str]:
+    """Save the ledger outcome and return whether the line changed, and the line."""
+    reason = review_events.require_waiting_why(waiting_why) if state == "deferred" else ""
+    found = EFFICIENCY_ID.match(identity)
+    assert found is not None
+    key = console_text.draft_key("nightly-deferral", str(ledger.resolve()), found["number"])
+    with efficiency_reviews.ledger_lock(ledger):
+        lines = read_lines(ledger)
+        index = int(found["number"]) - 1
+        line = lines[index] if index < len(lines) else ""
+        words = outcome_words(state, applied, now().astimezone(user_zone()).strftime("%Y-%m-%d"))
+        unchanged = line.endswith(" — " + words)
+        if not unchanged and open_candidate(line) is None:
+            raise OutcomeRefused(f"E{index + 1} is not an open candidate in {ledger}")
+        if reason:
+            console_text.require(reason, "efficiency candidate", identity=key, refusal=OutcomeRefused)
+            _ = efficiency_reviews.record(ledger, f"E{found['number']}", "Deferred: " + reason, review_events.KeepMark(),
+                                          who="filer", waiting_why=reason)
+            console_text.clear_refusal(key)
+        if unchanged:
+            return False, line
+        lines[index] = OPEN_END.sub(" — " + words, lines[index])
+        write_text_atomic(ledger, "\n".join(lines) + "\n")
+        try:
+            if ledger == state_root() / "ledger.md":
+                open_candidates = ordered(lines)
+                write_note(table(open_candidates) if open_candidates else "no open candidates")
+        except (OSError, conf.Unusable) as error:
+            print(f"candidates: outcome saved in {ledger}; cannot update the nightly summary: {error}", file=sys.stderr)
+        return True, lines[index]
+
+
+def outcome(identity: str, state: str, applied: str, ledger: Path, *, waiting_why: str = "") -> int:
+    found = EFFICIENCY_ID.match(identity)
+    if found is None or state not in OUTCOMES or (state == "accepted") != bool(applied):
+        print(USAGE, file=sys.stderr)
+        return 2
+    try:
+        changed, line = record_outcome(identity, state, applied, ledger, waiting_why=waiting_why)
+    except (ValueError, OSError) as error:
+        print(f"candidates: {error}", file=sys.stderr)
+        return 1
+    print(f"E{found['number']}: {line}" if changed else f"E{found['number']} unchanged: {line}")
+    return 0
+
+
+USAGE = ("usage: candidates.py [next | record <report> | outcome <E<n>> "
+         "(accepted --applied '<repo> <sha>' | declined | deferred --waiting-why '<reason>' | done | relayed) [--ledger <path>]]")
 
 
 def main(arguments: list[str]) -> int:
     match arguments:
+        case ["outcome", identity, state, *options]:
+            settings = dict(zip(options[::2], options[1::2]))
+            if len(options) % 2 or set(settings) - {"--applied", "--ledger", "--waiting-why"}:
+                print(USAGE, file=sys.stderr)
+                return 2
+            ledger = Path(settings["--ledger"]).expanduser() if "--ledger" in settings else state_root() / "ledger.md"
+            return outcome(identity, state, settings.get("--applied", ""), ledger,
+                           waiting_why=settings.get("--waiting-why", ""))
         case []:
-            candidates = ordered(read_lines(ROOT / "ledger.md"))
+            candidates = ordered(read_lines(state_root() / "ledger.md"))
             body = table(candidates) if candidates else "no open candidates"
             print(body)
             write_note(body)
             return 0
         case ["next"]:
             # One candidate only: the user asks for the next one when they want it (user, 2026-10-20).
-            shown = urgency.top(entries(read_lines(ROOT / "ledger.md")), QUEUE)
+            shown = urgency.top(entries(read_lines(state_root() / "ledger.md")), QUEUE)
             print(shown.item.line if shown is not None else "no open candidates")
             return 0
         case ["record", report]:
             return record(Path(report).expanduser())
         case _:
-            print("usage: candidates.py [next | record <report>]", file=sys.stderr)
+            print(USAGE, file=sys.stderr)
             return 2
 
 

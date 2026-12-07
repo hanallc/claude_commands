@@ -1,0 +1,230 @@
+---
+description: Show, pause, exit, resume, clone, retire, rename, move, reboot, restart, or stop sessions. Remove strays, transfer sessions, add producers, and set models.
+argument-hint: 'help | status [ACCOUNT] [--json] [--here] | pause NAME [--finish-step] [--keep-workers] --why TEXT | exit NAME [--finish-step] --why TEXT | pause --production SHOWRUNNER [--except UNIT ...] [--finish-step] [--keep-workers] --why TEXT | resume NAME [--why TEXT] [--to ACCOUNT] | resume PRODUCER --resend-opening-prompt | resume --production SHOWRUNNER | clone NAME NEW_NAME | retire NAME [--to PRODUCER] | rename OLD NEW [--to-doc PATH] [--to-branch NAME] | move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT] | stop-move GROUP | reboot [--dry-run] | restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here] | stop SESSION [--dry-run] | stop --all [--dry-run] [--only ID[,ID...]] [--account ACCOUNT] | remove-stray NAME SESSION | transfer NAME | add-producer NAME [--job TEXT] | set-model ROLE MODEL [EFFORT]'
+---
+
+Use the `agents` program.
+
+- `agents help`: show the usage. `agents` without arguments prints the same text.
+- `agents status [ACCOUNT] [--json] [--here]`: show live sessions. `--here` selects this machine.
+- Use `agents pause NAME [--keep-workers] --why TEXT` to pause a director.
+  The director finishes its turn and holds at the prompt. The workers stop by default.
+- `agents exit NAME --why TEXT`: stop the director and its workers. Keep their staff rows, tabs, and shells.
+- Add `--finish-step` to pause or exit after the workers finish their current tasks.
+- Use `agents pause --production SHOWRUNNER [--except UNIT ...] [--keep-workers] --why TEXT` to select a production.
+- Add `--keep-workers` to let the workers continue during the pause.
+  When nate asks in his own words for a pause where the workers continue, use `--keep-workers` without a question to him.
+  For a Codex director, the command refuses `--keep-workers` and offers the default pause.
+  A production pause reports each refusal and pauses the other selected directors.
+- A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
+- Use `agents resume --production SHOWRUNNER` to resume its units.
+- `agents resume NAME [--why TEXT] [--to ACCOUNT]`: resume a staff name, staff id, launch reference, or native session id.
+- Use `agents clone NAME NEW_NAME` to fork a live Claude or Codex session beside its source tab.
+- Use `agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]` to rename a staff member.
+- Use `agents move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT]` to move Claude sessions to a numbered account.
+- Use `agents stop-move GROUP` to stop a running move of `units`, `showrunners`, or `producers`.
+- Use `agents retire NAME` to remove the staff record and tab. For an active unit, the command also starts checkout cleanup. It keeps conversation files.
+  For a showrunner, retire or transfer its units first. Detach or retire its child showrunners first.
+  Use a staff ID when a unit and a showrunner have the same name.
+  The command checks and removes old retired unit records before it retires the showrunner.
+  Close any pane the command names in an ownership refusal. Then retire the showrunner again.
+  It stops the showrunner's workers and removes their records. It keeps the document and merge branch.
+- Use `agents retire STAFF_ID` to remove an old retired unit record. The command checks each branch tip and keeps the Git refs and folders.
+- Run `agents reboot [--dry-run]` from a terminal outside Herdr. See Reboot below.
+- `agents restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here]`: restore saved rows or restart local live rows with `--all`.
+- `agents stop SESSION [--dry-run]`: stop the session and its workers. Keep their rows, conversations, and panes at the shell.
+  A stop of a closed worker ends its open passes as canceled.
+  SESSION can be a staff path, such as `assembly/fix2` or `hana/assembly/fix2`. A unit path stops the unit and its workers.
+  A path that matches no staff row goes to the native session stop, which can match a saved session name such as `review/x`.
+  A path that matches more than one staff row stops nothing.
+- `agents stop --all [--dry-run]`: save the live local staff rows, then stop them without a restart.
+- `agents remove-stray NAME SESSION`: remove a stray producer conversation on this machine.
+- `agents transfer NAME`: give the producer role NAME to the session that runs the command.
+
+## Clone a session
+
+Run the command on the source session's machine.
+Use its staff name, saved launch name, staff ID, or native session ID.
+The source must have one proved Herdr pane.
+Show the current model and effort in that pane.
+For Codex, include Model with Reasoning in the status line.
+The clone uses the source folder and account.
+Its opening prompt names both sessions.
+Send messages to the clone by its new name.
+
+## Create a producer
+
+Use `agents add-producer NAME [--job TEXT]` to create a producer.
+Each producer starts with `producer_defaults.model` in `config/models.conf`. `agents set-model producers` writes it.
+
+The creation command creates the README if needed and prints the staff ID, account and tab.
+Repeat the command with the same options after an interruption.
+
+First admission adopts one proved live Claude session or Codex thread with the producer name.
+It also checks live agents in matching tabs and panes in `producer_workspace`.
+Adoption writes the staff row with that native session. It launches nothing.
+Two live sessions cause refusal. An unproved live session also causes refusal.
+The refusal names each conflicting session and pane. It writes no staff row.
+An empty labeled shell does not count as a live session.
+Recovery checks live sessions before it resumes a retained conversation.
+Recovery adopts a different proved live session and removes the pending admission record.
+Stop selects the producer row's `current_session` when several tabs have the same label.
+The Claude session registry proves a plain start without a session ID in its arguments.
+
+After `producer_defaults.model` changes family, run `agents resume NAME` for each producer.
+The command stops the old conversation and closes its pane.
+It starts a fresh conversation in a new tab and binds it to the producer's row.
+Claude uses the producers account. Codex uses the workers account. `--to ACCOUNT` selects a different account.
+Repeat the command to continue from a saved admission record.
+If an interruption occurs before the admission write, a retry can leave an extra shell tab open.
+If transfer reports a pending admission, run `agents resume NAME` first.
+
+Remove a stray producer with these steps:
+
+1. Run `agents remove-stray NAME SESSION` with the stray session ID.
+2. Read the command result.
+
+The command refuses any staff row's `current_session`.
+It proves the selected process before it sends a signal.
+It closes only the selected pane. Other panes in the tab stay open.
+It deletes the selected transcript files across Claude account projects folders with Python.
+It removes a producer admission record that matches the session or the proved pane and terminal.
+It removes the matching admission record before pane closure and transcript deletion.
+It saves the proved cleanup targets before the first change.
+A repeated command uses that record to complete failed steps.
+It deletes the cleanup record after every step completes.
+A repeated command prints `unchanged` when no cleanup record or selected resource remains.
+
+## Set a model
+
+`agents set-model units sol high` sets the group default. Add `--dry-run` to preview the change.
+
+`astra-designer` and `astra-reviewer` save the role default and update live sessions for that role.
+The command reports each session that it cannot update.
+Use `--account` with `--dry-run` to check the selected numbered account in a group preview.
+`--request-id` identifies the request.
+Use the same request ID with `--preview-id` to submit or retry a model change.
+Use `agents move` for an account change.
+
+```sh
+agents set-model units sol high --account codex2 --request-id R --dry-run
+```
+
+## Rename or retire a producer
+
+Use `agents rename OLD NEW` to rename a producer.
+The command keeps the staff id and document folder.
+It reports the path of the document folder.
+
+Use `agents retire NAME [--to PRODUCER]` to retire a producer.
+The command requires the producer to close its open questions.
+If the producer has no `handoff.md`, the command requests the file.
+Repeat the command after the file exists.
+The command stops the conversation and closes its tab before it moves open List items.
+Open List items move to the selected producer, or to morty by default.
+Use `--to` only with a producer whose conversation is live.
+The command removes the staff record. It keeps the conversation files and document folder.
+A producer clone needs no handoff.
+You cannot rename or retire morty.
+
+Pause and exit record the time, caller, and reason. The board shows `paused` or `exited`.
+Resume removes the record. A paused director receives one continuation message.
+Failed continuation delivery restores the pause and returns failure.
+A stop dry run prints the selected session and workers without stopping them.
+An exited director starts through the shared resume path.
+Stop does not save or restore composer drafts.
+Resume restores the saved folder and environment.
+Codex uses the `workers` account. Claude units, showrunners, and producers use their group accounts.
+Other Claude sessions use the units account; `--to ACCOUNT` overrides the account.
+The default reason is `resumed by name`.
+Retired units do not appear in active status or the board.
+Resume refuses a retired unit and gives the command to remove its record.
+When resume selects a running conversation, it prints `unchanged` and returns status 0.
+A closed tab uses the existing restore path.
+An empty current pane can resume its own saved session.
+Resume restores retained workers with their native conversations.
+In no-worker mode, resume brings back the director alone and keeps every Codex worker stopped.
+The director's resume message then carries the no-worker notice and no worker lines.
+Resume of a Codex worker row is refused in no-worker mode.
+The short form `resume NAME [--why TEXT] [--to ACCOUNT]` stays available from any directory.
+
+Use a staff id, a staff path, or a unique name for rename.
+A bare name first selects the calling showrunner or unit and its direct children.
+A unit rename changes matching folder and branch suffixes.
+A unit or showrunner rename updates its worker agent names and pane labels to `<new>-<worker>`.
+Use `--to-branch NAME` for an explicit unit branch.
+Keep OLD and NEW equal to change that branch and migrate old qualified worker names.
+A showrunner document move requires both `--to-doc PATH` and `--to-branch NAME`.
+On exit 3, show the suggested document, branch, and command. Ask the user to reply `yes` to confirm.
+Run the printed command after `yes`. On `no`, stop without changes.
+A worker rename changes proved pane titles and keeps shared tab and workspace names.
+Use `agents rename OWNER OWNER` once per owner at deploy to migrate old qualified worker names.
+A qualified prefix must equal the owner name or end with `-<owner name>`.
+A dashed role from staff.WORKER_ROLES keeps its full name and optional trailing digits.
+Other names use the last name component as the bare worker name.
+Without a bare twin, the migration sets the agent name and pane label before the staff name.
+Only OpenWorker, StoppedWorker, or ClosedWorker evidence permits the staff rename.
+Other evidence keeps the row and prints its name and evidence reason.
+Repeat the command after the evidence recovers.
+It ends an old row only when a bare twin exists, its pane is closed, and no dispatch is active.
+It keeps other clashes and prints both rows with the reason.
+A retirement refusal keeps both rows and prints the refusal text.
+The migration then continues with the next worker.
+An undecided prefix prints `/agents rename <id> <bare>`.
+A repeated run keeps completed changes and reports only unresolved rows.
+Repeat an interrupted rename to complete its saved move.
+Show each anomaly and the final output.
+See `docs/as-built/production-rename.md` and `docs/as-built/unit-rename.md`.
+
+Move selects a session ID, an exact session name, or a group: `units`, `showrunners`, or `producers`.
+It stops each selected session and resumes the same conversation in its local herdr pane on ACCOUNT.
+One resume message explains the move and the retained Codex workers. Workers keep their threads.
+A group move selects the group's account and moves every live member on another account.
+The `producers` move also resumes eligible stopped Claude producers.
+`--dry-run` previews the move. `--why` supplies the resume reason.
+Each member prints one result line. Show the output unchanged.
+Run the command on the machine that holds the session.
+For stop or resume alone, use `agents stop SESSION` or `agents resume SESSION --why TEXT`.
+See `docs/accounts.md` for account checks and refusals.
+
+Transfer runs in a session that has no staff row, on the producer's machine.
+It stops the old conversation and closes its tab. It keeps the row id, the document, and the message queue.
+It sets the row's session, account home, and launch folder, then restarts the caller as the producer.
+The caller's family must match `producer_defaults.model`.
+A Claude caller must use the producers account, or the showrunners account while the producers group has no selection. The refusal gives the `agents move` command.
+After a failure, run the same command again.
+
+Before a power-off, run `agents stop --all`.
+After login, run `agents restart`.
+Stop and restart select the same live local staff rows, including producers.
+Stop saves each row ID before its stop. It starts nothing.
+A live session without a staff row prints one anomaly line. Stop does not save it.
+Restart keeps only row IDs whose starts fail.
+`--only` selects row IDs and leaves other saved rows unchanged.
+`stop --all --dry-run` prints each selected row and its position with `would stop and save`.
+`restart --dry-run` prints saved rows and identifies live rows outside the saved list.
+Both commands change nothing.
+
+Restart with ACCOUNT and `--all` selects live rows on that Claude or Codex account.
+Selected rows restart on ACCOUNT.
+Each worker matches its own account.
+Filtered restarts leave unselected owners and workers unchanged.
+A live worker without account evidence prints `NAME: left alone; account unknown` once.
+Without `--all`, ACCOUNT filters saved rows by their last session's account.
+An unknown ACCOUNT prints one error and returns status 2 before any stop.
+Without ACCOUNT, selection and role accounts stay unchanged.
+`--only ID[,ID...]` also limits `--all`; ACCOUNT and `--only` must both match.
+If a stop includes the caller, restart continues in a detached process before the first stop.
+The caller prints the restart log path and returns.
+Other restarts run in the caller's process.
+A row without a saved tab says so on the same line.
+One anomaly does not prevent unrelated work.
+Stop uses the limits in `config/shutdown.conf`.
+See `docs/as-built/shutdown-and-restart.md` and `docs/accounts.md`.
+
+## Reboot
+
+`agents reboot` saves and stops the sessions, stops the Herdr server, moves session folders, and restarts the saved sessions.
+Run the same command to continue after a failed step.
+`agents reboot --dry-run` sizes idle folders and counts live folders that need a size check after the stop.
+Read the run logs in `~/.local/state/agents/reboot/`. `latest.log` points to the most recent run.

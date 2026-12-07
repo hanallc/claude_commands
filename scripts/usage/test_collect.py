@@ -9,9 +9,10 @@ import sqlite3
 import subprocess
 import sys
 import unittest
-from contextlib import closing
+from unittest import mock
+from contextlib import AbstractContextManager, closing
 from datetime import datetime, timedelta
-from typing import cast, final
+from typing import cast, final, override
 
 from scripts.usage.collect_test_support import (
     CODEX_ACTIVITIES,
@@ -32,18 +33,45 @@ from scripts.usage.collect_test_support import (
     SESSION,
     SNAPSHOT_COMMIT_SCRIPT as SNAPSHOT_COMMIT_SCRIPT,
     SshBehavior as SshBehavior,
-    TEST_HANG_GUARD_SECS,
     THREAD,
 )
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.transcript_test_support import compressed_copy
+from scripts.production.staff_test_support import isolated_source_readers, isolated_staff_file, source_environment
 
 
 @final
 class CollectTests(CollectorFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        environment = source_environment(self.root / "staff-sources")
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", environment))
+        _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, environment)))
+        _ = self.enterContext(isolated_source_readers())
+        _ = (self.root / "staff.json").write_text('{"schema": 2, "rows": []}\n')
+
     def test_collector_cli_keeps_durable_commits_by_default(self) -> None:
         self.assert_cli_durability([], "PRAGMA synchronous=FULL")
 
     def test_collector_cli_can_disable_sync_for_disposable_ledgers(self) -> None:
         self.assert_cli_durability(["--durability", "off"], "PRAGMA synchronous=OFF")
+
+    def test_compressed_sources_keep_turns_and_offsets(self) -> None:
+        _ = self.collect()
+        before = self.rows("SELECT family, agent_id, turn_key, input, output FROM turns ORDER BY family, agent_id, turn_key")
+        sources = [*self.claude_root.rglob("*.jsonl"), *self.codex_root.rglob("*.jsonl")]
+        for path in sources:
+            _ = compressed_copy(path)
+        _ = self.collect()
+        self.assertEqual([tuple(row) for row in self.rows(
+            "SELECT family, agent_id, turn_key, input, output FROM turns ORDER BY family, agent_id, turn_key")],
+            [tuple(row) for row in before])
+        self.db_path.unlink()
+        _ = self.collect()
+        self.assertEqual([tuple(row) for row in self.rows(
+            "SELECT family, agent_id, turn_key, input, output FROM turns ORDER BY family, agent_id, turn_key")],
+            [tuple(row) for row in before])
 
     def test_two_session_files_keep_requests_at_the_same_byte_offset(self) -> None:
         first, second, offset, _ = self.two_codex_sessions()
@@ -344,7 +372,7 @@ with open(sys.argv[1], 'a') as lock:
                 ("machine", "family", "parent_id", "agent_id", "at"),
                 ("machine", "family", "parent_id", "agent_id", "at"),
             ),
-            "cursors": (("machine", "path", "offset"), ("machine", "path")),
+            "cursors": (("machine", "path", "offset", "context"), ("machine", "path")),
             "role_log_sources": (("machine", "problems", "state", "read_at"), ("machine",)),
             "turn_sources": (("machine", "family", "state", "read_at", "last_complete_at"), ("machine", "family")),
         }

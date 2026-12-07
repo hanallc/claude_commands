@@ -1,14 +1,7 @@
-"""Exchange the build log with the other machine; natedev's hourly job runs it.
+"""Exchange host-owned build records with each configured SSH peer.
 
-Each machine appends only under its own <root>/<host>/, so the two never write
-the same file. This pushes this host's folder and ci/ (only natedev polls CI)
-to the peer, then pulls the other hosts in record.SYNC_HOSTS. rsync never deletes,
-and replaces a changed file by rename, which index.py expects.
-
-The peer is `mac`; BUILDLOG_PEER overrides it. A peer that does not answer --
-the Mac asleep with its lid closed times out on port 22 -- is not a failure:
-one line, exit 0, and the next hour catches up. <root>/sync.json records the
-last attempt and the last success.
+Natedev initiates every exchange. Each peer keeps its own success record.
+Rsync replaces complete files and excludes local admission and pending state.
 """
 
 from __future__ import annotations
@@ -17,27 +10,35 @@ import fcntl
 import json
 import os
 import re
+import math
+import shlex
 import subprocess
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TypedDict, cast
+from typing import NotRequired, TypedDict, cast
+from urllib.parse import quote
 
-import health
-import record
-import store
+from scripts.buildlog import health
+from scripts.buildlog import record
+from scripts.buildlog import store
+from scripts.buildlog.transfer_bytes import (
+    TransferBytes as TransferBytes,
+    TransferLedger as TransferLedger,
+    NoRunTransfers as NoRunTransfers,
+    active_transfers as active_transfers,
+    measure_transfers as measure_transfers,
+)
 
-import sys
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-from user_zone import user_zone  # noqa: E402
+from scripts.lib.user_zone import user_zone  # noqa: E402
+from scripts.lib.atomic_file import write_text_atomic
+from scripts.build_targets.target_config import SshTarget, read_targets
+from scripts.lib import conf
 
-SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
 REMOTE_ROOT = ".local/state/buildlog/"
-REACH_TIMEOUT_S = 30
-RSYNC_TIMEOUT_S = 600
 LOCK_NAME = "sync.lock"
 
 
@@ -46,72 +47,161 @@ class SyncRecord(TypedDict):
     peer: str
     ok: bool
     last_ok: str | None
+    last_failure: NotRequired[str]
+    transfers: NotRequired[list[TransferBytes]]
+
+
+@dataclass(frozen=True)
+class SyncFailure:
+    """The saved failure holds the time of an unsuccessful synchronization."""
+    at: str
+
+
+@dataclass(frozen=True)
+class NoSyncFailure:
+    """No synchronization failure was recorded."""
 
 
 @dataclass(frozen=True)
 class LastSynced:
+    """The saved success holds the last successful synchronization time."""
     at: str
 
 
 @dataclass(frozen=True)
 class NeverSynced:
-    pass
+    """No successful synchronization was recorded."""
 
 
 @dataclass(frozen=True)
 class SyncStatus:
+    """The status holds the peer, attempt time, outcome, and last success and failure."""
     at: str
     peer: str
     ok: bool
     last_good: LastSynced | NeverSynced
+    last_failure: SyncFailure | NoSyncFailure
 
 
 @dataclass(frozen=True)
 class SyncPaused:
+    """Synchronization is paused with a start time and reason."""
     since: str
     why: str
 
 
 @dataclass(frozen=True)
 class SyncRunning:
-    pass
+    """Synchronization is not paused."""
 
 
 def peer_name() -> str:
     return os.environ.get("BUILDLOG_PEER") or "mac"
 
 
-def read_status() -> SyncStatus | NeverSynced:
+@dataclass(frozen=True)
+class SyncPeer:
+    """The peer holds its target, host, and legacy override setting."""
+    target: str
+    host: str
+    legacy_override: bool = False
+
+
+@dataclass(frozen=True)
+class PeerExchange:
+    """The exchange pairs a configured peer with its recorded status."""
+    peer: SyncPeer
+    status: SyncStatus | NeverSynced
+
+
+def peer_exchanges() -> tuple[PeerExchange, ...]:
+    """Read each active peer without performing an exchange."""
+    exchanges: list[PeerExchange] = []
+    for peer in configured_peers():
+        exchanges.append(PeerExchange(peer, read_target_status(peer.target)))
+    return tuple(exchanges)
+
+
+def configured_peers() -> tuple[SyncPeer, ...]:
+    """Name each SSH target that keeps its own buildlog store behind one SSH host."""
+    from scripts.mac_test.eligibility import MAC_LINUX_TARGET
+
+    override = os.environ.get("BUILDLOG_PEER", "")
+    if override:
+        return (SyncPeer("mac", override, legacy_override=True),)
+    if store.host_name() != "natedev":
+        return ()
+    peers: list[SyncPeer] = []
+    for target in read_targets():
+        # The Mac's Linux guest keeps no buildlog store: each guest gate run has a temporary home.
+        if isinstance(target, SshTarget) and target.name != MAC_LINUX_TARGET:
+            host = conf.read(target.settings).values().get("host", "")
+            if not host or host.startswith("-") or any(character.isspace() for character in host):
+                raise ValueError(f"invalid sync host for {target.name}")
+            peers.append(SyncPeer(target.name, host))
+    return tuple(peers)
+
+
+def status_path(peer: str = "") -> Path:
+    if not peer:
+        return store.root() / store.SYNC_STATUS_NAME
+    return store.root() / "sync-peers" / f"{quote(peer, safe='').replace('.', '%2E')}.json"
+
+
+def read_status(peer: str = "") -> SyncStatus | NeverSynced:
+    path = status_path(peer)
+    if peer and not path.exists():
+        matching = next((item for item in configured_peers() if item.target == peer), None)
+        if matching is not None:
+            path = status_path(matching.host)
     try:
-        record = cast(object, json.loads((store.root() / store.SYNC_STATUS_NAME).read_text()))
+        record = cast(object, json.loads(path.read_text()))
     except (OSError, ValueError):
         return NeverSynced()
     if not isinstance(record, dict):
         return NeverSynced()
     fields = cast(dict[str, object], record)
-    at, peer, ok, last_ok = (fields.get(name) for name in ("at", "peer", "ok", "last_ok"))
-    if not isinstance(at, str) or not isinstance(peer, str) or not isinstance(ok, bool):
+    at, peer_host, ok, last_ok = (fields.get(name) for name in ("at", "peer", "ok", "last_ok"))
+    if not isinstance(at, str) or not isinstance(peer_host, str) or not isinstance(ok, bool):
         return NeverSynced()
+    failure: SyncFailure | NoSyncFailure = NoSyncFailure()
+    if isinstance(fields.get('last_failure'), str):
+        failure = SyncFailure(str(fields['last_failure']))
+    elif not ok:
+        failure = SyncFailure(at)
     return SyncStatus(
-        at, peer, ok,
+        at, peer_host, ok,
         LastSynced(last_ok) if isinstance(last_ok, str) else NeverSynced(),
+        failure,
     )
 
 
-def write_status(peer: str, ok: bool) -> None:
+
+def read_target_status(target: str) -> SyncStatus | NeverSynced:
+    status = read_status(target)
+    if isinstance(status, NeverSynced) and target in record.mac_targets():
+        return read_status()
+    return status
+
+def write_status(peer: str, ok: bool, target: str = "mac") -> None:
     now = store.utc_iso(time.time())
-    previous = read_status()
+    previous = read_target_status(target)
     status: SyncRecord = {
         "at": now,
         "peer": peer,
         "ok": ok,
         "last_ok": now if ok else (previous.last_good.at if isinstance(previous, SyncStatus) and isinstance(previous.last_good, LastSynced) else None),
     }
-    path = store.root() / store.SYNC_STATUS_NAME
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(path.name + ".tmp")
-    _ = partial.write_text(json.dumps(status) + "\n")
-    _ = partial.replace(path)
+    ledger = active_transfers.get()
+    if isinstance(ledger, TransferLedger):
+        status["transfers"] = ledger.transfers
+    if not ok:
+        status['last_failure'] = now
+    elif isinstance(previous, SyncStatus) and isinstance(previous.last_failure, SyncFailure):
+        status['last_failure'] = previous.last_failure.at
+    write_text_atomic(status_path(peer), json.dumps(status) + "\n")
+    if target in record.mac_targets():
+        write_text_atomic(status_path(), json.dumps(status) + "\n")
 
 
 def read_pause() -> SyncPaused | SyncRunning:
@@ -138,7 +228,7 @@ def read_pause() -> SyncPaused | SyncRunning:
 
 
 @contextmanager
-def sync_lock(wait_for_running_sync: bool = False) -> Generator[None]:
+def sync_lock(wait_for_running_sync: bool = False, *, blocking: bool = True) -> Generator[None]:
     path = store.root() / LOCK_NAME
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as lock:
@@ -149,7 +239,7 @@ def sync_lock(wait_for_running_sync: bool = False) -> Generator[None]:
                 print("buildlog sync: waiting for the running sync to finish")
                 fcntl.flock(lock, fcntl.LOCK_EX)
         else:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         yield
 
 
@@ -176,8 +266,15 @@ def resume() -> int:
 
 
 def run(args: list[str], timeout: float) -> subprocess.CompletedProcess[str] | None:
+    if args[0] == "rsync":
+        args = [*args[:2], "--stats", *args[2:]]
     try:
-        return subprocess.run(args, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        ledger = active_transfers.get()
+        if isinstance(ledger, TransferLedger):
+            operation = "buildlog_control" if args[0] == "ssh" else "buildlog_push" if ":" in args[-1] else "buildlog_pull"
+            ledger.observe(operation, args, result.stdout, result.stderr)
+        return result
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -195,59 +292,104 @@ def sync() -> int:
         return _sync_locked()
 
 
+def sync_target(target: str) -> None:
+    """Exchange one target after a step without waiting for another sync."""
+    try:
+        with sync_lock(blocking=False):
+            if isinstance(read_pause(), SyncPaused):
+                return
+            peer = next((peer for peer in configured_peers() if peer.target == target), None)
+            if peer is None or not record.target_hosts(target):
+                return
+            _ = health.write_snapshot()
+            settings = record.sync_config()
+            ledger = TransferLedger()
+            parent = active_transfers.get()
+            with measure_transfers(ledger):
+                _ = sync_peer(peer, store.root(), store.host_name(), ssh_options(peer.host),
+                              configured_timeout(settings, "sync.reach_timeout_s"),
+                              configured_timeout(settings, "sync.rsync_timeout_s"))
+            if isinstance(parent, TransferLedger):
+                parent.transfers.extend(ledger.transfers)
+    except BlockingIOError:
+        print(f"buildlog sync: {target}: another sync holds the lock; hourly sync can retry")
+    except Exception as error:  # The recorder must preserve the step result.
+        detail = " ".join(str(error).split())
+        print(f"buildlog sync: {target}: exchange failed ({detail}); hourly sync can retry")
+
+
 def _sync_locked() -> int:
     paused = read_pause()
     if isinstance(paused, SyncPaused):
         since = sync_time(paused.since, datetime.now()) if paused.since != "unknown" else paused.since
         print(f"buildlog sync: paused since {since} ({paused.why}); buildlog sync resume ends it")
         return 0
-    peer = peer_name()
     root = store.root()
     host = store.host_name()
+    peers = configured_peers()
     root.mkdir(parents=True, exist_ok=True)
     _ = health.write_snapshot()
+    settings = record.sync_config()
+    reach_timeout = configured_timeout(settings, "sync.reach_timeout_s")
+    rsync_timeout = configured_timeout(settings, "sync.rsync_timeout_s")
+    status = 0
+    for peer in peers:
+        with measure_transfers(TransferLedger()):
+            status = max(status, sync_peer(peer, root, host, ssh_options(peer.host), reach_timeout, rsync_timeout))
+    return status
+
+
+def configured_timeout(settings: dict[str, str], key: str) -> float:
+    value = float(settings.get(key, ""))
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{key}: expected a positive timeout")
+    return value
+
+
+def ssh_options(host: str) -> list[str]:
+    if any(host in record.target_hosts(target) for target in ("mac", "natedev")):
+        return ["-o", "BatchMode=yes"]
+    timeout = configured_timeout(record.sync_config(), "sync.connect_timeout_s")
+    return ["-o", "BatchMode=yes", "-o", f"ConnectTimeout={timeout:g}"]
+
+
+def sync_peer(peer: SyncPeer, root: Path, host: str, options: list[str],
+              reach_timeout: float, rsync_timeout: float) -> int:
     remote_refresh = ("mkdir -p " + REMOTE_ROOT + '; echo "rc=$?"; '
                       + "~/.claude/scripts/lib/py ~/.claude/scripts/buildlog/health.py")
-    reach = run(["ssh", *SSH_OPTIONS, peer, remote_refresh], REACH_TIMEOUT_S)
+    reach = run(["ssh", *options, peer.host, remote_refresh], reach_timeout)
     if reach is None or reach.returncode == 255:
-        # ssh's own 255: no connection. One mkdir stands in for a separate
-        # `ssh true` reachability probe and saves a connection each hour.
         reason = "timed out" if reach is None else (reach.stderr.strip().splitlines() or ["no output"])[-1]
-        print(f"buildlog sync: {peer} did not answer ({reason}); the next hour catches up")
-        write_status(peer, False)
+        print(f"buildlog sync: {peer.host} did not answer ({reason}); a later sync can retry")
+        write_status(peer.host, False, peer.target)
         return 0
     codes = [match.group(1) for line in reach.stdout.splitlines() if (match := re.fullmatch(r"rc=(\d+)", line.strip()))]
     if not codes or codes[-1] != "0":
         detail = f"reported rc={codes[-1]}" if codes else "no rc= line in command output"
-        print(f"buildlog sync: mkdir on {peer} failed: {detail}")
-        write_status(peer, False)
+        print(f"buildlog sync: mkdir on {peer.host} failed: {detail}")
+        write_status(peer.host, False, peer.target)
         return 1
-    shell = "ssh " + " ".join(SSH_OPTIONS)
+    shell = shlex.join(["ssh", *options])
+    exclusions = ["--exclude=admission/", "--exclude=pending-steps/", "--exclude=pending-launches/",
+                  "--exclude=*.lock", "--exclude=*.tmp", "--exclude=*.sqlite*", "--exclude=*.bak*"]
     push_folders = (host, store.CI_DIR) if host == "natedev" else (host,)
     sources = [str(root / name) for name in push_folders if (root / name).is_dir()]
     if sources and failed(
-        "push", run(["rsync", "-rt", "-e", shell, *sources, f"{peer}:{REMOTE_ROOT}"], RSYNC_TIMEOUT_S)
+        f"push to {peer.host}",
+        run(["rsync", "-rt", "--compress", "-e", shell, *exclusions, *sources, f"{peer.host}:{REMOTE_ROOT}"], rsync_timeout),
     ):
-        write_status(peer, False)
+        write_status(peer.host, False, peer.target)
         return 1
-    # Pull only the allow-listed host subtrees, minus this host. Admission and
-    # pending state stay local at every depth; ci/ is pushed by natedev only.
+    # Host-owned append files keep their paths across peers. Never replace local files.
+    owned_hosts = record.synchronized_hosts() if peer.legacy_override else record.target_hosts(peer.target)
     pull = [
-        "rsync",
-        "-rt",
-        "-e",
-        shell,
-        "--exclude=admission/",
-        "--exclude=pending-steps/",
-        "--exclude=pending-launches/",
-        *(f"--include=/{name}/***" for name in record.SYNC_HOSTS if name != host),
-        "--exclude=*",
-        f"{peer}:{REMOTE_ROOT}",
-        f"{root}/",
+        "rsync", "-rt", "--compress", "-e", shell, *exclusions,
+        *(f"--include=/{name}/***" for name in owned_hosts if name != host),
+        "--exclude=*", f"{peer.host}:{REMOTE_ROOT}", f"{root}/",
     ]
-    if failed("pull", run(pull, RSYNC_TIMEOUT_S)):
-        write_status(peer, False)
+    if failed(f"pull from {peer.host}", run(pull, rsync_timeout)):
+        write_status(peer.host, False, peer.target)
         return 1
-    write_status(peer, True)
-    print(f"buildlog sync: exchanged with {peer}")
+    write_status(peer.host, True, peer.target)
+    print(f"buildlog sync: exchanged with {peer.host}")
     return 0

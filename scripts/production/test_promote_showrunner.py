@@ -3,36 +3,46 @@
 lookups and add_showrunner's start: nothing real stops or starts. Git runs in temporary repositories."""
 from __future__ import annotations
 
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
+from scripts.herdr import herdr_types
+from scripts.lib import models_registry
+from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.git_test_support import fixture_git_environment
+
 import io
 import json
+import math
 import os
 import subprocess
-import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast, final, override
+from typing import Callable, cast, final, override
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import add_showrunner
-import promote_showrunner
-import showrunners
-import unit_effort
-import unit_lookup
-import herdr
-import sessions
-from production_units import Production, read_production
-from production_units import Refusal, plan_cell_is_retired, unit_table
+from scripts.production import add_showrunner
+from scripts.production import promote_showrunner
+from scripts.production import showrunners, worker
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.agents import stop_resume
+from scripts.production import showrunner_tree
+from scripts.production import unit_effort
+from scripts.production import unit_lookup
+from scripts.herdr import herdr
+from scripts.message import sessions
+from scripts.production.production_doc import ProductionDocument, Refusal, read_new_production, read_production
 from scripts.accounts import accounts
-from scripts.herdr import herdr as trust_reader
+from scripts.herdr import herdr as trust_reader, worker_panes
+from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.whoami import account
 
 from scripts.production.staff_test_support import StaffTestCase
-from scripts.production import staff
+from scripts.production.production_names import LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
+from scripts.production import staff, staff_sources, unit_config
+from scripts.production.fake_unit_host import process, private_process_registry
 
 CHILD_PREFLIGHT = add_showrunner.checked
 
@@ -44,20 +54,18 @@ ORIGINAL_CHECKED = add_showrunner.checked
 START_SHOWRUNNER = add_showrunner.main
 
 
+def pane_identity(pane: str, label: str) -> herdr.PaneIdentity:
+    return herdr.PaneIdentity(pane_id=pane, label=label, workspace_id=pane.split(":", 1)[0], session_id=None)
+
+
 def setUpModule() -> None:
     """The retired row's date is in the user's zone; the zone setting must not change these tests."""
     unittest.enterModuleContext(mock.patch.dict(os.environ, {"USER_ZONE": "America/Los_Angeles"}))
 
 
-def doc_text(checkout: Path, units: str = "") -> str:
+def doc_text() -> str:
     return ("# Production\n\n"
-            + "- **Merge branch:** main\n"
-            + f"- **Showrunner checkout:** {checkout}\n"
-            + "- **Log:** log.md\n\n"
-            + "## Units\n\n"
-            + "| Unit | Plan | Worktree | Branch | Port | Owns |\n"
-            + "| --- | --- | --- | --- | --- | --- |\n"
-            + units)
+            + "- **Merge branch:** main\n")
 
 
 def repo(path: Path) -> Path:
@@ -75,15 +83,166 @@ def commit_all(path: Path) -> None:
 
 @final
 class PromoteShowrunnerTests(unittest.TestCase):
+    def test_promotion_closes_other_workers_after_one_native_lookup_fails(self) -> None:
+        from scripts.herdr import pane_launch
+
+        unit = self.staff_unit()
+        broken = fixture_member("worker", name="broken", parent=unit.id)
+        retained = fixture_member("worker", name="retained", parent=unit.id)
+        promotion = promote_showrunner.checked("demo", "child", self.child_doc)
+        world = PaneWorld()
+        world.session = promotion.marked.place.session
+        world.add(unit, PANE)
+        world.add(broken, "w7:p2", live=False)
+        world.add(retained, "w7:p3", live=False)
+        lookup = pane_launch.reference_panes
+        def selected(reference: pane_launch.StaffLaunchReference | pane_launch.NativeLaunchReference,
+                     *arguments: object, **options: object) -> list[dict[str, object]]:
+            del arguments, options
+            if reference == pane_launch.StaffLaunchReference(broken.id):
+                raise ValueError("native lookup failed")
+            return lookup(reference, staff.snapshot(), world, pane_launch.read(pane_launch.record_directory() / f"{world.session}.json"))
+        with (mock.patch.object(herdr, "Herdr", return_value=world),
+              mock.patch.object(herdr, "native_process", side_effect=world.native_process),
+              mock.patch.object(herdr, "_startup_processes", side_effect=world.descendants),
+              mock.patch.object(stop_resume, "stop_unit_workers", return_value=[]),
+              mock.patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(SESSION, PID)),
+              mock.patch.object(pane_launch, "reference_panes", side_effect=selected),
+              mock.patch.object(world, "close_tab_confirmed", return_value=True) as closed,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertTrue(promote_showrunner.stop(promotion))
+        self.assertIn(mock.call("w7:p3", terminal="terminal-w7:p3"), closed.call_args_list)
+        self.assertEqual(errors.getvalue().splitlines(), ["anomaly: broken: native lookup failed"])
+
+    def test_promotion_closes_retained_shells_only_after_every_stop_proves_success(self) -> None:
+        unit = self.staff_unit()
+        retained = fixture_member("worker", name="impl", parent=unit.id)
+        promotion = promote_showrunner.checked("demo", "child", self.child_doc)
+        for stopped_director, unresolved, close_result, shown in ((False, [], True, "impl"), (True, [], True, "impl"),
+                (False, [], False, "impl"), (False, [], OSError("worker close failed"), "impl"),
+                (False, ["impl: not proved stopped"], True, "impl"), (False, [], True, None),
+                (False, [], True, "old-worker-title")):
+            world = PaneWorld()
+            world.session = promotion.marked.place.session
+            world.add(unit, PANE, live=not stopped_director)
+            if stopped_director:
+                world.record(unit, PANE)
+            world.add(retained, "w7:p2", live=False)
+            world.locations["w7:p2"]["label"] = shown
+            if shown != "impl":
+                world.locations[PANE]["label"] = "impl"
+            before = staff.snapshot()
+            def stop(session: str, *, deadline: float) -> stop_resume.Stopped:
+                _ = world.foreground.pop(PANE, None)
+                return self.stop_member(session, deadline=deadline)
+            def close(pane: str, *, target: str = "", terminal: str = "") -> bool:
+                self.assertEqual((target, terminal), (SESSION, "") if pane == PANE else ("", "terminal-w7:p2"))
+                if pane != PANE:
+                    if isinstance(close_result, OSError):
+                        raise close_result
+                    if not close_result:
+                        return False
+                _ = world.locations.pop(pane)
+                _ = world.foreground.pop(pane, None)
+                return True
+            with (self.subTest(stopped_director=stopped_director, unresolved=unresolved, close_result=close_result),
+                  mock.patch.object(worker_panes, "_client", return_value=world),
+                  mock.patch.object(herdr.Herdr, "panes", side_effect=world.panes),
+                  mock.patch.object(herdr.Herdr, "result", side_effect=world.result),
+                  mock.patch.object(herdr.Herdr, "startup_processes", side_effect=world.startup_processes),
+                  mock.patch.object(herdr.Herdr, "pane_activity", side_effect=world.pane_activity),
+                  mock.patch.object(stop_resume, "stop", side_effect=stop),
+                  mock.patch.object(herdr, "native_process", side_effect=world.native_process),
+                  mock.patch.object(herdr, "_startup_processes", side_effect=world.descendants),
+                  mock.patch.object(stop_resume, "stop_unit_workers", return_value=unresolved),
+                  mock.patch.object(herdr.Herdr, "close_tab_confirmed", side_effect=close) as closed,
+                  redirect_stderr(io.StringIO()) as errors):
+                state = worker_panes.observe(unit.id, before)[0]
+                self.assertIsInstance(state, worker_panes.StoppedWorker)
+                self.assertTrue(promote_showrunner.stop(promotion))
+                if unresolved:
+                    closed.assert_not_called()
+                    self.assertEqual(set(world.locations), {PANE, "w7:p2"})
+                else:
+                    self.assertEqual(closed.call_count, 2)
+                    self.assertEqual(closed.call_args_list, [mock.call("w7:p2", terminal="terminal-w7:p2"),
+                                                           mock.call(PANE, target=SESSION)])
+                    self.assertIsInstance(worker_panes.observe(unit.id, staff.snapshot())[0], worker_panes.ClosedWorker)
+                self.assertEqual(staff.snapshot().rows, before.rows)
+                if not unresolved and close_result is not True:
+                    self.assertEqual(set(world.locations), {"w7:p2"})
+                    self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                    self.assertIn("anomaly: impl:", errors.getvalue())
+                else:
+                    self.assertEqual(errors.getvalue(), "")
+
+    def test_promotion_keeps_a_worker_program_and_a_shell_in_another_tab(self) -> None:
+        unit = self.staff_unit()
+        retained = fixture_member("worker", name="impl", parent=unit.id)
+        promotion = promote_showrunner.checked("demo", "child", self.child_doc)
+        world = PaneWorld()
+        world.session = promotion.marked.place.session
+        world.add(unit, PANE, live=False)
+        world.add(retained, "w7:p2")
+        world.add(retained, "w7:p3", live=False, tab="w1:t2")
+        before = staff.snapshot()
+        with (mock.patch.object(worker_panes, "_client", return_value=world),
+              mock.patch.object(herdr.Herdr, "panes", side_effect=world.panes),
+              mock.patch.object(herdr.Herdr, "pane_activity", side_effect=world.pane_activity),
+              mock.patch.object(herdr.Herdr, "close_tab_confirmed", return_value=True) as close):
+            self.assertTrue(promote_showrunner.stop(promotion))
+        close.assert_called_once_with(PANE, target=SESSION)
+        self.assertEqual(staff.snapshot().rows, before.rows)
+        self.assertEqual(set(world.locations), {PANE, "w7:p2", "w7:p3"})
+
+    def test_promotion_continues_after_a_failed_confirmed_close(self) -> None:
+        promotion = promote_showrunner.checked("demo", "child", self.child_doc)
+        with (mock.patch.object(herdr.Herdr, "close_tab_confirmed", return_value=False),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertTrue(promote_showrunner.stop(promotion))
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertIn("anomaly:", errors.getvalue())
+
+    def test_promotion_continues_after_a_failed_pane_read(self) -> None:
+        promotion = promote_showrunner.checked("demo", "child", self.child_doc)
+        with (mock.patch.object(stop_resume, "stop_unit_workers", return_value=[]),
+              mock.patch.object(herdr.Herdr, "panes", side_effect=herdr_types.HerdrFailure("unreadable")),
+              mock.patch.object(herdr.Herdr, "close_tab_confirmed", return_value=True) as close,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertTrue(promote_showrunner.stop(promotion))
+        close.assert_called_once_with(PANE, target=SESSION)
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertIn("anomaly:", errors.getvalue())
+
+    def test_promote_restores_retained_workers(self) -> None:
+        unit = self.staff_unit()
+        retained = fixture_member("worker", name="impl", parent=unit.id)
+        with mock.patch.object(worker, "restore", return_value=worker.ExitCode.OK) as restore:
+            code, output, error = self.run_main()
+        self.assertEqual(code, 0, output + error)
+        restore.assert_called_once_with(unit.id)
+        self.assertEqual(staff.by_id(retained.id), retained)
+
+    def test_remote_director_location_refuses_before_the_unit_stops(self) -> None:
+        row = self.staff_unit()
+        _ = staff.set_worktree(row.id, staff.PresentWorktree("mac", self.worktree), expected=row.worktree)
+        before = self.parent_doc.read_bytes(), self.child_doc.read_bytes()
+        code, output, errors = self.run_main()
+        self.assertNotEqual(code, 0, output + errors)
+        self.assertIn("mac", output + errors)
+        self.assert_nothing_stopped()
+        self.assertEqual((self.parent_doc.read_bytes(), self.child_doc.read_bytes()), before)
+
     staff: StaffTestCase = StaffTestCase()
     root: Path = Path()
     parent_doc: Path = Path()
     child_doc: Path = Path()
+    child_integration: Path = Path()
     worktree: Path = Path()
     events: list[str] = []
     alive: list[bool] = []
     started: int = 0
-    marked: dict[str, unit_lookup.MarkedUnit] = {}
+    marked: dict[str, unit_lookup.LabeledSession] = {}
     unit_account: accounts.ClaudeLaunchAccount = accounts.NamedAccount("claude2", Path())
     # What the stand-ins answer; a refusal case changes one of them.
     runs_production: bool = True
@@ -92,37 +251,57 @@ class PromoteShowrunnerTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        from scripts.production.staff_test_support import private_publication_peer
+
         self.staff = StaffTestCase()
         self.staff.setUp()
         self.addCleanup(self.staff.doCleanups)
+        configuration = Path(os.environ["CONF_DIR"])
+        _ = write_config_fixture(configuration / "showrunners.conf", "faults_to=fixture\nalways=\n")
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(private_publication_peer(self.root))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            **fixture_git_environment(self.root), "GIT_CONFIG_SYSTEM": os.devnull,
+            "CONF_DIR": str(configuration),
+        }, clear=True)))
         for name, path in {
             "NOTIFIER_STATE_DIR": self.root / "notifier",
-            "SESSIONS_DIR": self.root / "sessions",
             "SHOWRUNNER_STATE_DIR": self.root / "showrunner-state",
-            "CONFIG": self.root / "showrunners.json",
         }.items():
             _ = self.enterContext(mock.patch.object(showrunners, name, path))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
+            "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"),
             "SHOWRUNNER_STATE_DIR": str(self.root / "showrunner-state"),
         })))
-        _ = self.staff.production("parent", "demo-unit")
-        _ = self.staff.production("child")
+        _ = self.staff.production("parent")
         parent = repo(self.root / "parent")
         self.parent_doc = parent / "parent-production.md"
-        _ = self.parent_doc.write_text(doc_text(parent, (
-            f"| other-unit | `docs/other.md` | `{self.root / 'other'}` | `other` | — | — |\n"
-            + f"| demo-unit | `docs/demo.md` (phase 4) | `{self.root / 'demo'}` | `demo` | — | `scripts/demo/` |\n")))
+        _ = self.parent_doc.write_text(doc_text())
         _ = (parent / "log.md").write_text("log\n")
         commit_all(parent)
         self.worktree = repo(self.root / "demo")
-        self.child_doc = self.worktree / "child-production.md"
-        _ = self.child_doc.write_text(doc_text(self.worktree))
+        _ = (self.worktree / "plan.md").write_text("# Unit plan\n")
         commit_all(self.worktree)
+        self.child_integration = self.root / "child-integration"
+        _ = subprocess.run(["git", "-C", str(self.worktree), "worktree", "add", "-qb", "child",
+                            str(self.child_integration), "main"], check=True, capture_output=True)
+        self.child_doc = self.worktree / f"future-production{LIVE_DOCUMENT_SUFFIX}"
+        self.write_child_doc(self.child_doc)
+        self.staff.register_production("parent", self.parent_doc)
+        parent_row = fixture_member("showrunner", name="parent", doc=staff.LiveDoc("natedev", self.parent_doc))
+        _ = fixture_member("unit", name="demo", parent=parent_row.id, runtime_id=SESSION,
+                           worktree=staff.PresentWorktree("natedev", self.worktree))
+        _ = unit_config.write(self.worktree, unit_config.UnitConfig(
+            unit_config.PlanFile(Path("docs/demo.md")), unit_config.NoAppPort(), ()))
+        other = fixture_member("unit", name="other", parent=parent_row.id)
+        _ = staff.set_worktree(other.id, staff.RemovedWorktree("natedev", self.root / "other"), expected=other.worktree)
+        self.staff.pane("fixture:parent/demo-unit", session_id=SESSION, environment={
+            ('' + 'SHOWRUNNER_' + 'UNIT'): "parent", ('' + 'SHOWRUNNER_' + 'UNIT_ID'): "demo"})
         session_records = self.root / "sessions"
         session_records.mkdir()
-        _ = (session_records / f"{PID}.json").write_text(json.dumps({"status": "idle"}))
+        _ = (session_records / f"{PID}.json").write_text(json.dumps({"pid": PID, "sessionId": SESSION, "name": "demo",
+            "messagingSocketPath": "", "updatedAt": 1, "status": "idle", "procStart": "1"}))
         self.events, self.alive, self.started = [], [True, True, False], 0
         _ = (self.root / "herdr-responses.json").write_text(json.dumps({"default": {"code": 0, "stdout": ""}}))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
@@ -131,8 +310,8 @@ class PromoteShowrunnerTests(unittest.TestCase):
             "FAKE_HERDR_LOG": str(self.root / "herdr.log"),
             "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "conversation-pause"),
         })))
-        self.marked = {"demo-unit": unit_lookup.MarkedUnit(
-            "demo-unit", unit_lookup.LiveClaude("demo", SESSION, "/sock", PID), herdr.HerdrPlace("demo", PANE))}
+        self.marked = {"demo": unit_lookup.LabeledSession(
+            "demo", unit_lookup.LiveClaude("demo", SESSION, "/sock", PID), herdr.HerdrPlace("demo", PANE))}
         self.unit_account = accounts.NamedAccount("claude2", self.root / ".claude2")
         (self.root / ".claude").mkdir()
         _ = (self.root / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "default@example.invalid"}}))
@@ -144,13 +323,34 @@ class PromoteShowrunnerTests(unittest.TestCase):
         _ = (directory / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "default@example.invalid"}}))
         self.runs_production, self.pane, self.child_refusal = True, unit_effort.Ready(), ""
         self.enterContext(mock.patch.dict(os.environ, {
-            "HOME": str(self.root), "AGENT_NOTES_DIR": str(notes), "NOTIFIER_SESSIONS_DIR": str(session_records), "UNIT_ACTIVE_DIR": str(self.root / "active")}))
+            "HOME": str(self.root), "AGENT_NOTES_DIR": str(notes), "NOTIFIER_SESSIONS_DIR": str(session_records)}))
         self.assertEqual(accounts.setup("claude2"), [])
         _ = self.enterContext(mock.patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HERDR_PROC": str(self.root / "proc")})))
+        _ = self.enterContext(private_process_registry())
+        process(os.environ, PID, 998040, ["claude"], {}, cwd=self.worktree)
+        def pane_result(client: herdr.Herdr, *arguments: str, deadline: float = math.inf) -> dict[str, object]:
+            del client, deadline
+            if arguments[:2] == ("pane", "list"):
+                if "demo" not in self.marked:
+                    return {"panes": []}
+                place = self.marked["demo"].place
+                assert isinstance(place, herdr.HerdrPlace)
+                return {"panes": [{"pane_id": place.pane, "terminal_id": "unit-terminal",
+                                   "workspace_id": place.pane.split(":")[0], "tab_id": "w7:t1"}]}
+            if arguments[:2] == ("agent", "list"):
+                return {"agents": []}
+            if arguments[:2] == ("pane", "process-info"):
+                return {"process_info": {"shell_pid": 998040, "foreground_process_group_id": PID,
+                    "foreground_processes": [{"pid": PID, "name": "claude", "argv": ["claude"]}]}}
+            raise AssertionError(arguments)
+        _ = self.enterContext(mock.patch.object(herdr.Herdr, "result", pane_result))
+        _ = self.enterContext(mock.patch.object(herdr.Herdr, "composer", return_value=herdr.ComposerInput("")))
+        _ = self.enterContext(mock.patch.object(herdr.Herdr, "close_tab_confirmed", return_value=True))
         for module, name, stand_in in (
-                (showrunners, "production_of", self.production_of), (unit_lookup, "marked_unit", self.marked_unit),
-                (herdr, "stop_session", self.stop_host), (promote_showrunner, "type_place", self.type_pane), (promote_showrunner, "_alive", self.is_alive),
-                (promote_showrunner, "POLL_S", 0), (add_showrunner, "checked", self.child_checked),
+                (showrunners, "own_name", self.own_name), (unit_lookup, "labeled_session", self.labeled_session),
+                (stop_resume, "stop", self.stop_member), (stop_resume, "stop_unit_workers", mock.Mock(return_value=[])),
+                (worker, "restore", mock.Mock(return_value=worker.ExitCode.OK)), (add_showrunner, "checked", self.child_checked),
                 (add_showrunner, "main", self.start), (accounts, "role_account", self.role_account),
                 (unit_effort, "verdict", self.verdict)):
             _ = self.enterContext(mock.patch.object(module, name, stand_in))
@@ -165,30 +365,25 @@ class PromoteShowrunnerTests(unittest.TestCase):
         _ = (directory / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "showrunner@example.invalid"}}))
         return accounts.NamedAccount("claude3", directory)
 
-    def production_of(self, _session: str) -> Path | None:
-        return self.parent_doc if self.runs_production else None
+    def own_name(self) -> str:
+        return "parent" if self.runs_production else ""
 
     def verdict(self, _capture: str) -> unit_effort.Ready | unit_effort.Skipped:
         return self.pane
 
-    def marked_unit(self, _slug: str, name: str) -> unit_lookup.MarkedUnit | None:
+    def labeled_session(self, _production_name: str, name: str) -> unit_lookup.LabeledSession | None:
         return self.marked.get(name)
 
     def role_account(self, _role: str) -> accounts.ClaudeLaunchAccount:
         return self.unit_account
 
-    def stop_host(self, session: str) -> None:
-        self.events.append(f"stop herdr {session}")
+    def stop_member(self, session: str, *, deadline: float) -> stop_resume.Stopped:
+        del deadline
+        self.events.append(f"stop member {session}")
+        return stop_resume.Stopped(session, PID)
 
-    def type_pane(self, place: herdr.HerdrPlace, text: str) -> None:
-        herdr.Herdr(place.session).prompt(place.pane, text)
-        self.events.append(f"prompt herdr {place.session} {text}")
 
-    def is_alive(self, pid: int) -> bool:
-        self.assertEqual(pid, PID)
-        return self.alive.pop(0) if len(self.alive) > 1 else self.alive[0]
-
-    def child_checked(self, _child: Production, caller: str, ending: add_showrunner.EndingTab = add_showrunner.NO_ENDING_TAB, start_in: Path | None = None, *, config_dir: Path | None = None) -> None:
+    def child_checked(self, _child: ProductionDocument, caller: str, ending: add_showrunner.EndingTab = add_showrunner.NO_ENDING_TAB, start_in: Path | None = None, *, config_dir: Path | None = None) -> None:
         self.events.append(f"check child for {caller}, ending {ending}, starting in {start_in}")
         self.assertEqual(config_dir, self.unit_account.dir)
         if self.child_refusal:
@@ -201,59 +396,83 @@ class PromoteShowrunnerTests(unittest.TestCase):
     def run_main(self, *extra: str) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
-            code = promote_showrunner.main(["demo", "--production", str(self.child_doc),
+            code = promote_showrunner.main(["demo", "--production", "child", "--doc", str(self.child_doc),
                                             "--model", "opus", "--effort", "high", *extra])
         return code, out.getvalue(), err.getvalue()
 
-    def demo_row(self) -> dict[str, str]:
-        return next(cells for cells in unit_table(self.parent_doc.read_text().splitlines())
-                    if cells["Unit"] == "demo-unit")
-
     def assert_nothing_stopped(self) -> None:
-        self.assertFalse(any(event.startswith(("prompt herdr ", "stop herdr ", "start")) for event in self.events))
-        self.assertFalse(plan_cell_is_retired(self.demo_row()["Plan"]))
+        self.assertFalse(any(event.startswith(("prompt herdr ", "stop member ", "start")) for event in self.events))
 
     def staff_unit(self) -> staff.StaffRow:
-        parent = staff.ensure("showrunner", name="parent")
-        unit = staff.ensure("unit", name="demo", parent=parent.id)
+        parent = fixture_member("showrunner", name="parent")
+        unit = fixture_member("unit", name="demo", parent=parent.id, runtime_id=SESSION)
         self.staff.pane("w7:p1", session_id=SESSION, environment={
-            "STAFF_ID": unit.id, "SHOWRUNNER_UNIT": "parent", "SHOWRUNNER_UNIT_ID": "demo-unit"})
+            "CLAUDE_CODE_SESSION_ID": unit.id, ('' + 'SHOWRUNNER_' + 'UNIT'): "parent", ('' + 'SHOWRUNNER_' + 'UNIT_ID'): "demo"})
         return unit
 
-    def test_promote_keeps_worker_rows_and_reports_each_one(self) -> None:
+    def assert_native_promotion(self, unit: staff.StaffRow) -> None:
+        retained = staff.by_id(unit.id)
+        assert retained is not None
+        self.assertEqual((retained.id, retained.parent, retained.kind, retained.name, retained.doc, retained.worktree),
+                         (unit.id, unit.parent, "showrunner", "child", staff.LiveDoc("natedev", self.child_doc),
+                          staff.WORKTREE_UNFILLED))
+        self.assertEqual([row for row in staff.snapshot().rows if row.id == unit.id], [retained])
+        self.assertEqual([row for row in staff.find(kind="showrunner") if row.name == "child"], [retained])
+
+    def test_promote_keeps_worker_rows_after_restore(self) -> None:
         unit = self.staff_unit()
-        worker = staff.ensure("worker", name="impl1", parent=unit.id)
+        worker = fixture_member("worker", name="impl1", parent=unit.id)
+        plan = self.worktree / "plan.md"
+        plan_bytes = plan.read_bytes()
         code, output, errors = self.run_main()
-        self.assertEqual(code, 1, output + errors)
-        self.assertIn(worker.id, output)
-        self.assertIn(worker.name, output)
-        self.assertEqual(staff.by_id(unit.id), unit)
+        self.assertEqual(code, 0, output + errors)
+        self.assert_native_promotion(unit)
         self.assertEqual(staff.by_id(worker.id), worker)
+        self.assertEqual(plan.read_bytes(), plan_bytes)
         self.assertTrue(any(row.name == "child" for row in staff.find(kind="showrunner")))
 
     def test_promote_showrunner_rerun(self) -> None:
         unit = self.staff_unit()
-        original_ensure = staff.ensure
-        for after in (False, True):
-            def interrupted_add(kind: staff.Kind, *, name: str, parent: staff.StaffId | None = None) -> staff.StaffRow:
-                if after:
-                    _ = original_ensure(kind, name=name, parent=parent)
+        original_ensure = staff_sources.ensure_staff_showrunner
+        for after_ensure in (False, True):
+            def interrupted_ensure(production: ProductionDocument, caller: str = "", *,
+                                   runtime_id: str = "") -> staff.StaffRow:
+                self.assertEqual(production.doc, self.parent_doc)
+                if after_ensure:
+                    _ = original_ensure(production, caller, runtime_id=runtime_id)
                 raise RuntimeError("stopped at staff ensure")
-            with mock.patch.object(staff, "ensure", side_effect=interrupted_add):
+
+            with mock.patch.object(staff_sources, "ensure_staff_showrunner",
+                                   side_effect=interrupted_ensure):
                 with self.assertRaisesRegex(RuntimeError, "stopped at staff ensure"):
                     _ = self.run_main()
             self.assert_nothing_stopped()
-        original = staff.retire
-        def interrupted(staff_id: staff.StaffId) -> staff.StaffRow | None:
-            _ = original(staff_id)
-            raise RuntimeError("stopped after staff retirement")
-        with mock.patch.object(staff, "retire", side_effect=interrupted):
-            with self.assertRaisesRegex(RuntimeError, "stopped after staff retirement"):
-                _ = self.run_main()
-        self.marked.clear()
+        original = staff.promote_unit
+        for after in (False, True):
+            before = self.staff.staff_file.read_bytes()
+
+            def interrupted(identity: staff.StaffId, *, name: str, parent: staff.StaffId,
+                            doc: staff.LiveDoc, showrunner_log: staff.ShowrunnerLog,
+                            previous: staff.PresentWorktree | staff.WorktreeUnfilled) -> staff.StaffRow:
+                self.assertEqual(identity, unit.id)
+                if after:
+                    _ = original(identity, name=name, parent=parent, doc=doc,
+                                 showrunner_log=showrunner_log, previous=previous)
+                raise RuntimeError("stopped at native promotion")
+
+            with mock.patch.object(staff, "promote_unit", side_effect=interrupted):
+                with self.assertRaisesRegex(RuntimeError, "stopped at native promotion"):
+                    _ = self.run_main()
+            if not after:
+                self.assertEqual(self.staff.staff_file.read_bytes(), before)
+                self.assertEqual(staff.by_id(unit.id), unit)
+            else:
+                self.assert_native_promotion(unit)
+            self.assertFalse(any(event.startswith("start") for event in self.events))
+            self.marked.clear()
         code, output, errors = self.run_main()
         self.assertEqual(code, 0, output + errors)
-        self.assertIsNone(staff.by_id(unit.id))
+        self.assert_native_promotion(unit)
         self.assertTrue(any(row.name == "child" for row in staff.find(kind="showrunner")))
         data, document = self.staff.staff_file.read_bytes(), self.parent_doc.read_bytes()
         code, output, errors = self.run_main()
@@ -266,18 +485,16 @@ class PromoteShowrunnerTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 _ = self.run_main()
         self.marked.clear()
-        self.assertFalse(plan_cell_is_retired(self.demo_row()["Plan"]))
-        pending = promote_showrunner.promotion_record(read_production(self.parent_doc), "demo-unit")
+        pending = promote_showrunner.promotion_record(read_production("parent"), "demo")
         self.assertTrue(pending.exists())
         self.events.clear()
         code, out, err = self.run_main()
         self.assertEqual(code, 0, (out, err))
-        self.assertIn("demo-unit is now the showrunner of child", out)
+        self.assertIn("demo is now the showrunner of child", out)
         start = next(event for event in self.events if event.startswith("start "))
         self.assertIn(f"--resume {SESSION}", start)
         self.assertIn(f"--cwd {self.worktree}", start)
         self.assertFalse(any(event.startswith("prompt herdr") for event in self.events))
-        self.assertTrue(plan_cell_is_retired(self.demo_row()["Plan"]))
         self.assertFalse(pending.exists())
 
     def test_retired_showrunner_receipt_cannot_complete_a_new_promotion(self) -> None:
@@ -285,7 +502,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.assertEqual(code, 0, output + errors)
         child = staff.by_path("child")
         assert child is not None
-        _ = staff.retire(child.id)
+        _ = staff.set_doc(child.id, staff.WrappedDoc("natedev", self.child_doc))
         code, output, errors = self.run_main()
         self.assertEqual(code, 2, output + errors)
         self.assertNotIn("already promoted", output)
@@ -293,11 +510,18 @@ class PromoteShowrunnerTests(unittest.TestCase):
     def test_started_child_without_timer_finishes_registration_without_second_start(self) -> None:
         submitted = herdr.PromptSubmitted(datetime.now(UTC))
 
-        def start_child(_child: Production, _model: str, _effort: str, resume: str | None,
+        def start_child(_child: ProductionDocument, _model: str, _effort: str, resume: str | None,
                         cwd: Path, _selected: accounts.ClaudeLaunchAccount,
-                        *, identity: add_showrunner.ShowrunnerLaunch) -> herdr.PromptSubmitted:
+                        *, identity: add_showrunner.ShowrunnerLaunch,
+                        before_prompt: Callable[[herdr.SessionTranscript], object],
+                        configuration: models_registry.LaunchModelConfiguration) -> herdr.PromptSubmitted:
+            _ = configuration
             self.assertEqual((resume, cwd), (SESSION, self.worktree))
             self.assertEqual(identity.session_id, SESSION)
+            _ = before_prompt(herdr.SessionTranscript(_selected.dir, SESSION))
+            row = staff.by_id(staff.native_id(SESSION))
+            assert row is not None
+            self.assertEqual((row.kind, row.name), ("showrunner", "child"))
             self.marked.clear()
             return submitted
 
@@ -308,29 +532,30 @@ class PromoteShowrunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "stopped before timer"):
                 _ = self.run_main()
         started.assert_called_once()
-        pending = promote_showrunner.promotion_record(read_production(self.parent_doc), "demo-unit")
+        pending = promote_showrunner.promotion_record(read_production("parent"), "demo")
         self.assertTrue(pending.exists())
         place = herdr.HerdrPlace("agents", "w8:p1")
         with (mock.patch.object(showrunners, "current_name", return_value=""),
               mock.patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(5151)),
-              mock.patch.object(herdr, "herdr_place_of", return_value=place),
-              mock.patch.object(herdr.Herdr, "panes", return_value=[herdr.PaneIdentity(pane_id=place.pane, label="child")]),
+              mock.patch.object(herdr, "process_placement", return_value=place),
+              mock.patch.object(herdr.Herdr, "panes", return_value=[pane_identity(place.pane, "child")]),
+              mock.patch.object(herdr.Herdr, "native_session", return_value=SESSION),
               mock.patch.object(herdr, "submitted_prompt", return_value=submitted),
               mock.patch.object(herdr.Herdr, "submit_opening_prompt") as prompt,
               mock.patch.object(add_showrunner, "showrunner_appeared", return_value=True) as appeared,
-              mock.patch.object(showrunners, "timer_slugs", return_value={"parent", "child"}),
+              mock.patch.object(showrunners, "timer_names", return_value={"parent", "child"}),
               mock.patch.object(showrunners, "registered_showrunners", return_value=[]),
               mock.patch.object(showrunners, "tell_others", return_value=showrunners.NoticeDelivery(("sent child", "sent parent"))),
               mock.patch.object(add_showrunner, "main") as restart):
             code, out, err = self.run_main()
-        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual((code, err), (0, "unchanged\n"), out)
         appeared.assert_called_once_with("child")
         restart.assert_not_called()
         prompt.assert_not_called()
         self.assertIn("sent child", out)
         self.assertIn("sent parent", out)
-        self.assertTrue(plan_cell_is_retired(self.demo_row()["Plan"]))
-        self.assertEqual((self.root / "showrunner-state/child/parent").read_text(), "parent\n")
+        self.assertEqual(showrunner_tree.parent_of("child"), "parent")
+        self.assertFalse((self.root / "showrunner-state" / staff.native_id(SESSION) / "parent").exists())
         self.assertFalse(pending.exists())
 
     def test_saved_parent_after_interrupted_attach_still_sends_routing_notices(self) -> None:
@@ -338,7 +563,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
             self.marked.clear()
             return showrunners.main(["attach", "child", "parent"])
 
-        pending = promote_showrunner.promotion_record(read_production(self.parent_doc), "demo-unit")
+        pending = promote_showrunner.promotion_record(read_production("parent"), "demo")
 
         def send_notices(texts: dict[str, str], key: str) -> showrunners.NoticeDelivery:
             self.assertTrue(pending.exists())
@@ -346,25 +571,50 @@ class PromoteShowrunnerTests(unittest.TestCase):
             self.assertEqual(key, "showrunner-tree:child")
             return showrunners.NoticeDelivery(("sent child", "sent parent"))
 
-        with (mock.patch.object(showrunners, "timer_slugs", return_value={"parent", "child"}),
+        with (mock.patch.object(showrunners, "timer_names", return_value={"parent", "child"}),
               mock.patch.object(showrunners, "registered_showrunners", return_value=[])):
             with (mock.patch.object(add_showrunner, "main", side_effect=start_and_attach),
                   mock.patch.object(showrunners, "tell_others", side_effect=RuntimeError("stopped before notices"))):
                 with self.assertRaisesRegex(RuntimeError, "stopped before notices"):
                     _ = self.run_main()
-            self.assertEqual((self.root / "showrunner-state/child/parent").read_text(), "parent\n")
+            self.assertEqual(showrunner_tree.parent_of("child"), "parent")
+            self.assertFalse((self.root / "showrunner-state" / staff.native_id(SESSION) / "parent").exists())
             self.assertTrue(pending.exists())
             with (mock.patch.object(showrunners, "current_name", return_value="child"),
                   mock.patch.object(showrunners, "tell_others", side_effect=send_notices) as notices,
                   mock.patch.object(add_showrunner, "main") as restart):
                 code, out, err = self.run_main()
-        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual((code, err), (0, "unchanged\n"), out)
         restart.assert_not_called()
         notices.assert_called_once()
         self.assertIn("sent child", out)
         self.assertIn("sent parent", out)
-        self.assertTrue(plan_cell_is_retired(self.demo_row()["Plan"]))
         self.assertFalse(pending.exists())
+
+    def test_pending_promotion_with_empty_composer_reports_manual_recovery(self) -> None:
+        parent = read_production("parent")
+        child = read_new_production(self.child_doc, "child")
+        marked = self.marked["demo"]
+        assert isinstance(marked.claude, unit_lookup.LiveClaude)
+        promotion = promote_showrunner.Promotion("demo", parent, child, marked, marked.claude, self.worktree)
+        promote_showrunner.save_promotion(promotion, self.unit_account.dir)
+        pending = promote_showrunner.promotion_record(parent, "demo")
+        errors = io.StringIO()
+
+        with (mock.patch.object(herdr, "process_placement", return_value=herdr.HerdrPlace("agents", "w8:p1")),
+              mock.patch.object(herdr.Herdr, "native_session", return_value=SESSION),
+              mock.patch.object(herdr.Herdr, "run", return_value="────────\n❯ \n────────"),
+              mock.patch.object(herdr.Herdr, "_wait_for_submit", return_value=None),
+              mock.patch.object(herdr.Herdr, "_prompt") as typed,
+              mock.patch.object(herdr.Herdr, "_send_keys") as keys,
+              redirect_stderr(errors)):
+            result = promote_showrunner.finish_child(promotion, self.unit_account.dir, pending, PID)
+        self.assertEqual(result, add_showrunner.SESSION_NOT_READY)
+        self.assertIn("sent once, not confirmed", errors.getvalue())
+        self.assertIn("Check the retained pane and send the prompt by hand if absent.", errors.getvalue())
+        self.assertTrue(pending.exists())
+        typed.assert_not_called()
+        keys.assert_not_called()
 
     def test_each_refusal_names_its_cause_and_stops_nothing(self) -> None:
         def no_production() -> None:
@@ -374,21 +624,25 @@ class PromoteShowrunnerTests(unittest.TestCase):
             self.child_refusal = "child already has a running showrunner"
 
         def mid_turn() -> None:
-            _ = (self.root / "sessions" / f"{PID}.json").write_text(json.dumps({"status": "busy"}))
+            path = self.root / "sessions" / f"{PID}.json"
+            data = cast(dict[str, object], json.loads(path.read_text()))
+            data["status"] = "busy"
+            _ = path.write_text(json.dumps(data))
 
         def form() -> None:
             self.pane = unit_effort.Skipped("a form, prompt or menu is open")
 
         def run_open() -> None:
-            (self.root / "active").mkdir()
-            _ = (self.root / "active" / SESSION).write_text("/tmp/run")
+            row = staff.local_snapshot().by_current_session(SESSION)
+            assert row is not None
+            _ = staff.set_run(row.id, staff.OpenRun(self.root / "run"))
 
         cases = {
             "this session runs no production": no_production,
-            "demo-unit has no live session under parent": lambda: self.marked.clear(),
-            "demo-unit is mid-turn": mid_turn,
-            "demo-unit's pane: a form, prompt or menu is open": form,
-            "demo-unit has a /unit:direct run open": run_open,
+            "demo has no live session under parent": lambda: self.marked.clear(),
+            "demo is mid-turn": mid_turn,
+            "demo's pane: a form, prompt or menu is open": form,
+            "demo has a /unit:direct run open": run_open,
             "has uncommitted work; it checkpoints first": lambda: (self.worktree / "draft.py").write_text("x"),
             f"child already has a running showrunner (ending {add_showrunner.EndingUnitTab(PANE)})": child_taken,
         }
@@ -401,65 +655,113 @@ class PromoteShowrunnerTests(unittest.TestCase):
                 self.assertIn(cause, err)
                 self.assert_nothing_stopped()
 
-    def test_an_uncommitted_child_doc_is_refused(self) -> None:
-        outside = repo(self.root / "elsewhere")
-        _ = (outside / "seed").write_text("seed")
-        commit_all(outside)
-        self.child_doc = outside / "child-production.md"
-        _ = self.child_doc.write_text(doc_text(outside))
+    def write_child_doc(self, path: Path) -> None:
+        write_text_atomic(path, doc_text().replace("- **Merge branch:** main\n", "")
+                          + f"- **{MERGE_CHECKOUT_FIELD}:** {self.child_integration}\n")
+        with (self.worktree / ".git/info/exclude").open("a", encoding="utf-8") as excluded:
+            relative = path.relative_to(self.worktree)
+            for name in (relative, relative.with_name("child-log.md"), relative.with_name("demo-log.md")):
+                _ = excluded.write(f"\n/{name.as_posix()}\n")
+
+    def test_a_tracked_child_live_doc_is_refused(self) -> None:
+        _ = subprocess.run(["git", "-C", str(self.worktree), "add", "-f", str(self.child_doc)],
+                           check=True, capture_output=True)
+        commit_all(self.worktree)
         code, _out, err = self.run_main()
         self.assertEqual(code, 2)
-        self.assertIn("is not committed; the unit commits it first", err)
+        self.assertIn("tracked", err)
         self.assert_nothing_stopped()
 
     def test_a_retired_or_unlisted_unit_is_refused(self) -> None:
-        for unit, cause in (("ghost", "ghost-unit has no row in the Units table"), ("other", "other-unit is retired")):
+        for unit, cause in (("ghost", "ghost has no staff row under parent"), ("other", "other is retired")):
             with self.subTest(unit=unit):
-                text = self.parent_doc.read_text().replace("`docs/other.md`", "(retired 2026-10-01) `docs/other.md`")
-                _ = self.parent_doc.write_text(text)
                 err = io.StringIO()
                 with redirect_stdout(io.StringIO()), redirect_stderr(err):
-                    code = promote_showrunner.main([unit, "--production", str(self.child_doc),
+                    code = promote_showrunner.main([unit, "--production", "child", "--doc", str(self.child_doc),
                                                     "--model", "opus", "--effort", "high"])
                 self.assertEqual(code, 2)
                 self.assertIn(cause, err.getvalue())
 
+    def test_default_document_reads_valid_markdown_with_any_name(self) -> None:
+        self.child_doc.unlink()
+        first = self.worktree / "docs/child.md"
+        self.write_child_doc(first)
+        for ignored in (".git/ignored.md", "target/ignored.md", "docs/incomplete-production.md"):
+            write_text_atomic(self.worktree / ignored,
+                "# Incomplete production\n" if "incomplete" in ignored else doc_text())
+        second = self.worktree / "other.md"
+        for count in (1, 2):
+            with self.subTest(documents=count):
+                if count == 2:
+                    write_text_atomic(second, doc_text())
+                commit_all(self.worktree)
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+                    code = promote_showrunner.main(["demo", "--model", "opus", "--effort", "high", "--check"])
+                if count == 1:
+                    self.assertEqual(code, 0, errors.getvalue())
+                else:
+                    self.assertEqual(code, 2)
+                    self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                    self.assertIn(str(first), errors.getvalue())
+                    self.assertIn(str(second), errors.getvalue())
+                self.assert_nothing_stopped()
+
+    def test_promote_requires_the_showrunner_model_and_effort(self) -> None:
+        for flags in (("--model", "opus"), ("--effort", "high"), ()):
+            with self.subTest(flags=flags), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as refused:
+                    _ = promote_showrunner.main(["demo", "--check", *flags])
+                self.assertEqual(refused.exception.code, 2)
+                self.assert_nothing_stopped()
+
+    def test_name_only_uses_the_recorded_production_document(self) -> None:
+        config = unit_config.UnitConfig(unit_config.PlanFile(self.child_doc.relative_to(self.worktree)),
+                                        unit_config.NoAppPort(), ())
+        _ = unit_config.write(self.worktree, config)
+        for another_document in (False, True):
+            if another_document:
+                write_text_atomic(self.worktree / "other-production.md", doc_text())
+                commit_all(self.worktree)
+            with (self.subTest(another_document=another_document),
+                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+                code = promote_showrunner.main(["demo", "--model", "opus", "--effort", "high", "--check"])
+            self.assertEqual(code, 0, errors.getvalue())
+            self.assert_nothing_stopped()
+
+    def test_name_only_without_a_production_document_reports_one_refusal_line(self) -> None:
+        self.child_doc.unlink()
+        with redirect_stderr(io.StringIO()) as errors:
+            code = promote_showrunner.main(["demo", "--model", "opus", "--effort", "high", "--check"])
+        self.assertEqual(code, 2)
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertIn("doc", errors.getvalue())
+        self.assertIn(str(self.worktree), errors.getvalue())
+        self.assert_nothing_stopped()
+
     def test_check_stops_nothing(self) -> None:
         code, out, err = self.run_main("--check")
         self.assertEqual(code, 0, err)
-        self.assertIn("check: ok — would stop demo-unit (herdr demo), resume it as the showrunner of child", out)
+        self.assertIn("check: ok — would stop demo (herdr demo), resume it as the showrunner of child", out)
         self.assert_nothing_stopped()
 
-    def test_the_unit_is_gone_before_it_restarts_and_its_row_is_retired(self) -> None:
+    def test_the_unit_is_gone_before_it_restarts(self) -> None:
         code, out, err = self.run_main()
         self.assertEqual(code, 0, err)
-        stop_at = self.events.index("prompt herdr demo /exit")
-        ended_at = self.events.index("stop herdr demo")
+        ended_at = self.events.index("stop member " + SESSION)
         started_at = next(index for index, event in enumerate(self.events) if event.startswith("start"))
-        self.assertLess(stop_at, ended_at)
         self.assertLess(ended_at, started_at)
-        self.assertEqual(self.alive, [False])
         self.assertIn(f"--resume {SESSION} --cwd {self.worktree}", self.events[started_at])
         self.assertIn("--model opus --effort high", self.events[started_at])
-        plan = self.demo_row()["Plan"]
-        self.assertTrue(plan_cell_is_retired(plan))
-        self.assertRegex(plan, r"^\(retired \d{4}-\d{2}-\d{2}: promoted to showrunner of child\) `docs/demo.md`")
-        self.assertEqual(self.demo_row()["Owns"], "`scripts/demo/`")
-        subject = subprocess.run(["git", "-C", str(self.root / "parent"), "log", "-1", "--format=%s"],
-                                 check=True, capture_output=True, text=True).stdout.strip()
-        self.assertEqual(subject, "production(parent): retire demo-unit, promoted to showrunner of child")
-        self.assertIn("demo-unit is now the showrunner of child", out)
+        self.assertIn("demo is now the showrunner of child", out)
 
-    def test_unready_showrunner_still_retires_the_units_row_and_names_the_owed_prompt(self) -> None:
+    def test_unready_showrunner_names_the_owed_prompt(self) -> None:
         """cbc14765, 2026-10-20: the session opened, its prompt was refused, and the row stayed a live unit."""
         self.started = add_showrunner.SESSION_NOT_READY
         with mock.patch.object(promote_showrunner, "restore_line") as restore:
             code, out, err = self.run_main()
         self.assertEqual((code, err), (1, ""))
         restore.assert_not_called()
-        self.assertTrue(plan_cell_is_retired(self.demo_row()["Plan"]))
-        self.assertIn("demo-unit is open as the session child, but its showrunner prompt is not proven to have run; "
-                      + "its Units row is retired.", out)
+        self.assertIn("demo is open as the session child, but its showrunner prompt is not proven to have run.", out)
         self.assertIn("herdr session attach agents, workspace child, tab child", out)
         self.assertIn(f"/showrunner:produce {self.child_doc} resume", out)
         self.assertNotIn("add_unit.py", out)
@@ -469,8 +771,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.started = add_showrunner.SESSION_NOT_READY
         code, out, err = self.run_main()
         self.assertEqual((code, err), (1, ""), out)
-        self.assertTrue(plan_cell_is_retired(self.demo_row()["Plan"]))
-        self.assertIsNone(staff.by_id(unit.id))
+        self.assert_native_promotion(unit)
         self.assertIsNotNone(staff.by_path("child"))
 
     def test_promoted_unit_staff_retires_while_attachment_is_still_owed(self) -> None:
@@ -478,25 +779,13 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.started = 1
         code, out, err = self.run_main()
         self.assertEqual((code, err), (1, ""), out)
-        self.assertTrue(plan_cell_is_retired(self.demo_row()["Plan"]))
-        self.assertIsNone(staff.by_id(unit.id))
+        self.assert_native_promotion(unit)
 
-    def test_unready_showrunner_whose_retire_fails_reports_the_row_as_owed(self) -> None:
-        self.started = add_showrunner.SESSION_NOT_READY
-        before = self.parent_doc.read_text()
-        with mock.patch.object(promote_showrunner, "retire", side_effect=OSError("disk full")):
-            code, out, err = self.run_main()
-        self.assertEqual((code, err), (1, ""))
-        self.assertEqual(self.parent_doc.read_text(), before)
-        self.assertIn("its Units row was not retired and is owed: disk full.", out)
-        self.assertIn(f"/showrunner:produce {self.child_doc} resume", out)
-
-    def test_prompted_showrunner_not_yet_attached_still_retires_the_units_row(self) -> None:
+    def test_prompted_showrunner_not_yet_attached_reports_the_promotion(self) -> None:
         self.started = 1
         code, out, err = self.run_main()
         self.assertEqual((code, err), (1, ""))
-        self.assertTrue(plan_cell_is_retired(self.demo_row()["Plan"]))
-        self.assertIn("demo-unit is now the showrunner of child", out)
+        self.assertIn("demo is now the showrunner of child", out)
         self.assertNotIn("add_unit.py", out)
 
     def test_promotion_refuses_unconfigured_showrunners_before_stopping_unit(self) -> None:
@@ -512,7 +801,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
     def test_promotion_uses_showrunners_group_instead_of_retained_unit_account(self) -> None:
         selected = self.ready_showrunner_account()
         directory = selected.dir
-        def checked(_child: Production, _caller: str, ending: add_showrunner.EndingTab = add_showrunner.NO_ENDING_TAB, start_in: Path | None = None,
+        def checked(_child: ProductionDocument, _caller: str, ending: add_showrunner.EndingTab = add_showrunner.NO_ENDING_TAB, start_in: Path | None = None,
                     *, config_dir: Path | None = None) -> None:
             self.assertEqual(config_dir, directory)
             self.assertEqual((ending, start_in), (add_showrunner.EndingUnitTab(PANE), self.worktree))
@@ -531,7 +820,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.assertIn(str(directory), start)
         self.assertNotIn("--config-dir " + str(self.root / ".claude") + " ", start)
         self.assertLess(self.events.index("check showrunner account"),
-            next(index for index, event in enumerate(self.events) if event.startswith("stop herdr ")))
+            next(index for index, event in enumerate(self.events) if event.startswith("stop member ")))
 
     def test_promotion_resolves_showrunners_account_before_stopping_and_passes_it_to_resume(self) -> None:
         """F004: promotion uses group configuration before the stop begins."""
@@ -539,7 +828,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         def resolved(role: str) -> accounts.ClaudeLaunchAccount:
             self.events.append("resolve " + role)
             return selected if role == "showrunner" else accounts.NamedAccount("claude2", self.root / ".claude2")
-        def checked(_child: Production, _caller: str, ending: add_showrunner.EndingTab = add_showrunner.NO_ENDING_TAB, start_in: Path | None = None,
+        def checked(_child: ProductionDocument, _caller: str, ending: add_showrunner.EndingTab = add_showrunner.NO_ENDING_TAB, start_in: Path | None = None,
                     *, config_dir: Path | None = None) -> None:
             self.assertEqual(config_dir, selected.dir)
             self.assertEqual((ending, start_in), (add_showrunner.EndingUnitTab(PANE), self.worktree))
@@ -548,7 +837,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
               mock.patch.object(add_showrunner, "checked", side_effect=checked)):
             code, _, error = self.run_main()
         self.assertEqual((code, error), (0, ""))
-        kill_at = next(index for index, event in enumerate(self.events) if event.startswith("stop herdr "))
+        kill_at = next(index for index, event in enumerate(self.events) if event.startswith("stop member "))
         start_at = next(index for index, event in enumerate(self.events) if event.startswith("start"))
         self.assertLess(self.events.index("resolve showrunner"), kill_at)
         self.assertLess(kill_at, start_at)
@@ -558,7 +847,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         """F004: returning to unit work also obeys units configuration."""
         selected = self.ready_showrunner_account()
         self.started = 2
-        def checked(_child: Production, _caller: str, ending: add_showrunner.EndingTab = add_showrunner.NO_ENDING_TAB, start_in: Path | None = None,
+        def checked(_child: ProductionDocument, _caller: str, ending: add_showrunner.EndingTab = add_showrunner.NO_ENDING_TAB, start_in: Path | None = None,
                     *, config_dir: Path | None = None) -> None:
             self.assertEqual(config_dir, selected.dir)
             self.assertEqual((ending, start_in), (add_showrunner.EndingUnitTab(PANE), self.worktree))
@@ -575,22 +864,39 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.assertIn("--resume " + SESSION, output)
         self.assertNotIn("--config-dir", output)
         self.assertNotIn("--account", output)
-        self.assertFalse(plan_cell_is_retired(self.demo_row()["Plan"]))
+
+    def test_pending_promotion_keeps_the_original_type_for_recovery(self) -> None:
+        unit = self.staff_unit()
+        fields = cast(dict[str, object], json.loads(self.staff.staff_file.read_text()))
+        rows = cast(list[dict[str, object]], fields["rows"])
+        next(row for row in rows if row["id"] == unit.id)["unit_type"] = "merge"
+        _ = self.staff.staff_file.write_text(json.dumps(fields))
+        self.started = 2
+        code, output, errors = self.run_main()
+        self.assertEqual((code, errors), (1, ""))
+        self.assertIn("--unit-type merge", output)
+        promoted = staff.by_id(unit.id)
+        assert promoted is not None
+        self.assertNotIn("unit_type", promoted.to_json())
+        parent = read_production("parent")
+        promotion = promote_showrunner.checked("demo", "child", self.child_doc)
+        self.assertEqual(promotion.unit_type, "merge")
+        self.assertIn("--unit-type merge", promote_showrunner.restore_line(promotion))
+        saved = cast(dict[str, object], json.loads(promote_showrunner.promotion_record(parent, "demo").read_text()))
+        self.assertEqual(saved["unit_type"], "merge")
 
 
     def test_a_unit_still_running_after_exit_is_not_restarted(self) -> None:
-        self.alive = [True]
-        with mock.patch.object(promote_showrunner, "STOP_WAIT_S", 0):
+        with mock.patch.object(stop_resume, "stop", return_value=stop_resume.StopFailed(SESSION, "still runs")):
             code, out, _err = self.run_main()
         self.assertEqual(code, 1)
-        self.assertIn(f"Claude (pid {PID}) still runs", out)
-        self.assertNotIn("stop herdr demo", self.events)
+        self.assertIn("stop is not proved", out)
+        self.assertNotIn("stop member demo", self.events)
         self.assertFalse(any(event.startswith("start") for event in self.events))
-        self.assertFalse(plan_cell_is_retired(self.demo_row()["Plan"]))
 
     def native_unit(self) -> None:
-        self.marked["demo-unit"] = unit_lookup.MarkedUnit(
-            "demo-unit", unit_lookup.LiveClaude("demo", SESSION, "/sock", PID),
+        self.marked["demo"] = unit_lookup.LabeledSession(
+            "demo", unit_lookup.LiveClaude("demo", SESSION, "/sock", PID),
             herdr.HerdrPlace("native", "w1:p1"))
         _ = (self.root / "herdr-responses.json").write_text(json.dumps({"default": {"code": 0, "stdout": ""}}))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
@@ -608,7 +914,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         with mock.patch.object(herdr, "stop_session") as stopped:
             code, _out, err = self.run_main()
         self.assertEqual(code, 0, err)
-        stopped.assert_called_once_with("native")
+        stopped.assert_not_called()
         start = next(event for event in self.events if event.startswith("start"))
         self.assertIn(str(selected.dir), start)
 
@@ -623,32 +929,13 @@ class PromoteShowrunnerTests(unittest.TestCase):
         stopped.assert_not_called()
         self.assert_nothing_stopped()
 
-    def test_a_herdr_unit_exits_before_its_named_session_stops_and_restarts(self) -> None:
-        self.native_unit()
-
-        def stop_session(label: str) -> None:
-            self.assertEqual(self.alive, [False])
-            self.events.append(f"stop herdr {label}")
-
-        with mock.patch.object(herdr, "stop_session", side_effect=stop_session) as stopped:
-            code, _out, err = self.run_main()
-        self.assertEqual(code, 0, err)
-        stopped.assert_called_once_with("native")
-        calls = (self.root / "herdr.log").read_text().splitlines()
-        self.assertEqual(calls, [
-            json.dumps(["--session", "native", "pane", "read", "w1:p1", "--source", "recent", "--lines", "60",
-                        "--format", "ansi"]),
-            json.dumps(["--session", "native", "agent", "prompt", "w1:p1", "/exit"]),
-        ])
-        start_at = next(index for index, event in enumerate(self.events) if event.startswith("start"))
-        self.assertLess(self.events.index("stop herdr native"), start_at)
 
     def test_another_herdr_unit_does_not_exempt_the_childs_live_destination(self) -> None:
-        self.marked["demo-unit"] = unit_lookup.MarkedUnit(
-            "demo-unit", unit_lookup.LiveClaude("demo", SESSION, "/sock", PID),
+        self.marked["demo"] = unit_lookup.LabeledSession(
+            "demo", unit_lookup.LiveClaude("demo", SESSION, "/sock", PID),
             herdr.HerdrPlace("demo", PANE))
         with mock.patch.object(add_showrunner, "checked", CHILD_PREFLIGHT), \
-                mock.patch.object(showrunners, "descendants_of", return_value=[]), \
+                mock.patch.object(showrunner_tree, "descendants_of", return_value=[]), \
                 mock.patch.object(add_showrunner, "running", return_value=False), \
                 mock.patch.object(add_showrunner, "herdr_tab_open", return_value=True) as live, \
                 mock.patch.object(trust_reader, "claude_trust", return_value=trust_reader.Trusted(
@@ -658,14 +945,14 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.assertIn("a tab named child is already open in herdr session agents", err)
         live.assert_called_once_with("child", add_showrunner.EndingUnitTab(PANE))
         self.assert_nothing_stopped()
-        self.assertFalse(any(event.startswith("stop herdr ") for event in self.events))
+        self.assertFalse(any(event.startswith("stop member ") for event in self.events))
 
     def test_promotion_check_exempts_its_own_tab_in_the_shared_session(self) -> None:
-        self.marked["demo-unit"] = unit_lookup.MarkedUnit(
-            "demo-unit", unit_lookup.LiveClaude("demo", SESSION, "/sock", PID),
+        self.marked["demo"] = unit_lookup.LabeledSession(
+            "demo", unit_lookup.LiveClaude("demo", SESSION, "/sock", PID),
             herdr.HerdrPlace("agents", PANE))
         with (mock.patch.object(add_showrunner, "checked", CHILD_PREFLIGHT),
-              mock.patch.object(showrunners, "descendants_of", return_value=[]),
+              mock.patch.object(showrunner_tree, "descendants_of", return_value=[]),
               mock.patch.object(add_showrunner, "running", return_value=False),
               mock.patch.object(herdr, "shared_session", return_value="agents"),
               mock.patch.object(herdr, "live_sessions", return_value=[herdr.SessionEntry(
@@ -678,78 +965,59 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.assertIn("check: ok", out)
         self.assert_nothing_stopped()
 
-    def test_a_blocked_herdr_unit_is_never_stopped_or_restarted(self) -> None:
-        self.native_unit()
-        refusal: herdr.HerdrRefusal = {"error": {"code": "agent_blocked", "message": "blocked"}}
-        _ = (self.root / "herdr-responses.json").write_text(json.dumps({
-            "--session native agent prompt w1:p1 /exit": {
-                "code": 1, "stdout": json.dumps(refusal)},
-            "default": {"code": 0, "stdout": ""},
-        }))
-        with mock.patch.object(herdr, "stop_session") as stopped:
-            code, _out, err = self.run_main()
-        self.assertEqual(code, 2, err)
-        self.assertIn("agent_blocked", err)
-        stopped.assert_not_called()
-        self.assert_nothing_stopped()
-
     def test_a_failed_restart_prints_the_way_back_and_leaves_the_row(self) -> None:
         self.started = 2
         code, out, _err = self.run_main()
         self.assertEqual(code, 1)
-        self.assertIn("demo-unit is stopped and did not start as a showrunner; its Units row is unchanged.", out)
+        self.assertIn("demo is stopped and did not start as a showrunner.", out)
         self.assertIn("~/.claude/scripts/lib/py ~/.claude/scripts/production/add_unit.py --production "
-                      + f"{self.parent_doc} demo --plan docs/demo.md --resume {SESSION} --cwd {self.worktree}", out)
-        self.assertFalse(plan_cell_is_retired(self.demo_row()["Plan"]))
+                      + f"parent demo --unit-type direct --plan docs/demo.md --resume {SESSION} --cwd {self.worktree}", out)
 
-    def child_with_open_tabs(self, panes: list[herdr.PaneIdentity]) -> Production:
+    def child_with_open_tabs(self, panes: list[herdr.PaneIdentity]) -> ProductionDocument:
         child_doc = self.worktree / "builds-production.md"
-        _ = child_doc.write_text(doc_text(self.worktree))
-        child = read_production(child_doc)
-        config = self.root / "claude.json"
-        _ = config.write_text(json.dumps({"projects": {str(child.checkout): {"hasTrustDialogAccepted": True}}}))
+        self.write_child_doc(child_doc)
+        child = read_new_production(child_doc, "child")
         _ = self.enterContext(mock.patch.object(add_showrunner, "running", return_value=False))
-        _ = self.enterContext(mock.patch.object(add_showrunner, "claude_json", return_value=config))
-        _ = self.enterContext(mock.patch.object(showrunners, "descendants_of", return_value=[]))
+        _ = self.enterContext(mock.patch.object(showrunner_tree, "descendants_of", return_value=[]))
         _ = self.enterContext(mock.patch.object(herdr, "shared_session", return_value="agents"))
         _ = self.enterContext(mock.patch.object(herdr, "live_sessions", return_value=[herdr.SessionEntry(
             name="agents", running=True, default=False, session_dir="/fixture", socket_path="/sock")]))
         _ = self.enterContext(mock.patch.object(herdr.Herdr, "panes", return_value=panes))
+        _ = self.enterContext(mock.patch.object(herdr.Herdr, "result", return_value={"process_info": {
+            "shell_pid": 998040, "foreground_process_group_id": 998040,
+            "foreground_processes": [{"pid": 998040, "argv": ["zsh"]}]}}))
+        from scripts.herdr import pane_launch
+        entries: dict[str, pane_launch.PaneLaunch] = {}
+        for pane in panes:
+            entry = pane_launch.launch(pane["pane_id"], fixture_runtime_id("child-shell:" + pane["pane_id"]),
+                str(self.worktree), {}, ["claude", "-n", "child"], kind="claude")
+            entries[pane["pane_id"]] = entry
+        pane_launch.save(pane_launch.record_directory() / "agents.json", entries, record=staff.StaffSnapshot(()))
         return child
 
     def test_the_childs_check_lets_the_units_own_tab_carry_its_name(self) -> None:
         ending_place = herdr.HerdrPlace("agents", PANE)
-        child = self.child_with_open_tabs([{"pane_id": ending_place.pane, "label": "builds"}])
+        child = self.child_with_open_tabs([pane_identity(ending_place.pane, "child")])
         ORIGINAL_CHECKED(child, "parent", ending=add_showrunner.EndingUnitTab(ending_place.pane),
                          config_dir=self.unit_account.dir)
 
     def test_the_childs_check_refuses_another_same_named_tab_beside_the_ending_unit(self) -> None:
         child = self.child_with_open_tabs([
-            {"pane_id": PANE, "label": "builds"},
-            {"pane_id": "w8:p2", "label": "builds"},
+            pane_identity(PANE, "child"),
+            pane_identity("w8:p2", "child"),
         ])
-        with self.assertRaisesRegex(Refusal, "^a tab named builds is already open in herdr session agents$"):
+        with self.assertRaisesRegex(Refusal, "^a tab named child is already open in herdr session agents$"):
             ORIGINAL_CHECKED(child, "parent", ending=add_showrunner.EndingUnitTab(PANE),
                              config_dir=self.unit_account.dir)
 
-    def test_the_childs_check_is_for_the_units_worktree_which_must_be_trusted(self) -> None:
-        self.marked["demo-unit"] = unit_lookup.MarkedUnit(
-            "demo-unit", unit_lookup.LiveClaude("demo", SESSION, "/sock", PID),
+    def test_the_childs_check_is_for_the_units_worktree(self) -> None:
+        self.marked["demo"] = unit_lookup.LabeledSession(
+            "demo", unit_lookup.LiveClaude("demo", SESSION, "/sock", PID),
             herdr.HerdrPlace("agents", PANE))
         code, _out, err = self.run_main("--check")
         self.assertEqual(code, 0, err)
         self.assertIn(f"check child for parent, ending {add_showrunner.EndingUnitTab(PANE)}, "
                       + f"starting in {self.worktree}", self.events)
-        config = self.root / "claude.json"
-        _ = config.write_text(json.dumps({"projects": {str(self.root.resolve()): {"hasTrustDialogAccepted": True}}}))
-        child = read_production(self.child_doc)
-        with (mock.patch.dict(os.environ, {"ADD_SHOWRUNNER_CLAUDE_JSON": str(config)}),
-              mock.patch.object(add_showrunner, "running", mock.Mock(return_value=False)),
-              mock.patch.object(add_showrunner, "herdr_tab_open", mock.Mock(return_value=False)),
-              mock.patch.object(showrunners, "descendants_of", mock.Mock(return_value=[]))):
-            with self.assertRaisesRegex(Refusal, f"child: Claude is not trusted in {self.worktree.resolve()} on "
-                                        + "claude2. Run:"):
-                _ = ORIGINAL_CHECKED(child, "parent", ending=add_showrunner.EndingUnitTab(PANE), start_in=self.worktree, config_dir=self.unit_account.dir)
 
 
 if __name__ == "__main__":

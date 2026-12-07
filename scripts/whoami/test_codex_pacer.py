@@ -1,16 +1,21 @@
 """The pacer's plan, its measurements, and the rollout reader feeding them."""
 
 import json
+import os
+from copy import deepcopy
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from collections.abc import Iterator, Mapping
 from pathlib import Path
+from scripts.lib.transcript_test_support import compressed_copy
+from scripts.lint.memory_test_support import write_config_fixture
 from typing import override
 from unittest.mock import patch
 
-import codex_pacer as pacer
-import note_file
+
+from scripts.whoami import codex_pacer as pacer
+from scripts.whoami import note_file
 
 
 class FakeNote:
@@ -30,6 +35,17 @@ def local(hours: float) -> str:
 
 
 class PlanTests(unittest.TestCase):
+    def test_registry_tier_follows_the_current_config_directory(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.dict(os.environ):
+            _ = os.environ.pop("MODELS_CONFIG_FILE", None)
+            for tier in ("default", "fast"):
+                config = root / tier
+                config.mkdir()
+                _ = (config / "models.conf").write_text(f"[direct.options]\ncodex_service_tier={tier}\n")
+                os.environ["CONF_DIR"] = str(config)
+                self.assertEqual(pacer.registry_tier(), tier)
+
     def test_share_spends_exactly_the_affordable_rate(self) -> None:
         share = pacer.fast_share(affordable=2.0, demand_rate=1.0, k=3.0)
         self.assertAlmostEqual(1.0 * (1 + share * (3.0 - 1)), 2.0)
@@ -204,6 +220,14 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(tokens, {"fast gpt-test": 1000.0, "default gpt-test": 1000.0})
         # The unfinished last line waits for the next pass.
         self.assertEqual(state["files"][str(late)]["offset"], late.stat().st_size - len('{"timestamp": "partial'))
+        archived = [compressed_copy(path) for path in (early, late)]
+        before = deepcopy(state)
+        pacer.ingest(state, iter(archived))
+        self.assertEqual(state, before)
+        fresh = pacer.empty_state()
+        fresh["history"] = state["history"]
+        pacer.ingest(fresh, iter(archived))
+        self.assertEqual(fresh["buckets"], state["buckets"])
 
     def test_spend_ignores_account_switches_and_limit_resets(self) -> None:
         def reading(minutes: int, used: float, window: int) -> str:
@@ -212,14 +236,19 @@ class MeasurementTests(unittest.TestCase):
 
         week = 1_800_000_000
         path = self.rollout("c.jsonl", [
-            reading(0, 10, week), reading(1, 11, week), reading(2, 12, week),
+            reading(0, 10, week), reading(1, 10.5, week), reading(2, 12, week),
             reading(3, 60, week + 999_999),        # another account: a new window, no spend
             reading(4, 0, week), reading(5, 1, week),  # a limit reset, then spend again
             reading(6, 40, week),                  # an impossible jump is not spend
         ])
-        state = pacer.empty_state()
-        pacer.ingest(state, iter([path]))
-        self.assertEqual(state["buckets"][pacer.hour_key(NOW)]["spent"], 3.0)
+        config = self.root / "config"
+        with patch.dict(os.environ, {"CONF_DIR": str(config)}):
+            for max_step_percent, spent in ((3.0, 3.0), (1.0, 1.5)):
+                with self.subTest(max_step_percent=max_step_percent):
+                    _ = write_config_fixture(config / "codex_pacer.conf", f"sampling.max_step_percent={max_step_percent}\n")
+                    state = pacer.empty_state()
+                    pacer.ingest(state, iter([path]))
+                    self.assertEqual(state["buckets"][pacer.hour_key(NOW)]["spent"], spent)
 
     def test_fit_recovers_the_fast_premium(self) -> None:
         state = pacer.empty_state()

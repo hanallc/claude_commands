@@ -2,29 +2,61 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
-from typing import cast
+from typing import cast, override
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "production"))
 
-import session_pane
-from unit_lookup import Place
+from scripts.production import session_pane
+from scripts.production import staff
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
+from scripts.herdr import herdr
+from scripts.message import review_hold, send
+from scripts.message.relay_identity import relay_session_name
+from scripts.message.test_review_hold import use_local_timer
+from scripts.production.unit_lookup import Place
 from scripts.hooks import hook_dispatch
+from scripts.lib import script_prompts, test_hang_guard
+from scripts.lib.script_envelope import script_prompt
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.hooks.conversation_pause_test_support import (
-    ASK_AGAIN, IDLE_NOTICE, NO_CONTEXT, NOW, OTHER_ANSWER_CONTEXT, PAUSE_CONTEXT,
+    ASK_AGAIN, IDLE_NOTICE, NO_CONTEXT, NOW, OTHER_ANSWER_CONTEXT, PAUSE_CONTEXT, PROMPT_HOOK,
     QUESTION, RETURN_SCHEDULE, SESSION, SETTINGS, ConversationPauseFixture,
     asked_not_read, asked_read, conversation_pause, cross_session, scheduled_wakeup,
 )
 
 
 class ConversationPauseRegistrationTests(unittest.TestCase):
+    def test_pause_cases_keep_state_in_their_own_fixture_home(self) -> None:
+        cases = (
+            "test_second_pause_preserves_messages_from_an_unconfirmed_continuation",
+            "test_second_pause_reuses_the_key_for_a_sealed_batch_with_a_lost_receipt",
+            "test_manual_clear_preserves_the_continuation_for_held_messages",
+            "test_claude_prompt_adds_the_hold_only_for_the_paused_director",
+            "test_prompt_reuses_one_staff_read_for_activity_hold_and_timer_pause",
+        )
+        suite = unittest.TestSuite(ConversationPauseTests(case) for case in cases)
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            caller = Path(directory)
+            state = caller / "xdg"
+            with (patch.dict(os.environ, {"HOME": str(caller), "XDG_STATE_HOME": str(state)}),
+                  patch.object(send, "STATE", state / "message")):
+                result = unittest.TextTestRunner(stream=output).run(suite)
+            outside = (caller / ".local/state/adhoc_review", caller / ".local/state/message", state / "message")
+            self.assertEqual([path for path in outside if path.exists()], [], output.getvalue())
+        self.assertTrue(result.wasSuccessful(), output.getvalue())
+
     def test_settings_registers_hooks_and_permission_once(self) -> None:
         settings = cast(dict[str, object], json.loads(SETTINGS.read_text()))
         hooks = cast(dict[str, list[dict[str, object]]], settings["hooks"])
@@ -47,6 +79,15 @@ class ConversationPauseRegistrationTests(unittest.TestCase):
         self.assertEqual(
             registered_commands(hooks["UserPromptSubmit"]).count(prompt_command), 1
         )
+        for group in hooks["SessionStart"]:
+            if group["matcher"] == "startup|resume|clear|compact":
+                start_commands = registered_commands([group])
+                break
+        else:
+            self.fail("The startup, resume, clear, and compact hooks need a SessionStart group.")
+        self.assertEqual(
+            sum(command.endswith('/session-start-review-hold.py"') for command in start_commands), 1
+        )
 
         stop_command = (
             '"$HOME/.claude/scripts/lib/py" '
@@ -64,8 +105,236 @@ class ConversationPauseRegistrationTests(unittest.TestCase):
         self.assertEqual(allow.count(f"Bash({resume_prefix} *)"), 1)
 
 
-
 class ConversationPauseTests(ConversationPauseFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.environment["XDG_STATE_HOME"] = str(self.root / "state")
+        paths = {name: self.environment[name] for name in ("HOME", "XDG_STATE_HOME")}
+        _ = cast(object, self.enterContext(patch.dict(os.environ, paths)))
+        _ = self.enterContext(patch.object(send, "STATE", review_hold.message_state_directory()))
+
+    def test_second_pause_preserves_messages_from_an_unconfirmed_continuation(self) -> None:
+        director = fixture_member("showrunner", name="director")
+        first = staff.Paused("2026-11-24T08:31:00-08:00", "operator", "first pause")
+        second = replace(first, since="2026-11-24T09:31:00-08:00")
+        _ = staff.set_hold(director.id, first)
+        old = staff.begin_resume(director.id, first)
+        first_hold = review_hold.director_pause(old, directory=review_hold.message_state_directory())
+        assert isinstance(first_hold, review_hold.DirectorPauseHold)
+        first_hold.keep_review((review_hold.ReviewMessage("impl", 100, "Report for the first pause."),), 100)
+        first_batch = first_hold.path.read_text()
+        paused_again = staff.set_hold(director.id, second)
+        self.assertEqual(paused_again.resume_pending, staff.NoPendingResume())
+        new = staff.begin_resume(director.id, second)
+        assert isinstance(new.resume_pending, staff.ResumePending)
+        self.assertEqual(new.resume_pending.key, second.resume_key(director.id))
+        second_hold = review_hold.director_pause(new, directory=review_hold.message_state_directory())
+        assert isinstance(second_hold, review_hold.DirectorPauseHold)
+        second_hold.keep_review((review_hold.ReviewMessage("impl", 200, "Report for the second pause."),), 200)
+        _ = second_hold.continuation_notice()
+        batch = second_hold.sealed_path.read_text()
+        self.assertEqual(batch.count("Report for the first pause."), 1)
+        self.assertEqual(batch.count("Report for the second pause."), 1)
+        self.assertNotIn("Report for the second pause.", first_batch)
+
+    def test_second_pause_reuses_the_key_for_a_sealed_batch_with_a_lost_receipt(self) -> None:
+        director = fixture_member("showrunner", name="director")
+        first = staff.Paused("2026-11-24T08:31:00-08:00", "operator", "first pause")
+        second = replace(first, since="2026-11-24T09:31:00-08:00")
+        directory = review_hold.message_state_directory()
+        _ = staff.set_hold(director.id, first)
+        old = staff.begin_resume(director.id, first)
+        hold = review_hold.director_pause(old, directory=directory)
+        assert isinstance(hold, review_hold.DirectorPauseHold)
+        hold.keep_review((review_hold.ReviewMessage("impl", 100, "The director read this batch."),), 100)
+        _ = hold.continuation_notice()
+        sealed = hold.sealed_path.read_text()
+
+        paused = staff.set_hold(director.id, second)
+        self.assertEqual(paused.resume_pending, old.resume_pending)
+        newer_hold = review_hold.director_pause(paused, directory=directory)
+        assert isinstance(newer_hold, review_hold.DirectorPauseHold)
+        newer_hold.keep_review((review_hold.ReviewMessage("impl", 200, "Mail during the second pause."),), 200)
+        retry = staff.begin_resume(director.id, second)
+        assert isinstance(retry.resume_pending, staff.ResumePending)
+        key = retry.resume_pending.key
+        self.assertEqual(key, hold.continuation_key)
+        def deliver_followup(options: send.Options) -> send.Result:
+            self.assertEqual(options.key, hold.followup_key)
+            self.assertEqual(options.to, f"session:{director.current_session}")
+            self.assertTrue(options.once_per_key)
+            notice = review_hold.PauseFiles(director.id, key).followup()
+            assert isinstance(notice, review_hold.PauseFollowup)
+            late = notice.path.read_text()
+            self.assertIn("Mail during the second pause.", late)
+            self.assertNotIn("The director read this batch.", late)
+            return send.Result("sent", "fixture accepted the follow-up")
+
+        with patch.object(send, "send_with_membership", side_effect=deliver_followup) as delivery:
+            send.record_once(key)
+            options = send.parse(["--here", "--to", f"session:{director.current_session}", "--from", "shutdown",
+                                  "--summary", "agents lifecycle",
+                                  "--key", key, "--once-per-key", "--text", "Continue where you stopped."])
+            self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
+            finished = staff.finish_resume(director.id, key)
+            self.assertEqual(send.pending(f"session:{director.current_session}"), "")
+        self.assertEqual(finished.resume_pending, staff.NoPendingResume())
+        self.assertEqual(hold.sealed_path.read_text(), sealed)
+        delivery.assert_called_once()
+
+    def test_report_in_a_new_pause_does_not_delay_the_completed_resume(self) -> None:
+        director = fixture_member("showrunner", name="director")
+        first = staff.Paused("2026-11-24T08:31:00-08:00", "operator", "first pause")
+        second = replace(first, since="2026-11-24T09:31:00-08:00")
+        directory = review_hold.message_state_directory()
+        _ = staff.set_hold(director.id, first)
+        pending = staff.begin_resume(director.id, first)
+        hold = review_hold.director_pause(pending, directory=directory)
+        assert isinstance(hold, review_hold.DirectorPauseHold)
+        hold.keep_review((review_hold.ReviewMessage("impl", 100, "Report before the continuation."),), 100)
+        _ = hold.continuation_notice()
+
+        def deliver(options: send.Options) -> send.Result:
+            self.assertEqual(options.key, hold.continuation_key)
+            send.record_once(hold.continuation_key)
+            paused = staff.set_hold(director.id, second)
+            self.assertEqual(paused.resume_pending, staff.NoPendingResume())
+            newer_hold = review_hold.director_pause(paused, directory=directory)
+            assert isinstance(newer_hold, review_hold.DirectorPauseHold)
+            newer_hold.keep_review((review_hold.ReviewMessage("impl", 200, "Report for the new pause."),), 200)
+            return send.Result("sent", "fixture accepted the continuation")
+
+        options = send.parse(["--here", "--to", f"session:{director.current_session}", "--from", "shutdown",
+                              "--summary", "agents lifecycle", "--key", hold.continuation_key,
+                              "--once-per-key", "--text", "Continue where you stopped."])
+        with patch.object(send, "send_with_membership", side_effect=deliver) as transport:
+            self.assertEqual(send.send(options).outcome, "sent")
+        transport.assert_called_once()
+        self.assertIn("Report for the new pause.", hold.path.read_text())
+        self.assertNotIn("Report for the new pause.", hold.sealed_path.read_text())
+
+    def test_manual_clear_preserves_the_continuation_for_held_messages(self) -> None:
+        director = fixture_member("showrunner", name="director")
+        paused = staff.pause(director.id, "maintenance")
+        hold = review_hold.director_pause(paused, directory=review_hold.message_state_directory())
+        assert isinstance(hold, review_hold.DirectorPauseHold)
+        hold.keep_review((review_hold.ReviewMessage("impl", 100, "Report before manual clear."),), 100)
+        cleared = staff.resume(director.id)
+        self.assertIsInstance(cleared.paused, staff.Active)
+        assert isinstance(cleared.resume_pending, staff.ResumePending)
+        self.assertEqual(cleared.resume_pending.key, hold.continuation_key)
+        recovery = review_hold.director_pause(cleared, directory=review_hold.message_state_directory())
+        assert isinstance(recovery, review_hold.DirectorPauseHold)
+        _ = recovery.continuation_notice()
+        self.assertEqual(recovery.sealed_path.read_text().count("Report before manual clear."), 1)
+
+    def test_claude_prompt_adds_the_hold_only_for_the_paused_director(self) -> None:
+        owner = fixture_member("showrunner", name="production")
+        director = fixture_member("unit", name="selected", parent=owner.id)
+        child = fixture_member("worker", name="impl", parent=director.id)
+        _ = staff.pause(str(director.id), "maintenance", keep_workers=True)
+        prompt = cross_session(child.name, "The worker finished the review.")
+
+        def submit(session_id: str) -> str:
+            result = self.run_prompt(prompt, extra={"session_id": session_id})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+
+        context = conversation_pause.DIRECTOR_HOLD_CONTEXT
+        self.assertIn(context, submit(director.current_session))
+        self.assertNotIn(context, submit(child.current_session))
+        _ = staff.resume(str(director.id))
+        self.assertNotIn(context, submit(director.current_session))
+
+    def test_unreadable_staff_reports_the_error_and_keeps_the_native_timer_pause(self) -> None:
+        other = self.create_instance("showrunner-other", session_id="another-owner")
+        for failure in ("invalid JSON", "directory"):
+            with self.subTest(failure=failure):
+                session_id = fixture_runtime_id(f"unreadable-{failure}")
+                instance = self.create_instance(f"unit-{session_id}", session_id=session_id)
+                path = self.root / "staff.json" if failure == "invalid JSON" else self.root
+                if failure == "invalid JSON":
+                    _ = path.write_text("invalid staff JSON\n")
+                self.environment["STAFF_FILE"] = str(path)
+                with patch.dict(os.environ, self.environment), self.assertRaises(staff.StaffUnreadable):
+                    _ = conversation_pause.director_turn(session_id)
+                result = self.run_prompt("hello", extra={"session_id": session_id})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                detail = "invalid staff JSON:" if failure == "invalid JSON" else "[Errno 21] Is a directory:"
+                self.assertIn(
+                    f"conversation-pause: timer lookup: cannot read staff record {path}: {detail}",
+                    result.stderr,
+                )
+                reply = cast(dict[str, object], json.loads(result.stdout))
+                self.assertEqual(reply["systemMessage"],
+                                 f"Automatic updates paused while we talk: status reports. {RETURN_SCHEDULE}")
+                self.assertTrue((instance / "state").read_text().startswith("ENABLED=0\n"))
+                self.assertTrue((other / "state").read_text().startswith("ENABLED=1\n"))
+
+    def test_prompt_reuses_one_staff_read_for_activity_hold_and_timer_pause(self) -> None:
+        for state in ("active", "paused"):
+            with self.subTest(state=state):
+                owner = fixture_member("showrunner", name=f"one-read-{state}")
+                _ = staff.set_run(owner.id, staff.OpenRun(self.root / f"run-{state}"))
+                if state == "paused":
+                    _ = staff.set_hold(owner.id, staff.Paused("now", "reviewer", "review"))
+                timer = self.create_instance(f"showrunner-{owner.id}", session_id=owner.id)
+                with patch.object(staff, "_local_fields", wraps=staff._local_fields) as reads:  # pyright: ignore[reportPrivateUsage]
+                    result = self.run_prompt("hello", extra={"session_id": owner.current_session})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(reads.call_count, 1)
+                reply = cast(dict[str, object], json.loads(result.stdout))
+                if state == "paused":
+                    self.assertIn("This unit is paused", str(reply))
+                    self.assertTrue((timer / "state").read_text().startswith("ENABLED=1\n"))
+                else:
+                    self.assertIn("Automatic updates paused", str(reply))
+                    self.assertTrue((timer / "state").read_text().startswith("ENABLED=0\n"))
+
+    def test_staff_timer_is_found_after_the_showrunner_session_changes(self) -> None:
+        owner = fixture_member("showrunner", name="timer-owner")
+        timer = self.create_instance(f"showrunner-{owner.id}", session_id=owner.id)
+        current = staff.native_id(fixture_runtime_id("timer-owner-cleared"))
+        _ = staff.update_current_session(owner.current_session, current)
+        unit = self.create_instance("unit-native", session_id=current)
+        with patch.dict(os.environ, self.environment):
+            self.assertEqual(conversation_pause.session_reports(current), [
+                conversation_pause.Report(timer.name, True),
+                conversation_pause.Report(unit.name, True),
+            ])
+
+    def test_session_lookup_hang_escapes_product_timeout_recovery(self) -> None:
+        blocked = self.root / "blocked_lookup.py"
+        _ = blocked.write_text("import signal\nsignal.pause()\n")
+        blocked.chmod(0o755)
+        lookup = self.root / "lookup.py"
+        _ = lookup.write_text(
+            "from scripts.hooks import conversation_pause\nconversation_pause._session_lookup('session-1')\n"
+        )
+        with (
+            patch.object(conversation_pause, "sessions_command", return_value=[str(blocked)]),
+            patch.object(test_hang_guard, "TEST_HANG_GUARD_SECS", 1),
+            self.assertRaisesRegex(
+                test_hang_guard.FixtureHang,
+                r"synchronous fixture hang guard expired.*blocked_lookup\.py",
+            ),
+        ):
+            _ = self.invoke([sys.executable, str(lookup)], env=self.environment)
+
+    def test_relay_wrappers_keep_the_scheduled_sender_and_return_question(self) -> None:
+        for sender, expected in (("stall-watch", conversation_pause.PromptSource.SCHEDULED),
+                                 ("unit-abc", conversation_pause.PromptSource.SCHEDULED),
+                                 ("natedev", conversation_pause.PromptSource.PEER)):
+            with self.subTest(sender=sender):
+                prompt = cross_session(relay_session_name(sender), "update")
+                self.assertIs(conversation_pause.prompt_source(prompt, lambda: frozenset({"unit-abc"}), tuple),
+                              expected)
+                self.assertFalse(conversation_pause.is_return_question(prompt))
+        self.assertTrue(conversation_pause.is_return_question(
+            cross_session(relay_session_name(conversation_pause.WATCHER), QUESTION)))
+
     def test_prompt_source_rows(self) -> None:
         def unexpected_sender_read() -> frozenset[str]:
             self.fail("sender files were read for a non-cross-session prompt")
@@ -173,48 +442,149 @@ class ConversationPauseTests(ConversationPauseFixture):
         self.assertFalse(stamp.exists())
 
     def test_typed_prompt_in_a_showrunner_or_unit_director_records_activity(self) -> None:
+        self.environment["HERDR_PANE_ID"] = "w0:p6"
         self.record_activity()
-        _ = self.create_instance("showrunner-demo")
+        _ = self.create_instance(self.showrunner_timer("demo"))
         self.assertEqual(self.run_prompt("hello").returncode, 0)
-        self.assertEqual(self.activity_calls(1), [["active"]])
+        expected = [["active", "--source", "UserTypedPrompt", "--session-id", SESSION,
+                     "--pane-id", "w0:p6", "--prompt-hash", hashlib.sha256(b"hello").hexdigest()]]
+        self.assertEqual(self.activity_calls(1), expected)
         self.activity_log.unlink()
-        _ = (self.notifier_root / "showrunner-demo" / "conf").write_text("TARGET=session:other\nEVERY=5\nCOMMAND=report\n")
-        _ = (self.unit_active_root / SESSION).write_text("/tmp/claude/unit/run-1\n")
-        self.assertEqual(self.run_prompt("hello").returncode, 0)
-        self.assertEqual(self.activity_calls(1), [["active"]])
+        _ = (self.notifier_root / self.showrunner_timer("demo") / "conf").write_text("TARGET=session:other\nEVERY=5\nCOMMAND=report\n")
+        owner = fixture_member("showrunner", name="unit-director")
+        _ = staff.set_run(owner.id, staff.OpenRun(self.root / "run-1"))
+        self.assertEqual(self.run_prompt("hello", extra={"session_id": owner.current_session}).returncode, 0)
+        expected[0][4] = owner.current_session
+        self.assertEqual(self.activity_calls(1), expected)
 
-    def test_other_sessions_and_prompts_record_no_activity(self) -> None:
+    def test_other_sessions_record_only_typed_activity(self) -> None:
         self.record_activity()
+        for prompt in (cross_session("natedev", "continue"), "<task-notification>done</task-notification>"):
+            other = self.run_prompt(prompt)
+            self.assertEqual((other.returncode, other.stderr), (0, ""))
         plain = self.run_prompt("hello")
         self.assertEqual((plain.returncode, plain.stderr), (0, ""))
-        _ = self.create_instance("showrunner-demo")
-        for prompt in (cross_session("natedev", "continue"), "<task-notification>done</task-notification>"):
+        self.assertEqual([call[2] for call in self.activity_calls(1)], ["UserTypedPrompt"])
+        _ = self.create_instance(self.showrunner_timer("demo"))
+        for prompt in (cross_session("natedev", "continue"), "<task-notification>done</task-notification>",
+                       "<system-reminder>hook output</system-reminder>"):
             self.assertEqual(self.run_prompt(prompt).returncode, 0)
         _ = self.create_instance("unit-scheduled", sender="unit-scheduled")
         self.assertEqual(self.run_prompt(cross_session("unit-scheduled", "update")).returncode, 0)
-        # A control: a typed prompt does reach the log, so the empty reading above means something.
+        # Record ignored sources without treating them as user activity.
         self.assertEqual(self.run_prompt("hello").returncode, 0)
-        self.assertEqual(self.activity_calls(1), [["active"]])
+        calls = self.activity_calls(6)
+        self.assertCountEqual([call[2] for call in calls],
+                              ["UserTypedPrompt", "PeerPrompt", "HarnessNotice", "HarnessNotice", "ScriptPrompt",
+                               "UserTypedPrompt"])
+        self.assertTrue(all(call[4] == SESSION for call in calls))
 
     def test_only_the_users_own_prompt_ends_auto_silence(self) -> None:
         """A mover's resume prompt, a pane typed by session_pane.py and Claude Code's notices are not the user."""
         self.record_activity()
-        _ = self.create_instance("showrunner-demo")
+        _ = self.create_instance(self.showrunner_timer("demo"))
         pane = "w1:p7"
         self.environment["HERDR_PANE_ID"] = pane
         resume = ("You are now messaging-unit in production demo (doc demo.md), under the showrunner. "
                   "Paused 03:10; resumed 03:12. This was an account move, not a stop. Continue where you stopped.")
         relay = "From the user (via the showrunner): go on"
         with patch.dict(os.environ, {"CONVERSATION_PAUSE_STATE_DIR": str(self.pause_root),
-                                     "HERDR_BIN": shutil.which("true") or "/bin/true"}):
-            conversation_pause.record_scheduled_prompts(SESSION, (resume,))
-            session_pane.type_place(Place("demo", pane), relay)
-        for prompt in (resume, relay, cross_session("natedev", "continue"), IDLE_NOTICE):
+                                     "HERDR_BIN": shutil.which("true") or "/bin/true"}), \
+                patch.object(herdr.Herdr, "panes", return_value=[{
+                    "pane_id": pane, "workspace_id": "w1", "session_id": SESSION}]), \
+                patch.object(herdr.Herdr, "result", return_value={"process_info": {
+                    "shell_pid": 998041, "foreground_process_group_id": 998042,
+                    "foreground_processes": [{"pid": 998042, "argv": ["claude"]}]}}), \
+                patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(herdr.EnvironmentThread(SESSION), "fixture-start", {})), \
+                patch.object(herdr.Herdr, "composer", return_value=herdr.ComposerInput("")):
+            conversation_pause.record_scheduled_prompts(
+                SESSION, (conversation_pause.ScheduledTaskPrompt("resume", resume, False),))
+            with patch.object(herdr.Herdr, "prompt") as transmitted:
+                session_pane.type_place(Place("demo", pane), relay, target=SESSION)
+            transmitted.assert_called_once_with(pane, script_prompt(relay), target=SESSION)
+            generated = cast(str, transmitted.call_args.args[1])
+        for prompt in (resume, generated, cross_session("natedev", "continue"), IDLE_NOTICE):
             with self.subTest(prompt=prompt):
                 self.assertEqual(self.run_prompt(prompt).returncode, 0)
-        # The same words typed in another pane are the user's: the record holds the pane.
+        # Raw user input remains typed input without the script envelope.
         self.assertEqual(self.run_prompt(relay, extra_env={"HERDR_PANE_ID": "w1:p8"}).returncode, 0)
-        self.assertEqual(self.activity_calls(1), [["active"]])
+        calls = self.activity_calls(5)
+        self.assertCountEqual([call[2] for call in calls],
+                              ["ScriptPrompt", "ScriptPrompt", "PeerPrompt", "HarnessNotice", "UserTypedPrompt"])
+        self.assertTrue(all(call[4] == SESSION for call in calls))
+
+    def test_wrapped_resume_prompt_records_script_activity_without_a_typed_stamp(self) -> None:
+        self.record_activity()
+        instance = self.create_instance(self.showrunner_timer("demo"))
+        resume = script_prompt("You were stopped and resumed because unit watchdog recovery.\nContinue where you stopped.")
+        for closing in ('</pasted_content id="7d9f">', '</pasted_content>'):
+            with self.subTest(closing=closing):
+                prompt = f'\n\n<pasted_content id="7d9f">\n{resume}\n{closing}\n'
+                result = self.run_prompt(prompt)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                self.assertFalse((self.escalate_root / "typed").exists())
+                self.assertTrue((instance / "state").read_text().startswith("ENABLED=1\n"))
+        self.assertEqual([call[2] for call in self.activity_calls(2)], ["ScriptPrompt", "ScriptPrompt"])
+
+    def test_wrapped_script_with_literal_paste_tags_records_script_activity(self) -> None:
+        self.record_activity()
+        instance = self.create_instance(self.showrunner_timer("demo"))
+        for token in ("<pasted_content>", "</pasted_content>"):
+            for closing in ('</pasted_content id="outer">', '</pasted_content>'):
+                with self.subTest(token=token, closing=closing):
+                    script = script_prompt(f"Continue reviewing the literal `{token}` token.\n")
+                    prompt = f'<pasted_content id="outer">\n{script}\n{closing}'
+                    result = self.run_prompt(prompt)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                    self.assertFalse((self.escalate_root / "typed").exists())
+                    self.assertTrue((instance / "state").read_text().startswith("ENABLED=1\n"))
+        self.assertEqual([call[2] for call in self.activity_calls(4)], ["ScriptPrompt"] * 4)
+
+    def test_two_pasted_script_envelopes_record_typed_activity(self) -> None:
+        self.record_activity()
+        instance = self.create_instance(self.showrunner_timer("demo"))
+        script = script_prompt("Continue where you stopped.")
+        prompt = (f'<pasted_content id="one">{script}</pasted_content>'
+                  + f'<pasted_content id="two">{script}</pasted_content>')
+        result = self.run_prompt(prompt)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertTrue((self.escalate_root / "typed").exists())
+        self.assertTrue((instance / "state").read_text().startswith("ENABLED=0\n"))
+        self.assertEqual([call[2] for call in self.activity_calls(1)], ["UserTypedPrompt"])
+
+    def test_user_pastes_and_text_around_a_script_paste_record_typed_activity(self) -> None:
+        self.record_activity()
+        _ = self.create_instance(self.showrunner_timer("demo"))
+        wrapped = f'<pasted_content id="one">{script_prompt("Continue where you stopped.")}</pasted_content>'
+        prompts = (
+            '<pasted_content id="one">Please explain this code.</pasted_content>',
+            f"Explain this: {wrapped}",
+            f"{wrapped} Explain this.",
+            f'{wrapped}<pasted_content id="two">Explain this.</pasted_content>',
+        )
+        for prompt in prompts:
+            with self.subTest(prompt=prompt):
+                result = self.run_prompt(prompt)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertTrue((self.escalate_root / "typed").exists())
+        self.assertEqual([call[2] for call in self.activity_calls(len(prompts))],
+                         ["UserTypedPrompt"] * len(prompts))
+
+    def test_wrapped_recorded_script_consumes_its_inner_text_evidence_once(self) -> None:
+        self.record_activity()
+        _ = self.create_instance(self.showrunner_timer("demo"))
+        with patch.dict(os.environ, self.environment, clear=True):
+            script_prompts.record(f"session:{SESSION}", "/resume")
+        prompt = '<pasted_content id="one">\n/resume\n</pasted_content id="one">'
+        first = self.run_prompt(prompt)
+        self.assertEqual((first.returncode, first.stdout, first.stderr), (0, "", ""))
+        self.assertFalse((self.escalate_root / "typed").exists())
+        # Each detached call appends when it runs; wait for the first before the second hook starts.
+        self.assertEqual([call[2] for call in self.activity_calls(1)], ["ScriptPrompt"])
+        second = self.run_prompt(prompt)
+        self.assertEqual((second.returncode, second.stderr), (0, ""))
+        self.assertTrue((self.escalate_root / "typed").exists())
+        self.assertEqual([call[2] for call in self.activity_calls(2)], ["ScriptPrompt", "UserTypedPrompt"])
 
     def test_typed_stamp_failure_does_not_skip_report_pause(self) -> None:
         _ = self.escalate_root.write_text("not a directory")
@@ -230,12 +600,54 @@ class ConversationPauseTests(ConversationPauseFixture):
         )
         self.assertTrue((instance / "state").read_text().startswith("ENABLED=0\n"))
 
-    def test_typed_showrunner_prompt_pauses_dailies_once(self) -> None:
-        instance = self.create_instance("showrunner-demo")
+    def test_typed_input_moves_the_producer_batch_time(self) -> None:
+        producer = fixture_member("producer", name="planner", runtime_id=fixture_runtime_id("batch-producer"))
+        key = review_hold.ProducerBatchKey(str(producer.id))
+        config = self.root / "batch-config"
+        _ = write_config_fixture(config / "send.conf", "producer_batch_minutes=1")
+        _ = write_config_fixture(config / "idle_update.conf")
+        binaries = self.root / "bin"
+        binaries.mkdir(exist_ok=True)
+        for command in ("systemd-run", "systemctl"):
+            runner = binaries / command
+            _ = runner.write_text("#!/bin/sh\nexit 0\n")
+            runner.chmod(0o755)
+        self.environment.update({
+            "CONF_DIR": str(config),
+            "PATH": str(binaries) + os.pathsep + os.environ.get("PATH", ""),
+        })
+        def prompt_at(text: str, at: int) -> subprocess.CompletedProcess[str]:
+            environment = {**self.environment, "CONVERSATION_PAUSE_HOOK_BUDGET": "0",
+                           "CONVERSATION_PAUSE_NOW_EPOCH": str(at)}
+            payload = json.dumps({"session_id": producer.current_session, "prompt": text})
+            return self.execute_script(PROMPT_HOOK, [], environment, payload)
+
+        with (patch.dict(os.environ, self.environment), patch.object(review_hold, "time", return_value=110),
+              use_local_timer()):
+            before_group = prompt_at("Review the plan.", 100)
+            self.assertEqual((before_group.returncode, before_group.stderr), (0, ""), before_group.stderr)
+            first = review_hold.ReviewMessage("impl", 110, "Report after the first prompt.")
+            release = review_hold.keep_producer_message(key, first, urgent=False)
+            self.assertEqual(release, review_hold.ProducerReleaseTime(170))
+
+            typed = prompt_at("Check the next item.", 140)
+            self.assertEqual((typed.returncode, typed.stderr), (0, ""), typed.stderr)
+            peer = prompt_at(cross_session("impl", "A peer prompt."), 160)
+            self.assertEqual((peer.returncode, peer.stdout, peer.stderr), (0, "", ""))
+
+            with review_hold.pause_lock(producer.id):
+                self.assertIs(review_hold.reserve_producer_batch(key, 170), review_hold.NoProducerBatch.EMPTY)
+                self.assertIs(review_hold.reserve_producer_batch(key, 199), review_hold.NoProducerBatch.EMPTY)
+                batch = review_hold.reserve_producer_batch(key, 200)
+            assert isinstance(batch, review_hold.ProducerBatch)
+            self.assertEqual(batch.messages, (first,))
+
+    def test_typed_showrunner_prompt_pauses_reports_once(self) -> None:
+        instance = self.create_instance(self.showrunner_timer("demo"))
         first = self.parsed_reply(self.run_prompt("hello", now=100))
         self.assertEqual(first, {
             "systemMessage": (
-                f"Automatic updates paused while we talk: dailies. {RETURN_SCHEDULE}"
+                f"Automatic updates paused while we talk: status reports. {RETURN_SCHEDULE}"
             ),
             "hookSpecificOutput": {
                 "hookEventName": "UserPromptSubmit",
@@ -246,7 +658,7 @@ class ConversationPauseTests(ConversationPauseFixture):
         self.assertFalse((self.showrunner_root / "footers-off").exists())
         self.assertEqual(self.record(), {
             "session_id": SESSION,
-            "instances": ["showrunner-demo"],
+            "instances": [self.showrunner_timer("demo")],
             "phase": {"kind": "replying", "user_wrote_at": 100},
         })
         calls_after_first = self.calls(self.notifier_log)
@@ -302,7 +714,7 @@ class ConversationPauseTests(ConversationPauseFixture):
     def test_a_stopped_showrunner_timer_is_never_recorded_or_resumed(self) -> None:
         # A production on demand keeps its showrunner timer stopped. The pause has nothing to stop,
         # so it writes no record, and a resume leaves the timer stopped.
-        showrunner = self.create_instance("showrunner-show", enabled=False)
+        showrunner = self.create_instance(self.showrunner_timer("show"), enabled=False)
         result = self.run_prompt("hello")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.pause_root / f"{SESSION}.json").exists())
@@ -448,7 +860,7 @@ class ConversationPauseTests(ConversationPauseFixture):
         self.assertFalse((self.pause_root / f"{SESSION}.json").exists())
 
     def test_peer_prompt_does_not_pause_a_showrunner_session(self) -> None:
-        instance = self.create_instance("showrunner-demo")
+        instance = self.create_instance(self.showrunner_timer("demo"))
         result = self.run_prompt(cross_session("natedev", "continue"))
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
         self.assertTrue((instance / "state").read_text().startswith("ENABLED=1\n"))
@@ -496,7 +908,7 @@ class ConversationPauseTests(ConversationPauseFixture):
         self.assertFalse((self.escalate_root / "typed").exists())
 
     def test_subagent_hand_back_does_not_pause_reports(self) -> None:
-        instance = self.create_instance("showrunner-demo")
+        instance = self.create_instance(self.showrunner_timer("demo"))
         hand_back = (
             '<agent-message from="a715bbb613f1bc07c">\n'
             "[Subagent hand-back] fixed the recorder</agent-message>"
@@ -512,7 +924,8 @@ class ConversationPauseTests(ConversationPauseFixture):
         self.assertFalse((self.escalate_root / "typed").exists())
 
     def test_recorded_scheduled_prompt_does_not_pause_but_different_prompt_does(self) -> None:
-        instance = self.create_instance("unit-abc")
+        self.record_activity()
+        instance = self.create_instance(self.showrunner_timer("demo"))
         recorded = self.run_stop(
             extra={"session_crons": [scheduled_wakeup("  recurring status  ")]}
         )
@@ -520,11 +933,61 @@ class ConversationPauseTests(ConversationPauseFixture):
             (recorded.returncode, recorded.stdout, recorded.stderr), (0, "", "")
         )
 
-        scheduled = self.run_prompt("recurring status")
+        for arrival in (1, 2):
+            with self.subTest(recurring_arrival=arrival):
+                scheduled = self.run_prompt("recurring status")
+                self.assertEqual(
+                    (scheduled.returncode, scheduled.stdout, scheduled.stderr), (0, "", "")
+                )
+                self.assertEqual(self.scheduled_prompts(), ["  recurring status  "])
 
-        self.assertEqual(
-            (scheduled.returncode, scheduled.stdout, scheduled.stderr), (0, "", "")
+        prompt = (
+            "P7 ETA 07:00 EST is due. If the Phase 7 landing notice is not sent, "
+            "send hana a new ETA with what slowed it."
         )
+        tasks = [scheduled_wakeup(prompt, task_id=task_id, recurring=False)
+                 for task_id in ("first-eta", "3aabfc24")]
+        recorded = self.run_stop(extra={"session_crons": tasks})
+        self.assertEqual((recorded.returncode, recorded.stdout, recorded.stderr), (0, "", ""))
+        for arrival in (1, 2):
+            with self.subTest(one_shot_arrival=arrival):
+                scheduled = self.run_prompt(prompt)
+                self.assertEqual(
+                    (scheduled.returncode, scheduled.stdout, scheduled.stderr), (0, "", "")
+                )
+                if arrival == 1:
+                    self.assertEqual(json.loads(self.scheduled_prompts_path().read_text()), [
+                        {"id": "3aabfc24", "prompt": prompt, "recurring": False}])
+                    stopped = self.run_stop(extra={"session_crons": [
+                        scheduled_wakeup("a new task", task_id="new-task")]})
+                    self.assertEqual((stopped.returncode, stopped.stdout, stopped.stderr), (0, "", ""))
+                    self.assertEqual(self.scheduled_prompts(), ["a new task", prompt])
+                else:
+                    self.assertEqual(self.scheduled_prompts(), ["a new task"])
+        self.assertEqual([call[2] for call in self.activity_calls(4)], ["ScriptPrompt"] * 4)
+
+        rows = (
+            (False, ("check build B", "check build A"), ["check build… [+40 chars]"], 6),
+            (True, ("check build B", "check build A", "check build B"),
+             ["check build… [+40 chars]", "check build B"], 9),
+        )
+        for recurring_b, arrivals, remaining_after_b, activity_count in rows:
+            with self.subTest(recurring_b=recurring_b):
+                recorded = self.run_stop(extra={"session_crons": [
+                    scheduled_wakeup("check build… [+40 chars]", task_id="build-a", recurring=False),
+                    scheduled_wakeup("check build B", task_id="build-b", recurring=recurring_b),
+                ]})
+                self.assertEqual((recorded.returncode, recorded.stdout, recorded.stderr), (0, "", ""))
+                for arrival, prompt in enumerate(arrivals):
+                    with self.subTest(overlapping_prompt=prompt, arrival=arrival):
+                        scheduled = self.run_prompt(prompt)
+                        self.assertEqual(
+                            (scheduled.returncode, scheduled.stdout, scheduled.stderr), (0, "", "")
+                        )
+                        if arrival == 0:
+                            self.assertEqual(self.scheduled_prompts(), remaining_after_b)
+                self.assertEqual([call[2] for call in self.activity_calls(activity_count)],
+                                 ["ScriptPrompt"] * activity_count)
         self.assertTrue((instance / "state").read_text().startswith("ENABLED=1\n"))
         self.assertFalse((self.escalate_root / "typed").exists())
         self.assertFalse((self.pause_root / f"{SESSION}.json").exists())
@@ -605,35 +1068,35 @@ class ConversationPauseTests(ConversationPauseFixture):
             self.assertIsInstance(context, conversation_pause.ContextOnly)
 
     def test_cli_resume_skips_missing_instance_and_deletes_record(self) -> None:
-        instance = self.create_instance("showrunner-demo", enabled=False, paused=True)
+        instance = self.create_instance(self.showrunner_timer("demo"), enabled=False, paused=True)
         record_path = self.write_record(
             {"kind": "replying", "user_wrote_at": 1},
-            instances=("showrunner-demo", "unit-gone"), scheduled=False,
+            instances=(self.showrunner_timer("demo"), "unit-gone"), scheduled=False,
         )
         result = self.run_cli("resume")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "automatic updates on: dailies\n")
-        self.assertEqual(self.calls(self.notifier_log), [["unpause", "showrunner-demo"]])
+        self.assertEqual(result.stdout, "automatic updates on: status reports\n")
+        self.assertEqual(self.calls(self.notifier_log), [["unpause", self.showrunner_timer("demo")]])
         self.assertTrue((instance / "state").read_text().startswith("ENABLED=1\n"))
         self.assertFalse(record_path.exists())
 
     def test_a_timer_stopped_during_the_pause_stay_stopped_at_resume(self) -> None:
-        dailies = self.create_instance("showrunner-demo")
+        reports = self.create_instance(self.showrunner_timer("demo"))
         unit_report = self.create_instance("unit-abc")
         _ = self.run_prompt("hello", now=100)
-        # The showrunner stops its dailies on purpose while the user talks.
-        self.set_enabled(dailies, False)
+        # The showrunner stops its reports on purpose while the user talks.
+        self.set_enabled(reports, False)
 
         result = self.run_cli("resume")
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "automatic updates on: status reports\n")
         self.assertTrue((unit_report / "state").read_text().startswith("ENABLED=1\n"))
-        self.assertTrue((dailies / "state").read_text().startswith("ENABLED=0\n"))
+        self.assertTrue((reports / "state").read_text().startswith("ENABLED=0\n"))
         self.assertFalse((self.pause_root / f"{SESSION}.json").exists())
 
     def test_a_timer_stopped_before_the_pause_stay_stopped_at_resume(self) -> None:
-        dailies = self.create_instance("showrunner-demo", enabled=False)
+        reports = self.create_instance(self.showrunner_timer("demo"), enabled=False)
         unit_report = self.create_instance("unit-abc")
         _ = self.run_prompt("hello", now=100)
         self.assertEqual(self.record()["instances"], ["unit-abc"])
@@ -643,14 +1106,14 @@ class ConversationPauseTests(ConversationPauseFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "automatic updates on: status reports\n")
         self.assertTrue((unit_report / "state").read_text().startswith("ENABLED=1\n"))
-        self.assertTrue((dailies / "state").read_text().startswith("ENABLED=0\n"))
+        self.assertTrue((reports / "state").read_text().startswith("ENABLED=0\n"))
 
     def test_the_timeout_return_leaves_what_was_stopped_during_the_pause(self) -> None:
-        dailies = self.create_instance("showrunner-demo", enabled=False)
+        reports = self.create_instance(self.showrunner_timer("demo"), enabled=False)
         unit_report = self.create_instance("unit-abc", enabled=False, paused=True)
         _ = self.create_instance("conversation-pause", run="tick")
         _ = self.write_record(
-            asked_read(100, 1), instances=("showrunner-demo", "unit-abc"),
+            asked_read(100, 1), instances=(self.showrunner_timer("demo"), "unit-abc"),
         )
 
         tick = self.run_cli("tick", now=400)
@@ -658,14 +1121,14 @@ class ConversationPauseTests(ConversationPauseFixture):
         self.assertEqual(tick.returncode, 0, tick.stderr)
         self.assertEqual(self.record()["phase"], {"kind": "returned", "returned_at": 400})
         self.assertTrue((unit_report / "state").read_text().startswith("ENABLED=1\n"))
-        self.assertTrue((dailies / "state").read_text().startswith("ENABLED=0\n"))
+        self.assertTrue((reports / "state").read_text().startswith("ENABLED=0\n"))
 
     def test_a_tick_drops_what_was_stopped_by_hand_from_the_pause_record(self) -> None:
-        dailies = self.create_instance("showrunner-demo")
+        reports = self.create_instance(self.showrunner_timer("demo"))
         _ = self.create_instance("unit-abc")
         _ = self.create_instance("conversation-pause", run="tick")
         _ = self.run_prompt("hello", now=100)
-        self.set_enabled(dailies, False)
+        self.set_enabled(reports, False)
 
         tick = self.run_cli("tick", now=150)
 
@@ -675,9 +1138,9 @@ class ConversationPauseTests(ConversationPauseFixture):
     def test_a_record_from_before_the_pause_marks_restarts_nothing(self) -> None:
         # Records written before `notifier.sh pause` existed name timers stopped with no mark;
         # nothing tells them from ones stopped on purpose.
-        instance = self.create_instance("showrunner-demo", enabled=False)
+        instance = self.create_instance(self.showrunner_timer("demo"), enabled=False)
         record_path = self.write_record(
-            {"kind": "replying", "user_wrote_at": 1}, instances=("showrunner-demo",),
+            {"kind": "replying", "user_wrote_at": 1}, instances=(self.showrunner_timer("demo"),),
         )
 
         result = self.run_cli("resume")
@@ -719,11 +1182,11 @@ class ConversationPauseTests(ConversationPauseFixture):
         self.assertEqual(self.run_cli("status").stdout, "not paused\n")
         _ = self.write_record(
             {"kind": "replying", "user_wrote_at": 1},
-            instances=("unit-abc", "showrunner-demo"),
+            instances=("unit-abc", self.showrunner_timer("demo")),
         )
         self.assertEqual(
             self.run_cli("status").stdout,
-            "paused: dailies, status reports (replying)\n",
+            "paused: status reports (replying)\n",
         )
         kept = self.run_cli("keep")
         self.assertEqual(kept.returncode, 0, kept.stderr)
@@ -774,10 +1237,13 @@ class ConversationPauseTests(ConversationPauseFixture):
         self.assertEqual(self.record(), before)
 
     def test_stop_hook_records_scheduled_prompts_without_pause_record(self) -> None:
+        path = self.scheduled_prompts_path()
+        path.parent.mkdir(parents=True)
+        _ = path.write_text(json.dumps(["an old scheduled prompt"]))
         result = self.run_stop(extra={
             "session_crons": [
                 scheduled_wakeup("first scheduled prompt"),
-                scheduled_wakeup("second scheduled prompt"),
+                scheduled_wakeup("second scheduled prompt", task_id="scheduled-2"),
             ]
         })
 
@@ -880,7 +1346,7 @@ class ConversationPauseTests(ConversationPauseFixture):
     def test_tick_asks_nothing_when_no_paused_schedule_still_exists(self) -> None:
         path = self.write_record(
             {"kind": "quiet", "user_wrote_at": 10, "reply_ended_at": 100},
-            instances=("showrunner-example",), scheduled=False,
+            instances=(self.showrunner_timer("example"),), scheduled=False,
         )
         result = self.run_cli("tick", now=1_000)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1359,12 +1825,12 @@ print("SENT: delivered")
         self.assertTrue((instance / "state").read_text().startswith("ENABLED=0\n"))
 
     def test_question_timeout_returns_updates_and_late_yes_removes_record(self) -> None:
-        instance = self.create_instance("showrunner-demo", enabled=False, paused=True)
+        instance = self.create_instance(self.showrunner_timer("demo"), enabled=False, paused=True)
         unit_report = self.create_instance("unit-abc", enabled=False, paused=True)
         watcher = self.create_instance("conversation-pause", run="tick")
         _ = self.write_record(
             asked_read(100, 1),
-            instances=("showrunner-demo", "unit-abc"),
+            instances=(self.showrunner_timer("demo"), "unit-abc"),
         )
         tick = self.run_cli("tick", now=400)
         self.assertEqual(tick.returncode, 0, tick.stderr)
@@ -1378,7 +1844,7 @@ print("SENT: delivered")
         )
         self.assertTrue((instance / "state").read_text().startswith("ENABLED=1\n"))
         self.assertTrue((unit_report / "state").read_text().startswith("ENABLED=1\n"))
-        self.assertIn(["unpause", "showrunner-demo"], self.calls(self.notifier_log))
+        self.assertIn(["unpause", self.showrunner_timer("demo")], self.calls(self.notifier_log))
         self.assertIn(["unpause", "unit-abc"], self.calls(self.notifier_log))
         self.assertNotIn(["remove", "conversation-pause"], self.calls(self.notifier_log))
         self.assertTrue(watcher.exists())
@@ -1452,11 +1918,11 @@ print("SENT: delivered")
         )
 
     def test_kept_off_session_end_restores_items_and_removes_watcher(self) -> None:
-        instance = self.create_instance("showrunner-demo", enabled=False, paused=True)
+        instance = self.create_instance(self.showrunner_timer("demo"), enabled=False, paused=True)
         watcher = self.create_instance("conversation-pause", run="tick")
         record_path = self.write_record(
             {"kind": "kept_off"},
-            instances=("showrunner-demo",),
+            instances=(self.showrunner_timer("demo"),),
         )
         running = self.run_cli("tick", now=100)
         self.assertEqual(running.returncode, 0, running.stderr)
@@ -1502,10 +1968,10 @@ print("SENT: delivered")
         self.assertEqual(calls.count(["unpause", restored.name]), 1)
 
     def test_missing_session_returns_updates_and_deletes_record(self) -> None:
-        instance = self.create_instance("showrunner-demo", enabled=False, paused=True)
+        instance = self.create_instance(self.showrunner_timer("demo"), enabled=False, paused=True)
         _ = self.write_record(
             {"kind": "replying", "user_wrote_at": 10},
-            instances=("showrunner-demo",),
+            instances=(self.showrunner_timer("demo"),),
         )
         result = self.run_cli(
             "tick", now=20, extra_env={"SESSION_RUNNING": "0"}
@@ -1629,84 +2095,6 @@ print("SENT: delivered")
             self.record("kept-session")["phase"], {"kind": "kept_off"}
         )
 
-    def test_open_reviews_leave_all_phases_byte_identical(self) -> None:
-        asked_instance = self.create_instance(
-            "showrunner-asked", session_id="asked-session", enabled=False, paused=True
-        )
-        quiet_instance = self.create_instance(
-            "showrunner-quiet", session_id="quiet-session", enabled=False, paused=True
-        )
-        returned_instance = self.create_instance(
-            "showrunner-returned", session_id="returned-session", enabled=False, paused=True
-        )
-        _ = self.create_instance("conversation-pause", run="tick")
-        paths = {
-            "asked": self.write_record(
-                asked_read(100, 1),
-                instances=(asked_instance.name,),
-                session_id="asked-session",
-            ),
-            "quiet": self.write_record(
-                {"kind": "quiet", "user_wrote_at": 10, "reply_ended_at": 100},
-                instances=(quiet_instance.name,),
-                session_id="quiet-session",
-            ),
-            "returned": self.write_record(
-                {"kind": "returned", "returned_at": 100},
-                instances=(returned_instance.name,),
-                session_id="returned-session",
-            ),
-        }
-        review_root = self.showrunner_root / "review-paused"
-        review_root.mkdir(parents=True)
-        review_paths = [review_root / f"{slug}.json" for slug in paths]
-        for review_path in review_paths:
-            _ = review_path.write_text("{}\n")
-        before = {slug: path.read_bytes() for slug, path in paths.items()}
-
-        held = self.run_cli("tick", now=1_000)
-        self.assertEqual(held.returncode, 0, held.stderr)
-        self.assertEqual(
-            {slug: path.read_bytes() for slug, path in paths.items()}, before
-        )
-        self.assertEqual(self.calls(self.send_log), [])
-        self.assertEqual(
-            [call for call in self.calls(self.notifier_log) if call[0] == "unpause"],
-            [],
-        )
-
-        for review_path in review_paths:
-            review_path.unlink()
-        advanced = self.run_cli("tick", now=1_000)
-        self.assertEqual(advanced.returncode, 0, advanced.stderr)
-        self.assertEqual(
-            self.record("asked-session")["phase"],
-            {"kind": "returned", "returned_at": 1_000},
-        )
-        self.assertEqual(
-            self.record("quiet-session")["phase"],
-            asked_not_read(1_000),
-        )
-        self.assertFalse(paths["returned"].exists())
-        self.assertEqual(len(self.calls(self.send_log)), 1)
-
-    def test_review_file_is_ignored_without_a_showrunner_item(self) -> None:
-        instance = self.create_instance("unit-abc", enabled=False, paused=True)
-        _ = self.create_instance("conversation-pause", run="tick")
-        _ = self.write_record(
-            asked_read(100, 1),
-            instances=("unit-abc",),
-        )
-        review_path = self.showrunner_root / "review-paused/demo.json"
-        review_path.parent.mkdir(parents=True)
-        _ = review_path.write_text("{}\n")
-
-        result = self.run_cli("tick", now=400)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(
-            self.record()["phase"], {"kind": "returned", "returned_at": 400}
-        )
-        self.assertTrue((instance / "state").read_text().startswith("ENABLED=1\n"))
 
     def test_unreadable_record_does_not_block_another_session(self) -> None:
         instance = self.create_instance("unit-abc", enabled=False, paused=True)
@@ -1756,7 +2144,7 @@ print("SENT: delivered")
 
     def test_release_leaves_out_what_was_stopped_by_hand_since_the_pause(self) -> None:
         paused = self.create_instance("unit-abc", enabled=False, paused=True)
-        stopped = self.create_instance("showrunner-demo", enabled=False)
+        stopped = self.create_instance(self.showrunner_timer("demo"), enabled=False)
         _ = self.write_record(
             {"kind": "replying", "user_wrote_at": 1},
             instances=(paused.name, stopped.name),
@@ -1816,6 +2204,17 @@ print("SENT: delivered")
             released = conversation_pause.release("never-paused")
 
         self.assertIs(released, conversation_pause.NoPauseRecord.ABSENT)
+
+    def test_a_root_left_on_disk_does_not_stop_the_next_setup(self) -> None:
+        # bugBV: a detached child wrote into the next test's root, so its removal failed and
+        # every later setUp met that root. This root stays on disk while the next setUp runs.
+        later = type(self)("test_release_is_not_a_command_line_verb")
+        later.setUp()
+        self.addCleanup(later.doCleanups)
+
+        self.assertTrue(self.root.is_dir())
+        self.assertNotEqual(later.root, self.root)
+        self.assertTrue((later.root / "notifier.py").is_file())
 
     def test_release_is_not_a_command_line_verb(self) -> None:
         result = self.run_cli("release", SESSION)

@@ -10,16 +10,18 @@
 # at once -- rather than N-1 point-to-point sends that can each fail.
 #
 # Usage:
-#   board.sh post    <session_dir> <agent> <kind> <message...>
-#   board.sh read    <session_dir> [--since N] [--from AGENT] [--kind KIND]
+#   board.sh post    [<session_dir>] <agent> <kind> <message...>
+#   board.sh read    [<session_dir>] [--since N] [--from AGENT] [--kind KIND]
 #   board.sh acquire <session_dir> <agent> <resource> [--pid PID] [--hold SECONDS] [--wait SECONDS]
 #                    (with --pid, the wait ends when that pid is gone: exit 4)
 #   board.sh release <session_dir> <agent> <resource> [--pid PID]
 #                    (without --pid, a token recorded for a live pid is refused)
 #   board.sh renew   <session_dir> <agent> <resource> [--hold SECONDS] [--pid PID]
-#   board.sh role    <session_dir> <slot> <role> [note...]
+#   board.sh role    [<session_dir>] <slot> <role> [note...]
 #   board.sh roles   <session_dir>
 #   board.sh locks   <session_dir>
+#
+# post, read, and role use UNIT_RUN_DIR when the first argument is not an absolute path.
 #
 # Post kinds (a closed set, so peers can scan for what concerns them):
 #   register  — "I am <slot>, opening in <role>". The launcher stamps the same
@@ -51,11 +53,18 @@
 # exactly one of N racing acquirers creates the directory and the rest fail.
 
 set -euo pipefail
-UNIT_ENV_SHIM="${BASH_SOURCE[0]%/*}/../lib/unit_env.sh"
+BOARD_SCRIPT=${BASH_SOURCE[0]}
+[[ ! -L "$BOARD_SCRIPT" && "$BOARD_SCRIPT" == */* ]] || BOARD_SCRIPT=$(readlink -f -- "$BOARD_SCRIPT")
+BOARD_DIR=${BOARD_SCRIPT%/*}
+# shellcheck source=/dev/null
+source "$BOARD_DIR/file_lock.sh"
+UNIT_ENV_SHIM="$BOARD_DIR/../lib/unit_env.sh"
 [[ ! -r "$UNIT_ENV_SHIM" ]] || source "$UNIT_ENV_SHIM"
 
 MAX_MESSAGE_CHARS=900
 DEFAULT_HOLD_SECONDS=900
+# shellcheck source=/dev/null
+source "$BOARD_DIR/../lib/conf.sh"
 
 die() { printf 'board.sh: %s\n' "$1" >&2; exit 2; }
 
@@ -84,15 +93,18 @@ now_epoch() {
 # One line, no control characters, bounded length: the three properties that
 # keep a concurrent append atomic and the log parseable.
 flatten() {
-  "${BASH_SOURCE[0]%/*}/../lib/py" -c '
-import sys
-text = sys.argv[2].translate(str.maketrans({"\n": " ", "\r": " ", "\t": " "}))
-print("".join(character for character in text if character.isprintable())[:int(sys.argv[1])], end="")
-' "$MAX_MESSAGE_CHARS" "$*"
+  # Clean as UTF-8 in every caller locale; glibc builds C.UTF-8 in and the Mac has en_US.UTF-8.
+  local LC_ALL text="$*" probe=$'\xc3\xa9'
+  for LC_ALL in C.UTF-8 en_US.UTF-8 UTF-8; do ((${#probe} == 1)) && break; done 2>/dev/null
+  text=${text//$'\n'/ }
+  text=${text//$'\r'/ }
+  text=${text//$'\t'/ }
+  text=${text//[^[:print:]]/}
+  printf '%s' "${text:0:MAX_MESSAGE_CHARS}"
 }
 
 # `ask` and `answer` are deliberately absent. A question to a peer is a message
-# now -- SendMessage for a claude member, codex_mesh.py for a codex one -- and
+# through its native session, and
 # leaving the kinds here would give a worker two ways to ask one question,
 # with the board's way being the one nobody is listening on. Every kind that
 # remains is a record something later reads back: the progress table, a peer
@@ -168,11 +180,7 @@ lock_guard() {
     return 2
   fi
   local status
-  if python3 -c 'import fcntl, sys
-try:
-    fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)
-except BlockingIOError:
-    sys.exit(75)' 9 2>/dev/null; then
+  if lock_file_descriptor 9 nonblocking 2>/dev/null; then
     return 0
   else
     status=$?
@@ -182,18 +190,19 @@ except BlockingIOError:
   return 2
 }
 
-# A momentary board operation must not look like lost ownership. Bound each
-# guard wait; status 2 is inconclusive, distinct from an ownership refusal.
 wait_lock_guard() {
-  local attempt status
-  for ((attempt=0; attempt<200; attempt++)); do
+  local attempt status attempts delay_ms delay
+  attempts="$(conf_value direct token_guard_attempts)" || return 2
+  delay_ms="$(conf_value direct token_guard_delay_ms)" || return 2
+  printf -v delay '%d.%03d' "$(( delay_ms / 1000 ))" "$(( delay_ms % 1000 ))"
+  for ((attempt=0; attempt<attempts; attempt++)); do
     if lock_guard "$1"; then
       return 0
     else
       status=$?
     fi
     (( status == 1 )) || return "$status"
-    sleep 0.05
+    sleep "$delay"
   done
   return 2
 }
@@ -221,6 +230,38 @@ pid_is_gone() {
   fi
 }
 
+owned_group_matches() {
+  local dir="$1"
+  [[ -f "$dir/owned" ]] || return 1
+  "$BOARD_DIR/../lib/py" - "$dir/owned" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+from scripts.lib.process_start import Gone, Started, Unreadable, process_start, process_start_format
+try:
+    record = json.loads(Path(sys.argv[1]).read_text())
+    group, start = record["group"], record["start"]
+    if type(group) is not int or group <= 1 or not isinstance(start, str) or not start:
+        raise ValueError("invalid owner record")
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+result = process_start(group)
+if record.get("start_format") != process_start_format():
+    # Retain a group with an unknown format unless the group is gone.
+    if not isinstance(result, Gone):
+        sys.exit(0)
+    from scripts.lib.process_group import send_process_group
+    try:
+        send_process_group(group, 0)
+    except ProcessLookupError:
+        sys.exit(1)
+    except PermissionError:
+        pass
+    sys.exit(0)
+sys.exit(0 if isinstance(result, Unreadable) or result == Started(start) else 1)
+PYTHON
+}
+
 lock_stale_reason() {
   local holder_pid
   holder_pid="$(cat "$1/holder_pid" 2>/dev/null || true)"
@@ -229,39 +270,11 @@ lock_stale_reason() {
     return 0
   fi
   if lock_is_expired "$1"; then
-    # A running step's group identity proves that its live holder still uses
-    # this lease. Expiry alone must not admit another build alongside it.
-    if [[ "$holder_pid" =~ ^[1-9][0-9]*$ ]] && [[ -f "$1/owned" ]] \
-        && owned_group_matches "$1/owned"; then
-      return 1
-    fi
+    if owned_group_matches "$1"; then return 1; fi
     printf 'expired'
     return 0
   fi
   return 1
-}
-
-owned_group_matches() {
-  python3 - "$1" "${BASH_SOURCE[0]%/*}/../lib" <<'PY'
-import json
-from pathlib import Path
-import sys
-
-sys.path.insert(0, sys.argv[2])
-from process_start import Started, Unreadable, matches_stored_start, read_process_start
-
-try:
-    record = json.loads(Path(sys.argv[1]).read_text())
-    group = int(record['group'])
-    if group <= 0:
-        sys.exit(1)
-    result = read_process_start(group)
-    # An unreadable identity is no proof that this live holder stopped.
-    sys.exit(0 if isinstance(result, Unreadable) or
-             isinstance(result, Started) and matches_stored_start(group, result, str(record['start'])) else 1)
-except (OSError, ValueError, KeyError, TypeError):
-    sys.exit(1)
-PY
 }
 
 write_lock_meta() {
@@ -276,21 +289,22 @@ write_lock_meta() {
 cleanup_owned_group() {
   local dir="$1"
   [[ -f "$dir/owned" ]] || return 0
-  python3 - "$dir/owned" "${BASH_SOURCE[0]%/*}/../lib" <<'PY'
+  "$BOARD_DIR/../lib/py" - "$dir/owned" "$BOARD_DIR/../lib" <<'PY'
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
-import signal
 import subprocess
 import sys
 import time
 
-sys.path.insert(0, sys.argv[2])
-from process_start import Started, Zombie, matches_stored_start, read_process_start
-
 record = Path(sys.argv[1])
+
+from scripts.lib.process_start import Started, Zombie, process_start
+
+def identity(pid: int) -> str | None:
+    result = process_start(pid)
+    return result.start if isinstance(result, (Started, Zombie)) else None
 
 def live_group(group: int) -> bool:
     try:
@@ -310,16 +324,14 @@ except (OSError, ValueError, KeyError, TypeError):
     print('board.sh: invalid step ownership record', file=sys.stderr)
     sys.exit(1)
 
-identity = read_process_start(group)
-# A zombie leader still owns its PID while live children remain in the group.
-if not isinstance(identity, (Started, Zombie)) or not matches_stored_start(group, identity, start):
+if identity(group) != start:
     if live_group(group):
         print('board.sh: step group leader identity changed', file=sys.stderr)
         sys.exit(1)
     sys.exit(0)
 
 try:
-    os.killpg(group, signal.SIGKILL)
+    if (sent := subprocess.run([str(Path(sys.argv[2]).resolve() / "py"), str(Path(sys.argv[2]).resolve() / "process_group.py"), str(group), "KILL"], capture_output=True, text=True)).returncode: raise ProcessLookupError if sent.returncode == 3 else SystemExit("board.sh: process group helper failed: " + " ".join(sent.stderr.splitlines()))
 except ProcessLookupError:
     pass
 
@@ -380,7 +392,9 @@ cmd_acquire() {
           previous="$(lock_holder "$dir")"
           previous_pid="$(cat "$dir/holder_pid" 2>/dev/null || true)"
           reclaimed_holders="$(cat "$dir/reclaimed_holders" 2>/dev/null || true)"
-          if [[ "$reason" == pid\ * ]] && ! cleanup_owned_group "$dir"; then
+          # A stale same-slot claim can change holders without ending the old step.
+          # Other slots must retain a live group with a different start.
+          if [[ "$reason" != expired || "$previous" != "$agent" ]] && ! cleanup_owned_group "$dir"; then
             exec 9>&-
             return 1
           fi
@@ -607,6 +621,14 @@ main() {
   local command="${1:-}"
   [[ -n "$command" ]] || die "usage: board.sh {post|read|acquire|release|renew|role|roles|locks} <session_dir> ..."
   shift
+  case "$command" in
+    post|read|role)
+      if [[ "${1:-}" != /* ]]; then
+        [[ -n "${UNIT_RUN_DIR:-}" ]] || die "$command needs <session_dir> or UNIT_RUN_DIR"
+        set -- "$UNIT_RUN_DIR" "$@"
+      fi
+      ;;
+  esac
   case "$command" in
     post)    cmd_post "$@" ;;
     read)    cmd_read "$@" ;;

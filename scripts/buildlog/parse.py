@@ -12,9 +12,15 @@ than 0: None means "not measured", never "zero".
 
 from __future__ import annotations
 
+import os
 import re
-from pathlib import PurePath
-from typing import TypedDict
+import shlex
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path, PurePath
+from typing import BinaryIO, NotRequired, TypedDict
+
+from scripts.lib import conf
 
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
 
@@ -36,13 +42,12 @@ LOCATION = re.compile(r"^\s*--> (\S.*)$")
 # progress counter ("(───)" on a retried attempt) and binary then test.
 TEST_LINE = re.compile(
     r"^\s*(?:TRY (\d+) )?([A-Z][A-Z0-9-]*) \[\s*>?\s*(\d+(?:\.\d+)?)s\]\s+"
-    + r"(?:\((?:\s*\d+/\d+|[─-]+)\)\s+)?(\S+)\s+(\S.*?)\s*$"
+    + r"(?:\((\s*\d+/\d+|[─-]+)\)\s+)?(\S+)\s+(\S.*?)\s*$"
 )
 SUMMARY = re.compile(r"^\s*Summary \[\s*[\d.]+s\]\s+(\d+)(?:/\d+)? tests? run:(.*)$")
 NOT_RESULT = frozenset({"START", "DELAY", "RETRY", "CANCEL", "SKIP", "FLAKY", "SETUP"})
 PASSED = frozenset({"PASS", "LEAK", "TMPASS"})
 TIMED_OUT = frozenset({"TIMEOUT", "TMT"})
-SLOW_TEST_S = 1.0
 
 MEND_APPLIED = re.compile(r"^\s*mend: applied\b(.*)$")
 MEND_NONE = re.compile(r"^\s*mend: no\b.*\bfix(?:es)? available")
@@ -62,6 +67,11 @@ class TestRow(TypedDict):
     slow: bool
 
 
+class ObservedNextestTests(TypedDict):
+    by_binary: dict[str, list[str]]
+    complete: bool
+
+
 class LogFacts(TypedDict):
     finished_s: float | None
     crates_compiled: int | None
@@ -75,6 +85,7 @@ class LogFacts(TypedDict):
     tests_flaky: int | None
     tests_retried: int | None
     tests: list[TestRow] | None
+    observed_tests: NotRequired[ObservedNextestTests]
     mend_fixes: int | None
     mend_check_s: float | None
     mend_s: float | None
@@ -103,20 +114,103 @@ def no_facts() -> LogFacts:
     }
 
 
-def command_words(argv: list[str]) -> list[str]:
-    """argv without a leading `env` and its options and NAME=VALUE words."""
-    if not argv or PurePath(argv[0]).name != "env":
-        return argv
-    index = 1
-    while index < len(argv):
-        word = argv[index]
-        if word in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
-            index += 2
-        elif word.startswith("-") or "=" in word:
-            index += 1
+def command_context(argv: list[str], cwd: str, environment: Mapping[str, str]) -> tuple[list[str], str, dict[str, str]]:
+    """Apply env options and assignments before identifying the command."""
+    words, effective = list(argv), dict(environment)
+    if not words or PurePath(words[0]).name != "env":
+        return words, cwd, effective
+    position, options = 1, True
+    while position < len(words):
+        word = words[position]
+        if options and word == "--":
+            options = False
+        elif options and word in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+            if position + 1 >= len(words):
+                return [], cwd, effective
+            value = words[position + 1]
+            if word in ("-u", "--unset"):
+                _ = effective.pop(value, None)
+            elif word in ("-C", "--chdir"):
+                cwd = str((Path(cwd) / value).resolve())
+            else:
+                words[position:position + 2] = shlex.split(value)
+                continue
+            position += 1
+        elif options and word.startswith("--unset="):
+            _ = effective.pop(word.partition("=")[2], None)
+        elif options and word.startswith("--chdir="):
+            cwd = str((Path(cwd) / word.partition("=")[2]).resolve())
+        elif options and word in ("-i", "--ignore-environment", "-"):
+            effective.clear()
+        elif options and word in ("-v", "--debug"):
+            pass
+        elif "=" in word and not word.startswith("-"):
+            name, _, value = word.partition("=")
+            effective[name] = value
+            options = False
         else:
             break
-    return argv[index:]
+        position += 1
+    return words[position:], cwd, effective
+
+
+def command_words(argv: list[str]) -> list[str]:
+    """Return the command after its env options and assignments."""
+    return command_context(argv, os.getcwd(), {})[0]
+
+
+CARGO_BUILD_VERBS = frozenset({
+    "build", "b", "check", "c", "clippy", "test", "t", "nextest", "run", "r", "bench", "doc", "d",
+    "rustc", "rustdoc", "fix", "install", "miri", "mend",
+})
+CARGO_VALUE_OPTIONS = frozenset({
+    "-C", "--config", "-Z", "--color", "--manifest-path", "--lockfile-path", "--target-dir", "--target",
+    "-j", "--jobs", "-p", "--package", "--exclude", "-F", "--features", "--profile", "--message-format",
+    "--artifact-dir", "--out-dir",
+})
+
+
+def cargo_subcommand_index(arguments: Sequence[str]) -> int | None:
+    """Find cargo's subcommand with the cargo wrapper's toolchain, option and value rules."""
+    skip_value = False
+    for index, argument in enumerate(arguments):
+        if skip_value:
+            skip_value = False
+        elif argument in CARGO_VALUE_OPTIONS:
+            skip_value = True
+        elif not argument.startswith(("+", "-")):
+            return index
+    return None
+
+
+CI_CARGO_FRONT = "ci_cargo_front.py"
+
+
+@dataclass(frozen=True)
+class CargoFrontCall:
+    """The CI cargo front's own options, each "" when absent, and the words it gives cargo."""
+    front: str
+    shared_folder: str
+    cargo: str
+    arguments: tuple[str, ...]
+
+
+def cargo_front_call(arguments: Sequence[str]) -> CargoFrontCall:
+    """Split the words after ci_cargo_front.py into its options and cargo's words."""
+    values = {"--front": "", "--shared-folder": "", "--cargo": ""}
+    rest = tuple(arguments)
+    for option in values:
+        if rest[:1] == (option,) and len(rest) > 1:
+            values[option], rest = rest[1], rest[2:]
+    if rest[:1] == ("--",):
+        rest = rest[1:]
+    return CargoFrontCall(values["--front"], values["--shared-folder"], values["--cargo"], rest)
+
+
+def cargo_subcommand(arguments: Sequence[str]) -> str:
+    """Return cargo's subcommand from the words after `cargo`, or "" when it has none."""
+    index = cargo_subcommand_index(arguments)
+    return "" if index is None else arguments[index]
 
 
 def step_name(argv: list[str]) -> str:
@@ -129,10 +223,32 @@ def step_name(argv: list[str]) -> str:
     program = PurePath(words[0]).name
     if program != "cargo":
         return program
-    rest = words[1:]
-    if rest and rest[0].startswith("+"):
-        rest = rest[1:]
-    return rest[0] if rest else "cargo"
+    return cargo_subcommand(words[1:]) or "cargo"
+
+
+NEXTEST_PASS_LEVELS = frozenset({"pass", "skip", "all"})
+
+
+def nextest_status_is_trusted(argv: Sequence[str], environment: Mapping[str, str]) -> bool:
+    """Require nextest to capture test output and report passing tests."""
+    words, _, effective = command_context(list(argv), os.getcwd(), environment)
+    status_level = effective.get("NEXTEST_STATUS_LEVEL", "pass")
+    progress = effective.get("NEXTEST_SHOW_PROGRESS", "")
+    if effective.get("NEXTEST_NO_CAPTURE", "").lower() in ("1", "true"):
+        return False
+    options = iter(words)
+    for word in options:
+        if word == "--":
+            return not any(arg in ("--nocapture", "--no-capture") for arg in options) and (
+                status_level in NEXTEST_PASS_LEVELS and progress != "only")
+        name, equals, value = word.partition("=")
+        if name in ("--no-capture", "--nocapture"):
+            return False
+        if name == "--status-level":
+            status_level = value if equals else next(options, "")
+        elif name == "--show-progress":
+            progress = value if equals else next(options, "")
+    return status_level in NEXTEST_PASS_LEVELS and progress != "only"
 
 
 def toolchain(argv: list[str]) -> str | None:
@@ -152,11 +268,44 @@ def manifest_path(argv: list[str]) -> str | None:
     return None
 
 
+def last_displayed_line(line: str) -> str:
+    """Keep the text after the last carriage return."""
+    return line.rstrip("\r").rsplit("\r", 1)[-1]
+
+
+def clean_line(line: str) -> str:
+    """Remove terminal controls and keep the last displayed text."""
+    return last_displayed_line(ANSI.sub("", line))
+
+
 def clean_lines(text: str) -> list[str]:
-    lines: list[str] = []
-    for raw in ANSI.sub("", text).split("\n"):
-        lines.append(raw.rstrip("\r").rsplit("\r", 1)[-1])
-    return lines
+    return [last_displayed_line(line) for line in ANSI.sub("", text).split("\n")]
+
+
+def bounded_displayed_lines(log: BinaryIO, limit: int) -> Iterator[str]:
+    """Read at most limit bytes at a time and keep one prefix per redraw."""
+    prefix = b""
+    last_frame = ""
+    while block := log.readline(limit):
+        complete = block.endswith(b"\n")
+        block = block.removesuffix(b"\n")
+        if complete and not prefix and not last_frame:
+            yield clean_line(block.decode("utf-8", errors="replace"))
+            continue
+        frames = block.split(b"\r")
+        unfinished = frames.pop()
+        for frame in frames:
+            prefix += frame[:limit - len(prefix)]
+            if prefix:
+                last_frame = clean_line(prefix.decode("utf-8", errors="replace")) or last_frame
+            prefix = b""
+        prefix += unfinished[:limit - len(prefix)]
+        if complete:
+            yield clean_line(prefix.decode("utf-8", errors="replace")) or last_frame
+            prefix = b""
+            last_frame = ""
+    if prefix or last_frame:
+        yield clean_line(prefix.decode("utf-8", errors="replace")) or last_frame
 
 
 def seconds(minutes: str | None, secs: str) -> float:
@@ -230,49 +379,79 @@ def result_status(word: str) -> str:
     return "failed"
 
 
-def test_results(lines: list[str]) -> tuple[list[TestRow], list[Summary]]:
-    """Per-test rows worth keeping, and the Summary counts.
+def nextest_slow_test_s() -> float:
+    """Read the nextest recording threshold at use."""
+    return conf.read("test_times").number("nextest_slow_test_s")
 
-    Only lines before the Summary count: nextest reprints the failed and flaky
-    ones after it. A row is kept for a test that failed, was retried, ran past
-    SLOW_TEST_S or was reported SLOW; the counts cover every test.
+
+@dataclass(frozen=True)
+class NextestResults:
+    timing_rows: list[TestRow]
+    summaries: list[Summary]
+    observed: ObservedNextestTests
+
+
+def test_results(lines: list[str]) -> NextestResults:
+    """Read result names and keep timing rows for failures, retries and slow tests.
+
+    Captured test output can contain a summary. Use the last summary to
+    exclude any results that nextest repeats after it.
     """
-    tests: dict[tuple[str, str], TestRow] = {}
+    summary_line = len(lines)
     summaries: list[Summary] = []
-    for line in lines:
-        found = SUMMARY.match(line)
-        if found:
+    for position in range(len(lines) - 1, -1, -1):
+        if found := SUMMARY.match(lines[position]):
             counts = summary_counts(found.group(2))
             counts["run"] = int(found.group(1))
             summaries.append(counts)
+            summary_line = position
+            break
+    tests: dict[tuple[str, str], TestRow] = {}
+    unfinished: set[tuple[str, str]] = set()
+    completed = 0
+    for position, line in enumerate(lines):
+        if position == summary_line:
             break
         match = TEST_LINE.match(line)
         if not match:
             continue
-        attempt_text, word, duration, binary, test = match.groups()
+        attempt_text, word, duration, progress, binary, test = match.groups()
         if word in NOT_RESULT:
             continue
+        name = (binary, test)
         row = tests.setdefault(
-            (binary, test),
+            name,
             {"binary": binary, "test": test, "status": "passed", "attempts": 0, "duration_s": None, "slow": False},
         )
         if word == "SLOW":
             row["slow"] = True
+            unfinished.add(name)
             continue
+        if progress and "/" not in progress:
+            unfinished.add(name)
+        else:
+            unfinished.discard(name)
+            completed += 1
         attempt = int(attempt_text) if attempt_text else 1
         if attempt >= row["attempts"]:
             row["attempts"] = attempt
             row["status"] = result_status(word)
             row["duration_s"] = float(duration)
+    if not tests:
+        return NextestResults([], summaries, {"by_binary": {}, "complete": False})
+    slow_test_s = nextest_slow_test_s()
     rows: list[TestRow] = []
+    names: dict[str, list[str]] = {}
     for row in tests.values():
+        names.setdefault(row["binary"], []).append(row["test"])
         if row["attempts"] == 0:
             row["attempts"] = 1
         if row["status"] == "passed" and row["attempts"] > 1:
             row["status"] = "flaky"
-        if row["status"] != "passed" or row["attempts"] > 1 or row["slow"] or (row["duration_s"] or 0) > SLOW_TEST_S:
+        if row["status"] != "passed" or row["attempts"] > 1 or row["slow"] or (row["duration_s"] or 0) > slow_test_s:
             rows.append(row)
-    return rows, summaries
+    complete = bool(summaries and not unfinished and completed == len(tests) == summaries[0]["run"])
+    return NextestResults(rows, summaries, {"by_binary": names, "complete": complete})
 
 
 def mend_fixes(lines: list[str]) -> int | None:
@@ -298,8 +477,8 @@ def sweep_freed(lines: list[str]) -> int:
     return freed
 
 
-def log_facts(step: str, text: str) -> LogFacts:
-    lines = clean_lines(text)
+def log_facts(step: str, *output: str, trust_nextest_status: bool = True) -> LogFacts:
+    lines = [line for stream in output for line in clean_lines(stream)]
     facts = no_facts()
     finished, mend_check, mend = build_seconds(lines)
     facts["finished_s"] = finished
@@ -309,7 +488,13 @@ def log_facts(step: str, text: str) -> LogFacts:
     facts["compiled_crate_names"] = names
     facts["crates_compiled"] = len(names)
     facts["warnings"], facts["errors"] = diagnostics(lines)
-    rows, summaries = test_results(lines)
+    results = test_results(lines)
+    rows, summaries = results.timing_rows, results.summaries
+    if step == "nextest":
+        if not trust_nextest_status:
+            facts["observed_tests"] = {"by_binary": {}, "complete": False}
+        elif results.observed["by_binary"]:
+            facts["observed_tests"] = results.observed
     if summaries or step == "nextest":
         facts["tests"] = rows
         facts["tests_retried"] = sum(1 for row in rows if row["attempts"] > 1)
@@ -323,3 +508,21 @@ def log_facts(step: str, text: str) -> LogFacts:
     if step == "sweep":
         facts["sweep_freed_bytes"] = sweep_freed(lines)
     return facts
+
+def test_threads(argv: list[str]) -> int | None:
+    """Return nextest's explicitly requested test width, when it is numeric."""
+    for index, argument in enumerate(argv):
+        value: str | None = None
+        if argument in ("--test-threads", "-j"):
+            if index + 1 < len(argv):
+                value = argv[index + 1]
+        elif argument.startswith("--test-threads="):
+            value = argument.removeprefix("--test-threads=")
+        elif argument.startswith("-j") and len(argument) > 2:
+            value = argument[2:]
+        if value is not None:
+            try:
+                return int(value)
+            except ValueError:
+                return None
+    return None

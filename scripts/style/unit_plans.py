@@ -3,18 +3,14 @@
 from __future__ import annotations
 
 import re
-import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-SCRIPTS = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(SCRIPTS / "production"))
-
-import rules
-import style_ledger
-from production_units import cell_value, unit_table
-from unit_files import unit_worktrees
+from scripts.style import rules, style_config
+from scripts.style import style_ledger
+from scripts.production import unit_config
+from scripts.style.unit_files import unit_worktrees
 
 
 @dataclass(frozen=True)
@@ -64,25 +60,30 @@ class MissingUnitPlan:
     pass
 
 
-def unit_plan_path(doc: Path, unit: str, worktree: Path) -> Path:
-    for row in unit_table(doc.read_text().splitlines()):
-        if cell_value(row["Unit"]) == unit:
-            return worktree / Path(cell_value(row["Plan"]))
-    raise style_ledger.LedgerError(f"{unit}: no Units row in {doc}")
+def unit_plan_path(unit: str, worktree: Path) -> Path:
+    """The plan file that the unit's `.unit.toml` names."""
+    match unit_config.read(worktree, cleanup=False):
+        case unit_config.UnitConfig(plan=unit_config.PlanFile(path)):
+            return worktree / path
+        case _:
+            raise style_ledger.LedgerError(f"{unit}: no plan file in {worktree / '.unit.toml'}")
 
 
 def family_plan_texts(doc: Path) -> Mapping[rules.Family, str | MissingUnitPlan]:
     """Read each style unit's own standing plan copy."""
     texts: dict[rules.Family, str | MissingUnitPlan] = {}
-    for row in unit_worktrees(doc):
-        family = rules.style_family(row.unit)
-        if isinstance(family, rules.NotStyleUnit):
+    config = style_config.read_config(doc)
+    worktrees = {row.unit: row.worktree for row in unit_worktrees(doc)}
+    for assignment in config.assignments:
+        if assignment.unit not in worktrees:
             continue
-        plan = unit_plan_path(doc, row.unit, row.worktree)
+        text: str | MissingUnitPlan = MissingUnitPlan()
         try:
-            texts[family] = plan.read_text()
-        except FileNotFoundError:
-            texts[family] = MissingUnitPlan()
+            text = unit_plan_path(assignment.unit, worktrees[assignment.unit]).read_text()
+        except (FileNotFoundError, style_ledger.LedgerError):
+            pass
+        for family in assignment.families:
+            texts[family] = text
     return texts
 
 

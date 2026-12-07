@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""List, attach, start or resume standalone Claude sessions, each a tab of the shared herdr session.
+"""List, attach, start or resume standalone Claude sessions in the shared herdr session.
 
-A standalone session opens in the shared session's `ad-hoc` workspace; nothing here starts a herdr
-session of its own (user, 2026-10-26).
+Each standalone session uses a workspace with its tab name.
+This module starts no separate herdr session.
 """
 
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import argparse
 import itertools
@@ -13,26 +17,29 @@ import os
 import shlex
 import subprocess
 import sys
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-import herdr
+from scripts.herdr import herdr, pane_launch
+from scripts.message import sessions as native_sessions
+from scripts.herdr import herdr_types
 
-SCRIPTS = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(SCRIPTS / "message"))
-from sessions import SessionRecord, UnreadableSessionRecord, live_session, read_session, sessions_dir  # noqa: E402
+from scripts.message.sessions import UnreadableSessionRecord, live_session, read_session, sessions_dir  # noqa: E402
 
-sys.path.insert(0, str(SCRIPTS / "production"))
-from showrunners import registered_showrunners  # noqa: E402
+from scripts.production.showrunners import registered_showrunners, require_complete  # noqa: E402
 
-sys.path.insert(0, str(SCRIPTS.parent))
-from scripts.shutdown import launch_permission  # noqa: E402
 from scripts.accounts import accounts  # noqa: E402
 from scripts.whoami import account  # noqa: E402
+from scripts.production import staff  # noqa: E402
+from scripts.agents import code_mode, member_launch, remote
+from scripts.lib import claude_flags, models_registry
+from scripts.lib import names as display_names  # noqa: E402
 
 USAGE = "usage: herdr_sessions.py list [--on <host>] | sort-tabs | attach <name> | focus <name> | attach-remote <host> <name> | start [--name N] [--cwd D] [-- <claude args>] | resume <name> --session-id ID --cwd D [--config-dir D] [--restore] [--prompt-file P] [--attach] [-- <claude args>]"
 REMOTE_LIST_TIMEOUT = 15
-ADHOC_SPACE = "ad-hoc"
+SERVER_RESTORE_TIMEOUT_MS = 90_000
+REMOTE_FOCUS_TIMEOUT = SERVER_RESTORE_TIMEOUT_MS // 1000 + REMOTE_LIST_TIMEOUT
 
 
 @dataclass(frozen=True)
@@ -65,17 +72,27 @@ def _remote_list(host: RemoteHost) -> int:
 
 
 def _attach_remote(host: RemoteHost, name: str) -> int:
-    """Show tab `name` on the host, then attach to the host's shared session."""
-    result = subprocess.run(
-        ["ssh", host.target, "~/.claude/scripts/lib/py", "~/.claude/scripts/herdr/herdr_sessions.py", "focus", name],
-        capture_output=True, text=True, check=False, timeout=REMOTE_LIST_TIMEOUT,
-    )
+    """Restore the server if needed, focus the tab, and attach with the local client."""
+    try:
+        result = subprocess.run(
+            ["ssh", host.target, "~/.claude/scripts/lib/py",
+             "~/.claude/scripts/herdr/herdr_sessions.py", "focus", shlex.quote(name)],
+            capture_output=True, text=True, check=False, timeout=REMOTE_FOCUS_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"herdr_sessions: {host.target}: remote focus timed out after {REMOTE_FOCUS_TIMEOUT} seconds",
+              file=sys.stderr)
+        return 1
     if result.returncode:
         reason = " ".join(result.stderr.split()) or "no error message"
         print(f"herdr_sessions: {host.target}: {reason}", file=sys.stderr)
         return 1
+    shared = result.stdout.strip()
+    if not shared:
+        print(f"herdr_sessions: {host.target}: remote session is unknown", file=sys.stderr)
+        return 1
     binary = herdr.herdr_binary()
-    os.execvp(binary, [binary, "--remote", host.target, "--session", result.stdout.strip()])
+    os.execvp(binary, [binary, "--remote", host.target, "--session", shared, "--remote-keybindings", "local"])
 
 
 class LaunchOptions(argparse.Namespace):
@@ -89,35 +106,26 @@ class LaunchOptions(argparse.Namespace):
 
 
 def _tab_pane(name: str) -> str:
-    """The pane of the shared session's tab named `name`; empty when no such tab is open."""
-    return next((pane["pane_id"] for pane in herdr.Herdr(herdr.shared_session()).panes() if pane.get("label") == name), "")
+    """Find a member or native launch by its name, then prove its pane."""
+    shared = herdr.shared_session()
+    client = herdr.Herdr(shared)
+    panes = client.panes()
+    record = staff.initial_snapshot()
+    entries = pane_launch.read(pane_launch.record_directory() / f"{shared}.json")
+    references = pane_launch.named_references(name, record, entries)
+    scan = client.scan_row_panes(record, [dict(pane) for pane in panes]) if record.rows else herdr.RowPaneScan({}, [])
+    evidence = pane_launch.NativePaneEvidence(panes, scan)
+    return next((str(pane["pane_id"]) for reference in references
+                 for pane in pane_launch.reference_panes(reference, record, client, entries, evidence=evidence)), "")
 
 
 def _attach(pane: str) -> None:
-    shared = herdr.shared_session()
-    herdr.Herdr(shared).focus_tab_of(pane)
-    binary = herdr.herdr_binary()
-    os.execvp(binary, [binary, "session", "attach", shared])
-
-
-def _launch_rerun(verb: str, options: LaunchOptions, folder: Path, claude_arguments: list[str]) -> str:
-    command = [sys.executable, str(Path(__file__).resolve()), verb]
-    if options.name is not None:
-        command.extend(["--name", options.name] if verb == "start" else [options.name])
-    command.extend(["--cwd", str(folder)])
-    if verb == "resume":
-        command.extend(["--session-id", options.session_id])
-        if options.config_dir:
-            command.extend(["--config-dir", str(Path(options.config_dir).expanduser().resolve())])
-        if options.restore:
-            command.append("--restore")
-        if options.prompt_file:
-            command.extend(["--prompt-file", str(Path(options.prompt_file).resolve())])
-        if options.attach:
-            command.append("--attach")
-    if claude_arguments:
-        command.extend(["--", *claude_arguments])
-    return shlex.join(command)
+    client = herdr.Herdr(herdr.shared_session())
+    try:
+        client.focus_tab_of(pane)
+    except (herdr_types.HerdrFailure, OSError) as error:
+        print(f"herdr_sessions: focus failed: {error}", file=sys.stderr)
+    os.execvp(client.binary, client.argv("client"))
 
 
 def _launch(verb: str, arguments: list[str]) -> int:
@@ -136,133 +144,177 @@ def _launch(verb: str, arguments: list[str]) -> int:
     separator = arguments.index("--") if "--" in arguments else len(arguments)
     options = parser.parse_args(arguments[:separator], namespace=LaunchOptions())
     claude_arguments = arguments[separator + 1:]
+    values = claude_flags.parse_claude_flags(claude_arguments).values
     session_kind = herdr.security_session()
-    if not isinstance(session_kind, (herdr.DesktopSession, herdr.NotMacSession)):
-        print(herdr.MAC_DESKTOP_TERMINAL_REQUIRED)
-        return 1
     folder = Path(options.cwd).expanduser().resolve(strict=True)
     if not folder.is_dir():
         raise ValueError(f"{folder}: not a directory")
     if options.name is not None:
         _ = herdr.server_unit(options.name)
-    selected = accounts.account_for_unscoped_launch(
-        dict(os.environ, CLAUDE_CONFIG_DIR=options.config_dir) if options.config_dir else os.environ)
+    record = staff.initial_snapshot()
+    owner = (record.by_member_reference(options.session_id) if verb == "resume"
+             else record.unit_by_worktree(remote.local_machine(), folder))
     unset_variables = {"CLAUDE_CODE_OAUTH_TOKEN"}
-    if isinstance(selected, accounts.LegacyHomeLaunch):
-        config_dir = accounts.main_config_dir()
-        pane_environment: dict[str, str] = {}
-        unset_variables.update(account.NAMED_ACCOUNT_VARIABLES)
-        claude_json = Path.home() / ".claude.json"
+    configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff = member_launch.LaunchWithoutStaff()
+    if owner is not None and owner.kind != "session":
+        if values.keys() & {"--model", "--effort"}:
+            raise ValueError("Staff starts do not take --model or --effort. Use /set_model, then restart.")
+        configured = member_launch.configured_launch(owner.id)
+        if configured.account.tool != "claude":
+            raise ValueError(f"{owner.name}: use the configured {configured.account.tool} launch")
+        pane_environment = accounts.configured_launch_environment(configured)
+        config_dir = Path(pane_environment["CLAUDE_CONFIG_DIR"])
     else:
-        config_dir = selected.dir
-        pane_environment = account.named_account_environment(config_dir)
-        claude_json = config_dir / ".claude.json"
-    environment = dict(os.environ)
-    for variable in unset_variables:
-        _ = environment.pop(variable, None)
-    environment.update(pane_environment)
-    trust = herdr.claude_trust(folder, claude_json)
-    if isinstance(trust, (herdr.Untrusted, herdr.UnreadableTrustFile)):
-        reason = str(trust) if isinstance(trust, herdr.UnreadableTrustFile) else f"Claude has not trusted {folder}"
-        trust_command = (f"cd {shlex.quote(str(folder))} && env -u CLAUDE_CONFIG_DIR "
-                         + "-u CLAUDE_CODE_REMOTE_MEMORY_DIR -u CLAUDE_CODE_OAUTH_TOKEN claude"
-                         if isinstance(selected, accounts.LegacyHomeLaunch)
-                         else accounts.trust_command(folder, selected))
-        if isinstance(trust, herdr.UnreadableTrustFile):
-            print(f"herdr_sessions: {reason}. Run: {trust_command}", file=sys.stderr)
+        selected = accounts.account_for_unscoped_launch(
+            dict(os.environ, CLAUDE_CONFIG_DIR=options.config_dir) if options.config_dir else os.environ)
+        if isinstance(selected, accounts.LegacyHomeLaunch):
+            config_dir = accounts.main_config_dir()
+            pane_environment = {}
+            unset_variables.update(account.NAMED_ACCOUNT_VARIABLES)
         else:
-            rerun = _launch_rerun(verb, options, folder, claude_arguments)
-            print(f"herdr_sessions: {reason}.\n"
-                  + "Paste this, accept Claude's trust prompt, then exit Claude; the session then starts:\n"
-                  + f"{trust_command} && {rerun}", file=sys.stderr)
-        return 1
+            config_dir = selected.dir
+            pane_environment = account.named_account_environment(config_dir)
     opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt = herdr.NoOpeningPrompt()
     if options.prompt_file:
-        opening = herdr.OpeningPrompt(Path(options.prompt_file).read_text(),
-                                      herdr.SessionTranscript(config_dir, options.session_id))
-    purpose: launch_permission.LaunchPurpose = (
-        launch_permission.RecordedSessionRestoreLaunchPurpose(options.session_id)
-        if options.restore else launch_permission.NewWorkLaunchPurpose()
-    )
-    try:
-        barrier = launch_permission.launch_barrier()
-        _ = barrier.__enter__()
-    except OSError as error:
-        print(f"herdr_sessions: shutdown state unreadable: launch barrier: {error}", file=sys.stderr)
-        return 1
-    try:
-        permission = launch_permission.launch_permission(environment, purpose)
-        if isinstance(permission, launch_permission.BlockedByShutdown):
-            print(f"herdr_sessions: {permission.reason}", file=sys.stderr)
-            return 1
-        if isinstance(permission, launch_permission.ShutdownStateUnreadable):
-            print(f"herdr_sessions: shutdown state unreadable: {permission.detail}", file=sys.stderr)
-            return 1
-        shared = herdr.shared_session()
-        _ = herdr.start_server(shared, 90_000, session_kind=session_kind)
-        server_environment = herdr.server_environment(shared)
-        for variable in sorted(unset_variables):
-            if variable in server_environment:
-                raise herdr.HerdrFailure(
-                    f"herdr server {shared} carries {variable} from where it started, so a new tab would "
-                    + "inherit it; start that server again from a shell without it"
-                )
-        taken = {pane.get("label") for pane in herdr.Herdr(shared).panes()}
-        if options.name in taken:
-            raise herdr.HerdrFailure(f"a tab named {options.name} is already open in herdr session {shared}")
-        name = options.name or next(candidate for candidate in (
-            herdr.generated_session_name(folder.name, str(suffix)) for suffix in itertools.count(1))
-            if candidate not in taken)
-        if verb == "resume":
-            claude_arguments.extend(["--resume", options.session_id])
+        try:
+            opening = herdr.OpeningPrompt(Path(options.prompt_file).read_text(),
+                                          herdr.SessionTranscript(config_dir, options.session_id))
+        except OSError as error:
+            print(f"herdr_sessions: {options.name}: prompt file is unreadable: {error}", file=sys.stderr)
+    shared = herdr.shared_session()
+    _ = herdr.restore_server(shared, SERVER_RESTORE_TIMEOUT_MS, session_kind=session_kind)
+    panes = herdr.Herdr(shared).panes()
+    entries = pane_launch.read(pane_launch.record_directory() / f"{shared}.json")
+    opened = {pane["pane_id"] for pane in panes}
+    taken = {row.name for row in record.rows}
+    taken.update(entry["name"] for pane, entry in entries.items() if pane in opened and "staff_id" not in entry)
+    taken.update(session["name"] for session in native_sessions.running_sessions()
+                 if record.by_member_reference(session["sessionId"]) is None)
+    name = options.name or next(candidate for candidate in (
+        herdr.generated_session_name(folder.name, str(suffix)) for suffix in itertools.count(1))
+        if candidate not in taken)
+    if verb == "resume":
+        prepared = herdr.prepare_session_environment(options.session_id, str(folder), pane_environment,
+                                                     frozenset(unset_variables))
+        if isinstance(prepared, herdr.nix_env.Refused):
+            raise herdr_types.HerdrFailure(prepared.reason)
+        member = owner if "--autocompact" not in values else None
+        if member is not None or values.keys() & pane_launch.MODEL_FLAGS:
+            configuration = models_registry.optional_launch_snapshot(prepared.env)
+            prepared = replace(prepared, model_configuration=configuration)
+            if member is not None and member.kind != "session":
+                claude_arguments.extend(models_registry.compact_window_arguments(
+                    member.kind, session_id=options.session_id, configuration=configuration))
+        with ExitStack() as locks:
+            switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT
+            if owner is not None and isinstance(owner.code_mode, staff.CodeMode):
+                from scripts.agents import stop_resume
+
+                _ = locks.enter_context(herdr.reboot_lock())
+                _ = locks.enter_context(staff.row_operation(owner.id))
+                if staff.by_id(owner.id) != owner:
+                    raise ValueError(f"{owner.name}: the staff row changed before launch")
+                pending = stop_resume.pending_director_opening(owner)
+                if isinstance(pending, code_mode.PendingDirectorOpening):
+                    resumed = stop_resume.resume(owner.id, client=herdr.Herdr(shared))
+                    if not isinstance(resumed, stop_resume.ClaudeUp):
+                        raise OSError(resumed.reason if isinstance(resumed, stop_resume.ResumeFailed) else "takeover not confirmed")
+                    if options.attach:
+                        _attach(resumed.pane_id)
+                    return 0
+                home = owner.home if isinstance(owner.home, staff.SessionHome) else staff.SessionHome(config_dir)
+                reading = code_mode.switch_for(owner, home)
+                if isinstance(reading, code_mode.TranscriptUnavailable):
+                    raise OSError(" ".join(reading.reason.splitlines()))
+                switch = reading
+                environment = code_mode.launch_environment(owner.code_mode, prepared.env)
+                prepared = replace(prepared, env=environment, unset_environment=prepared.unset_environment - {code_mode.CODE_MODE_ENV})
+                code_mode.ensure_launch(environment)
+                claude_arguments = code_mode.fresh_arguments(claude_arguments)
+                name = owner.name
+            if owner is not None and isinstance(switch, code_mode.CodeModeSwitch):
+                from scripts.agents import pane_record, stop_resume
+
+                observed = herdr.read_conversation(owner.current_session, "claude")
+                if not isinstance(observed, herdr.StoppedConversation):
+                    reason = observed.reason if isinstance(observed, herdr.UnknownConversation) else "the old session still runs"
+                    raise ValueError(f"{owner.name}: {' '.join(reason.splitlines())}")
+                publication = pane_record.publication_for_session(owner.current_session, record=record)
+                source = stop_resume.takeover_source_pane(publication)
+                opening = stop_resume.code_mode_opening(owner, record, folder, config_dir, switch, source_pane=source)
+                claude_arguments.extend(code_mode.launch_form(owner.code_mode, name, remote_control=False))
+                destination = herdr.NewTab(herdr.row_workspace(owner, record, name), name)
+                launched = herdr.launch_prepared_agent(shared, destination, prepared, "claude", claude_arguments,
+                    opening, 90_000, agent=owner.current_session, agent_name=name, configured=configured)
+                if not isinstance(launched.outcome, herdr.PromptSubmitted) or launched.outcome.publication_error is not None:
+                    outcome = launched.outcome
+                    reason = outcome.reason if isinstance(outcome, herdr.PromptNotSubmitted) else "takeover not confirmed"
+                    raise OSError(outcome.publication_error if isinstance(outcome, herdr.PromptSubmitted)
+                                  and outcome.publication_error is not None else reason)
+                pending = stop_resume.pending_director_opening(owner)
+                if not isinstance(pending, code_mode.PendingDirectorOpening):
+                    raise OSError(f"{owner.name}: the takeover session binding is unavailable")
+                pending.confirm()
+            else:
+                identity = owner.current_session if owner is not None and isinstance(owner.code_mode, staff.CodeMode) else options.session_id
+                claude_arguments.extend(["--resume", identity, "-n", name])
+                launched = herdr.launch_prepared_agent(shared, herdr.NewTab(name, name), prepared,
+                    kind="claude", agent=name, agent_arguments=claude_arguments, opening=opening, timeout_ms=90_000,
+                    configured=configured)
+    else:
         claude_arguments.extend(["-n", name])
-        launched = herdr.launch_agent(shared, ADHOC_SPACE, name, str(folder), pane_environment,
-            kind="claude", agent=name, agent_arguments=claude_arguments, opening=opening, timeout_ms=90_000)
-        if isinstance(launched, herdr.nix_env.Refused):
-            raise herdr.HerdrFailure(launched.reason)
-        pane, outcome = launched.pane, launched.outcome
-        if isinstance(opening, herdr.OpeningPrompt) and not isinstance(outcome, herdr.PromptSubmitted):
-            reason = outcome.reason if isinstance(outcome, herdr.PromptNotSubmitted) else "launcher supplied no submit proof"
-            print(f"herdr_sessions: {name}: opening prompt not submitted: {reason}", file=sys.stderr)
-            return 1
-    finally:
-        _ = barrier.__exit__(None, None, None)
+        launched = herdr.launch_agent(shared, name, name, str(folder), pane_environment,
+            kind="claude", agent=name, agent_arguments=claude_arguments, opening=opening, timeout_ms=90_000,
+            unset_environment=frozenset(unset_variables), configured=configured)
+    if isinstance(launched, herdr.nix_env.Refused):
+        raise herdr_types.HerdrFailure(launched.reason)
+    pane, outcome = launched.pane, launched.outcome
+    if isinstance(outcome, herdr.AgentNotStarted):
+        raise herdr_types.HerdrFailure(outcome.reason)
+    if isinstance(opening, herdr.OpeningPrompt) and not isinstance(outcome, herdr.PromptSubmitted):
+        reason = outcome.reason if isinstance(outcome, herdr.PromptNotSubmitted) else "launcher supplied no submit proof"
+        print(f"herdr_sessions: {name}: opening prompt not submitted: {reason}", file=sys.stderr)
     if verb == "start" or options.attach:
         _attach(pane)
     return 0
 
 
-def claude_names() -> dict[str, str]:
-    """The newest live Claude name in each pane of the shared herdr session."""
-    shared = herdr.shared_session()
-    newest: dict[str, SessionRecord] = {}
-    directory = sessions_dir()
-    if not directory.exists():
-        return {}
-    for path in sorted(directory.iterdir()):
-        if path.suffix != ".json":
-            continue
-        record = read_session(path)
-        if isinstance(record, UnreadableSessionRecord) or not live_session(record):
-            continue
-        place = herdr.herdr_place_of(record["pid"])
-        if not isinstance(place, herdr.HerdrPlace) or place.session != shared:
-            continue
-        if place.pane not in newest or record["updatedAt"] > newest[place.pane]["updatedAt"]:
-            newest[place.pane] = record
-    return {pane: record["name"] for pane, record in newest.items()}
+def _claude_name(owner: pane_launch.ProvedPaneConversation) -> str:
+    if owner.kind != "claude":
+        return ""
+    record = read_session(sessions_dir() / f"{owner.pid}.json")
+    if (isinstance(record, UnreadableSessionRecord) or record["pid"] != owner.pid
+            or record["sessionId"] != owner.identity or not live_session(record)):
+        return ""
+    return record["name"]
 
 
-def unit_roles() -> dict[str, str]:
-    """Unit roles of the shared session's panes, from the marks inherited by processes in them."""
-    shared = herdr.shared_session()
-    roles: dict[str, str] = {}
-    for process in herdr.herdr_processes():
-        slug = process.marks.get("SHOWRUNNER_UNIT", "")
-        unit = process.marks.get("SHOWRUNNER_UNIT_ID", "")
-        if process.place.session == shared and herdr.has_unit_marks(process.marks):
-            _ = roles.setdefault(process.place.pane, f"unit {slug}/{unit}")
-    return roles
+def _list_panes(client: herdr.Herdr, membership: staff.StaffSnapshot) -> None:
+    classifier = herdr.UnitTabClassifier(membership)
+    loaded = display_names.runtime_names()
+    showrunner_name = loaded.job("showrunner") if isinstance(loaded, display_names.Names) else "unknown"
+    documents = {runner["doc"] for runner in require_complete(registered_showrunners(membership=membership))}
+    showrunner_ids = {row.id for row in membership.find(kind="showrunner")
+                      if isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)) and str(row.doc.path) in documents}
+    for row in client.panes():
+        pane = row["pane_id"]
+        title = row.get("label") or pane
+        try:
+            info = client.result("pane", "process-info", "--pane", pane).get("process_info")
+            owner = herdr.foreground_pane_conversation(info, row)
+        except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+            print(f"{title}\tunknown\t")
+            continue
+        role, name = "standalone", ""
+        if isinstance(owner, pane_launch.ProvedPaneConversation):
+            unit = classifier.classify(owner)
+            member = membership.by_current_session(owner.identity)
+            if isinstance(unit, herdr.UnitTab):
+                role = f"unit {unit.parent.name}/{unit.row.name}"
+            elif member is not None and member.id in showrunner_ids:
+                role = showrunner_name
+            name = _claude_name(owner)
+        print(f"{title}\t{role}\t{name}")
 
 
 def _main(argv: list[str]) -> int:
@@ -283,13 +335,16 @@ def _main(argv: list[str]) -> int:
             return _remote_list(host)
         try:
             return _attach_remote(host, argv[3])
-        except (herdr.HerdrFailure, OSError, subprocess.TimeoutExpired) as error:
+        except OSError as error:
             print(f"herdr_sessions: {host.target}: attach failed: {' '.join(str(error).split())}", file=sys.stderr)
             return 1
     if len(argv) > 1 and argv[1] in ("start", "resume"):
         try:
             return _launch(argv[1], argv[2:])
-        except (herdr.HerdrFailure, OSError, ValueError) as error:
+        except herdr.RebootLockBusy as error:
+            print(error, file=sys.stderr)
+            return 1
+        except (herdr_types.HerdrFailure, OSError, ValueError, staff.StaffRefused) as error:
             print(f"herdr_sessions: {error}", file=sys.stderr)
             return 1
     if argv[1:] not in (["list"], ["sort-tabs"]) and not (len(argv) == 3 and argv[1] in ("attach", "focus") and argv[2]):
@@ -300,14 +355,13 @@ def _main(argv: list[str]) -> int:
         if not any(session["name"] == shared for session in herdr.live_sessions()):
             if argv[1] == "list":
                 return 0
-            print(f"herdr_sessions: herdr session {shared} is not running", file=sys.stderr)
-            return 1
+            _ = herdr.restore_server(shared, SERVER_RESTORE_TIMEOUT_MS, session_kind=herdr.security_session())
         if argv[1] == "sort-tabs":
             for label in herdr.Herdr(shared).sort_tabs().labels:
                 print(f"herdr_sessions: {label}: tab with several panes; order kept")
             return 0
-        panes = herdr.Herdr(shared).panes()
         if argv[1] in ("attach", "focus"):
+            panes = herdr.Herdr(shared).panes()
             name = argv[2]
             pane = _tab_pane(name)
             if not pane:
@@ -320,16 +374,13 @@ def _main(argv: list[str]) -> int:
                 print(shared)
                 return 0
             _attach(pane)
-        names = claude_names()
-        roles = unit_roles()
-        showrunner_names = {runner["session"] for runner in registered_showrunners() if runner["session"]}
-        for row in panes:
-            pane = row["pane_id"]
-            claude = names.get(pane, "")
-            role = roles.get(pane, "showrunner" if claude and claude in showrunner_names else "standalone")
-            print(f"{row.get("label") or pane}\t{role}\t{claude}")
+        with herdr.observation_snapshot():
+            _list_panes(herdr.Herdr(shared), staff.initial_snapshot())
         return 0
-    except (herdr.HerdrFailure, OSError) as error:
+    except herdr.RebootLockBusy as error:
+        print(error, file=sys.stderr)
+        return 1
+    except (herdr_types.HerdrFailure, OSError) as error:
         print(f"herdr_sessions: {error}", file=sys.stderr)
         return 3
 

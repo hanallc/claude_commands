@@ -2,46 +2,55 @@
 """Durable unit progress events, headers, and calibration statistics."""
 
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import argparse
+import errno
 import fcntl
 import hashlib
+import io
+import itertools
 import json
 import os
 import re
-import statistics
+import stat
 import subprocess
 import sys
-import tempfile
+import time
 import uuid
 from collections import defaultdict
-from collections.abc import Callable, Generator, Iterable, Mapping
-from contextlib import contextmanager
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping
+from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, suppress
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime
 from enum import Enum
 from functools import cache
+from importlib import import_module
 from pathlib import Path
-from typing import Literal, NoReturn, TypedDict, cast
+from typing import Literal, NoReturn, Protocol, TextIO, TypedDict, cast
 
-if not __package__:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from scripts.direct import phase_reservation, plan_history, recorder_state  # noqa: E402
+from scripts.agents import worker_lifecycle  # noqa: E402
+from scripts.direct import pass_record as pass_recorder
+from scripts.direct import phase_table, plan_history, recorder_state  # noqa: E402
+from scripts.direct.pass_record import CompletionActions as CompletionActions, DispatchDelivery as DispatchDelivery
+from scripts.direct.pass_record import MatchedDispatch as MatchedDispatch, SCHEMA_VERSION as SCHEMA_VERSION
+from scripts.direct.pass_record import HookCompletion as HookCompletion, NoHookCompletion as NoHookCompletion
+from scripts.direct.pass_record import StoppedReplyDisposition as StoppedReplyDisposition
+from scripts.direct.pass_record import dispatch_delivery as dispatch_delivery, hook_completion as hook_completion
+from scripts.direct.pass_record import require_ordinary_review_run as require_ordinary_review_run
+from scripts.direct.pass_record import worker_artifact as worker_artifact
 from scripts.direct.recorder_state import OPEN_PHASES_KEY as OPEN_PHASES_KEY  # noqa: E402
-from scripts.direct.tag_inventory import contract_table_paths  # noqa: E402
-from scripts.lib import unit_runs  # noqa: E402
+from scripts.lib import conf, file_lock, git_files, unit_runs
+from scripts.lib.atomic_file import create_text_atomic, write_text_atomic  # noqa: E402
+from scripts.lib.intervals import merged_spans  # noqa: E402
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
+from scripts.direct.turn_wait import NoTurnWait, TurnWaitKind, declared_turn_wait, turn_wait_reason  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
-from scripts.production import production_doc  # noqa: E402
-
-
-SCHEMA_VERSION = 1
-# The shared history spine, read by scripts/history/history.py. Kept separate
-# from SCHEMA_VERSION, which versions this recorder's own fields: a reader has
-# to tell "worker changed its events" apart from "the shared format changed",
-# and one number cannot say both once other skills write to the same spine.
-SPINE_VERSION = 1
-SKILL_NAME = "unit-history"
+from scripts.production import session_staff, staff, unit_config, worker_admission  # noqa: E402
 # The name events carried before the rename: every history written before it, and a run still open.
 FORMER_SKILL_NAME = "plan-delegate"
 MIN_CALIBRATION_SAMPLES = 5
@@ -59,29 +68,6 @@ FINISHED_WORKER_SECONDS = 10 * 60
 # reports: four ticks entering 78, 82, 84 and 86 drew suggestions of 40, 20, 55
 # and 15, and the ETA built on them moved by more than nine hours between ticks.
 CALIBRATION_WINDOW = 10
-# Where the early reviewer lives between its launch and the ready sentinel that
-# releases its real pass. A pass opened before the sentinel would file a verdict
-# on a final diff that does not exist yet, so an early launch has nowhere to be
-# recorded and the stage table showed only the implementer -- exactly during the
-# window where the reader most needs to see that two agents are running. This
-# marker is presentation-only: it opens no pass, and `findings.py` counts pass
-# events, so convergence never sees it.
-ARMED_REVIEW_KEY = "early_review"
-# A phase closed by finish-phase takes no more passes, its plan review's included.
-CLOSED_PHASE_RULE = ("A finished phase takes no more passes: run its plan review before its finish-phase "
-                     + "(docs/direct/phase_end.md, step 3 before step 5).")
-# The state that describes the current phase alone. A phase a newer one
-# displaces keeps its own copy under PARKED_KEY, and gets it back when the newer
-# one finishes and it is current again.
-PHASE_SCOPED_KEYS = (
-    ARMED_REVIEW_KEY,
-    "phase_last_percent",
-    "phase_percent_started_at",
-    "last_percent",
-    "percent_started_at",
-    "pending_calibration",
-)
-PARKED_KEY = "parked"
 PROJECT_STARTED_PATTERN = re.compile(
     r"^[ \t]*-[ \t]+\*\*Project started:\*\*[ \t]*(?P<value>.+?)[ \t]*$",
     re.MULTILINE,
@@ -90,6 +76,7 @@ PROJECT_PATTERN = re.compile(
     r"^[ \t]*-[ \t]+\*\*Project:\*\*[^\n]*$",
     re.MULTILINE,
 )
+COMMIT_HASH_PATTERN = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 # A percentage is an estimate; a stage is a fact. These ceilings keep an
 # optimistic estimate from claiming a gate that has not run — the failure mode
@@ -110,23 +97,8 @@ WAIT_KINDS = (
 )
 
 HOLDER_WAIT_KINDS = ("WaitingForQuotaRefusal", "WaitingForMemoryOrSlot", "ReadyWithoutCapacity")
-
-
-class AgentIdentity(TypedDict):
-    family: str
-    model: str
-    effort: str
-    session_id: str
-
-
-@dataclass(frozen=True)
-class KnownMainIdentity:
-    identity: AgentIdentity
-
-
-@dataclass(frozen=True)
-class MainIdentityUnavailable:
-    """No readable transcript supplies a model; detection must try its fallback."""
+# A phase does no work while it waits on the user or a supplier, so active phase time leaves these waits out.
+PAUSE_WAIT_KINDS = ("WaitingForUser", "WaitingForSupplier")
 
 
 class CalibrationSample(TypedDict):
@@ -192,22 +164,8 @@ class FindingTally(TypedDict):
     accepted: int
     still_open: int
     reopened: int
-
-
-# direct.conf, whose digest a pass records. `UNIT_CONFIG` overrides the
-# path so the tests read a fixture rather than the machine's live settings.
-DEFAULT_CONFIG_PATH = Path("~/.claude/config/direct.conf").expanduser()
-
-# A pass already records the agent identity it resolved to, so the digest covers
-# what that identity cannot: the assignment tables that produced it and the
-# worker settings the run obeyed. Stamped on every pass_started, it lets a
-# later query group passes by the configuration in force, which is what makes a
-# comparison survive interleaved runs and a conf edited between them.
-CONFIG_DIGEST_LENGTH = 12
-# agents_config.sh reads the same env override, so a launcher resolving against
+# models_config.sh reads the same env override, so a launcher resolving against
 # one table can never be stamped with the digest of another.
-AGENTS_CONFIG_ENV = "AGENTS_CONFIG_FILE"
-DEFAULT_AGENTS_CONFIG_PATH = Path("~/.claude/config/agents.conf").expanduser()
 
 
 class ContractFileHash(TypedDict):
@@ -248,6 +206,8 @@ def _contract_file(path: Path) -> ContractFileHash | ContractFileUnavailable:
 
 def _contract_revision() -> ContractRevision:
     """Read the deployed main checkout afresh at each phase boundary."""
+    from scripts.direct.tag_inventory import contract_table_paths
+
     root = Path.home() / ".claude"
     head: ContractMainHead | ContractHeadUnavailable
     try:
@@ -274,109 +234,7 @@ def _contract_revision() -> ContractRevision:
     return ContractRevision(main_head=head, direct_md=direct_hash, files=files)
 
 
-def _config_path() -> Path:
-    configured = os.environ.get("UNIT_CONFIG") or os.environ.get("PLAN_DELEGATE_CONFIG")
-    return Path(configured) if configured else DEFAULT_CONFIG_PATH
-
-
-def _agents_config_path() -> Path:
-    configured = os.environ.get(AGENTS_CONFIG_ENV)
-    return Path(configured) if configured else DEFAULT_AGENTS_CONFIG_PATH
-
-
-@cache
-def _config_digest() -> str:
-    """Both configuration files hashed together, empty when either cannot be read.
-
-    Cached for the life of the process: one launcher records one pass, and both
-    files answer the same way every call. This is telemetry and must never stop
-    a unit run, so an unreadable file returns empty rather than raising --
-    and empty rather than the hash of the half that could be read, which would
-    name a configuration this process never saw and group unlike passes under it.
-    """
-    contents: list[bytes] = []
-    for path in (_agents_config_path(), _config_path()):
-        try:
-            contents.append(path.read_bytes())
-        except OSError:
-            return ""
-    return hashlib.sha256(b"".join(contents)).hexdigest()[:CONFIG_DIGEST_LENGTH]
-
-
-PASS_OWNER_ENV = "UNIT_PASS_OWNER"
-PASS_OWNER_TOKEN = "launcher"
-
-PASS_OWNERSHIP_RULE = (
-    "Pass lifecycle belongs to the launcher. implement.sh and review.sh already "
-    "record pass_started and pass_finished around the worker they wait on, so a "
-    "hand-written call forges a pass that never ran. findings.py gate counts "
-    "passes to decide whether a phase is converging, and forged passes stop a run "
-    "for a condition that never happened. Launch the work through implement.sh or "
-    "review.sh. The single exception is a launcher the unit director killed: close "
-    "its still-open pass with 'finish-pass --status canceled --orphaned-launcher'."
-)
-
-
-def _launcher_owned() -> bool:
-    return (os.environ.get(PASS_OWNER_ENV) or os.environ.get("PLAN_DELEGATE_PASS_OWNER")) == PASS_OWNER_TOKEN
-
-
-def _iso_time(epoch: float) -> str:
-    return datetime.fromtimestamp(epoch, UTC).isoformat(timespec="milliseconds")
-
-
-def _json_object(text: str) -> dict[str, object] | None:
-    try:
-        parsed: object = json.loads(text)  # pyright: ignore[reportAny]
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(parsed, dict):
-        return None
-    return cast(dict[str, object], parsed)
-
-
-def _object_dict(value: object) -> dict[str, object] | None:
-    if not isinstance(value, dict):
-        return None
-    return cast(dict[str, object], value)
-
-
-def _string(value: object, default: str = "") -> str:
-    return value if isinstance(value, str) else default
-
-
-def _string_list(value: object) -> list[str]:
-    if not isinstance(value, list):
-        return []
-    return [item for item in cast(list[object], value) if isinstance(item, str)]
-
-
-def _integer(value: object, default: int = 0) -> int:
-    if isinstance(value, bool):
-        return default
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value)
-    return default
-
-
-def _number(value: object, default: float = 0.0) -> float:
-    if isinstance(value, bool):
-        return default
-    if isinstance(value, int | float):
-        return float(value)
-    return default
-
-
-def _arg_string(args: argparse.Namespace, name: str, default: str = "") -> str:
-    value: object = getattr(args, name)  # pyright: ignore[reportAny]
-    return _string(value, default)
-
-
-def _arg_integer(args: argparse.Namespace, name: str, default: int = 0) -> int:
-    value: object = getattr(args, name)  # pyright: ignore[reportAny]
-    return _integer(value, default)
+ASSIGN_STATUS_FILE_ENV = "UNIT_ASSIGN_STATUS_FILE"
 
 
 def _refuse_eta(message: str) -> NoReturn:
@@ -387,7 +245,7 @@ def _refuse_eta(message: str) -> NoReturn:
 def _local_eta_epoch(value: str, option: str) -> float:
     zone = user_zone()
     if re.fullmatch(r"\d{2}:\d{2}", value):
-        today = datetime.fromtimestamp(plan_history.now_epoch(), zone)
+        today = datetime.fromtimestamp(pass_recorder.now_epoch(), zone)
         value = f"{today:%Y-%m-%d}T{value}"
     layout = "%Y-%m-%dT%H:%M"
     try:
@@ -402,131 +260,220 @@ def _local_eta_epoch(value: str, option: str) -> float:
     return epoch
 
 
-def _session_dir(args: argparse.Namespace) -> Path:
-    value = _arg_string(args, "session_dir")
-    if not value:
-        raise SystemExit("--session-dir is required")
-    return Path(value).expanduser().resolve()
-
-
 def set_unit(session_dir: Path, production: str, unit: str) -> None:
     """Persist unit identity without changing the run's history or workers."""
     if any(not value or value in (".", "..") or "/" in value or "\\" in value
            for value in (production, unit)):
         raise ValueError("invalid production or unit identity")
-    with (session_dir / ".progress_history.lock").open("a+", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _recorder_lock(session_dir) as lock:
+        worker_lifecycle.acquire_flock(lock, mode=fcntl.LOCK_EX)
         state = _read_state(session_dir)
-        state.update({"production": production, "unit": unit})
+        _set_owner(state, production, unit)
         _write_state(session_dir, state)
 
 
 def _set_unit(args: argparse.Namespace) -> None:
     # main already holds this lock; the public API takes it for other callers.
-    state = _read_state(_session_dir(args))
-    production, unit = _arg_string(args, "production"), _arg_string(args, "unit")
+    state = _read_state(pass_recorder.argument_session_dir(args))
+    production, unit = pass_recorder.arg_string(args, "production"), pass_recorder.arg_string(args, "unit")
     if any(not value or value in (".", "..") or "/" in value or "\\" in value
            for value in (production, unit)):
         raise SystemExit("invalid production or unit identity")
-    state.update({"production": production, "unit": unit})
-    _write_state(_session_dir(args), state)
+    _set_owner(state, production, unit)
+    _write_state(pass_recorder.argument_session_dir(args), state)
 
 
-def _state_path(session_dir: Path) -> Path:
-    return session_dir / plan_history.STATE_FILENAME
+def _set_owner(state: dict[str, object], production: str, unit: str) -> None:
+    """Resolve the command's names once and store the fixed unit id."""
+    if state.get(unit_runs.OWNER_FIELD):
+        return
+    record = staff.initial_snapshot()
+    parents = {row.id for row in record.find(kind="showrunner")
+               if row.name == production}
+    matches = [row for row in record.find(kind="unit")
+               if isinstance(row.parent, staff.ReportsTo) and row.parent.id in parents and row.name == unit]
+    if len(matches) != 1:
+        raise ValueError(f"{production}/{unit}: no unique unit staff row")
+    state[unit_runs.OWNER_FIELD] = matches[0].id
+    _ = state.pop("production", None)
+    _ = state.pop("unit", None)
 
 
-def _read_state(session_dir: Path) -> dict[str, object]:
-    path = _state_path(session_dir)
-    try:
-        state = _json_object(path.read_text(encoding="utf-8"))
-    except OSError as error:
-        raise SystemExit(f"Unable to read progress state {path}: {error}") from error
-    if state is None:
-        raise SystemExit(f"Invalid progress state: {path}")
-    return state
+class RunArtifactWriter(Protocol):
+    @property
+    def run(self) -> Path: ...
+    @property
+    def protected(self) -> bool: ...
+    def append(self, path: Path) -> AbstractContextManager[TextIO]: ...
+    def read(self, path: Path) -> str: ...
+    def write(self, path: Path, text: str, *, create_only: bool = False) -> None: ...
+    def unlink(self, path: Path) -> None: ...
+    def authorized_path(self, path: Path) -> Path: ...
 
 
-def _write_state(session_dir: Path, state: dict[str, object]) -> None:
-    session_dir.mkdir(parents=True, exist_ok=True)
-    target = _state_path(session_dir)
-    with tempfile.NamedTemporaryFile(
-        "w",
-        encoding="utf-8",
-        dir=session_dir,
-        prefix=f".{plan_history.STATE_FILENAME}.",
-        delete=False,
-    ) as handle:
-        json.dump(state, handle, indent=2, sort_keys=True)
-        _ = handle.write("\n")
-        temporary = Path(handle.name)
-    os.replace(temporary, target)
+class RunArtifactFactory(Protocol):
+    def CompletionArtifacts(self, owner: staff.StaffRow, run: Path) -> RunArtifactWriter: ...
+    def initializing_review_run_artifacts(self, owner: staff.StaffRow, run: Path) -> RunArtifactWriter: ...
 
 
-SESSION_ROOTS = tuple(
-    Path(root)
-    for root in (os.environ.get("PROGRESS_SESSION_ROOTS") or "/tmp/claude/unit:/tmp/claude/delegate").split(":")
-    if root
-)
+class OrdinaryRecorderRun(Enum):
+    UNPROTECTED = "the run uses the unit or legacy recorder policy"
 
 
-def _moved_fields(fields: dict[str, object], old: Path, new: Path, new_branch: str) -> bool:
-    if fields.get("working_dir") not in (str(old), str(new)):
-        return False
-    fields.update({"working_dir": str(new), "worktree": new.name, "branch": new_branch})
+_recorder_artifacts: ContextVar[RunArtifactWriter | OrdinaryRecorderRun] = ContextVar(
+    "recorder_artifacts", default=OrdinaryRecorderRun.UNPROTECTED)
+_NO_PREPARED_OWNER = unit_runs.RunOwnerUnrecorded("no prepared run end")
+
+
+def _protected_recorder(
+    session_dir: Path, *, director: str = "",
+    prepared_owner: staff.StaffRow | unit_runs.RunOwnerUnrecorded = _NO_PREPARED_OWNER,
+) -> RunArtifactWriter | OrdinaryRecorderRun:
+    owner = pass_recorder.read_run_owner(session_dir, starting_director=director)
+    ending_prepared_run = isinstance(prepared_owner, staff.StaffRow)
+    if ending_prepared_run and (not isinstance(owner, staff.StaffRow) or owner.id != prepared_owner.id):
+        raise ValueError(f"{session_dir}: prepared run owner changed")
+    if (not isinstance(owner, staff.StaffRow) or owner.kind != "showrunner"
+            or not isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc))):
+        return OrdinaryRecorderRun.UNPROTECTED
+    worker = cast(RunArtifactFactory, cast(object, import_module("scripts.production.worker")))
+    artifacts = (worker.initializing_review_run_artifacts(owner, session_dir) if director or ending_prepared_run
+                 else worker.CompletionArtifacts(owner, session_dir))
+    return artifacts if artifacts.protected else OrdinaryRecorderRun.UNPROTECTED
+
+
+@contextmanager
+def _recorder_lock_file(session_dir: Path, artifacts: RunArtifactWriter | OrdinaryRecorderRun, *,
+                        create_run: bool = False) -> Generator[TextIO]:
+    if isinstance(artifacts, OrdinaryRecorderRun):
+        if create_run:
+            session_dir.mkdir(parents=True, exist_ok=True)
+        with pass_recorder.recorder_lock_path(session_dir).open("a+", encoding="utf-8") as stream:
+            yield stream
+    else:
+        with artifacts.append(pass_recorder.recorder_lock_path(session_dir)) as stream:
+            yield stream
+
+
+@contextmanager
+def _recorder_lock(
+    session_dir: Path, *, create_run: bool = False, director: str = "",
+    prepared_owner: staff.StaffRow | unit_runs.RunOwnerUnrecorded = _NO_PREPARED_OWNER,
+) -> Generator[TextIO]:
+    artifacts = _protected_recorder(session_dir, director=director, prepared_owner=prepared_owner)
+    with _recorder_lock_file(session_dir, artifacts, create_run=create_run) as stream:
+        if isinstance(artifacts, OrdinaryRecorderRun):
+            yield stream
+            return
+        token = _recorder_artifacts.set(artifacts)
+        try:
+            yield stream
+        finally:
+            _recorder_artifacts.reset(token)
+
+
+def _write_run_artifact(path: Path, text: str) -> None:
+    artifacts = _recorder_artifacts.get()
+    if isinstance(artifacts, OrdinaryRecorderRun):
+        write_text_atomic(path, text)
+    else:
+        artifacts.write(path, text)
+
+
+def _read_run_artifact(path: Path) -> str:
+    artifacts = _recorder_artifacts.get()
+    return path.read_text(encoding="utf-8") if isinstance(artifacts, OrdinaryRecorderRun) else artifacts.read(path)
+
+
+def _unlink_run_artifact(path: Path) -> None:
+    artifacts = _recorder_artifacts.get()
+    if isinstance(artifacts, OrdinaryRecorderRun):
+        path.unlink()
+    else:
+        artifacts.unlink(path)
+
+
+def _stored_fields(fields: dict[str, object]) -> dict[str, object]:
+    """Keep plan paths relative to the recorded folder."""
+    stored = dict(fields)
+    directory = pass_recorder.string(fields.get("working_dir"))
     for key in ("plan_doc", "project_plan_doc"):
         value = fields.get(key)
-        if isinstance(value, str) and (value == str(old) or value.startswith(f"{old}/")):
-            fields[key] = str(new) + value[len(str(old)):]
-    return True
+        if directory and isinstance(value, str) and value.startswith(directory + "/"):
+            stored[key] = str(Path(value).relative_to(directory))
+    return stored
 
 
-def move_run(history_file: Path, old: Path, new: Path, new_branch: str) -> list[Path]:
-    """Point a run at its unit's moved worktree and new branch: its record and its live state.
+def _read_state(session_dir: Path, *, record: staff.StaffSnapshot | None = None,
+                resolve_staff: bool = True, pass_agents: bool = True) -> dict[str, object]:
+    path = pass_recorder.state_path(session_dir)
+    try:
+        if isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun):
+            state = recorder_state.read_state(path)
+        else:
+            value = pass_recorder.json_object(_read_run_artifact(path))
+            if value is None:
+                raise ValueError(f"Invalid progress state: {path}")
+            state = value
+            recorder_state.require_current_shape(path, state)
+    except OSError as error:
+        raise SystemExit(f"Unable to read progress state {path}: {error}") from error
+    except ValueError as error:
+        raise SystemExit(f"Invalid progress state: {path}") from error
+    if not resolve_staff:
+        return state
+    return pass_recorder.staff_directory(state, staff.initial_snapshot() if record is None else record,
+                                        pass_agents=pass_agents)
 
-    A unit rename calls this while the unit is stopped, so no recorder writes meanwhile. Each
-    event and the state keep their run and phase ids; only the location fields change.
-    """
-    lines: list[str] = []
-    for line in history_file.read_text(encoding="utf-8").splitlines(keepends=True):
-        event = _json_object(line)
-        if event is not None and _moved_fields(event, old, new, new_branch):
-            line = json.dumps(event, separators=(",", ":")) + "\n"
-        lines.append(line)
-    temporary = history_file.with_name(f".{history_file.name}.move")
-    _ = temporary.write_text("".join(lines), encoding="utf-8")
-    os.replace(temporary, history_file)
-    moved = [history_file]
-    for root in SESSION_ROOTS:
-        for path in root.glob(f"*/{plan_history.STATE_FILENAME}"):
-            try:
-                state = _json_object(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeError):
-                continue
-            if state is not None and state.get("history_file") == str(history_file) and _moved_fields(
-                state, old, new, new_branch
-            ):
-                _write_state(path.parent, state)
-                moved.append(path)
-    return moved
+
+def _write_state(session_dir: Path, state: dict[str, object], *, create_only: bool = False) -> None:
+    stored = _stored_fields(state)
+    if state.get(unit_runs.OWNER_FIELD):
+        for key in ("production", "unit", "branch", "working_dir", "worktree", "owner_session", "director_session"):
+            _ = stored.pop(key, None)
+        stored["main_agent"] = {key: value for key, value in (pass_recorder.object_dict(state.get("main_agent")) or {}).items()
+                                if key not in ("family", "session_id")}
+    stored["pass"] = {slot: {**{key: value for key, value in passed.items()
+                               if key != "worker_name" or not passed.get("worker_id")}, **({
+        "called_agent": {key: value for key, value in (pass_recorder.object_dict(passed.get("called_agent")) or {}).items()
+                         if key not in ("family", "session_id")}
+    } if passed.get("worker_id") else {})} for slot, passed in pass_recorder.pass_slots(state).items()}
+    path = pass_recorder.state_path(session_dir)
+    text = json.dumps(stored, indent=2, sort_keys=True) + "\n"
+    artifacts = _recorder_artifacts.get()
+    if not create_only:
+        _write_run_artifact(path, text)
+    elif not isinstance(artifacts, OrdinaryRecorderRun):
+        artifacts.write(path, text, create_only=True)
+    elif not create_text_atomic(path, text):
+        raise FileExistsError(f"{path}: the recorder state already exists")
+
+
+def move_run(_history_file: Path, _old: Path, _new: Path, _new_branch: str) -> list[Path]:
+    """Staff supplies the current folder; historical records remain unchanged."""
+    return []
 
 
 def _refresh_phase_table(session_dir: Path) -> None:
     """Rewrite a production unit's phase note without affecting the recorder."""
     try:
         state = _read_state(session_dir)
-        plan_doc = _string(state.get("project_plan_doc")) or _string(
+        plan_doc = pass_recorder.string(state.get("project_plan_doc")) or pass_recorder.string(
             state.get("plan_doc")
         )
         if not plan_doc:
             return
         plan_path = plan_history.resolve_plan_path(
-            Path(_string(state.get("working_dir"))),
+            Path(pass_recorder.string(state.get("working_dir"))),
             plan_doc,
         )
-        if "> **Production:" not in plan_path.read_text(encoding="utf-8"):
+        if isinstance(plan_history.plan_member(plan_path), session_staff.NoSuchMember):
             return
-    except (OSError, UnicodeError, SystemExit):
+    except (OSError, UnicodeError, SystemExit) as error:
+        print(f"phase table not written: {error}", file=sys.stderr)
+        return
+    # Without a vault the refresh writes nothing; skip its process start.
+    if not phase_table.vault_present():
         return
 
     command = [
@@ -549,19 +496,30 @@ def _refresh_phase_table(session_dir: Path) -> None:
         print(f"phase table not written: {error}", file=sys.stderr)
         return
     if result.returncode == 0:
+        if result.stderr:
+            print(result.stderr.rstrip(), file=sys.stderr)
         return
     reason = " ".join(result.stderr.split()) or f"exit status {result.returncode}"
     print(f"phase table not written: {reason}", file=sys.stderr)
 
 
 def _append_event(state: dict[str, object], event: dict[str, object]) -> None:
-    history_file_value = _string(state.get("history_file"))
+    history_file_value = pass_recorder.string(state.get("history_file"))
     if not history_file_value:
         raise SystemExit("Progress state has no history_file")
     history_file = Path(history_file_value)
-    history_file.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(event, separators=(",", ":"), sort_keys=True) + "\n"
-    with history_file.open("a", encoding="utf-8") as handle:
+    artifacts = _recorder_artifacts.get()
+    if (not isinstance(artifacts, OrdinaryRecorderRun)
+            and history_file.is_relative_to(artifacts.run.absolute())):
+        output = artifacts.append(history_file)
+    else:
+        if (not isinstance(artifacts, OrdinaryRecorderRun)
+                and history_file not in (plan_history.run_events_path(artifacts.run), _external_wait_file())):
+            raise OSError(f"{history_file}: expected the history ledger for {artifacts.run.name}")
+        history_file.parent.mkdir(parents=True, exist_ok=True)
+        output = history_file.open("a", encoding="utf-8")
+    line = json.dumps(_stored_fields(event), separators=(",", ":"), sort_keys=True) + "\n"
+    with output as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         _ = handle.write(line)
         handle.flush()
@@ -569,138 +527,6 @@ def _append_event(state: dict[str, object], event: dict[str, object]) -> None:
         if (os.environ.get("UNIT_SYNC_WRITES") or os.environ.get("PLAN_DELEGATE_SYNC_WRITES", "1")) != "0":
             os.fsync(handle.fileno())
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-
-def _main_identity_from_codex(session_id: str) -> KnownMainIdentity | MainIdentityUnavailable:
-    session_root = Path.home() / ".codex" / "sessions"
-    matches = list(session_root.rglob(f"*{session_id}.jsonl"))
-    if not matches:
-        return MainIdentityUnavailable()
-    model = ""
-    effort = ""
-    try:
-        with matches[0].open(encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                event = _json_object(line)
-                if event is None or event.get("type") != "turn_context":
-                    continue
-                payload = _object_dict(event.get("payload"))
-                if payload is None:
-                    continue
-                candidate_model = _string(payload.get("model"))
-                candidate_effort = _string(payload.get("effort"))
-                if candidate_model:
-                    model = candidate_model
-                if candidate_effort:
-                    effort = candidate_effort
-    except OSError:
-        return MainIdentityUnavailable()
-    if not model:
-        return MainIdentityUnavailable()
-    return KnownMainIdentity(AgentIdentity(
-        family="codex",
-        model=model,
-        effort=effort or "unset",
-        session_id=session_id,
-    ))
-
-
-def _main_identity_from_claude(session_id: str) -> KnownMainIdentity | MainIdentityUnavailable:
-    project_root = Path.home() / ".claude" / "projects"
-    matches = list(project_root.rglob(f"{session_id}.jsonl"))
-    if not matches:
-        return MainIdentityUnavailable()
-    model = ""
-    effort = ""
-    try:
-        with matches[0].open(encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                event = _json_object(line)
-                if event is None or event.get("type") != "assistant":
-                    continue
-                message = _object_dict(event.get("message"))
-                candidate_model = _string(message.get("model")) if message else ""
-                candidate_effort = _string(event.get("effort"))
-                if candidate_model:
-                    model = candidate_model
-                if candidate_effort:
-                    effort = candidate_effort
-    except OSError:
-        return MainIdentityUnavailable()
-    if not model:
-        return MainIdentityUnavailable()
-    return KnownMainIdentity(AgentIdentity(
-        family="claude",
-        model=model,
-        effort=effort or "unset",
-        session_id=session_id,
-    ))
-
-
-def _detect_main_identity(args: argparse.Namespace) -> AgentIdentity:
-    explicit_model = _arg_string(args, "main_model")
-    explicit_family = _arg_string(args, "main_family")
-    explicit_effort = _arg_string(args, "main_effort", "unset")
-    explicit_session = _arg_string(args, "main_session_id")
-    if explicit_model:
-        return AgentIdentity(
-            family=explicit_family or "unknown",
-            model=explicit_model,
-            effort=explicit_effort or "unset",
-            session_id=explicit_session,
-        )
-
-    codex_session = os.environ.get("CODEX_THREAD_ID", "")
-    if codex_session:
-        identity = _main_identity_from_codex(codex_session)
-        if isinstance(identity, KnownMainIdentity):
-            return identity.identity
-
-    claude_session = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-    if claude_session:
-        identity = _main_identity_from_claude(claude_session)
-        if isinstance(identity, KnownMainIdentity):
-            return identity.identity
-
-    return AgentIdentity(
-        family=explicit_family or "unknown",
-        model="unknown",
-        effort=explicit_effort or "unset",
-        session_id=explicit_session or codex_session or claude_session,
-    )
-
-
-def _refresh_main_identity(session_dir: Path, state: dict[str, object]) -> None:
-    """Re-read the unit director's model and effort whenever a window opens.
-
-    `start-run` detects the unit director once, and its model or effort can
-    change part way through a run. Windows are also opened from inside workers:
-    a Codex worker inherits the director's `CLAUDE_CODE_SESSION_ID` but detects
-    as its own `CODEX_THREAD_ID`, and a Claude worker is a Claude Code session
-    of its own. So a refresh replaces `main_agent` only when the detected
-    session is the run's director (`unit_runs.director`), else the stored
-    identity's session; with neither known, any detection is taken. The
-    director is read from the run folder, not from `main_agent`, because runs
-    started before this check carry a worker's thread there, and the director's
-    next window repairs it. Detection that comes back unknown leaves
-    `main_agent` alone too: a window that cannot answer must not erase the
-    answer already recorded.
-    """
-    detected = _detect_main_identity(
-        argparse.Namespace(
-            main_model="",
-            main_family="",
-            main_effort="",
-            main_session_id="",
-        )
-    )
-    if detected["model"] == "unknown":
-        return
-    stored = _object_dict(state.get("main_agent")) or {}
-    owner = unit_runs.director(session_dir) or _string(stored.get("session_id"))
-    if owner and detected["session_id"] != owner:
-        return
-    state["main_agent"] = detected
 
 
 def _git_value(working_dir: Path, *arguments: str) -> str:
@@ -864,10 +690,11 @@ def _explicit_plan_timing(
         started_at = _iso_epoch(value, f"First checkpoint for {plan_path}")
         source = "plan_first_checkpoint"
     else:
-        value = _iso_time(now)
+        value = pass_recorder.iso_time(now)
         started_at = now
         source = "plan_run"
-    _persist_plan_project_start(plan_path, value)
+    if isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun):
+        _persist_plan_project_start(plan_path, value)
     return ProjectTiming(
         started_at=started_at,
         source=source,
@@ -886,28 +713,33 @@ def _historical_project_timing(
         history_paths = runs_dir.glob("*.jsonl")
     except OSError:
         return None
+    record = staff.initial_snapshot()
     for history_path in history_paths:
         event = plan_history.run_started_event(history_path)
         if event is None:
             continue
+        if not pass_recorder.string(event.get("working_dir")):
+            owner = unit_runs.recorded_run_owner(event, record)
+            if isinstance(owner, staff.StaffRow) and not isinstance(owner.worktree, staff.WorktreeUnfilled):
+                event = {**event, "working_dir": str(owner.worktree.path)}
         if (
-            _string(event.get("working_dir")) != str(working_dir)
-            or _string(event.get("branch")) != branch
+            pass_recorder.string(event.get("working_dir")) != str(working_dir)
+            or pass_recorder.string(event.get("branch")) != branch
         ):
             continue
-        project_plan_doc = _string(event.get("project_plan_doc")) or _string(
+        project_plan_doc = pass_recorder.string(event.get("project_plan_doc")) or pass_recorder.string(
             event.get("plan_doc")
         )
         if not project_plan_doc:
             continue
-        run_started_at = _number(event.get("run_started_at"), -1.0)
+        run_started_at = pass_recorder.number(event.get("run_started_at"), -1.0)
         if run_started_at > latest_started_at:
             latest_event = event
             latest_started_at = run_started_at
     if latest_event is None:
         return None
 
-    project_plan_doc = _string(latest_event.get("project_plan_doc")) or _string(
+    project_plan_doc = pass_recorder.string(latest_event.get("project_plan_doc")) or pass_recorder.string(
         latest_event.get("plan_doc")
     )
     plan_path = plan_history.resolve_plan_path(working_dir, project_plan_doc)
@@ -920,7 +752,7 @@ def _historical_project_timing(
                 plan_doc=str(plan_path),
             )
     return ProjectTiming(
-        started_at=_number(latest_event.get("project_started_at")),
+        started_at=pass_recorder.number(latest_event.get("project_started_at")),
         source="history_recorded",
         plan_doc=str(plan_path),
     )
@@ -945,13 +777,13 @@ def _ensure_project_timing(
     state: dict[str, object],
     now: float,
 ) -> dict[str, object]:
-    if _string(state.get("project_start_source")):
+    if pass_recorder.string(state.get("project_start_source")):
         return state
-    working_dir = Path(_string(state.get("working_dir"))).resolve()
+    working_dir = plan_history.resolve_plan_path(Path(pass_recorder.string(state.get("working_dir"))), ".")
     timing = _resolve_project_timing(
         working_dir,
-        _string(state.get("branch")),
-        _string(state.get("plan_doc")),
+        pass_recorder.string(state.get("branch")),
+        pass_recorder.string(state.get("plan_doc")),
         now,
     )
     state["project_started_at"] = timing["started_at"]
@@ -961,148 +793,319 @@ def _ensure_project_timing(
     return state
 
 
-# The worker this launcher occupies in its phase team, exported by implement.sh
-# before it calls start-pass. A phase runs two launchers against one state
-# file and each records its own pass, so this is the key their windows are kept
-# apart under -- without it a team phase and a solo phase produce identical rows.
-#
-# The variable says role and its value is a worker: `impl` and `test` name the
-# two chairs, not the work done in them. Both workers can be implementing at one moment and reviewing at another; the role a worker holds
-# right now lives on the coordination board, which records it as a `handoff` and
-# never writes it here. Reading the value as a role is the mistake this comment
-# exists to stop -- the variable is the half with the wrong name, and it stays
-# that way because implement.sh exports it.
+# assign.py exports the worker slot before it records a pass.
+# Each launcher records its pass under that slot.
+# The slot stays fixed when the worker's role changes on the board.
 TEAM_SLOT_ENV = "UNIT_TEAM_ROLE"
 
 
-def _team_slot() -> str:
-    """The recording member's worker, empty when nothing named one.
+def pass_for_finalization(run: Path, instance: str) -> dict[str, object]:
+    """Read the exact pass even after its slot changes."""
+    state = _read_state(run, resolve_staff=False)
+    return next((passed for passed in pass_recorder.pass_slots(state).values() if passed.get("instance_id") == instance),
+                pass_recorder.retained_passes(state).get(instance, {}))
 
-    Empty is a worker like any other rather than a missing value: passes predating
-    the field, and every recorder that does not run through implement.sh --
-    review.sh included -- record under it, and must stay distinguishable from a
-    launcher that really is sitting in `impl`.
+
+@dataclass(frozen=True)
+class ActiveDispatch:
+    instance_id: str
+    launcher_command: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class NoActiveDispatch:
+    """The worker has no active pass."""
+
+
+@dataclass(frozen=True)
+class ActiveDispatchUnavailable:
+    reason: str
+
+
+class StaffAtCall(Enum):
+    READ = "read the staff record when the call runs"
+
+
+def _run_state(run: Path) -> dict[str, object]:
+    return worker_lifecycle.read_json_object(pass_recorder.state_path(run))
+
+
+def active_dispatch(worker_id: staff.StaffId, run: Path, *,
+                    record: staff.StaffSnapshot | StaffAtCall = StaffAtCall.READ,
+                    read: Callable[[Path], dict[str, object]] = _run_state,
+                    ) -> ActiveDispatch | NoActiveDispatch | ActiveDispatchUnavailable:
+    """Read the active pass through the worker's fixed staff id.
+
+    `read` returns the state of a run. A caller that checks many workers passes one staff record and one shared read.
     """
-    return os.environ.get(TEAM_SLOT_ENV) or os.environ.get("PLAN_DELEGATE_TEAM_ROLE", "")
+    try:
+        record = staff.snapshot() if isinstance(record, StaffAtCall) else record
+        row = record.by_id(worker_id)
+        if row is None or row.kind != "worker":
+            return ActiveDispatchUnavailable(f"worker {worker_id}: staff row is unavailable")
+        state = read(run)
+        owner = unit_runs.run_owner(state, record)
+        if not isinstance(owner, staff.StaffRow) or row.parent != staff.ReportsTo(owner.id):
+            return NoActiveDispatch()
+        recorder_state.require_current_shape(pass_recorder.state_path(run), state)
+        matches = [item for item in pass_recorder.open_passes(state).values() if item.get("worker_id") == worker_id]
+        if not matches:
+            return NoActiveDispatch()
+        if len(matches) != 1:
+            return ActiveDispatchUnavailable(f"worker {worker_id}: multiple active passes")
+        instance = pass_recorder.string(matches[0].get("instance_id"))
+        command = matches[0].get("launcher_command")
+        if not instance or not isinstance(command, list) or not command or any(
+                not isinstance(part, str) for part in cast(list[object], command)):
+            return ActiveDispatchUnavailable(f"worker {worker_id}: active pass identity or launcher command is unavailable")
+        return ActiveDispatch(instance, tuple(pass_recorder.worker_launcher(cast(list[str], command), row.name)))
+    except FileNotFoundError:
+        return NoActiveDispatch()
+    except recorder_state.OldRecorderState as error:
+        return ActiveDispatchUnavailable(str(error))
+    except (OSError, ValueError, worker_lifecycle.WorkerStateUnreadable) as error:
+        return ActiveDispatchUnavailable(f"worker {worker_id}: {error}")
 
 
-def _record_slot(record: dict[str, object]) -> str:
-    """The worker stamped on a pass record, under whichever key wrote it.
-
-    The field was `team_role` for a day, until the value turned out to name the
-    worker rather than the work. A run in flight across that change holds the old
-    key on a pass it has already opened, and must not lose its worker halfway
-    through.
-    """
-    if "team_slot" in record:
-        return _string(record.get("team_slot"))
-    return _string(record.get("team_role"))
+@dataclass(frozen=True)
+class ValidatedDispatchReply:
+    text: str
 
 
-def _pass_slots(state: dict[str, object]) -> dict[str, dict[str, object]]:
-    """Every pass this phase has recorded, keyed by the slot that opened it.
-
-    Returns the records state itself holds, so a caller that changes one changes
-    state. State written before the phase team existed holds a single pass
-    object instead of a map; it reads as the entry for its own worker,
-    which is how a run already in flight keeps its open pass. Migration happens
-    in memory and reaches disk only when something else writes state -- a run is
-    never rewritten for the change alone.
-    """
-    raw = _object_dict(state.get("pass"))
-    slots: dict[str, dict[str, object]] = {}
-    if raw is not None and "instance_id" in raw:
-        slots[_record_slot(raw)] = raw
-    elif raw is not None:
-        for slot, value in raw.items():
-            record = _object_dict(value)
-            if record is not None:
-                slots[slot] = record
-    state["pass"] = slots
-    return slots
+@dataclass(frozen=True)
+class NoValidatedDispatchReply:
+    """The saved file does not supply a valid reply for a retained pass."""
 
 
-def _open_passes(state: dict[str, object]) -> dict[str, dict[str, object]]:
-    """The slots whose pass is still running, keyed the same way."""
-    return {
-        slot: record
-        for slot, record in _pass_slots(state).items()
-        if _string(record.get("status")) == "active"
+def read_completed_reply(run: Path, reply: Path) -> ValidatedDispatchReply | NoValidatedDispatchReply:
+    """Read the saved DONE reply for a pass retained in current state."""
+    completion_ids = {
+        delivery.completion_id
+        for item in pass_recorder.pass_slots(_read_state(run)).values()
+        if isinstance(completion := hook_completion(item), HookCompletion)
+        and completion.reply_file and Path(completion.reply_file) == reply
+        and (delivery := pass_recorder.dispatch_delivery(item)).completion_id
     }
+    if not completion_ids:
+        return NoValidatedDispatchReply()
+    try:
+        text = reply.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return NoValidatedDispatchReply()
+    if any(worker_admission.reply_ends_dispatch(text, completion_id) for completion_id in completion_ids):
+        return ValidatedDispatchReply(text)
+    return NoValidatedDispatchReply()
 
 
-def _pass_phase_instance(record: dict[str, object]) -> str:
-    """The instance id of the phase a pass was opened in; empty for a pass older than the stamp."""
-    phase = _object_dict(record.get("phase"))
-    return _string(phase.get("instance_id")) if phase is not None else ""
+def reply_completed(run: Path, reply: Path) -> bool:
+    """Check whether the saved reply has a matching DONE."""
+    return isinstance(read_completed_reply(run, reply), ValidatedDispatchReply)
 
 
-def _phase_stamp(phase: dict[str, object]) -> dict[str, object]:
-    """The fields a pass carries to name the phase it was opened in."""
-    return {
-        "instance_id": _string(phase.get("instance_id")),
-        "id": _string(phase.get("id")),
-        "title": _string(phase.get("title")),
-        "started_at": _number(phase.get("started_at")),
-    }
+class DispatchDetailNotRecorded(Enum):
+    """The dispatch has no unique value for this detail."""
+
+    UNRECORDED = "unrecorded"
 
 
-def _parked_phases(state: dict[str, object]) -> list[dict[str, object]]:
-    """The older open phases, oldest first. Returns the list state holds."""
-    raw = state.get(OPEN_PHASES_KEY)
-    items = cast(list[object], raw) if isinstance(raw, list) else []
-    parked = [record for item in items if (record := _object_dict(item)) is not None]
-    state[OPEN_PHASES_KEY] = parked
-    return parked
+@dataclass(frozen=True)
+class RecordedDispatch:
+    role: str
+    phase_id: str | DispatchDetailNotRecorded
+    lens: str | DispatchDetailNotRecorded
+    paths: str | DispatchDetailNotRecorded
+    instance_id: str | DispatchDetailNotRecorded = DispatchDetailNotRecorded.UNRECORDED
+    status: str | DispatchDetailNotRecorded = DispatchDetailNotRecorded.UNRECORDED
 
 
-def _park_current(state: dict[str, object], current: dict[str, object]) -> None:
-    """Move the current phase among the older open ones, with its own state.
-
-    Its open passes stay in the slot map, where their launchers close them; a
-    pass opened before passes carried a phase gains this one's stamp, so the
-    phase that finishes later cannot claim it.
-    """
-    for record in _open_passes(state).values():
-        if "phase" not in record:
-            record["phase"] = _phase_stamp(current)
-    current[PARKED_KEY] = {key: state.get(key) for key in PHASE_SCOPED_KEYS}
-    _parked_phases(state).append(current)
+@dataclass(frozen=True)
+class NoDispatchRecorded:
+    """The worker has no recorded dispatch."""
 
 
-def _unpark_newest(state: dict[str, object]) -> None:
-    """Make the most recently started older open phase current again."""
-    parked = _parked_phases(state)
-    if not parked:
-        return
-    phase = parked.pop()
-    saved = _object_dict(phase.pop(PARKED_KEY, None)) or {}
-    for key in PHASE_SCOPED_KEYS:
-        state[key] = saved.get(key)
-    state["phase"] = phase
+@dataclass(frozen=True)
+class DispatchHistoryUnknown:
+    """The dispatch lookup cannot establish the latest pass."""
+
+    reason: str
 
 
-def _open_phase_named(state: dict[str, object], phase_id: str) -> dict[str, object] | None:
-    """The open phase with this id: the current one, or an older one still open."""
-    current = _object_dict(state.get("phase"))
-    if current is not None and _string(current.get("status")) == "active":
-        if _string(current.get("id")) == phase_id:
-            return current
-    for phase in _parked_phases(state):
-        if _string(phase.get("id")) == phase_id:
-            return phase
-    return None
+@dataclass
+class DispatchReads:
+    record: staff.StaffSnapshot
+    states: dict[Path, dict[str, object] | DispatchHistoryUnknown]
+    events: dict[Path, list[dict[str, object]] | DispatchHistoryUnknown]
 
 
-def _optional_arg(args: argparse.Namespace, name: str) -> str:
-    """An option callers added after the recorder's own internal calls were written."""
-    value: object = getattr(args, name, "")
-    return value if isinstance(value, str) else ""
+class ReadDispatches(Enum):
+    CURRENT = "read dispatch history at use"
+
+
+_dispatch_reads: ContextVar[DispatchReads | ReadDispatches] = ContextVar("dispatch_reads", default=ReadDispatches.CURRENT)
+
+
+@contextmanager
+def dispatch_reads(record: staff.StaffSnapshot, runs: Iterable[Path], *,
+                   expected_states: Collection[Path] = ()) -> Generator[DispatchReads]:
+    """Share history reads within one command, without retaining them afterward."""
+    states: dict[Path, dict[str, object] | DispatchHistoryUnknown] = {}
+    for run in runs:
+        path = run / unit_runs.STATE_FILE
+        try:
+            state = pass_recorder.json_object(path.read_text(encoding="utf-8"))
+            states[path] = (DispatchHistoryUnknown(f"{path}: invalid recorder state") if state is None else state)
+        except FileNotFoundError as error:
+            if path in expected_states or path.is_symlink():
+                states[path] = DispatchHistoryUnknown(str(error))
+        except (OSError, UnicodeError) as error:
+            states[path] = DispatchHistoryUnknown(f"{path}: {error}")
+    reads = DispatchReads(record, states, {})
+    token = _dispatch_reads.set(reads)
+    try:
+        yield reads
+    finally:
+        _dispatch_reads.reset(token)
+
+
+def _dispatch_state_paths() -> set[Path]:
+    paths: set[Path] = set()
+    for root in unit_runs.run_roots(os.environ.get("ROSTER_RUN_ROOT")):
+        with suppress(FileNotFoundError):
+            for folder in root.iterdir():
+                path = pass_recorder.state_path(folder)
+                if path.exists(follow_symlinks=False):
+                    paths.add(path)
+    return paths
+
+
+def last_dispatch(worker_id: staff.StaffId) -> RecordedDispatch | NoDispatchRecorded | DispatchHistoryUnknown:
+    """Read the newest open or finished dispatch across the staff parent's runs."""
+    try:
+        linked = recorded_dispatch_run(worker_id)
+    except (OSError, ValueError) as error:
+        return DispatchHistoryUnknown(str(error))
+    if isinstance(linked, BrokenDispatchRunLink):
+        return DispatchHistoryUnknown(f"{linked.path}: the linked recorder state is unavailable")
+    reads = _dispatch_reads.get()
+    if isinstance(reads, ReadDispatches):
+        try:
+            membership = staff.local_snapshot()
+            paths = _dispatch_state_paths()
+        except (OSError, ValueError) as error:
+            return DispatchHistoryUnknown(str(error))
+        if isinstance(linked, RecordedDispatchRun):
+            paths.add(pass_recorder.state_path(linked.directory))
+        runs = {path.parent for path in paths}
+        if private := unit_runs.environ("RUN_DIR"):
+            runs.add(Path(private))
+        member = membership.by_id(worker_id)
+        parent = membership.parent_of(member) if member is not None else None
+        if parent is not None and isinstance(parent.run, staff.OpenRun):
+            runs.add(parent.run.path)
+        with dispatch_reads(membership, sorted(runs), expected_states=paths) as current:
+            return _latest_dispatch(worker_id, current)
+    return _latest_dispatch(worker_id, reads)
+
+
+def _latest_dispatch(worker_id: staff.StaffId, reads: DispatchReads
+                     ) -> RecordedDispatch | NoDispatchRecorded | DispatchHistoryUnknown:
+    from scripts.direct import phase_reservation
+
+    membership = reads.record
+    worker = membership.by_id(worker_id)
+    if worker is None or worker.kind != "worker":
+        return NoDispatchRecorded()
+    parent = membership.parent_of(worker)
+    if parent is None:
+        return DispatchHistoryUnknown(f"{worker.name}: the staff parent is unavailable")
+    records: list[tuple[Path, dict[str, object]]] = []
+    for path, state in reads.states.items():
+        if isinstance(state, DispatchHistoryUnknown):
+            return state
+        owner_id = state.get(unit_runs.OWNER_FIELD)
+        if owner_id != parent.id:
+            if ((not isinstance(owner_id, str) and owner_id is not None)
+                    or unit_runs.points_to_run(parent, path.parent)):
+                return DispatchHistoryUnknown(f"{path}: the recorder owner does not match {parent.name}")
+            continue
+        try:
+            recorder_state.require_current_shape(path, state)
+        except recorder_state.OldRecorderState as error:
+            return DispatchHistoryUnknown(str(error))
+        slots = state.get("pass", {})
+        if not isinstance(slots, dict) or (
+                "instance_id" not in slots and any(not isinstance(item, dict)
+                                                   for item in cast(dict[str, object], slots).values())):
+            return DispatchHistoryUnknown(f"{path}: invalid recorder pass records")
+        if path not in reads.events:
+            try:
+                reads.events[path] = _run_events(state, record=membership, require_complete=True)
+            except (OSError, ValueError) as error:
+                reads.events[path] = DispatchHistoryUnknown(f"{path}: {error}")
+        events = reads.events[path]
+        if isinstance(events, DispatchHistoryUnknown):
+            return events
+        passes = list(pass_recorder.pass_slots(state).values())
+        for event in events:
+            event_type = event.get("event_type")
+            if event_type not in ("pass_started", "pass_finished") or event.get("worker_id") != worker_id:
+                continue
+            status = event.get("status") if event_type == "pass_finished" else "active"
+            timestamp = event.get("timestamp_epoch")
+            if (not pass_recorder.string(event.get("pass_instance_id")) or not pass_recorder.string(event.get("pass_kind"))
+                    or isinstance(timestamp, bool) or not isinstance(timestamp, (int, float))
+                    or not -float("inf") < timestamp < float("inf")
+                    or status not in ("active", "completed", "error", "canceled", "interrupted", "refused")):
+                return DispatchHistoryUnknown(f"{path}: invalid dispatch in the history ledger")
+            if event_type == "pass_started":
+                continue
+            passes.append({**event, "instance_id": event["pass_instance_id"], "kind": event["pass_kind"],
+                           "started_at": event.get("pass_started_at"), "finished_at": timestamp,
+                           "phase": {"id": event.get("phase_id")}})
+        records.extend((path.parent, record) for record in passes
+                       if pass_recorder.string(record.get("status")) in {"active", "refused", "completed", "error", "canceled", "interrupted"}
+                       and record.get("worker_id") == worker_id)
+    run, latest = max(records, key=lambda item: pass_recorder.number(item[1].get("finished_at"), pass_recorder.number(item[1].get("started_at"))),
+                      default=(Path(), dict[str, object]()))
+    role = pass_recorder.string(latest.get("kind"))
+    if not role:
+        return NoDispatchRecorded()
+    phases = {pass_recorder.string((pass_recorder.object_dict(item[1].get("phase")) or {}).get("id")).strip() for item in records}
+    missing = DispatchDetailNotRecorded.UNRECORDED
+    phase = next(iter(phases)) if len(phases) == 1 and "" not in phases else missing
+    lens = pass_recorder.string(latest.get("lens"))
+    paths = pass_recorder.string(latest.get("paths")) or (
+        str(phase_reservation.phase_directory(run, phase) / phase_reservation.FILES_FILE)
+        if isinstance(phase, str) and role != "review" else missing)
+    return RecordedDispatch(role, phase, lens or missing, paths,
+                            pass_recorder.string(latest.get("instance_id")) or missing, pass_recorder.string(latest.get("status")) or missing)
+
+
+def _last_finished_phase(state: dict[str, object]) -> dict[str, object] | None:
+    """Read the last finished phase."""
+    phase = pass_recorder.object_dict(state.get("phase"))
+    return phase if phase is not None and phase.get("status") in ("completed", "stopped", "error") else None
+
+
+def _selected_phase(state: dict[str, object], args: argparse.Namespace, *, closed: bool = False) -> dict[str, object] | None:
+    phase_id = pass_recorder.optional_arg(args, "phase_id")
+    if phase_id:
+        phase = pass_recorder.open_phase_named(state, phase_id)
+        if phase is None and closed:
+            last = _last_finished_phase(state)
+            if last is not None and last.get("id") == phase_id:
+                return last
+        if phase is None:
+            open_ids = ", ".join(recorder_state.open_phase_ids(state)) or "none"
+            raise SystemExit(f"Phase {phase_id} is not open; open phases: {open_ids}")
+        return phase
+    phase = recorder_state.only_open_phase(state)
+    return phase if phase is not None or not closed else _last_finished_phase(state)
 
 
 def _optional_epoch(args: argparse.Namespace, name: str, option: str, now: float) -> float:
-    """A past moment an option names, for a phase recorded after the fact; now when absent."""
-    value = _optional_arg(args, name)
+    """A past moment an option names, for a phase or activity recorded after the fact; now when absent."""
+    value = pass_recorder.optional_arg(args, name)
     if not value:
         return now
     text = value.strip()
@@ -1120,239 +1123,174 @@ def _optional_epoch(args: argparse.Namespace, name: str, option: str, now: float
     return moment
 
 
-def _reporting_pass(state: dict[str, object]) -> dict[str, object] | None:
-    """The open pass a call that is not a pass lifecycle call reports against.
-
-    A launcher answers for its own slot. The unit director occupies no slot and
-    still has to stamp its events, render a header, calibrate against what it is
-    watching, and arm a review beside it, so it falls back to the pass that
-    opened first. First rather than last because that one covers the phase from
-    the front, and because a later slot opening must not move the header off the
-    window the reader has been following.
-    """
-    open_passes = _open_passes(state)
-    own = open_passes.get(_team_slot())
-    if own is not None:
-        return own
-    current = _object_dict(state.get("phase"))
-    current_id = _string(current.get("instance_id")) if current is not None else ""
-    ordered = sorted(
-        (
-            entry
-            for entry in open_passes.items()
-            if _pass_phase_instance(entry[1]) in ("", current_id)
-        ),
-        key=lambda entry: (_number(entry[1].get("started_at")), entry[0]),
-    )
-    return ordered[0][1] if ordered else None
-
-
-def _event(
-    state: dict[str, object],
-    event_type: str,
-    now: float,
-    pass_record: dict[str, object] | None = None,
-    phase_record: dict[str, object] | None = None,
-) -> dict[str, object]:
-    event: dict[str, object] = {
-        "schema_version": SCHEMA_VERSION,
-        "spine_version": SPINE_VERSION,
-        "skill": SKILL_NAME,
-        "event_id": str(uuid.uuid4()),
-        "event_type": event_type,
-        "timestamp": _iso_time(now),
-        "timestamp_epoch": now,
-        "run_id": _string(state.get("run_id")),
-        "working_dir": _string(state.get("working_dir")),
-        "worktree": _string(state.get("worktree")),
-        "branch": _string(state.get("branch")),
-        "plan_doc": _string(state.get("plan_doc")),
-        "run_started_at": _number(state.get("run_started_at")),
-        "project_started_at": _number(state.get("project_started_at")),
-        "project_start_source": _string(state.get("project_start_source")),
-        "project_plan_doc": _string(state.get("project_plan_doc")),
-        "main_agent": state.get("main_agent", {}),
-    }
-    # An event that names its phase is that phase's own record, so the pass or
-    # activity running in another phase does not belong on it.
-    current_pass = pass_record
-    if current_pass is None and phase_record is None:
-        current_pass = _reporting_pass(state)
-    # The phase an event belongs to: the one the caller names, else the one the
-    # pass it reports against was opened in, else the current one. A pass of an
-    # older open phase that finishes after a newer phase started still belongs
-    # to the phase it worked for.
-    phase = phase_record
-    if phase is None and current_pass is not None:
-        phase = _object_dict(current_pass.get("phase"))
-    if phase is None:
-        phase = _object_dict(state.get("phase"))
-    if phase is not None:
-        event.update(
-            {
-                "phase_instance_id": _string(phase.get("instance_id")),
-                "phase_id": _string(phase.get("id")),
-                "phase_title": _string(phase.get("title")),
-                "phase_started_at": _number(phase.get("started_at")),
-            }
-        )
-    # Only the window that is open right now identifies an event. A finished
-    # pass stays in state, so stamping it unconditionally attributed every
-    # activity -- and every progress report made during one -- to whichever
-    # worker happened to run before it. A pass lifecycle event names its own
-    # record instead: several slots are open at once, and the launcher that
-    # closes a stale pass is not always the one that opened it.
-    if current_pass is not None and _string(current_pass.get("status")) == "active":
-        event.update(
-            {
-                "pass_instance_id": _string(current_pass.get("instance_id")),
-                "pass_kind": _string(current_pass.get("kind")),
-                "fix_pass": _integer(current_pass.get("fix_pass")),
-                "pass_activity": _string(current_pass.get("activity")),
-                "pass_started_at": _number(current_pass.get("started_at")),
-                "called_agent": current_pass.get("called_agent", {}),
-                "called_task": _string(current_pass.get("called_task")),
-                "worker_name": _string(current_pass.get("worker_name")),
-            }
-        )
-    activity = _object_dict(state.get("activity")) if phase_record is None else None
-    if activity is not None and _string(activity.get("status")) == "active":
-        event.update(
-            {
-                "activity_instance_id": _string(activity.get("instance_id")),
-                "activity_label": _string(activity.get("label")),
-                "activity_text": _string(activity.get("activity")),
-                "activity_started_at": _number(activity.get("started_at")),
-            }
-        )
-    return event
-
-
-def _close_slot_pass(
-    session_dir: Path,
-    state: dict[str, object],
-    slot: str,
-    status: str,
-    now: float,
-) -> bool:
-    """Close one slot's open pass, reporting whether there was one to close.
-
-    One slot's and no other's: a launcher that closes a peer's window ends a
-    pass whose agent is still working, and the ledger then describes a phase
-    that never happened.
-    """
-    current_pass = _open_passes(state).get(slot)
-    if current_pass is None:
-        return False
-    event = _event(state, "pass_finished", now, current_pass)
-    event["status"] = status
-    # Taken from the pass, not from the environment. A stale pass is closed by
-    # whichever launcher starts the next one in that worker, and reading the
-    # environment here would stamp the closer's worker onto the opener's work.
-    event["team_slot"] = _record_slot(current_pass)
-    event["pass_elapsed_seconds"] = max(
-        0,
-        int(now - _number(current_pass.get("started_at"), now)),
-    )
-    _append_event(state, event)
-    current_pass["status"] = status
-    current_pass["finished_at"] = now
-    _write_state(session_dir, state)
-    return True
+def _mark_backfilled(event: dict[str, object], at: float, now: float) -> None:
+    """Mark an event stamped at a past moment, so readers know it is out of time order."""
+    if at != now:
+        event["recorded_at"] = pass_recorder.iso_time(now)
+        event["backfilled"] = True
 
 
 def _close_active_activity(
     session_dir: Path,
     state: dict[str, object],
+    phase: dict[str, object],
     status: str,
     result: str,
     now: float,
+    finished_at: float | None = None,
 ) -> None:
-    activity = _object_dict(state.get("activity"))
-    if activity is None or _string(activity.get("status")) != "active":
+    """Close the active activity at `finished_at`, or at now when absent or before the activity started."""
+    activity = pass_recorder.object_dict(phase.get("activity"))
+    if activity is None or pass_recorder.string(activity.get("status")) != "active":
         return
-    event = _event(state, "activity_finished", now)
+    started_at = pass_recorder.number(activity.get("started_at"), now)
+    at = now if finished_at is None or finished_at < started_at else finished_at
+    event = pass_recorder.record_event(state, "activity_finished", at, phase_record=phase, activity_record=activity)
     event["status"] = status
     event["activity_result"] = result
-    event["activity_elapsed_seconds"] = max(
-        0,
-        int(now - _number(activity.get("started_at"), now)),
-    )
+    event["activity_elapsed_seconds"] = max(0, int(at - started_at))
+    _mark_backfilled(event, at, now)
     _append_event(state, event)
     activity["status"] = status
     activity["result"] = result
-    activity["finished_at"] = now
+    activity["finished_at"] = at
     _write_state(session_dir, state)
 
 
 def _start_activity(args: argparse.Namespace) -> None:
-    session_dir = _session_dir(args)
+    session_dir = pass_recorder.argument_session_dir(args)
     state = _read_state(session_dir)
-    if _string(state.get("status")) != "active":
+    if not unit_runs.run_is_open(session_dir):
         raise SystemExit("Cannot start an activity: the run is finished")
-    if _object_dict(state.get("phase")) is None:
+    phase = _selected_phase(state, args, closed=not recorder_state.open_phases(state))
+    if phase is None:
         raise SystemExit("Start a phase before starting an activity")
-    now = plan_history.now_epoch()
-    _close_active_activity(session_dir, state, "interrupted", "", now)
-    state = _read_state(session_dir)
-    _refresh_main_identity(session_dir, state)
+    now = pass_recorder.now_epoch()
+    started_at = _optional_epoch(args, "started_at", "--started-at", now)
+    phase_started_at = pass_recorder.number(phase.get("started_at"), started_at)
+    if started_at < phase_started_at:
+        raise SystemExit(
+            f"--started-at is before Phase {pass_recorder.string(phase.get('id'))} started "
+            + f"({pass_recorder.iso_time(phase_started_at)})"
+        )
+    _close_active_activity(session_dir, state, phase, "interrupted", "", now, started_at)
+    pass_recorder.refresh_main_identity(session_dir, state)
     activity: dict[str, object] = {
         "instance_id": str(uuid.uuid4()),
-        "label": _arg_string(args, "label", "Work") or "Work",
-        "activity": _arg_string(args, "activity"),
-        "started_at": now,
+        "label": pass_recorder.arg_string(args, "label", "Work") or "Work",
+        "activity": pass_recorder.arg_string(args, "activity"),
+        "started_at": started_at,
         "status": "active",
     }
-    state["activity"] = activity
+    phase["activity"] = activity
     _write_state(session_dir, state)
-    _append_event(state, _event(state, "activity_started", now))
+    event = pass_recorder.record_event(state, "activity_started", started_at, phase_record=phase, activity_record=activity)
+    _mark_backfilled(event, started_at, now)
+    _append_event(state, event)
 
 
 def _finish_activity(args: argparse.Namespace) -> None:
-    session_dir = _session_dir(args)
+    session_dir = pass_recorder.argument_session_dir(args)
     state = _read_state(session_dir)
-    status = _arg_string(args, "status", "completed") or "completed"
+    phase = _selected_phase(state, args, closed=True)
+    if phase is None:
+        return
+    status = pass_recorder.arg_string(args, "status", "completed") or "completed"
+    now = pass_recorder.now_epoch()
+    finished_at = _optional_epoch(args, "finished_at", "--finished-at", now)
+    activity = pass_recorder.object_dict(phase.get("activity"))
+    if activity is not None and pass_recorder.string(activity.get("status")) == "active":
+        started_at = pass_recorder.number(activity.get("started_at"), finished_at)
+        if finished_at < started_at:
+            raise SystemExit(
+                f"--finished-at is before the activity {pass_recorder.string(activity.get('label'))!r} "
+                + f"started ({pass_recorder.iso_time(started_at)})"
+            )
     _close_active_activity(
         session_dir,
         state,
+        phase,
         status,
-        _arg_string(args, "result"),
-        plan_history.now_epoch(),
+        pass_recorder.arg_string(args, "result"),
+        now,
+        finished_at,
     )
 
 
+def _claim_run_pointer(owner: staff.StaffRow, session_dir: Path) -> None:
+    """Publish the pointer for a unit run folder."""
+    if unit_runs.is_unit_run(session_dir):
+        _ = staff.set_run(owner.id, staff.OpenRun(session_dir))
+
+
+def _assign_unit_plan(member: staff.StaffRow | unit_runs.RunOwnerUnrecorded | None, working_dir: Path, plan_doc: str) -> None:
+    """Name the plan in a unit's `.unit.toml`; other owners have no unit config."""
+    if isinstance(member, staff.StaffRow) and member.kind == "unit":
+        unit_config.set_plan(working_dir, plan_history.resolve_plan_path(working_dir, plan_doc).relative_to(working_dir))
+
+
+def _record_plan(session_dir: Path, state: dict[str, object], plan_doc: str) -> dict[str, object]:
+    """Point a reused run at the plan its start-run names; the same plan changes nothing."""
+    working_dir = plan_history.resolve_plan_path(Path(pass_recorder.string(state.get("working_dir"))), ".")
+    recorded = pass_recorder.string(state.get("project_plan_doc")) or pass_recorder.string(state.get("plan_doc"))
+    wanted = plan_history.resolve_plan_path(working_dir, plan_doc)
+    if recorded and plan_history.resolve_plan_path(working_dir, recorded) == wanted:
+        return state
+    _assign_unit_plan(unit_runs.run_owner(state, staff.initial_snapshot()), working_dir, plan_doc)
+    timing = _explicit_plan_timing(working_dir, plan_doc, pass_recorder.now_epoch())
+    state["plan_doc"] = plan_doc
+    state["project_started_at"] = timing["started_at"]
+    state["project_start_source"] = timing["source"]
+    state["project_plan_doc"] = timing["plan_doc"]
+    _write_state(session_dir, state)
+    return state
+
+
 def _start_run(args: argparse.Namespace) -> None:
-    session_dir = _session_dir(args)
-    existing = _state_path(session_dir)
+    session_dir = pass_recorder.argument_session_dir(args)
+    existing = pass_recorder.state_path(session_dir)
     if existing.exists():
         state = _ensure_project_timing(
             session_dir,
             _read_state(session_dir),
-            plan_history.now_epoch(),
+            pass_recorder.now_epoch(),
         )
-        print(_string(state.get("history_file"), str(existing)))
+        if plan_doc := pass_recorder.arg_string(args, "plan_doc"):
+            state = _record_plan(session_dir, state, plan_doc)
+        print(pass_recorder.string(state.get("history_file"), str(existing)))
         return
 
-    working_dir_value = _arg_string(args, "working_dir")
+    working_dir_value = pass_recorder.arg_string(args, "working_dir")
     if not working_dir_value:
         raise SystemExit("--working-dir is required")
+    main_agent = pass_recorder.detect_main_identity(args)
+    if main_agent["model"] == "unknown":
+        raise SystemExit(
+            "Unable to detect the unit director's model and effort; pass explicit --main-* values"
+        )
+    record = staff.initial_snapshot()
+    owner = pass_recorder.resolve_run_owner(session_dir, {}, record, starting_director=main_agent["session_id"])
+    private_helper = pass_recorder.optional_arg(args, "private_helper")
+    if private_helper and (session_dir.resolve().parent != unit_runs.ASTRA_RUN_ROOT.resolve()
+            or isinstance(owner, staff.StaffRow) and unit_runs.points_to_run(owner, session_dir)):
+        raise SystemExit(f"{session_dir}: a private helper needs its own run")
+    current = pass_recorder.staff_directory(
+        {unit_runs.OWNER_FIELD: owner.id} if isinstance(owner, staff.StaffRow) else {}, record)
+    working_dir_value = pass_recorder.string(current.get("working_dir")) or working_dir_value
     working_dir = Path(working_dir_value).expanduser().resolve()
-    now = plan_history.now_epoch()
+    now = pass_recorder.now_epoch()
     run_id = session_dir.name
     branch = _git_value(working_dir, "branch", "--show-current")
     if not branch:
         short_hash = _git_value(working_dir, "rev-parse", "--short", "HEAD")
         branch = f"detached@{short_hash or 'unknown'}"
-    plan_doc = _arg_string(args, "plan_doc")
+    plan_doc = pass_recorder.arg_string(args, "plan_doc")
+    if plan_doc:
+        _assign_unit_plan(record.by_member_reference(main_agent["session_id"]), working_dir, plan_doc)
     project_timing = _resolve_project_timing(working_dir, branch, plan_doc, now)
     history_file = plan_history.history_root() / "runs" / f"{run_id}.jsonl"
-    main_agent = _detect_main_identity(args)
-    if main_agent["model"] == "unknown":
-        raise SystemExit(
-            "Unable to detect the unit director's model and effort; pass explicit --main-* values"
-        )
     state: dict[str, object] = {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": pass_recorder.SCHEMA_VERSION,
         "run_id": run_id,
         "history_file": str(history_file),
         "working_dir": str(working_dir),
@@ -1364,20 +1302,19 @@ def _start_run(args: argparse.Namespace) -> None:
         "project_start_source": project_timing["source"],
         "project_plan_doc": project_timing["plan_doc"],
         "main_agent": main_agent,
-        "phase": None,
+        "phase": {},
         OPEN_PHASES_KEY: [],
         "pass": {},
         "project_last_percent": None,
         "project_percent_started_at": None,
-        "phase_last_percent": None,
-        "phase_percent_started_at": None,
-        "last_percent": None,
-        "percent_started_at": None,
-        "pending_calibration": None,
-        "status": "active",
     }
-    _write_state(session_dir, state)
-    _append_event(state, _event(state, "run_started", now))
+    if isinstance(owner, staff.StaffRow):
+        state[unit_runs.OWNER_FIELD] = owner.id
+        _claim_run_pointer(owner, session_dir)
+    if private_helper:
+        state[unit_runs.PRIVATE_HELPER_SLOT] = private_helper
+    _write_state(session_dir, state, create_only=True)
+    _append_event(state, pass_recorder.record_event(state, "run_started", now))
     print(history_file)
 
 
@@ -1412,17 +1349,40 @@ def _work_order_metrics(work_order_file: str) -> dict[str, object]:
 
 
 def _start_phase(args: argparse.Namespace) -> None:
-    session_dir = _session_dir(args)
-    state = _read_state(session_dir)
-    now = plan_history.now_epoch()
-    phase_id = _arg_string(args, "phase_id", "ad hoc")
-    # Starting a phase that is already open does nothing. Starting any other
-    # leaves every open phase open: each closes only by its own finish-phase.
-    if _open_phase_named(state, phase_id) is not None:
+    from scripts.direct import phase_reservation
+
+    session_dir = pass_recorder.argument_session_dir(args)
+    record = staff.initial_snapshot()
+    state = _read_state(session_dir, record=record)
+    if unit_runs.terminal_run(state):
+        if getattr(args, "require_open_run", False) is True:
+            raise SystemExit(f"{session_dir}: the run has ended")
+        if isinstance(_run_pointer(session_dir, record), staff.StaffRow):
+            raise SystemExit(f"{session_dir}: complete the pending run end before reopening it")
+        owner = unit_runs.run_owner(state, record)
+        if isinstance(owner, staff.StaffRow) and isinstance(owner.run, staff.OpenRun):
+            raise SystemExit(f"{owner.name}: another run is open")
+    if any(pass_recorder.is_as_built_pass(passed) for passed in pass_recorder.open_passes(state).values()):
+        raise SystemExit("Finish the as-built pass first.")
+    now = pass_recorder.now_epoch()
+    phase_id = pass_recorder.arg_string(args, "phase_id", "ad hoc")
+    phase_dir = phase_reservation.phase_directory(session_dir, phase_id)
+    # An unchanged retry keeps the open phase, regardless of the caller's worktree.
+    open_phase = pass_recorder.open_phase_named(state, phase_id)
+    if open_phase is not None:
+        same_title = pass_recorder.arg_string(args, "phase_title", "Ad hoc work") == pass_recorder.string(open_phase.get("title"))
+        same_start = (not pass_recorder.optional_arg(args, "started_at")
+                      or _optional_epoch(args, "started_at", "--started-at", now)
+                      == pass_recorder.number(open_phase.get("started_at")))
+        if same_title and same_start:
+            _finish_phase_start(session_dir, state, open_phase)
+            return
+        worktree = phase_reservation.phase_worktree(phase_dir)
+        root = phase_reservation.repository_root(Path.cwd())
+        if root is not None and root.resolve() != worktree.root.resolve():
+            raise SystemExit(f"Phase {phase_id} is already open in {worktree.root}; "
+                             + f"finish it before restarting in {root}.")
         return
-    # A finished phase reopened for repair rounds gets its reservation state back from its kept
-    # /sync board answer, so its edits pass the berth hook with no hand-written state.
-    _ = phase_reservation.restore(phase_reservation.phase_directory(session_dir, phase_id), phase_id)
     # The phase count reads the plan's headings, so a phase the plan lacks makes
     # every later report disagree with its own phase number.
     missing_from = _phase_missing_from_plan(state, phase_id)
@@ -1432,58 +1392,74 @@ def _start_phase(args: argparse.Namespace) -> None:
             + f"`### Phase {phase_id} — <title>  · status: todo` under ## Phases, then start it."
         )
     started_at = _optional_epoch(args, "started_at", "--started-at", now)
-    if _string(state.get("status")) != "active" and "finished_at" in state:
-        previous_status = _string(state.get("status"))
-        state["status"] = "active"
+    # Unit phases reserve a worktree at dispatch. Showrunner reviews do not reserve a worktree.
+    if isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun):
+        try:
+            phase_reservation.reset_for_start(phase_dir, phase_id)
+            _ = phase_reservation.restore(phase_dir, phase_id)
+        except phase_reservation.StateRefused as refused:
+            raise SystemExit(str(refused)) from refused
+    if not unit_runs.run_is_open(session_dir, record=record) or "status" in state:
+        previous_status = pass_recorder.string(state.get("status"))
+        _ = state.pop("status", None)
         _ = state.pop("finished_at", None)
-        reopened = _event(state, "reopened", now)
+        _ = state.pop("run_end_instance", None)
+        reopened = pass_recorder.record_event(state, "reopened", now)
         reopened.update({"previous_status": previous_status, "cause": "start-phase", "phase_id": phase_id})
         _append_event(state, reopened)
         _write_state(session_dir, state)
-        director = unit_runs.director(session_dir) or _string(
-            (_object_dict(state.get("main_agent")) or {}).get("session_id"))
-        if director:
-            active_root = os.environ.get("UNIT_ACTIVE_DIR")
-            # A temporary run stays within its temporary root unless explicitly configured.
-            marker = unit_runs.marker(director, Path(active_root) if active_root else session_dir.parent / "active")
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            temporary = marker.with_name(f".{marker.name}.{os.getpid()}")
-            _ = temporary.write_text(f"{session_dir}\n", encoding="utf-8")
-            os.replace(temporary, marker)
-    _close_active_activity(session_dir, state, "interrupted", "", now)
-    state = _read_state(session_dir)
-    active = _object_dict(state.get("phase"))
-    if active is not None and _string(active.get("status")) == "active":
-        _park_current(state, active)
-    else:
+        row = unit_runs.run_owner(state, record)
+        if isinstance(row, staff.StaffRow):
+            _claim_run_pointer(row, session_dir)
+    phases = recorder_state.open_phases(state)
+    if not phases:
+        closed = _last_finished_phase(state)
+        if closed is not None:
+            _close_active_activity(session_dir, state, closed, "interrupted", "", now)
+        for passed in pass_recorder.pass_slots(state).values():
+            pass_recorder.retain_replaced_pass(state, passed)
         state["pass"] = {}
     phase: dict[str, object] = {
         "instance_id": str(uuid.uuid4()),
         "id": phase_id,
-        "title": _arg_string(args, "phase_title", "Ad hoc work"),
+        "title": pass_recorder.arg_string(args, "phase_title", "Ad hoc work"),
         "started_at": started_at,
         "status": "active",
     }
-    state["phase"] = phase
-    state[ARMED_REVIEW_KEY] = None
-    state["phase_last_percent"] = None
-    state["phase_percent_started_at"] = None
-    state["last_percent"] = None
-    state["percent_started_at"] = None
-    state["pending_calibration"] = None
-    _write_state(session_dir, state)
-    event = _event(state, "phase_started", started_at)
-    source = _phase_source_identity(state)
+    state[OPEN_PHASES_KEY] = [*phases, phase]
+    event = pass_recorder.record_event(state, "phase_started", started_at, phase_record=phase)
+    production, unit = _phase_plan_names(state)
+    source = PhaseSourceIdentity(production, unit, _phase_repository(pass_recorder.string(state.get("working_dir"))))
     event.update(production=_phase_metadata_fields(source.production),
                  unit=_phase_metadata_fields(source.unit),
                  repository=_phase_metadata_fields(source.repository))
     event["contract_revision"] = _contract_revision()
     event["wait_coverage"] = {"state": "Recorded", "version": 1}
-    if started_at != now:
-        event["recorded_at"] = _iso_time(now)
-        event["backfilled"] = True
-    event.update(_work_order_metrics(_arg_string(args, "work_order_file")))
-    _append_event(state, event)
+    _mark_backfilled(event, started_at, now)
+    event.update(_work_order_metrics(pass_recorder.arg_string(args, "work_order_file")))
+    phase["start_event"] = event
+    _write_state(session_dir, state)
+    _finish_phase_start(session_dir, state, phase)
+
+
+def _finish_phase_start(session_dir: Path, state: dict[str, object], phase: dict[str, object]) -> None:
+    """Publish a saved phase start once, including after a stopped state write."""
+    events = _run_events(state)
+    if not any(event.get("event_type") == "phase_started"
+               and event.get("phase_instance_id") == phase.get("instance_id") for event in events):
+        event = pass_recorder.object_dict(phase.get("start_event"))
+        if event is None:
+            event = pass_recorder.record_event(state, "phase_started", pass_recorder.number(phase.get("started_at")), phase_record=phase)
+        _append_event(state, event)
+    run_start = next((index + 1 for index in range(len(events) - 1, -1, -1)
+                      if events[index].get("event_type") == "run_finished"), 0)
+    for wait in _waits_by_id(events[run_start:]).values():
+        if (wait.get("event_type") == "wait_started" and wait.get("wait_scope") == "unit"
+                and wait.get("target_work") == phase.get("id")):
+            _end_wait(state, wait, pass_recorder.now_epoch(), unclosed=False)
+    if "start_event" in phase:
+        del phase["start_event"]
+        _write_state(session_dir, state)
     _refresh_phase_table(session_dir)
 
 
@@ -1506,10 +1482,10 @@ class LaunchCheck(TypedDict):
 def _launch_refused(
     state: dict[str, object], args: argparse.Namespace, reason: str,
 ) -> NoReturn:
-    event = _event(state, "launch_refused", plan_history.now_epoch(), phase_record={})
-    event.update(reason=reason, pass_kind=_arg_string(args, "pass_kind"),
-                 phase_id=_optional_arg(args, "phase_id"), prompt_file=_optional_arg(args, "prompt_file"),
-                 lens=_optional_arg(args, "lens"))
+    event = pass_recorder.record_event(state, "launch_refused", pass_recorder.now_epoch(), phase_record={})
+    event.update(reason=reason, pass_kind=pass_recorder.arg_string(args, "pass_kind"),
+                 phase_id=pass_recorder.optional_arg(args, "phase_id"), prompt_file=pass_recorder.optional_arg(args, "prompt_file"),
+                 lens=pass_recorder.optional_arg(args, "lens"))
     _append_event(state, event)
     raise SystemExit(reason)
 
@@ -1519,7 +1495,7 @@ def _launch_check(
 ) -> LaunchCheck:
     """Check prompt identity and a fix's cause before changing any open pass."""
     prompt_phase_line: Literal["matched", "absent"] = "absent"
-    prompt_file = _optional_arg(args, "prompt_file")
+    prompt_file = pass_recorder.optional_arg(args, "prompt_file")
     if prompt_file:
         try:
             text = Path(prompt_file).expanduser().read_text(encoding="utf-8")
@@ -1529,149 +1505,1142 @@ def _launch_check(
             named = re.match(r"^Phase (\S+) — (.*)$", line)
             if named is None:
                 continue
-            if named.group(1) != _string(phase.get("id")) or named.group(2).strip() != _string(phase.get("title")).strip():
+            if named.group(1) != pass_recorder.string(phase.get("id")) or named.group(2).strip() != pass_recorder.string(phase.get("title")).strip():
                 _launch_refused(state, args, f"Stale prompt phase: {line}; open phase is Phase {phase.get('id')} — {phase.get('title')}")
             prompt_phase_line = "matched"
             break
-    fix_cause: str | LedgerRepairCause = _optional_arg(args, "fix_cause").strip()
-    if _arg_string(args, "pass_kind") == "fix":
-        instance = _string(phase.get("instance_id"))
+    fix_cause: str | LedgerRepairCause = pass_recorder.optional_arg(args, "fix_cause").strip()
+    if pass_recorder.arg_string(args, "pass_kind") == "fix":
+        instance = pass_recorder.string(phase.get("instance_id"))
         for path in (session_dir / "findings_state.json", session_dir / f"findings_state-{instance}.json"):
             try:
-                ledger = _json_object(path.read_text(encoding="utf-8"))
+                ledger = pass_recorder.json_object(path.read_text(encoding="utf-8"))
             except FileNotFoundError:
                 continue
             except OSError as error:
                 _launch_refused(state, args, f"Unable to read findings ledger {path}: {error}")
             if ledger is None:
                 _launch_refused(state, args, f"Invalid findings ledger: {path}")
-            if _string(ledger.get("phase_instance_id")) != instance:
+            if pass_recorder.string(ledger.get("phase_instance_id")) != instance:
                 continue
             rounds: object = ledger.get("rounds")
             if isinstance(rounds, list) and rounds:
-                repair = _object_dict(cast(list[object], rounds)[-1])
+                repair = pass_recorder.object_dict(cast(list[object], rounds)[-1])
                 if repair is not None:
-                    covered = _string_list(repair.get("covered"))
-                    findings = _object_dict(ledger.get("findings")) or {}
+                    covered = pass_recorder.string_list(repair.get("covered"))
+                    findings = pass_recorder.object_dict(ledger.get("findings")) or {}
                     pending = any(
-                        _string((_object_dict(findings.get(finding_id)) or {}).get("state")) == "fixed_pending_review"
+                        pass_recorder.string((pass_recorder.object_dict(findings.get(finding_id)) or {}).get("state")) == "fixed_pending_review"
                         for finding_id in covered
                     )
-                    outcome = _string(repair.get("outcome"))
+                    outcome = pass_recorder.string(repair.get("outcome"))
                     if outcome == "in_flight" or (outcome == "landed" and pending):
-                        fix_cause = LedgerRepairCause(round=_integer(repair.get("round")), covered=covered)
+                        fix_cause = LedgerRepairCause(round=pass_recorder.integer(repair.get("round")), covered=covered)
             break
         if not fix_cause:
             _launch_refused(state, args, "Fix launch has no ledger round in flight or awaiting closure; give --fix-cause naming the failed gate or defect")
-    return {"phase_id": _string(phase.get("id")), "phase_title": _string(phase.get("title")),
+    return {"phase_id": pass_recorder.string(phase.get("id")), "phase_title": pass_recorder.string(phase.get("title")),
             "prompt_phase_line": prompt_phase_line, "fix_cause": fix_cause}
 
 
 def _checked_launch(
-    args: argparse.Namespace, state: dict[str, object], session_dir: Path,
+    args: argparse.Namespace, state: dict[str, object], session_dir: Path, membership: staff.StaffSnapshot,
 ) -> tuple[dict[str, object], LaunchCheck]:
-    """Validate a named open phase and its launch without changing any pass."""
-    phase_id = _optional_arg(args, "phase_id")
-    if not phase_id:
-        _launch_refused(state, args, "Missing phase: --phase-id is required for a recorded run")
-    phase = _open_phase_named(state, phase_id)
-    if phase is None:
-        open_ids = ", ".join(recorder_state.open_phase_ids(state)) or "none"
-        _launch_refused(state, args, f"Phase {phase_id} is not open; open phases: {open_ids}. {CLOSED_PHASE_RULE}")
+    """Check the launch without changing any pass or phase."""
+    phase = pass_recorder.launch_phase(args, state, session_dir, membership, _launch_refused)
     return phase, _launch_check(args, state, phase, session_dir)
 
 
-def _check_launch(args: argparse.Namespace) -> None:
-    session_dir = _session_dir(args)
-    state = _read_state(session_dir)
-    phase, launch_check = _checked_launch(args, state, session_dir)
-    if _optional_arg(args, "lens") == "ux":
-        event = _event(state, "launch_checked", plan_history.now_epoch(), phase_record=phase)
-        event.update(launch_check=launch_check, pass_kind=_arg_string(args, "pass_kind"),
-                     lens="ux", prompt_file=_optional_arg(args, "prompt_file"))
-        _append_event(state, event)
+def check_assigned_review_launch(run: Path, phase: str, prompt: Path, lens: str) -> None:
+    """Check an enrolled review under the protected recorder lock."""
+    args = argparse.Namespace(phase_id=phase, pass_kind="review", prompt_file=str(prompt), lens=lens)
+    with _recorder_lock(run) as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        if isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun):
+            raise ValueError(f"{run}: the enrolled review owner changed")
+        membership = staff.initial_snapshot()
+        state = _read_state(run, record=membership)
+        recorded_phase, launch_check = _checked_launch(args, state, run, membership)
+        if lens == "ux":
+            event = pass_recorder.record_event(state, "launch_checked", pass_recorder.now_epoch(),
+                                               phase_record=recorded_phase)
+            event.update(launch_check=launch_check, pass_kind="review", lens=lens, prompt_file=str(prompt))
+            _append_event(state, event)
 
 
-def _start_pass(args: argparse.Namespace) -> None:
-    if not _launcher_owned():
-        raise SystemExit(f"start-pass is the launcher's to record. {PASS_OWNERSHIP_RULE}")
-    session_dir = _session_dir(args)
-    pass_kind = _arg_string(args, "pass_kind")
-    fix_pass = _arg_integer(args, "fix_pass")
-    called_agent = AgentIdentity(
-        family=_arg_string(args, "called_family", "unknown"),
-        model=_arg_string(args, "called_model", "unknown"),
-        effort=_arg_string(args, "called_effort", "unset") or "unset",
+def launch_slot(session_dir: Path, slot: str, launcher_command: list[str]) -> str:
+    """Name the slot whose pass this launcher command started, or the given slot."""
+    if not pass_recorder.state_path(session_dir).is_file():
+        return slot
+    return _launch_slot(pass_recorder.pass_slots(_read_state(session_dir)), slot, launcher_command)
+
+
+def _launch_slot(passes: dict[str, dict[str, object]], slot: str, launcher_command: list[str]) -> str:
+    return next((name for name, passed in passes.items()
+                 if launcher_command and (passed.get("launcher_command") == launcher_command or (
+                     passed.get("status") in ("active", "refused")
+                     and passed.get("worker_id") and passed.get("worker_name")
+                     and isinstance(saved := passed.get("launcher_command"), list)
+                     and pass_recorder.worker_launcher(cast(list[str], saved), pass_recorder.string(passed.get("worker_name"))) == launcher_command))), slot)
+
+
+@dataclass(frozen=True)
+class DispatchWork:
+    """The launch kind and review or fix details of a requested assignment."""
+
+    kind: str
+    lens: str
+    fix_pass: int
+
+
+class DispatchWorkAtUse(Enum):
+    RECORDED = "match only the launcher and prompt"
+
+
+def dispatch_worker(session_dir: Path, *, slot: str, phase: str, role: staff.WorkerRole,
+                    prompt: Path, launcher_command: list[str],
+                    work: DispatchWork | DispatchWorkAtUse = DispatchWorkAtUse.RECORDED,
+                    ) -> pass_recorder.MatchedDispatch | pass_recorder.NoMatchedDispatch | pass_recorder.ActiveDispatchPromptConflict:
+    """Find the worker for this dispatch retry without changing recorder state."""
+    selected = select_dispatch(session_dir, slot=slot, phase=phase, role=role, prompt=prompt,
+                               launcher_command=launcher_command, work=work,
+                               target=DispatchTargetAtUse.FROM_LAUNCHER, prompt_source=prompt)
+    if isinstance(selected, pass_recorder.ActiveDispatchPromptConflict):
+        return selected
+    return selected.action if isinstance(selected.action, pass_recorder.MatchedDispatch) else pass_recorder.NoMatchedDispatch()
+
+
+def _dispatch_fields(role: staff.WorkerRole, prompt: Path,
+                     work: DispatchWork | DispatchWorkAtUse) -> dict[str, object]:
+    fields: dict[str, object] = {"kind": role, "prompt_file": str(prompt)}
+    if isinstance(work, DispatchWork):
+        fields.update(dispatch_kind=work.kind, lens=work.lens, fix_pass=work.fix_pass)
+    return fields
+
+
+class DispatchTargetAtUse(Enum):
+    FROM_LAUNCHER = "find the worker from the saved launcher command"
+
+
+def select_dispatch(session_dir: Path, *, slot: str, phase: str, role: staff.WorkerRole,
+                    prompt: Path, launcher_command: list[str], work: DispatchWork | DispatchWorkAtUse,
+                    target: staff.WorkerName | DispatchTargetAtUse, prompt_source: Path | bytes,
+                    ) -> pass_recorder.DispatchSelection | pass_recorder.ActiveDispatchPromptConflict:
+    """Select the pass before worker recovery can change the slot."""
+    state = _read_state(session_dir) if pass_recorder.state_path(session_dir).is_file() else {}
+    passes = pass_recorder.pass_slots(state)
+    if isinstance(target, DispatchTargetAtUse):
+        slot = _launch_slot(passes, slot, launcher_command)
+    previous = passes.get(slot)
+    recorded_phase = pass_recorder.open_phase_named(state, phase)
+    match_phase = recorded_phase
+    if match_phase is None and previous is not None:
+        saved_phase = pass_recorder.object_dict(previous.get("phase"))
+        if saved_phase is not None and pass_recorder.string(saved_phase.get("id")) == phase:
+            match_phase = saved_phase
+    match = (pass_recorder.dispatch_match(previous, match_phase, _dispatch_fields(role, prompt, work),
+                             launcher_command, dispatch_owned=True, prompt_source=prompt_source)
+             if match_phase is not None else pass_recorder.NoMatchedDispatch())
+    if isinstance(match, pass_recorder.ActiveDispatchPromptConflict):
+        return match
+    action: pass_recorder.MatchedDispatch | pass_recorder.NewAssignment = pass_recorder.NewAssignment()
+    if isinstance(match, pass_recorder.MatchedDispatch) and (isinstance(target, DispatchTargetAtUse) or match.worker_name == target.value):
+        action = match
+    return pass_recorder.DispatchSelection(slot, phase, pass_recorder.string((recorded_phase or {}).get("instance_id")),
+                                           pass_recorder.dispatch_predecessor(passes, slot), action)
+
+
+def validate_dispatch_selection(session_dir: Path, selection: pass_recorder.DispatchSelection) -> None:
+    """Check a selected completed retry while holding the recorder lock."""
+    with _recorder_lock(session_dir) as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        pass_recorder.validate_dispatch_selection(_read_state(session_dir), selection, selection.slot, selection.phase_id)
+
+
+def _launcher_arguments(text: str) -> list[str]:
+    """Read the launcher's saved argument list without shell parsing."""
+    if not text:
+        return []
+    try:
+        value = cast(object, json.loads(text))
+    except json.JSONDecodeError as error:
+        raise SystemExit(f"Invalid --launcher-command: {error}") from error
+    if not isinstance(value, list) or not value or any(not isinstance(item, str) for item in cast(list[object], value)):
+        raise SystemExit("--launcher-command requires a nonempty JSON list of strings")
+    return cast(list[str], value)
+
+
+def _close_slot_pass(
+    session_dir: Path,
+    state: dict[str, object],
+    slot: str,
+    status: str,
+    now: float,
+) -> bool:
+    """Close one slot's open pass, reporting whether there was one to close.
+
+    One slot's and no other's: a launcher that closes a peer's window ends a
+    pass whose agent is still working, and the ledger then describes a phase
+    that never happened.
+    """
+    if isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun):
+        return pass_recorder.close_slot_pass(session_dir, state, slot, status, now)
+    current_pass = pass_recorder.open_passes(state).get(slot)
+    if current_pass is None:
+        return False
+    event = pass_recorder.record_event(state, "pass_finished", now, current_pass)
+    event["status"] = status
+    event["reply_file"] = dispatch_delivery(current_pass).reply_file
+    # Taken from the pass, not from the environment. A stale pass is closed by
+    # whichever launcher starts the next one in that worker, and reading the
+    # environment here would stamp the closer's worker onto the opener's work.
+    event["team_slot"] = pass_recorder.record_slot(current_pass)
+    event["pass_elapsed_seconds"] = max(
+        0,
+        int(now - pass_recorder.number(current_pass.get("started_at"), now)),
+    )
+    _append_event(state, event)
+    current_pass["status"] = status
+    current_pass["finished_at"] = now
+    _write_state(session_dir, state)
+    return True
+
+
+def _clear_armed_review(
+    session_dir: Path,
+    state: dict[str, object],
+    phase: dict[str, object],
+    reason: str,
+    now: float,
+    *,
+    passed: dict[str, object] | None = None,
+) -> bool:
+    if isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun):
+        return pass_recorder.clear_armed_review(session_dir, state, phase, reason, now, passed=passed)
+    armed = pass_recorder.object_dict(phase.get(pass_recorder.ARMED_REVIEW_KEY))
+    if armed is None:
+        return False
+    phase[pass_recorder.ARMED_REVIEW_KEY] = None
+    _write_state(session_dir, state)
+    event = pass_recorder.record_event(state, "early_review_disarmed", now, passed, phase_record=phase)
+    event.update(
+        {
+            "early_review_instance_id": pass_recorder.string(armed.get("instance_id")),
+            "reason": reason,
+            "early_review_elapsed_seconds": max(
+                0,
+                int(now - pass_recorder.number(armed.get("started_at"), now)),
+            ),
+        }
+    )
+    _append_event(state, event)
+    return True
+
+
+def _start_pass(args: argparse.Namespace,
+                selection: pass_recorder.DispatchSelection | pass_recorder.SelectDispatchAtRecorder = pass_recorder.SelectDispatchAtRecorder.SELECT) -> str:
+    session_dir = pass_recorder.argument_session_dir(args)
+    pass_kind = pass_recorder.arg_string(args, "pass_kind")
+    fix_pass = pass_recorder.arg_integer(args, "fix_pass")
+    called_agent = pass_recorder.AgentIdentity(
+        family=pass_recorder.arg_string(args, "called_family", "unknown"),
+        model=pass_recorder.arg_string(args, "called_model", "unknown"),
+        effort=pass_recorder.arg_string(args, "called_effort", "unset") or "unset",
         session_id="",
     )
-    team_slot = _team_slot()
-    state = _read_state(session_dir)
-    # A phase running beside the current one names itself, so its pass is not stamped with
-    # the current phase's.
-    phase, launch_check = _checked_launch(args, state, session_dir)
-    now = plan_history.now_epoch()
-    # This slot's stale pass and no other. The peers belong to launchers still
-    # waiting on their own agents, and a phase team opens both within the same
-    # second: closing them here is the corruption this key exists to
-    # prevent, not the cleanup it looks like.
-    _ = _close_slot_pass(session_dir, state, team_slot, "interrupted", now)
-    state = _read_state(session_dir)
-    _refresh_main_identity(session_dir, state)
-    current_pass: dict[str, object] = {
-        "instance_id": str(uuid.uuid4()),
+    team_slot = pass_recorder.optional_arg(args, "team_slot") if hasattr(args, "team_slot") else os.environ.get(TEAM_SLOT_ENV, "solo")
+    membership = staff.initial_snapshot()
+    state = _read_state(session_dir, record=membership)
+    worker = membership.by_id(staff.StaffId(pass_recorder.optional_arg(args, "worker_id")))
+    inferred_owner = False
+    if not pass_recorder.optional_arg(args, "worker_id") and (name := pass_recorder.optional_arg(args, "worker_name")):
+        from scripts.production import worker_admission
+        owner = unit_runs.run_owner(state, membership)
+        if isinstance(owner, staff.StaffRow):
+            worker = worker_admission.find_worker(membership, owner.id, name)
+    if worker is not None and worker.kind == "worker" and isinstance(worker.parent, staff.ReportsTo):
+        args.worker_id = worker.id
+        args.worker_name = worker.name
+        if not state.get(unit_runs.OWNER_FIELD):
+            state[unit_runs.OWNER_FIELD] = worker.parent.id
+            inferred_owner = True
+    launcher_command = _launcher_arguments(pass_recorder.optional_arg(args, "launcher_command"))
+    if isinstance(selection, pass_recorder.DispatchSelection):
+        pass_recorder.validate_dispatch_selection(state, selection, team_slot, pass_recorder.optional_arg(args, "phase_id"))
+    # Name the phase when more than one phase is open.
+    phase, launch_check = _checked_launch(args, state, session_dir, membership)
+    launcher_pid = pass_recorder.arg_integer(args, "launcher_pid", os.getppid())
+    early_id = pass_recorder.optional_arg(args, "early_review_pass_id")
+    dispatch_fields: dict[str, object] = {
+        "early_review_pass_id": early_id,
         "kind": pass_kind,
         "fix_pass": fix_pass,
-        "activity": _arg_string(args, "activity"),
+        "called_task": pass_recorder.arg_string(args, "called_task"),
+        "worker_id": pass_recorder.optional_arg(args, "worker_id"),
+        "prompt_file": pass_recorder.optional_arg(args, "prompt_file"),
+        "dispatch_kind": pass_recorder.optional_arg(args, "dispatch_kind"),
+        "lens": pass_recorder.optional_arg(args, "lens"),
+    }
+    active = pass_recorder.pass_slots(state).get(team_slot)
+    match = pass_recorder.dispatch_match(active, phase, dispatch_fields, launcher_command,
+                            dispatch_owned=bool(getattr(args, "dispatch_owned", False)),
+                            prompt_source=Path(pass_recorder.string(dispatch_fields["prompt_file"])))
+    if isinstance(match, pass_recorder.ActiveDispatchPromptConflict):
+        raise pass_recorder.DispatchPromptRefused(match)
+    if isinstance(selection, pass_recorder.DispatchSelection):
+        action = selection.action
+        if isinstance(action, MatchedDispatch) and (match != action or active is None
+                or active.get("worker_id") != dispatch_fields["worker_id"]):
+            raise pass_recorder.DispatchSelectionChanged(f"Pass {action.instance_id} changed during dispatch")
+        match = action
+    status_file = pass_recorder.optional_arg(args, "assign_status_file")
+    if status_file:
+        status_file = str(worker_artifact(Path(status_file), os.environ.get(TEAM_SLOT_ENV, team_slot), team_slot))
+        artifacts = _recorder_artifacts.get()
+        if not isinstance(artifacts, OrdinaryRecorderRun):
+            _ = artifacts.authorized_path(Path(status_file))
+    if (active is not None and isinstance(match, MatchedDispatch)
+            and (not getattr(args, "print_pass_id", False) or active.get("launcher_pid") == launcher_pid)):
+        changed = inferred_owner or active.get("launcher_pid") != launcher_pid
+        active["launcher_pid"] = launcher_pid
+        if launcher_command and not active.get("launcher_command"):
+            active["launcher_command"] = launcher_command
+            changed = True
+        if (status_file and active.get("status") in ("active", "refused") and not active.get("assign_status_file")
+                and not dispatch_delivery(active).line and isinstance(hook_completion(active), NoHookCompletion)):
+            active["assign_status_file"] = status_file
+            changed = True
+        if changed:
+            _write_state(session_dir, state)
+        return match.instance_id
+    if early_id:
+        armed = pass_recorder.object_dict(phase.get(pass_recorder.ARMED_REVIEW_KEY))
+        if pass_kind != "review" or armed is None or armed.get("pass_instance_id") != early_id:
+            raise SystemExit("The open phase has no early review reserved for this pass")
+    now = pass_recorder.now_epoch()
+    owner_id = state.get(unit_runs.OWNER_FIELD)
+    # A different dispatch replaces only this slot's pass.
+    _ = _close_slot_pass(session_dir, state, team_slot, "interrupted", now)
+    state = _read_state(session_dir, record=membership)
+    if owner_id:
+        state[unit_runs.OWNER_FIELD] = owner_id
+    pass_recorder.refresh_main_identity(session_dir, state)
+    proposed: object = getattr(args, "new_pass_instance_id", None)
+    instance_id = early_id or str(proposed if isinstance(proposed, uuid.UUID) else uuid.uuid4())
+    current_pass: dict[str, object] = {
+        **dispatch_fields,
+        "instance_id": instance_id,
+        "activity": pass_recorder.arg_string(args, "activity"),
         "started_at": now,
-        "called_task": _arg_string(args, "called_task"),
-        "worker_name": _optional_arg(args, "worker_name"),
+        "called_task": pass_recorder.arg_string(args, "called_task"),
+        "worker_name": pass_recorder.optional_arg(args, "worker_name"),
+        "worker_id": pass_recorder.optional_arg(args, "worker_id"),
+        "launcher_command": launcher_command,
+        "launcher_pid": launcher_pid,
         "called_agent": called_agent,
         "team_slot": team_slot,
-        "phase": _phase_stamp(phase),
+        "phase": pass_recorder.phase_stamp(phase),
         "status": "active",
     }
-    slots = _pass_slots(state)
+    if getattr(args, "dispatch_owned", False):
+        current_pass["prompt_digest"] = hashlib.sha256(Path(pass_recorder.optional_arg(args, "prompt_file")).read_bytes()).hexdigest()
+    if status_file:
+        current_pass["assign_status_file"] = status_file
+    slots = pass_recorder.pass_slots(state)
+    if previous := slots.get(team_slot):
+        pass_recorder.retain_replaced_pass(state, previous)
     slots[team_slot] = current_pass
     _write_state(session_dir, state)
-    event = _event(state, "pass_started", now, current_pass)
+    worker_id = staff.StaffId(pass_recorder.optional_arg(args, "worker_id"))
+    if worker_id and pass_kind in staff.WORKER_ROLES:
+        role = staff.KnownWorkerRole(pass_kind)
+        try:
+            row = staff.initial_snapshot().by_id(worker_id)
+            if row is None:
+                print(f"anomaly: {worker_id}: worker role has no staff row", file=sys.stderr)
+            elif row.role != role:
+                _ = staff.set_worker_role(worker_id, role)
+        except (staff.StaffUnreadable, staff.StaffNotFound) as error:
+            print(f"anomaly: {worker_id}: {error}", file=sys.stderr)
+    event = pass_recorder.record_event(state, "pass_started", now, current_pass)
     event["launch_check"] = launch_check
-    event["config_digest"] = _config_digest()
+    event["config_digest"] = pass_recorder.config_digest()
     event["team_slot"] = team_slot
     _append_event(state, event)
-    # The reviewer this pass belongs to has been rendering as an armed row since
-    # its early launch; its real window supersedes that one rather than joining
-    # it, so the marker retires here instead of leaving two review rows.
-    if pass_kind == "review":
-        _ = _clear_armed_review(session_dir, _read_state(session_dir), "adopted", now)
+    if status_file:
+        _write_run_artifact(Path(status_file), "running\n")
+    if early_id:
+        opened = pass_recorder.open_phase_named(state, pass_recorder.string(phase.get("id")))
+        if opened is not None:
+            _ = _clear_armed_review(session_dir, state, opened, "adopted", now, passed=current_pass)
+    return instance_id
 
 
-def _finish_pass(args: argparse.Namespace) -> None:
-    session_dir = _session_dir(args)
-    status = _arg_string(args, "status")
-    orphaned = bool(getattr(args, "orphaned_launcher", False))
-    if not _launcher_owned():
-        if not orphaned:
-            raise SystemExit(f"finish-pass is the launcher's to record. {PASS_OWNERSHIP_RULE}")
-        if status != "canceled":
-            raise SystemExit(
-                "--orphaned-launcher closes the pass of a launcher the unit director "
-                + f"killed, so it takes --status canceled, not {status}"
+def pending_dispatch_confirmed(session_dir: Path, selection: pass_recorder.DispatchSelection) -> bool:
+    """Validate the selection and read confirmation without waiting for a writer."""
+    with file_lock.exclusive(pass_recorder.recorder_lock_path(session_dir), wait=False) as lock:
+        if lock is file_lock.LockResult.BUSY:
+            return False
+        state = pass_recorder.read_state(session_dir, resolve_staff=False)
+        pass_recorder.validate_dispatch_selection(state, selection, selection.slot, selection.phase_id)
+        passed = pass_recorder.pass_slots(state).get(selection.slot)
+        return (passed is not None
+                and dispatch_delivery(passed).completion_id in pass_recorder.string_list(passed.get("confirmed_delivery_ids")))
+
+
+@dataclass(frozen=True)
+class RecordedDispatchRun:
+    directory: Path
+
+
+class DispatchRunNotRecorded(Enum):
+    MISSING = "the worker has no dispatch state link"
+
+
+@dataclass(frozen=True)
+class BrokenDispatchRunLink:
+    path: Path
+
+
+def _dispatch_state_links() -> Path:
+    return staff.record_path().parent / "dispatches"
+
+
+def _dispatch_state_link(worker_id: staff.StaffId) -> Path:
+    return _dispatch_state_links() / str(worker_id)
+
+
+def recorded_dispatch_run(worker_id: staff.StaffId
+                          ) -> RecordedDispatchRun | DispatchRunNotRecorded | BrokenDispatchRunLink:
+    """Find the linked pass state without searching the run root."""
+    link = _dispatch_state_link(worker_id)
+    try:
+        path = link.resolve(strict=True)
+    except FileNotFoundError:
+        if link.exists(follow_symlinks=False):
+            return BrokenDispatchRunLink(link)
+        return DispatchRunNotRecorded.MISSING
+    return RecordedDispatchRun(path.parent)
+
+
+def recorded_dispatch_runs(worker_ids: Iterable[staff.StaffId]) -> dict[staff.StaffId, RecordedDispatchRun]:
+    """Map each linked worker to its pass state run; read only the links of these workers."""
+    # The link folder holds a link for every worker ever dispatched; one worker must not read them all.
+    links: dict[staff.StaffId, tuple[Path, str]] = {}
+    for worker_id in worker_ids:
+        link = _dispatch_state_link(worker_id)
+        try:
+            links[worker_id] = (link, os.readlink(link))
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.EINVAL):
+                raise
+    # Many workers link to one run; resolve each target once.
+    runs: dict[str, RecordedDispatchRun | DispatchRunNotRecorded] = {}
+    found: dict[staff.StaffId, RecordedDispatchRun] = {}
+    for worker_id, (path, target) in links.items():
+        if target not in runs:
+            try:
+                runs[target] = RecordedDispatchRun(path.resolve(strict=True).parent)
+            except FileNotFoundError:
+                runs[target] = DispatchRunNotRecorded.MISSING
+        if isinstance(run := runs[target], RecordedDispatchRun):
+            found[worker_id] = run
+    return found
+
+
+def _link_dispatch_state(worker_id: staff.StaffId, session_dir: Path) -> None:
+    link = _dispatch_state_link(worker_id)
+    link.parent.mkdir(parents=True, exist_ok=True)
+    temporary = link.with_name(f".{worker_id}.{uuid.uuid4().hex}")
+    try:
+        temporary.symlink_to(pass_recorder.state_path(session_dir).resolve())
+        _ = temporary.replace(link)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+@dataclass(frozen=True)
+class CalledAgent:
+    """The family, model and effort a dispatched worker runs; `unknown` and `unset` mean not recorded."""
+
+    family: str
+    model: str
+    effort: str
+
+
+CALLED_AGENT_NOT_RECORDED = CalledAgent("unknown", "unknown", "unset")
+
+
+def begin_dispatch(session_dir: Path, *, slot: str, phase: str, role: staff.WorkerRole,
+                   worker_name: str, worker_id: staff.StaffId, launcher_command: list[str], prompt: Path, kind: str, lens: str,
+                   fix_cause: str = "", fix_pass: int = 0, activity: str = "",
+                   called: CalledAgent = CALLED_AGENT_NOT_RECORDED,
+                   new_pass_instance_id: uuid.UUID | None = None,
+                   selection: pass_recorder.DispatchSelection | pass_recorder.SelectDispatchAtRecorder =
+                   pass_recorder.SelectDispatchAtRecorder.SELECT) -> str:
+    """Record a published worker's dispatch and return its durable pass id."""
+    if role not in staff.WORKER_ROLES:
+        raise ValueError(f"Unknown worker role: {role}")
+    args = argparse.Namespace(
+        session_dir=str(session_dir), team_slot=slot, phase_id=phase, pass_kind=role, launcher_pid=os.getpid(),
+        worker_name=worker_name, worker_id=worker_id, launcher_command=json.dumps(launcher_command) if launcher_command else "",
+        prompt_file=str(prompt), activity=activity or f"{role} dispatch", called_task=f"worker.{role}",
+        called_family=called.family, called_model=called.model, called_effort=called.effort,
+        fix_pass=fix_pass, fix_cause=fix_cause, dispatch_kind=kind, lens=lens, dispatch_owned=True,
+        new_pass_instance_id=new_pass_instance_id,
+        assign_status_file=os.environ.get(ASSIGN_STATUS_FILE_ENV, "") if kind == "assign" else "",
+    )
+    with _recorder_lock(session_dir, create_run=True) as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            instance_id = _start_pass(args, selection)
+            _link_dispatch_state(worker_id, session_dir)
+            return instance_id
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def complete_dispatch(session_dir: Path, slot: str, instance_id: str, *,
+                      status: Literal["completed", "error"] = "completed") -> None:
+    """Record completion for the exact open dispatch."""
+    _complete_dispatch(session_dir, slot, instance_id, status, startup_failed=False)
+
+
+def fail_dispatch_start(session_dir: Path, slot: str, instance_id: str) -> None:
+    """Close the exact pass when the helper fails before startup."""
+    _complete_dispatch(session_dir, slot, instance_id, "error", startup_failed=True)
+
+
+def _complete_dispatch(session_dir: Path, slot: str, instance_id: str, status: Literal["completed", "error"],
+                       *, startup_failed: bool) -> None:
+    with _recorder_lock(session_dir) as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        state = _read_state(session_dir)
+        passed = pass_recorder.open_passes(state).get(slot)
+        if passed is not None and passed.get("instance_id") == instance_id:
+            if startup_failed:
+                status_file = pass_recorder.string(passed.get("assign_status_file")) or dispatch_delivery(passed).actions.status_file
+                if status_file:
+                    _write_run_artifact(Path(status_file), "error\n")
+            _ = _close_slot_pass(session_dir, state, slot, status, pass_recorder.now_epoch())
+
+
+class AssignmentLaunchExit(Enum):
+    SUBMITTED = "submission accepted"
+    FAILED = "failure leaves the pass open"
+    CLOSE_FAILED_PASS = "failure closes the pass"
+
+
+class AssignmentLaunchNotRecorded(Enum):
+    NO_PASS = "the launcher opened no current pass"
+
+
+@dataclass(frozen=True)
+class RecordedAssignmentLaunch:
+    slot: str
+    failure_recorded: bool
+
+
+def _assignment_pass_slot(passes: dict[str, dict[str, object]], instance_id: str) -> str | AssignmentLaunchNotRecorded:
+    return next((slot for slot, passed in passes.items() if passed.get("instance_id") == instance_id),
+                AssignmentLaunchNotRecorded.NO_PASS)
+
+
+def assignment_launch_worker_id(run: Path, instance_id: uuid.UUID) -> staff.StaffId | AssignmentLaunchNotRecorded:
+    """Find the fixed ID of the worker that opened this pass."""
+    if not pass_recorder.state_path(run).is_file():
+        return AssignmentLaunchNotRecorded.NO_PASS
+    state = _read_state(run, resolve_staff=False)
+    passes = pass_recorder.pass_slots(state)
+    slot = _assignment_pass_slot(passes, str(instance_id))
+    if isinstance(slot, AssignmentLaunchNotRecorded):
+        return slot
+    identity = pass_recorder.string(passes[slot].get("worker_id"))
+    if not identity:
+        raise SystemExit(f"{run}: assignment pass has no recorded worker id")
+    return staff.StaffId(identity)
+
+
+def record_assignment_launch_exit(run: Path, instance_id: uuid.UUID, outcome: AssignmentLaunchExit,
+                                  ) -> RecordedAssignmentLaunch | AssignmentLaunchNotRecorded:
+    """Find the exact launch and record any failure under the recorder lock."""
+    with _recorder_lock(run) as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        if not pass_recorder.state_path(run).is_file():
+            return AssignmentLaunchNotRecorded.NO_PASS
+        state = _read_state(run)
+        passes = pass_recorder.pass_slots(state)
+        # The launcher opens the pass with the ID of its first delivery.
+        launch_delivery_id = str(instance_id)
+        slot = _assignment_pass_slot(passes, launch_delivery_id)
+        if isinstance(slot, AssignmentLaunchNotRecorded):
+            return slot
+        passed = passes[slot]
+        if (outcome is AssignmentLaunchExit.SUBMITTED
+                or launch_delivery_id in pass_recorder.string_list(passed.get("confirmed_delivery_ids"))
+                or passed.get("status") not in ("active", "refused", "error")
+                or isinstance(hook_completion(passed), HookCompletion)):
+            return RecordedAssignmentLaunch(slot, failure_recorded=False)
+        if status_file := dispatch_delivery(passed).actions.status_file:
+            _write_run_artifact(Path(status_file), "error\n")
+        if outcome is AssignmentLaunchExit.CLOSE_FAILED_PASS:
+            _ = _close_slot_pass(run, state, slot, "error", pass_recorder.now_epoch())
+        return RecordedAssignmentLaunch(slot, failure_recorded=True)
+
+
+def dispatch_submission_confirmed(run: Path, instance_id: str, completion_id: str) -> bool:
+    """Check delivery confirmation under the recorder lock."""
+    with _recorder_lock(run) as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        if not pass_recorder.state_path(run).is_file():
+            return False
+        passes = pass_recorder.pass_slots(_read_state(run, resolve_staff=False))
+        slot = _assignment_pass_slot(passes, instance_id)
+        return isinstance(slot, str) and completion_id in pass_recorder.string_list(passes[slot].get("confirmed_delivery_ids"))
+
+
+def _pending_dispatch_notice_pass(state: dict[str, object], worker_id: staff.StaffId,
+                                  instance_id: str, completion_id: str) -> dict[str, object]:
+    matches = [passed for passed in pass_recorder.open_passes(state).values() if passed.get("worker_id") == worker_id]
+    if len(matches) != 1:
+        return {}
+    passed, = matches
+    if (passed.get("instance_id") != instance_id or passed.get("status") != "active"
+            or not completion_id or dispatch_delivery(passed).completion_id != completion_id
+            or completion_id in pass_recorder.string_list(passed.get("confirmed_delivery_ids"))):
+        return {}
+    return passed
+
+
+def dispatch_delivery_pending(run: Path, instance_id: str, completion_id: str) -> bool:
+    """Check the exact pending delivery under the recorder lock before sending a notice."""
+    with pass_recorder.recorder_lock_path(run).open("a+", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        if not pass_recorder.state_path(run).is_file():
+            return False
+        state = pass_recorder.read_state(run, resolve_staff=False)
+        worker_id = next((pass_recorder.string(passed.get("worker_id")) for passed in pass_recorder.open_passes(state).values()
+                          if passed.get("instance_id") == instance_id), "")
+        return bool(worker_id and _pending_dispatch_notice_pass(state, staff.StaffId(worker_id), instance_id, completion_id))
+
+
+def busy_dispatch_notice_pending(run: Path, worker_id: staff.StaffId, instance_id: str,
+                                 completion_id: str, *, owner_id: staff.StaffId) -> bool:
+    """Check the recorded owner and exact unconfirmed delivery before a busy notice."""
+    record = staff.snapshot()
+    with pass_recorder.recorder_lock_path(run).open("a+", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        if not pass_recorder.state_path(run).is_file():
+            return False
+        state = pass_recorder.read_state(run, resolve_staff=False)
+        if not _pending_dispatch_notice_pass(state, worker_id, instance_id, completion_id):
+            return False
+        owner = unit_runs.run_owner(state, record)
+        if isinstance(owner, unit_runs.RunOwnerUnrecorded):
+            raise ValueError(f"{run}: {owner.reason}")
+        if owner.id != owner_id:
+            raise ValueError(f"{run}: recorded owner {owner.id} differs from notice recipient {owner_id}")
+        return True
+
+
+def confirm_assignment_submission(run: Path, instance_id: str, completion_id: str, *, worker_thread: str = "") -> None:
+    """Confirm the delivery and restore running status for the open pass."""
+    with _recorder_lock(run) as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        state = _read_state(run, resolve_staff=False)
+        passes = pass_recorder.open_passes(state)
+        slot = _assignment_pass_slot(passes, instance_id)
+        if isinstance(slot, AssignmentLaunchNotRecorded):
+            return
+        passed = passes[slot]
+        if isinstance(hook_completion(passed), HookCompletion):
+            return
+        status_file = dispatch_delivery(passed).actions.status_file or pass_recorder.string(passed.get("assign_status_file"))
+        artifacts = _recorder_artifacts.get()
+        if status_file and not isinstance(artifacts, OrdinaryRecorderRun):
+            _ = artifacts.authorized_path(Path(status_file))
+        confirmed = pass_recorder.string_list(passed.get("confirmed_delivery_ids"))
+        new_thread = bool(worker_thread and passed.get("submitted_worker_thread") != worker_thread)
+        if new_thread:
+            passed["submitted_worker_thread"] = worker_thread
+        if completion_id not in confirmed or new_thread:
+            passed["confirmed_delivery_ids"] = confirmed if completion_id in confirmed else [*confirmed, completion_id]
+            _write_state(run, state)
+        if status_file:
+            try:
+                _write_run_artifact(Path(status_file), "running\n")
+            except OSError as error:
+                print(f"Unable to restore running status in {status_file}. {error}", file=sys.stderr)
+
+
+def submitted_worker_thread(state: dict[str, object], thread: str) -> bool:
+    return any(passed.get("worker_id") and passed.get("submitted_worker_thread") == thread
+               and bool(pass_recorder.string_list(passed.get("confirmed_delivery_ids"))) for passed in pass_recorder.pass_slots(state).values())
+
+
+NO_COMPLETION_ACTIONS = pass_recorder.CompletionActions()
+
+
+def _update_dispatch(session_dir: Path, instance_id: str, key: str, value: object) -> None:
+    with _recorder_lock(session_dir) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = _read_state(session_dir)
+        changed = False
+        for passed in (*pass_recorder.pass_slots(state).values(), *pass_recorder.retained_passes(state).values()):
+            if passed.get("instance_id") == instance_id:
+                if isinstance(value, pass_recorder.DispatchDelivery):
+                    if status_file := pass_recorder.string(passed.get("assign_status_file")):
+                        value = replace(value, actions=replace(value.actions, status_file=status_file))
+                    value = asdict(value)
+                if passed.get(key) != value:
+                    passed[key] = value
+                    changed = True
+                break
+        if changed:
+            _write_state(session_dir, state)
+
+
+def save_dispatch_delivery(session_dir: Path, instance_id: str, delivery: pass_recorder.DispatchDelivery) -> None:
+    _update_dispatch(session_dir, instance_id, "delivery", delivery)
+
+
+def parked_worker_pass(passed: dict[str, object]) -> bool:
+    stage = passed.get("parked_completion_id")
+    return bool(stage and passed.get("status") in ("active", "refused")
+                and stage == dispatch_delivery(passed).completion_id)
+
+
+@dataclass(frozen=True)
+class ParkedWorkerLaunch:
+    """Keep the native thread and effective settings for a parked pass."""
+
+    thread: str
+    family: Literal["claude", "codex"]
+    model: str
+    effort: str
+    service_tier: str
+    sandbox: str
+    permission: str
+
+
+class ParkedLaunchUnavailable(Enum):
+    MISSING = "the parked worker launch is unavailable"
+
+
+class ClearWorkerPark(Enum):
+    MARKER = "clear the park marker and saved launch"
+
+
+def parked_worker_launch(passed: dict[str, object]) -> ParkedWorkerLaunch | ParkedLaunchUnavailable:
+    saved = pass_recorder.object_dict(passed.get("parked_launch")) or {}
+    family = saved.get("family")
+    thread, model = pass_recorder.string(saved.get("thread")), pass_recorder.string(saved.get("model"))
+    if not parked_worker_pass(passed) or not thread or not model or family not in ("claude", "codex"):
+        return ParkedLaunchUnavailable.MISSING
+    return ParkedWorkerLaunch(thread, family, model, pass_recorder.string(saved.get("effort")), pass_recorder.string(saved.get("service_tier")),
+                              pass_recorder.string(saved.get("sandbox")), pass_recorder.string(saved.get("permission")))
+
+
+def record_worker_park(run: Path, identity: staff.StaffId, instance: str, stage: str, *,
+                       launch: ParkedWorkerLaunch | ClearWorkerPark) -> bool:
+    """Change the park state only for the open pass and stage."""
+    with pass_recorder.recorder_lock_path(run).open("a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = pass_recorder.read_state(run)
+        for passed in pass_recorder.open_passes(state).values():
+            if (passed.get("instance_id") != instance or passed.get("worker_id") != identity
+                    or not stage or dispatch_delivery(passed).completion_id != stage):
+                continue
+            if isinstance(launch, ParkedWorkerLaunch):
+                fields = asdict(launch)
+                if passed.get("parked_completion_id") == stage and passed.get("parked_launch") == fields:
+                    return True
+                passed.update(parked_completion_id=stage, parked_launch=fields)
+            elif "parked_completion_id" in passed:
+                _ = passed.pop("parked_completion_id")
+                _ = passed.pop("parked_launch", None)
+            else:
+                return True
+            pass_recorder.write_state(run, state)
+            return True
+    return False
+
+
+def save_hook_completion(run: Path, instance_id: str, completion: HookCompletion) -> None:
+    _update_dispatch(run, instance_id, "hook_completion", asdict(completion))
+
+
+@dataclass(frozen=True)
+class StoppedPassNotice:
+    instance_id: str
+    run_id: str
+    worker_id: staff.StaffId
+    worker_name: str
+    director_id: staff.StaffId
+    phase_id: str
+    reason: str
+
+
+class NoStoppedPassNotice(Enum):
+    UNRECORDED = "no stopped pass notice was recorded"
+
+
+@dataclass(frozen=True)
+class LegacyResultsForStoppedPass:
+    pass_started_at: float
+
+
+class LinkedResultsForStoppedPass(Enum):
+    ONLY = "use only results linked to the stopped pass"
+
+
+@dataclass(frozen=True)
+class StoppedDiagnosticRoute:
+    worker_id: staff.StaffId
+    worker_name: str
+    director_id: staff.StaffId
+    sender_native_id: str
+
+
+class MissingStoppedDiagnosticRoute(Enum):
+    UNRECORDED = "the stopped pass has no saved diagnostic route"
+
+
+@dataclass(frozen=True)
+class StoppedPassReceipt:
+    instance_id: str
+    line: str
+    completion_id: str
+    reply_file: str
+    results: LegacyResultsForStoppedPass | LinkedResultsForStoppedPass = LinkedResultsForStoppedPass.ONLY
+    worker_session: str = ""
+    diagnostic_route: StoppedDiagnosticRoute | MissingStoppedDiagnosticRoute = MissingStoppedDiagnosticRoute.UNRECORDED
+
+
+@dataclass(frozen=True)
+class UnreadableStoppedPassReceipt:
+    instance_id: str
+
+
+def _stopped_pass_receipt(instance: str, fields: dict[str, object]) -> StoppedPassReceipt:
+    receipt = pass_recorder.object_dict(fields.get("receipt")) or {}
+    legacy_start = receipt.get("legacy_results_since")
+    results = (LegacyResultsForStoppedPass(float(legacy_start)) if isinstance(legacy_start, (int, float))
+               else LinkedResultsForStoppedPass.ONLY)
+    worker_id = pass_recorder.string(fields.get("worker_id"))
+    worker_name = pass_recorder.string(fields.get("worker_name"))
+    director_id = pass_recorder.string(fields.get("director_id"))
+    route = (StoppedDiagnosticRoute(staff.StaffId(worker_id), worker_name, staff.StaffId(director_id),
+                                    pass_recorder.string(receipt.get("sender_native_id")))
+             if worker_id and worker_name and director_id else MissingStoppedDiagnosticRoute.UNRECORDED)
+    return StoppedPassReceipt(instance, pass_recorder.string(receipt.get("line")),
+                              pass_recorder.string(receipt.get("completion_id")) or instance, pass_recorder.string(receipt.get("reply_file")),
+                              results, pass_recorder.string(receipt.get("worker_session")), route)
+
+
+def stopped_pass_receipt(run: Path, passed: dict[str, object]) -> StoppedPassReceipt:
+    instance = pass_recorder.string(passed.get("instance_id"))
+    state = _read_state(run, resolve_staff=False)
+    notices = pass_recorder.object_dict(state.get("stopped_pass_notices")) or {}
+    if (fields := pass_recorder.object_dict(notices.get(instance))) is not None:
+        return _stopped_pass_receipt(instance, fields)
+    delivery = dispatch_delivery(passed)
+    return StoppedPassReceipt(instance, delivery.line, delivery.completion_id or instance, delivery.reply_file)
+
+
+def read_stopped_pass_receipts(run: Path) -> Generator[StoppedPassReceipt | UnreadableStoppedPassReceipt]:
+    """Read archived receipts and report each unreadable receipt separately."""
+    state = worker_lifecycle.read_json_object(pass_recorder.state_path(run))
+    recorder_state.require_current_shape(pass_recorder.state_path(run), state)
+    notices = pass_recorder.object_dict(state.get("stopped_pass_notices", {}))
+    if notices is None:
+        raise worker_lifecycle.WorkerStateUnreadable(pass_recorder.state_path(run), "invalid stopped pass notices")
+    for instance_id, value in notices.items():
+        fields = pass_recorder.object_dict(value)
+        receipt_fields = pass_recorder.object_dict(fields.get("receipt")) if fields is not None else None
+        if fields is None or receipt_fields is None or not isinstance(receipt_fields.get("sender_native_id", ""), str):
+            yield UnreadableStoppedPassReceipt(instance_id)
+            continue
+        receipt = _stopped_pass_receipt(instance_id, fields)
+        if isinstance(receipt.diagnostic_route, MissingStoppedDiagnosticRoute):
+            yield UnreadableStoppedPassReceipt(instance_id)
+        else:
+            yield receipt
+
+
+def stopped_pass_receipts(run: Path, worker_id: staff.StaffId) -> Generator[StoppedPassReceipt]:
+    """Read the archived receipts for this worker's stopped passes."""
+    try:
+        for receipt in read_stopped_pass_receipts(run):
+            if (isinstance(receipt, StoppedPassReceipt) and isinstance(receipt.diagnostic_route, StoppedDiagnosticRoute)
+                    and receipt.diagnostic_route.worker_id == worker_id):
+                yield receipt
+    except worker_lifecycle.WorkerStateUnreadable as error:
+        unit_runs.report_anomaly(" ".join(f"anomaly: stopped pass receipts: {error}".splitlines()))
+
+
+def stopped_run_notice(run: Path, run_id: str) -> StoppedPassNotice | NoStoppedPassNotice:
+    """Read the notice even if another pass now occupies the slot."""
+    if not pass_recorder.state_path(run).is_file():
+        return NoStoppedPassNotice.UNRECORDED
+    state = _read_state(run, resolve_staff=False)
+    notices = pass_recorder.object_dict(state.get("stopped_pass_notices")) or {}
+    for value in notices.values():
+        fields = pass_recorder.object_dict(value)
+        if fields is not None and fields.get("run_id") == run_id:
+            return StoppedPassNotice(
+                pass_recorder.string(fields.get("instance_id")), run_id, staff.StaffId(pass_recorder.string(fields.get("worker_id"))),
+                pass_recorder.string(fields.get("worker_name")), staff.StaffId(pass_recorder.string(fields.get("director_id"))),
+                pass_recorder.string(fields.get("phase_id")), pass_recorder.string(fields.get("reason")),
             )
-    # The launcher that finishes is the launcher that started, so the slot comes
-    # from the environment here rather than from the record. Resolving it any
-    # other way would let one member close a peer's pass by being the only one
-    # still running.
-    slot = _team_slot()
-    state = _read_state(session_dir)
-    closed = _close_slot_pass(session_dir, state, slot, status, plan_history.now_epoch())
-    if orphaned and not closed:
-        raise SystemExit(
-            "No pass is open in this slot, so no launcher was orphaned and "
-            + "nothing was recorded"
-        )
+    return NoStoppedPassNotice.UNRECORDED
 
 
-def _resolve_worker_agent(task: str) -> AgentIdentity:
+class StopDispatchRefused(Enum):
+    CHANGED = "the recorder no longer has the exact open pane pass"
+
+
+def _stage_stopped_pass(state: dict[str, object], passed: dict[str, object], worker: staff.StaffRow,
+                        director: staff.StaffId, *, run_id: str, reason: str) -> StoppedPassNotice:
+    instance_id = pass_recorder.string(passed.get("instance_id"))
+    passed["hook_completion"] = {"outcome": "stopped", "details": [reason]}
+    phase = pass_recorder.object_dict(passed.get("phase")) or {}
+    notice = StoppedPassNotice(instance_id, run_id, worker.id, worker.name, director,
+                               pass_recorder.string(phase.get("id")), reason)
+    delivery = dispatch_delivery(passed)
+    receipt: dict[str, object] = {
+        "line": delivery.line, "completion_id": delivery.completion_id or instance_id,
+        "reply_file": delivery.reply_file, "worker_session": worker.current_session,
+        "sender_native_id": stopped_sender_native_id(worker),
+    }
+    if not run_id:
+        receipt["legacy_results_since"] = pass_recorder.number(passed.get("started_at"))
+    notices = pass_recorder.object_dict(state.get("stopped_pass_notices")) or {}
+    notices[instance_id] = {**asdict(notice), "receipt": receipt}
+    state["stopped_pass_notices"] = notices
+    return notice
+
+
+def stopped_sender_native_id(row: staff.StaffRow) -> str:
+    backend = staff.backend(row)
+    if row.current_session and isinstance(backend, staff.ClaudeBackend):
+        return f"session:{row.current_session}"
+    if row.current_session and isinstance(backend, staff.CodexBackend):
+        return f"codex:{row.current_session}"
+    return "unavailable"
+
+
+def stop_dispatch(run: Path, slot: str, instance_id: str, worker: staff.StaffRow,
+                  director: staff.StaffId, *, run_id: str, reason: str) -> StoppedPassNotice | StopDispatchRefused:
+    """Save the stopped outcome and archive the owning pass receipt."""
+    with _recorder_lock(run) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = _read_state(run)
+        passed = pass_recorder.open_passes(state).get(slot)
+        if (passed is None or passed.get("instance_id") != instance_id or passed.get("worker_id") != worker.id
+                or state.get(unit_runs.OWNER_FIELD) != director
+                or isinstance(hook_completion(passed), HookCompletion)):
+            return StopDispatchRefused.CHANGED
+        if status_file := pass_recorder.assignment_status_file(passed):
+            _write_run_artifact(Path(status_file), "error\n")
+        notice = _stage_stopped_pass(state, passed, worker, director, run_id=run_id, reason=reason)
+        _ = _close_slot_pass(run, state, slot, "canceled", pass_recorder.now_epoch())
+        return notice
+
+
+def dispatch_completed(run: Path, slot: str, instance_id: str) -> bool:
+    passed = pass_recorder.pass_slots(_read_state(run)).get(slot, {})
+    return passed.get("instance_id") == instance_id and passed.get("status") == "completed"
+
+
+def record_quota_refusal(session_dir: Path, instance_id: str, refusal_id: str) -> None:
+    """Record a reported quota refusal so the timer reports it once."""
+    _update_dispatch(session_dir, instance_id, "quota_refusal", refusal_id)
+
+
+def mark_pass_refused(session_dir: Path, worker_name: str) -> None:
+    """Mark the open pass without closing it or changing its dispatch id."""
+    if not pass_recorder.state_path(session_dir).is_file():
+        return
+    with _recorder_lock(session_dir) as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        record = staff.initial_snapshot()
+        state = _read_state(session_dir, record=record)
+        owner = unit_runs.run_owner(state, record)
+        workers = record.find(kind="worker", parent=owner.id) if isinstance(owner, staff.StaffRow) else ()
+        worker = next((row for row in workers if row.name == worker_name), None)
+        for passed in pass_recorder.open_passes(state).values():
+            if worker is not None and passed.get("worker_id") == worker.id and passed.get("status") != "refused":
+                passed["status"] = "refused"
+                _write_state(session_dir, state)
+                _append_event(state, pass_recorder.record_event(state, "pass_refused", pass_recorder.now_epoch(), passed))
+
+
+class AssignmentStatusWrite(Enum):
+    RUN_LOCAL = "use the local recorder for cancellation"
+
+
+@dataclass(frozen=True)
+class VerifyAssignmentStatusOwnership:
+    runs: tuple[Path, ...]
+    workers_with_detached_work: frozenset[staff.StaffId]
+
+
+def _recorded_passes(state: dict[str, object]) -> Iterable[dict[str, object]]:
+    return itertools.chain(pass_recorder.retained_passes(state).values(), pass_recorder.pass_slots(state).values())
+
+
+def _status_location(path: Path) -> Path:
+    return path.parent.resolve() / path.name
+
+
+def _another_assignment_owns_status(state: dict[str, object], source: dict[str, object], location: Path,
+                                    workers_with_detached_work: frozenset[staff.StaffId]) -> bool:
+    started = pass_recorder.number(source.get("started_at"), float("-inf"))
+    for passed in _recorded_passes(state):
+        if passed is source or not (saved := pass_recorder.assignment_status_file(passed)):
+            continue
+        if _status_location(Path(saved)) != location:
+            continue
+        worker = staff.StaffId(pass_recorder.string(passed.get("worker_id")))
+        if (passed.get("status") in ("active", "refused") or worker in workers_with_detached_work
+                or pass_recorder.number(passed.get("started_at"), float("-inf")) >= started):
+            return True
+    return False
+
+
+def _end_assignment_status(run: Path, state: dict[str, object], passed: dict[str, object], path: Path,
+                           ownership: VerifyAssignmentStatusOwnership | AssignmentStatusWrite) -> bool:
+    """Keep the status when another recorder can claim it."""
+    if isinstance(ownership, AssignmentStatusWrite):
+        _write_run_artifact(path, "error\n")
+        return True
+    detached = ownership.workers_with_detached_work
+    location = _status_location(path)
+    if (staff.StaffId(pass_recorder.string(passed.get("worker_id"))) in detached
+            or _another_assignment_owns_status(state, passed, location, detached)):
+        return False
+    source_run = run.resolve()
+    with ExitStack() as locks:
+        try:
+            for other in ownership.runs:
+                if other == source_run or not pass_recorder.state_path(other).is_file():
+                    continue
+                lock_path = pass_recorder.recorder_lock_path(other)
+                try:
+                    descriptor = os.open(lock_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+                except FileNotFoundError:
+                    descriptor = locks.enter_context(_recorder_lock_file(other, _protected_recorder(other))).fileno()
+                else:
+                    _ = locks.callback(os.close, descriptor)
+                    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                        return False
+                # Other stops can hold an exclusive lock on a different recorder.
+                fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                other_state = worker_lifecycle.read_json_object(pass_recorder.state_path(other))
+                if _another_assignment_owns_status(other_state, passed, location, detached):
+                    return False
+        except (OSError, ValueError, recorder_state.OldRecorderState):
+            return False
+        _write_run_artifact(path, "error\n")
+    return True
+
+
+def cancel_worker_passes(session_dir: Path, worker_id: staff.StaffId, *,
+                         status_ownership: VerifyAssignmentStatusOwnership | AssignmentStatusWrite =
+                         AssignmentStatusWrite.RUN_LOCAL) -> int:
+    """End each open pass of a stopped worker as canceled. Return the number of passes ended."""
+    if not pass_recorder.state_path(session_dir).is_file():
+        return 0
+    with _recorder_lock(session_dir) as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        record = staff.initial_snapshot()
+        state = _read_state(session_dir, record=record)
+        worker = record.by_id(worker_id)
+        owner = pass_recorder.resolve_run_owner(session_dir, state, record)
+        if (worker is None or not isinstance(owner, staff.StaffRow)
+                or not worker.reports_to(owner.id)):
+            raise ValueError(f"{worker_id}: cannot resolve the stopped worker's run owner")
+        ended = 0
+        for slot, passed in pass_recorder.open_passes(state).items():
+            if passed.get("worker_id") != worker_id or isinstance(hook_completion(passed), HookCompletion):
+                continue
+            if status_file := pass_recorder.assignment_status_file(passed):
+                _ = _end_assignment_status(session_dir, state, passed, Path(status_file), status_ownership)
+            _ = _stage_stopped_pass(state, passed, worker, owner.id, run_id="", reason="The worker was canceled.")
+            ended += _close_slot_pass(session_dir, state, slot, "canceled", pass_recorder.now_epoch())
+        return ended
+
+
+@dataclass(frozen=True)
+class CanceledPassesInRun:
+    run: Path
+    count: int
+
+
+def cancel_worker_passes_in_runs(runs: Iterable[Path], worker_id: staff.StaffId, *,
+                                 status_ownership: VerifyAssignmentStatusOwnership | AssignmentStatusWrite =
+                                 AssignmentStatusWrite.RUN_LOCAL) -> Generator[CanceledPassesInRun]:
+    """End open passes and yield each run with a cancellation. The caller holds the worker lock."""
+    for run in runs:
+        count = (cancel_worker_passes(run, worker_id) if isinstance(status_ownership, AssignmentStatusWrite)
+                 else cancel_worker_passes(run, worker_id, status_ownership=status_ownership))
+        if count:
+            yield CanceledPassesInRun(run, count)
+
+
+@dataclass(frozen=True)
+class StaleAssignmentStatus:
+    path: Path
+    passed: dict[str, object]
+
+
+def running_ended_assignment_statuses(
+    state: dict[str, object], worker_id: staff.StaffId,
+) -> Generator[StaleAssignmentStatus]:
+    """Find running status files whose latest local pass ended for this worker."""
+    latest: dict[Path, tuple[float, dict[str, object]]] = {}
+    open_statuses: set[Path] = set()
+    for passed in _recorded_passes(state):
+        if not (saved := pass_recorder.assignment_status_file(passed)):
+            continue
+        path = Path(saved)
+        if passed.get("status") in ("active", "refused"):
+            open_statuses.add(path)
+        started = pass_recorder.number(passed.get("started_at"), float("-inf"))
+        if path not in latest or started >= latest[path][0]:
+            latest[path] = (started, passed)
+    for path, (_, passed) in latest.items():
+        if (path in open_statuses or passed.get("worker_id") != worker_id
+                or passed.get("status") not in ("completed", "error", "interrupted")):
+            continue
+        try:
+            if _read_run_artifact(path).strip() == "running":
+                yield StaleAssignmentStatus(path, passed)
+        except FileNotFoundError:
+            continue
+
+
+def release_ended_assignment_statuses(run: Path, worker_id: staff.StaffId,
+                                      ownership: VerifyAssignmentStatusOwnership) -> int:
+    """Release stale status files for a stopped worker. The caller holds the worker lock."""
+    if not pass_recorder.state_path(run).is_file():
+        return 0
+    with _recorder_lock(run) as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        record = staff.initial_snapshot()
+        state = _read_state(run, resolve_staff=False)
+        worker = record.by_id(worker_id)
+        owner = pass_recorder.resolve_run_owner(run, state, record)
+        if worker is None or not isinstance(owner, staff.StaffRow) or not worker.reports_to(owner.id):
+            raise ValueError(f"{worker_id}: cannot resolve the stopped worker's run owner")
+        if any(passed.get("worker_id") == worker_id for passed in pass_recorder.open_passes(state).values()):
+            return 0
+        return sum(_end_assignment_status(run, state, status.passed, status.path, ownership)
+                   for status in running_ended_assignment_statuses(state, worker_id))
+
+
+def _resolve_worker_agent(task: str) -> pass_recorder.AgentIdentity:
     """Ask the shared agent registry which agent a task resolves to.
 
     The early reviewer is armed by the unit director in the same turn it launches
@@ -1679,8 +2648,8 @@ def _resolve_worker_agent(task: str) -> AgentIdentity:
     waiting for it would be a poll. Resolving through the same bash entry point
     the launcher uses gives the Worker cell the same answer with no race.
     """
-    resolver = Path(__file__).resolve().parent.parent / "agents" / "agents_config.sh"
-    unknown = AgentIdentity(family="", model="", effort="", session_id="")
+    resolver = Path(__file__).resolve().parent.parent / "agents" / "models_config.sh"
+    unknown = pass_recorder.AgentIdentity(family="", model="", effort="", session_id="")
     if not resolver.is_file():
         return unknown
     try:
@@ -1699,7 +2668,7 @@ def _resolve_worker_agent(task: str) -> AgentIdentity:
         for part in result.stdout.strip().split(" ")
         if "=" in part
     )
-    return AgentIdentity(
+    return pass_recorder.AgentIdentity(
         family=fields.get("family", ""),
         model=fields.get("agent", ""),
         effort=fields.get("effort", "") or "unset",
@@ -1715,92 +2684,80 @@ def _arm_review(args: argparse.Namespace) -> None:
     only earns the reviewer a row in the stage table while the writer it
     overlaps is still going.
     """
-    session_dir = _session_dir(args)
+    from scripts.direct import phase_reservation
+
+    session_dir = pass_recorder.argument_session_dir(args)
     state = _read_state(session_dir)
-    phase_id = _arg_string(args, "phase_id")
-    phase = _open_phase_named(state, phase_id) if phase_id else _object_dict(state.get("phase"))
-    if phase is None or _string(phase.get("status")) != "active":
-        raise SystemExit(f"Phase {phase_id} is not open" if phase_id else "Start a phase before arming an early review")
-    if _reporting_pass(state) is None:
+    phase_id = pass_recorder.arg_string(args, "phase_id")
+    phase = _selected_phase(state, args)
+    if phase is None:
+        raise SystemExit("Start a phase before arming an early review")
+    if pass_recorder.reporting_pass(state, phase) is None:
         raise SystemExit(
-            "An early review is the reviewer that overlaps a running dispatch, so "
-            + "a pass must be open. With none open the review is not early -- "
-            + "launch it through review.sh and let it record its own pass."
+            "An early review overlaps a running dispatch, so a pass must be open. "
+            + "Without an open pass, launch it through assign.sh and let it record its own pass."
         )
-    now = plan_history.now_epoch()
-    called_task = _arg_string(args, "called_task", "direct.review") or "direct.review"
-    lens = _arg_string(args, "lens")
+    now = pass_recorder.now_epoch()
+    called_task = pass_recorder.arg_string(args, "called_task", "direct.review") or "direct.review"
+    lens = pass_recorder.arg_string(args, "lens")
     suffix = f"_{lens}" if lens else ""
+    worker = pass_recorder.arg_string(args, "worker") or "review"
     # `review.sh --phase` writes its files in the phase's directory, so the marker names the same one.
     artifact_dir = phase_reservation.phase_directory(session_dir, phase_id) if phase_id else session_dir
+    pass_id = str(uuid.uuid4())
     armed: dict[str, object] = {
         "instance_id": str(uuid.uuid4()),
+        "pass_instance_id": pass_id,
         "kind": "review",
-        "phase_instance_id": _string(phase.get("instance_id")),
-        "activity": _arg_string(args, "activity"),
+        "phase_instance_id": pass_recorder.string(phase.get("instance_id")),
+        "activity": pass_recorder.arg_string(args, "activity"),
         "started_at": now,
         "called_task": called_task,
         "called_agent": _resolve_worker_agent(called_task),
-        # `review.sh` suffixes both files with its lens, so an armed reviewer
-        # must name the same pair the launcher it precedes will write. Empty is
-        # the single-reviewer layout and the unsuffixed names.
-        "status_file": str(artifact_dir / f"review_status{suffix}"),
-        "pid_file": str(artifact_dir / f"review_pid{suffix}"),
+        # Named reviewers use their worker prefix. Legacy reviewers use review.
+        "status_file": str(artifact_dir / f"{worker}_status{suffix}"),
+        "pid_file": str(artifact_dir / f"{worker}_pid{suffix}"),
         "status": "armed",
     }
-    state[ARMED_REVIEW_KEY] = armed
+    phase[pass_recorder.ARMED_REVIEW_KEY] = armed
     _write_state(session_dir, state)
-    event = _event(state, "early_review_armed", now)
+    event = pass_recorder.record_event(state, "early_review_armed", now, phase_record=phase)
     event.update(
         {
-            "early_review_instance_id": _string(armed.get("instance_id")),
-            "early_review_activity": _string(armed.get("activity")),
+            "early_review_instance_id": pass_recorder.string(armed.get("instance_id")),
+            "pass_instance_id": pass_id,
+            "early_review_activity": pass_recorder.string(armed.get("activity")),
         }
     )
     _append_event(state, event)
-
-
-def _clear_armed_review(
-    session_dir: Path,
-    state: dict[str, object],
-    reason: str,
-    now: float,
-) -> bool:
-    armed = _object_dict(state.get(ARMED_REVIEW_KEY))
-    if armed is None:
-        return False
-    state[ARMED_REVIEW_KEY] = None
-    _write_state(session_dir, state)
-    event = _event(state, "early_review_disarmed", now)
-    event.update(
-        {
-            "early_review_instance_id": _string(armed.get("instance_id")),
-            "reason": reason,
-            "early_review_elapsed_seconds": max(
-                0,
-                int(now - _number(armed.get("started_at"), now)),
-            ),
-        }
-    )
-    _append_event(state, event)
-    return True
+    print(pass_id)
 
 
 def _disarm_review(args: argparse.Namespace) -> None:
-    session_dir = _session_dir(args)
+    session_dir = pass_recorder.argument_session_dir(args)
     state = _read_state(session_dir)
+    phase = _selected_phase(state, args)
+    if phase is None:
+        return
     _ = _clear_armed_review(
         session_dir,
         state,
-        _arg_string(args, "reason", "cleared") or "cleared",
-        plan_history.now_epoch(),
+        phase,
+        pass_recorder.arg_string(args, "reason", "cleared") or "cleared",
+        pass_recorder.now_epoch(),
     )
 
 
-def _load_events() -> tuple[list[dict[str, object]], int]:
+def load_events(event_types: Collection[str] = (), *,
+                record: staff.StaffSnapshot | None = None) -> tuple[list[dict[str, object]], int]:
     events: list[dict[str, object]] = []
+    if record is None:
+        record = staff.initial_snapshot()
     ignored = 0
     runs_dir = plan_history.history_root() / "runs"
+    # A checkpoint read also reads the voids that cancel checkpoints.
+    read_types = (*event_types, pass_recorder.CHECKPOINT_VOIDED) if "checkpoint" in event_types else tuple(event_types)
+    wanted = re.compile(r'"event_type"\s*:\s*"(?:' + "|".join(map(re.escape, read_types)) + r')"')
     if not runs_dir.exists():
         return events, ignored
     for path in sorted(runs_dir.glob("*.jsonl")):
@@ -1812,32 +2769,59 @@ def _load_events() -> tuple[list[dict[str, object]], int]:
         except OSError:
             ignored += 1
             continue
+        run_events: list[dict[str, object]] = []
         for line in lines:
-            event = _json_object(line)
-            if event is None or _integer(event.get("schema_version")) != SCHEMA_VERSION:
+            if event_types and not wanted.search(line):
+                continue
+            event = pass_recorder.json_object(line)
+            if event is None or pass_recorder.integer(event.get("schema_version")) != pass_recorder.SCHEMA_VERSION:
                 ignored += 1
                 continue
-            events.append(event)
+            run_events.append(event)
+        events.extend(pass_recorder.staff_directory(event, record)
+                      for event in pass_recorder.without_voided_checkpoints(run_events)
+                      if not event_types or event.get("event_type") in event_types)
     return events, ignored
 
 
+def events_for_worktrees(worktrees: tuple[Path, ...], event_types: frozenset[str]) -> list[dict[str, object]]:
+    """Read selected records once for the units' current staff worktrees."""
+    directories = {str(worktree.resolve()) for worktree in worktrees}
+    events = load_events(event_types)[0]
+    record = staff.initial_snapshot() if any(not event.get("working_dir") for event in events) else None
+    selected: list[dict[str, object]] = []
+
+    @cache
+    def current_directory(saved: str) -> str:
+        return str(plan_history.resolve_plan_path(Path(saved), "."))
+
+    for event in events:
+        if not event.get("working_dir") and record is not None:
+            current = pass_recorder.staff_directory({key: value for key, value in event.items() if key != "event_type"}, record)
+            event = {**event, **{key: current[key] for key in ("working_dir", "worktree") if key in current}}
+        saved = event.get("working_dir")
+        if isinstance(saved, str) and saved and (directory := current_directory(saved)) in directories:
+            selected.append(event if saved == directory else {**event, "working_dir": directory})
+    return sorted(selected, key=lambda event: pass_recorder.number(event.get("timestamp_epoch")))
+
+
 def _agent_fields(event: dict[str, object], key: str) -> tuple[str, str]:
-    identity = _object_dict(event.get(key))
+    identity = pass_recorder.object_dict(event.get(key))
     if identity is None:
         return "", ""
-    return _string(identity.get("model")), _string(identity.get("effort"))
+    return pass_recorder.string(identity.get("model")), pass_recorder.string(identity.get("effort"))
 
 
 def _calibration_samples(events: list[dict[str, object]]) -> list[CalibrationSample]:
     phase_finishes: dict[str, float] = {}
     progress_by_phase: dict[str, list[dict[str, object]]] = defaultdict(list)
     for event in events:
-        phase_instance_id = _string(event.get("phase_instance_id"))
+        phase_instance_id = pass_recorder.string(event.get("phase_instance_id"))
         if not phase_instance_id:
             continue
-        event_type = _string(event.get("event_type"))
-        if event_type == "phase_finished" and _string(event.get("status")) == "completed":
-            phase_finishes[phase_instance_id] = _number(event.get("timestamp_epoch"))
+        event_type = pass_recorder.string(event.get("event_type"))
+        if event_type == "phase_finished" and pass_recorder.string(event.get("status")) == "completed":
+            phase_finishes[phase_instance_id] = pass_recorder.number(event.get("timestamp_epoch"))
         elif event_type == "progress_reported":
             progress_by_phase[phase_instance_id].append(event)
 
@@ -1846,29 +2830,29 @@ def _calibration_samples(events: list[dict[str, object]]) -> list[CalibrationSam
         phase_finished_at = phase_finishes.get(phase_instance_id)
         if phase_finished_at is None:
             continue
-        phase_events = [event for event in events if _string(event.get("phase_instance_id")) == phase_instance_id]
-        reports.sort(key=lambda event: _number(event.get("timestamp_epoch")))
+        phase_events = [event for event in events if pass_recorder.string(event.get("phase_instance_id")) == phase_instance_id]
+        reports.sort(key=lambda event: pass_recorder.number(event.get("timestamp_epoch")))
         index = 0
         while index < len(reports):
             first = reports[index]
-            percent = _integer(first.get("percent"))
+            percent = pass_recorder.integer(first.get("percent"))
             next_index = index + 1
-            while next_index < len(reports) and _integer(reports[next_index].get("percent")) == percent:
+            while next_index < len(reports) and pass_recorder.integer(reports[next_index].get("percent")) == percent:
                 next_index += 1
             streak_ended_at = (
-                _number(reports[next_index].get("timestamp_epoch"))
+                pass_recorder.number(reports[next_index].get("timestamp_epoch"))
                 if next_index < len(reports)
                 else phase_finished_at
             )
-            streak_started_at = _number(first.get("timestamp_epoch"))
+            streak_started_at = pass_recorder.number(first.get("timestamp_epoch"))
             seen_raw_percentages: set[int] = set()
             for report in reports[index:next_index]:
-                raw_percent = _integer(report.get("raw_percent"), percent)
+                raw_percent = pass_recorder.integer(report.get("raw_percent"), percent)
                 if raw_percent in seen_raw_percentages:
                     continue
                 seen_raw_percentages.add(raw_percent)
-                reported_at = _number(report.get("timestamp_epoch"))
-                phase_started_at = _number(report.get("phase_started_at"))
+                reported_at = pass_recorder.number(report.get("timestamp_epoch"))
+                phase_started_at = pass_recorder.number(report.get("phase_started_at"))
                 if phase_finished_at <= phase_started_at or reported_at < phase_started_at:
                     continue
                 phase_duration = _work_seconds(phase_events, phase_instance_id, phase_started_at, phase_finished_at)
@@ -1876,7 +2860,7 @@ def _calibration_samples(events: list[dict[str, object]]) -> list[CalibrationSam
                 if phase_duration <= 0:
                     continue
                 temporal_percent = max(0.0, min(100.0, 100.0 * phase_elapsed / phase_duration))
-                suggested_percent = _integer(report.get("suggested_percent"), raw_percent)
+                suggested_percent = pass_recorder.integer(report.get("suggested_percent"), raw_percent)
                 main_model, main_effort = _agent_fields(report, "main_agent")
                 called_model, called_effort = _agent_fields(report, "called_agent")
                 implied_total = (
@@ -1886,11 +2870,11 @@ def _calibration_samples(events: list[dict[str, object]]) -> list[CalibrationSam
                     CalibrationSample(
                         percent=percent,
                         raw_percent=raw_percent,
-                        cap_stage=_string(report.get("cap_stage")),
+                        cap_stage=pass_recorder.string(report.get("cap_stage")),
                         suggested_percent=suggested_percent,
-                        decision_source=_string(report.get("decision_source"), "legacy"),
-                        override_reason=_string(report.get("override_reason")),
-                        pass_kind=_string(report.get("pass_kind")),
+                        decision_source=pass_recorder.string(report.get("decision_source"), "legacy"),
+                        override_reason=pass_recorder.string(report.get("override_reason")),
+                        pass_kind=pass_recorder.string(report.get("pass_kind")),
                         main_model=main_model,
                         main_effort=main_effort,
                         called_model=called_model,
@@ -1931,6 +2915,8 @@ def _round_metric(value: float) -> float:
 
 
 def _sample_metrics(samples: list[CalibrationSample], current_hold: int) -> dict[str, object]:
+    import statistics
+
     if not samples:
         return {
             "sample_count": 0,
@@ -2018,6 +3004,7 @@ def _calibration_scopes(
     samples: list[CalibrationSample],
     state: dict[str, object],
     cap_stage: str,
+    phase: dict[str, object],
 ) -> list[tuple[str, list[CalibrationSample]]]:
     """Every history a suggestion may draw on, narrowest first.
 
@@ -2028,17 +3015,17 @@ def _calibration_scopes(
     neighbours of 20 and 15. With no stage named the identity scopes are the
     whole ladder.
     """
-    # Match on the open window, the same rule `_event` records by. A finished
+    # Match on the open window, the same rule `pass_recorder.record_event` records by. A finished
     # pass left in state would otherwise match this activity's report against
     # samples from a worker that is no longer running.
-    current_pass = _reporting_pass(state) or {}
-    main_agent = _object_dict(state.get("main_agent")) or {}
-    called_agent = _object_dict(current_pass.get("called_agent")) or {}
-    pass_kind = _string(current_pass.get("kind"))
-    main_model = _string(main_agent.get("model"))
-    main_effort = _string(main_agent.get("effort"))
-    called_model = _string(called_agent.get("model"))
-    called_effort = _string(called_agent.get("effort"))
+    current_pass = pass_recorder.reporting_pass(state, phase) or {}
+    main_agent = pass_recorder.object_dict(state.get("main_agent")) or {}
+    called_agent = pass_recorder.object_dict(current_pass.get("called_agent")) or {}
+    pass_kind = pass_recorder.string(current_pass.get("kind"))
+    main_model = pass_recorder.string(main_agent.get("model"))
+    main_effort = pass_recorder.string(main_agent.get("effort"))
+    called_model = pass_recorder.string(called_agent.get("model"))
+    called_effort = pass_recorder.string(called_agent.get("effort"))
 
     identity: list[tuple[str, Callable[[CalibrationSample], bool]]] = [
         (
@@ -2139,29 +3126,32 @@ def _matching_scope(
 
 
 def _current_hold_seconds(state: dict[str, object], candidate_percent: int, now: float) -> int:
-    last_percent = _integer(
+    last_percent = pass_recorder.integer(
         state.get("phase_last_percent"),
-        _integer(state.get("last_percent"), -1),
+        pass_recorder.integer(state.get("last_percent"), -1),
     )
     if last_percent != candidate_percent:
         return 0
-    started_at = _number(
+    started_at = pass_recorder.number(
         state.get("phase_percent_started_at"),
-        _number(state.get("percent_started_at"), now),
+        pass_recorder.number(state.get("percent_started_at"), now),
     )
     return max(0, int(now - started_at))
 
 
 def _calibrate(args: argparse.Namespace) -> None:
-    session_dir = _session_dir(args)
+    session_dir = pass_recorder.argument_session_dir(args)
     state = _read_state(session_dir)
-    now = plan_history.now_epoch()
-    candidate = _arg_integer(args, "candidate_percent")
+    phase = _selected_phase(state, args, closed=True)
+    if phase is None:
+        raise SystemExit("Start a phase before calibrating progress")
+    now = pass_recorder.now_epoch()
+    candidate = pass_recorder.arg_integer(args, "candidate_percent")
     if not 0 <= candidate <= 100:
         raise SystemExit("--candidate-percent must be between 0 and 100")
-    cap_stage = _arg_string(args, "cap_stage")
-    events, ignored = _load_events()
-    scopes = _calibration_scopes(_calibration_samples(events), state, cap_stage)
+    cap_stage = pass_recorder.arg_string(args, "cap_stage")
+    events, ignored = load_events()
+    scopes = _calibration_scopes(_calibration_samples(events), state, cap_stage, phase)
     scope, samples = _matching_scope(scopes, candidate)
     bias, support = _smoothed_bias(scopes, candidate)
     apply_suggestion = support >= MIN_CALIBRATION_SAMPLES
@@ -2169,7 +3159,7 @@ def _calibrate(args: argparse.Namespace) -> None:
     if apply_suggestion:
         corrected = max(5.0, min(95.0, candidate - bias))
         suggestion = int(5 * round(corrected / 5.0))
-    current_hold = _current_hold_seconds(state, suggestion, now)
+    current_hold = _current_hold_seconds(phase, suggestion, now)
     metrics = _sample_metrics(samples, current_hold)
     calibration: dict[str, object] = {
         "calibration_id": str(uuid.uuid4()),
@@ -2184,7 +3174,7 @@ def _calibrate(args: argparse.Namespace) -> None:
         "ignored_history_rows": ignored,
         **metrics,
     }
-    state["pending_calibration"] = calibration
+    phase["pending_calibration"] = calibration
     _write_state(session_dir, state)
     print(json.dumps(calibration, indent=2, sort_keys=True))
 
@@ -2203,12 +3193,12 @@ def _format_duration(seconds: int) -> str:
 def _pass_display(current_pass: dict[str, object]) -> str:
     # An activity is unit-director work with no convergence meaning, so it carries a
     # plain label instead of a pass kind. findings.py counts passes, never these.
-    label = _string(current_pass.get("label"))
+    label = pass_recorder.string(current_pass.get("label"))
     if label:
         return label
-    pass_kind = _string(current_pass.get("kind"))
+    pass_kind = pass_recorder.string(current_pass.get("kind"))
     if pass_kind == "fix":
-        return f"Fix {_integer(current_pass.get('fix_pass'))}"
+        return f"Fix {pass_recorder.integer(current_pass.get('fix_pass'))}"
     return {
         "impl": "Impl",
         "review": "Review",
@@ -2235,24 +3225,24 @@ def _progress_decision(
         apply_suggestion = False
         historical_bias: float | None = None
     else:
-        candidate_percent = _integer(calibration.get("candidate_percent"), raw_percent)
+        candidate_percent = pass_recorder.integer(calibration.get("candidate_percent"), raw_percent)
         if candidate_percent != raw_percent:
             raise SystemExit(
                 f"The pending {scope} calibration candidate does not match its raw percent; "
                 + "run calibrate again"
             )
         # A suggestion drawn from one stage's history says nothing about another's.
-        calibrated_stage = _string(calibration.get("cap_stage"))
+        calibrated_stage = pass_recorder.string(calibration.get("cap_stage"))
         if calibrated_stage and calibrated_stage != cap_stage:
             raise SystemExit(
                 f"The pending {scope} calibration was drawn for stage {calibrated_stage}, "
                 + f"not {cap_stage or 'none'}; run calibrate again with the same --cap-stage"
             )
-        suggested_percent = _integer(calibration.get("suggested_percent"), raw_percent)
+        suggested_percent = pass_recorder.integer(calibration.get("suggested_percent"), raw_percent)
         apply_suggestion = calibration.get("apply_suggestion") is True
         bias_value = calibration.get("smoothed_bias_percentage_points")
         historical_bias = (
-            _number(bias_value) if isinstance(bias_value, int | float) else None
+            pass_recorder.number(bias_value) if isinstance(bias_value, int | float) else None
         )
 
     if apply_suggestion and reported_percent == suggested_percent:
@@ -2289,8 +3279,8 @@ def _assessment_timing(
 ) -> tuple[float, int]:
     last_key = f"{scope}_last_percent"
     started_key = f"{scope}_percent_started_at"
-    if _integer(state.get(last_key), -1) == percent:
-        started_at = _number(state.get(started_key), now)
+    if pass_recorder.integer(state.get(last_key), -1) == percent:
+        started_at = pass_recorder.number(state.get(started_key), now)
         return started_at, max(0, int(now - started_at))
     state[last_key] = percent
     state[started_key] = now
@@ -2314,11 +3304,11 @@ def _work_seconds(
     opened: dict[str, float] = {}
     windows: list[tuple[float, float]] = []
     for event in events:
-        if _string(event.get("phase_instance_id")) != phase_instance_id:
+        if pass_recorder.string(event.get("phase_instance_id")) != phase_instance_id:
             continue
-        event_type = _string(event.get("event_type"))
-        key = _string(event.get("pass_instance_id" if event_type.startswith("pass_") else "activity_instance_id"))
-        at = min(until, max(started_at, _number(event.get("timestamp_epoch"))))
+        event_type = pass_recorder.string(event.get("event_type"))
+        key = pass_recorder.string(event.get("pass_instance_id" if event_type.startswith("pass_") else "activity_instance_id"))
+        at = min(until, max(started_at, pass_recorder.number(event.get("timestamp_epoch"))))
         if event_type in ("pass_started", "activity_started") and key:
             opened[key] = at
         elif event_type in ("pass_finished", "activity_finished") and key in opened:
@@ -2328,12 +3318,9 @@ def _work_seconds(
         # History with no windows says nothing about idleness, so the wall clock stands.
         return max(0, int(until - started_at))
     work, idle_from = 0.0, started_at
-    for start, end in sorted(windows):
-        if start > idle_from:
-            work += min(start - idle_from, IDLE_GRACE_SECONDS)
-        if end > idle_from:
-            work += end - max(start, idle_from)
-            idle_from = end
+    for start, end in merged_spans(windows):
+        work += min(start - idle_from, IDLE_GRACE_SECONDS) + end - start
+        idle_from = end
     if until > idle_from:
         work += min(until - idle_from, IDLE_GRACE_SECONDS)
     return int(work)
@@ -2387,12 +3374,7 @@ SUMMARY_HEADERS: tuple[str, ...] = ("Scope", "%", "Elapsed", "ETA", "Unchanged")
 # so the alignment follows a column that moves. The two scope labels and the
 # phase tally read as words and stay left.
 RIGHT_ALIGNED_SUMMARY_COLUMNS = frozenset({"%", "Elapsed", "ETA", "ETA low", "ETA high"})
-# How much of a worker's last board line the note under the table carries. The
-# board caps a post far higher than a terminal line can hold, and a wrapped
-# narration costs the reader the three-line scan the note exists to give.
-BOARD_NOTE_CHARS = 72
-# What implement.sh puts in front of the `done` and `blocked` it posts on the
-# worker's exit, so the note can tell the launcher's line from the worker's own.
+# assign.py prefixes its final `done` and `blocked` board lines with this text.
 LAUNCHER_PREFIX = "launcher:"
 # What a worker's own narration says when it is alive but not working: held up on
 # a peer's edit, on a token, on a gate. Nothing in the pass record separates that
@@ -2420,20 +3402,35 @@ ROLE_WAVE_SECONDS = 30.0
 # The label the director opens an activity with while the UX helper judges the
 # phase's shots; review-trial counts that time as review time.
 UX_REVIEW_ACTIVITY_LABEL = "UX review"
+SUBAGENT_REVIEW_ACTIVITY_LABEL = "Subagent review"
 # What findings.py's `--lens both` stands for: the two lenses the broad review
 # ran before `craft` joined them.
 LEGACY_BOTH_LENS = "both"
 LEGACY_BOTH_LENSES: tuple[str, ...] = ("adversary", "contract")
 
 
-def _run_events(state: dict[str, object]) -> list[dict[str, object]]:
+def _run_events(state: dict[str, object], *,
+                record: staff.StaffSnapshot | unit_runs.RunStaffAtUse = unit_runs.RunStaffAtUse.LOCAL,
+                require_complete: bool = False,
+                ) -> list[dict[str, object]]:
     """Every event this run recorded, oldest first.
 
-    Scoped to the one run rather than `_load_events`' whole history: the stage
-    table describes the phase in front of the reader, and reading every past run
-    to build it would grow with the machine's history instead of the phase.
+    Read only this run for its phase table.
+    The read cost depends on this run's history.
     """
-    history_file = _string(state.get("history_file"))
+    return pass_recorder.without_voided_checkpoints(
+        _recorded_run_events(state, record=record, require_complete=require_complete))
+
+
+def _recorded_run_events(state: dict[str, object], *,
+                         record: staff.StaffSnapshot | unit_runs.RunStaffAtUse = unit_runs.RunStaffAtUse.LOCAL,
+                         require_complete: bool = False,
+                         ) -> list[dict[str, object]]:
+    """Every line this run recorded, voided checkpoints included, oldest first."""
+    saved_history = state.get("history_file", "")
+    if require_complete and not isinstance(saved_history, str):
+        raise ValueError("invalid history ledger path")
+    history_file = pass_recorder.string(saved_history)
     if not history_file:
         return []
     try:
@@ -2442,12 +3439,19 @@ def _run_events(state: dict[str, object]) -> list[dict[str, object]]:
             lines = handle.read().splitlines()
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
     except OSError:
+        if require_complete:
+            raise
         return []
     events: list[dict[str, object]] = []
-    for line in lines:
-        event = _json_object(line)
-        if event is not None and _integer(event.get("schema_version")) == SCHEMA_VERSION:
-            events.append(event)
+    record = staff.initial_snapshot() if isinstance(record, unit_runs.RunStaffAtUse) else record
+    for number, line in enumerate(lines, 1):
+        event = pass_recorder.json_object(line)
+        if event is not None and pass_recorder.integer(event.get("schema_version")) == SCHEMA_VERSION:
+            if require_complete and not pass_recorder.string(event.get("event_type")):
+                raise ValueError(f"{history_file}:{number}: missing history event type")
+            events.append(pass_recorder.staff_directory(event, record))
+        elif require_complete and line.strip():
+            raise ValueError(f"{history_file}:{number}: invalid history event")
     return events
 
 
@@ -2464,30 +3468,30 @@ def _clock_stamp(epoch: float) -> str:
 def _started_window(event: dict[str, object], event_type: str) -> StageWindow:
     if event_type == "pass_started":
         model, effort = _agent_fields(event, "called_agent")
-        instance_id = _string(event.get("pass_instance_id"))
-        kind = _string(event.get("pass_kind"))
+        instance_id = pass_recorder.string(event.get("pass_instance_id"))
+        kind = pass_recorder.string(event.get("pass_kind"))
         label = ""
-        started_at = _number(event.get("pass_started_at"))
+        started_at = pass_recorder.number(event.get("pass_started_at"))
     else:
         # An activity is the unit director working directly, so it has no worker
         # and the Worker cell stays empty rather than repeating the unit director.
         model, effort = "", ""
-        instance_id = _string(event.get("activity_instance_id"))
+        instance_id = pass_recorder.string(event.get("activity_instance_id"))
         kind = "activity"
-        label = _string(event.get("activity_label"), "Work")
-        started_at = _number(event.get("activity_started_at"))
+        label = pass_recorder.string(event.get("activity_label"), "Work")
+        started_at = pass_recorder.number(event.get("activity_started_at"))
     main_model, main_effort = _agent_fields(event, "main_agent")
     return StageWindow(
         instance_id=instance_id,
         # An activity is the unit director, which sits in no worker. Passes recorded
         # before the field existed also read empty, and land in the same place:
         # a row of their own rather than a worker's column.
-        slot="" if event_type != "pass_started" else _record_slot(event),
+        slot="" if event_type != "pass_started" else pass_recorder.record_slot(event),
         kind=kind,
-        fix_round=_integer(event.get("fix_pass")),
+        fix_round=pass_recorder.integer(event.get("fix_pass")),
         label=label,
-        text=_string(event.get("activity_text")) if kind == "activity" else "",
-        started_at=started_at or _number(event.get("timestamp_epoch")),
+        text=pass_recorder.string(event.get("activity_text")) if kind == "activity" else "",
+        started_at=started_at or pass_recorder.number(event.get("timestamp_epoch")),
         elapsed=0,
         status="open",
         result="",
@@ -2507,12 +3511,12 @@ def _running_window(
     now: float,
     text: str = "",
 ) -> StageWindow:
-    started_at = _number(current.get("started_at"), now)
+    started_at = pass_recorder.number(current.get("started_at"), now)
     return StageWindow(
-        instance_id=_string(current.get("instance_id")) or fallback_id,
+        instance_id=pass_recorder.string(current.get("instance_id")) or fallback_id,
         slot=slot,
         kind=kind,
-        fix_round=_integer(current.get("fix_pass")),
+        fix_round=pass_recorder.integer(current.get("fix_pass")),
         label=label,
         text=text,
         started_at=started_at,
@@ -2524,7 +3528,7 @@ def _running_window(
     )
 
 
-def _live_windows(state: dict[str, object], now: float) -> list[StageWindow]:
+def _live_windows(state: dict[str, object], phase: dict[str, object], now: float) -> list[StageWindow]:
     """The windows running right now, read from state rather than the events.
 
     Their finishing events do not exist yet, and a session upgraded mid-phase
@@ -2536,13 +3540,13 @@ def _live_windows(state: dict[str, object], now: float) -> list[StageWindow]:
     dispatch.
     """
     main = _agent_display(*_agent_fields(state, "main_agent"))
-    open_passes = _open_passes(state)
+    open_passes = pass_recorder.phase_passes(state, pass_recorder.string(phase.get("instance_id")))
     if open_passes:
         return [
             _running_window(
                 current,
                 slot,
-                _string(current.get("kind")),
+                pass_recorder.string(current.get("kind")),
                 "",
                 _agent_display(*_agent_fields(current, "called_agent")),
                 main,
@@ -2551,20 +3555,20 @@ def _live_windows(state: dict[str, object], now: float) -> list[StageWindow]:
             )
             for slot, current in sorted(open_passes.items())
         ]
-    activity = _object_dict(state.get("activity"))
-    if activity is None or _string(activity.get("status")) != "active":
+    activity = pass_recorder.object_dict(phase.get("activity"))
+    if activity is None or pass_recorder.string(activity.get("status")) != "active":
         return []
     return [
         _running_window(
             activity,
             "",
             "activity",
-            _string(activity.get("label"), "Work"),
+            pass_recorder.string(activity.get("label"), "Work"),
             "",
             main,
             "live",
             now,
-            text=_string(activity.get("activity")),
+            text=pass_recorder.string(activity.get("activity")),
         )
     ]
 
@@ -2594,11 +3598,11 @@ def _early_reviewer_working(armed: dict[str, object]) -> bool:
     before this reviewer had drawn breath -- the same stale-artifact trap the
     early launch itself has to clear before it starts.
     """
-    started_at = _number(armed.get("started_at"))
-    status = _launcher_file_written_since(_string(armed.get("status_file")), started_at)
+    started_at = pass_recorder.number(armed.get("started_at"))
+    status = _launcher_file_written_since(pass_recorder.string(armed.get("status_file")), started_at)
     if status is not None and status != "reviewing":
         return False
-    pid = _launcher_file_written_since(_string(armed.get("pid_file")), started_at)
+    pid = _launcher_file_written_since(pass_recorder.string(armed.get("pid_file")), started_at)
     if pid is None or not pid.isdigit():
         return True
     try:
@@ -2612,7 +3616,7 @@ def _early_reviewer_working(armed: dict[str, object]) -> bool:
 
 def _armed_window(
     state: dict[str, object],
-    phase_instance_id: str,
+    phase: dict[str, object],
     now: float,
 ) -> StageWindow | None:
     """The early reviewer's row, running beside the pass it overlaps.
@@ -2621,18 +3625,16 @@ def _armed_window(
     launcher that owns it is gone: a marker outliving a killed reviewer would
     show a phantom agent working, which is worse than showing nothing.
     """
-    armed = _object_dict(state.get(ARMED_REVIEW_KEY))
-    if armed is None or _string(armed.get("status")) != "armed":
-        return None
-    if _string(armed.get("phase_instance_id")) != phase_instance_id:
+    armed = pass_recorder.object_dict(phase.get(pass_recorder.ARMED_REVIEW_KEY))
+    if armed is None or pass_recorder.string(armed.get("status")) != "armed":
         return None
     if not _early_reviewer_working(armed):
         return None
     model, effort = _agent_fields(armed, "called_agent")
     main_model, main_effort = _agent_fields(state, "main_agent")
-    started_at = _number(armed.get("started_at"), now)
+    started_at = pass_recorder.number(armed.get("started_at"), now)
     return StageWindow(
-        instance_id=_string(armed.get("instance_id")) or "armed",
+        instance_id=pass_recorder.string(armed.get("instance_id")) or "armed",
         # The early reviewer occupies the `test` worker before its pass exists --
         # where the adversary lens sits and where a lone closure reviewer reads
         # -- so it claims that column. Its round is left at zero and resolved
@@ -2662,9 +3664,9 @@ def _phase_windows(
 ) -> list[StageWindow]:
     windows: dict[str, StageWindow] = {}
     for event in events:
-        if _string(event.get("phase_instance_id")) != phase_instance_id:
+        if pass_recorder.string(event.get("phase_instance_id")) != phase_instance_id:
             continue
-        event_type = _string(event.get("event_type"))
+        event_type = pass_recorder.string(event.get("event_type"))
         if event_type in ("pass_started", "activity_started"):
             window = _started_window(event, event_type)
             if window["instance_id"]:
@@ -2673,21 +3675,23 @@ def _phase_windows(
         if event_type not in ("pass_finished", "activity_finished"):
             continue
         finished_pass = event_type == "pass_finished"
-        key = _string(
+        key = pass_recorder.string(
             event.get("pass_instance_id" if finished_pass else "activity_instance_id")
         )
         window = windows.get(key)
         if window is None:
             continue
-        window["status"] = _string(event.get("status"), "completed")
-        window["result"] = _string(event.get("activity_result"))
-        window["elapsed"] = _integer(
+        window["status"] = pass_recorder.string(event.get("status"), "completed")
+        window["result"] = pass_recorder.string(event.get("activity_result"))
+        window["elapsed"] = pass_recorder.integer(
             event.get(
                 "pass_elapsed_seconds" if finished_pass else "activity_elapsed_seconds"
             )
         )
-    if include_live:
-        for live in _live_windows(state, now):
+    phases = [*recorder_state.open_phases(state), _last_finished_phase(state)]
+    phase = next((item for item in phases if item is not None and item.get("instance_id") == phase_instance_id), None)
+    if include_live and phase is not None:
+        for live in _live_windows(state, phase, now):
             started = windows.get(live["instance_id"])
             if started is not None and started["text"]:
                 # Every progress tick rewrites the state activity's text with
@@ -2700,7 +3704,7 @@ def _phase_windows(
         # once and each has a row above. The armed marker adds one more: an
         # early-launched reviewer reading the diff a writer beside it is still
         # producing, which has no pass of its own until the ready sentinel.
-        armed = _armed_window(state, phase_instance_id, now)
+        armed = _armed_window(state, phase, now)
         if armed is not None:
             windows[armed["instance_id"]] = armed
     return sorted(windows.values(), key=lambda window: window["started_at"])
@@ -2766,7 +3770,7 @@ def _finding_tally(
     return _tallied(
         event
         for event in findings
-        if lower <= _number(event.get("timestamp_epoch")) < upper
+        if lower <= pass_recorder.number(event.get("timestamp_epoch")) < upper
     )
 
 
@@ -2782,7 +3786,7 @@ def _round_tally(findings: list[dict[str, object]], round_number: int) -> Findin
     return _tallied(
         event
         for event in findings
-        if "round" in event and _integer(event.get("round")) == round_number
+        if "round" in event and pass_recorder.integer(event.get("round")) == round_number
     )
 
 
@@ -2790,7 +3794,7 @@ def _tallied(findings: Iterable[dict[str, object]]) -> FindingTally:
     """Count one already-selected set of finding events."""
     tally = FindingTally(opened=0, landed=0, accepted=0, still_open=0, reopened=0)
     for event in findings:
-        event_type = _string(event.get("event_type"))
+        event_type = pass_recorder.string(event.get("event_type"))
         if event_type == "finding_opened":
             tally["opened"] += 1
         elif event_type == "finding_batch_landed":
@@ -2798,7 +3802,7 @@ def _tallied(findings: Iterable[dict[str, object]]) -> FindingTally:
             if isinstance(landed, list):
                 tally["landed"] += len(cast(list[object], landed))
         elif event_type == "finding_verdict":
-            verdict = _string(event.get("verdict"))
+            verdict = pass_recorder.string(event.get("verdict"))
             if verdict == "accepted":
                 tally["accepted"] += 1
             elif verdict == "still_open":
@@ -2910,11 +3914,9 @@ def _board_role_changes(session_dir: Path) -> list[RoleChange]:
 
 
 def _launcher_authored(kind: str, message: str) -> bool:
-    """Whether a board line came from implement.sh rather than from the worker.
+    """Identify board lines that assign.py records.
 
-    The launcher writes two kinds of line: `register`, which is always its, and
-    a `done` or `blocked` on exit, which it prefixes `launcher:` so the note can
-    tell it from a `done` the worker posted itself.
+    The launcher records `register` lines and prefixes its final lines with `launcher:`.
     """
     return kind == "register" or message.startswith(LAUNCHER_PREFIX)
 
@@ -2978,8 +3980,12 @@ def _board_phrase(said: BoardActivity) -> str:
     message = re.sub(r"^\s*role=\S+\s*", "", message).strip()
     body = message if said["kind"] == "status" else f"{said['kind']}: {message}"
     body = body.strip() or said["kind"]
-    if len(body) > BOARD_NOTE_CHARS:
-        body = body[: BOARD_NOTE_CHARS - 1].rstrip() + "\u2026"
+    try:
+        note_chars = conf.read("direct").whole("board.max_note_chars")
+    except conf.Unusable:
+        return said["kind"]
+    if len(body) > note_chars:
+        body = body[: note_chars - 1].rstrip() + "\u2026"
     return body
 
 
@@ -3669,26 +4675,23 @@ def _current_worker_cells(
 
 
 def _worker_turn_windows(session_dir: Path, windows: list[StageWindow]) -> list[StageWindow]:
-    """Current worker notes show accepted-turn telemetry; historical windows stay intact."""
+    """Show accepted settings for the current staff workers and keep historical windows intact."""
     try:
-        roster = _json_object((session_dir / "mesh_roster.json").read_text(encoding="utf-8")) or {}
-    except OSError:
-        return windows
-    from scripts.agents.codex_mesh import recorded_turn_settings
-
-    slots: dict[str, str] = {}
+        membership = staff.local_snapshot()
+        workers = {row.id for row in session_staff.run_workers(_read_state(session_dir, record=membership), membership)}
+    except (OSError, ValueError, worker_lifecycle.WorkerStateUnreadable):
+        return [{**window, "worker": "unavailable"} for window in windows]
+    models: dict[str, str] = {}
     for path in session_dir.glob("impl_worker_*.json"):
         try:
-            identity = _json_object(path.read_text(encoding="utf-8")) or {}
-        except OSError:
+            identity = worker_lifecycle.read_worker_state(path)
+        except (OSError, ValueError, worker_lifecycle.WorkerStateUnreadable):
             continue
-        slots[_string(identity.get("name"))] = _string(identity.get("slot"))
-    models: dict[str, str] = {}
-    for name, value in roster.items():
-        record = _object_dict(value) or {}
-        settings = recorded_turn_settings(record)
-        if settings.model:
-            slot = slots.get(name) or _string(record.get("slot")) or name
+        if identity.get("staff_id") not in workers:
+            continue
+        settings = worker_lifecycle.recorded_turn_settings(identity)
+        slot = pass_recorder.string(identity.get("slot"))
+        if settings.model and slot:
             models[slot] = _agent_display(settings.model, settings.effort)
     result: list[StageWindow] = []
     for window in windows:
@@ -3770,8 +4773,8 @@ def _stage_table(
     findings = [
         event
         for event in events
-        if _string(event.get("phase_instance_id")) == phase_instance_id
-        and _string(event.get("event_type")).startswith("finding_")
+        if pass_recorder.string(event.get("phase_instance_id")) == phase_instance_id
+        and pass_recorder.string(event.get("event_type")).startswith("finding_")
     ]
     labels = _stage_labels(windows)
     rows: list[list[str]] = []
@@ -3891,10 +4894,7 @@ def _eta_band_cells(
     Each cell carries its own distance from the ETA, so the swing reads off the
     row without subtracting two clock times by hand.
 
-    Neither end is allowed past double or half the reported progress, whatever
-    the spread says. A measured error wider than the percentage itself would
-    otherwise push the pessimistic end down to 1% and quote an arrival ninety-nine
-    times the elapsed clock — a number no reader can use and none should trust.
+    The configured rate factor limits each end of the range.
     """
     band = plan_history.eta_band_seconds(percent, elapsed, spread)
     if isinstance(band, plan_history.EtaProjectionUnavailable):
@@ -3925,8 +4925,8 @@ def _scope_line(state: dict[str, object]) -> str:
     position of its own: a plan with deferred earlier phases or retired ids
     puts the active phase at an ordinal that matches neither number.
     """
-    worktree = _string(state.get("worktree"))
-    branch = _string(state.get("branch"))
+    worktree = pass_recorder.string(state.get("worktree"))
+    branch = pass_recorder.string(state.get("branch"))
     if not branch or branch == worktree:
         return f"**{worktree}**"
     return f"**{worktree} - {branch}**"
@@ -3939,34 +4939,34 @@ def _timeline(args: argparse.Namespace) -> None:
     questions asked after the fact -- how many fix passes, how long each review
     took -- without reading the raw event stream by hand.
     """
-    session_dir = _session_dir(args)
+    session_dir = pass_recorder.argument_session_dir(args)
     state = _read_state(session_dir)
-    now = plan_history.now_epoch()
+    now = pass_recorder.now_epoch()
     events = _run_events(state)
-    wanted = _arg_string(args, "phase")
+    wanted = pass_recorder.arg_string(args, "phase")
     started: list[tuple[str, str, str, float]] = []
     finished: dict[str, tuple[str, int]] = {}
     for event in events:
-        event_type = _string(event.get("event_type"))
+        event_type = pass_recorder.string(event.get("event_type"))
         if event_type == "phase_started":
             started.append(
                 (
-                    _string(event.get("phase_instance_id")),
-                    _string(event.get("phase_id"), "ad hoc"),
-                    _string(event.get("phase_title"), "Ad hoc work"),
-                    _number(
+                    pass_recorder.string(event.get("phase_instance_id")),
+                    pass_recorder.string(event.get("phase_id"), "ad hoc"),
+                    pass_recorder.string(event.get("phase_title"), "Ad hoc work"),
+                    pass_recorder.number(
                         event.get("phase_started_at"),
-                        _number(event.get("timestamp_epoch")),
+                        pass_recorder.number(event.get("timestamp_epoch")),
                     ),
                 )
             )
         elif event_type == "phase_finished":
-            finished[_string(event.get("phase_instance_id"))] = (
-                _string(event.get("status"), "completed"),
-                _integer(event.get("phase_elapsed_seconds")),
+            finished[pass_recorder.string(event.get("phase_instance_id"))] = (
+                pass_recorder.string(event.get("status"), "completed"),
+                pass_recorder.integer(event.get("phase_elapsed_seconds")),
             )
     lines = [
-        f"**{_string(state.get('worktree'))} - {_string(state.get('branch'))}**",
+        f"**{pass_recorder.string(state.get('worktree'))} - {pass_recorder.string(state.get('branch'))}**",
     ]
     matched = 0
     for instance_id, phase_id, title, started_at in started:
@@ -4009,9 +5009,9 @@ def _phase_count(args: argparse.Namespace) -> None:
     Standalone query for the same numbers `progress` derives, so a plan's
     completion can be checked without an active phase and pass.
     """
-    plan_doc = _arg_string(args, "plan_doc")
+    plan_doc = pass_recorder.arg_string(args, "plan_doc")
     counts = _count_plan_phases(Path(plan_doc).expanduser().resolve())
-    phase_percent = _arg_integer(args, "phase_percent", 0)
+    phase_percent = pass_recorder.arg_integer(args, "phase_percent", 0)
     payload = dict(counts)
     payload["project_percent"] = _plan_derived_project_percent(counts, phase_percent)
     print(json.dumps(payload, indent=2, sort_keys=True))
@@ -4068,80 +5068,74 @@ class NoReportedWindow:
 
 
 def _state_plan_phase_counts(state: dict[str, object]) -> dict[str, object]:
-    """The run's plan counted by phase heading, unavailable without an absolute path."""
-    plan_doc = _string(state.get("project_plan_doc")) or _string(state.get("plan_doc"))
+    """Count phase headings after resolving the plan against the run folder."""
+    plan_doc = pass_recorder.string(state.get("project_plan_doc")) or pass_recorder.string(state.get("plan_doc"))
     if plan_doc:
-        candidate = Path(plan_doc).expanduser()
-        if candidate.is_absolute():
-            return _with_unlisted_phase(_count_plan_phases(candidate), state, candidate.resolve())
+        candidate = plan_history.resolve_plan_path(Path(pass_recorder.string(state.get("working_dir"))), plan_doc)
+        return _with_unlisted_phase(_count_plan_phases(candidate), state, candidate)
     return {"available": False, "reason": "no plan doc"}
 
 
 def _run_plan_path(state: dict[str, object]) -> Path | None:
     """The plan this run's phase ids come from, which the project plan may not be."""
-    plan_doc = _string(state.get("plan_doc"))
+    plan_doc = pass_recorder.string(state.get("plan_doc"))
     if not plan_doc:
         return None
-    return plan_history.resolve_plan_path(Path(_string(state.get("working_dir")) or str(Path.cwd())), plan_doc)
+    return plan_history.resolve_plan_path(Path(pass_recorder.string(state.get("working_dir")) or str(Path.cwd())), plan_doc)
 
 
 def _with_unlisted_phase(counts: dict[str, object], state: dict[str, object], counted: Path) -> dict[str, object]:
-    """The counts with the run's phase added when the plan has no heading for it.
-
-    Start-phase refuses such a phase, so this only covers a phase opened before that
-    rule. Without it a report reads "19 of 31 done" beside "Phase 32".
-    """
-    phase = _object_dict(state.get("phase"))
-    phase_id = _string(phase.get("id")) if phase is not None else ""
+    """Count numbered phases that have no heading in the run's plan."""
     order = counts.get("order")
-    if (phase is None or phase_id in ("", "ad hoc") or not isinstance(order, list)
-            or _run_plan_path(state) != counted or _plan_lists_phase(counted, phase_id)):
+    if not isinstance(order, list) or _run_plan_path(state) != counted:
         return counts
-    finished = _string(phase.get("status")) == "completed"
-    done, todo = _integer(counts.get("done")), _integer(counts.get("todo"))
-    return {
-        **counts,
-        "done": done + int(finished),
-        "todo": todo + int(not finished),
-        "total": done + todo + 1,
-        "order": [*order, phase_id],
-    }
+    unlisted: dict[str, bool] = {}
+    for phase in [_last_finished_phase(state), *recorder_state.open_phases(state)]:
+        if phase is None:
+            continue
+        phase_id = pass_recorder.string(phase.get("id"))
+        if re.fullmatch(plan_history.PHASE_ID, phase_id) is not None and not _plan_lists_phase(counted, phase_id):
+            unlisted[phase_id] = phase.get("status") == "completed"
+    done = pass_recorder.integer(counts.get("done")) + sum(unlisted.values())
+    todo = pass_recorder.integer(counts.get("todo")) + len(unlisted) - sum(unlisted.values())
+    return {**counts, "done": done, "todo": todo, "total": done + todo, "order": [*order, *unlisted]}
 
 
 def _plan_lists_phase(plan: Path, phase_id: str) -> bool:
-    """Whether a heading names `phase_id` by its number or, as a standing plan writes
-    `### Phase 201 — types-unit-201`, by the first word of its title."""
+    """Return whether a numbered heading names `phase_id`."""
     try:
         phases, _ = plan_history.plan_phase_details(plan)
     except OSError:
         return False
-    return any(phase_id in (phase["id"], *phase["title"].split()[:1]) for phase in phases)
+    return any(phase_id == phase["id"] for phase in phases)
 
 
 def _phase_missing_from_plan(state: dict[str, object], phase_id: str) -> Path | None:
-    """The run's plan when it lists phases and none of them is `phase_id`."""
+    """Return the run's plan when it lacks the requested numbered phase."""
+    if re.fullmatch(plan_history.PHASE_ID, phase_id) is None:
+        return None
     plan = _run_plan_path(state)
-    if plan is None or phase_id == "ad hoc":
+    if plan is None:
         return None
     listed = _count_plan_phases(plan).get("available") is not True or _plan_lists_phase(plan, phase_id)
     return None if listed else plan
 
 
 def _reported_window(
-    state: dict[str, object],
+    state: dict[str, object], phase: dict[str, object],
 ) -> ReportedPassWindow | ReportedActivityWindow | NoReportedWindow:
     """The live window a report describes, or the state between windows.
 
     A launcher's pass when one is open, and otherwise the unit director's
     activity. Both render the same line under the round table; only a pass
     carries convergence meaning. Which pass, when a phase team has two of them
-    open, is `_reporting_pass`; the round table is where the other is visible.
+    open, is `pass_recorder.reporting_pass`; the round table is where the other is visible.
     """
-    current_pass = _reporting_pass(state)
+    current_pass = pass_recorder.reporting_pass(state, phase)
     if current_pass is not None:
         return ReportedPassWindow(current_pass)
-    activity = _object_dict(state.get("activity"))
-    if activity is not None and _string(activity.get("status")) == "active":
+    activity = pass_recorder.object_dict(phase.get("activity"))
+    if activity is not None and pass_recorder.string(activity.get("status")) == "active":
         return ReportedActivityWindow(activity)
     return NoReportedWindow()
 
@@ -4184,8 +5178,8 @@ def _summary_table(
     phase_row = _scope_row(f"Phase {phase_id}", phase, as_of, now)
     if plan_phase_counts.get("available") is True:
         headers.append("Phases")
-        done = _integer(plan_phase_counts.get("done"))
-        total = _integer(plan_phase_counts.get("total"))
+        done = pass_recorder.integer(plan_phase_counts.get("done"))
+        total = pass_recorder.integer(plan_phase_counts.get("total"))
         project_row.append(f"{done} of {total} done")
         phase_row.append("")
     headers.extend(("ETA low", "ETA high"))
@@ -4211,19 +5205,15 @@ def _project_chain_eta(
     Phase row's band (user, 2026-10-26). A finished plan's low and high are
     its recorded finish.
     """
-    from scripts.direct import phase_table
-
-    plan_doc = _string(state.get("project_plan_doc")) or _string(state.get("plan_doc"))
+    plan_doc = pass_recorder.string(state.get("project_plan_doc")) or pass_recorder.string(state.get("plan_doc"))
     if not plan_doc:
         return "—", "—", "—"
-    working_dir = Path(_string(state.get("working_dir")) or str(Path.cwd()))
+    working_dir = Path(pass_recorder.string(state.get("working_dir")) or str(Path.cwd()))
     try:
         record = phase_table.build_plan(plan_history.resolve_plan_path(working_dir, plan_doc))
     except phase_table.NoPlan:
         return "—", "—", "—"
     finish = record.plan_finish
-    if isinstance(finish, phase_table.GateBlockedFinish):
-        return f"after {finish.gate}", "—", "—"
     if not isinstance(finish, phase_table.FinishedAt | phase_table.PredictedFinish):
         return "—", "—", "—"
     target = finish.at.timestamp()
@@ -4250,14 +5240,33 @@ def _project_chain_eta(
 
 
 def _phase_eta_line(session_dir: Path, phase_number: str) -> str:
-    """Describe the phase's promises, never its advanced schedule end."""
-    from scripts.direct import phase_table
+    """Read the phase ETA from the plan or its run events."""
+    def run_record(state: dict[str, object]) -> phase_table.PhaseRecord:
+        instance_ids = recorder_state.open_instance_ids(recorder_state.open_phases(state))
+        return phase_table.build_run(session_dir, _run_events(state), open_instance_ids=instance_ids)
 
     try:
         record = phase_table.build(session_dir)
     except (phase_table.NoPlan, phase_table.NoState):
+        record = run_record(_read_state(session_dir, resolve_staff=False))
+    candidates = [*record.phases]
+    if isinstance(record.current, phase_table.OpenPhase):
+        candidates = [record.current, *candidates]
+    row = next((item for item in candidates if isinstance(item, phase_table.OpenPhase)
+                and item.phase == phase_number), None)
+    if row is None:
+        state = _read_state(session_dir, resolve_staff=False)
+        if pass_recorder.open_phase_named(state, phase_number) is not None:
+            row = next((item for item in run_record(state).phases if isinstance(item, phase_table.OpenPhase)
+                        and item.phase == phase_number), None)
+    return _phase_eta_text(row or next((item for item in candidates if item.phase == phase_number), None),
+                           pass_recorder.now_epoch())
+
+
+def _phase_eta_text(row: phase_table.OpenPhase | phase_table.DonePhase | phase_table.TodoPhase | None,
+                    now: float) -> str:
+    if row is None or not row.eta_trail:
         return "ETA unavailable"
-    now = plan_history.now_epoch()
     zone = user_zone()
 
     def promise_time(target: datetime) -> str:
@@ -4265,45 +5274,30 @@ def _phase_eta_line(session_dir: Path, phase_number: str) -> str:
         return local.strftime("%H:%M" if local.date() == datetime.fromtimestamp(now, zone).date()
                               else "%a %d %b %H:%M")
 
-    candidates = [*record.phases]
-    if isinstance(record.current, phase_table.OpenPhase):
-        candidates = [record.current, *candidates]
-    for row in candidates:
-        if row.phase != phase_number:
-            continue
-        if isinstance(row, phase_table.TodoPhase):
-            gate = row.gate
-            if isinstance(gate, phase_table.TimedGate) and gate.until.timestamp() > now:
-                return f"gated until {gate.until.astimezone(zone):%a %d %b %H:%M}"
-            if isinstance(gate, phase_table.UntimedGate):
-                return f"gated by {gate.gate}: {gate.waits_on}"
-        if not row.eta_trail:
-            return "ETA unavailable"
-        target = row.eta_trail[-1][0]
-        first = row.eta_trail[0][0]
-        details: list[str] = []
-        if target.timestamp() < now and not isinstance(row, phase_table.DonePhase):
-            details.append("passed")
-        if row.moves:
-            minutes = int((target - first).total_seconds() / 60)
-            hours, remainder = divmod(abs(minutes), 60)
-            details.extend((
-                f"first {promise_time(first)}",
-                f"{'+' if minutes >= 0 else '-'}{hours}:{remainder:02d}",
-                f"moved {row.moves}\u00d7",
-            ))
-        else:
-            details.append("on its first ETA")
-        if row.fix_done or row.fix_running:
-            fixes = (
-                f"{row.fix_done} fix round{'s' if row.fix_done != 1 else ''}"
-                if row.fix_done else "1 fix round running"
-            )
-            if row.fix_running and row.fix_done:
-                fixes += " + 1 running"
-            details.append(fixes)
-        return f"ETA {promise_time(target)} ({', '.join(details)})"
-    return "ETA unavailable"
+    target = row.eta_trail[-1][0]
+    first = row.eta_trail[0][0]
+    details: list[str] = []
+    if target.timestamp() < now and not isinstance(row, phase_table.DonePhase):
+        details.append("passed")
+    if row.moves:
+        minutes = int((target - first).total_seconds() / 60)
+        hours, remainder = divmod(abs(minutes), 60)
+        details.extend((
+            f"first {promise_time(first)}",
+            f"{'+' if minutes >= 0 else '-'}{hours}:{remainder:02d}",
+            f"moved {row.moves}\u00d7",
+        ))
+    else:
+        details.append("on its first ETA")
+    if row.fix_done or row.fix_running:
+        fixes = (
+            f"{row.fix_done} fix round{'s' if row.fix_done != 1 else ''}"
+            if row.fix_done else "1 fix round running"
+        )
+        if row.fix_running and row.fix_done:
+            fixes += " + 1 running"
+        details.append(fixes)
+    return f"ETA {promise_time(target)} ({', '.join(details)})"
 
 
 def _phase_section(
@@ -4321,7 +5315,7 @@ def _phase_section(
     windows and labels the table was built from, which the caller's closing
     line reads.
     """
-    phase_instance_id = _string(phase.get("instance_id"))
+    phase_instance_id = pass_recorder.string(phase.get("instance_id"))
     stage_windows, stage_labels, _ = _stage_table(events, state, phase_instance_id, now)
     # One row per round, one column per worker. A round is what advances and
     # what the ledger stamps on its findings, so it is the row that can carry
@@ -4333,8 +5327,8 @@ def _phase_section(
     phase_findings = [
         event
         for event in events
-        if _string(event.get("phase_instance_id")) == phase_instance_id
-        and _string(event.get("event_type")).startswith("finding_")
+        if pass_recorder.string(event.get("phase_instance_id")) == phase_instance_id
+        and pass_recorder.string(event.get("event_type")).startswith("finding_")
     ]
     board_activity = _board_activity(session_dir)
     role_changes = _board_role_changes(session_dir)
@@ -4355,12 +5349,12 @@ def _phase_section(
         _current_worker_cells(stage_windows, stage_labels, role_changes, board_activity, slots, now)
         if not tables else (),
     )
-    title = _string(phase.get("title"), "Ad hoc work")
+    title = pass_recorder.string(phase.get("title"), "Ad hoc work")
     lines = ([
         "",
-        f"**Phase {_string(phase.get('id'), 'ad hoc')}: {title}**",
+        f"**Phase {pass_recorder.string(phase.get('id'), 'ad hoc')}: {title}**",
         "",
-        _phase_eta_line(session_dir, _string(phase.get("id"))),
+        _phase_eta_line(session_dir, pass_recorder.string(phase.get("id"))),
         "",
     ] if include_heading else []) + [
         *([round_table["earlier"], ""] if tables and round_table["earlier"] else []),
@@ -4384,7 +5378,7 @@ def _reported_label(
     starts later, so position would name the reviewer and describe it with the
     writer's activity.
     """
-    reported_id = _string(current_pass.get("instance_id"))
+    reported_id = pass_recorder.string(current_pass.get("instance_id"))
     return next(
         (
             labels[index]
@@ -4409,22 +5403,22 @@ def _recorded_report(
     start: no phase progress, and the project where the plan's phase count puts
     it, held below 100 because a phase is still active.
     """
-    instance_id = _string(phase.get("instance_id"))
+    instance_id = pass_recorder.string(phase.get("instance_id"))
     last = next(
         (
             event
             for event in reversed(events)
-            if _string(event.get("event_type")) == "progress_reported"
-            and _string(event.get("phase_instance_id")) == instance_id
+            if pass_recorder.string(event.get("event_type")) == "progress_reported"
+            and pass_recorder.string(event.get("phase_instance_id")) == instance_id
         ),
         None,
     )
     fields: dict[str, object] = last if last is not None else {}
-    at = _number(fields.get("timestamp_epoch"), _number(phase.get("started_at"), now))
-    phase_percent = _integer(fields.get("phase_percent"), _integer(fields.get("percent")))
+    at = pass_recorder.number(fields.get("timestamp_epoch"), pass_recorder.number(phase.get("started_at"), now))
+    phase_percent = pass_recorder.integer(fields.get("phase_percent"), pass_recorder.integer(fields.get("percent")))
     derived = _plan_derived_project_percent(plan_phase_counts, phase_percent)
     project_fallback = (
-        _integer(state.get("project_last_percent"))
+        pass_recorder.integer(state.get("project_last_percent"))
         if derived is None
         else min(derived, PROJECT_CAP_BEFORE_COMPLETE)
     )
@@ -4436,18 +5430,18 @@ def _recorded_report(
             else "the phase start, before any progress report"
         ),
         project=ScopeClock(
-            percent=_integer(fields.get("project_percent"), project_fallback),
-            elapsed=max(0, int(at - _number(state.get("project_started_at"), at))),
-            unchanged=_integer(fields.get("project_same_percent_elapsed_seconds")),
+            percent=pass_recorder.integer(fields.get("project_percent"), project_fallback),
+            elapsed=max(0, int(at - pass_recorder.number(state.get("project_started_at"), at))),
+            unchanged=pass_recorder.integer(fields.get("project_same_percent_elapsed_seconds")),
         ),
         phase=ScopeClock(
             percent=phase_percent,
-            elapsed=_integer(
-                fields.get("phase_elapsed_seconds"), max(0, int(at - _number(phase.get("started_at"), at)))
+            elapsed=pass_recorder.integer(
+                fields.get("phase_elapsed_seconds"), max(0, int(at - pass_recorder.number(phase.get("started_at"), at)))
             ),
-            unchanged=_integer(fields.get("phase_same_percent_elapsed_seconds")),
+            unchanged=pass_recorder.integer(fields.get("phase_same_percent_elapsed_seconds")),
         ),
-        calibration=_object_dict(fields.get("phase_calibration")),
+        calibration=pass_recorder.object_dict(fields.get("phase_calibration")),
     )
 
 
@@ -4456,7 +5450,7 @@ def _print_last_recorded(
     state: dict[str, object],
     phase: dict[str, object],
     now: float,
-    reported_window: ReportedActivityWindow | NoReportedWindow,
+    reported_window: ReportedPassWindow | ReportedActivityWindow | NoReportedWindow,
     tables: bool = False,
 ) -> None:
     """Report the last recorded clocks without assessing progress again.
@@ -4475,10 +5469,10 @@ def _print_last_recorded(
     section, stage_windows, stage_labels = _phase_section(
         session_dir, state, phase, events, now, tables=tables
     )
-    if isinstance(reported_window, ReportedActivityWindow):
-        activity = reported_window.record
-        reported_label = _reported_label(stage_windows, stage_labels, activity)
-        window_line = f"▸ **{reported_label} - {_string(activity.get('activity'))}**"
+    if not isinstance(reported_window, NoReportedWindow):
+        window = reported_window.record
+        reported_label = _reported_label(stage_windows, stage_labels, window)
+        window_line = f"▸ **{reported_label} - {pass_recorder.string(window.get('activity'))}**"
     else:
         window_line = f"No pass or activity is open. {WORKERS_UNSEEN}"
     lines = [
@@ -4488,7 +5482,7 @@ def _print_last_recorded(
         + f"{recorded['source']}.*",
         "",
         *_summary_table(
-            _string(phase.get("id"), "ad hoc"),
+            pass_recorder.string(phase.get("id"), "ad hoc"),
             recorded["project"],
             recorded["phase"],
             plan_phase_counts,
@@ -4505,21 +5499,22 @@ def _print_last_recorded(
 
 
 def _report_progress(args: argparse.Namespace) -> None:
-    session_dir = _session_dir(args)
+    session_dir = pass_recorder.argument_session_dir(args)
     tables = getattr(args, "tables", False) is True
-    now = plan_history.now_epoch()
-    state = _ensure_project_timing(session_dir, _read_state(session_dir), now)
-    phase = _object_dict(state.get("phase"))
-    reported_window = _reported_window(state)
+    now = pass_recorder.now_epoch()
+    state = _read_state(session_dir)
+    phase = _selected_phase(state, args, closed=True)
     if phase is None:
         raise SystemExit(f"No active phase to report: phase missing. {WORKERS_UNSEEN}")
-    if _string(phase.get("status")) != "active":
+    state = _ensure_project_timing(session_dir, state, now)
+    reported_window = _reported_window(state, phase)
+    if pass_recorder.string(phase.get("status")) != "active":
         if isinstance(reported_window, ReportedActivityWindow):
             _print_last_recorded(
                 session_dir, state, phase, now, reported_window, tables=tables
             )
             return
-        phase_status = _string(phase.get("status")) or "missing"
+        phase_status = pass_recorder.string(phase.get("status")) or "missing"
         raise SystemExit(f"No active phase to report: phase {phase_status}. {WORKERS_UNSEEN}")
     if isinstance(reported_window, NoReportedWindow):
         _print_last_recorded(
@@ -4527,12 +5522,12 @@ def _report_progress(args: argparse.Namespace) -> None:
         )
         return
     current_pass = reported_window.record
-    legacy_raw_percent = _arg_integer(args, "raw_percent", -1)
-    legacy_percent = _arg_integer(args, "percent", -1)
-    project_raw_percent = _arg_integer(args, "project_raw_percent", -1)
-    project_percent = _arg_integer(args, "project_percent", -1)
-    phase_raw_percent = _arg_integer(args, "phase_raw_percent", -1)
-    phase_percent = _arg_integer(args, "phase_percent", -1)
+    legacy_raw_percent = pass_recorder.arg_integer(args, "raw_percent", -1)
+    legacy_percent = pass_recorder.arg_integer(args, "percent", -1)
+    project_raw_percent = pass_recorder.arg_integer(args, "project_raw_percent", -1)
+    project_percent = pass_recorder.arg_integer(args, "project_percent", -1)
+    phase_raw_percent = pass_recorder.arg_integer(args, "phase_raw_percent", -1)
+    phase_percent = pass_recorder.arg_integer(args, "phase_percent", -1)
     uses_dual_layout = any(
         value >= 0
         for value in (
@@ -4542,6 +5537,9 @@ def _report_progress(args: argparse.Namespace) -> None:
             phase_percent,
         )
     )
+    if not uses_dual_layout and legacy_raw_percent < 0 and legacy_percent < 0 and not pass_recorder.arg_string(args, "activity"):
+        _print_last_recorded(session_dir, state, phase, now, reported_window, tables=tables)
+        return
     if uses_dual_layout:
         if legacy_raw_percent >= 0 or legacy_percent >= 0:
             raise SystemExit("Do not combine legacy and project/phase percent options")
@@ -4563,12 +5561,12 @@ def _report_progress(args: argparse.Namespace) -> None:
 
     if not 0 <= phase_raw_percent <= 100 or not 0 <= phase_percent <= 100:
         raise SystemExit("Percent values must be between 0 and 100")
-    cap_stage = _arg_string(args, "cap_stage")
-    phase_calibration = _object_dict(state.get("pending_calibration"))
+    cap_stage = pass_recorder.arg_string(args, "cap_stage")
+    phase_calibration = pass_recorder.object_dict(phase.get("pending_calibration"))
     phase_override_reason = (
-        _arg_string(args, "phase_override_reason")
+        pass_recorder.arg_string(args, "phase_override_reason")
         if uses_dual_layout
-        else _arg_string(args, "override_reason")
+        else pass_recorder.arg_string(args, "override_reason")
     )
     phase_decision = _progress_decision(
         phase_calibration,
@@ -4597,7 +5595,7 @@ def _report_progress(args: argparse.Namespace) -> None:
             None,
             project_raw_percent,
             project_percent,
-            _arg_string(args, "project_override_reason"),
+            pass_recorder.arg_string(args, "project_override_reason"),
             "project",
             cap_stage,
         )
@@ -4614,18 +5612,16 @@ def _report_progress(args: argparse.Namespace) -> None:
         if cap_stage != "complete":
             project_percent = min(project_percent, PROJECT_CAP_BEFORE_COMPLETE)
 
-    activity = _arg_string(args, "activity")
+    activity = pass_recorder.arg_string(args, "activity")
     if activity:
         current_pass["activity"] = activity
 
     phase_percent_started_at, phase_unchanged_seconds = _assessment_timing(
-        state,
+        phase,
         "phase",
         phase_percent,
         now,
     )
-    state["last_percent"] = phase_percent
-    state["percent_started_at"] = phase_percent_started_at
     project_percent_started_at = now
     project_unchanged_seconds = 0
     if uses_dual_layout:
@@ -4637,11 +5633,14 @@ def _report_progress(args: argparse.Namespace) -> None:
         )
 
     phase_elapsed = _work_seconds(
-        _run_events(state), _string(phase.get("instance_id")), _number(phase.get("started_at"), now), now
+        _run_events(state), pass_recorder.string(phase.get("instance_id")), pass_recorder.number(phase.get("started_at"), now), now
     )
-    pass_elapsed = max(0, int(now - _number(current_pass.get("started_at"), now)))
-    total_elapsed = max(0, int(now - _number(state.get("project_started_at"), now)))
-    event = _event(state, "progress_reported", now)
+    pass_elapsed = max(0, int(now - pass_recorder.number(current_pass.get("started_at"), now)))
+    total_elapsed = max(0, int(now - pass_recorder.number(state.get("project_started_at"), now)))
+    event = pass_recorder.record_event(state, "progress_reported", now,
+                   pass_record=current_pass if isinstance(reported_window, ReportedPassWindow) else None,
+                   phase_record=phase,
+                   activity_record=current_pass if isinstance(reported_window, ReportedActivityWindow) else None)
     event.update(
         {
             "raw_percent": phase_raw_percent,
@@ -4681,15 +5680,10 @@ def _report_progress(args: argparse.Namespace) -> None:
             }
         )
     _append_event(state, event)
-    state["pending_calibration"] = None
-    # The reported window is the object state already holds, so the activity
-    # edit above has landed either way; a pass is written back through its slot,
-    # never over the map that holds every slot's.
-    if isinstance(reported_window, ReportedActivityWindow):
-        state["activity"] = current_pass
+    _ = phase.pop("pending_calibration", None)
     _write_state(session_dir, state)
 
-    phase_id = _string(phase.get("id"), "ad hoc")
+    phase_id = pass_recorder.string(phase.get("id"), "ad hoc")
     section, stage_windows, stage_labels = _phase_section(
         session_dir, state, phase, _run_events(state), now, tables=tables,
         include_heading=uses_dual_layout,
@@ -4722,18 +5716,18 @@ def _report_progress(args: argparse.Namespace) -> None:
             "",
             *summary,
             *section,
-            f"▸ **{reported_label} - {_string(current_pass.get('activity'))}**",
+            f"▸ **{reported_label} - {pass_recorder.string(current_pass.get('activity'))}**",
         ]
     else:
         legacy_progress_line = f"**{phase_percent}% complete"
         if phase_unchanged_seconds > 0:
             legacy_progress_line += f" - unchanged for {_format_duration(phase_unchanged_seconds)}"
         lines = [
-            f"**{_string(state.get('worktree'))} - {_string(state.get('branch'))}**",
-            f"**Phase {phase_id}: {_string(phase.get('title'), 'Ad hoc work')} "
+            f"**{pass_recorder.string(state.get('worktree'))} - {pass_recorder.string(state.get('branch'))}**",
+            f"**Phase {phase_id}: {pass_recorder.string(phase.get('title'), 'Ad hoc work')} "
             + f"- elapsed {_format_duration(phase_elapsed)}**",
             _phase_eta_line(session_dir, phase_id),
-            f"**{_pass_display(current_pass)} - {_string(current_pass.get('activity'))} "
+            f"**{_pass_display(current_pass)} - {pass_recorder.string(current_pass.get('activity'))} "
             + f"- elapsed {_format_duration(pass_elapsed)}**",
             legacy_progress_line + "**",
             f"**Total elapsed {_format_duration(total_elapsed)}**",
@@ -4744,36 +5738,61 @@ def _report_progress(args: argparse.Namespace) -> None:
     print("\n".join(lines))
 
 
+def _print_open_phase_progress(session_dir: Path) -> None:
+    state = _read_state(session_dir)
+    phases = recorder_state.open_phases(state)
+    if not phases:
+        print("No open phases")
+        return
+    now = pass_recorder.now_epoch()
+    events = _run_events(state)
+    counts = _state_plan_phase_counts(state)
+    table = phase_table.build_run(session_dir, events, open_instance_ids=recorder_state.open_instance_ids(phases))
+    rows = {row.instance_id: row for row in table.phases if isinstance(row, phase_table.OpenPhase)}
+    print(_scope_line(state))
+    for phase in phases:
+        phase_id = pass_recorder.string(phase.get("id"))
+        recorded = _recorded_report(state, phase, events, counts, now)
+        elapsed = _format_duration(max(0, int(now - pass_recorder.number(phase.get("started_at"), now))))
+        print(f"Phase {phase_id}: {pass_recorder.string(phase.get('title'))} · {elapsed} elapsed · "
+              + f"{recorded['phase']['percent']}% · {_phase_eta_text(rows.get(pass_recorder.string(phase.get('instance_id'))), now)}")
+
+
 def _progress(args: argparse.Namespace) -> None:
-    session_dir = _session_dir(args)
+    session_dir = pass_recorder.argument_session_dir(args)
+    if getattr(args, "all_phases", False) is True:
+        _print_open_phase_progress(session_dir)
+        return
     _report_progress(args)
     _refresh_phase_table(session_dir)
 
 
 def _eta(args: argparse.Namespace) -> None:
-    session_dir = _session_dir(args)
+    session_dir = pass_recorder.argument_session_dir(args)
     state = _read_state(session_dir)
-    phase = _object_dict(state.get("phase"))
-    phase_id = _optional_arg(args, "phase_id").strip()
+    phase_id = pass_recorder.optional_arg(args, "phase_id").strip()
+    phase = pass_recorder.open_phase_named(state, phase_id) if phase_id else recorder_state.only_open_phase(state)
     if not phase_id:
-        if phase is None or _string(phase.get("status")) != "active":
+        if phase is None:
             _refuse_eta("An active phase is required to record an ETA")
-        phase_id = _string(phase.get("id"))
-    basis = _arg_string(args, "basis").strip()
+        phase_id = pass_recorder.string(phase.get("id"))
+    basis = pass_recorder.arg_string(args, "basis").strip()
     if not basis:
         _refuse_eta("--basis must not be blank")
 
-    now = plan_history.now_epoch()
-    eta_at = _local_eta_epoch(_arg_string(args, "time"), "--time")
+    now = pass_recorder.now_epoch()
+    eta_at = _local_eta_epoch(pass_recorder.arg_string(args, "time"), "--time")
     if eta_at < now:
         _refuse_eta("--time must not be in the past")
 
-    earliest_text = _arg_string(args, "earliest")
-    latest_text = _arg_string(args, "latest")
+    earliest_text = pass_recorder.arg_string(args, "earliest")
+    latest_text = pass_recorder.arg_string(args, "latest")
     if bool(earliest_text) != bool(latest_text):
         _refuse_eta("--earliest and --latest must be supplied together")
 
-    event = _event(state, "eta_stated", now)
+    open_phases = recorder_state.open_phases(state)
+    source = phase if phase is not None else open_phases[0] if len(open_phases) == 1 else None
+    event = pass_recorder.record_event(state, "eta_stated", now, phase_record=source)
     event.update({"eta_at": eta_at, "basis": basis, "eta_phase_id": phase_id})
     if earliest_text and latest_text:
         earliest_at = _local_eta_epoch(earliest_text, "--earliest")
@@ -4799,7 +5818,7 @@ def _waits_by_id(events: list[dict[str, object]]) -> dict[str, dict[str, object]
     waits: dict[str, dict[str, object]] = {}
     for event in events:
         if event.get("event_type") in ("wait_started", "wait_finished", "wait_unclosed", "wait_not_recorded"):
-            wait_id = _string(event.get("wait_id"))
+            wait_id = pass_recorder.string(event.get("wait_id"))
             if wait_id:
                 waits[wait_id] = event
     return waits
@@ -4866,16 +5885,16 @@ class NamedHolder:
         _validate_holder_schema(fields, {"state", "resource_kind", "resource", "holder"}, "NamedHolder")
         kind = fields.get("resource_kind")
         resource = fields.get("resource")
-        holder = _object_dict(fields.get("holder")) or {}
+        holder = pass_recorder.object_dict(fields.get("holder")) or {}
         if (fields.get("state") != "NamedHolder" or not isinstance(resource, str)
                 or kind not in ("account", "slot", "memory")):
             raise ValueError("invalid named holder fields")
         if holder.get("state") == "SessionHolder":
             _validate_holder_schema(holder, {"state", "session_id"}, "SessionHolder")
-            owner = SessionHolder(_string(holder.get("session_id")))
+            owner = SessionHolder(pass_recorder.string(holder.get("session_id")))
         elif holder.get("state") == "UnitHolder":
             _validate_holder_schema(holder, {"state", "unit"}, "UnitHolder")
-            owner = UnitHolder(_string(holder.get("unit")))
+            owner = UnitHolder(pass_recorder.string(holder.get("unit")))
         else:
             raise ValueError("holder must name a session or unit")
         # Narrow the wire value to the domain's three resource kinds.
@@ -4889,7 +5908,7 @@ class NamedHolder:
 def _holder_from_fields(fields: dict[str, object]) -> NamedHolder | HolderNotNamed:
     if fields.get("state") == "HolderNotNamed":
         _validate_holder_schema(fields, {"state", "reason"}, "HolderNotNamed")
-        return HolderNotNamed(_string(fields.get("reason")))
+        return HolderNotNamed(pass_recorder.string(fields.get("reason")))
     return NamedHolder.from_fields(fields)
 
 
@@ -4918,13 +5937,13 @@ def _holder_from_args(args: argparse.Namespace, kind: str) -> NamedHolder | Hold
     if supplied not in ({"holder_resource_kind", "holder_resource", "holder_session"},
                          {"holder_resource_kind", "holder_resource", "holder_unit"}):
         _refuse_holder("holder flags require a resource kind, resource and exactly one session or unit")
-    owner = ({"state": "SessionHolder", "session_id": _arg_string(args, "holder_session")}
+    owner = ({"state": "SessionHolder", "session_id": pass_recorder.arg_string(args, "holder_session")}
              if "holder_session" in supplied else
-             {"state": "UnitHolder", "unit": _arg_string(args, "holder_unit")})
+             {"state": "UnitHolder", "unit": pass_recorder.arg_string(args, "holder_unit")})
     try:
         return NamedHolder.from_fields({"state": "NamedHolder",
-            "resource_kind": _arg_string(args, "holder_resource_kind"),
-            "resource": _arg_string(args, "holder_resource"), "holder": owner})
+            "resource_kind": pass_recorder.arg_string(args, "holder_resource_kind"),
+            "resource": pass_recorder.arg_string(args, "holder_resource"), "holder": owner})
     except ValueError as error:
         _refuse_holder(str(error))
 
@@ -4932,24 +5951,25 @@ def _holder_from_args(args: argparse.Namespace, kind: str) -> NamedHolder | Hold
 def _wait_holder(args: argparse.Namespace) -> None:
     if os.environ.get(PROBE_ENV) == "1":
         return
-    state = _read_state(_session_dir(args))
-    wait_id = _arg_string(args, "wait_id")
+    # A holder event copies its recorded wait; it reads only the history file.
+    state = _read_state(pass_recorder.argument_session_dir(args), resolve_staff=False)
+    wait_id = pass_recorder.arg_string(args, "wait_id")
     events = _run_events(state)
     wait = _waits_by_id(events).get(wait_id)
     if wait is None or wait.get("event_type") != "wait_started":
         _refuse_holder(f"Wait {wait_id} is not open in this run")
-    kind = _string(wait.get("wait_kind"))
+    kind = pass_recorder.string(wait.get("wait_kind"))
     if kind not in HOLDER_WAIT_KINDS:
         _refuse_holder(f"{kind} does not accept holders")
     holder = _holder_from_args(args, kind)
-    now = plan_history.now_epoch()
-    last_seen = max((_number(event.get("timestamp_epoch")) for event in events
-                     if event.get("wait_id") == wait_id), default=_number(wait.get("wait_started_epoch")))
+    now = pass_recorder.now_epoch()
+    last_seen = max((pass_recorder.number(event.get("timestamp_epoch")) for event in events
+                     if event.get("wait_id") == wait_id), default=pass_recorder.number(wait.get("wait_started_epoch")))
     if now < last_seen:
         _refuse_holder("Cannot record a holder before the wait or its last holder observation")
     event = dict(wait)
     event.update(event_id=str(uuid.uuid4()), event_type="wait_holder_seen",
-                 timestamp=_iso_time(now), timestamp_epoch=now, holder=_holder_fields(holder))
+                 timestamp=pass_recorder.iso_time(now), timestamp_epoch=now, holder=_holder_fields(holder))
     _append_event(state, event)
 
 
@@ -5017,22 +6037,29 @@ class ProductionNotRecorded:
     reason: str
 
 
-def resolve_production_unit(state: Mapping[str, object]) -> ProductionUnitIdentity | ProductionNotRecorded:
-    """Read metadata only; never recover worker moves or take a run lock."""
-    production, unit = _string(state.get("production")), _string(state.get("unit"))
-    if not production or not unit:
-        worktree = Path(_string(state.get("working_dir")) or ".").expanduser()
-        plan = _string(state.get("project_plan_doc")) or _string(state.get("plan_doc"))
-        try:
-            content = (worktree / plan).read_text(encoding="utf-8") if plan else ""
-        except OSError:
-            content = ""
-        match = re.search(r'^> \*\*Production:(?: (.+?)\*\*|\*\* (.+?)) — unit `([^`]+)`;', content, re.MULTILINE)
-        if match:
-            production, unit = match.group(1) or match.group(2), match.group(3)
-    if not production or not unit:
-        return ProductionNotRecorded("run and plan have no production and unit identity")
-    return ProductionUnitIdentity(production, unit)
+def resolve_production_unit(state: Mapping[str, object], *, resolver: session_staff.RowResolver | None = None) -> ProductionUnitIdentity | ProductionNotRecorded:
+    """Read the production and unit names from the current staff row."""
+    try:
+        resolver = resolver if resolver is not None else session_staff.RowResolver(staff.snapshot())
+        record = resolver.record
+        owner = unit_runs.run_owner(state, record)
+        row = owner if isinstance(owner, staff.StaffRow) else None
+        if row is None or row.kind != "unit":
+            plan = pass_recorder.string(state.get("project_plan_doc")) or pass_recorder.string(state.get("plan_doc"))
+            working_dir = pass_recorder.string(state.get("working_dir"))
+            if plan and working_dir:
+                try:
+                    # Read the artifact only to report a file failure.
+                    _ = plan_history.resolve_plan_path(Path(working_dir).expanduser(), plan).read_text(encoding="utf-8")
+                except (OSError, UnicodeError) as error:
+                    return ProductionNotRecorded(f"phase plan cannot be read: {error}")
+            return ProductionNotRecorded("the run has no matching unit staff row")
+        parent = record.parent_of(row)
+        if parent is None:
+            return ProductionNotRecorded(f"{row.name}: the staff parent is unavailable")
+        return ProductionUnitIdentity(parent.name, row.name)
+    except (OSError, ValueError) as error:
+        return ProductionNotRecorded(str(error))
 
 
 @dataclass(frozen=True)
@@ -5070,126 +6097,71 @@ def _recorded_phase_metadata(value: object, reason: str) -> RecordedPhaseMetadat
     # Accept earlier string metadata as well as the tagged event fields.
     if isinstance(value, str) and value.strip():
         return RecordedPhaseMetadata(value)
-    fields = _object_dict(value) or {}
-    if fields.get("state") == "Recorded" and _string(fields.get("value")).strip():
-        return RecordedPhaseMetadata(_string(fields.get("value")))
-    if fields.get("state") == "NotRecorded" and _string(fields.get("reason")).strip():
-        return PhaseMetadataNotRecorded(_string(fields.get("reason")))
+    fields = pass_recorder.object_dict(value) or {}
+    if fields.get("state") == "Recorded" and pass_recorder.string(fields.get("value")).strip():
+        return RecordedPhaseMetadata(pass_recorder.string(fields.get("value")))
+    if fields.get("state") == "NotRecorded" and pass_recorder.string(fields.get("reason")).strip():
+        return PhaseMetadataNotRecorded(pass_recorder.string(fields.get("reason")))
     return PhaseMetadataNotRecorded(reason)
 
 
 def _phase_repository(working_dir: str) -> RecordedPhaseMetadata | PhaseMetadataNotRecorded:
     if not working_dir:
         return PhaseMetadataNotRecorded("phase has no working directory")
-    worktree = Path(working_dir).expanduser()
+    worktree = plan_history.resolve_plan_path(Path(working_dir).expanduser(), ".")
     if not worktree.is_dir():
         return PhaseMetadataNotRecorded("phase working directory is unavailable")
-    for directory in (worktree, *worktree.parents):
-        marker = directory / ".git"
-        if marker.is_dir():
-            return RecordedPhaseMetadata(directory.name)
-        if not marker.is_file():
-            continue
-        try:
-            location = marker.read_text(encoding="utf-8").strip()
-            if not location.startswith("gitdir:") or not location.removeprefix("gitdir:").strip():
-                break
-            git_directory = (directory / location.removeprefix("gitdir:").strip()).resolve()
-            common = (git_directory / "commondir").read_text(encoding="utf-8").strip()
-            if not common:
-                break
-            repository = (git_directory / common).resolve()
-            if not repository.is_dir():
-                break
-            return RecordedPhaseMetadata(repository.parent.name if repository.name == ".git" else repository.name)
-        except (OSError, ValueError):
-            break
-    return PhaseMetadataNotRecorded("repository common directory is unavailable")
-
-
-def _phase_production_name(production: str, working_dir: str) -> RecordedPhaseMetadata | PhaseMetadataNotRecorded:
-    reference = production.strip("`")
-    if "/" not in reference and Path(reference).suffix.lower() != ".md":
-        return _recorded_phase_metadata(production, "phase plan header names no production")
-    document = Path(working_dir).expanduser() / Path(reference).expanduser()
     try:
-        lines = document.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError) as error:
-        return PhaseMetadataNotRecorded(f"production document cannot be read: {error}")
-    name = production_doc.production_name(lines)
-    if isinstance(name, production_doc.ProductionNameNotRecorded):
-        return PhaseMetadataNotRecorded(name.reason)
-    return _recorded_phase_metadata(name.value, "production document heading names no production")
+        repository = git_files.locate(worktree).common_dir
+    except git_files.GitFilesError:
+        return PhaseMetadataNotRecorded("repository common directory is unavailable")
+    return RecordedPhaseMetadata(repository.parent.name if repository.name == ".git" else repository.name)
 
 
 def _phase_plan_names(state: Mapping[str, object]) -> tuple[
     RecordedPhaseMetadata | PhaseMetadataNotRecorded, RecordedPhaseMetadata | PhaseMetadataNotRecorded
 ]:
-    working_dir = _string(state.get("working_dir"))
-    plan = _string(state.get("project_plan_doc")) or _string(state.get("plan_doc"))
-    if not working_dir or not plan:
-        missing = PhaseMetadataNotRecorded("phase has no working directory or plan document")
+    identity = resolve_production_unit(state)
+    if isinstance(identity, ProductionNotRecorded):
+        missing = PhaseMetadataNotRecorded(identity.reason)
         return missing, missing
-    try:
-        content = (Path(working_dir).expanduser() / plan).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as error:
-        missing = PhaseMetadataNotRecorded(f"phase plan cannot be read: {error}")
-        return missing, missing
-    header = re.search(r'^> \*\*Production:(?:[ \t]+(.+?)\*\*([^\r\n]*)|\*\*[ \t]+([^\r\n]*))',
-                       content, re.MULTILINE)
-    if header is None:
-        missing = PhaseMetadataNotRecorded("phase plan has no production header")
-        return missing, missing
-    text = (header.group(1) + header.group(2)) if header.group(1) is not None else header.group(3)
-    production = re.split(r" — | \(", text, maxsplit=1)[0].strip()
-    unit = re.search(r'(?:^| — )unit[ \t]+(?:`([^`]+)`|([^,;\s]+))', text)
-    return (_phase_production_name(production, working_dir),
-            _recorded_phase_metadata((unit.group(1) or unit.group(2)).strip() if unit else "",
-                                     "phase plan header names no unit"))
+    return RecordedPhaseMetadata(identity.production), RecordedPhaseMetadata(identity.unit)
 
 
 def _phase_source_identity(state: Mapping[str, object]) -> PhaseSourceIdentity:
-    production = _recorded_phase_metadata(state.get("production"), "run names no production")
-    unit = _recorded_phase_metadata(state.get("unit"), "run names no unit")
-    if isinstance(production, PhaseMetadataNotRecorded) or isinstance(unit, PhaseMetadataNotRecorded):
-        plan_production, plan_unit = _phase_plan_names(state)
-        if isinstance(production, PhaseMetadataNotRecorded):
-            production = plan_production
-        if isinstance(unit, PhaseMetadataNotRecorded):
-            unit = plan_unit
-    return PhaseSourceIdentity(production, unit, _phase_repository(_string(state.get("working_dir"))))
+    production, unit = _phase_plan_names(state)
+    return PhaseSourceIdentity(production, unit, _phase_repository(pass_recorder.string(state.get("working_dir"))))
 
 
 def _phase_identity(state: dict[str, object], phase: dict[str, object]) -> dict[str, object]:
-    return {"run_id": _string(state.get("run_id")), "phase_id": _string(phase.get("id")),
-            "phase_instance_id": _string(phase.get("instance_id"))}
+    return {"run_id": pass_recorder.string(state.get("run_id")), "phase_id": pass_recorder.string(phase.get("id")),
+            "phase_instance_id": pass_recorder.string(phase.get("instance_id"))}
 
 
-def resolve_worker_pass(session_dir: Path, state: dict[str, object],
-                        thread_id: str) -> ResolvedWorkerPass | UnresolvedWaitAttribution:
-    """Use the thread's full roster name, never a server's inherited slot."""
-    phases = [*_parked_phases(state), _object_dict(state.get("phase")) or {}]
-    candidates: list[dict[str, object]] = []
-    for record in _open_passes(state).values():
-        candidates.append({"run_id": _string(state.get("run_id")),
-                           "phase_instance_id": _pass_phase_instance(record),
-                           "phase_id": _string((_object_dict(record.get("phase")) or {}).get("id")),
-                           "pass_instance_id": _string(record.get("instance_id")),
-                           "worker_name": _string(record.get("worker_name")),
-                           "team_slot": _string(record.get("team_slot"))})
+def resolve_worker_pass(state: dict[str, object], thread_id: str, *,
+                        membership: staff.StaffSnapshot | None = None) -> ResolvedWorkerPass | UnresolvedWaitAttribution:
+    """Select the current staff worker and its recorded dispatch reference."""
+    phases = recorder_state.open_phases(state)
+    candidates: list[dict[str, object]] = [{"run_id": pass_recorder.string(state.get("run_id")),
+                   "phase_instance_id": pass_recorder.pass_phase_instance(passed),
+                   "phase_id": pass_recorder.string((pass_recorder.object_dict(passed.get("phase")) or {}).get("id")),
+                   "pass_instance_id": pass_recorder.string(passed.get("instance_id")),
+                   "worker_id": pass_recorder.string(passed.get("worker_id")),
+                   "team_slot": pass_recorder.string(passed.get("team_slot"))}
+                  for passed in pass_recorder.open_passes(state).values()]
     if not candidates:
         candidates = [_phase_identity(state, phase) for phase in phases if phase.get("status") == "active"]
     try:
-        roster = _json_object((session_dir / "mesh_roster.json").read_text(encoding="utf-8"))
+        record = staff.local_snapshot() if membership is None else membership
+        worker = next((row for row in session_staff.run_workers(state, record)
+                       if thread_id and row.current_session == thread_id), None)
     except (OSError, ValueError) as error:
-        return UnresolvedWaitAttribution(f"worker roster unavailable: {error}", tuple(candidates))
-    names = [name for name, value in (roster or {}).items()
-             if thread_id and (_object_dict(value) or {}).get("thread_id") == thread_id]
-    if len(names) != 1:
-        return UnresolvedWaitAttribution(f"worker thread has {len(names)} roster matches", tuple(candidates))
-    matching = [candidate for candidate in candidates if candidate.get("worker_name") == names[0]]
+        return UnresolvedWaitAttribution(f"worker staff unavailable: {error}", tuple(candidates))
+    if worker is None:
+        return UnresolvedWaitAttribution("worker thread has no matching staff membership", tuple(candidates))
+    matching = [candidate for candidate in candidates if candidate.get("worker_id") == worker.id]
     if len(matching) != 1:
-        return UnresolvedWaitAttribution(f"worker {names[0]} has {len(matching)} active pass matches",
+        return UnresolvedWaitAttribution(f"worker {worker.name} has {len(matching)} active pass matches",
                                          tuple(matching or candidates))
     candidate = matching[0]
     no_phase: dict[str, object] = {}
@@ -5197,36 +6169,47 @@ def resolve_worker_pass(session_dir: Path, state: dict[str, object],
                   and phase.get("status") == "active"), no_phase)
     if not phase or not candidate["pass_instance_id"]:
         return UnresolvedWaitAttribution("worker pass has no active phase or pass id", (candidate,))
-    return ResolvedWorkerPass(phase, _string(candidate["pass_instance_id"]), names[0],
-                              _string(candidate["team_slot"]))
+    return ResolvedWorkerPass(phase, pass_recorder.string(candidate["pass_instance_id"]), worker.name,
+                              pass_recorder.string(candidate["team_slot"]))
 
 
 def _wait_phase(state: dict[str, object], args: argparse.Namespace) -> (
     WaitPhaseResolved | WaitPhaseNotRecorded | ResolvedWorkerPass | UnresolvedWaitAttribution
 ):
     """Resolve the caller's pass now, or an explicitly named historical instance."""
-    slot = _optional_arg(args, "slot")
-    instance_id = _optional_arg(args, "phase_instance_id")
-    phase_id = _optional_arg(args, "phase_id")
+    slot = pass_recorder.optional_arg(args, "slot")
+    instance_id = pass_recorder.optional_arg(args, "phase_instance_id")
+    phase_id = pass_recorder.optional_arg(args, "phase_id")
+    if verify_phase := pass_recorder.optional_arg(args, "verify_phase_id"):
+        owner = pass_recorder.optional_arg(args, "owner_session")
+        try:
+            membership = staff.local_snapshot()
+            caller = membership.by_current_session(owner)
+        except (OSError, ValueError) as error:
+            return WaitPhaseNotRecorded(f"verification staff unavailable: {error}")
+        if caller is not None and caller.kind == "worker":
+            return resolve_worker_pass(state, owner, membership=membership)
+        if caller is None or caller.kind not in ("unit", "showrunner"):
+            return WaitPhaseNotRecorded("verification caller has no recorded director or worker role")
+        phase_id = verify_phase
     if hasattr(args, "worker_thread_id"):
-        return resolve_worker_pass(_session_dir(args), state, _optional_arg(args, "worker_thread_id"))
+        return resolve_worker_pass(state, pass_recorder.optional_arg(args, "worker_thread_id"))
     if hasattr(args, "director") and cast(bool, args.director):
-        phases = [phase for phase in [*_parked_phases(state), _object_dict(state.get("phase")) or {}]
-                  if phase.get("status") == "active"]
+        phases = recorder_state.open_phases(state)
         if len(phases) == 1:
             return WaitPhaseResolved(phases[0])
         return UnresolvedWaitAttribution(f"director has {len(phases)} active phase candidates",
                                          tuple(_phase_identity(state, phase) for phase in phases))
     if hasattr(args, "slot"):
-        current_pass = _open_passes(state).get(slot)
+        current_pass = pass_recorder.open_passes(state).get(slot)
         if current_pass is None:
             return WaitPhaseNotRecorded(f"slot {slot} has no open pass")
-        instance_id = _pass_phase_instance(current_pass)
+        instance_id = pass_recorder.pass_phase_instance(current_pass)
         if not instance_id:
             return WaitPhaseNotRecorded(f"slot {slot} open pass has no phase instance")
         # An open pass can only belong to an open phase. Never substitute the
         # current phase when a reused server carries an older environment.
-        candidates = [*_parked_phases(state), _object_dict(state.get("phase")) or {}]
+        candidates = recorder_state.open_phases(state)
         for phase in candidates:
             if phase.get("instance_id") == instance_id and phase.get("status") == "active":
                 return WaitPhaseResolved(phase)
@@ -5240,10 +6223,11 @@ def _wait_phase(state: dict[str, object], args: argparse.Namespace) -> (
                                           "title": event.get("phase_title"),
                                           "started_at": event.get("timestamp_epoch")})
         return WaitPhaseNotRecorded(f"phase instance {instance_id} has no start record in this run")
-    if _optional_arg(args, "missing_reason") and not hasattr(args, "phase_id"):
+    if pass_recorder.optional_arg(args, "missing_reason") and not hasattr(args, "phase_id"):
         return WaitPhaseNotRecorded("missing wait has no phase selector")
-    phase = _open_phase_named(state, phase_id) if hasattr(args, "phase_id") else _object_dict(state.get("phase"))
-    if phase is not None and phase.get("status") == "active" and state.get("status") == "active":
+    phases = recorder_state.open_phases(state)
+    phase = pass_recorder.open_phase_named(state, phase_id) if phase_id else phases[0] if len(phases) == 1 else None
+    if phase is not None and phase.get("status") == "active" and unit_runs.run_is_open(pass_recorder.argument_session_dir(args)):
         return WaitPhaseResolved(phase)
     return WaitPhaseNotRecorded(f"phase {phase_id or '(current)'} is not open")
 
@@ -5251,34 +6235,68 @@ def _wait_phase(state: dict[str, object], args: argparse.Namespace) -> (
 def _start_wait(args: argparse.Namespace) -> None:
     if cast(bool, args.probe) or os.environ.get(PROBE_ENV) == "1":
         return
-    state = _read_state(_session_dir(args))
-    print(_record_wait(state, args))
+    # A wait event names its phase, so it carries no pass and needs no worker backend.
+    state = _read_state(pass_recorder.argument_session_dir(args), pass_agents=False)
+    if not (any(hasattr(args, key) for key in ("phase_id", "verify_phase_id", "phase_instance_id", "slot", "worker_thread_id", "target"))
+            or getattr(args, "director", False) is True or pass_recorder.optional_arg(args, "missing_reason")):
+        _ = recorder_state.only_open_phase(state)
+    result = _record_wait(state, args)
+    if isinstance(result, StartedWait):
+        print(result.wait_id)
 
 
-def _record_wait(state: dict[str, object], args: argparse.Namespace) -> str:
-    holder = _holder_from_args(args, _arg_string(args, "kind"))
-    resolution = _wait_phase(state, args)
-    owner = _arg_string(args, "owner_session") or _string((_object_dict(state.get("main_agent")) or {}).get("session_id"))
-    missing_reason = _optional_arg(args, "missing_reason")
+@dataclass(frozen=True)
+class StartedWait:
+    wait_id: str
+
+
+@dataclass(frozen=True)
+class WaitNotRecorded:
+    wait_id: str
+
+
+@dataclass(frozen=True)
+class UnitWaitTarget:
+    """The work and actor named by a unit wait."""
+
+    target: str
+    by: str
+
+
+def _record_wait(state: dict[str, object], args: argparse.Namespace) -> StartedWait | WaitNotRecorded:
+    target = pass_recorder.optional_arg(args, "target")
+    if hasattr(args, "target"):
+        for option in ("target", "by", "reason"):
+            if not pass_recorder.optional_arg(args, option).strip():
+                raise SystemExit(f"start-wait --target requires --{option}")
+    holder = _holder_from_args(args, pass_recorder.arg_string(args, "kind"))
+    resolution = UnitWaitTarget(target, pass_recorder.optional_arg(args, "by")) if target else _wait_phase(state, args)
+    owner = pass_recorder.arg_string(args, "owner_session") or pass_recorder.string((pass_recorder.object_dict(state.get("main_agent")) or {}).get("session_id"))
+    missing_reason = "" if isinstance(resolution, UnitWaitTarget) else pass_recorder.optional_arg(args, "missing_reason")
     if isinstance(resolution, (WaitPhaseNotRecorded, UnresolvedWaitAttribution)):
         missing_reason = "; ".join(part for part in (missing_reason, resolution.reason) if part)
-    if not owner:
+    if not owner and not isinstance(resolution, UnitWaitTarget):
         missing_reason = "; ".join(part for part in (missing_reason, "wait owner session not recorded") if part)
-    now = plan_history.now_epoch()
-    # An empty explicit phase prevents _event from borrowing a reporting pass
+    now = pass_recorder.now_epoch()
+    # An empty explicit phase prevents pass_recorder.record_event from borrowing a reporting pass
     # or the current phase when attribution failed.
-    event = _event(state, "wait_not_recorded" if missing_reason else "wait_started", now,
+    event = pass_recorder.record_event(state, "wait_not_recorded" if missing_reason else "wait_started", now,
                    phase_record=resolution.phase if isinstance(resolution, (WaitPhaseResolved, ResolvedWorkerPass)) else {})
     wait_id = str(uuid.uuid4())
-    event.update({"wait_id": wait_id, "wait_kind": _arg_string(args, "kind"),
-                  "wait_reason": _arg_string(args, "reason"),
-                  "unit": _arg_string(args, "unit") or _string(state.get("worktree")),
-                  "owner_session": owner, "wait_started_at": _iso_time(now),
+    event.update({"wait_id": wait_id, "wait_kind": pass_recorder.arg_string(args, "kind"),
+                  "wait_reason": pass_recorder.arg_string(args, "reason"),
+                  "unit": pass_recorder.arg_string(args, "unit") or pass_recorder.string(state.get("worktree")),
+                  "owner_session": owner, "wait_started_at": pass_recorder.iso_time(now),
                   "wait_started_epoch": now, "wait_end": {"state": "Open"},
                   "holder": _holder_fields(holder)})
+    if declaration := pass_recorder.optional_arg(args, "declaration_id"):
+        event["declaration_id"] = declaration
     if hasattr(args, "expected_supplier"):
         event["expected_supplier"] = cast(object, args.expected_supplier)
-    if isinstance(resolution, ResolvedWorkerPass):
+    if isinstance(resolution, UnitWaitTarget):
+        event.update(wait_scope="unit", target_work=resolution.target, wait_by=resolution.by,
+                     wait_attribution={"state": "UnitTarget"})
+    elif isinstance(resolution, ResolvedWorkerPass):
         event.update(pass_instance_id=resolution.pass_instance_id, worker_name=resolution.worker_name,
                      team_slot=resolution.team_slot, wait_attribution={"state": "WorkerPass"})
     elif isinstance(resolution, UnresolvedWaitAttribution):
@@ -5288,63 +6306,194 @@ def _record_wait(state: dict[str, object], args: argparse.Namespace) -> str:
         event["wait_attribution"] = {"state": "PhaseInstance" if isinstance(resolution, WaitPhaseResolved)
                                      else "UnresolvedAttribution", "candidates": [],
                                      "reason": resolution.reason if isinstance(resolution, WaitPhaseNotRecorded) else "explicit phase attribution"}
-    supplier = _object_dict(event.get("expected_supplier")) or {}
-    if event["wait_kind"] == "WaitingForSupplier" and supplier.get("state") == "NoNamedSupplier":
+    supplier = pass_recorder.object_dict(event.get("expected_supplier")) or {}
+    if (not isinstance(resolution, UnitWaitTarget) and event["wait_kind"] == "WaitingForSupplier"
+            and supplier.get("state") == "NoNamedSupplier"):
         event["wait_attribution"] = {"state": "UnresolvedSupplier", "reason": supplier.get("reason"),
                                      "candidates": [{key: event[key] for key in
                                                      ("run_id", "phase_id", "phase_instance_id") if key in event}]}
     if missing_reason:
         event.update(wait_record_state={"state": "NotRecorded", "reason": missing_reason},
                      wait_end={"state": "NotRecorded"},
-                     requested_slot=_optional_arg(args, "slot"),
-                     requested_phase_id=_optional_arg(args, "phase_id"),
-                     requested_phase_instance_id=_optional_arg(args, "phase_instance_id"))
+                     requested_slot=pass_recorder.optional_arg(args, "slot"),
+                     requested_phase_id=pass_recorder.optional_arg(args, "phase_id") or pass_recorder.optional_arg(args, "verify_phase_id"),
+                     requested_phase_instance_id=pass_recorder.optional_arg(args, "phase_instance_id"))
     _append_event(state, event)
-    return wait_id
+    return WaitNotRecorded(wait_id) if missing_reason else StartedWait(wait_id)
 
 
 def _end_wait(state: dict[str, object], wait: dict[str, object], now: float, *, unclosed: bool) -> None:
     event = dict(wait)
     event.update({"event_id": str(uuid.uuid4()), "event_type": "wait_unclosed" if unclosed else "wait_finished",
-                  "timestamp": _iso_time(now), "timestamp_epoch": now,
+                  "timestamp": pass_recorder.iso_time(now), "timestamp_epoch": now,
                   "wait_end": {"state": "Unclosed"} if unclosed else
-                  {"state": "Finished", "at": _iso_time(now), "epoch": now}})
+                  {"state": "Finished", "at": pass_recorder.iso_time(now), "epoch": now}})
     _append_event(state, event)
 
 
 def _finish_wait(args: argparse.Namespace) -> None:
     if os.environ.get(PROBE_ENV) == "1":
         return
-    state = _read_state(_session_dir(args))
-    wait_id = _arg_string(args, "wait_id")
+    # A finish event copies its recorded wait; it reads only the history file.
+    state = _read_state(pass_recorder.argument_session_dir(args), resolve_staff=False)
+    wait_id = pass_recorder.arg_string(args, "wait_id")
     wait = _waits_by_id(_run_events(state)).get(wait_id)
     if wait is None:
         raise SystemExit(f"Wait {wait_id} was not recorded in this run")
     if wait.get("event_type") != "wait_started":
         return
-    now = plan_history.now_epoch()
-    if now < _number(wait.get("wait_started_epoch")):
+    now = pass_recorder.now_epoch()
+    if now < pass_recorder.number(wait.get("wait_started_epoch")):
         raise SystemExit("Cannot finish a wait before its start")
     _end_wait(state, wait, now, unclosed=False)
+
+
+@dataclass(frozen=True)
+class _FinishedPhase:
+    id: str
+    instance_id: str
+    title: str
+    started_at: float
+    status: str
+
+    def phase_record(self) -> dict[str, object]:
+        return {"id": self.id, "instance_id": self.instance_id, "title": self.title, "started_at": self.started_at}
+
+
+@dataclass(frozen=True)
+class _NoFinishedPhase:
+    pass
+
+
+def _finished_phase(events: list[dict[str, object]], phase_id: str) -> _FinishedPhase | _NoFinishedPhase:
+    """Read the newest finished instance of the named phase."""
+    finished = next((event for event in reversed(events)
+                     if event.get("event_type") == "phase_finished" and event.get("phase_id") == phase_id), None)
+    if finished is None:
+        return _NoFinishedPhase()
+    return _FinishedPhase(phase_id, pass_recorder.string(finished.get("phase_instance_id")),
+                          pass_recorder.string(finished.get("phase_title")),
+                          pass_recorder.number(finished.get("phase_started_at")),
+                          pass_recorder.string(finished.get("status")))
 
 
 def _checkpoint(args: argparse.Namespace) -> None:
     if os.environ.get(PROBE_ENV) == "1":
         return
-    state = _read_state(_session_dir(args))
-    commit = _arg_string(args, "commit")
-    if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit) is None:
+    session_dir = pass_recorder.argument_session_dir(args)
+    state = _read_state(session_dir)
+    commit = pass_recorder.arg_string(args, "commit")
+    if COMMIT_HASH_PATTERN.fullmatch(commit) is None:
         raise SystemExit("checkpoint requires a full commit hash")
-    phase = _open_phase_named(state, _arg_string(args, "phase"))
-    if phase is None:
-        raise SystemExit("checkpoint requires the named open phase")
-    events = _run_events(state)
+    if cast(bool, args.closed):
+        phase_id = pass_recorder.optional_arg(args, "phase_id")
+        if not phase_id:
+            raise SystemExit("checkpoint --closed requires --phase-id")
+        if pass_recorder.open_phase_named(state, phase_id) is not None:
+            raise SystemExit(f"Phase {phase_id} is open. Use checkpoint without --closed.")
+        events = _run_events(state)
+        finished = _finished_phase(events, phase_id)
+        if isinstance(finished, _NoFinishedPhase):
+            raise SystemExit(f"Phase {phase_id} has no finished instance")
+        phase = finished.phase_record()
+    else:
+        phase = _selected_phase(state, args)
+        if phase is None:
+            raise SystemExit("checkpoint requires the named open phase")
+        events = _run_events(state)
+    checked: list[str] = []
+    for folder in _phase_working_dirs(session_dir, state, events, phase):
+        if _is_commit(folder, commit):
+            break
+        checked.append(str(folder))
+    else:
+        raise SystemExit(f"checkpoint refused: {commit} is not a commit in {' or '.join(checked)}")
     for event in events:
         if (event.get("event_type") == "checkpoint" and event.get("checkpoint_commit") == commit
                 and event.get("phase_instance_id") == phase.get("instance_id")):
+            print(pass_recorder.string(event.get("event_id")))
             return
-    event = _event(state, "checkpoint", plan_history.now_epoch(), phase_record=phase)
-    event.update(checkpoint_commit=commit, session_dir=str(_session_dir(args)))
+    event = pass_recorder.record_event(state, "checkpoint", pass_recorder.now_epoch(), phase_record=phase)
+    event.update(checkpoint_commit=commit, session_dir=str(session_dir))
+    _append_event(state, event)
+    print(event["event_id"])
+
+
+def _phase_working_dirs(session_dir: Path, state: dict[str, object], events: list[dict[str, object]],
+                        phase: dict[str, object]) -> Generator[Path]:
+    """Yield the run folders before reading the saved checkout."""
+    recorded = next((pass_recorder.string(event.get("working_dir")) for event in events
+                     if event.get("event_type") == "phase_started"
+                     and event.get("phase_instance_id") == phase.get("instance_id")), "")
+    current = pass_recorder.string(state.get("working_dir"))
+    folders: dict[Path, Path] = {}
+    for folder in (recorded, current):
+        if folder and Path(folder).is_dir():
+            _ = folders.setdefault(Path(folder).resolve(), Path(folder))
+    yield from folders.values()
+
+    from scripts.direct import phase_reservation
+
+    phase_dir = phase_reservation.phase_directory(session_dir, pass_recorder.string(phase.get("id")))
+    try:
+        checkout = phase_reservation.phase_worktree_override(phase_dir)
+    except (OSError, UnicodeError):
+        checkout = None
+    if checkout is not None and checkout.is_dir():
+        root = checkout.resolve()
+        if root not in folders and _checkout_has_phase_baseline(root, phase_dir / phase_reservation.BASELINE_FILE):
+            yield checkout
+            return
+    if not folders:
+        yield Path.cwd()
+
+
+def _checkout_has_phase_baseline(checkout: Path, baseline_file: Path) -> bool:
+    from scripts.direct import phase_reservation
+
+    if not baseline_file.is_file():
+        return False
+    try:
+        baseline = phase_reservation.read_baseline_file(baseline_file)
+        _ = git_files.at(checkout)
+    except (OSError, UnicodeError, git_files.GitFilesError):
+        return False
+    return (baseline is not None and COMMIT_HASH_PATTERN.fullmatch(baseline) is not None
+            and _is_commit(checkout, baseline))
+
+
+def _is_commit(working_dir: Path, commit: str) -> bool:
+    """Check that the hash names a commit object in the repository."""
+    found = subprocess.run(["git", "-C", str(working_dir), "rev-parse", "--verify", "--quiet", "--end-of-options",
+                            f"{commit}^{{commit}}"],
+                           capture_output=True, text=True, check=False)
+    return found.returncode == 0 and found.stdout.strip() == commit
+
+
+def _void_checkpoint(args: argparse.Namespace) -> None:
+    if os.environ.get(PROBE_ENV) == "1":
+        return
+    reason = pass_recorder.arg_string(args, "reason").strip()
+    if not reason:
+        raise SystemExit("void-checkpoint requires a reason")
+    session_dir = pass_recorder.argument_session_dir(args)
+    state = _read_state(session_dir)
+    event_id = pass_recorder.arg_string(args, "event_id")
+    events = _recorded_run_events(state)
+    checkpoint = next((event for event in events if event.get("event_id") == event_id), None)
+    if checkpoint is None:
+        raise SystemExit(f"void-checkpoint refused: event {event_id} is not in this run")
+    if checkpoint.get("event_type") != "checkpoint":
+        raise SystemExit(f"void-checkpoint refused: event {event_id} is a "
+                         + f"{pass_recorder.string(checkpoint.get('event_type'))} event, not a checkpoint")
+    if any(event.get("event_type") == pass_recorder.CHECKPOINT_VOIDED and event.get("voided_event_id") == event_id
+           for event in events):
+        raise SystemExit(f"void-checkpoint refused: checkpoint {event_id} is already voided")
+    event = pass_recorder.record_event(state, pass_recorder.CHECKPOINT_VOIDED, pass_recorder.now_epoch())
+    event.update({key: checkpoint[key] for key in
+                  ("phase_instance_id", "phase_id", "phase_title", "phase_started_at", "checkpoint_commit")
+                  if key in checkpoint})
+    event.update(voided_event_id=event_id, reason=reason, session_dir=str(session_dir))
     _append_event(state, event)
 
 
@@ -5352,23 +6501,30 @@ def resolve_checkpoint(commit: str, working_dir: Path, phase_id: str) -> (
     ResolvedCheckpointPhase | UnresolvedWaitAttribution
 ):
     """Match a full checkpoint, including finished instances, across durable runs."""
-    events, ignored = _load_events()
-    phases = [event for event in events if event.get("event_type") == "phase_started"
-              and _string(event.get("working_dir"))
-              and Path(_string(event.get("working_dir"))).resolve() == working_dir.resolve()
-              and event.get("phase_id") == phase_id]
+    events, ignored = load_events()
+    directory = plan_history.resolve_plan_path(working_dir, ".")
+    phases = [event for event in events if event.get("event_type") == "phase_started" and event.get("phase_id") == phase_id]
     matches = [event for event in events if event.get("event_type") == "checkpoint"
                and event.get("checkpoint_commit") == commit]
-    valid = [event for event in matches if any(
-        (event.get("run_id"), event.get("phase_instance_id"), event.get("working_dir")) ==
-        (phase.get("run_id"), phase.get("phase_instance_id"), phase.get("working_dir")) for phase in phases)]
+
+    def phase_key(event: dict[str, object]) -> tuple[str, str]:
+        return pass_recorder.string(event.get("run_id")), pass_recorder.string(event.get("phase_instance_id"))
+
+    def in_worktree(event: dict[str, object]) -> bool:
+        path = pass_recorder.string(event.get("working_dir"))
+        try:
+            return bool(path) and plan_history.resolve_plan_path(Path(path), ".") == directory
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    instances = {key for phase in phases if all(key := phase_key(phase))}
+    valid = [event for event in matches if phase_key(event) in instances and in_worktree(event)]
     if len(matches) == len(valid) == 1 and not ignored:
         return ResolvedCheckpointPhase(valid[0])
-    candidates = list({(_string(event.get("run_id")), _string(event.get("phase_instance_id"))): event
-                       for event in [*phases, *matches]}.values())
+    candidates = {phase_key(event): event for event in [*filter(in_worktree, phases), *matches]}
     identities = tuple({key: event[key] for key in
                         ("run_id", "phase_id", "phase_instance_id", "session_dir", "working_dir", "checkpoint_commit")
-                        if key in event} for event in candidates)
+                        if key in event} for event in candidates.values())
     reason = (f"checkpoint {commit} has {len(matches)} records and {len(valid)} valid phase matches"
               + (f"; {ignored} unreadable history rows" if ignored else ""))
     return UnresolvedWaitAttribution(reason, identities)
@@ -5395,25 +6551,34 @@ def _external_wait_lock() -> Generator[None, None, None]:
 def _start_external_wait(args: argparse.Namespace) -> None:
     if os.environ.get(PROBE_ENV) == "1":
         return
+    commit = pass_recorder.arg_string(args, "commit")
+    attribution = (ProductionHandoff(pass_recorder.arg_string(args, "production"), commit)
+                   if pass_recorder.arg_string(args, "command") == "start-handoff-wait" else
+                   resolve_checkpoint(commit, Path(pass_recorder.arg_string(args, "working_dir")), pass_recorder.arg_string(args, "phase_id")))
+    if isinstance(attribution, ResolvedCheckpointPhase):
+        _check_external_wait_run(attribution.identity)
     with _external_wait_lock():
-        _record_external_wait(args)
+        _record_external_wait(args, attribution, commit)
 
 
-def _record_external_wait(args: argparse.Namespace) -> None:
-    commit = _arg_string(args, "commit")
-    attribution = (ProductionHandoff(_arg_string(args, "production"), commit)
-                   if _arg_string(args, "command") == "start-handoff-wait" else
-                   resolve_checkpoint(commit, Path(_arg_string(args, "working_dir")), _arg_string(args, "phase_id")))
-    now = plan_history.now_epoch()
-    owner = (_arg_string(args, "owner_session") or os.environ.get("CLAUDE_CODE_SESSION_ID")
+def _check_external_wait_run(fields: dict[str, object]) -> None:
+    if directory := pass_recorder.string(fields.get("session_dir")):
+        pass_recorder.refuse_old_state(Path(directory))
+
+
+def _record_external_wait(args: argparse.Namespace, attribution: ResolvedCheckpointPhase |
+                          ProductionHandoff | UnresolvedWaitAttribution, commit: str) -> None:
+    now = pass_recorder.now_epoch()
+    owner = (pass_recorder.arg_string(args, "owner_session") or os.environ.get("CLAUDE_CODE_SESSION_ID")
              or os.environ.get("CODEX_THREAD_ID", ""))
     if not owner and isinstance(attribution, ResolvedCheckpointPhase):
-        owner = _string((_object_dict(attribution.identity.get("main_agent")) or {}).get("session_id"))
-    event: dict[str, object] = {"schema_version": SCHEMA_VERSION, "event_id": str(uuid.uuid4()),
+        member = unit_runs.run_owner(attribution.identity, staff.initial_snapshot())
+        owner = member.current_session if isinstance(member, staff.StaffRow) else ""
+    event: dict[str, object] = {"schema_version": pass_recorder.SCHEMA_VERSION, "event_id": str(uuid.uuid4()),
         "event_type": "wait_started", "wait_id": str(uuid.uuid4()), "timestamp_epoch": now,
-        "timestamp": _iso_time(now), "wait_started_at": _iso_time(now), "wait_started_epoch": now,
-        "wait_kind": "WaitingForMergeGate", "wait_reason": _arg_string(args, "reason"),
-        "owner_session": owner, "unit": _arg_string(args, "unit"),
+        "timestamp": pass_recorder.iso_time(now), "wait_started_at": pass_recorder.iso_time(now), "wait_started_epoch": now,
+        "wait_kind": "WaitingForMergeGate", "wait_reason": pass_recorder.arg_string(args, "reason"),
+        "owner_session": owner, "unit": pass_recorder.arg_string(args, "unit"),
         "checkpoint_commit": commit, "wait_end": {"state": "Open"}}
     if isinstance(attribution, ResolvedCheckpointPhase):
         event.update({key: attribution.identity[key] for key in
@@ -5429,6 +6594,8 @@ def _record_external_wait(args: argparse.Namespace) -> None:
                      wait_record_state={"state": "NotRecorded", "reason": attribution.reason},
                      wait_attribution={"state": "UnresolvedAttribution", "reason": attribution.reason,
                                        "candidates": list(attribution.candidates)})
+    if isinstance(attribution, ResolvedCheckpointPhase):
+        _check_external_wait_run(attribution.identity)
     _append_event({"history_file": str(_external_wait_file())}, event)
     print(event["wait_id"])
 
@@ -5437,29 +6604,34 @@ def _finish_external_wait(args: argparse.Namespace) -> None:
     if os.environ.get(PROBE_ENV) == "1":
         return
     path = _external_wait_file()
+    wait_id = pass_recorder.arg_string(args, "wait_id")
+    wait = _waits_by_id(_external_wait_events()).get(wait_id)
+    if wait is not None and wait.get("event_type") == "wait_started":
+        _check_external_wait_run(wait)
     with _external_wait_lock():
-        wait = _waits_by_id(_external_wait_events()).get(_arg_string(args, "wait_id"))
+        wait = _waits_by_id(_external_wait_events()).get(wait_id)
         if wait is None:
             raise SystemExit("External wait was not recorded")
         if wait.get("event_type") == "wait_started":
-            now = plan_history.now_epoch()
-            if now < _number(wait.get("wait_started_epoch")):
+            now = pass_recorder.now_epoch()
+            if now < pass_recorder.number(wait.get("wait_started_epoch")):
                 raise SystemExit("Cannot finish a wait before its start")
+            _check_external_wait_run(wait)
             _end_wait({"history_file": str(path)}, wait, now, unclosed=False)
 
 
 def _showrunner_supplier(state: dict[str, object]) -> NamedSupplier | NoNamedSupplier:
-    identity = resolve_production_unit(state)
-    if isinstance(identity, ProductionNotRecorded):
-        return NoNamedSupplier(identity.reason)
-    from scripts.production import showrunners
-
     try:
-        address = showrunners.current_address(identity.production)
+        resolver = session_staff.RowResolver(staff.snapshot())
+        identity = resolve_production_unit(state, resolver=resolver)
+        if isinstance(identity, ProductionNotRecorded):
+            return NoNamedSupplier(identity.reason)
+        address = _supplier_address("showrunner:" + identity.production, resolver=resolver)
     except (OSError, ValueError) as error:
         return NoNamedSupplier(f"showrunner address unavailable: {error}")
-    # Keep the production alias, so a restart resolves its new socket on arrival.
-    return NamedSupplier("showrunner:" + identity.production) if address else NoNamedSupplier("production has no running showrunner address")
+    if isinstance(address, NoNamedSupplier):
+        return address
+    return NamedSupplier("showrunner:" + identity.production)
 
 
 def _supplier_fields(supplier: NamedSupplier | NoNamedSupplier) -> dict[str, object]:
@@ -5469,41 +6641,66 @@ def _supplier_fields(supplier: NamedSupplier | NoNamedSupplier) -> dict[str, obj
 
 
 def _turn_supplier(state: dict[str, object], reason: str) -> NamedSupplier | NoNamedSupplier:
-    if "waiting on the showrunner" in reason.lower():
-        return _showrunner_supplier(state)
+    """The supplier a blocked turn names, else the run's showrunner, which relays pauses and their end."""
     match = re.search(r"blocked: waiting on ((?:claude-|codex-|worker:|session:|codex:|uds:)[^\s,;]+)", reason, re.IGNORECASE)
-    return NamedSupplier(match[1]) if match else NoNamedSupplier("wait names no supplier address")
+    if match:
+        return NamedSupplier(match[1])
+    if re.search(r"\bpeer\b", reason, re.IGNORECASE):
+        return NoNamedSupplier("wait names no supplier address")
+    return _showrunner_supplier(state)
 
 
-def _supplier_address(identity: str) -> NamedSupplier | NoNamedSupplier:
+def _supplier_address(identity: str, *, resolver: session_staff.RowResolver | None = None) -> NamedSupplier | NoNamedSupplier:
     """Resolve the supplier alias at arrival, including a restarted showrunner."""
     if identity.startswith("showrunner:"):
-        from scripts.production import showrunners
+        from scripts.message import sessions
 
-        address = showrunners.current_address(identity.removeprefix("showrunner:"))
-        return NamedSupplier(address) if address else NoNamedSupplier("showrunner has no current address")
+        resolver = resolver if resolver is not None else session_staff.RowResolver(staff.snapshot())
+        production = identity.removeprefix("showrunner:")
+        records = {item["sessionId"]: item for item in sessions.live_sessions()}
+        for row in staff.active(resolver.record, "showrunner"):
+            if row.name == production and row.current_session in records:
+                return NamedSupplier("uds:" + records[row.current_session]["messagingSocketPath"])
+        return NoNamedSupplier("showrunner has no current address")
     if identity.startswith(("uds:/", "codex:")):
         return NamedSupplier(identity)
     if identity.startswith("worker:"):
-        run_id, separator, name = identity.partition(":")[2].partition("/")
-        if not separator or run_id in ("", ".", "..") or "/" in name:
+        run_id, separator, reference = identity.partition(":")[2].partition("/")
+        if not separator or run_id in ("", ".", "..") or "/" in reference:
             return NoNamedSupplier("worker alias has no run and worker identity")
-        threads: set[str] = set()
+        membership = resolver.record if resolver is not None else staff.local_snapshot()
+        worker = membership.by_id(staff.StaffId(reference))
+        if worker is None or worker.kind != "worker" or not isinstance(worker.parent, staff.ReportsTo):
+            return NoNamedSupplier("worker alias has no current staff worker")
         for root in unit_runs.run_roots(os.environ.get("UNIT_RUN_ROOT")):
             try:
-                roster = _json_object((root / run_id / "mesh_roster.json").read_text(encoding="utf-8")) or {}
-                thread = _string((_object_dict(roster.get(name)) or {}).get("thread_id"))
-                if thread:
-                    threads.add(thread)
+                fields = worker_lifecycle.read_json_object(root / run_id / unit_runs.STATE_FILE)
+                owner = unit_runs.run_owner(fields, membership)
+                if isinstance(owner, staff.StaffRow) and worker.parent == staff.ReportsTo(owner.id):
+                    return NamedSupplier("codex:" + worker.current_session)
             except (OSError, ValueError):
                 continue
-        return NamedSupplier("codex:" + next(iter(threads))) if len(threads) == 1 else NoNamedSupplier("worker alias has no unique roster thread")
+        return NoNamedSupplier("worker alias has no matching staff parent")
     from scripts.message import sessions
 
     records = sessions.live_sessions()
-    matches = [record for record in records if identity in
-               (record["name"], "session:" + record["sessionId"], *record["formerNames"])]
-    # A duplicate name is not an identity, even if addressed() would pick one.
+    try:
+        membership = resolver.record if resolver is not None else staff.local_snapshot()
+    except staff.StaffUnreadable as error:
+        return NoNamedSupplier(f"supplier staff is unavailable: {error}")
+    reference = identity.removeprefix("session:")
+    owner = membership.by_member_reference(reference)
+    owners = [owner] if owner is not None else [row for row in membership.rows if row.name == identity]
+    if len(owners) > 1:
+        return NoNamedSupplier(f"supplier alias has {len(owners)} live addresses")
+    if owners:
+        reference = str(owners[0].current_session)
+    else:
+        try:
+            _ = staff.native_id(reference)
+        except staff.StaffRefused:
+            return NoNamedSupplier("supplier alias has 0 live addresses")
+    matches = [record for record in records if record["sessionId"] == reference]
     if len(matches) != 1:
         return NoNamedSupplier(f"supplier alias has {len(matches)} live addresses")
     return NamedSupplier("uds:" + matches[0]["messagingSocketPath"])
@@ -5551,6 +6748,12 @@ class PostmasterReplyRecord:
     body: str
     targets: tuple[str, ...]
 
+    def matches_forward(self, text: str) -> bool:
+        answer_to = ", ".join(self.senders)
+        if len(self.senders) > 1:
+            answer_to = f"one of {answer_to}"
+        return text == f"{self.name} (answer to {answer_to}): {self.body}"
+
     @classmethod
     def from_fields(cls, fields: dict[str, object]) -> PostmasterReplyRecord:
         """Validate the postmaster schema at the JSON boundary."""
@@ -5583,7 +6786,7 @@ class PostmasterReplyRecord:
 
 
 def _read_postmaster_reply_record(path: Path) -> PostmasterReplyRecord:
-    fields = _json_object(path.read_text(encoding="utf-8"))
+    fields = pass_recorder.json_object(path.read_text(encoding="utf-8"))
     if fields is None:
         raise ValueError("reply record is not a JSON object")
     return PostmasterReplyRecord.from_fields(fields)
@@ -5612,11 +6815,10 @@ def _supplier_message(identity: str, prompt: str, owner_session: str) -> Verifie
         body = body.removeprefix("\r\n").removesuffix("\r\n")
     elif body.startswith("\n"):
         body = body.removeprefix("\n").removesuffix("\n")
-    forward = re.fullmatch(
-        r'Message from [^\r\n]+ \(their answer to [^\r\n]+, passed on by postmaster\) '
-        + r'\[([0-9]+)-[0-9]+\]:\n\n(.*)', body, re.DOTALL)
-    if forward is None:
+    tag = re.search(r'\n\nTag: ([0-9]+)-[0-9]+\Z', body)
+    if tag is None:
         return UnverifiedSupplierMessage(SupplierMessageRejection.INVALID_FORWARD)
+    timestamp, forwarded_text = tag[1], body[:tag.start()]
 
     # Resolve the outer sender before reading reply records. A name in the
     # message, or a reply record alone, cannot establish the forward's origin.
@@ -5630,21 +6832,21 @@ def _supplier_message(identity: str, prompt: str, owner_session: str) -> Verifie
     records: list[PostmasterReplyRecord] = []
     if root.is_absolute():
         # replyCount names files; forwardCount names deliveries. They need not agree.
-        for path in (root / "message/postmaster/replies").glob(f"{forward[1]}-*.json"):
+        for path in (root / "message/postmaster/replies").glob(f"{timestamp}-*.json"):
             if path.is_symlink() or re.fullmatch(r'[0-9]+-[0-9]+\.json', path.name) is None:
                 continue
             try:
                 record = _read_postmaster_reply_record(path)
             except (OSError, ValueError):
                 continue
-            if str(record.at_ms) == forward[1]:
+            if str(record.at_ms) == timestamp:
                 records.append(record)
     if not records:
         return UnverifiedSupplierMessage(SupplierMessageRejection.NO_RECORD)
     records = [record for record in records if record.socket == address.address]
     if not records:
         return UnverifiedSupplierMessage(SupplierMessageRejection.SOCKET_MISMATCH)
-    records = [record for record in records if record.body == forward[2]]
+    records = [record for record in records if record.matches_forward(forwarded_text)]
     if not records:
         return UnverifiedSupplierMessage(SupplierMessageRejection.BODY_MISMATCH)
     records = [record for record in records if owner_session in record.targets]
@@ -5653,49 +6855,105 @@ def _supplier_message(identity: str, prompt: str, owner_session: str) -> Verifie
     if len(records) != 1:
         return UnverifiedSupplierMessage(SupplierMessageRejection.SEVERAL_RECORDS)
     # The write-once reply record's targets establish the intended recipients.
-    return VerifiedSupplierMessage(forward[2], SupplierMessageRoute.POSTMASTER_REPLY)
+    return VerifiedSupplierMessage(records[0].body, SupplierMessageRoute.POSTMASTER_REPLY)
+
+
+def _turn_waits_for_marker(marker: dict[str, object], waits: dict[str, dict[str, object]]) -> list[dict[str, object]]:
+    """Find the declared wait even when its marker lacks the event's wait id."""
+    declaration = pass_recorder.string(marker.get("declaration_id"))
+    if declaration:
+        return [wait for wait in waits.values() if wait.get("declaration_id") == declaration]
+    previous = waits.get(pass_recorder.string(marker.get("wait_id")))
+    return [previous] if previous is not None else []
+
+
+def _turn_wait_by(kind: TurnWaitKind, supplier: NamedSupplier | NoNamedSupplier) -> str:
+    if kind == "WaitingForUser":
+        return "the user"
+    if isinstance(supplier, NoNamedSupplier):
+        return "a peer"
+    address = supplier.address
+    if address.startswith("showrunner:"):
+        return address.removeprefix("showrunner:")
+    try:
+        membership = staff.local_snapshot()
+        if address.startswith("worker:"):
+            supplier_address = _supplier_address(address, resolver=session_staff.RowResolver(membership))
+            if isinstance(supplier_address, NoNamedSupplier):
+                return "a peer"
+            address = supplier_address.address
+        if address.startswith("uds:"):
+            from scripts.message import sessions
+
+            socket_path = address.removeprefix("uds:")
+            references = {record["sessionId"] for record in sessions.live_sessions()
+                          if record["messagingSocketPath"] == socket_path}
+        else:
+            references = {address.removeprefix("session:").removeprefix("codex:")}
+    except (OSError, ValueError):
+        return "a peer"
+    matches = [row for row in membership.rows
+               if row.current_session in references or row.id in references or row.name in references]
+    return matches[0].name if len(matches) == 1 else "a peer"
 
 
 def record_turn_wait(session_dir: Path, owner_session: str, final_message: str) -> bool:
     """Start a director's declared user/supplier wait once, before the stop."""
-    if os.environ.get(PROBE_ENV) == "1":
+    declared = declared_turn_wait(final_message)
+    if isinstance(declared, NoTurnWait):
         return False
-    lines = final_message.strip().splitlines()
-    if not lines:
-        return False
-    reason = lines[-1].strip().removeprefix("— ")
+    kind: TurnWaitKind = declared
+    reason = turn_wait_reason(final_message)
     line = reason.lower()
-    if line.startswith(("decision:", "gate:")):
-        kind = "WaitingForUser"
-    elif line.startswith("blocked: waiting on ") and (
-        line.startswith("blocked: waiting on the showrunner")
-        or re.search(r"\bpeer\b", line) is not None
-        or re.match(r"blocked: waiting on (?:claude-|codex-|worker:|session:|codex:|uds:)", line) is not None
-    ):
-        kind = "WaitingForSupplier"
-    else:
-        return False
-    with (session_dir / ".progress_history.lock").open("a+", encoding="utf-8") as lock:
+    with _recorder_lock(session_dir) as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         state = _read_state(session_dir)
         supplier = _turn_supplier(state, reason) if kind == "WaitingForSupplier" else _showrunner_supplier(state)
+        if kind == "WaitingForSupplier" and isinstance(supplier, NoNamedSupplier) and re.search(r"\bpeer\b", line) is None:
+            # A block that names no supplier, in a run with no showrunner, waits on the user.
+            kind = "WaitingForUser"
         supplier_fields = _supplier_fields(supplier)
         marker_path = session_dir / "turn_wait.json"
         try:
-            marker = _json_object(marker_path.read_text(encoding="utf-8")) or {}
+            marker = pass_recorder.json_object(_read_run_artifact(marker_path)) or {}
         except FileNotFoundError:
             marker = {}
-        previous = _waits_by_id(_run_events(state)).get(_string(marker.get("wait_id")))
-        if previous is not None and previous.get("event_type") == "wait_started":
-            if (previous.get("owner_session") == owner_session and previous.get("wait_kind") == kind
-                    and previous.get("expected_supplier") == supplier_fields):
+        phases = recorder_state.open_phases(state)
+        phase = phases[0] if len(phases) == 1 else {}
+        identity: dict[str, object] = {"owner_session": owner_session, "wait_kind": kind,
+                                       "expected_supplier": supplier_fields,
+                                       "phase_instance_id": pass_recorder.string(phase.get("instance_id"))}
+        target = ""
+        if not phase:
+            prefix, _, text = reason.partition(":")
+            work = text.lstrip() or prefix
+            target = work[:1].upper() + work[1:]
+            identity["target_work"] = target
+        waits = _waits_by_id(_run_events(state))
+        same_declaration = all(marker.get(key) == value for key, value in identity.items())
+        declaration = pass_recorder.string(marker.get("declaration_id")) if same_declaration else ""
+        matching = _turn_waits_for_marker(marker, waits)
+        previous = next((wait for wait in matching if wait.get("event_type") == "wait_started"), None)
+        if previous is not None:
+            if declaration:
+                _write_run_artifact(marker_path, json.dumps({**marker, "wait_id": previous["wait_id"]}) + "\n")
                 return True
-            _end_wait(state, previous, plan_history.now_epoch(), unclosed=True)
-        args = argparse.Namespace(missing_reason="", kind=kind, reason=reason,
-                                  owner_session=owner_session, unit="", expected_supplier=supplier_fields)
-        wait_id = _record_wait(state, args)
-        _ = marker_path.write_text(json.dumps({"wait_id": wait_id, "owner_session": owner_session}) + "\n",
-                                   encoding="utf-8")
+            if not marker.get("declaration_id") and all(previous.get(key) == value for key, value in identity.items()):
+                return True
+            _end_wait(state, previous, pass_recorder.now_epoch(), unclosed=True)
+        if not declaration or matching:
+            declaration = str(uuid.uuid4())
+        marker = {**identity, "declaration_id": declaration}
+        _write_run_artifact(marker_path, json.dumps(marker) + "\n")
+        args = argparse.Namespace(session_dir=str(session_dir), missing_reason="", kind=kind, reason=reason,
+                                  owner_session=owner_session, unit="", expected_supplier=supplier_fields,
+                                  declaration_id=declaration)
+        if target:
+            args.target = target
+            args.by = _turn_wait_by(kind, supplier)
+            args.reason = "the answer arrives"
+        result = _record_wait(state, args)
+        _write_run_artifact(marker_path, json.dumps({**marker, "wait_id": result.wait_id}) + "\n")
     return True
 
 
@@ -5703,32 +6961,37 @@ def finish_turn_wait(session_dir: Path, owner_session: str, *, source: str, prom
     """Finish only for typed input or a message from the recorded supplier."""
     if os.environ.get(PROBE_ENV) == "1" or not (session_dir / "turn_wait.json").exists():
         return
-    with (session_dir / ".progress_history.lock").open("a+", encoding="utf-8") as lock:
+    with _recorder_lock(session_dir) as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         marker_path = session_dir / "turn_wait.json"
         try:
-            marker = _json_object(marker_path.read_text(encoding="utf-8")) or {}
+            marker = pass_recorder.json_object(_read_run_artifact(marker_path)) or {}
         except FileNotFoundError:
             return
         if marker.get("owner_session") != owner_session:
             return
         state = _read_state(session_dir)
-        wait = _waits_by_id(_run_events(state)).get(_string(marker.get("wait_id")))
-        if wait is None or wait.get("event_type") != "wait_started":
+        waits = [wait for wait in _turn_waits_for_marker(marker, _waits_by_id(_run_events(state)))
+                 if wait.get("event_type") == "wait_started"]
+        if not waits:
             return
-        supplier = _object_dict(wait.get("expected_supplier")) or {}
-        message = (_supplier_message(_string(supplier.get("address")), prompt, owner_session)
+        wait = waits[0]
+        supplier = pass_recorder.object_dict(wait.get("expected_supplier")) or {}
+        message = (_supplier_message(pass_recorder.string(supplier.get("address")), prompt, owner_session)
                    if source == "PEER" and supplier.get("state") == "NamedSupplier"
                    else UnverifiedSupplierMessage(SupplierMessageRejection.INVALID_ORIGIN))
         from_supplier = isinstance(message, VerifiedSupplierMessage)
         user_wait = wait.get("wait_kind") == "WaitingForUser"
         body = message.body if isinstance(message, VerifiedSupplierMessage) else ""
-        body = re.sub(r'^Message from [^\n]+ via postmaster: [^\n]* \[[a-fA-F0-9]{8}\]\r?\n\r?\n', "", body, count=1)
+        body = re.sub(r'^[^\r\n]*: [^\r\n]*\r?\nSender native id: [^\r\n]+\r?\n'
+                      + r'(?:Shown sender: [^\r\n]+\r?\n)?(?:Sent: [0-9]{2}:[0-9]{2} [^\r\n]+\r?\n)?'
+                      + r'Tag: [a-fA-F0-9]{8}\r?\n\r?\n',
+                      "", body, count=1)
         relay = from_supplier and body.lstrip().startswith("From the user (via the showrunner):")
         if not ((user_wait and (source == "TYPED" or relay)) or (not user_wait and from_supplier)):
             return
-        _finish_wait(argparse.Namespace(session_dir=str(session_dir), wait_id=_string(marker.get("wait_id"))))
-        marker_path.unlink()
+        _finish_wait(argparse.Namespace(session_dir=str(session_dir), wait_id=pass_recorder.string(wait.get("wait_id"))))
+        _unlink_run_artifact(marker_path)
 
 
 def write_merge_receipt(*, project: str, phase_id: str, merge_commit: str,
@@ -5743,13 +7006,13 @@ def write_merge_receipt(*, project: str, phase_id: str, merge_commit: str,
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         _ = handle.seek(0)
         for line in handle:
-            receipt = _json_object(line)
+            receipt = pass_recorder.json_object(line)
             if receipt is not None and (receipt.get("project"), receipt.get("target_branch"), receipt.get("merge_commit")) == (project, target_branch, merge_commit):
                 return receipt
-        record: dict[str, object] = {"event_type": "merge_receipt", "schema_version": SCHEMA_VERSION,
+        record: dict[str, object] = {"event_type": "merge_receipt", "schema_version": pass_recorder.SCHEMA_VERSION,
                    "project": project, "issue": issue, "phase_id": phase_id,
                    "merge_commit": merge_commit, "source_checkpoint": source_checkpoint,
-                   "target_branch": target_branch, "merged_at": _iso_time(merged_at),
+                   "target_branch": target_branch, "merged_at": pass_recorder.iso_time(merged_at),
                    "timestamp_epoch": merged_at}
         _ = handle.write(json.dumps(record, sort_keys=True) + "\n")
         handle.flush()
@@ -5760,8 +7023,8 @@ def write_merge_receipt(*, project: str, phase_id: str, merge_commit: str,
 
 def _history_window(args: argparse.Namespace) -> tuple[float, float]:
     bounds: list[float] = []
-    for name, default in (("since", 0.0), ("until", plan_history.now_epoch())):
-        text = _arg_string(args, name)
+    for name, default in (("since", 0.0), ("until", pass_recorder.now_epoch())):
+        text = pass_recorder.arg_string(args, name)
         try:
             parsed = datetime.fromisoformat(text) if text else None
         except ValueError as error:
@@ -5775,8 +7038,8 @@ def _history_window(args: argparse.Namespace) -> tuple[float, float]:
 
 
 def _attribution_candidates(wait: dict[str, object]) -> list[dict[str, object]]:
-    value = (_object_dict(wait.get("wait_attribution")) or {}).get("candidates")
-    return [record for item in cast(list[object], value) if (record := _object_dict(item)) is not None] if isinstance(value, list) else []
+    value = (pass_recorder.object_dict(wait.get("wait_attribution")) or {}).get("candidates")
+    return [record for item in cast(list[object], value) if (record := pass_recorder.object_dict(item)) is not None] if isinstance(value, list) else []
 
 
 def _wait_holder_history(events: list[dict[str, object]]) -> dict[tuple[str, str], list[dict[str, object]]]:
@@ -5789,7 +7052,7 @@ def _wait_holder_history(events: list[dict[str, object]]) -> dict[tuple[str, str
         if terminal and "holder" not in event:
             continue
         raw_value = event.get("holder")
-        fields = _object_dict(raw_value)
+        fields = pass_recorder.object_dict(raw_value)
         if "holder" not in event:
             holder_fields = _holder_fields(HolderNotNamed("recorded before holders"))
         elif fields is None:
@@ -5799,21 +7062,21 @@ def _wait_holder_history(events: list[dict[str, object]]) -> dict[tuple[str, str
                 holder_fields = _holder_fields(_holder_from_fields(fields))
             except ValueError as error:
                 holder_fields = MalformedHolder(raw_value, f"invalid holder record: {error}").to_fields()
-        key = (_string(event.get("run_id")), _string(event.get("wait_id")))
+        key = (pass_recorder.string(event.get("run_id")), pass_recorder.string(event.get("wait_id")))
         history = histories.setdefault(key, [])
         # Terminal rows copy the start holder, not later holder observations.
         # Keep new terminal evidence without repeating a copied observation.
         if terminal and any(observation["holder"] == holder_fields for observation in history):
             continue
-        epoch = _number(event.get("timestamp_epoch"))
-        history.append({"at": _iso_time(epoch), "epoch": epoch, "holder": holder_fields})
+        epoch = pass_recorder.number(event.get("timestamp_epoch"))
+        history.append({"at": pass_recorder.iso_time(epoch), "epoch": epoch, "holder": holder_fields})
     return histories
 
 
 def _counted_uncertain_reasons(waits: Iterable[dict[str, object]]) -> str:
     counts: dict[str, int] = {}
     for wait in waits:
-        reason = _string((_object_dict(wait.get("wait_attribution")) or {}).get("reason"))
+        reason = pass_recorder.string((pass_recorder.object_dict(wait.get("wait_attribution")) or {}).get("reason"))
         counts[reason] = counts.get(reason, 0) + 1
     return "; ".join(f"{reason} ({count} times)" if count > 1 else reason
                      for reason, count in counts.items())
@@ -5821,40 +7084,40 @@ def _counted_uncertain_reasons(waits: Iterable[dict[str, object]]) -> str:
 
 def _read_waits(args: argparse.Namespace) -> None:
     since, until = _history_window(args)
-    session = _arg_string(args, "session_dir")
+    session = pass_recorder.arg_string(args, "session_dir")
     ignored = 0
     if session:
-        events = _run_events(_read_state(_session_dir(args)))
+        events = _run_events(_read_state(pass_recorder.argument_session_dir(args), resolve_staff=False))
         run_ids = {event.get("run_id") for event in events}
         events.extend(wait for wait in _external_wait_events() if wait.get("run_id") in run_ids or any(
             candidate.get("run_id") in run_ids for candidate in
             _attribution_candidates(wait)))
     else:
-        events, ignored = _load_events()
+        events, ignored = load_events()
         events.extend(_external_wait_events())
     without_id = [event for event in events
                   if event.get("event_type") in ("wait_started", "wait_finished", "wait_unclosed", "wait_not_recorded")
-                  and not _string(event.get("wait_id"))]
+                  and not pass_recorder.string(event.get("wait_id"))]
     ignored += len(without_id)
     histories = _wait_holder_history(events)
     records: list[dict[str, object]] = []
     for wait in _waits_by_id(events).values():
-        key = (_string(wait.get("run_id")), _string(wait.get("wait_id")))
-        epoch = _number(wait.get("wait_started_epoch"))
-        holders = histories.get(key, [{"at": _iso_time(epoch), "epoch": epoch,
+        key = (pass_recorder.string(wait.get("run_id")), pass_recorder.string(wait.get("wait_id")))
+        epoch = pass_recorder.number(wait.get("wait_started_epoch"))
+        holders = histories.get(key, [{"at": pass_recorder.iso_time(epoch), "epoch": epoch,
                                       "holder": _holder_fields(HolderNotNamed("recorded before holders"))}])
         records.append({**wait, "holders": holders})
-    selected = [wait for wait in records if since <= _number(wait.get("wait_started_epoch")) < until]
+    selected = [wait for wait in records if since <= pass_recorder.number(wait.get("wait_started_epoch")) < until]
     missing = [wait for wait in selected if wait.get("event_type") == "wait_not_recorded"]
     waits = [wait for wait in selected if wait.get("event_type") != "wait_not_recorded"]
-    uncertain = [wait for wait in selected if (_object_dict(wait.get("wait_attribution")) or {}).get("state")
+    uncertain = [wait for wait in selected if (pass_recorder.object_dict(wait.get("wait_attribution")) or {}).get("state")
                  in ("UnresolvedAttribution", "UnresolvedSupplier")]
-    handoffs = [wait for wait in waits if (_object_dict(wait.get("wait_attribution")) or {}).get("state") == "ProductionHandoff"]
+    handoffs = [wait for wait in waits if (pass_recorder.object_dict(wait.get("wait_attribution")) or {}).get("state") == "ProductionHandoff"]
     phases: list[dict[str, object]] = []
     old_phase_n = 0
     sources: dict[str, PhaseSourceIdentity] = {}
     for event in events:
-        if event.get("event_type") != "phase_started" or not since <= _number(event.get("timestamp_epoch")) < until:
+        if event.get("event_type") != "phase_started" or not since <= pass_recorder.number(event.get("timestamp_epoch")) < until:
             continue
         own = [wait for wait in waits if (wait.get("run_id"), wait.get("phase_instance_id")) ==
                (event.get("run_id"), event.get("phase_instance_id"))]
@@ -5862,7 +7125,7 @@ def _read_waits(args: argparse.Namespace) -> None:
                        (event.get("run_id"), event.get("phase_instance_id"))]
         own_without_id = sum((row.get("run_id"), row.get("phase_instance_id")) ==
                              (event.get("run_id"), event.get("phase_instance_id")) for row in without_id)
-        recorded = (_object_dict(event.get("wait_coverage")) or {}).get("state") == "Recorded"
+        recorded = (pass_recorder.object_dict(event.get("wait_coverage")) or {}).get("state") == "Recorded"
         own_uncertain = [wait for wait in uncertain if any(
             (candidate.get("run_id"), candidate.get("phase_instance_id")) ==
             (event.get("run_id"), event.get("phase_instance_id")) for candidate in _attribution_candidates(wait))]
@@ -5871,10 +7134,10 @@ def _read_waits(args: argparse.Namespace) -> None:
                                     "phase_instance_id": event.get("phase_instance_id"),
                                     "unit": event.get("worktree"),
                                     "state": "Covered" if recorded and not own_missing else "HistoryNotRecorded"}
-        plan = _string(event.get("project_plan_doc")) or _string(event.get("plan_doc"))
+        plan = pass_recorder.string(event.get("project_plan_doc")) or pass_recorder.string(event.get("plan_doc"))
         phase["plan_doc"] = _phase_metadata_fields(_recorded_phase_metadata(plan, "phase has no plan document"))
         if "production" not in event or "repository" not in event:
-            run_id = _string(event.get("run_id"))
+            run_id = pass_recorder.string(event.get("run_id"))
             if run_id not in sources:
                 sources[run_id] = _phase_source_identity(event)
             source = sources[run_id]
@@ -5883,8 +7146,6 @@ def _read_waits(args: argparse.Namespace) -> None:
         for field in ("production", "repository"):
             if field in event:
                 metadata = _recorded_phase_metadata(event[field], f"phase has no {field}")
-                if field == "production" and isinstance(metadata, RecordedPhaseMetadata):
-                    metadata = _phase_production_name(metadata.value, _string(event.get("working_dir")))
                 phase[field] = _phase_metadata_fields(metadata)
         if own_missing:
             phase.update(reason="wait emission has a missing record", wait_missing_n=len(own_missing),
@@ -5909,7 +7170,7 @@ def _read_waits(args: argparse.Namespace) -> None:
             if not own_missing:
                 phase["reason"] = "wait record has no wait id"
         phases.append(phase)
-    print(json.dumps({"since": _iso_time(since), "until": _iso_time(until),
+    print(json.dumps({"since": pass_recorder.iso_time(since), "until": pass_recorder.iso_time(until),
                       "selection": "phase starts and wait starts in [since, until)",
                       "covered_n": sum(phase["state"] == "Covered" for phase in phases),
                       "missing_n": old_phase_n + len(missing),
@@ -5931,7 +7192,7 @@ def _read_receipts(args: argparse.Namespace) -> None:
         with path.open(encoding="utf-8") as handle:
             fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
             for line in handle:
-                receipt = _json_object(line)
+                receipt = pass_recorder.json_object(line)
                 if receipt is None:
                     problems.append("NotRecorded: invalid receipt record")
                 elif receipt.get("event_type") == "merge_receipt":
@@ -5940,267 +7201,517 @@ def _read_receipts(args: argparse.Namespace) -> None:
         pass
     except OSError as error:
         problems.append(f"NotRecorded: {error}")
-    selected = [receipt for receipt in receipts if since <= _number(receipt.get("timestamp_epoch")) < until
-                and all(not _arg_string(args, option) or receipt.get(option) == _arg_string(args, option)
+    selected = [receipt for receipt in receipts if since <= pass_recorder.number(receipt.get("timestamp_epoch")) < until
+                and all(not pass_recorder.arg_string(args, option) or receipt.get(option) == pass_recorder.arg_string(args, option)
                         for option in ("project", "target_branch", "merge_commit"))]
-    expected = _arg_string(args, "merge_commit")
+    expected = pass_recorder.arg_string(args, "merge_commit")
     missing: list[dict[str, str]] = ([{"state": "ReceiptMissing", "merge_commit": expected}]
                                     if expected and not selected else [])
-    print(json.dumps({"since": _iso_time(since), "until": _iso_time(until),
+    print(json.dumps({"since": pass_recorder.iso_time(since), "until": pass_recorder.iso_time(until),
                       "covered_n": len(selected), "missing_n": len(missing),
                       "receipts": selected, "missing": missing, "problems": problems}, sort_keys=True))
 
 
-def _finish_phase(args: argparse.Namespace) -> None:
-    # The run lock is already held. External starts use this same history lock,
-    # through the cleanup scan and publication of phase_finished.
-    with _external_wait_lock():
-        _finish_phase_with_wait_lock(args)
+@dataclass(frozen=True)
+class InterruptedWorkerPasses:
+    """Close these workers after the recorder releases the progress lock."""
+
+    run: Path
+    worker_ids: tuple[staff.StaffId, ...] = ()
 
 
-def _finish_phase_with_wait_lock(args: argparse.Namespace) -> None:
-    """Close one open phase: the one --phase-id names, else the current one.
+def _interrupt_passes(session_dir: Path, state: dict[str, object],
+                     passes: dict[str, dict[str, object]], now: float) -> list[staff.StaffId]:
+    interrupted: list[staff.StaffId] = []
+    for slot, record in sorted(passes.items()):
+        if _close_slot_pass(session_dir, state, slot, "interrupted", now):
+            identity = pass_recorder.string(record.get("worker_id"))
+            if identity:
+                interrupted.append(staff.StaffId(identity))
+    return interrupted
 
-    Only that phase's own passes close with it; another open phase keeps its
-    workers. When the current phase closes, the most recently started older open
-    phase becomes current again.
-    """
-    session_dir = _session_dir(args)
-    state = _read_state(session_dir)
-    phase_id = _optional_arg(args, "phase_id")
-    current = _object_dict(state.get("phase"))
-    current_open = current is not None and _string(current.get("status")) == "active"
-    if phase_id:
-        phase = _open_phase_named(state, phase_id)
-        if phase is None:
-            open_ids = ", ".join(recorder_state.open_phase_ids(state)) or "none"
-            raise SystemExit(f"Phase {phase_id} is not open; open phases: {open_ids}")
-    elif current is not None and current_open:
-        phase = current
-    else:
+
+def _close_interrupted_workers(passes: InterruptedWorkerPasses) -> None:
+    if not passes.worker_ids:
         return
-    is_current = phase is current
-    now = plan_history.now_epoch()
+    from scripts.herdr import herdr_types
+
+    close = cast(Callable[[Path, staff.StaffId], None], import_module("scripts.herdr.turn_end").close_interrupted_worker)
+    for identity in passes.worker_ids:
+        try:
+            with redirect_stderr(io.StringIO()):
+                close(passes.run, identity)
+        except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError,
+                staff.StaffRefused, staff.StaffUnreadable) as error:
+            print(f"anomaly: finish-phase: worker {identity}: {' '.join(str(error).splitlines())}", file=sys.stderr)
+
+
+def _paused_seconds(waits: Iterable[dict[str, object]], instance_id: str,
+                    started_at: float, finished_at: float, now: float) -> float:
+    """The time inside the phase that its user and supplier waits cover, counted once where they overlap.
+
+    An unclosed wait ends when it was marked unclosed; a wait still open ends now.
+    """
+    spans: list[tuple[float, float]] = []
+    for wait in waits:
+        if wait.get("phase_instance_id") != instance_id or wait.get("wait_kind") not in PAUSE_WAIT_KINDS:
+            continue
+        match wait.get("event_type"):
+            case "wait_started":
+                end = now
+            case "wait_finished":
+                end = pass_recorder.number((pass_recorder.object_dict(wait.get("wait_end")) or {}).get("epoch"), pass_recorder.number(wait.get("timestamp_epoch"), now))
+            case "wait_unclosed":
+                end = pass_recorder.number(wait.get("timestamp_epoch"), now)
+            case _:
+                continue
+        begin = max(started_at, pass_recorder.number(wait.get("wait_started_epoch"), end))
+        end = min(finished_at, end)
+        if end > begin:
+            spans.append((begin, end))
+    total, reached = 0.0, started_at
+    for begin, end in sorted(spans):
+        if end > reached:
+            total += end - max(begin, reached)
+            reached = end
+    return total
+
+
+def _finish_phase(args: argparse.Namespace) -> InterruptedWorkerPasses:
+    session_dir = pass_recorder.argument_session_dir(args)
+    state = _read_state(session_dir)
+    # The run lock is held. Keep the wait lock through the scan and finish event.
+    with _external_wait_lock():
+        return _finish_phase_with_wait_lock(args, session_dir, state)
+
+
+def _finish_phase_with_wait_lock(
+    args: argparse.Namespace, session_dir: Path, state: dict[str, object],
+) -> InterruptedWorkerPasses:
+    """Close only the selected phase and its work."""
+    from scripts.direct import phase_reservation
+
+    phase = _selected_phase(state, args)
+    if phase is None:
+        return InterruptedWorkerPasses(session_dir)
+    now = pass_recorder.now_epoch()
     finished_at = _optional_epoch(args, "finished_at", "--finished-at", now)
-    started_at = _number(phase.get("started_at"), finished_at)
+    started_at = pass_recorder.number(phase.get("started_at"), finished_at)
     if finished_at < started_at:
         raise SystemExit(
-            f"--finished-at is before Phase {_string(phase.get('id'))} started "
-            + f"({_iso_time(started_at)})"
+            f"--finished-at is before Phase {pass_recorder.string(phase.get('id'))} started "
+            + f"({pass_recorder.iso_time(started_at)})"
         )
-    instance_id = _string(phase.get("instance_id"))
-    for wait in _waits_by_id(_run_events(state)).values():
+    instance_id = pass_recorder.string(phase.get("instance_id"))
+    run_waits = list(_waits_by_id(_run_events(state)).values())
+    external_waits = [wait for wait in _waits_by_id(_external_wait_events()).values()
+                      if wait.get("run_id") == state.get("run_id")]
+    paused = _paused_seconds(itertools.chain(run_waits, external_waits), instance_id, started_at, finished_at, now)
+    for wait in run_waits:
         if wait.get("phase_instance_id") == instance_id and wait.get("event_type") == "wait_started":
             _end_wait(state, wait, now, unclosed=True)
-    for wait in _waits_by_id(_external_wait_events()).values():
-        if (wait.get("run_id") == state.get("run_id") and wait.get("phase_instance_id") == instance_id
-                and wait.get("event_type") == "wait_started"):
+    for wait in external_waits:
+        if wait.get("phase_instance_id") == instance_id and wait.get("event_type") == "wait_started":
             _end_wait({"history_file": str(_external_wait_file())}, wait, now, unclosed=True)
-    # Every window this phase left open, one per team member: the launchers that
-    # would have closed them are gone. A pass from before passes carried their
-    # phase belongs to the current one.
-    for slot, record in sorted(_open_passes(state).items()):
-        owner = _pass_phase_instance(record)
-        if owner == instance_id or (is_current and not owner):
-            _ = _close_slot_pass(session_dir, state, slot, "interrupted", now)
-    if is_current:
-        _close_active_activity(session_dir, state, "interrupted", "", now)
-        _ = _clear_armed_review(session_dir, state, "phase ended", now)
-    status = _arg_string(args, "status")
-    event = _event(state, "phase_finished", finished_at, phase_record=phase)
+    interrupted = _interrupt_passes(session_dir, state, pass_recorder.phase_passes(state, instance_id), now)
+    _close_active_activity(session_dir, state, phase, "interrupted", "", now)
+    _ = _clear_armed_review(session_dir, state, phase, "phase ended", now)
+    status = pass_recorder.arg_string(args, "status")
+    event = pass_recorder.record_event(state, "phase_finished", finished_at, phase_record=phase)
     event["contract_revision"] = _contract_revision()
     event["status"] = status
     event["phase_elapsed_seconds"] = max(0, int(finished_at - started_at))
-    if finished_at != now:
-        event["recorded_at"] = _iso_time(now)
-        event["backfilled"] = True
+    event["phase_active_seconds"] = max(0, int(finished_at - started_at - paused))
+    _mark_backfilled(event, finished_at, now)
     _append_event(state, event)
     phase["status"] = status
     phase["finished_at"] = finished_at
-    if is_current:
-        _unpark_newest(state)
-    else:
-        state[OPEN_PHASES_KEY] = [
-            record for record in _parked_phases(state) if record is not phase
-        ]
+    state[OPEN_PHASES_KEY] = [record for record in recorder_state.open_phases(state) if record is not phase]
+    state["phase"] = phase
     _write_state(session_dir, state)
     # A completed phase's state that owns no reservation ends with it. Active and a pending
     # release stay: only the checkpoint and its confirmed release clear them.
-    if status == "completed":
-        phase_dir = phase_reservation.phase_directory(session_dir, _string(phase.get("id")))
-        state_kind = _string(phase_reservation.read_state(phase_dir).get("kind"))
+    if status == "completed" and isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun):
+        phase_dir = phase_reservation.phase_directory(session_dir, pass_recorder.string(phase.get("id")))
+        state_kind = pass_recorder.string(phase_reservation.read_state(phase_dir).get("kind"))
         if state_kind in phase_reservation.BOARD_STATES.values():
             _ = phase_reservation.clear(phase_dir)
     _refresh_phase_table(session_dir)
+    return InterruptedWorkerPasses(session_dir, tuple(dict.fromkeys(interrupted)))
+
+
+def _drop_phase(args: argparse.Namespace) -> InterruptedWorkerPasses:
+    """Close an open phase and record why its attempt leaves the board."""
+    reason = pass_recorder.arg_string(args, "reason").strip()
+    if not reason:
+        raise SystemExit("Cannot drop a phase: --reason is empty")
+    session_dir = pass_recorder.argument_session_dir(args)
+    state = _read_state(session_dir)
+    phase_id = pass_recorder.arg_string(args, "phase_id")
+    passes = InterruptedWorkerPasses(session_dir)
+    if pass_recorder.open_phase_named(state, phase_id) is not None:
+        passes = _finish_phase(argparse.Namespace(session_dir=str(session_dir), phase_id=phase_id, status="stopped"))
+        args.interrupted_worker_passes = passes
+        state = _read_state(session_dir)
+    events = _run_events(state)
+    phase = _finished_phase(events, phase_id)
+    if isinstance(phase, _NoFinishedPhase):
+        raise SystemExit(f"Cannot drop Phase {phase_id}: no open or finished instance")
+    if phase.status == "completed":
+        raise SystemExit(f"Cannot drop Phase {phase_id}: the newest instance completed")
+    previous = next((event for event in reversed(events)
+                     if event.get("event_type") == "phase_dropped" and event.get("phase_instance_id") == phase.instance_id),
+                    None)
+    if previous is not None and previous.get("reason") == reason:
+        return passes
+    event = pass_recorder.record_event(state, "phase_dropped", pass_recorder.now_epoch(), phase_record=phase.phase_record())
+    event["reason"] = reason
+    _append_event(state, event)
+    _refresh_phase_table(session_dir)
+    return passes
+
+
+def _run_pointer(session_dir: Path, record: staff.StaffSnapshot) -> staff.StaffRow | unit_runs.RunOwnerUnrecorded:
+    holders = [row for row in record.rows if unit_runs.points_to_run(row, session_dir)]
+    if len(holders) > 1:
+        raise ValueError(f"{session_dir}: more than one member holds the run pointer")
+    return holders[0] if holders else unit_runs.RunOwnerUnrecorded("no matching run pointer")
+
+
+class RunEndSettled(Enum):
+    CLOSED = "the run pointer is clear"
+    OPEN = "the run has no end request"
+
+
+class RetryRunEnd(Enum):
+    RECOVER = "retry a recorded run end"
+
+
+@dataclass(frozen=True)
+class RunEndRequested:
+    outcome: str
+
+
+@dataclass(frozen=True)
+class RunEndStamp:
+    instance: str
+    finished_at: float
+
+
+def _record_run_end(request: RunEndRequested, session_dir: Path) -> InterruptedWorkerPasses:
+    state = _read_state(session_dir)
+    if unit_runs.terminal_run(state):
+        return InterruptedWorkerPasses(session_dir)
+    now = pass_recorder.now_epoch()
+    run_status = request.outcome
+    interrupted: list[staff.StaffId] = []
+    for phase_id in reversed(recorder_state.open_phase_ids(state)):
+        finish_args = argparse.Namespace(session_dir=str(session_dir), phase_id=phase_id, status=run_status)
+        interrupted.extend(_finish_phase(finish_args).worker_ids)
+    state = _read_state(session_dir)
+    as_built = {slot: passed for slot, passed in pass_recorder.open_passes(state).items()
+                if pass_recorder.is_as_built_pass(passed)}
+    interrupted.extend(_interrupt_passes(session_dir, state, as_built, now))
+    phase = _last_finished_phase(state)
+    if phase is not None:
+        _close_active_activity(session_dir, state, phase, "interrupted", "", now)
+    event = pass_recorder.record_event(state, "run_finished", now, phase_record=phase)
+    event["status"] = run_status
+    event["run_elapsed_seconds"] = max(0, int(now - pass_recorder.number(state.get("run_started_at"), now)))
+    event["total_elapsed_seconds"] = max(0, int(now - pass_recorder.number(state.get("project_started_at"), now)))
+    if state.get("history_file"):
+        _append_event(state, event)
+    state["status"] = run_status
+    state["finished_at"] = now
+    state["run_end_instance"] = event["event_id"]
+    _write_state(session_dir, state)
+    _refresh_phase_table(session_dir)
+    return InterruptedWorkerPasses(session_dir, tuple(dict.fromkeys(interrupted)))
+
+
+class DetachedRunEnd(Protocol):
+    def prepared_run_admission(self, run: Path) -> AbstractContextManager[bool]: ...
+    def run_execution_blocker(self, run: Path, *, admission_lock_held: bool = False) -> unit_runs.RunExecutionState: ...
+
+
+def _run_execution_blocker(session_dir: Path, state: dict[str, object], record: staff.StaffSnapshot, owner: staff.StaffRow,
+                           *, admission_lock_held: bool = False,
+                           ) -> unit_runs.RunExecutionState:
+    from scripts.agents import detached_run_process
+
+    workers: set[staff.StaffId] = set()
+    for passed in (*pass_recorder.pass_slots(state).values(), *pass_recorder.retained_passes(state).values()):
+        if identity := pass_recorder.string(passed.get("worker_id")):
+            workers.add(staff.StaffId(identity))
+        pid = int(pass_recorder.number(passed.get("launcher_pid")))
+        command = pass_recorder.string_list(passed.get("launcher_command"))
+        if detached_run_process.runs_command(pid, command):
+            return unit_runs.RunExecutionBlocker(f"launcher {pid} can still be running")
+        if command and command[0] == "bash" and len(command) >= 2 and command[1].endswith("assign.sh"):
+            executable = [str(Path(command[1]).with_suffix(".py")), *command[2:]]
+            if detached_run_process.runs_command(pid, executable):
+                return unit_runs.RunExecutionBlocker(f"launcher {pid} can still be running")
+    detached = cast(DetachedRunEnd, cast(object, import_module("scripts.agents.detached_runs")))
+    result = detached.run_execution_blocker(session_dir, admission_lock_held=admission_lock_held)
+    if isinstance(result, unit_runs.RunExecutionBlocker):
+        return result
+    if workers or (staff.record_path().parent / "locks").is_dir():
+        panes = cast(Callable[[Path, staff.StaffSnapshot, staff.StaffId, frozenset[staff.StaffId]], unit_runs.RunExecutionState],
+                     import_module("scripts.herdr.worker_panes").run_execution_blocker)
+        return panes(session_dir, record, owner.id, frozenset(workers))
+    return unit_runs.NoRunExecutionBlocker.IDLE
+
+
+def _run_end_stamp(state: dict[str, object]) -> RunEndStamp:
+    return RunEndStamp(pass_recorder.string(state.get("run_end_instance")), pass_recorder.number(state.get("finished_at")))
+
+
+def _end_prepared_run(session_dir: Path, owner: staff.StaffRow,
+                      ) -> unit_runs.PreparedRunEnded | unit_runs.RunExecutionBlocker:
+    detached = cast(DetachedRunEnd, cast(object, import_module("scripts.agents.detached_runs")))
+    with detached.prepared_run_admission(session_dir) as admitted:
+        if not admitted:
+            return unit_runs.RunExecutionBlocker("a detached command is starting")
+        record = staff.initial_snapshot()
+        current = _run_pointer(session_dir, record)
+        if not isinstance(current, staff.StaffRow) or current.id != owner.id:
+            return unit_runs.RunExecutionBlocker("the prepared run owner changed")
+        if pass_recorder.state_path(session_dir).exists(follow_symlinks=False):
+            return unit_runs.RunExecutionBlocker("the recorder state appeared during run end")
+        blocker = _run_execution_blocker(session_dir, {}, record, current, admission_lock_held=True)
+        if isinstance(blocker, unit_runs.RunExecutionBlocker):
+            return blocker
+        if pass_recorder.state_path(session_dir).exists(follow_symlinks=False):
+            return unit_runs.RunExecutionBlocker("the recorder state appeared during run end")
+        released = staff.clear_run(current.id, session_dir)
+        if isinstance(released.run, staff.OpenRun):
+            return unit_runs.RunExecutionBlocker("the prepared run pointer changed")
+        return unit_runs.PreparedRunEnded(session_dir.resolve(), current.id)
+
+
+def end_run(session_dir: Path, request: RunEndRequested | RetryRunEnd,
+            ) -> RunEndSettled | unit_runs.PreparedRunEnded | unit_runs.RunExecutionBlocker:
+    """Fence dispatches, check execution outside the run lock, then release."""
+    path = pass_recorder.state_path(session_dir)
+    try:
+        state = recorder_state.read_state(path)
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise
+        state = {}
+        missing_state = True
+    else:
+        missing_state = False
+    if isinstance(request, RetryRunEnd):
+        if not unit_runs.terminal_run(state):
+            return RunEndSettled.OPEN
+        retry = cast(Callable[[Path], object], import_module("scripts.herdr.turn_end").retry_stopped_diagnostics)
+        _ = retry(session_dir)
+    record = staff.initial_snapshot()
+    pointer = _run_pointer(session_dir, record)
+    if (not state or unit_runs.terminal_run(state)) and not isinstance(pointer, staff.StaffRow):
+        return RunEndSettled.CLOSED
+
+    prepared_owner = (pointer if missing_state and isinstance(pointer, staff.StaffRow)
+                      and pointer.kind in ("unit", "showrunner") else _NO_PREPARED_OWNER)
+    passes = InterruptedWorkerPasses(session_dir)
+    with _recorder_lock(session_dir, prepared_owner=prepared_owner) as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        if isinstance(prepared_owner, staff.StaffRow):
+            return _end_prepared_run(session_dir, prepared_owner)
+        state = _read_state(session_dir, resolve_staff=False)
+        if not unit_runs.terminal_run(state):
+            if isinstance(request, RetryRunEnd):
+                return RunEndSettled.OPEN
+            passes = _record_run_end(request, session_dir)
+            state = _read_state(session_dir, resolve_staff=False)
+        record = staff.initial_snapshot()
+        owner = _run_pointer(session_dir, record)
+        ending = _run_end_stamp(state)
+    stopped_workers = (staff.StaffId(identity) for passed in (*pass_recorder.pass_slots(state).values(), *pass_recorder.retained_passes(state).values())
+                       if (identity := pass_recorder.string(passed.get("worker_id"))) and passed.get("status") == "interrupted")
+    cleanup = InterruptedWorkerPasses(session_dir, tuple(dict.fromkeys((*passes.worker_ids, *stopped_workers))))
+    _close_interrupted_workers(cleanup)
+    if not isinstance(owner, staff.StaffRow):
+        return RunEndSettled.CLOSED
+    blocker = _run_execution_blocker(session_dir, state, record, owner)
+    if isinstance(blocker, unit_runs.RunExecutionBlocker):
+        return blocker
+    with _recorder_lock(session_dir) as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        state = _read_state(session_dir, resolve_staff=False)
+        current = _run_pointer(session_dir, staff.initial_snapshot())
+        if not unit_runs.terminal_run(state) or ending != _run_end_stamp(state):
+            return unit_runs.RunExecutionBlocker("the run changed during the execution check")
+        if isinstance(current, staff.StaffRow):
+            if current.id != owner.id:
+                return unit_runs.RunExecutionBlocker("the run pointer changed during the execution check")
+            _ = staff.clear_run(owner.id, session_dir)
+    return RunEndSettled.CLOSED
 
 
 def _finish_run(args: argparse.Namespace) -> None:
-    session_dir = _session_dir(args)
-    state = _read_state(session_dir)
-    now = plan_history.now_epoch()
-    run_status = _arg_string(args, "status")
-    # Every open phase, newest first: closing the current one makes the next
-    # older one current.
-    while recorder_state.open_phase_ids(state):
-        finish_args = argparse.Namespace(session_dir=str(session_dir), status=run_status)
-        _finish_phase(finish_args)
-        state = _read_state(session_dir)
-    if _string(state.get("status")) != "active":
-        return
-    _close_active_activity(session_dir, state, "interrupted", "", now)
-    state = _read_state(session_dir)
-    event = _event(state, "run_finished", now)
-    event["status"] = run_status
-    event["run_elapsed_seconds"] = max(
-        0,
-        int(now - _number(state.get("run_started_at"), now)),
-    )
-    event["total_elapsed_seconds"] = max(
-        0,
-        int(now - _number(state.get("project_started_at"), now)),
-    )
-    _append_event(state, event)
-    state["status"] = run_status
-    state["finished_at"] = now
-    _write_state(session_dir, state)
-    _refresh_phase_table(session_dir)
+    session_dir = pass_recorder.argument_session_dir(args)
+    result = end_run(session_dir, RunEndRequested(pass_recorder.arg_string(args, "status")))
+    if isinstance(result, unit_runs.RunExecutionBlocker):
+        raise SystemExit(f"{session_dir}: run end remains pending. {result.reason}.")
+
+
+def _open_run_record() -> staff.StaffSnapshot:
+    """Read the retained record; a Mac tick then sends no staff read to natedev. end_run reads the authority."""
+    try:
+        return staff.local_snapshot()
+    except staff.StaffAbsent:
+        return staff.initial_snapshot()
+
+
+def _recover_run_ends(args: argparse.Namespace) -> None:
+    root = pass_recorder.arg_string(args, "root")
+    runs = (unit_runs.run_folders(root) if root else list(dict.fromkeys(
+        row.run.path for row in _open_run_record().rows if isinstance(row.run, staff.OpenRun))))
+    for run in runs:
+        try:
+            _ = end_run(run, RetryRunEnd.RECOVER)
+        except (OSError, ValueError, recorder_state.OldRecorderState, staff.StaffRefused, staff.StaffNotFound) as error:
+            print(f"{run}: run end recovery failed. {error}", file=sys.stderr)
 
 
 def _finding_lenses(event: dict[str, object]) -> set[str]:
-    """The lenses a `finding_opened` event names, with `both` read as its pair."""
-    lens = _string(event.get("lens"))
+    """Read a finding's lenses, with `both` read as its pair."""
+    lens = pass_recorder.string(event.get("lens"))
     if lens == LEGACY_BOTH_LENS:
         return set(LEGACY_BOTH_LENSES)
     return {part.strip() for part in lens.split(",") if part.strip()}
 
 
-@dataclass(frozen=True)
-class NoRecordedCodeReview:
-    """No finished code review records this phase's raised count."""
+SEPARATE_TRIAL_LENSES = ("ux",)
 
 
-@dataclass(frozen=True)
-class RecordedCodeFindings:
-    count: int
-
-
-CodeReviewEvidence = NoRecordedCodeReview | RecordedCodeFindings
-
-
-def _raised_code_findings(session_dir: Path, instance_id: str) -> CodeReviewEvidence:
-    """The code findings the phase's reviewers raised, from review.sh's turn records.
-
-    Sums `raised` over the phase's finished (`reviewed`) code-review turns, as
-    historical and current review records do. No record differs from a
-    recorded review that raised zero findings.
-    """
-    evidence: CodeReviewEvidence = NoRecordedCodeReview()
+def write_review_turn(session_dir: Path, metadata: Mapping[str, object], *,
+                      reviewer: str, thread_id: str, lens: str, pass_number: int,
+                      started_at: int, status: str, raised: int, details: Mapping[str, object]) -> None:
+    """Store one review result without replacing another result from the same second."""
+    record: dict[str, object] = {
+        "arm": "own", "unit": metadata.get("unit", ""), "phase": metadata.get("phase", ""),
+        "phase_instance_id": metadata.get("phase_instance_id", ""),
+        "history_file": metadata.get("history_file", ""),
+        "reviewer": reviewer, "thread_id": thread_id, "lens": lens,
+        "kind": "ux" if lens == "ux" else "broad" if pass_number == 1 and lens else "closure",
+        "pass": pass_number, "started_at": started_at, "finished_at": time.time(),
+        "status": status, "raised": raised, **details,
+    }
     root = plan_history.history_root() / "review_turns" / session_dir.name
-    for path in sorted(root.glob("*.json")):
+    root.mkdir(parents=True, exist_ok=True)
+    for sequence in itertools.count():
         try:
-            record = _object_dict(cast(object, json.loads(path.read_text(encoding="utf-8"))))
-        except (OSError, ValueError):
+            output = (root / f"{started_at}-{os.getpid()}-{sequence}.json").open("x", encoding="utf-8")
+        except FileExistsError:
             continue
-        if (
-            record is None
-            or _string(record.get("phase_instance_id")) != instance_id
-            or _string(record.get("status")) != "reviewed"
-            or _string(record.get("kind")) == "ux"
-        ):
-            continue
-        count = evidence.count if isinstance(evidence, RecordedCodeFindings) else 0
-        evidence = RecordedCodeFindings(count + _integer(record.get("raised")))
-    return evidence
+        with output:
+            json.dump(record, output, ensure_ascii=False)
+            _ = output.write("\n")
+        return
 
 
 def _review_trial(args: argparse.Namespace) -> None:
-    """Print one line: the phase's UX and code findings, and review time.
+    """Print the phase's findings and review minutes for the checkpoint notice.
 
-    It feeds the unit's checkpoint notice line, which the showrunner records with
-    review_regime.py. The phase is the one --phase-id names -- an open one, else
-    the latest this run started under that id -- or, without it, the one in
-    state, active or just closed by finish-phase. Only events stamped with its
-    instance count. The code number is what the reviewers raised, from the
-    phase's review turn records; a phase with none counts the code findings
-    the unit director opened. Review-worker
-    minutes are every worker's finished review passes, whatever their status, plus
-    the UX review activities. The screenshot check's own cost follows: its `UX
-    review` activities alone, then every fix pass of a round whose dispatched
-    batch covered a `ux` finding. All round to the nearest whole minute.
+    A named phase selects its open instance or its latest completed instance.
+    An unnamed command selects the only open phase or the last closed phase.
+    Only the selected instance contributes to the line.
+    Its ledger supplies the findings and dispatched rounds, including routed and closed findings.
+    Review-worker minutes count finished review passes, `UX review` activities and
+    `Subagent review` activities.
+    UX check minutes count `UX review` activities.
+    UX repair minutes count fix passes whose dispatched batch includes a UX finding.
+    Each time rounds to the nearest whole minute.
     """
-    session_dir = _session_dir(args)
+    from scripts.direct import findings
+
+    session_dir = pass_recorder.argument_session_dir(args)
     state = _read_state(session_dir)
-    phase_id = _optional_arg(args, "phase_id")
+    phase_id = pass_recorder.optional_arg(args, "phase_id")
     if phase_id:
-        phase = _open_phase_named(state, phase_id)
+        phase = pass_recorder.open_phase_named(state, phase_id)
         if phase is None:
             phase = next(
                 (
-                    {"instance_id": _string(event.get("phase_instance_id"))}
+                    {"instance_id": pass_recorder.string(event.get("phase_instance_id"))}
                     for event in reversed(_run_events(state))
-                    if _string(event.get("event_type")) == "phase_started"
-                    and _string(event.get("phase_id")) == phase_id
+                    if pass_recorder.string(event.get("event_type")) == "phase_started"
+                    and pass_recorder.string(event.get("phase_id")) == phase_id
                 ),
                 None,
             )
         if phase is None:
             raise SystemExit(f"This run never started Phase {phase_id}")
     else:
-        phase = _object_dict(state.get("phase"))
-    instance_id = _string(phase.get("instance_id")) if phase is not None else ""
+        phase = _selected_phase(state, args, closed=True)
+    if phase is not None and not phase_id:
+        phase_id = pass_recorder.string(phase.get("id"))
+    instance_id = pass_recorder.string(phase.get("instance_id")) if phase is not None else ""
     if not instance_id:
         raise SystemExit(
-            f"No phase recorded in {_state_path(session_dir)}: review-trial reports "
+            f"No phase recorded in {pass_recorder.state_path(session_dir)}: review-trial reports "
             + "the phase start-phase opened, and this run has not opened one"
         )
-    ux_findings = 0
-    code_findings = 0
+    ledger = findings.read_phase_ledger(session_dir, instance_id, phase_id, pass_recorder.now_epoch())
+    ux_finding_ids: set[str] = set()
+    code_finding_ids: set[str] = set()
+    for finding_id, value in (pass_recorder.object_dict(ledger.get("findings")) or {}).items():
+        entry = pass_recorder.object_dict(value)
+        if entry is None:
+            continue
+        lenses = _finding_lenses(entry)
+        if "ux" in lenses:
+            ux_finding_ids.add(finding_id)
+        if not lenses or lenses.difference(SEPARATE_TRIAL_LENSES):
+            code_finding_ids.add(finding_id)
     review_seconds = 0
     ux_check_seconds = 0
-    ux_finding_ids: set[str] = set()
-    dispatched: list[dict[str, object]] = []
     fix_passes: list[dict[str, object]] = []
-    for event in _run_events(state):
-        if _string(event.get("phase_instance_id")) != instance_id:
+    events = _run_events(state)
+    finished_passes = {pass_recorder.string(event.get("pass_instance_id")): event for event in events
+                       if event.get("event_type") == "pass_finished"}
+    for event in events:
+        if pass_recorder.string(event.get("phase_instance_id")) != instance_id:
             continue
-        event_type = _string(event.get("event_type"))
-        if event_type == "finding_opened":
-            lenses = _finding_lenses(event)
-            if "ux" in lenses:
-                ux_findings += 1
-                ux_finding_ids.add(_string(event.get("finding_id")))
-            if not lenses or lenses - {"ux"}:
-                code_findings += 1
-        elif event_type == "finding_batch_dispatched":
-            dispatched.append(event)
-        elif event_type == "pass_finished" and _string(event.get("pass_kind")) == "review":
-            review_seconds += _integer(event.get("pass_elapsed_seconds"))
-        elif event_type == "pass_finished" and _string(event.get("pass_kind")) == "fix":
+        event_type = pass_recorder.string(event.get("event_type"))
+        if event_type == "pass_finished" and event is not finished_passes[pass_recorder.string(event.get("pass_instance_id"))]:
+            continue
+        if event_type == "pass_finished" and pass_recorder.string(event.get("pass_kind")) == "review":
+            review_seconds += pass_recorder.integer(event.get("pass_elapsed_seconds"))
+        elif event_type == "pass_finished" and pass_recorder.string(event.get("pass_kind")) == "fix":
             fix_passes.append(event)
         elif (
             event_type == "activity_finished"
-            and _string(event.get("activity_label")) == UX_REVIEW_ACTIVITY_LABEL
+            and pass_recorder.string(event.get("activity_label")) == UX_REVIEW_ACTIVITY_LABEL
         ):
-            elapsed = _integer(event.get("activity_elapsed_seconds"))
+            elapsed = pass_recorder.integer(event.get("activity_elapsed_seconds"))
             review_seconds += elapsed
             ux_check_seconds += elapsed
+        elif (
+            event_type == "activity_finished"
+            and pass_recorder.string(event.get("activity_label")) == SUBAGENT_REVIEW_ACTIVITY_LABEL
+        ):
+            review_seconds += pass_recorder.integer(event.get("activity_elapsed_seconds"))
     # A fix pass carries the round the ledger dispatched (`fix_pass`), and the
     # dispatch names the findings that round covers.
+    rounds = ledger.get("rounds")
+    dispatched = cast(list[object], rounds) if isinstance(rounds, list) else []
     ux_rounds = {
-        _integer(event.get("round"))
-        for event in dispatched
-        if ux_finding_ids.intersection(_string_list(event.get("covered")))
+        pass_recorder.integer(event.get("round"))
+        for value in dispatched
+        if (event := pass_recorder.object_dict(value)) is not None
+        and ux_finding_ids.intersection(pass_recorder.string_list(event.get("covered")))
     }
     ux_repair_seconds = sum(
-        _integer(event.get("pass_elapsed_seconds"))
+        pass_recorder.integer(event.get("pass_elapsed_seconds"))
         for event in fix_passes
-        if _integer(event.get("fix_pass")) in ux_rounds
+        if pass_recorder.integer(event.get("fix_pass")) in ux_rounds
     )
-    raised = _raised_code_findings(session_dir, instance_id)
-    if isinstance(raised, RecordedCodeFindings):
-        code_findings = raised.count
     print(
-        f"review trial: ux {ux_findings} findings, code {code_findings} findings, "
+        f"review trial: ux {len(ux_finding_ids)} findings, code {len(code_finding_ids)} findings, "
         + f"review-worker minutes {(review_seconds + 30) // 60}, "
         + f"ux check minutes {(ux_check_seconds + 30) // 60}, "
         + f"ux repair minutes {(ux_repair_seconds + 30) // 60}"
@@ -6208,9 +7719,9 @@ def _review_trial(args: argparse.Namespace) -> None:
 
 
 def _aggregate(args: argparse.Namespace) -> None:
-    events, ignored = _load_events()
+    events, ignored = load_events()
     samples = _calibration_samples(events)
-    requested_percent = _arg_integer(args, "percent", -1)
+    requested_percent = pass_recorder.arg_integer(args, "percent", -1)
     grouped: dict[tuple[int, str], list[CalibrationSample]] = defaultdict(list)
     for sample in samples:
         if requested_percent >= 0 and sample["raw_percent"] != requested_percent:
@@ -6226,8 +7737,8 @@ def _aggregate(args: argparse.Namespace) -> None:
             }
         )
     output = {
-        "schema_version": SCHEMA_VERSION,
-        "generated_at": _iso_time(plan_history.now_epoch()),
+        "schema_version": pass_recorder.SCHEMA_VERSION,
+        "generated_at": pass_recorder.iso_time(pass_recorder.now_epoch()),
         "history_root": str(plan_history.history_root()),
         "completed_raw_estimate_samples": len(samples),
         "ignored_history_rows": ignored,
@@ -6236,13 +7747,8 @@ def _aggregate(args: argparse.Namespace) -> None:
     print(json.dumps(output, indent=2, sort_keys=True))
 
 
-def _add_identity_options(parser: argparse.ArgumentParser) -> None:
-    _ = parser.add_argument("--main-family", default="")
-    _ = parser.add_argument("--main-model", default="")
-    _ = parser.add_argument("--main-effort", default="unset")
-    _ = parser.add_argument("--main-session-id", default="")
-
-
+# main is the one caller and only reads the parser: an in-process test builds it one time, not at each call.
+@cache
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Record and aggregate durable unit progress events."
@@ -6259,13 +7765,15 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = start_run.add_argument("--session-dir", required=True)
     _ = start_run.add_argument("--working-dir", required=True)
     _ = start_run.add_argument("--plan-doc", default="")
-    _add_identity_options(start_run)
+    _ = start_run.add_argument("--private-helper", default="")
+    pass_recorder.add_identity_options(start_run)
     start_run.set_defaults(handler=_start_run)
 
     start_phase = subparsers.add_parser("start-phase")
     _ = start_phase.add_argument("--session-dir", required=True)
-    _ = start_phase.add_argument("--phase-id", required=True)
+    _ = start_phase.add_argument("--phase-id", "--phase", required=True)
     _ = start_phase.add_argument("--phase-title", required=True)
+    _ = start_phase.add_argument("--require-open-run", action="store_true")
     _ = start_phase.add_argument("--work-order-file", default="")
     _ = start_phase.add_argument("--started-at", default="")
     start_phase.set_defaults(handler=_start_phase)
@@ -6274,11 +7782,14 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = start_wait.add_argument("--session-dir", required=True)
     _ = start_wait.add_argument("--kind", choices=WAIT_KINDS, required=True)
     wait_phase = start_wait.add_mutually_exclusive_group()
-    _ = wait_phase.add_argument("--phase-id", default=argparse.SUPPRESS)
+    _ = wait_phase.add_argument("--phase-id", "--phase", default=argparse.SUPPRESS)
+    _ = wait_phase.add_argument("--verify-phase-id", default=argparse.SUPPRESS)
     _ = wait_phase.add_argument("--slot", default=argparse.SUPPRESS)
     _ = wait_phase.add_argument("--worker-thread-id", default=argparse.SUPPRESS)
     _ = wait_phase.add_argument("--director", action="store_true")
     _ = wait_phase.add_argument("--phase-instance-id", default=argparse.SUPPRESS)
+    _ = wait_phase.add_argument("--target", default=argparse.SUPPRESS)
+    _ = start_wait.add_argument("--by", default="")
     _ = start_wait.add_argument("--missing-reason", default="")
     _ = start_wait.add_argument("--reason", default="")
     _ = start_wait.add_argument("--owner-session", default="")
@@ -6300,9 +7811,16 @@ def _build_parser() -> argparse.ArgumentParser:
 
     checkpoint = subparsers.add_parser("checkpoint")
     _ = checkpoint.add_argument("--session-dir", required=True)
-    _ = checkpoint.add_argument("--phase", required=True)
+    _ = checkpoint.add_argument("--phase", "--phase-id", dest="phase_id", default="")
     _ = checkpoint.add_argument("--commit", required=True)
+    _ = checkpoint.add_argument("--closed", action="store_true", help="record a checkpoint for a finished phase")
     checkpoint.set_defaults(handler=_checkpoint)
+
+    void_checkpoint = subparsers.add_parser("void-checkpoint")
+    _ = void_checkpoint.add_argument("--session-dir", required=True)
+    _ = void_checkpoint.add_argument("--event-id", required=True)
+    _ = void_checkpoint.add_argument("--reason", required=True)
+    void_checkpoint.set_defaults(handler=_void_checkpoint)
 
     for verb in ("start-checkpoint-wait", "start-handoff-wait"):
         external_wait = subparsers.add_parser(verb)
@@ -6337,12 +7855,15 @@ def _build_parser() -> argparse.ArgumentParser:
 
     start_activity = subparsers.add_parser("start-activity")
     _ = start_activity.add_argument("--session-dir", required=True)
+    _ = start_activity.add_argument("--phase-id", "--phase", default="")
     _ = start_activity.add_argument("--label", required=True)
     _ = start_activity.add_argument("--activity", required=True)
+    _ = start_activity.add_argument("--started-at", default="")
     start_activity.set_defaults(handler=_start_activity)
 
     finish_activity = subparsers.add_parser("finish-activity")
     _ = finish_activity.add_argument("--session-dir", required=True)
+    _ = finish_activity.add_argument("--phase-id", "--phase", default="")
     _ = finish_activity.add_argument(
         "--status",
         choices=("completed", "error", "canceled", "interrupted"),
@@ -6353,54 +7874,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default="",
         help="short outcome for the stage table, such as pass, clean, or no change",
     )
+    _ = finish_activity.add_argument("--finished-at", default="")
     finish_activity.set_defaults(handler=_finish_activity)
-
-    check_launch = subparsers.add_parser("check-launch")
-    _ = check_launch.add_argument("--session-dir", required=True)
-    _ = check_launch.add_argument("--pass-kind", choices=("impl", "test", "fix", "review"), required=True)
-    _ = check_launch.add_argument("--phase-id", default="")
-    _ = check_launch.add_argument("--prompt-file", default="")
-    _ = check_launch.add_argument("--fix-cause", default="")
-    _ = check_launch.add_argument("--lens", default="")
-    check_launch.set_defaults(handler=_check_launch)
-
-    start_pass = subparsers.add_parser("start-pass")
-    _ = start_pass.add_argument("--session-dir", required=True)
-    _ = start_pass.add_argument("--pass-kind", choices=("impl", "test", "fix", "review"), required=True)
-    _ = start_pass.add_argument("--fix-pass", type=int, default=0)
-    _ = start_pass.add_argument("--activity", required=True)
-    _ = start_pass.add_argument("--called-task", required=True)
-    _ = start_pass.add_argument("--worker-name", default="", help="the worker this pass was launched to")
-    _ = start_pass.add_argument("--called-family", required=True)
-    _ = start_pass.add_argument("--called-model", required=True)
-    _ = start_pass.add_argument("--called-effort", default="unset")
-    _ = start_pass.add_argument("--phase-id", default="", help="the open phase this pass belongs to; required for recorded runs")
-    _ = start_pass.add_argument("--prompt-file", default="")
-    _ = start_pass.add_argument("--fix-cause", default="")
-    start_pass.set_defaults(handler=_start_pass)
-
-    finish_pass = subparsers.add_parser("finish-pass")
-    _ = finish_pass.add_argument("--session-dir", required=True)
-    _ = finish_pass.add_argument(
-        "--status",
-        choices=("completed", "error", "canceled", "interrupted"),
-        required=True,
-    )
-    _ = finish_pass.add_argument(
-        "--orphaned-launcher",
-        action="store_true",
-        help="close this slot's open pass when the unit director killed its "
-        + "launcher (--status canceled only)",
-    )
-    # Accepted and ignored: implement.sh and review.sh launchers started before
-    # 2026-10-15 18:00 EDT still pass it, since bash keeps the script it began
-    # with. Remove after 2026-10-22.
-    _ = finish_pass.add_argument(
-        "--agent-awake-seconds",
-        default=argparse.SUPPRESS,
-        help=argparse.SUPPRESS,
-    )
-    finish_pass.set_defaults(handler=_finish_pass)
 
     arm_review = subparsers.add_parser(
         "arm-review",
@@ -6411,7 +7886,8 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = arm_review.add_argument("--activity", required=True)
     _ = arm_review.add_argument("--called-task", default="direct.review")
     _ = arm_review.add_argument("--lens", default="")
-    _ = arm_review.add_argument("--phase-id", default="", help="the open phase the review belongs to, as review.sh --phase names it")
+    _ = arm_review.add_argument("--worker", default="", help="the named assign.sh reviewer; omit for review.sh")
+    _ = arm_review.add_argument("--phase-id", "--phase", default="", help="the open phase the review belongs to, as review.sh --phase names it")
     arm_review.set_defaults(handler=_arm_review)
 
     disarm_review = subparsers.add_parser(
@@ -6419,17 +7895,22 @@ def _build_parser() -> argparse.ArgumentParser:
         help="drop the early reviewer's row when its launch is canceled or discarded",
     )
     _ = disarm_review.add_argument("--session-dir", required=True)
+    _ = disarm_review.add_argument("--phase-id", "--phase", default="")
     _ = disarm_review.add_argument("--reason", default="cleared")
     disarm_review.set_defaults(handler=_disarm_review)
 
     calibrate = subparsers.add_parser("calibrate")
     _ = calibrate.add_argument("--session-dir", required=True)
+    _ = calibrate.add_argument("--phase-id", "--phase", default="")
     _ = calibrate.add_argument("--candidate-percent", type=int, required=True)
     _ = calibrate.add_argument("--cap-stage", choices=tuple(PROGRESS_CAPS), default="")
     calibrate.set_defaults(handler=_calibrate)
 
     progress = subparsers.add_parser("progress")
     _ = progress.add_argument("--session-dir", required=True)
+    report_phase = progress.add_mutually_exclusive_group()
+    _ = report_phase.add_argument("--phase-id", "--phase", default="")
+    _ = report_phase.add_argument("--all", dest="all_phases", action="store_true", help="show every open phase")
     _ = progress.add_argument("--tables", action="store_true", help="include the round table")
     _ = progress.add_argument("--raw-percent", type=int, default=-1)
     _ = progress.add_argument("--percent", type=int, default=-1)
@@ -6437,7 +7918,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = progress.add_argument("--project-percent", type=int, default=-1)
     _ = progress.add_argument("--phase-raw-percent", type=int, default=-1)
     _ = progress.add_argument("--phase-percent", type=int, default=-1)
-    _ = progress.add_argument("--activity", required=True)
+    _ = progress.add_argument("--activity", default="")
     _ = progress.add_argument("--cap-stage", choices=tuple(PROGRESS_CAPS), default="")
     _ = progress.add_argument("--override-reason", default="")
     _ = progress.add_argument("--project-override-reason", default="")
@@ -6446,7 +7927,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     eta = subparsers.add_parser("eta")
     _ = eta.add_argument("--session-dir", required=True)
-    _ = eta.add_argument("--phase-id", default="")
+    _ = eta.add_argument("--phase-id", "--phase", default="")
     _ = eta.add_argument("--time", required=True)
     _ = eta.add_argument("--earliest", default="")
     _ = eta.add_argument("--latest", default="")
@@ -6474,9 +7955,15 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("completed", "stopped", "error"),
         required=True,
     )
-    _ = finish_phase.add_argument("--phase-id", default="")
+    _ = finish_phase.add_argument("--phase-id", "--phase", default="")
     _ = finish_phase.add_argument("--finished-at", default="")
     finish_phase.set_defaults(handler=_finish_phase)
+
+    drop_phase = subparsers.add_parser("drop-phase")
+    _ = drop_phase.add_argument("--session-dir", required=True)
+    _ = drop_phase.add_argument("--phase-id", "--phase", required=True)
+    _ = drop_phase.add_argument("--reason", required=True)
+    drop_phase.set_defaults(handler=_drop_phase)
 
     finish_run = subparsers.add_parser("finish-run")
     _ = finish_run.add_argument("--session-dir", required=True)
@@ -6487,13 +7974,17 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     finish_run.set_defaults(handler=_finish_run)
 
+    recover_run_ends = subparsers.add_parser("recover-run-ends")
+    _ = recover_run_ends.add_argument("--root", default="")
+    recover_run_ends.set_defaults(handler=_recover_run_ends)
+
     review_trial = subparsers.add_parser(
         "review-trial",
         help="one line for the checkpoint notice: the phase's ux and craft finding "
         + "counts and its review-worker minutes",
     )
     _ = review_trial.add_argument("--session-dir", required=True)
-    _ = review_trial.add_argument("--phase-id", default="")
+    _ = review_trial.add_argument("--phase-id", "--phase", default="")
     review_trial.set_defaults(handler=_review_trial)
 
     aggregate = subparsers.add_parser("aggregate")
@@ -6502,28 +7993,45 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> None:
-    args = _build_parser().parse_args()
+def _run_recorder_command(args: argparse.Namespace) -> None:
     handler_value: object = getattr(args, "handler")  # pyright: ignore[reportAny]
     if not callable(handler_value):
         raise SystemExit("No command handler selected")
-    handler = cast(Callable[[argparse.Namespace], None], handler_value)
-    if _arg_string(args, "command") in ("waits", "receipts"):
-        handler(args)
+    handler = cast(Callable[[argparse.Namespace], object], handler_value)
+    if pass_recorder.arg_string(args, "command") in ("waits", "receipts", "finish-run"):
+        _ = handler(args)
         return
     session_value: object = getattr(args, "session_dir", "")
-    session_text = _string(session_value)
+    session_text = pass_recorder.string(session_value)
     if not session_text:
-        handler(args)
+        _ = handler(args)
         return
-    session_dir = Path(session_text).expanduser().resolve()
-    session_dir.mkdir(parents=True, exist_ok=True)
-    with (session_dir / ".progress_history.lock").open("a+", encoding="utf-8") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        try:
-            handler(args)
-        finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    session_dir = Path(session_text).expanduser().absolute()
+    result: object = None
+    director = (pass_recorder.arg_string(args, "main_session_id") or staff.runtime_id()
+                if pass_recorder.arg_string(args, "command") == "start-run" else "")
+    try:
+        with _recorder_lock(session_dir, create_run=True, director=director) as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                result = handler(args)
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    finally:
+        passes: object = getattr(args, "interrupted_worker_passes", result)
+        if isinstance(passes, InterruptedWorkerPasses):
+            _close_interrupted_workers(passes)
+
+
+def main() -> None:
+    try:
+        # Keep older launchers through 2026-11-23.
+        if sys.argv[1:2] and sys.argv[1] in ("check-launch", "start-pass", "finish-pass"):
+            pass_recorder.main()
+            return
+        _run_recorder_command(_build_parser().parse_args())
+    except recorder_state.OldRecorderState as error:
+        raise SystemExit(str(error)) from error
 
 
 if __name__ == "__main__":

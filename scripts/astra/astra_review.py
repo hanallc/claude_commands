@@ -1,40 +1,48 @@
 #!/usr/bin/env python3
-"""astra_review.py — Ask gpt-6-astra for a review of one document and print the review.
+"""Ask gpt-6-astra to review one document.
 
 Usage: astra_review.py [--run-directory <dir> --phase <id>] <document> [focus...]
 
-The review is one `codex exec` turn on the current workers account, read-only, at reasoning xhigh.
-The reviewer's last message is saved in the run folder under /tmp/claude/astra/ and printed when it
-finishes. A run that fails prints Codex's error and the account, and exits 1. A missing document
-exits 2.
+The review uses the workers account with read-only access and xhigh reasoning.
+A managed review publishes its worker before it submits the prompt.
+The hook saves a managed reply under /tmp/claude/astra/.
+Use --read <reply> --run-directory <run> after the hook reports completion.
+A failed review exits 1. A missing document or refused admission exits 2.
 """
 
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import os
-import re
-import shlex
 import subprocess
 import sys
 import time
+from tempfile import mkdtemp
+from collections.abc import Mapping
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
+from typing import cast
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from scripts.astra import astra_roles  # noqa: E402
 from scripts.astra import astra_work, design_roles  # noqa: E402
+from scripts.herdr import herdr, herdr_types, pane_launch
+from scripts.lib import file_lock, unit_runs
+from scripts.production import staff, worker
+from scripts.direct import progress_history, recorder_state
+from scripts.lib.atomic_file import write_text_atomic
 
 MODEL = "gpt-6-astra"
 REASONING = "xhigh"
-# The reviewer's thread compacts above this many tokens.
-COMPACT_ABOVE_TOKENS = 200_000
+INDEPENDENT_STAFF_OPEN = nullcontext()
 # Lines of Codex's own output a failure prints.
 ERROR_TAIL_LINES = 40
 SCRIPTS = Path(__file__).resolve().parents[1]
-# Tests point these at a stub and a temporary folder.
+# Tests use a stub accounts command.
 ACCOUNTS_COMMAND = os.environ.get("ASTRA_REVIEW_ACCOUNTS") or ""
-RUNS_ROOT = Path(os.environ.get("ASTRA_REVIEW_DIR") or "/tmp/claude/astra")
-THREAD_HEADER_TIMEOUT = 30.0
 
 
 def accounts_command() -> list[str]:
@@ -73,23 +81,9 @@ def workers_label() -> str | subprocess.CompletedProcess[str]:
     return label if found.returncode == 0 and label else found
 
 
-def codex_arguments(label: str, review: Path, working_dir: Path) -> list[str]:
-    return [*accounts_command(), "exec", label, "exec",
-            "-m", MODEL,
-            "-c", f'model_reasoning_effort="{REASONING}"',
-            "-c", f"model_auto_compact_token_limit={COMPACT_ABOVE_TOKENS}",
-            "-c", 'approval_policy="never"',
-            "--sandbox", "read-only",
-            "--skip-git-repo-check",
-            "--color", "never",
-            "-C", str(working_dir),
-            "-o", str(review),
-            "-"]
-
-
 def run_folder() -> Path:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    folder = RUNS_ROOT / f"{stamp}-{os.getpid()}"
+    folder = unit_runs.ASTRA_RUN_ROOT / f"{stamp}-{os.getpid()}"
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
@@ -98,74 +92,81 @@ def tail(text: str) -> str:
     return "\n".join(text.strip().splitlines()[-ERROR_TAIL_LINES:])
 
 
-def workers_home() -> str:
-    """Read the workers account's CODEX_HOME without evaluating shell text."""
-    found = subprocess.run([*accounts_command(), "env", "workers"], capture_output=True, text=True, check=False)
-    if found.returncode == 0:
-        for assignment in shlex.split(found.stdout):
-            if assignment.startswith("CODEX_HOME="):
-                return assignment.removeprefix("CODEX_HOME=")
-    raise ValueError("could not read CODEX_HOME from accounts env workers")
+def review_attempt_folder() -> Path:
+    root = unit_runs.ASTRA_RUN_ROOT
+    root.mkdir(parents=True, exist_ok=True)
+    return Path(mkdtemp(prefix="behavior-", dir=root))
 
 
-def review_thread(process: subprocess.Popen[str], log: Path) -> str:
-    """Read Codex's header for up to 30 seconds, or until the process ends."""
-    deadline = time.monotonic() + THREAD_HEADER_TIMEOUT
-    header = ""
-    with log.open(encoding="utf-8", errors="replace") as output:
-        while True:
-            header += output.read()
-            match = re.search(r"^session id:[ \t]*(\S+)[ \t]*\r?\n", header, re.MULTILINE)
-            if match:
-                return match[1]
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return ""
-            try:
-                _ = process.wait(timeout=min(0.05, remaining))
-            except subprocess.TimeoutExpired:
-                continue
-            header += output.read()
-            match = re.search(r"^session id:[ \t]*(\S+)[ \t]*$", header, re.MULTILINE)
-            return match[1] if match else ""
+def consultation_active(run: Path) -> bool:
+    try:
+        session = (run / "consultation-session").read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return False
+    client = herdr.Herdr(session)
+    name = f"astra-reviewer-{run.name}"
+    try:
+        launches = pane_launch.read_strict(pane_launch.record_directory() / f"{session}.json")
+        review_panes = {identity for identity, launch in launches.items()
+                        if cast(Mapping[str, object], launch).get("name") == name}
+        return any(isinstance(client.pane_activity(pane["pane_id"]), herdr.PaneRunning)
+                   for pane in client.panes() if pane.get("label") == name or pane["pane_id"] in review_panes)
+    except herdr_types.HerdrFailure as error:
+        raise OSError(f"Cannot check the review pane in {session}: {error}") from error
 
 
-def run_review(label: str, review: Path, prompt: str, log: Path) -> int:
-    """Keep the reviewer role only during this Codex process."""
-    manager = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
-    codex_home = ""
-    if manager:
-        try:
-            codex_home = workers_home()
-        except (OSError, ValueError) as error:
-            print(f"astra_review: reviewer role unavailable: {error}", file=sys.stderr)
-    held_thread = ""
-    with log.open("w", encoding="utf-8") as output, subprocess.Popen(
-        codex_arguments(label, review, Path.cwd()), stdin=subprocess.PIPE, stdout=output,
-        stderr=subprocess.STDOUT, text=True,
-    ) as process:
-        try:
-            if process.stdin is not None:
-                try:
-                    _ = process.stdin.write(prompt)
-                    process.stdin.close()
-                except BrokenPipeError:
-                    pass
-            if manager and codex_home:
-                thread = review_thread(process, log)
-                if thread:
-                    try:
-                        _ = astra_roles.hold("reviewer", thread, codex_home, pid=process.pid, manager=manager)
-                        held_thread = thread
-                    except (OSError, ValueError) as error:
-                        print(f"astra_review: reviewer role unavailable: {error}", file=sys.stderr)
-            return process.wait()
-        finally:
-            if held_thread:
-                try:
-                    astra_roles.release(held_thread)
-                except OSError as error:
-                    print(f"astra_review: could not release reviewer role: {error}", file=sys.stderr)
+def _managed_review(review: Path, log: Path, target: str, cwd: Path,
+                    dispatch_lock: file_lock.ExclusiveLock | None) -> int:
+    """Run one managed review through assign.sh."""
+    run = log.parent
+    name = f"astra-reviewer-{run.name}" if dispatch_lock is not None else f"astra-reviewer{os.getpid()}"
+    if dispatch_lock is not None and target == "consultation-pane":
+        write_text_atomic(run / "consultation-session", herdr.shared_session() + "\n", new_file_mode=0o600)
+    environment = dict(os.environ)
+    if target == "staff-worker":
+        environment["UNIT_RUN_DIR"] = str(run.absolute())
+    # Keep the lock until the launcher exits if its caller stops.
+    with log.open("w", encoding="utf-8") as output:
+        result = subprocess.run([
+            "bash", str(SCRIPTS / "direct/assign.sh"), "--role", "review", "--operation", "astra-review",
+            "--target", target, "--policy", "astra-reviewer",
+            "--new-worker", name, "--session-dir", str(run), "--cwd", str(cwd),
+            "--prompt", str(run / "prompt.md"), "--reply-file", str(review.resolve()), "--log", str(run / "turn.log"),
+            "--model", MODEL, "--effort", REASONING,
+        ], stdout=output, stderr=subprocess.STDOUT, env=environment, text=True, check=False,
+            pass_fds=() if dispatch_lock is None else (dispatch_lock.descriptor,))
+    if result.returncode == 0 and log.read_text(encoding="utf-8").splitlines()[-1:] == ["submitted"]:
+        return worker.DispatchSubmission.SUBMITTED
+    return result.returncode
+
+
+def run_review(review: Path, prompt: str, log: Path, *, cwd: Path | None = None,
+               dispatch_lock: file_lock.ExclusiveLock | None = None,
+               staff_open_lock: Lock | nullcontext[None] = INDEPENDENT_STAFF_OPEN) -> int:
+    """Run each review through its explicit assign.sh target."""
+    manager = staff.runtime_id()
+    caller = staff.snapshot().by_current_session(manager) if manager else None
+    target = "consultation-pane"
+    if caller is not None and caller.kind in ("unit", "showrunner"):
+        target = "staff-worker"
+    write_text_atomic(log.parent / "prompt.md", prompt)
+    # Staff assign returns after submission. Consultation assign waits for the reply.
+    with staff_open_lock if target == "staff-worker" else nullcontext():
+        return _managed_review(review, log, target, cwd if cwd is not None else Path.cwd(), dispatch_lock)
+
+
+submitted_review = design_roles.submitted_review
+
+
+def read_review(reply: Path, run: Path) -> int:
+    """Read a saved review reply with a matching DONE."""
+    result = progress_history.read_completed_reply(run, reply)
+    if isinstance(result, progress_history.NoValidatedDispatchReply):
+        print("astra_review: the review pass is not completed", file=sys.stderr)
+        return 1
+    print(result.text.strip())
+    print(f"\nSaved: {reply}")
+    return 0
 
 
 def held_review(design: design_roles.HeldDesign, focus: str, work: astra_work.PhaseWork | astra_work.StandaloneWork) -> int:
@@ -181,16 +182,16 @@ def held_review(design: design_roles.HeldDesign, focus: str, work: astra_work.Ph
             return 1
     folder = design_roles.design_directory(design.placement.design_id)
     request = folder / f"review-request-{os.getpid()}-{time.time_ns()}.txt"
-    with request.open("x", encoding="utf-8") as output:
-        _ = output.write(f"Review {design.document}.\nFocus: {focus}\n")
     try:
-        reply = design_roles.resume(design.placement.design_id + "/reviewer", request)
-        if not reply.is_file():
-            raise design_roles.RoleRefused("held reviewer returned no saved reply")
-        print(f"# {MODEL} review of {design.document} (held reviewer)\n")
-        print(reply.read_text(encoding="utf-8").strip())
-        print(f"\nSaved: {reply}")
+        if isinstance(work, astra_work.StandaloneWork) and isinstance(design.binding, design_roles.DesignBoundToPhase):
+            _ = astra_work.phase_work(design.binding.run_directory, design.binding.phase)
+        write_text_atomic(request, f"Review {design.document}.\nFocus: {focus}\n")
+        submitted = design_roles.resume(design.placement.design_id + "/reviewer", request)
+        submitted_review(submitted.reply, submitted.run)
         return 0
+    except recorder_state.OldRecorderState as error:
+        print(error, file=sys.stderr)
+        return 1
     except (OSError, ValueError) as error:
         print(f"astra_review: held reviewer busy or unavailable: {str(error).replace(chr(10), ' ')}", file=sys.stderr)
         return 1
@@ -199,6 +200,12 @@ def held_review(design: design_roles.HeldDesign, focus: str, work: astra_work.Ph
 
 
 def main(arguments: list[str]) -> int:
+    if len(arguments) == 4 and arguments[0] == "--read" and arguments[2] == "--run-directory":
+        try:
+            return read_review(Path(arguments[1]).expanduser().resolve(), Path(arguments[3]).expanduser().resolve())
+        except (OSError, ValueError, SystemExit) as error:
+            print(f"astra_review: {error}", file=sys.stderr)
+            return 1
     usage = "usage: astra_review.py [--run-directory <dir> --phase <id>] <document> [focus...]"
     if not arguments or arguments[0] in ("-h", "--help"):
         print(usage, file=sys.stderr)
@@ -216,6 +223,9 @@ def main(arguments: list[str]) -> int:
         return 2
     try:
         work = astra_work.phase_work(options["--run-directory"], options["--phase"]) if options else astra_work.StandaloneWork()
+    except recorder_state.OldRecorderState as error:
+        print(error, file=sys.stderr)
+        return 1
     except ValueError as error:
         print(f"astra_review: {str(error).replace(chr(10), ' ')}", file=sys.stderr)
         return 2
@@ -229,7 +239,7 @@ def main(arguments: list[str]) -> int:
     except (OSError, ValueError) as error:
         print(f"astra_review: held reviewer unavailable: {error}", file=sys.stderr)
         return 1
-    if held is not None:
+    if isinstance(held, design_roles.HeldDesign):
         return held_review(held, focus, work)
     label = workers_label()
     if not isinstance(label, str):
@@ -241,16 +251,21 @@ def main(arguments: list[str]) -> int:
     assignment = astra_work.AstraWork("astra-reviewer", str(folder), str(document),
                                      datetime.now(timezone.utc).isoformat(), str(review), work)
     prompt = astra_work.header_line(assignment) + "\n" + review_prompt(document, focus)
-    _ = (folder / "prompt.md").write_text(prompt, encoding="utf-8")
+    write_text_atomic(folder / "prompt.md", prompt)
     log = folder / "codex.log"
-    returncode = run_review(label, review, prompt, log)
+    returncode = run_review(review, prompt, log)
+    if returncode is worker.DispatchSubmission.SUBMITTED:
+        submitted_review(review, folder)
+        return 0
     written = review.read_text(encoding="utf-8").strip() if review.is_file() else ""
     if returncode != 0 or not written:
         why = f"exit {returncode}" if returncode != 0 else "no review was written"
         said = tail(log.read_text(encoding="utf-8"))
         print(f"astra_review: the {MODEL} review of {document} failed on workers account {label} ({why}).",
               f"Codex said:\n{said}", f"Log: {log}", sep="\n", file=sys.stderr)
-        return 1
+        if written:
+            print(f"Saved: {review}", file=sys.stderr)
+        return 2 if returncode == 2 else 1
     print(f"# {MODEL} review of {document} (workers account {label})\n")
     print(written)
     print(f"\nSaved: {review}")

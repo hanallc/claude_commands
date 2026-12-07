@@ -1,28 +1,20 @@
 #!/usr/bin/env python3
-"""SessionStart(compact) hook: restore a /unit:direct run after compaction.
-
-`direct.md` already says to re-read the command file after compaction and
-resume the same control flow. The problem is where that instruction lives: in
-the conversation being summarized. Summarization drops the rules that were not
-firing at the moment it ran, which is exactly the set that matters on the far
-side.
-
-A SessionStart hook with `source == "compact"` runs after the summary is built
-and its `additionalContext` is injected into the fresh context. So this text
-cannot be summarized away -- it is the first thing the resumed agent reads.
-
-Silent unless a /unit:direct run is actually active in this session; an ordinary
-compaction gets nothing.
-"""
+"""Load the recorded unit command after compaction of an active run."""
 
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import json
+import os
 import sys
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import Literal, TypedDict, cast
 
-from direct_run import active_run
+from scripts.hooks.direct_run import active_run
+from scripts.production import staff
 
 
 class SessionStartInput(TypedDict, total=False):
@@ -33,52 +25,119 @@ class SessionStartInput(TypedDict, total=False):
     # startup | resume | clear | compact
     source: str
     model: str
+    native_family: str
 
 
 CONTEXT = """\
-A /unit:direct run is active in this session and was just compacted. The \
-summary above is not the whole picture -- compaction is a normal, expected event \
-in a long run, and the run continues.
+An active {command} run continues after compaction.
 
 Before any further workflow action:
 
-1. Re-read ~/.claude/commands/unit/direct.md in full. Do not reconstruct the \
-workflow from the summary; a summarized workflow silently drops rules, and the \
-ones it drops are the ones that were not firing when compaction hit.
-2. Read back the handoff doc named in the summary and resume the control flow it \
-describes -- re-establish which dispatches are live without blocking on any of \
-them. The authorization state is the one thing the \
-summary has no reason to preserve -- take it from the handoff doc, not from \
-inference, and do not assume a phase is approved.
-3. Delete the handoff doc once the phase it describes is committed.
+1. Read ~/.claude/commands/{command_file}.md in full.
+2. Read each stub file whose moment is live.
+3. Read the handoff document named in the summary.
+4. Restore live dispatch state without waiting for completion.
+5. Read the authorization state from the handoff document.
+6. Delete the handoff document after its phase commits and any reservation release succeeds.
 
 Unit session directory: {session_dir}
 Status on demand (single read, never a wait loop): {session_dir}/heartbeat.log
 
-Then continue the run. Do not stop to announce the compaction, do not ask whether \
-to continue, and do not re-run work that the handoff doc reports as done."""
+Continue the run. Do not repeat completed work."""
 
 
 def main() -> None:
     payload = cast(SessionStartInput, json.loads(sys.stdin.read()))
-    if payload.get("source") != "compact":
-        return
+    codex = payload.get("native_family") == "codex"
+    restore_role = sys.argv[1:] == ["--restore-role"]
+    source = payload.get("source", "")
     session_id = payload.get("session_id")
     if not session_id:
         return
-    session_dir: Path | None = active_run(session_id)
-    if session_dir is None:
+    if not codex and not restore_role:
+        if source != "compact" or (session_dir := active_run(session_id)) is None:
+            return
+        row = staff.local_by_current_session(session_id)
+        if row is not None and row.kind == "unit":
+            emit_context(compact_unit_context(row, session_dir))
+        return
+    row = staff.local_by_current_session(session_id)
+    if row is None:
+        role = os.environ.get("HELD_DESIGN_ROLE")
+        if role in ("designer", "reviewer"):
+            emit_context(design_context(role))
+        return
+    if row.awaits_legacy_removal:
+        return
+    if isinstance(row.paused, staff.Paused):
+        from scripts.hooks.conversation_pause import DIRECTOR_HOLD_CONTEXT
+
+        emit_context(DIRECTOR_HOLD_CONTEXT)
+    elif row.kind == "unit":
+        emit_context(unit_context(row, source))
+    else:
+        emit_context(role_context(row, source))
+
+
+def emit_context(context: str) -> None:
+    if not context:
         return
     print(
         json.dumps(
             {
                 "hookSpecificOutput": {
                     "hookEventName": "SessionStart",
-                    "additionalContext": CONTEXT.format(session_dir=session_dir),
+                    "additionalContext": context,
                 }
             }
         )
     )
+
+
+def compact_unit_context(row: staff.StaffRow, session_dir: Path) -> str:
+    command = staff.unit_command(row)
+    command_file = command.removeprefix("/").replace(":", "/")
+    return CONTEXT.format(session_dir=session_dir, command=command, command_file=command_file)
+
+
+def unit_context(row: staff.StaffRow, source: str) -> str:
+    command = staff.unit_command(row)
+    command_file = command.removeprefix("/").replace(":", "/") + ".md"
+    session_dir = row.run.path if isinstance(row.run, staff.OpenRun) else None
+    if source == "compact" and session_dir is not None:
+        return compact_unit_context(row, session_dir)
+    context = f"Read ~/.claude/commands/{command_file} in full."
+    if source == "resume" and session_dir is not None:
+        context += ("\nRestore the current run and authorization from "
+                    f"{session_dir}. Continue the assigned work.")
+    return context
+
+
+def role_context(row: staff.StaffRow, source: str) -> str:
+    if row.kind == "producer":
+        return ("Read ~/.claude/commands/producer/produce.md in full. "
+                f"Use the producer instructions for {row.name}.")
+    if row.kind == "showrunner" and source in ("startup", "clear"):
+        return "Read ~/.claude/commands/showrunner/produce.md in full."
+    if row.kind == "worker" and isinstance(row.role, staff.KnownWorkerRole):
+        if row.role.value == "astra-designer":
+            return design_context("designer")
+        if row.role.value == "astra-reviewer":
+            return design_context("reviewer")
+        from scripts.direct import pass_record, progress_history
+
+        run = progress_history.recorded_dispatch_run(row.id)
+        if isinstance(run, progress_history.RecordedDispatchRun):
+            return (f"Read your assignment in {pass_record.state_path(run.directory)}.\n"
+                    "Follow its file limits, checks and completion instructions.")
+    return ""
+
+
+def design_context(role: Literal["designer", "reviewer"]) -> str:
+    read = "Read the assigned document and brief."
+    if role == "designer":
+        return f"{read} Edit only the plan files named in the brief."
+    return f"{read} Use read-only access. Return the requested findings."
 
 
 if __name__ == "__main__":

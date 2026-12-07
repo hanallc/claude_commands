@@ -2,27 +2,34 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from scripts.agents import remote
+
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 import io
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
-from types import FrameType, ModuleType
-from typing import ClassVar, NoReturn, cast, override
+from types import ModuleType
+from typing import ClassVar, cast, override
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "production"))
 
-import conversation_pause as conversation_pause
+from scripts.hooks import conversation_pause as conversation_pause
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.production.cli_fixture import invoke_cli
+from scripts.production import staff
+from scripts.production.staff_test_support import fixture_member, isolated_staff_file
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.message.process_test_support import direct_children
 
 LIBRARY = Path(__file__).with_name("conversation_pause.py")
 PROMPT_HOOK = Path(__file__).with_name("user-prompt-submit-conversation-pause.py")
@@ -30,8 +37,6 @@ STOP_HOOK = Path(__file__).with_name("stop-conversation-pause.py")
 SETTINGS = LIBRARY.parent.parent.parent / "settings.json"
 SESSION = "session-1"
 NOW = 10_000
-# load 136 on natedev, 2026-10-29
-TEST_HANG_GUARD_SECS = 300
 QUESTION = (
     "conversation-pause: the user has been quiet here for 15 minutes. Ask them this, "
     "word for word, and nothing else: Return to automatic updates? (yes / no) They "
@@ -45,7 +50,7 @@ RETURN_SCHEDULE = "They return 20 minutes after my last reply; I ask you first a
 ASK_AGAIN = "If you write again, I ask about them 15 minutes after my reply."
 PAUSE_CONTEXT = (
     "Automatic updates for this session are paused while the user talks to you: "
-    "dailies. Leave them off; the session asks the user before they return. "
+    "status reports. Leave them off; the session asks the user before they return. "
     f"If the user asks for them back sooner, run: {RESUME}"
 )
 OTHER_ANSWER_CONTEXT = (
@@ -93,11 +98,11 @@ def asked_read(asked_at: int, replies_ended: int) -> dict[str, object]:
     }
 
 
-def scheduled_wakeup(prompt: str) -> dict[str, object]:
+def scheduled_wakeup(prompt: str, *, task_id: str = "scheduled-1", recurring: bool = True) -> dict[str, object]:
     return {
-        "id": "scheduled-1",
+        "id": task_id,
         "schedule": "0 * * * *",
-        "recurring": True,
+        "recurring": recurring,
         "prompt": prompt,
     }
 
@@ -115,9 +120,49 @@ def retain_children[**Arguments](
     return launch
 
 
+def retain_spawns[**Arguments](spawn: Callable[Arguments, int], pids: list[int]) -> Callable[Arguments, int]:
+    """Keep each detached pid so the fixture reaps it before the hook call returns."""
+    def launch(*args: Arguments.args, **kwargs: Arguments.kwargs) -> int:
+        pid = spawn(*args, **kwargs)
+        pids.append(pid)
+        return pid
+
+    return launch
+
+
+REAL_POSIX_SPAWNP = os.posix_spawnp
+
+
+@contextmanager
+def reaped_spawns() -> Generator[None]:
+    """Reap every detached child that the block starts; an outer block reaps for a nested one."""
+    if os.posix_spawnp is not REAL_POSIX_SPAWNP:
+        yield
+        return
+    spawned: list[int] = []
+    try:
+        with patch.object(os, "posix_spawnp", retain_spawns(REAL_POSIX_SPAWNP, spawned)):
+            yield
+    finally:
+        for pid in spawned:
+            reap(pid)
+
+
+def reap(pid: int) -> None:
+    """Wait for a detached child, and end it when it outlives the hang guard."""
+    if sys.platform == "linux":
+        descriptor = os.pidfd_open(pid)
+        try:
+            ready, _, _ = select.select([descriptor], [], [], TEST_HANG_GUARD_SECS)
+            if not ready:
+                os.kill(pid, signal.SIGKILL)
+        finally:
+            os.close(descriptor)
+    _ = os.waitpid(pid, 0)
+
+
 class ConversationPauseFixture(unittest.TestCase):
     run_in_subprocess: ClassVar[bool] = False
-    fixture_root: ClassVar[Path]
     fixture_snapshot: ClassVar[Path]
     root: Path = Path()
     notifier_root: Path = Path()
@@ -132,7 +177,6 @@ class ConversationPauseFixture(unittest.TestCase):
     send_stub: Path = Path()
     activity_log: Path = Path()
     activity_stub: Path = Path()
-    unit_active_root: Path = Path()
     socket_path: Path = Path()
     environment: dict[str, str] = {}
 
@@ -141,20 +185,29 @@ class ConversationPauseFixture(unittest.TestCase):
     def setUpClass(cls) -> None:
         directory = tempfile.TemporaryDirectory(prefix="conversation-pause-test-")
         cls.addClassCleanup(directory.cleanup)
-        cls.fixture_root = Path(directory.name) / "case"
+        built = Path(directory.name) / "case"
         cls.fixture_snapshot = Path(directory.name) / "snapshot"
         builder = cls()
-        builder.root = cls.fixture_root
+        builder.root = built
         builder.build_fixture()
-        _ = shutil.copytree(cls.fixture_root, cls.fixture_snapshot)
-        shutil.rmtree(cls.fixture_root)
+        _ = shutil.copytree(built, cls.fixture_snapshot)
+        shutil.rmtree(built)
 
     @override
     def setUp(self) -> None:
-        _ = shutil.copytree(self.fixture_snapshot, self.fixture_root)
-        self.addCleanup(shutil.rmtree, self.fixture_root)
-        self.root = self.fixture_root
+        # Each test gets its own root: a detached hook child that outlives its test writes
+        # only into that test's root, never into the root of the next test.
+        self.root = Path(tempfile.mkdtemp(prefix="case-", dir=self.fixture_snapshot.parent))
+        self.addCleanup(shutil.rmtree, self.root)
+        self.addCleanup(self.assert_no_child_left, direct_children())
+        _ = shutil.copytree(self.fixture_snapshot, self.root, dirs_exist_ok=True)
         self.bind_environment()
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", self.environment))
+        _ = self.showrunner_timer("demo")
+
+    def assert_no_child_left(self, before: set[int]) -> None:
+        """Before the root goes, prove that no child of this test still runs or waits to be reaped."""
+        self.assertEqual(direct_children() - before, set())
 
     def build_fixture(self) -> None:
         self.root.mkdir()
@@ -177,7 +230,7 @@ import shutil
 import sys
 import threading
 
-TEST_HANG_GUARD_SECS = 300
+TEST_HANG_GUARD_SECS = __TEST_HANG_GUARD_SECS__
 
 args = sys.argv[1:]
 with Path(os.environ["NOTIFIER_LOG"]).open("a") as log:
@@ -223,7 +276,7 @@ elif action == "new":
     (instance / "state").write_text("ENABLED=1\\nNEXT_DUE=1\\n")
 elif action == "remove":
     shutil.rmtree(instance, ignore_errors=True)
-"""
+""".replace("__TEST_HANG_GUARD_SECS__", str(TEST_HANG_GUARD_SECS))
         )
         self.notifier_stub.chmod(0o755)
         self.sessions_stub = self.root / "sessions.py"
@@ -276,8 +329,6 @@ with open(os.environ["AUTO_SILENCE_LOG"], "a") as log:
 """
         )
         self.activity_stub.chmod(0o755)
-        self.unit_active_root = self.root / "unit-active"
-        self.unit_active_root.mkdir()
     def bind_environment(self) -> None:
         self.notifier_root = self.root / "notifier"
         self.pause_root = self.root / "conversation-pause"
@@ -292,10 +343,10 @@ with open(os.environ["AUTO_SILENCE_LOG"], "a") as log:
         self.send_stub = self.root / "send.py"
         self.activity_log = self.root / "auto-silence.args"
         self.activity_stub = self.root / "auto_silence.py"
-        self.unit_active_root = self.root / "unit-active"
         self.environment = {
             **os.environ,
             "HOME": str(self.root),
+            "HERDR_BIN": MISSING_HERDR_BIN,
             "CLAUDE_CODE_SESSION_ID": SESSION,
             "NOTIFIER_STATE_DIR": str(self.notifier_root),
             "SHOWRUNNER_STATE_DIR": str(self.showrunner_root),
@@ -311,13 +362,19 @@ with open(os.environ["AUTO_SILENCE_LOG"], "a") as log:
             "SEND_LOG": str(self.send_log),
             "SESSION_SOCKET": str(self.socket_path),
             "SESSION_RUNNING": "1",
-            # The detached auto silence call outlives the hook, so a stub that writes could still
-            # be writing in the temp dir as it is removed. Only a test that waits for the log
-            # writes one (`record_activity`).
+            # The detached auto silence call outlives the hook. Only a test that reads the log
+            # writes one (`record_activity`); in-process scripts reap it before they return.
             "AUTO_SILENCE_COMMAND": shutil.which("true") or "/bin/true",
             "AUTO_SILENCE_LOG": str(self.activity_log),
-            "UNIT_ACTIVE_DIR": str(self.unit_active_root),
         }
+
+    def showrunner_timer(self, name: str) -> str:
+        """Return the timer name for a production fixture."""
+        doc = self.root / f"{name}-production.md"
+        if not doc.exists():
+            _ = doc.write_text(f"# {name}\n")
+        owner = fixture_member("showrunner", name=name, doc=staff.LiveDoc(remote.local_machine(), doc))
+        return f"showrunner-{owner.id}"
 
     def create_instance(
         self,
@@ -383,9 +440,8 @@ with open(os.environ["AUTO_SILENCE_LOG"], "a") as log:
         return self.pause_root / "scheduled-prompts" / f"{session_id}.json"
 
     def scheduled_prompts(self, session_id: str = SESSION) -> list[str]:
-        return cast(
-            list[str], json.loads(self.scheduled_prompts_path(session_id).read_text())
-        )
+        entries = cast(list[dict[str, object]], json.loads(self.scheduled_prompts_path(session_id).read_text()))
+        return [cast(str, entry["prompt"]) for entry in entries]
 
     def calls(self, path: Path) -> list[list[str]]:
         if not path.exists():
@@ -403,7 +459,6 @@ with open(os.environ["AUTO_SILENCE_LOG"], "a") as log:
         now: int = NOW,
         extra: dict[str, object] | None = None,
         extra_env: dict[str, str] | None = None,
-        timeout: float = TEST_HANG_GUARD_SECS,
     ) -> subprocess.CompletedProcess[str]:
         payload: dict[str, object] = {"session_id": SESSION, "prompt": prompt}
         if extra is not None:
@@ -421,7 +476,6 @@ with open(os.environ["AUTO_SILENCE_LOG"], "a") as log:
             text=True,
             check=False,
             env=environment,
-            timeout=timeout,
         )
 
     def run_stop(
@@ -430,7 +484,6 @@ with open(os.environ["AUTO_SILENCE_LOG"], "a") as log:
         now: int = NOW,
         extra: dict[str, object] | None = None,
         extra_env: dict[str, str] | None = None,
-        timeout: float = TEST_HANG_GUARD_SECS,
     ) -> subprocess.CompletedProcess[str]:
         payload: dict[str, object] = {"session_id": SESSION}
         if extra is not None:
@@ -448,7 +501,6 @@ with open(os.environ["AUTO_SILENCE_LOG"], "a") as log:
             text=True,
             check=False,
             env=environment,
-            timeout=timeout,
         )
 
     def run_cli(
@@ -471,7 +523,6 @@ with open(os.environ["AUTO_SILENCE_LOG"], "a") as log:
             text=True,
             check=False,
             env=environment,
-            timeout=TEST_HANG_GUARD_SECS,
         )
 
     def run_tick_with_prompt_during_send(
@@ -536,15 +587,15 @@ print("SENT: delivered")
         return [cast(list[str], json.loads(line)) for line in self.activity_log.read_text().splitlines()]
 
     def invoke(self, command: list[str], *, input: str = "", capture_output: bool = True,
-               text: bool = True, check: bool = False, env: dict[str, str],
-               timeout: float = TEST_HANG_GUARD_SECS) -> subprocess.CompletedProcess[str]:
-        # Alarm expiry, blocked flock, re-entrant delivery and executable diagnostics
-        # keep their actual process boundary. Other cases exercise the same scripts
-        # and stand-ins in fresh namespaces, including every write and error path.
+               text: bool = True, check: bool = False,
+               env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        # Process tests use the executable and its deadline.
         if self.run_in_subprocess:
             return subprocess.run(command, input=input, capture_output=capture_output,
-                                  text=text, check=check, env=env, timeout=timeout)
+                                  text=text, check=check, env=env, timeout=TEST_HANG_GUARD_SECS)
 
+        # Run the work in this process so it uses the fixture's streams and patches.
+        env = {**env, "CONVERSATION_PAUSE_HOOK_BUDGET": "0"}
         real_run = subprocess.run
 
         def run_child(command: list[str], *, capture_output: bool = False,
@@ -559,23 +610,15 @@ print("SENT: delivered")
             return real_run(command, capture_output=capture_output, text=text,
                             check=check, timeout=timeout)
 
-        def hang_guard(_signal: int, _frame: FrameType | None) -> NoReturn:
-            raise TimeoutError("conversation-pause fixture exceeded its hang guard")
-
         children: list[subprocess.Popen[str] | subprocess.Popen[bytes]] = []
-        alarm_handler = signal.getsignal(signal.SIGALRM)
-        alarm_timer = signal.getitimer(signal.ITIMER_REAL)
         try:
-            _ = signal.signal(signal.SIGALRM, hang_guard)
-            _ = signal.alarm(int(timeout))
-            with patch.object(subprocess, "run", run_child), patch.object(
+            with LauncherHangGuard("conversation-pause fixture").protect(), patch.object(
+                subprocess, "run", run_child,
+            ), patch.object(
                 subprocess, "Popen", retain_children(subprocess.Popen, children),
             ):
                 return self.execute_script(Path(command[1]), command[2:], env, input)
         finally:
-            _ = signal.alarm(0)
-            _ = signal.signal(signal.SIGALRM, alarm_handler)
-            _ = signal.setitimer(signal.ITIMER_REAL, *alarm_timer)
             for child in children:
                 _ = child.wait(timeout=TEST_HANG_GUARD_SECS)
 
@@ -589,16 +632,11 @@ print("SENT: delivered")
             exec(code, vars(module))
             return 0
 
-        # The hook's imported alert module has one import-time path. Rebind it
-        # under the temporary home, and restore the caller's alarm and stdin.
-        with patch.dict(os.environ, environment, clear=True), patch.object(sys, "path", sys.path.copy()):
-            sys.path.insert(0, str(LIBRARY.parents[1] / "message"))
-            import escalate
-            import direct_run
+        # Set the alert module's state path to the temporary home.
+        with patch.dict(os.environ, environment, clear=True):
+            from scripts.message import escalate
 
         with patch.object(sys, "stdin", io.StringIO(stdin)), patch.object(
             escalate, "STATE", Path(environment["ESCALATE_STATE_DIR"]),
-        ), patch.object(
-            direct_run, "ACTIVE_OVERRIDE", environment["UNIT_ACTIVE_DIR"],
-        ), patch.dict(sys.modules, {"__main__": module}):
+        ), patch.dict(sys.modules, {"__main__": module}), reaped_spawns():
             return invoke_cli(module, main, arguments, environment, self.root)

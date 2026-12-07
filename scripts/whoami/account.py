@@ -2,6 +2,10 @@
 """Resolve the Claude or Codex login behind a config directory or process."""
 
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import argparse
 import ctypes
@@ -16,16 +20,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, NamedTuple, TypedDict, cast
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scripts.whoami.agent_accounts import claude_config_dir, claude_config_value, claude_on_disk, codex_email_on_disk, codex_home  # noqa: E402
 from scripts.whoami import note_file  # noqa: E402
-
-# Package and sibling callers share process readers and identity outcomes.
-if __name__ == "account":
-    _ = sys.modules.setdefault("scripts.whoami.account", sys.modules[__name__])
-elif __name__ == "scripts.whoami.account":
-    _ = sys.modules.setdefault("account", sys.modules[__name__])
 
 
 @dataclass(frozen=True)
@@ -91,7 +87,8 @@ def own_claude_account() -> Account:
     """Return this process's Claude account or explain why it cannot be used."""
     resolved = claude_account(claude_config_dir())
     if resolved is None:
-        raise UnreadableAccount("this process's Claude account is unreadable")
+        print("account: anomaly: this process's Claude account is unreadable", file=sys.stderr)
+        return Account("claude", "", "")
     return resolved
 
 
@@ -204,7 +201,6 @@ def process_config_dir(pid: int) -> ConfiguredClaudeFolder | NoAccountSetting | 
         if entry.startswith(prefix):
             return ConfiguredClaudeFolder(Path(os.fsdecode(entry.removeprefix(prefix)))) if entry.removeprefix(prefix) else NoAccountSetting()
     return NoAccountSetting()
-
 
 
 @dataclass(frozen=True)

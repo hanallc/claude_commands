@@ -1,18 +1,20 @@
 """Seed real Git workspaces for the final gate and its read-only pass query."""
 from __future__ import annotations
 
+from scripts.lib.py_floor_test_support import seed_interpreter_cache
+
 import json
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 from typing import ClassVar, override
 
+from scripts.build_queue.admission_test_support import caller_admission
 from scripts.direct.test_verify_untested_examples import ExampleWorkspaceFixture, VERIFY, workspace_metadata
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 
-# load 136 on natedev, 2026-10-29
-TEST_HANG_GUARD_SECS = 300
 
 
 class FinalPassFixture(ExampleWorkspaceFixture):
@@ -24,10 +26,10 @@ class FinalPassFixture(ExampleWorkspaceFixture):
     @override
     def setUpClass(cls) -> None:
         builder = cls()
+        cls.addClassCleanup(builder.doCleanups)
         builder.build_fixture()
-        cls.addClassCleanup(builder.temporary.cleanup)
         cls.fixture_root = Path(builder.temporary.name)
-        seed = tempfile.TemporaryDirectory(prefix="final-pass-seed-")
+        seed = tempfile.TemporaryDirectory(prefix="final-seed-")
         cls.addClassCleanup(seed.cleanup)
         cls.fixture_seed = Path(seed.name) / "fixture"
         cls.fixture_environment = builder.environment.copy()
@@ -36,12 +38,13 @@ class FinalPassFixture(ExampleWorkspaceFixture):
 
     @override
     def setUp(self) -> None:
-        _ = shutil.copytree(self.fixture_seed, self.fixture_root, symlinks=True)
         self.addCleanup(shutil.rmtree, self.fixture_root)
+        _ = shutil.copytree(self.fixture_seed, self.fixture_root, symlinks=True)
         self.root: Path = self.fixture_root / "repo"
         self.calls: Path = self.fixture_root / "cargo-calls"
         self.metadata_calls: Path = self.fixture_root / "metadata-calls"
         self.environment: dict[str, str] = self.fixture_environment.copy()
+        _ = caller_admission(self, self.fixture_root, self.environment)
 
     @override
     def tearDown(self) -> None:
@@ -59,6 +62,7 @@ class FinalPassFixture(ExampleWorkspaceFixture):
         _ = git.write_text(f'#!/bin/sh\nexec "{real_git}" "$@"\n')
         git.chmod(0o755)
         self.root = fixture / "repo"
+        _ = write_config_fixture(fixture / "build_targets.conf", "lanes.natedev.repo=unlimited\n")
         _ = self.package()
         with (self.root / "Cargo.toml").open("a") as stream:
             _ = stream.write('\n[workspace.metadata.dev]\nfeatures = ["extra", "extra"]\n')
@@ -71,9 +75,7 @@ class FinalPassFixture(ExampleWorkspaceFixture):
         _ = self.git("add", ".")
         _ = self.git("commit", "--quiet", "-m", "initial")
         # Exercise the real interpreter shim's cache, avoiding repeated version probes.
-        cache = fixture / "cache/claude"
-        cache.mkdir(parents=True, exist_ok=True)
-        _ = (cache / "python3-3.11").write_text(sys.executable + "\n")
+        seed_interpreter_cache(fixture / "cache")
         _ = self.environment.pop("CLAUDE_PYTHON", None)
 
     def git(self, *args: str) -> str:
@@ -105,6 +107,6 @@ class FinalPassFixture(ExampleWorkspaceFixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.pass_files(), [])
         self.assertIn("no final pass record was written: the tree is dirty", result.stdout)
-        answer = self.verify("final-pass")
+        answer = self.verify("final", "--saved")
         self.assertEqual(answer.returncode, 1, answer.stdout + answer.stderr)
         self.assertIn("the tree is dirty", answer.stderr)

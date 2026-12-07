@@ -11,19 +11,13 @@ Pointing files: `commands/unit/direct.md`, `commands/unit/checkpoint.md`,
 `commands/plan/phase_review.md`.
 
 <PhaseEnd>
-Standing plans (`**Standing:** style_plan.py`) run <StandingPlanRefill/> at the
-next boundary instead of closing, even with no todo phase. Skip step 7 (shrink,
-shrink commit and notice); never stage, commit or shrink the excluded plan or
-pinned rule files. A no-change ticket follows <CheckpointCommit/> step 6's
-ancestry-checked HEAD path with no code commit, push or merge request, then
-refills; other tickets checkpoint the code commit before marking the phase done.
+Style ticket completion uses <StyleTicketEnd/> in `docs/direct/style_unit.md`.
 
 Run these steps in order for each completed loop or verbose phase:
 
 1. **Code commit.** Run <CheckpointCommit/> for the phase's code, tests, and
    plan doc with `status: done` and its Work Order still in place. Its
-   reservation release, <PushCheckpoint/>, `review-trial` line and
-   `phase_table.py parallel` line happen here.
+   reservation release, <PushCheckpoint/>, and `review-trial` line happen here.
 2. **Code ready notice.** Before sending <ProductionUnit/> item 3's checkpoint
    notice, run
    `~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py eta --session-dir <SESSION_DIR> --phase-id <next> --time <HH:MM> --basis checkpoint`.
@@ -42,13 +36,16 @@ Run these steps in order for each completed loop or verbose phase:
    open: its `finish-phase` in step 5 waits until this review has finished,
    also beside a running phase.
 4. **Add-on check.** Run <ConsiderNextItems/>.
-5. **Worker cleanup and completion.** Run the worker half of <PhaseCleanup/>:
-   `remove_workers.py`, helpers, launchers, and apps. Run it before the next
-   launch. Per <LongLivedWorkers/>, Codex turns finish but their threads remain
-   open until `end_session.sh`; Claude workers keep their existing cleanup.
-   A pooled reviewer belongs to the unit, not the phase, and stays. Then
-   run <RecordPhaseCompletion/>, including `finish-phase` and deletion of the
+5. **Worker cleanup and completion.** Run the worker half of <PhaseCleanup/> before the next launch.
+   Retain pane workers and their native conversations under <LongLivedWorkers/>.
+   Then run <RecordPhaseCompletion/>, including `finish-phase` and deletion of the
    inactive reservation state file before the next phase writes its own.
+   When the phase used its own model worktree and the merge notice says the phase is on main, run `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>`.
+   Exit 0 means the checkout, its build output and both branches are gone.
+   Exit 3 means a pushed branch is not on main: send the printed line to the showrunner for bob.
+   Exit 4 means uncommitted work: file the printed line as a question for nate.
+   Exit 1 prints the reason the worktree stays.
+   Use a distinct short name `p<phase id>` for each phase.
 6. **Next launch.** In loop mode or an active auto window with a next phase,
    run <NextPhase/> through that phase's <LaunchImplementation/>. The review has
    settled its Work Order; the phase's workers do not edit the plan doc.
@@ -63,7 +60,7 @@ Run these steps in order for each completed loop or verbose phase:
    turn holding on them. <DispatchContract/> allows this synchronous work after
    launch besides the main review.
 
-When no todo phase remains, run step 7, then <NextPhase/> for <FinalGate/>.
+When no todo phase remains, run step 7, then <NextPhase/> for <FinalGate/> in `docs/direct/final_gate_commit.md`.
 When a <PeriodicCI/> point is due (outside a production), run step 7 before
 step 6, so CI runs on a clean tree; then the CI point, then step 6.
 When a todo phase remains but verbose mode is outside an auto window, run step

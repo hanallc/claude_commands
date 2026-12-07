@@ -2,25 +2,96 @@
 
 ## What it is
 
-Each machine that can run a build job is a build target with its own rules. natedev is a `local` target: it takes as many jobs as its existing limits admit (the memory gate, the cargo token, build-folder turns). The Mac is an `ssh` target: it takes one job per repository, under the `mac_test.py` claim for that repository, so a hana run and a cargo-liner run share it. A hold names one target. natedev's hold is the build hold (`build_hold.py`); the Mac's hold is the Mac block (`mac_test.py block`). The tools enforce holds themselves: `verify.sh` waits out a natedev hold before any local step, and the BRP launch gate refuses a launch while natedev is held, except for the session whose own hold is the only one in force. `verify.sh test` goes to the first free target it may use, Mac first, and waits when every eligible target is held or full; it never falls back to a held target. A Mac claim whose Mac has run nothing for 15 minutes is released and its holder told, so an idle claim cannot turn tests away for long. `/build:report` counts natedev's steps in its tables and shows the Mac's in a section of its own.
+Each build target has its own platform, capacity, hold, and admission rules.
+natedev uses the local memory gate, Cargo token, and build-folder limits.
+SSH targets use their configured runner and claims.
+The Mac admits one job per repository, so different repositories can run together.
+`verify.sh` selects targets through `step_routing_rule` and the configured target order.
+A held target admits only work that its hold rules permit.
+[Mac step offload](mac-test-offload.md) describes remote execution and claims.
 
 ## How it works
 
 ### Targets: `config/build_targets.conf` and `scripts/build_targets/target_config.py`
 
-- The config is in the `key=value` form `sweep.config_values` reads. `targets=mac,natedev` lists the targets in the order a job tries them. natedev is `kind.natedev=local`, `platform.natedev=linux`. The Mac is `kind.mac=ssh`, `platform.mac=macos`, `settings.mac=mac_test.conf`; its own settings (host, mirror, size budgets, CI switch, disk floor, `linux_only.<repo>`) stay in `config/mac_test.conf`.
-- `target_config.py` imports only `sweep`. It holds `Platform = Literal["linux", "macos"]`, the frozen dataclasses `LocalTarget(name, platform)` and `SshTarget(name, platform, settings: Path)`, `Target = LocalTarget | SshTarget`, `ConfigError(ValueError)` and `read_targets(path=None) -> tuple[Target, ...]`. Target names must be distinct and non-empty; a missing or unsupported `kind`, `platform` or `settings` key, or a settings file that does not exist, is a `ConfigError` naming the key. `BUILD_TARGETS_CONFIG` replaces the path, for tests.
+- `scripts/lib/conf.py` reads the config as `key=value` lines.
+  `targets=mac,natedev` lists the shipped targets in selection order.
+  natedev uses `kind.natedev=local` and `platform.natedev=linux`.
+  The Mac uses `kind.mac=ssh`, `platform.mac=macos`, and `settings.mac=mac_test.conf`.
+  `config/mac_test.conf` retains the Mac settings.
+  The user removed the permanent AWS builder.
+  Cloud gates remain separate from this target registry.
+- The `needs` key beside an AWS lane names its machine kind.
+- The `cap` key gives its maximum Spot price in USD per hour.
+- A Hana GPU test counts in the Hana lane and the GPU test lane.
+- `target_config.py` reads configuration through `scripts.lib.conf` without importing coordination state readers.
+  `LocalTarget(name, platform)` and `SshTarget(name, platform, settings)` form the `Target` union.
+  `Platform` is `linux` or `macos`. `ConfigError` aliases `conf.Unusable`.
+  `read_targets` returns the configured targets in order.
+  Names must be distinct and nonempty.
+  Missing or unsupported kind, platform, or settings values raise `ConfigError` with the key.
+  A missing settings file also raises `ConfigError`.
+  `CONF_DIR` selects private test configuration.
+
 - `targets.py` re-exports those names, so callers import them from one place. `build_hold.py` imports `read_targets` from `target_config` directly; going through `targets` would form the import cycle `build_hold` → `targets` → `build_hold`.
-- A future `ssh` target is a new entry plus its own settings file, and it reuses the same runner (probe, copy, run, release). Every `ssh` target today shares the Mac's claim, block and backoff state under `~/.local/state/mac-test`; a second `ssh` machine needs its own coordination storage before it can run beside the Mac.
+- A new `ssh` target needs a registry entry and its own settings file.
+  It reuses the configured runner for probes, copies, execution, and release.
+  `mac_test.state_paths(target)` resolves each registered target's claim, block, and backoff state.
+  The Mac uses `~/.local/state/mac-test`.
+  Other targets use `~/.local/state/build-targets/<target>/`.
+  `BUILD_TARGETS_STATE_DIR` changes the root, and tests use it.
+  The former AWS target has no shipped registry entry.
+  Cloud gates and teardown read the AWS state folder without target registration.
+  [AWS cloud gates and the former build target](builds-aws-target.md) describes that state.
+
+### Gate placement
+
+A gate from the claude repository reads the targets in registry order.
+It omits targets with `enabled.<target>=off` and applies the fixed placement rules to the rest.
+Standalone named module tests use the same default targets as full gates.
+Direct gates can use natedev or `mac-linux`.
+The prepared gate wrappers can also use AWS when the queue grants an AWS assignment.
+Named module tests on `mac-linux` use `run.time_limit_seconds` for each module and the full run.
+The controller writes a gate record for a full or `--affected` guest run in the `mac-linux` folder of Buildlog.
+The record selection is `full` or `affected`, as on natedev. A named run writes no record.
+The record includes module times and Mac load at the start and end.
+A nested named gate reuses its live parent reservation on natedev.
+Copy wrappers apply this rule before target overrides.
+Promotion without tests uses natedev.
+Explicit targets take precedence over `BUILDLOG_GATE_TARGETS`, which takes precedence over the default.
+Only a showrunner session can ask for named machines (List 845).
+A named-machine request is a `--targets` list, `BUILDLOG_GATE_TARGETS`, or a `verify.sh --target` pin.
+The admission service reads the peer process from the socket and walks its parent chain to the first Claude session.
+The staff record of that session must have the kind `showrunner`.
+A detached run has no session on its chain. Its run record (`UNIT_DETACHED_RECORD`) names the staff row, and its supervisor must be on the chain.
+A Codex process on the chain, a unit or producer session, no session, or an unreadable staff record or session registry gets one refusal line.
+A failed read refuses only that request; the service keeps serving.
+The configured default needs no proof. `--mac` and `--local` are not named machines.
+`mac_queue_run.py` sends each Mac command as the Mac queue route (`--mac-queue`), also from a timer. The route pins the command to the Mac target. List 845 lets it pass with no showrunner only when the caller's cgroup is `claude-nightly.service` and the service finds the installed `mac_queue_run.py` on the caller's process chain. A session process is never in that cgroup, so a unit's Mac queue run still needs a showrunner. The flag alone proves nothing, and a `verify.sh --target mac` pin is still a named machine.
+Checkpoint gates and batch probes pass no target names; `copies.py gate-step` selects the configured default.
+A gate that does not request placement uses natedev.
+The gate uses `ANY_ELIGIBLE_TARGET` with the candidates in its requested list.
+`GateTargets` records candidate names in registry order and reasons for excluded machines.
+The Builds page shows these reasons in the Because field.
+The AWS gate scaler uses its scaler registry entry.
+
+The registry holds the AWS scaler `claude-aws`. It supplies `claude-aws`, mac-linux and natedev to Claude gates, in that order.
+The admission service requires a synced [Mac Linux state root](mac-test-offload.md#mac-linux-guest-folders) before guest placement.
+If setup fails, the next guest placement request retries it. Other targets remain available.
+To register a scaler, include its name in `targets` and set `kind.<name>=scaler`.
+Set `settings.<name>=cloud_gate.conf` for a scaler. Enable the target and its lane in `build_targets.conf`.
+The queue checks the scaler on each placement pass.
+It counts unbooked AWS grants against the spending limit.
+A scaler assignment uses a cloud slot until the queue confirms settlement.
 
 ### Target state and eligibility: `scripts/build_targets/targets.py`
 
-- `target_state(target) -> TargetState` writes nothing and opens no connection. `TargetState = Free | Running(jobs: tuple[RunningJob, ...]) | Held(holder, reason, since, end: HoldEnd, holder_session) | Unreachable(reason) | StateUnreadable(reason)`, with `RunningJob(what, since, idle: IdleSince(when) | NotSeenIdle, holder_session)`, `holder_session: HolderSession(session_id) | NoHolderSession` (default `NO_HOLDER_SESSION`) and `HoldEnd = ExpiresAt(when) | ReleaseEstimated(when) | UntilReleased | AwaitingBlockRemoval`. All are frozen dataclasses.
-- A `RunningJob`'s `holder_session` is the claim record's `holder_session`. natedev's `Held` carries the local hold key (the holder's Claude session id, or its given name when it is no live session); the Mac block's `Held` carries its `RecordedSession` name, else `NO_HOLDER_SESSION`.
-- natedev is `Held` while `build_hold.natedev_holds` finds a hold in force: `ReleaseEstimated` with an ETA, else `UntilReleased`. The last release removes its file at once and natedev becomes free. Old cycle records still identify files left by a completed hold.
-- The Mac is `Held` whenever a block record exists (`read_claim_block`, the same reader `claim` uses): `ExpiresAt` before its expiry, `AwaitingBlockRemoval` after it. It is `Running` when `mac_test.read_claims` finds a live claim (a kept remote claim counts as live), with one `RunningJob` per live claim, oldest first, otherwise `Free`. A claim file it cannot read, `claims/<repo>.json` or `run.json`, is `StateUnreadable`.
-- `StateUnreadable` carries the `OSError`, `UnicodeError` or `mac_test.StateReadError` text. `Unreachable` comes only from `build_targets.py status --probe`.
-- `target_eligibility(repo_root, package, routing: Routing) -> tuple[EligibleTarget | ExcludedTarget, ...]` gives one result per configured target in config order. `Routing = AnyEligibleTarget | LocalRequired(reason)`, with `ANY_ELIGIBLE_TARGET` as the shared value. A `linux` target is always eligible. A `macos` target is excluded with the `LocalRequired` reason under `--local`, with `repo` when the repository is unknown or its settings have no `linux_only.<repo>` key, and with `linux_only` when the package is listed there. Each `ssh` target is judged by its own settings file.
+- `target_state(target) -> TargetState` writes nothing and opens no connection. `TargetState = Free(kept_claims) | Running(jobs: tuple[RunningJob, ...], kept_claims) | Held(holder, reason, since, end: HoldEnd, holder_session, kept_claims) | Unreachable(reason) | StateUnreadable(reason)`, with `RunningJob(what, since, idle: IdleSince(when) | NotSeenIdle, holder_session)`, `KeptClaim(what, repository, since, holder_session)` (`kept_claims: tuple[KeptClaim, ...]`, default empty), `holder_session: HolderSession(session_id) | NoHolderSession` (default `NO_HOLDER_SESSION`) and `HoldEnd = ExpiresAt(when) | ReleaseEstimated(when) | UntilReleased | AwaitingBlockRemoval`. All are frozen dataclasses.
+- A `RunningJob`'s or `KeptClaim`'s `holder_session` is the claim record's `holder_session`. A `KeptClaim`'s `repository` is the claim's repository scope name, else the name of its worktree folder. natedev's `Held` carries the local hold key (the holder's Claude session id, or its given name when it is no live session); the Mac block's `Held` carries its `RecordedSession` name, else `NO_HOLDER_SESSION`.
+- natedev is `Held` while `build_hold.home_holds` finds a hold in force: `ReleaseEstimated` with an ETA, else `UntilReleased`. The last release removes its file at once and natedev becomes free. Old cycle records still identify files left by a completed hold.
+- The Mac is `Held` whenever a block record exists (`read_claim_block`, the same reader `claim` uses): `ExpiresAt` before its expiry, `AwaitingBlockRemoval` after it. It is `Running` when `mac_test.read_claims` finds a claim that holds work (`mac_test.run_holds_work`), with one `RunningJob` per such claim, oldest first, otherwise `Free`. Each kept claim (`mac_test.run_is_kept`) gives one `KeptClaim` in the `Held`, `Running` or `Free` state. `Unreachable` and `StateUnreadable` carry no kept claims. The state does not change or remove a kept claim. `status_claims` splits the Mac claim folder by `mac_test.claim_kind`: a `GUEST` claim belongs to `mac-linux`, and the `mac` state reads only the other claims. `TargetSnapshot.claims` keeps every claim. Build limits counts each claim only in its own lane. A claim file it cannot read, `claims/<repo>.json` or `run.json`, is `StateUnreadable`.
+- `StateUnreadable` carries the `OSError`, `UnicodeError` or `mac_test.StateReadError` text. A failed-probe record also makes a target `Unreachable`, before any AWS state lookup.
+- `target_eligibility(repo_root, package, routing: Routing) -> tuple[EligibleTarget | ExcludedTarget, ...]` gives one result per configured target in config order. `Routing = AnyEligibleTarget | LocalRequired(reason)`, with `ANY_ELIGIBLE_TARGET` as the shared value. A `linux` target is always eligible. A `macos` target is excluded with the `LocalRequired` reason under `--local`, with `repo` when the repository is unknown, its settings have no `linux_only.<repo>` key, or its workspace cannot be read. It is excluded with `linux_only` under the one rule in `eligibility.linux_only_policy`: a named package is checked alone, and no package checks every workspace member. A `check`, `lint` or `doc` step ignores `linux_only` (`eligibility.linux_only_applies`). Each `ssh` target is judged by its own settings file.
 
 ### The target command: `scripts/build_targets/build_targets.py`
 
@@ -28,35 +99,153 @@ Every command checks holds through `target_state`. The sole holder may run its o
 
 | Command | Role |
 | --- | --- |
-| `status [--probe]` | One line per target through `format_state`, in the user's zone: `natedev: free`, `mac: held by <holder> since <HH:MM> until <HH:MM> — <why>`, `release expected <HH:MM>` for an eta, `mac: running <what> since <HH:MM>` (with `, idle since <HH:MM>` while the claim watcher has seen the Mac idle, from the claim's `idle_since`), one `running ...` part per job joined by `; `; a held or running part whose holder session resolves adds ` (showrunner <name>, unit <name>)` after `since <HH:MM>`, `<name>: unreachable — <reason>`, `<name>: state unreadable — <error>`. `--probe` adds a read-only `ssh true` per `ssh` target (`offload.probe_reachability`). `/build:status` runs it. |
-| `eligible --repo-root <p> --package <n> [--local <why>]` | One tab-separated line per target: name, `eligible`/`excluded`, reason (`-` when eligible), settings path (`-` for a local target). Errors print `build targets: <error>`, exit 2. |
+| `status [--probe]` | Shows one line per target in the user's zone. See the status details below. `/build:status` runs it. |
+| `eligible --repo-root <p> --package <n> [--local <why>] [--kind <kind>] [--target <name>]` | Each target row has five tab-separated fields: name, eligibility, reason, settings path and platform. Eligibility is `eligible` or `excluded`. An eligible target has reason `-`. An SSH target has its settings path and platform (`macos` or `linux`). A local target has `-` for settings and platform. Errors print `build targets: <error>` and exit 2. |
 | `register-local --call-id <id> --pid <pid>` | A nonblocking hold check for routing. Stores no call record. |
-| `wait-local --call-id <id> [--pid <pid>] [--leave-hook <command>] [--caller <name>]` | Waits while a hold is in force; release events wake it at once, with 15 s polling as a fallback. Prints the holder once and the 2 h notice once. SIGINT and SIGTERM exit 130 and 143. From the second poll, a successful leave hook exits 75 for the free Mac. Records wait seconds and its PID for interruption, with no hold-cycle call record. |
+| `wait-local --call-id <id> [--pid <pid>] [--leave-hook <command>] [--caller <name>]` | Waits while a hold is in force. Release events wake it at once; polling checks every 15 s as a fallback. Prints the holder once and the 2 h notice once. An unmatched run adds `<speaker>: build has no run pointer (<run>); waits on <holder> hold for <purpose>.` Without a session, it adds `<speaker>: build has no session; waits on <holder> hold for <purpose>.` It prints this line once and sends the same line to the holder once. `hold_sender_timeout_seconds` limits the send to 30 seconds by default. A failed send prints `<speaker>: could not tell <holder>: <reason>` and the wait continues. A timeout reason names the limit in seconds. Invalid sender bytes use replacement characters. SIGINT and SIGTERM exit 130 and 143. From the second poll, a successful leave hook exits 75 for the free Mac. Records wait seconds and its PID for interruption, with no hold-cycle call record. |
 | `check-local [--caller <name>]` | A nonblocking hold check. Without a caller, records a refused launch session for its release notice. |
 | `interrupt-local --call-id <id> [--signal INT\|TERM]` | Signals a running `wait-local` for that call, checked by pid and process-start identity. |
 
-- `status` names who holds each target: `command_status` collects every `HolderSession` from the states, calls `roster.unit_labels_for` once for all of them ([session-roster.md](session-roster.md), "Unit labels"), and `format_state` / `running_job_text` add the suffix through `unit_label_suffix`. Showrunner and unit are short names, `—` for a missing relationship. No holder session, an unknown holder or a lookup that raises keeps the line without the suffix. A status run costs about 0.10 s more for the lookup (median 0.204 → 0.307 s); under machine load status timings vary from 0.3 to 2 s, so measure on a quiet machine. The suffix joins a claim to its holder by the recorded holder session, never by `what` and `since`, which can match a stale claim.
+An active Mac mirror busy backoff shows `mac: busy for <repository> until <HH:MM>` when the Mac is otherwise free.
+Other Mac states show `busy for <repository> until <HH:MM>` after the state.
+If several records apply, status shows the latest end time.
+
+`eligible` uses the same five fields for plain, `--kind` and `--target` answers.
+`verify.sh` reads platforms from this table in Bash.
+Each loop uses its row's platform directly.
+`target_platform` scans the saved table for other callers and starts no process.
+Without a matching row, `target_platform` returns no answer and status 1.
+`eligible` supplies platform data; there is no separate platform command.
+
+- `status` shows `free`, `held by <holder> since <time>`, or `running <what> since <time>`.
+  A held line adds `until <time>` or `release expected <time>` when the record has a release time.
+  A running line adds `idle since <time>` when the watcher records idle time.
+  Status also reports `unreachable` or `state unreadable` with the reason.
+- A kept claim adds ` · kept for cleanup: <owner> <what> since <time>` to the target line.
+  Status uses the holder session name or the repository name.
+  For a claim from an earlier day, status includes the date and zone.
+- A guest claim shows on the `mac-linux` line.
+  A consumed guest slot shows `mac-linux: busy · <row> [<row-id>] since <time>` from the saved queue state.
+  The row ID contains the first eight hex characters of the SHA-256 hash of the full attempt key.
+  This line also applies when the claim file is missing.
+  The start time is when the queue records that the gate consumed its launch permission.
+- `command_status` collects holder sessions and calls `roster.unit_labels_for` once.
+  `format_state` and `running_job_text` add the showrunner and unit through `unit_label_suffix`.
+  Missing relationships use `—`.
+  An unknown session or failed lookup leaves the suffix absent.
+  The recorded session identifies the holder.
+- `--probe` adds a read-only `ssh true` check for each SSH target.
+  It uses `offload.probe_reachability`.
+
 - `BUILD_TARGETS_POLL_S` and `BUILD_TARGETS_ESCALATE_S` replace the 15 s re-check interval and the 2 h escalation; `BUILD_TARGETS_NOW` replaces the clock. All three are test overrides.
 
 ### Holds: `scripts/build_hold/build_hold.py`
 
-- `build_hold.py hold|release [--target <name>]`, default `natedev`. `--target` is parsed by `parse_hold_target` into `HoldTarget = NatedevHoldTarget | MacHoldTarget | UnknownHoldTarget(name, configured) | UncheckedHoldTarget(name, reason)`. Only a name other than `natedev` or `mac` reads the config: a readable one answers `unknown target <name>; configured targets: <list>`, an unreadable one (`ConfigError` or `UnicodeError`) answers `unknown target <name>; the target config cannot be read: <reason>`; both exit 2 before any lookup or record.
-- `--target mac` forwards to `mac_test.py block --holder <name> --for <why>` or `unblock --holder <name>` (`run_mac_hold`, `MacHoldResult(status, stdout, stderr)`, `print_mac_hold_result`) and passes the child's output and status through unchanged. It writes no natedev record or event. `--release-eta`, `--zone` and `--resume` print `<option> is not supported with --target mac`, exit 2. `release_mac_hold` survives a session rename: on `blocked by <name>` naming the caller's given or former name (`formerNames` in the live session registry), it retries `unblock` once with that name.
-- A natedev hold file is named by its holder's Claude session id (`holder_of`, `HolderIdentity(key, name)`); a holder that is no live session keeps its given name as the key. The hold notice is `natedev is held for <why>. verify.sh waits by itself; an app launch is refused until the release, so launch again after it. Tests that can run on the Mac keep running there. Stop only cargo you started outside verify.sh. No release after 2 h: ask me.` Recipients take no action.
-- `hold` starts the enforcer and appends an audit of builds already running. The enforcer stops tests and builds outside its allow rules, including existing runs; `--keep PID` adds checked PID/start-time pairs. `status` shows the audit and enforcer decisions while a hold exists; `audit` can run by itself. The audit groups cargo and nextest compiler children into one build and classifies each as `holder`, `admitted`, `other_session` or `no_session`, with process start checks. Other-session and no-session builds get an `audit` row through `hold_enforcer.record_build` and `store.append_line` in the current process. Enforcer stops use the same writer with action `stopped`. Schema 21 adds `hold_builds.action`; old rows read as `audit`. The audit itself stops no processes. See [build-memory-admission.md](build-memory-admission.md).
-- `natedev_holds(directory) -> NatedevHolds(in_force)` reads holder files once and never reads the cycle. A present file is always in force. `released_at` and `release_started_at` cannot admit a waiter or create a releasing state. Release removes the file first, records the release fields next, then sends notices after the last file is gone.
-- Holder files, the hold cycle, release delivery, the CLI table and recorded hold intervals are covered in [build-memory-admission.md](build-memory-admission.md) under "Build hold". The Mac block, its CI switch and its free message are in [mac-test-offload.md](mac-test-offload.md).
+`build_hold.py clear|drain|release [target]` reads its default from `default_target` in `config/build_targets.conf`.
+The shared target reader resolves configured target names.
+Only natedev supports these commands in this delivery.
+Mac, AWS, and `all` return exit 2 with `<command> <target> is not supported yet`.
+No unsupported selection changes any target.
+The commands have no `--target` option or trailing `target <name>` form.
+Use `/build:mac block <why>` and `/build:mac unblock` for the Mac.
+The retained remote helpers remain unreachable from these three commands.
+
+`clear` stops existing queued gates and running builds outside the hold's allow rules.
+`drain` keeps existing runs that work until they finish, also between their steps; a run that only waits waits for the release.
+Both accept `--keep PID` and require `--release-eta HH:MM --zone IANA`.
+The dated form `YYYY-MM-DDTHH:MM` permits a later date in that zone.
+The release time must be in the future.
+Both keep the target held until the release time or an earlier release.
+A holder file uses its holder's fixed staff ID.
+Its `release_eta` stores the release instant; old `"unknown"` values remain readable.
+At that instant, the enforcer releases the hold and sends the holder one message (List 288).
+The user gets no message for a hold that ends.
+The holder can release the hold earlier, or repeat clear or drain with a later ETA to extend it.
+Under the release lock, the enforcer reads the holder file again, so an extended hold stays.
+If the enforcer does not run, status shows `release overdue since HH:MM <zone>`.
+`HolderIdentity.name` supplies the current display name.
+An explicit holder outside staff keeps its given key.
+Without `--holder`, the caller's native session must resolve to a staff member.
+
+`home_holds(directory)` reads holder files once and never reads the cycle.
+Every present file remains in force.
+Release removes the holder file before recording delivery state.
+See [build-memory-admission.md](build-memory-admission.md) for the keep list, enforcer, audit, and release records.
 
 ### Hold checks and release
 
-- `owning_session() -> OwningSession(session_id) | NoOwningSession` names the session a call's build is credited to: the session whose active-run marker under `/tmp/claude/unit/active` or `/tmp/claude/delegate/active` (`UNIT_ACTIVE_DIR` replaces both) holds the call's run (`UNIT_RUN_DIR`, else `UNIT_SESSION_DIR`, compared as an exact string, newest marker first), else `CLAUDE_CODE_SESSION_ID`, else none. The marker comes first because a Codex worker's shell carries the id of the session that started its Codex server, and that id goes stale when the session restarts.
+- `run_resolution(environment) -> RunOwner(session_id) | NoRunNamed | RunNotInStaff(run: Path)` reads the staff row whose open run matches the call's run folder.
+  It checks `UNIT_RUN_DIR`, `PLAN_DELEGATE_BOARD_DIR`, `UNIT_SESSION_DIR`, and `PLAN_DELEGATE_SESSION_DIR` in that order, with exact path text.
+  A matching row with `current_session` returns `RunOwner`.
+  No run variable returns `NoRunNamed`.
+  An unmatched run or an unreadable staff snapshot returns `RunNotInStaff`.
+  `owning_session() -> OwningSession(session_id) | NoOwningSession` uses this result before the shell session.
+  A `RunOwner` supplies its session; otherwise, `owning_session` uses `CLAUDE_CODE_SESSION_ID`.
+  Without either session, `owning_session` returns `NoOwningSession`.
+  `scripts.build_hold.owning_session` defines both functions, both session types and the three run results.
+  It imports no repository module at load; `run_resolution` imports `staff` only when a run variable is set.
+  So a session lookup does not load `build_hold`.
+  All callers import the functions and types from this module.
+  `placement.SubmittingSession` uses their union directly.
+  A worker can inherit a shell session id from an earlier server session.
 - Hold files decide whether work can run. The memory gate decides which build can start with the available memory.
-- After the last holder file is gone, each recipient gets one release notice. No answer or allocation is awaited. The result names failed or unconfirmed deliveries: `Not reached, tell them yourself: <name> (session gone | send failed | queued, delivery unconfirmed)`.
+- After the last holder file is gone, release sends each live recipient one notice.
+  It records a confirmed missing session as `RecipientGone`.
+  If the staff row is also absent, it removes the recipient from the cycle's recipient list.
+  Release omits that recipient from `Not reached` and skips it on retry.
+  It records `WorkerClosed` when the sender finds a closed Codex worker with no route.
+  The next assignment resumes a closed worker.
+  The notice names each hold, its purpose, and its start time in the user zone.
+  For example: `fps hold for frame capture, from 07:33:20 EST`.
+  An old cycle without a purpose still names the hold and its start time.
+  The cycle keeps each purpose after the holder file is gone.
+  The release intent keeps each cycle holder's name, purpose, and start time for broadcasts and cycle recovery.
+  An old release intent without cycle holders still names its one holder.
+  Release does not wait for an answer or an allocation.
+  The result names each gone session once: `Not reached, tell them yourself: <name> (session gone)`.
+  It names each session with unsent notices once: `Release notices still pending for <name>, ...`.
 - Hold records and release delivery are described in [build-memory-admission.md](build-memory-admission.md) ("Release").
 
 ### Where a job runs: `scripts/direct/verify.sh`
 
-- `check`, `build`, `lint`, `doc`, `example` and `final` run on natedev only. Only `test` routes.
+`step_routing_rule` selects `any_target` or `natedev_only`.
+`AnyTarget` records carry eligible target names and Mac target names.
+The target table supplies each remote target's platform.
+
+1. Run tree-writing steps on natedev under every flag.
+2. Run `final` on natedev unless a flag pins it.
+3. Run unpinned `build` steps on the first eligible target in configured order.
+4. Run other movable steps in the same order.
+
+`build`, `test`, `check`, `doc`, `example`, and lint judgments use this order from their first step.
+The default order is Mac, then natedev.
+`--target <name>` pins movable steps to one target and waits for it.
+`--mac "<reason>"` pins movable steps to the Mac.
+`--local "<reason>"` pins all steps to natedev.
+A pin keeps admission, spending, and version checks.
+Remote steps take no natedev grant or cargo token.
+A remote refusal never sends a pinned movable step to natedev.
+A `busy` decline after a Mac assignment does not end a pinned step: the step waits in its queue episode for its next assignment.
+Lint repairs run on natedev, including under `lint --mac`. The one exception is the Mac fix pass after a held Mac `mend-check` finding.
+
+| Step | Remote verb | Kind |
+| --- | --- | --- |
+| test | nextest | test |
+| check | check | check |
+| doc | doc | doc |
+| lint judgment | clippy, mend-check | lint |
+| Mac lint fix pass | mend-fix (mend --fix, then clippy) | lint |
+| example | clippy with example arguments | example |
+| build | build | build |
+| final | check, nextest | check, test |
+
+Verify refuses plain Linux SSH offload.
+Hana check and clippy steps use the Hana control transport.
+Remote builds print `binary: <target>:<path>`.
+An unpinned final keeps the local clean-tree and compiler checks and can save a pass.
+A pinned final runs both steps on its target and keeps the clean-tree check.
+It saves no pass because a saved pass describes this machine.
+
 - `route_test` runs after the per-call wait files and cleanup trap exist, and before the per-call `wait-local` and the cargo token. It reads the `eligible` table and records an excluded Mac at once (`BUILDLOG_MAC=declined`, and its reason in `BUILDLOG_MAC_REASON` and `BUILDLOG_LOCAL_REASON` unless `--local` was given), also when `offload.py` is never called. It then visits the eligible targets in config order:
   - natedev: `check_routing_hold` (`register-local`). Exit 0 sends the test to natedev. Exit 10 or 12 goes on to the next target, so a filtered test can still pass on the Mac when natedev's hold state cannot be read.
   - an `ssh` target: `try_mac_test <settings>` runs `offload.py run --settings <path>`. A pass or failure ends the call with the Mac's status. A pass prints `verify.sh: PASS on the Mac (macOS), so nothing ran on natedev.` and records `passed_full` or `passed_filter` with `host=mac`. A temporary decline or a lost run keeps the target on the retry list. Permanent exclusions (`no_tests`, `off`, `repo`, `linux_only`, `local_flag`) stop retries for that target.
@@ -66,16 +255,33 @@ Every command checks holds through `target_state`. The sole holder may run its o
 - The hold and routing messages repeat only when their text or decline reason changes. `verify.sh: running on natedev` marks local execution.
 - After routing, every command checks the hold before taking the cargo token. A test gives this wait the same Mac retry hook, so a hold that starts just after routing still permits a Mac run. Per step, `scripts/lint/invoke.sh` checks it again after memory admission. A new hold returns the memory reservation, waits, then repeats memory admission. Mac runs answer to Mac claims, not natedev holds.
 - `verify.sh` and `invoke.sh` create a missing, nonempty `$TMPDIR` before they make temp files. The lint CLI sources `invoke.sh` before it runs a command, so it uses the same setup.
-- `buildlog-sample.timer` also checks for an idle Mac every 60 seconds on natedev. After three minutes with no claim, no block and no active reach backoff, `scripts/buildlog/mac_idle.py` checks eligible waiting test calls. A call record carries PID and start time, package, temp path and retry deadline. Memory admission records, hold wait files or `wait-local` children, routing wait children and cargo-token waiter files prove the wait; a process name alone does not.
-- The watch creates a missing session temp folder only when the session record's PID and start time still match. It writes a per-call `.retry` marker for a missing hook or a delayed retry. The call's own leave check reads it, checks `free-now` and runs its own Mac attempt. Memory and hold waits use the exported marker hook when their normal hook is empty. Token waits use the same retry check. Permanent exclusions stay excluded. The watch changes no build hold or claim file and starts no second test.
-- Buildlog schema 21 includes `mac_idle`, one row per cause per call. An unknown cause sends one message to the `builds-unit` director in production `build-followups`, resolved with `roster.py --json`; it never messages the user. Failed sends stay pending without more log rows. State lives under `~/.local/state/mac-idle/`. See the idle Mac watch in [mac-test-offload.md](mac-test-offload.md).
+- `buildlog-sample.timer` checks once per minute on natedev. `/build:page` and `/build:status` show the saved Mac idle alert. Three minutes without a natedev build or test on the Mac gives `MAC IDLE` when eligible steps wait. A block and an idle claim count as idle. A parked app does not count as build or test work. An active backoff or a failed probe mark shows `MAC UNREACHABLE` while eligible steps wait. Unreadable or stale state shows `MAC IDLE WATCH`.
+- Every pass atomically saves `~/.local/state/mac-idle/alert.json`. The views read that file and shared timing config without subprocesses or locks. Before a view shows a Mac condition line, it checks the local block, claim, backoff and failed probe files. The line shows only when the saved condition agrees with the live state. The watch message uses the reading from the current pass. After three minutes by default, the watch sends one message to the builds showrunner. It uses `scripts/production/showrunners.py address builds` to find the recipient. The machine watch sends the phone push. The idle interval and its send keys reset after an active job. The idle line requires waiting steps.
+- The machine watch, `scripts/buildlog/machine_watch.py`, is the one watch for every registered and pinned target: natedev, mac, mac-linux and hana-gpu. `buildlog sample` runs it each pass on natedev. It runs the Mac idle watch first, then one rule for each machine. A machine that is not off on purpose sends one notice when, for longer than its notice time, it is unusable or steps wait for it and it runs none.
+- The notice time is `excluded_notice_seconds.<machine>` in `config/build_targets.conf`, else `excluded_notice_seconds`. The Mac uses 600 seconds; every other machine uses 3600 seconds.
+- `mac_test.machine_off_on_purpose` decides off on purpose for every target. Each target reads `enabled.<target>=off`. The local target also reads the `/build:hold` holds in force through `build_hold.home_holds`; an unreadable hold state counts as in use. An SSH target also reads the block in its own state folder (the Mac in `MAC_TEST_STATE_DIR`, another target under `BUILD_TARGETS_STATE_DIR/<target>`), except when the block holder asks. An unreadable record or a bad value counts as in use.
+  If both the live and committed settings lack the switch, the settings check counts the target as in use without a warning.
+- The unusable test follows the target kind. The Mac uses the saved Mac idle reading: unreachable while steps wait. A Hana control target is unusable when its image is stale. A Hana GPU target is unusable when GPU setup is refused, or when the AWS page shows a credential refusal. The watch uses `aws_page.launch_evidence`, the same read as the AWS page. That read takes the refusals after the newest good launch as the current run, and a capacity or price refusal stays in the run. The outage starts at the first refusal of the run, with no time window. Only a credential code or `BLOCKED` as the newest refusal makes the target unusable. A plain SSH target is unusable when its target state is `Unreachable` (failed probe or retry backoff). A busy, starting or unprovisioned Hana box does not count. The work test counts live step records that wait for the target while no step runs on it. A `waiting_hold` step waits for the local target, a `waiting_mac` step for an eligible macOS target, and a `waiting_ssh` step for the target that its state names; `verify.sh` writes that target with each `waiting_ssh` state. The Mac takes this count from its saved reading: a free Mac, an idle claim or a disk exclusion while steps wait.
+- A phone push goes to nate only when natedev, the Mac or mac-linux is unusable: only nate can repair a machine that does not answer. The Mac push keeps `mac_idle.unreachable` and its `mac-idle-<since>` key. Another machine uses `machine_watch.unreachable`, with the key `machine-watch-<machine>-<since>` and the clear check `machine_watch.py cleared --machine <machine> --since <since>`.
+- Every other notice is a session message to bob and to the builds showrunner, with the key `machine-watch-<machine>-<since>`: a machine that steps wait for and that runs none, and an unusable Hana target. A machine that takes no work is ours to repair, so it sends no phone push. The notice counts as sent only when both messages are confirmed; a retry sends both again, and the key stops a second delivery.
+- One outage sends one notice. The saved file `~/.local/state/machine-watch/<machine>.json` records `since`, `sent` and the notice kind, `push` or `message`. The `sent` mark clears only when the outage ends, the notice kind changes, or the machine is off on purpose. A change of kind starts a new outage, so its receivers get their own notice. The clear check `machine_watch.py cleared` exits 0 when the saved kind is no longer `push`. A lost or unreadable state file can send one more notice.
+- A unit block that holds the Mac with no Mac work for longer than the Mac notice time sends one session message to bob and one to the holder's showrunner (the block's showrunner, else the holder's unit labels). A block whose reason names nate, or a Mac with `enabled.mac=off`, sends none.
+- Repairs still run only when no block or live claim exists. Buildlog schema 21 includes `mac_idle`, one row per cause per call; `message_showrunner` names its message action and failed sends stay pending without more rows. State lives under `~/.local/state/mac-idle/`. See the idle Mac watch in [mac-test-offload.md](mac-test-offload.md).
 - Exports for the build log: `BUILDLOG_TARGET` is `mac` from the start of a Mac attempt and for a call that ends there, empty after a decline or a lost run, `natedev` once tests start locally (a Mac pass confirmed on natedev is `natedev` with `BUILDLOG_MAC=passed`). `BUILDLOG_HOLD_WAIT_S` sums every wait a hold caused: routing sleeps, each declined Mac retry's seconds, and `wait-local`'s; memory waits are not counted. `BUILDLOG_MAC_HOLDER` carries a `busy` decline's `holder=` value and is passed on the `record.py call` line, never exported.
 
 ### The no-hold shortcut: `scripts/lint/memory_gate.sh`
 
 - `build_hold_nothing_held` returns 0 only when the holder directory (`BUILD_HOLD_DIR`, default `~/.local/state/build-hold`) is a readable, searchable directory with no entry at all (dot files and dangling links count), and the shell expands patterns unfiltered (no `noglob`, `GLOBIGNORE` or `failglob`). `BUILD_HOLD_DIR` set but empty, a missing directory, or any doubt returns 1, and the Python runs.
-- `build_hold_wait_local`, `build_hold_check_local`, `check_routing_hold` and the per-call `wait-local` in `verify.sh` all return through it before starting Python. With nothing held a local call starts no hold-check process anywhere, and an unreadable `config/build_targets.conf` stops only a `test` call (at `eligible`).
-- Every caller waits for natedev's hold, not only `verify.sh` (fixed 2026-10-19: cargo-port's `port-lint clippy` ran 5 hana clippy runs through a demo hold, load 134). `build_hold_applies` skips the wait only for `verify-mac`, for macOS (`OSTYPE` `darwin*`), and when the holder directory does not exist. A caller with no `verify` call id gets `BUILDLOG_HOLD_CALL_ID`, made once per shell in verify's form (`v<UTC stamp>-<pid>-<random>`) after `build_hold_nothing_held` says 1. It is not exported, so build log rows keep `call_id` null. `wait-local` and `check-local` get `--caller <BUILDLOG_CALLER or lint>`, and their lines start `lint (<caller>):` (or `lint:`) in place of `verify.sh:`; the waiting line ends `; waiting for the release.` The holder's own session still passes its hold (`caller_holds_only_own`).
+- `build_hold_wait_local`, `build_hold_check_local`, `check_routing_hold` and the per-call `wait-local` in `verify.sh` all return through it before starting Python. With nothing held a local call starts no hold-check process anywhere, and an unreadable target configuration refuses a call that needs an eligibility answer.
+- Every local compiling caller checks natedev's hold.
+  `build_hold_applies` skips the wait for `verify-mac`, Darwin, or a missing holder directory.
+  A caller without a verify call id creates `BUILDLOG_HOLD_CALL_ID` after the shell shortcut requires a Python check.
+  That identity remains local to the shell, so call records keep a null `call_id`.
+  `wait-local` and `check-local` receive `--caller <BUILDLOG_CALLER or lint>`.
+  Their output uses that caller's label and names the holder.
+  `caller_holds_only_own` permits the holder when no other hold applies.
+
+- Wait, check and launch lines name the oldest hold in force that the calling session does not own, with that hold's reason. A caller with no owning session sees the oldest hold. The own-hold check and the named hold use the same hold list.
 
 ### The launch gate: `scripts/hooks/pre-tool-use-brp-launch-gate.sh`
 
@@ -84,33 +290,46 @@ Every command checks holds through `target_state`. The sole holder may run its o
 
 ### Installed-script guard: `scripts/build_hold/override_guard.sh` and `override_guard.py`
 
-- An installed script stops with one line on stderr and exit 2 when any of `BUILD_HOLD_DIR`, `BUILD_HOLD_RELEASE_DIR`, `MAC_TEST_STATE_DIR`, `MAC_TEST_CONFIG`, `BUILD_TARGETS_SCRIPT`, `BUILD_TARGETS_CONFIG`, `BUILD_TARGETS_NOW`, `UNIT_ACTIVE_DIR` is in the environment (an empty value included), or when `HOME` is set and is not the password database's home. A checkout's script runs with them, so tests keep their overrides.
+- An installed script writes one line to stderr and exits 2 when a guarded override is set, including an empty value.
+  The guard checks `ADMISSION_SOCKET`, `CONF_DIR`, `BUILD_HOLD_DIR`, `BUILD_HOLD_RELEASE_DIR`, `MAC_TEST_STATE_DIR`, and `MAC_TEST_CONFIG`.
+  It also checks `BUILD_TARGETS_SCRIPT` and `BUILD_TARGETS_NOW`.
+  It refuses a `HOME` value that differs from the account home.
+  A checkout's script accepts the overrides for tests.
+  Run ownership comes from the staff row's `run` field.
 - "Installed" means the same file (device and inode, links followed) as `<home>/.claude/scripts/<fixed path>`, where `<home>` comes from the password database, never from `HOME`. Shell uses `[[ a -ef b ]]`, Python `os.path.samefile`.
 - The line: `<file>: <NAME> is set to '<value>'; the installed scripts under <home>/.claude/scripts do not run with it. Unset it and run again.` The shell guard also refuses every script when `HOME` is read-only in the shell.
 - `override_guard.sh` is sourced, bash 3.2 syntax, builtins only. `verify.sh` and `memory_gate.sh` source it first, above any line that reads `HOME`, and call `build_override_refusal "${BASH_SOURCE[0]}" <path under scripts/> || exit 2`. Status 2 is also how a PreToolUse hook blocks its tool call, so the launch hook blocks with no code of its own.
-- `override_guard.refuse_overrides(Path(__file__), "<dir>/<file>")` is the first statement of `main` in `build_hold.py`, `build_targets.py`, `mac_test.py`, `offload.py`, `audit.py`, `dailies_input.py`, and of `build_hold_active` in `rust_release.py`. `refusal(...) -> OverridesAllowed | OverridesRefused(line)` reads no file when nothing is set.
+- `main` calls `override_guard.refuse_overrides(Path(__file__), "<dir>/<file>")` first in `build_hold.py`, `build_targets.py`, `mac_test.py`, `offload.py`, and `audit.py`.
+  `rust_release.py` calls it first in `build_hold_active`.
+  `refusal(...) -> OverridesAllowed | OverridesRefused(line)` reads no file when no override is set.
 
 ### The Mac side
 
 The runner, the claim and the block are covered in [mac-test-offload.md](mac-test-offload.md). The parts this feature depends on:
 
-- The probe checks reachability (with the unreachable backoff), the free-disk floor, the block and the claim. It counts no processes and reads no power source: `ProbeSnapshot(free_gib, hostname)` has no `procs` or `power`, others' cargo on the Mac no longer turns a test away, and a Mac on battery runs tests (user, 2026-10-18). `battery` stays in the build log's reason lists for old rows. `mac_busy` stays in `MacDeclineReason` for old build-log rows.
+- The probe checks reachability and free disk space. Claims and blocks provide coordination checks.
+  `ProbeSnapshot(free_gib, hostname)` contains no process count or power state.
+  A Mac on battery can run tests.
+  The report still decodes legacy `battery` and `mac_busy` decline reasons.
+
 - `offload.py run --settings <path>` reads that target's settings; `--last-decline busy|blocked` silences a decline line (and the claim's holder output) that repeats the last reason. A failed probe prints `mac_test: could not reach the Mac: <reason>`.
+- Native Mac and mac-linux each admit one claim per repository.
+- Linux cleanup checks the saved mirror for each old numbered claim before release.
 - A lost run keeps the Mac busy until its leftovers are gone. The runner claims with `--remote <host>`; the claim (`RemoteJobClaim`) outlives its process until the printed `mac_exit=<n>` line with a confirmed cleanup marker, or a leftover check that counted no process (`check_leftovers` → `LeftoversEnded | LeftoversRemain(count) | LeftoverCheckFailed(reason)`). A later `claim --remote` for the same repository takes a kept claim over (exit 13). Leftovers decline `busy`; a failed check declines `unreachable`.
 - Every claim, remote or process-bound, starts a claim watcher (`mac_test.py watch-claim`, one at a time under `claim_watch.lock`). Every `claim_poll_seconds` (60) it checks the claim's host over ssh for the user's mirror work, `cargo`, `rustc`, `cargo-nextest` or binaries under a `/target/` path, sending no signal. After `claim_idle_minutes` (15) with none it deletes the unchanged claim and messages the holder's session (`holder_session`) how to claim again. A failed check changes nothing. Details are in [mac-test-offload.md](mac-test-offload.md) ("The idle claim").
 - A `busy` decline names its holder: `BusyMacDecline(holder: MacHolder)`, `MacHolder = KnownMacJob(what) | LostRunLeftovers | UnreadableMacHolder`, written as `holder=` in the result file.
 - `remote_test_command` sets `MACOSX_DEPLOYMENT_TARGET=14.0` (module constant `MACOSX_DEPLOYMENT_TARGET`), so a test binary that reaches a Swift bridge loads on the Mac. It also sends `BUILDLOG_SENT_TREE_KEY` when `copy_tree_with_key` read the same known tree key before and after the copy, and `LINT_SKIP_SWEEP=1` so the Mac's steps start no detached sweep. After the tests it removes the mirror's `target` folder only when the Mac's free space is below `free_floor_gib` (100 GiB), and keeps it otherwise (`mac_cleanup=kept`); a run that names `--target-dir` skips the cleanup with one line.
-- `scripts/production/mac_run.sh` (the showrunner's Mac build) claims without `--remote`, so its claim lapses with its process. It builds hana and each example with `MACOSX_DEPLOYMENT_TARGET=14.0 ~/.cargo/bin/cargo build`, so a build typed in the Mac's clone reuses them. When `git merge-base --is-ancestor <sha> <clone head>` holds, it checks the commit out in one ssh call with no bundle.
+- `scripts/production/mac_run.sh` requests placement from the Mac queue. It runs Hana and the examples in a numbered copy with `MACOSX_DEPLOYMENT_TARGET=14.0`. It sends a bundle only when the Mac source lacks the requested commit.
 
 ### The commands: `commands/build/`
 
 | Command | Script | Role |
 | --- | --- | --- |
-| `/build:hold` | `build_hold.py` | Hold or release natedev (default) or the Mac (`target mac`), check quiet, show holds. The protocol every holder follows. |
+| `/build:hold` | `build_hold.py` | Clear, drain, or release natedev; check quiet and show holds. Use `/build:mac block` for the Mac. |
 | `/build:mac` | `mac_test.py` | Block, unblock, settle and show the Mac; audit which packages belong on it; claim it for a job of one's own (released after 15 idle minutes). |
-| `/build:status` | `build_targets.py status [--probe]` | Each target's state, read only, with the holder's showrunner and unit when its session is known. |
-| `/build:queue [bump <position\|session\|folder>]` | `build_queue.py` | Running steps with promises and measured use, then waiting steps in order; each row names its showrunner, unit and session by short name, the bare step and the folder, and a waiting row adds its wait time, need, free memory and one reason ([build-memory-admission.md](build-memory-admission.md), "Queue API"). `bump` moves one waiting step to the head for the next memory admission and records the caller and step in the build log. Memory limits still apply. |
-| `/build:report` | `buildlog report` | The build report: natedev's steps in its tables, the Mac's in its `### Mac` section, natedev's power-profile changes in `### Power profile`; see [build-report-session.md](build-report-session.md) and [build-followups.md](build-followups.md). |
+| `/build:status` | `build_targets.py status [--probe]` | Reads each target's state and kept claims. Shows the holder's showrunner and unit when its session is known. |
+| `/build:bump <selector>`, `/build:bump clear [unit]` | `build_queue.py` | Saves a unit priority change with the user's words. A bare command prints usage and the Builds page link. |
+| `/build:page` | `memory_feed.py link` | Prints the shared build page link. Use the `buildlog` CLI for detailed records. |
 | `/build:mac_report` | `buildlog mac-report` | How often tests finish on the Mac when it is usable. |
 
 Each command shows its script's output unchanged; each script answers in about a second. There are no stubs at the old names `/builds`, `/build_hold` or `/mac_test`.
@@ -119,23 +338,122 @@ Each command shows its script's output unchanged; each script answers in about a
 
 - A call row has `target`, `hold_wait_s` and `mac_holder` (index schema 14 and later); older rows read `not recorded` / `holder not recorded`. `record.py hold-event <began|ended> <target> <key> <holder> <reason> <at> [<until>]` writes one row per hold beginning or end, for natedev's holder files and the Mac's block alike, through a detached recorder started after the coordination lock closes. The index's `holds` view pairs them into intervals.
 - `scripts/buildlog/holds.py` is the one read of recorded intervals and of what is in force now (`read_current_holds`, from the coordination records, never from `hold_events`). Both reports open with its `Now:` lines.
-- `/build:report` splits by host. `mac_outcome.natedev_step_predicate(step="steps")` returns `{step}.host = 'natedev'`, and every step reader in `report.py` takes it: the kind tables, Rebuilds, the lead block's counts, waits, test routing, the caller-host count, the Summary tables, Power profile and Memory pressure (through `memory.instrument_lines` in its unqualified form). With one host left, callers carry no `(host)` suffix. `mac_section` then shows every step with `host <> 'natedev'`, by caller and kind; its layout is in [mac-test-offload.md](mac-test-offload.md) ("Build log and report"). `mac_report.py` reads Mac steps through `is_mac_step`, never through the predicate.
+- `buildlog report` splits by host. `mac_outcome.natedev_step_predicate(step="steps")` returns `{step}.host = 'natedev'`, and every step reader in `report.py` takes it: the kind tables, Rebuilds, the lead block's counts, waits, test routing, the caller-host count, the Summary tables, Power profile and Memory pressure (through `memory.instrument_lines` in its unqualified form). With one host left, callers carry no `(host)` suffix. `mac_section` then shows every step with `host <> 'natedev'`, by caller and kind; its layout is in [mac-test-offload.md](mac-test-offload.md) ("Build log and report"). `mac_report.py` reads Mac steps through `is_mac_step`, never through the predicate.
 - `mac_outcome.usable_share` is the shared reading of the Mac's usable share: a candidate is a `verify.sh test` call that reached the Mac decision for a package the Mac may run; `blocked`, `backoff`, `unreachable`, `battery`, `disk` and `off` are set aside as "not usable".
 - `power_profile_section(connection, day)` emits `### Power profile` directly after the Test builds section. It reads natedev's power profile from the 60 s samples (`samples.power_profile` and `power_profile_since`, [buildlog-memory-stalls.md](buildlog-memory-stalls.md)):
   - `profile_changes(connection) -> list[ProfileChange]` walks natedev's samples with a non-NULL profile in time order and keeps the first sample of each run of one profile as `ProfileChange(at, profile)`, `at` being its `power_profile_since`, else the sample's own `at`. A later sample of the same profile with a newer `power_profile_since` is the daemon rewriting its file, not a change.
   - The section counts only changes before the end of the report day. It opens with `Profile now: <profile>, since <YYYY-MM-DD HH:MM:SS zone>.` for the latest of them. Then, for each change in the 7 days ending at the end of the report day, newest first: `Before <local time> (<previous profile>) vs after (<profile>):`, the earlier side reading `profile not recorded` when no change precedes it.
-  - The before window is the 7 days before the change, cut at the previous change; the after window runs to the next change or the end of the report day. `profile_step_durations(connection, start, end)` groups passing natedev steps (`natedev_step_predicate`, `status = 0`, `step <> 'sweep'`, known `duration_s`) by step kind, caller and rebuild class (`rebuild_bin(crates_compiled, warm)`, `—` when NULL).
+  - The before window starts up to 7 days before the change. A more recent prior change sets its start. The after window ends at the next change or the end of the report day. `moments_section(connection, day, classes)` takes the caller's `RebuildClasses`. The instance reads `report.max_edited_crates` at first use. `profile_step_durations(connection, start, end, classes, *, hana_only=False)` groups passing natedev steps (`natedev_step_predicate`, `status = 0`) by kind, caller, and rebuild class. It excludes sweep steps (`step <> 'sweep'`) and steps with unknown `duration_s`. It uses `classes.label(crates_compiled, warm)` for known crate counts and `—` for unknown counts.
   - The table is `Kind | Caller | Rebuild | Before runs | Before p50 | After runs | After p50 | Change`: one row per group with runs on both sides, the busiest after side first; Caller is `caller_label`, p50 is `nearest_rank`. Change is `(after − before) / before` as a signed whole percent, shown only with at least `MIN_PROFILE_RUNS` (10) runs on each side, else `—`. Its `Source:` line says load and time of day are not matched.
   - With no shared group the table is replaced by `No step ran with the same kind, caller and rebuild class on both sides.` A latest change older than the 7 days gives only the `Profile now:` line; with no profiled natedev sample the section is omitted.
 - Report layouts, the share lists, interval rules and the same-tree comparison are in [mac-test-offload.md](mac-test-offload.md) ("Build log and report", "Hold events and tree evidence").
 
 ### Build output retained by the sweep
 
-`scripts/lint/sweep.py` keeps the configured free-space floor (300 GiB on natedev).
-When free space is below the floor, it takes only the shortfall. After orphaned
-copies, it takes output from idle targets in last-use order, oldest first,
-across all locations. `/tmp` targets have no special priority. A target's last
+`sweep.py` reads its resource limits through `scripts/lib/conf.py`.
+`lint.conf` holds the `sweep_*` keys for discovery, indexing, alerts, and history.
+`CONF_DIR` selects the configuration folder for private tests.
+The moved values retain their previous defaults. `config/README.md` lists each key.
+`hold_floor(floor, dry_run)` reads `sweep_floor_roots` when the pass starts.
+Floor records and `floor.lock` use `tmp_sweep.state_dir()`.
+Disk measurements and build history use `scripts/buildlog/store.py::root()`.
+The first `sweep_message_path_widths` entry supplies the default alert path width.
+
+`scripts/lint/sweep.py` keeps a free-space floor on each filesystem that holds build output.
+The root filesystem keeps `sweep_free_floor_gib` (300 GiB on natedev).
+Other build filesystems use `sweep_free_floor_percent` (20 percent of their total size).
+A missing or invalid live percent stops the floor pass with one line.
+
+`cargo_output.py` reads `workspace_root`, `target_directory`, and `build_directory` from Cargo metadata.
+Older Cargo metadata uses `target_directory` for both output roots.
+A step row's output roots use its command's Cargo inputs. The recorder omits them when `target_directory` differs from `target_dir`.
+Start-time capture applies config files, then `CARGO_BUILD_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR`, then inline and file values from `--config`.
+It applies `CARGO_TARGET_DIR` next, then `--target-dir`.
+The workspace budget sweep and each real floor pass save these mappings in `cargo-output-roots.json` beside the floor records.
+The floor reads output pairs from every recorded step kind on this host.
+It keeps each attempt's target and build directories together, keyed by `worktree`, or `cwd` when `worktree` is unknown.
+The floor uses recorded pairs first, then the saved output cache and its prior pairs.
+It keeps saved pairs when their checkout no longer exists.
+It runs no Cargo metadata command.
+An unavailable build index leaves only the saved cache as evidence.
+Unknown roots, relative roots, and steps with target folder overrides authorize no deletion.
+A discovered target with neither source has `NoRecordedEvidence` and stays protected until a new queue step builds it.
+The natedev low-space report lists protected folders by size so natedev can choose what to delete.
+The sweep keeps prior mappings for cold-rebuild attribution.
+No separate setup is required when the build drive is absent.
+
+The floor reads free space and computes the shortfall for each filesystem.
+A shortfall selects logical units by their bytes on that filesystem, in target last-use order.
+Each selected unit includes its intermediate files and copied artifacts on both filesystems.
+Only bytes freed on the selected filesystem reduce its shortfall.
+A held checkout protects both output roots.
+A process use or build hold on one output root counts as a use of the other roots of that root's own saved mappings (`pair_roots_for`).
+A target is held (`PairHeld`) when a root of its own mappings is in use. A held target makes no other root held.
+A lock or a live use that the take finds on a held target replaces the hold, and the target is then in use.
+Example: the mappings are (one, shared), (two, shared) and (two, three), and a process uses one. One and shared are in use, two is held, and three is free.
+The closure of the mappings (`connected_roots_for`) has five uses: scan clusters, batch order, group last use, the CI exclusion and the filesystem floor's target list.
+The take checks both roots' processes, Cargo locks, use stamps, and observed output before deletion.
+The take records both roots in `target-deletes.json` before it removes any output.
+A saved trim intent retains the paired paths after an interruption.
+
+The root filesystem keeps `floor.json`, `floor.lock`, and `floor-alert.lock`.
+Other filesystems use `floor-<major>-<minor>` with the same suffixes.
+Each filesystem keeps its own growth measurements and alert receipts.
+Old root floor records remain readable.
+Each other sweep keeps its failure record in the same folder, with its own `-alert.lock`.
+Target discovery uses `floor-discovery.json`.
+A workspace sweep uses `workspace-<sha256>.json`, named from its sorted output roots.
+A run from the workspace root and a run from a member folder share that record.
+The temporary sweep uses `temporary-sweep.json`.
+A failure tells natedev once per failure episode, and a clean pass ends the episode.
+A workspace pass that finds no output root is skipped, so it keeps the episode open.
+A workspace sweep reads its working folder once, at start, for its output roots and budget.
+A gate can remove that checkout during the sweep, and the sweep continues.
+A sweep that starts in a removed folder prints one skip line and keeps the episode open.
+A clean workspace sweep with no saved record writes no state file.
+Each new `floor_scan` row names its filesystem and probe path.
+CI paths come from `sweep_ci_targets`; missing paths are skipped, and the sweep never takes CI output.
+
+When free space is below the floor, it takes only the shortfall. Orphaned
+copies go first from any idle target. Then whole takes and build-unit batches
+share target last-use order, oldest first, across all locations. A whole take
+has no special priority over a target with build units. `/tmp` targets have no
+special priority. A target's last
 use is the newer of its `.lint-sweep-used` stamp and its build units' last uses.
+A target folder is disposable; keep nothing you need in it. An idle target with
+no build-unit groups is a whole take: its contents go through the same
+write-ahead trim intent, confirmed deletion account and `sweep_trim` publication
+as build units. Orphaned copies keep their first place even when their target
+has no build units; a whole take covers the remaining contents. The target
+folder and its lock files stay. A held `doc/.lock`, Cargo lock or style sync lock
+keeps the target. Before the first unlink, the target root is saved durably in
+`target-deletes.json`, so memory admission refuses a warm promise even if the
+take stops. The doc-budget sweep uses this same record-before-delete rule: a
+record failure keeps that doc folder, reports a failure and continues with the
+next target. Cargo markers go last, after every payload delete succeeds. If a
+payload delete fails, the markers keep the target discoverable for the retry. Without a use stamp or build units, the newest mtime of
+the target's top-level entries supplies its last use. An entry that holds a
+nested target does not count as the outer target's use.
+
+Nested Cargo targets outside Cargo's build trees are separate targets, with
+their own last use, locks and busy checks. The outer scan and whole take leave
+them alone. One owner index per floor pass resolves each target once. Paths from
+`/proc` are already resolved by the kernel and need no further resolution. The
+index rejects paths outside every target root before checking parent folders,
+and remembers each distinct path's deepest owner for the pass. Build-tree paths
+from other sources are resolved once. The first process check reads each pid's mappings once. Before each take,
+its live recheck tests only that target: executable and working-directory paths
+are checked by prefix, and mappings are searched as bytes before any matching
+process's lines are decoded. Cargo-nextest still keeps its workspace's target
+between test binaries. Every check uses the same deepest-owner index. Each batch
+still checks live processes, so a use that starts during the scan keeps its target.
+The scan reuses the nested roots from the pass's one target discovery. Paths and
+processes belong to the deepest target, and the byte
+totals count nested output once. A Cargo target inside a build tree belongs to
+the build unit that holds it, including its bytes and change checks. Linker temporary files named
+`.<name>-<hash>.<pid>` in `deps/` go with the unit whose hash they carry;
+copied-up output still goes with its unit.
+
 Build locks, live processes and build holds still keep their targets out of the sweep.
 Candidate and size scans hold no cargo locks. Up to four target scans run
 together; combined inode accounting counts shared blocks once. The floor takes one target's locks
@@ -145,57 +463,87 @@ File identity, size and mtime are checked before deletion; changed output stays.
 Removing a hard link in another target does not change this check.
 The pass stops when successful deletions cover
 the shortfall.
+A dry run takes no `floor.lock`, so it can plan while a real floor pass holds
+that lock and cannot block a real pass. Real passes still take it without waiting and save their pid and hold start
+in the lock file. If a known holder keeps a real pass below the floor from
+running longer than `floor_lock_alert_minutes=15` in `[sweep]`, the waiting pass
+tells natedev its pid, command and the free space. The start time, rather than
+the file's mtime, sets the age. A successful send is saved in the floor record
+once per pid and start time; failed sends are tried on the next pass. A pass
+that sees no holder keeps that receipt, so the same holder does not alert again.
+A hold whose start time is unreadable alerts once per pid, from the time a pass
+first saw it. Waiting passes serialize the receipt
+check, send and success record under a separate stable `floor-alert.lock`.
+The active pass updates its measurement under that same lock, reading the
+latest receipts before it writes, so neither pass can restore an older record.
 
-`recent_minutes=60` in `[sweep]` of `config/lint.conf` puts targets used in the
-last hour after all older targets. Recent output can go when the older output
-cannot meet the floor. The per-target budget sweep uses the same rule for build
-units: older units first, then recent units. Within each group, whole days
-since last use come first, then oldest compile time. Orphaned
-copies and the separate rustdoc index limit keep their existing rules.
+The floor takes the least recently used idle target first, then orders build
+units within that target by use. Recent targets are not held back. After each
+scan that finds free space under the floor, it writes one `floor_scan`
+build-log row; a dry run writes none. The row records `at`, `free_after_scan` (bytes),
+`floor` (bytes), `shortfall` (bytes), and `idle_targets` in oldest-first order.
+Each idle target has `folder`, `last_use` (epoch seconds), and `bytes` (allocated
+file bytes measured in the scan). When this differs from what that target's
+candidates could free, `takeable_bytes` gives that estimate and `reason` names
+why: `links outside the target`, `links outside the take candidates` for links
+to unclaimed output inside the target, or `output outside take candidates`.
+Each estimate takes that target alone with no shortfall limit, so links shared
+by two targets are takeable from neither alone. Busy and held targets stay out
+of the row. These rows keep the scan's capacity and use evidence for later replay.
+
+`recent_minutes=60` orders only build units inside one target under its budget:
+older units first, then recent units. Within each group, whole days since last
+use come first, then oldest compile time. Orphaned copies and the separate
+rustdoc index limit keep their existing rules.
 
 The timed tmp sweep keeps top-level `/tmp/claude` entries and direct
 `unit`/`delegate` run folders without recorded end evidence until they are
-unchanged for 7 days; top-level files and links also wait 7 days. All process,
-ownership and saved-work checks still apply. Its log names removals based on end
-evidence separately from the 7-day fallback and lists paths kept for lack of end
-evidence. Tempfile-named entries, invoke/verify logs and other roots keep their
+unchanged for 7 days. Top-level files and links also wait 7 days.
+The sweep checks processes, ownership and saved work.
+It lists eligible entries for vetted manual removal and gives the reason.
+It reports a count for each reason it keeps entries.
+Tempfile-named entries, invoke/verify logs and other roots keep their
 existing rules; hand cleanup still requires end evidence. Folder audit also uses
 the shared tree change-time check (mtime and ctime) and waits 7 days without a
 change, so a recent copy with preserved mtimes stays.
 
-Run `python3 scripts/lint/sweep.py rebuilds --days 7` to see cold rebuild
+Run `scripts/lib/py scripts/lint/sweep.py rebuilds --days 7` to see cold rebuild
 compile-hours by clone kind and cause: `floor take`, `budget take`, `tmp sweep`
-or `none`. The command reads natedev's monthly build-log JSON lines, the
-journal and `~/.local/state/lint-sweep/removals.jsonl`. It writes no report, index or sweep state. `BUILDLOG_DIR` selects a
+or `none`. The command reads steps and trims from natedev's monthly build-log JSON lines, the
+journal and legacy `~/.local/state/lint-sweep/removals.jsonl`. It writes no report, index or sweep state. `BUILDLOG_DIR` selects a
 different build-log root.
 
 A cold step has `crates_compiled >= 50`. Its cause is the latest matching
 removal between the same workspace's previous step end and the cold step start.
 The workspace is `worktree` when set, otherwise `cwd`; it also sets the clone
-kind. A tmp sweep can match the workspace or working folder and their ancestors.
+kind.
+A historical tmp sweep removal can match the workspace, the working folder or an ancestor.
 The journal's `the floor took` lines name floor removals. A `lint sweep: removed`
 line for build units uses the budget header from the same journal stream;
-orphan cleanup does not count. `tmp sweep: deleted`
-lines name removed folders. The report groups gate and merge copies, phase
+orphan cleanup does not count.
+Historical `tmp sweep: deleted` lines name removed folders.
+The report groups gate and merge copies, phase
 clones, mktemp folders, scratchpad clones, scratch.py folders, other `/tmp`,
 `~/rust` worktrees, and other folders. Compile-hours use `finished_s`, with
 `duration_s` when that field is absent. The table also gives totals per day.
 
-Real budget and floor removals append one JSON record per affected target to
-`removals.jsonl`, with `at` (epoch seconds), `path` (target directory) and
-`cause` (`budget take` or `floor take`). This keeps evidence when a background
-caller discards output. The floor writes each target's record after its deletions
-and before releasing its locks, so a build can use the record while the pass continues.
-Orphan cleanup does not count as a rebuild cause.
-Dry runs write no removal record. A write failure prints one line and does
-not fail the sweep. Once the file exceeds 1 MiB, a writer drops records older
-than 35 days and keeps only the newest rows that fit in 512 KiB. This leaves
-room for later appends without another rewrite. A read error prints one line
-and leaves the journal as the source of evidence. Writers lock the file for
-append and retention. The existing
-`LINT_SWEEP_STATE_DIR` override also selects this file's directory.
-The report merges the file and journal into one event per path, cause and
-second. It reads sweep state without changing it.
+Real budget and floor takes write one `sweep_trim` build-log row per affected
+target through `record.sweep_trim`. It records the host, absolute `folder`, UTC
+`at`, confirmed `bytes_freed`, `extent` (`whole` or `partial`) and `cause`
+(`budget take` or `floor take`). Mac session removals, mirror removals and numbered copy releases also write the causes
+`abandoned session`, `mirror removal` and `copy release`; the natedev readers skip them. `whole` means none of the scanned build units
+or incremental directories remain. Only successful last-link unlinks count as
+freed bytes; artifacts still linked from a clone free nothing. The floor writes
+the row before releasing the target's locks. Orphan cleanup alone writes no
+trim, and dry runs write none. A write failure prints one line and does not fail
+the sweep.
+
+`sweep_trim` is the one record of a trim. `rebuilds` reads those rows through the
+same build-log reader as its steps and merges them with the journal and legacy
+`removals.jsonl` rows by path, cause and second. Nothing writes `removals.jsonl`;
+its read-only legacy source remains until 2026-12-05. `LINT_SWEEP_STATE_DIR`
+selects that legacy file's directory. The report reads sweep state without
+changing it.
 
 `none` means no matching evidence, including a workspace's first recorded step.
 It does not prove that no deletion occurred. Attribution uses recorded paths;
@@ -204,7 +552,9 @@ the log does not record that connection. Journal retention also limits the evide
 
 ## Invariants
 
-- A Mac pass or failure ends a `verify.sh test` call (`passed_full`, `passed_filter`, `failed`; since 2026-10-16 natedev does not confirm it). CI's Linux jobs catch a Linux-only failure. `check`, `build`, `lint`, `doc`, `example` and `final` never leave natedev.
+- A remote pass or failure ends its step. CI checks platform differences.
+- The routing rule permits remote read-only steps. Tree-writing steps always remain on natedev.
+- Unpinned `build` can run on any eligible target. The configured order selects the target. Unpinned `final` remains on natedev.
 - natedev's own limits are unchanged: the memory gate, the cargo token, build-folder turns.
 - A job never runs on a held target and never falls back to one. When every eligible target is held or full it waits and says what it is waiting on.
 - Code that picks a target counts `StateUnreadable` and `Held(end=AwaitingBlockRemoval)` as not free, and every reader of `TargetState` handles all five cases.
@@ -212,11 +562,50 @@ the log does not record that connection. Journal retention also limits the evide
 - Hold checks store no build call records. A Mac attempt needs no local registration.
 - A hold nobody releases still escalates after 2 h: the waiter prints the holder and asks the agent to ask them.
 - Defaults are "go": no load threshold and no check for others' processes on any target. The claim watcher's activity check counts processes only to release an idle claim, never to turn a test away.
-- The scripts keep their arguments and exit codes: `build_hold.py hold|wait|release|quiet|status|audit`, `mac_test.py claim|release|block|unblock|status`, and `build_targets.py`'s 0/10/12/2. `claim` takes no required argument beyond `--pid` and `--what`; `watch-claim` is the claim watcher's own entry point.
-- The guard lines stay first in `verify.sh` and `memory_gate.sh`, above every line that reads `HOME` or a listed variable. The guard runs at an entry point, never inside a function that reads a directory: `dailies_input.py` sets `BUILD_HOLD_DIR` in its own process on every run.
-- Callers and `override_guard.sh` arrive in one commit: a tree with the callers and without the guard refuses every build. `mac_test.py` and `offload.py` run on the Mac too, so its checkout takes the same commit before the next Mac test.
+- The scripts keep their arguments and exit codes: `build_hold.py clear|drain|wait|release|quiet|status|audit`, `mac_test.py claim|release|block|unblock|status`, and `build_targets.py`'s 0/10/12/2. `claim` takes no required argument beyond `--pid` and `--what`; `watch-claim` is the claim watcher's own entry point.
+- Guard lines precede every read of `HOME` or a listed variable in `verify.sh` and `memory_gate.sh`.
+  The guard runs at an entry point, never inside a directory reader.
+- The installed callers require `override_guard.sh`. Both machines need compatible installed helpers.
 - `MACOSX_DEPLOYMENT_TARGET` stays at 12.0 or above and follows the value hana's development shell exports on the Mac; `offload.py` and `mac_run.sh` carry the same value.
-- A module added to `scripts/build_hold`, `scripts/build_targets`, `scripts/buildlog` or `scripts/lint` shares no name with one in the others: importing `build_hold`, `targets` or `offload` puts several of them on `sys.path`.
+- Repository imports use package names such as `scripts.build_hold.build_hold`.
+  Modules in different packages can share a filename without import-path changes.
+
+### Copy records and lifetime
+
+Standing gate checkouts retain their own build folders.
+They use no target seed or shared build directory.
+Legacy copy records still load, but their shared-folder field has no effect.
+Style lint uses a standing gate checkout with its own real `target/` and holds
+`.claude-busy` through verification and cleanup. The checkout and cache survive
+the run; the floor sweep discovers the configured gates root and may reclaim
+idle marked caches. See `gate-checkouts.md` for configuration and removal.
+The sweep still reads Cargo's general `build.build-dir` templates.
+
+The copies root is `/tmp/claude/copies` on natedev and the Mac (`roots.copies` in `build_folders.conf`).
+The root holds copies at `<pair>/<copy>`.
+The tmp sweep lists each eligible copy for vetted manual removal.
+The folder audit and scratch guard keep the root.
+`scratch.register_copy` writes `.scratch.json` atomically with source path and commit, copy commit, target mode, seed source, borrowed git directory, owner unit, task, land target and copy identity. A phase record also names its run directory and phase id. Registration, renew, hand-over, task end and removal use one read/change/publish path under the copy's record lock. Only `.scratch.json` and `.claude-busy` are excluded in the copy's own Git exclude file; ordinary untracked files keep the copy.
+
+Record lookup returns `Registered`, `NotRegistered` or `UnreadableRecord(reason)`. A copy's lifetime is `Live(why)`, `Ended(evidence)` or `Unknown(reason)`; cleanup removes only `Ended` copies and names the repair reason for unknown state. An open phase keeps its copy at any age; the recorder's completed, stopped and error states end it. A `landed:<unit>/<branch>` copy ends only when `origin/<branch>` is an ancestor of its recorded land target (default `origin/main`) in the recorded source checkout, whose sessions keep its refs fresh, and all copy work is saved; cleanup never fetches. The tmp sweep then requires seven days without a change. A parent stays while an existing child record borrows its Git objects.
+
+Holders create `.claude-busy` and use a shared flock for the whole run. Judges and dry runs do not create the mark. 
+The affected gate takes the shared lock after it accepts the prepared copy.
+The integrate job takes the shared lock before tests start.
+The tmp sweep takes an exclusive lock on existing busy marks without waiting before it lists a copy.
+The floor sweep also checks existing busy marks before it lists build output.
+Scratch end records task completion and keeps the folders.
+A folder with a maker lock beside it (`<name>.lock`) is a managed folder.
+Both `scratch.removal_lock` and `scratch.judgment_lock` check its lease before the busy mark.
+`scratch.removal_lock` creates a missing busy mark and holds it through removal.
+A held lease is busy, even when no busy mark is held. The collector then creates no busy mark.
+A collector judges a lock file, a lease record or an unfinished lease record by its folder's lease, so it never removes a live owner's records.
+`scratch.removal_lock` also walks the folder without following links and holds every lease lock below it through deletion.
+A held lease below the folder, or an unreadable folder, is busy. `judgment_lock` does not walk, so status reads stay fast; removal makes the final call.
+The folder audit, the tmp sweep, the floor sweep and copy removal use these locks.
+ A holder checks the present mark and removal evidence before it starts work. Shared holders can run together; a process exit releases its lock. Hana can set the same mark in a target with `flock`, without importing these scripts. `scratch.py hand-over <path> --to <unit> --task <new-task>` replaces owner and the complete task atomically and keeps the path, so child alternates and recovery records retain valid paths. One task-field function clears the old end evidence, run directory, phase id and land target; a phase hand-over supplies `--run-dir` and derives its phase id from the new task, and a landed task can supply `--land-target`.
+
+Explicit task copy removal rechecks the task under the removal lock. A hold on a copy's ancestor judges each copy separately and removes only empty containers. Before deleting a copy, cleanup records removal evidence in its pair folder, outside the tree being removed; a rerun finishes a partial deletion even after its scratch record is gone, and that copy no longer keeps a borrowed parent. The certificate records the copy identity and its directory's device and inode; a new copy at the same path discards a stale certificate instead of inheriting its end evidence.
 
 ## Calibration / gotchas
 
@@ -224,33 +613,334 @@ the log does not record that connection. Journal retention also limits the evide
 - While a holder file exists, a local compiling step checks the hold before and after its memory gate. With an empty holder directory, the shell check answers without starting Python.
 - On a machine that never held, the holder directory is missing, so steps keep starting Python until the first hold creates it.
 - The launch hook always starts `check-local`; it has no shell shortcut.
-- `offload.py` is imported by `targets.py` (every `build_targets.py` command) and by both reports, and it imports `treekey` at module level. A module-level import added there runs in every hold check, launch check and report.
+- `build_targets.py` loads project modules inside their users. Local-only commands do not load `mac_test` or `offload`.
+- `targets.py` separates local hold state from SSH state. An import of `build_targets` alone does not load `mac_test`.
+- `step_selection.py` defines `Routed`, `Pinned`, `TargetSelection`, and `ROUTED`, and imports only `dataclasses`.
+- `step_record.py` re-exports these selection types for existing AWS callers. Each type has one definition.
 - `BUILDLOG_TARGET` becomes `mac` when a Mac attempt starts, before the claim is decided; it names where the call was when it ended, not proof that tests ran there.
-- A launch with no session id has the key `""` and waits while any holder file exists. A hold placed under a name that is no live session keys its file by that name, so no session's launch matches it.
-- `holders_in_force`, `natedev_holds` and local hold checks use present holder files, never cycle release fields. A damaged cycle cannot admit a waiter; removing the last holder file permits it even when that cycle remains damaged.
-- `parse_hold_target` runs as argparse's `type=`, so an exception other than `ConfigError` or `UnicodeError` from `read_targets` prints a traceback. `sweep.config_values` catches only `OSError`, so a non-UTF-8 config reaches the caller as `UnicodeDecodeError`.
-- `mac_test.py unblock` matches the stored holder name, not the session id; the rename retry runs at most one extra `unblock`.
-- Install rules: change `build_hold.py` on the live machine only while natedev is free and no release runs, because a waiter or driver keeps the code it started with. Install `mac_test.py` and `offload.py` together with no active Mac claim and no old `watch`, `watch-claim` or waiting `claim` running: an older copy reads only `run.json` and never sees `claims/<repo>.json`.
+- A launch without a session waits while any holder file exists. A staff caller maps its current session to its fixed hold key. An explicit holder outside staff keeps its given key.
+- `holders_in_force`, `home_holds` and local hold checks use present holder files, never cycle release fields. A damaged cycle cannot admit a waiter; removing the last holder file permits it even when that cycle remains damaged.
+- `parse_hold_target` runs as argparse's `type=`, so an exception other than `ConfigError` or `UnicodeError` from `read_targets` prints a traceback. A non-UTF-8 config reaches the caller as `conf.Unusable`, which names the file.
+- `mac_test.py unblock` matches the stored holder key. Human-readable lines resolve that key to the current staff name when possible.
+- Installed hold and claim writers must use compatible code. A running waiter retains the code that it started.
 - The build log carries two Mac host names (`Mac` and `Nates-MacBook-Pro-2023`), so report code selects the Mac as `host <> 'natedev'`, never by one name. The `scripts/buildlog/buildlog` wrapper runs the installed copy; check worktree report code with `~/.claude/scripts/lib/py scripts/buildlog/cli.py` and `BUILDLOG_DIR` on a scratch copy of the log.
 - The claim watcher's ssh activity check has a fixed 10 s total limit beside the configurable connect timeout. A live check of worktree claim code runs `mac_test.py` through `~/.claude/scripts/lib/py` with scratch `MAC_TEST_STATE_DIR` and `MAC_TEST_CONFIG`; the installed copy refuses those overrides.
-- The leftover check ends every process under the Mac's mirror root, for every repository, a person's shell or editor there included. ssh's exit status proves nothing (Tailscale SSH returns 0 whatever ran); only printed lines are read.
-- `MACOSX_DEPLOYMENT_TARGET` was unset because the remote command runs in a non-login ssh shell and the mirror is outside `~/rust`, so direnv never runs there; rustc then links for macOS 11.0. Below 12.0 the SDK records `@rpath/libswift_Concurrency.dylib` and a binary with no rpath aborts at load (exit 104). A changed value costs one rebuild on the Mac (a cold hana build measured 12 min 35 s); nothing in the mirror is deleted by hand.
+- The leftover check selects the current repository's mirror. A whole-Mac scope selects every mirror.
+- A shell or editor inside the selected mirror can match. Printed completion markers determine the remote result.
+- Remote commands use a non-login SSH shell outside the development checkout. They must set `MACOSX_DEPLOYMENT_TARGET` explicitly.
+- Below macOS 12.0, Swift concurrency linkage can fail at load. A changed deployment target requires a rebuild.
 - Guard limits: a checkout or any other copy of the scripts accepts the variables, so a worker that runs a copy still passes a hold. Report-only programs and variables outside the list (`VERIFY_MAC_RUNNER`, `LINT_CONFIG_READER`, `MAC_TEST_SESSIONS`, `MAC_TEST_SEND`, the `BUILDLOG_HOLD_*` files) are not guarded. A shell caller started through a link outside `scripts/` looks for `override_guard.sh` beside the link and stops with status 2.
-- Tests: every fixture that can reach the hold wait needs temporary `BUILD_HOLD_DIR`, `BUILD_HOLD_RELEASE_DIR` and `UNIT_ACTIVE_DIR` and cleared `BUILDLOG_CALL_ID` and `BUILDLOG_CALLER`; one that reaches the installed scripts through the real `HOME` rewrites the live release record. Run the suites from a worktree, not inside `~/.claude`, where every case that sets a listed variable meets the refusal. A test that changes `cycle.json` mid-wait writes it whole under `release_lock()` (`change_cycle`), never with `Path.write_text`. A case that reaches a hold-event write sets a temporary `BUILDLOG_DIR` and waits for the detached recorder before checking that no further event was written. The full `scripts/direct` suite takes about 12.5 minutes and is the only check that a sibling import loads where tests import a module as `scripts.<dir>.<file>`.
+- Tests use private `BUILD_HOLD_DIR`, `BUILD_HOLD_RELEASE_DIR`, `STAFF_FILE`, and run folders.
+  They clear `BUILDLOG_CALL_ID` and `BUILDLOG_CALLER`.
+  A fixture that reaches installed scripts through the real `HOME` can change the live release record.
+  Shared support and guarded suites call `override_guard.require_checkout(Path(__file__))` at import.
+  Installed scripts raise this error: `<suite file>: this suite runs from a checkout, not from the installed scripts under <home>/.claude/scripts; run it from a worktree.`
+  The guard gets the home from the account database and follows links.
+  Run the suites from a worktree.
+  The guard does not skip tests.
+  Tests change `cycle.json` under `release_lock()` through `change_cycle`.
+  Tests that write hold events use a private `BUILDLOG_DIR`.
+  They wait for the detached recorder before they check that no further event appears.
+  The complete `scripts/direct` suite takes about 12.5 minutes.
+  It also checks sibling imports when tests import a module as `scripts.<dir>.<file>`.
 - The test stand-in for `mac_run.sh` answers "not an ancestor" when the sha equals the clone head, where git answers "is an ancestor"; the bundle-path cases depend on that.
 
 ## Why
 
-- **Targets with their own rules, not one global hold.** natedev and the Mac fail for different reasons and have different capacity. One rule per target lets a natedev timing run hold natedev alone while tests keep reaching the Mac, and a new machine needs only a config entry and a settings file.
-- **Enforcement inside the tools.** A broadcast asking every session to stop depended on each agent obeying it and stopped Mac work too. `verify.sh` and the launch gate now wait or refuse by themselves, so the notice needs no action.
-- **Mac first, then natedev, never a held target.** The Mac is spare capacity, so it is tried first and natedev keeps its limits for everything else. Falling back to a held target would break the timing run the hold protects.
-- **The wait comes after the Mac attempt and before the cargo token.** A Mac run is never delayed by a natedev hold, and a call never waits for a hold while holding its run's cargo token.
-- **Release ends the hold at once.** Each recipient gets one notice, with no answer required. The memory gate orders the builds under its lock and starts each only when memory is available.
-- **The holder may launch its own apps.** A session holding natedev for a timing run needs its own app running; admitting it while another session's hold is also in force would break that session's timing. The hold file's name already is the session id, so no field was added.
-- **The guard compares files, not variables.** The installed root comes from the password database, so a worker cannot point the hold check at an empty directory by setting a variable or `HOME`. Tests keep their overrides because a checkout is a different file. Moving installed code to read no variable would have meant moving about 25 test files to per-process copies and adding a Python start to every build step.
-- **No process count or load cutoff on the Mac.** The user asked that apps running on the Mac never stop a build, and the count turned tests away whenever anyone built there. The claim already keeps two of our jobs for one repository apart, and the default is "go". The kept remote claim and the leftover check replace what the count used to catch after a lost run.
-- **An idle claim ends by itself.** Sessions claimed the Mac for their own work and then left the claim with nothing running; on one measured day 340 of 407 usable candidates declined `busy`. The watcher releases on a read-only activity check, never on the leftover check's answer, which kills what it finds, and messages only the holder, the one who can act.
-- **The report splits by host.** Mac steps with no recognized caller used to land in natedev's tables and Summary as `unknown (<Mac host>)`, while the offloaded runs appeared nowhere but a p50. Counting natedev alone keeps natedev's timings clean, and the Mac section shows the Mac's runs, times and failures.
-- **The deployment target, not an rpath.** One environment word fixes every crate in one place; crates that emit `-Wl,-rpath,/usr/lib/swift` cover only their own binaries.
-- **The power-profile comparison keys on the samples, like with like.** Every change the samples show gets a comparison, so no switch needs a hand-kept marker. Rows match step kind, caller and rebuild class so a cold build is never set against an edited-crate rebuild, and Change is withheld below 10 runs a side.
-- **One row per hold event, not per hold.** `forget` of one source file would otherwise leave half an interval. In-force state comes from the coordination records only, because an event can be lost.
+Separate target rules let a hold stop one machine while other machines keep working.
+The tools enforce holds before execution, so a notice needs no recipient action.
+The configured order uses free remote capacity before local capacity.
+Local admission still checks memory and Cargo ownership.
+
+A remote claim remains until cleanup confirms that its work ended.
+An idle claim watcher can release an unused claim through a separate activity check.
+[Mac step offload](mac-test-offload.md) defines those checks.
+
+A hold ends when its last holder file disappears.
+The memory gate then orders local builds without a release acknowledgement.
+The installed-script guard compares file identity, so tests can use private checkout state.
+
+Reports separate hosts and match comparable step kinds and rebuild classes.
+Hold events supply report evidence; coordination records determine current holds.
+
+Removal-log append, retention and readers take a separate stable lock before opening the log; retention replaces a complete temporary file, so a stopped pass keeps the rows and the next append uses the current log.
+
+Before deleting a linked worktree, the folder audit saves its source repositories beside the removal log; a rerun prunes those sources after the folder is gone and removes the record only after every prune succeeds.
+
+## Verify commands and metadata
+
+On natedev, Verify copies the clean `scripts/` tree at one commit before it enters the queue.
+Local steps use that copy through cleanup and detached result delivery.
+This prevents an install from changing local helper arguments during a wait.
+Configuration stays live.
+Remote routes use their current scripts. The pin does not cover them yet.
+Help and saved-pass queries use the current scripts.
+
+Every command uses `verify.sh <command> [<package>] [flags]`.
+No package selects the whole workspace.
+
+| Command | Selection |
+| --- | --- |
+| `check [<package>]` | Workspace check; a package owns feature names without a slash. |
+| `build [<package>]` | Workspace build; a package owns feature names without a slash. |
+| `test [<package>] [--test <name>]` | Workspace or package tests; an optional integration target uses `--test`. |
+| `lint [<package>] [--check]` | Workspace judgment and scoped local formatting. |
+| `doc [<package>]` | Workspace rustdoc against staged content. |
+| `example [<package>] [--name <name>]` | Workspace or named example selection. |
+| `final [<package>] [--saved] [--tree <tree>]` | Workspace check and selected tests, or a saved-pass query. |
+| `test,lint,doc [<package>]` | Run a comma list of `test`, `lint`, and `doc` in the given order. |
+| `check + lint + test hana + test hana_diegetic + doc --mac "Mac-only docs"` | Run a step list in the given order. |
+
+A comma list accepts one optional package and no verb flags. A lone `+` cannot be the package.
+A step list uses a lone `+` between `check`, `test`, `lint`, and `doc` steps.
+The splitter keeps `+` when a flag expects a value.
+Each step uses its own package and flags. A routing flag applies only to its step.
+Verify checks the argument form of every step before it starts the list. A usage error exits 2.
+Each step checks its package when it runs.
+The first failure ends either list with its status.
+A step list reports the command and exit status for each step it runs, including the package of a failed test step.
+On Linux, the parent initializes `BUILDLOG_RUN` once. Each step inherits it and uses its own call record.
+Both list forms keep the queue place during checkout, including for `doc`.
+The `doc` step acquires its own checkout and uses ordinary memory admission.
+It releases its grant without a memory handoff.
+The `doc` step counts in the repository's Verify run limit like each other step.
+A busy Mac leaves a mend step at its existing queue rank for the next placement.
+The Cargo token report uses the existing `wait_s` field to locate the end of the token wait.
+The `admission_wait_s` field totals the waits for memory, routing, holds, and the Cargo token.
+The `step_wait_s` field gives the wait for each step, including separate waits for mend and clippy.
+Verify counts the placement samples after it receives a grant, a refusal, or a confirmed cancellation.
+A confirmed cancellation includes the cancellation that Verify requests before lint formatting.
+The mend wait ends at the last queue reply before Verify cancels and starts formatting.
+The cancellation call takes about one second and adds no time to that wait.
+If Verify stops before it reads a final reply or a sample is missing, it records null for the step and admission totals.
+A skipped hold check records zero in `hold_wait_s`.
+A hold check without a valid sample records null.
+A standalone step with its own numbered copy uses `NO_RUN`.
+Steps with `NO_RUN` can leave their grants without a memory handoff.
+
+`parse_routing_arguments` removes routing flags into named shell values and returns the remaining `ARGS`.
+`parse_command_arguments` reads the command form.
+The caller restores positional arguments from `COMMAND_ARGS`.
+A refusal prints its reason and exits 2.
+An unknown command exits before detachment, run identity, target queries, or step records.
+The positional integration-test name, positional example name, `lint --workspace`, and `final-pass` forms refuse with the replacement usage.
+No alias accepts them.
+Call records use the package name or `workspace`.
+
+After help and saved-pass query exits, verify reads the Git top level.
+If the root has no `Cargo.toml`, Verify prints `verify.sh: <root> has no Cargo.toml; verify.sh checks Cargo repositories only` on stderr and exits 2.
+If the root has `scripts/copies/copies.py`, Verify also prints the `copies.py run` command on stderr.
+This refusal precedes environment setup and Cargo calls.
+
+A direct `gate.py --affected` call prints the `copies.py run` command with the Git worktree root and its current `HEAD`.
+The gate exits with status 1 before it requests placement.
+
+In a Claude session, use a detached run for the `claude_commands` affected gate.
+Set `RUN_FOLDER` as shown in [Targeted tests](merge-gate-and-test-speed.md#targeted-tests).
+Run this command from the worktree root.
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start \
+  --session-dir "${RUN_FOLDER}" --kind python-tests --label "Affected gate" -- \
+  ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
+  --repo . --commit HEAD -- ./scripts/lib/py scripts/production/gate.py --affected
+```
+
+Add `--module <module>` after `--affected` to select a module.
+Merge-line gates use `--tests-only`.
+
+The final run contract chooses the repository's unit gate when the root has no Cargo manifest.
+For `~/.claude` in a Claude session, use the detached affected gate above.
+No configuration maps repositories to unit gates.
+[Checkpoint documentation and final targets](rustdoc-once-and-final-targets.md) defines the Cargo doc and final behavior.
+
+`read_metadata` uses `GATE_METADATA` or runs `cargo metadata --no-deps --format-version 1`.
+`load_metadata` decodes it once through `verify_metadata.py` and saves the shell answers.
+The helper reads JSON on stdin and writes shell-quoted `NAME=value` answers.
+Requests cover members, example features, test targets, build targets, untested examples, workspace root, and target directory.
+Queries and early doc exits need no metadata helper.
+`dev_features.py` reads the root manifest directly in the per-run helper, so an invalid dev-feature list refuses before Cargo.
+
+`verify.sh check` passes `--all-targets`, so it compiles test, example and bench code as well as libraries and binaries.
+A compile error in test code therefore stops at check, before lint or a gate.
+`--all-targets` selects only the targets that exist, so a binary-only workspace checks successfully.
+
+`hash_stream` uses `sha256sum`, or `shasum -a 256` when the former is unavailable.
+It returns failure when the hash command fails.
+`lint_code_key` uses framed present or absent file bytes under `pipefail`.
+An unreadable file gives an empty key and a cache miss.
+
+`VERIFY_PY_TRACE=<file>` records one row per helper call: helper name, wall milliseconds, and CPU milliseconds.
+The CPU value excludes child processes.
+Inline helpers use `VERIFY_PY_HELPER` as their name.
+The trace runner records at exit, exec, or SIGTERM and preserves the signal status.
+Without the trace variable, the wrapper adds no interpreter start.
+Repository Python helpers use the `scripts/lib/py` interpreter shim.
+User-zone timestamps use the direct `python3 -S` helper path.
+Bash clocks use `EPOCHREALTIME`; the initial step write supplies the wall-to-monotonic offset.
+A wall-clock jump can move a retry deadline because that offset is read once.
+
+## Verify cache and tree cancellation
+
+`scripts/direct/tree_watch.py` owns both the verdict key and the watched-input key.
+`TreeInputs(args, metadata)` applies the call's scope to one Git snapshot.
+`--key --with-tree-content` also returns the key without script-file hashes.
+`cache_record` keeps a separate lazy tree-content read for a mismatching verdict key.
+A content key ignores touch-only changes.
+
+A lint key includes the compiler, mend, nightly rustfmt, clippy, and Taplo versions.
+Plain lint shares one key across packages. Verify checks a named package before it returns a cached lint result.
+Per-call version files avoid repeated probes.
+Unknown or empty tool versions prevent reuse and publication.
+`lint_code_key` covers verify.sh, the installed invoke.sh, and the selected lint configuration.
+A lint verdict cannot publish if that code key differs from its value at script load.
+The fix-loop change check uses tree content without script hashes.
+A lost-token status 125 is never cached.
+`cargo mend` status 125 ends lint with that status.
+
+Test verdict keys include the result environment policy and explicit forwarded values.
+The key reader receives explicit values through `VERIFY_RESULT_ENVIRONMENT_FD`.
+The build key excludes filter names and run-only `NEXTEST_*` values, except `NEXTEST_CARGO_PROFILE`.
+It includes both Cargo output roots.
+`refresh_test_build_inputs` refreshes the key at test start and after a build-hold wait.
+It also refreshes `BUILDLOG_TREE` when recording has started.
+`BUILDLOG_TREE` alone cannot prove a fresh test build.
+[Memory admission](build-memory-admission.md#test-selection-and-fresh-build-evidence) describes the freshness check.
+[Mac step offload](mac-test-offload.md) defines result-environment forwarding on every route.
+
+### Watched scope and exit 77
+
+A test watches its package, path dependencies, workspace-member manifests, and Cargo root inputs.
+Cargo root inputs are `Cargo.toml`, `Cargo.lock`, `rust-toolchain`, `rust-toolchain.toml`, and `.cargo/`.
+These paths use metadata's workspace root, which can differ from the Git root.
+Without a known workspace root, root inputs do not trigger cancellation.
+Files inside `UNIT_SESSION_DIR` and `UNIT_RUN_DIR` do not count.
+
+`start_tree_watch` and `finish_tree_watch` enclose nextest, including a remote nextest run.
+Lint watches only the clippy judgment after mend, fixes, and formatting.
+Other commands have no tree watcher.
+The watcher checks every `VERIFY_TREE_WATCH_S` seconds, with a default of five seconds.
+A changed nonempty key writes `FIRED`, records the changed path, and sends USR2 to the parent.
+An unreadable snapshot cannot prove a change and does not fire.
+A missing parent ends the watcher with status 3.
+
+`cancel_tree_run` stops the watcher and remote runner, releases the Cargo token, and stops the local step group.
+It removes this call's token waiter files, including `.again`, and its recorded memory resources.
+It records `cancelled`, prints the resubmit message, and exits `TREE_CHANGED_STATUS=77`.
+It writes no verdict cache and starts no retry.
+The final `cache_record` tree check still prevents a stale pass.
+Progress history uses `canceled`; `finish_activity` converts the build log's `cancelled` spelling.
+
+The build report excludes `cancelled` from failure counts.
+Detached run output identifies exit 77 as cancellation and requests resubmission.
+`merge_checkpoint.stop_cancelled_test` stops on a first or flaky-test rerun with status 77.
+It performs no retry or rollback.
+A child handoff writes `checkpoint-tests-pending/<checkpoint>` before merging.
+A resumed handoff runs those tests before any push or promotion and removes the marker after success.
+
+### Signal ownership and output
+
+`verify_interrupted` handles a local group stop and records exit 128 plus INT, TERM, or HUP.
+`verify_interrupted` and `hold_interrupted` ignore repeated signals during cleanup.
+The parent retains `RUN_STEP_PID`, including during mend.
+The existing `run()` tee captures `MEND_LOG`; an outer pipeline must not hide the step PID in another shell.
+
+`run_log_tee` ignores INT, TERM, and HUP and reads to EOF with `tee -i`.
+This preserves the last cleanup output and avoids SIGPIPE status 141.
+The local stop path waits for the step leader.
+It does not prove that every stopped descendant has exited before verify releases its resources.
+[Pending verify work](../plans/verify.md) records that remaining limit.
+Remote launch signals use `find_mac_runner_pid` and the rules in [Mac step offload](mac-test-offload.md).
+
+## Cargo token ownership and wait holders
+
+`config/direct.conf` supplies `verify_token_hold_seconds` and `verify_token_renew_seconds`.
+The shipped values are 3600 and 60 seconds.
+The renewal interval cannot exceed one third of the lease.
+`start_token_renewer` and `stop_token_renewer` maintain one renewer while a step command runs.
+No placement, memory, remote claim or hold wait holds the token, so no wait renews it.
+`renew_token` passes `--pid $$` to `board.sh renew`.
+An inconclusive busy guard returns 2 and does not end renewal.
+A different recorded holder PID refuses renewal.
+
+The renewer records only its own sleep PID.
+Its launch flag and prior-job value recover `$!` before the PID assignment when a signal arrives during launch.
+Its trap stops and waits only for that sleep.
+A bare `wait` or `kill $(jobs -p)` can reach inherited jobs that the subshell did not start.
+
+`board.sh` retains an expired token when the live holder and recorded process group still match.
+`scripts/lib/process_start.py` supplies `Started`, `Zombie`, `Gone`, and `Unreadable` process-start results.
+Linux reads field 22 from the process stat file; Darwin uses `ps -o lstart=` under `LC_ALL=C TZ=UTC`.
+Different result kinds never compare equal.
+Unreadable start evidence retains ownership; a gone owner or a different start permits reclamation.
+All token, claim, and watcher readers must use the same host-specific start form.
+
+`STEP_OWNER_PY` checks ownership before a step starts.
+Lost ownership writes `VERIFY_TOKEN_LOST_FILE` and returns 125 without running the command.
+`buildlog_retry_unstarted_step` releases memory, reacquires the token, and repeats admission without recording an attempt result.
+`run()` wraps `run_step` and `finish_step_token`.
+It releases a token that the step acquired on success, failure, or an early return.
+It preserves a token that the caller already owned.
+The detached sweep calls `run_once` without board acquisition, so a verify call cannot wait on its sweep's token.
+
+`release_token` keeps `.given_back` across repeated releases from pipeline shells.
+`sync_token_state` checks that mark before either acquisition path.
+Only `token_acquired` removes it after successful acquisition.
+A local formatter uses `acquire_token local`, so a preceding remote step cannot send formatting to another target.
+
+### Recorded wait holders
+
+`phase_wait_start` supplies resource kind, resource, and a session or unit to the progress recorder.
+An absent identity records `HolderNotNamed`.
+`wait-holder` records a changed holder or its disappearance.
+No separate holder watcher runs beside a wait.
+
+Token lookup checks the roster key, implementation-worker slot or file stem, roster slot, then the herdr pass record.
+The herdr match uses the dispatch key or one matching `worker_name`.
+One staff identity resolves through the staff row's `current_session`.
+Missing or ambiguous matches give no session.
+The fallback unit comes from `unit_runs.run_owner`; `director` uses `unit_runs.director`.
+The lookup cache uses `slot:holder_pid` and retries unresolved identities on the next observation.
+
+Hold waits read `hold_waited_on`.
+Remote waits read overlapping claims owned by live runs of another session.
+Memory waits read the `holder <json>` event, including explicit `none`.
+The event pipe can open separate intervals after a refused remote claim while preserving the first queued time.
+A failed memory close writes `phase-close.<pid>.memory.<id>` for a later close attempt.
+
+A pinned target waits only while another live session holds its target claim.
+This includes a Linux reserve that loses a claim race and returns 1.
+Other refused answers retain their refusal.
+The pinned interval closes before execution starts, and a remote reservation closes the Cargo-token interval.
+Pinned routing skips the ordinary remote retry delay.
+Token wait timestamps read `scripts/lib/user_zone.py` directly and need no `USER_ZONE_SCRIPT` variable.
+
+
+## Synchronous verify helpers
+
+`verify.sh` starts `verify_helper.py` with `coproc` before its first synchronous helper call.
+The helper imports each Python program once and calls its existing `main` on the main thread.
+Each request carries the arguments, environment, working directory, and input text.
+The helper restores this state after each call.
+Each call runs in a copy of the helper's context, so a `ContextVar` value lasts for one call, as in its own process.
+It returns the exit status and captured output to the caller.
+The helper replays stderr when each call ends.
+The helper exits when its input pipe closes.
+Group signals can also end the helper.
+On Linux, the kernel sends SIGKILL to the helper when its parent exits.
+The helper checks its parent again after it sets this Linux option.
+It also checks for a changed parent after each one-second input timeout.
+Its idle process holds no caller output pipe.
+
+The background tree watcher keeps its own PID and signal handlers.
+The detached step recorders from `invoke.sh` also keep their own processes.
+Shell fixtures and scripts with no line that starts `def main(` use their original process path.
+The helper finds that line with a text search, not a parse.
+The helper changes only the environment names that differ between calls.
+A failed helper request also uses that path. A `SystemExit` while the helper loads a program is a failed request.
+The change does not wrap or re-execute `verify.sh`.
+
+`VERIFY_PY_TRACE` retains one timing row for each helper call.
+The adjacent `.calls` file records each shared call's program file name and first argument, separated by a tab.
+Fallback calls appear only in the interpreter wrapper's observations.
+Calls inside `verify_helper.py` therefore remain visible without claiming another process start.

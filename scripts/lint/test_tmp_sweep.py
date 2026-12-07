@@ -1,43 +1,79 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
 """Tests for tmp_sweep.py on fabricated /tmp roots and a fabricated /proc. Times are two days ahead
 of the clock, so every file a test writes is old, ctime included, unless the test moves it."""
 
 from __future__ import annotations
 
+from scripts.agents import remote
+
+import hashlib
 import io
+import fcntl
 import json
 import os
+from errno import EACCES, EIO
+import select
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Generator, Iterator
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from collections.abc import Iterator
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, cast, override
+from functools import cached_property
+from typing import AnyStr, TextIO, cast, override
 from unittest import mock
 
-import tmp_sweep
-if TYPE_CHECKING:
-    from ..lib import scratch
-    from ..message import sessions
-else:
-    import scratch  # on the path once tmp_sweep has put scripts/lib there
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "message"))
-    import sessions
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
+from scripts.lint import tmp_sweep
+from scripts.mac_test import nextest_log
+from scripts.direct import recorder_state
+from scripts.copies.copies_test_support import copies_environment
+from scripts.lib import build_folders, copy_record, removal_guard, scratch, test_hang_guard, time_limit
+from scripts.message import sessions
+from scripts.production import staff
+from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file
+
+from scripts.lib import conf, unit_runs
+from scripts.herdr import worker_panes
+from scripts.herdr.test_worker_panes import PaneWorld
+from scripts.lib.atomic_file import write_text_atomic
+from scripts.herdr import herdr
+from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
+from scripts.lint.memory_test_support import write_config_fixture
 
 DAY = 86_400
 LIVE_SESSION = "11111111-2222-3333-4444-555555555555"
 ENDED_SESSION = "66666666-7777-8888-9999-000000000000"
+WORKER_SESSION = fixture_runtime_id("tmp-sweep-worker")
 PROJECT = "-home-natepiano-rust-hana"
+
+
+def setUpModule() -> None:
+    home = unittest.enterModuleContext(tempfile.TemporaryDirectory())
+    unittest.enterModuleContext(mock.patch.dict(os.environ, {"HOME": home}))
+    _ = unittest.enterModuleContext(fake_cargo_output_roots())
+
+
+def clean_git_environment() -> dict[str, str]:
+    environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    return environment | {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", **NO_DETACHED_MAINTENANCE}
 
 
 def write(path: Path, text: str = "x" * 4096) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     _ = path.write_text(text)
     return path
+
+
+def remove_marker(path: Path) -> None:
+    if path.is_dir():
+        path.rmdir()
+    else:
+        path.unlink()
 
 
 def fake_process(proc: Path, pid: int, *, cwd: str = "/", fds: tuple[str, ...] = (), maps: str = "") -> None:
@@ -48,6 +84,18 @@ def fake_process(proc: Path, pid: int, *, cwd: str = "/", fds: tuple[str, ...] =
     for number, target in enumerate(fds):
         (entry / "fd" / str(number)).symlink_to(target)
     _ = (entry / "maps").write_text(maps)
+    fake_process_status(entry, "S")
+
+
+def fake_process_status(process: Path, state: str, *, capabilities: int = 0, threads: int = 1) -> None:
+    uid = os.geteuid()
+    _ = (process / "status").write_text(
+        f"State:\t{state}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"
+        + f"CapPrm:\t{capabilities:016x}\nThreads:\t{threads}\n")
+
+
+def fake_caller_capabilities(proc: Path, capabilities: int = 0) -> None:
+    _ = write(proc / "self" / "status", f"CapPrm:\t{capabilities:016x}\n")
 
 
 BOOT = 1000
@@ -55,6 +103,7 @@ BOOT = 1000
 
 def fake_start(proc: Path, pid: int, start: float, *arguments: str) -> None:
     """A /proc/<pid> entry that started at start with arguments, as verify_running reads it."""
+    fake_process(proc, pid)
     _ = write(proc / "stat", f"cpu 0\nbtime {BOOT}\n")
     ticks = round((start - BOOT) * os.sysconf("SC_CLK_TCK"))
     _ = write(proc / str(pid) / "stat", f"{pid} (a b) S " + "0 " * 18 + f"{ticks} 0 0\n")
@@ -62,6 +111,10 @@ def fake_start(proc: Path, pid: int, start: float, *arguments: str) -> None:
 
 
 class TmpSweepCase(unittest.TestCase):
+    @cached_property
+    def pane_world(self) -> PaneWorld:
+        return PaneWorld()
+
     tmp: Path = Path()
     unit: Path = Path()
     delegate: Path = Path()
@@ -71,10 +124,14 @@ class TmpSweepCase(unittest.TestCase):
     state: Path = Path()
     now: float = 0.0
     live: frozenset[str] | None = None
+    plan: removal_guard.RemovalList = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
 
     @override
     def setUp(self) -> None:
         base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, clean_git_environment() | {"HOME": str(base)}, clear=True))
+        _ = (base / "staff.json").write_text('{"schema": 2, "rows": []}')
+        self.enterContext(isolated_staff_file(base / "staff.json", {"CODEX_HOME": str(base / "codex")}))
         self.tmp = base / "claude"
         self.unit = self.tmp / "unit"
         self.delegate = self.tmp / "delegate"
@@ -86,12 +143,31 @@ class TmpSweepCase(unittest.TestCase):
             folder.mkdir(parents=True)
         registry = base / "sessions"
         registry.mkdir()
+        environment = copies_environment(base)
+        _ = write_config_fixture(Path(environment["CONF_DIR"]) / "build_folders.conf",
+            "patterns.legacy-stable={purpose}\nprefixes.verify-copy=verify-copy.{owner}.\n"
+            + "prefixes.verify-hold=verify-hold.{owner}.\nnames.suffix_length=8\n"
+            + "patterns.legacy-unique={purpose}{suffix}\n"
+            + f"roots.build={base / 'build'}\nroots.build.natedev={base / 'build'}\n"
+            + f"roots.workspace={base / 'worktrees'}\n"
+            + f"removal.path_templates.{conf.local_host_key_name()}={base / 'build'}/<repo>/<unit>/<short>\n")
+        (base / "build").mkdir()
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "NOTIFIER_SESSIONS_DIR": str(registry), "SHUTDOWN_STATE_DIR": str(base / "shutdown"),
             "BUILDLOG_DIR": str(base / "buildlog"),
+            **environment,
         })))
+        self.addCleanup(self.pane_world.process_directory.cleanup)
+        pane_patches = [
+            cast(object, self.enterContext(mock.patch.object(worker_panes, "_client", return_value=self.pane_world))),
+            cast(object, self.enterContext(mock.patch.object(herdr, "native_process", side_effect=self.pane_world.native_process))),
+            cast(object, self.enterContext(mock.patch.object(herdr, "_startup_processes", side_effect=self.pane_world.descendants))),
+        ]
+        self.addCleanup(pane_patches.clear)
         self.now = time.time() + 2 * DAY
         _ = self.enterContext(mock.patch.object(tmp_sweep, "state_dir", return_value=self.state))
+        _ = self.enterContext(mock.patch.object(tmp_sweep, "TMP_ROOT", str(base / "default-tmp")))
+        _ = self.enterContext(mock.patch.object(tmp_sweep, "SYSTEM_TEMP_ROOT", str(base / "system-tmp")))
         # A private default root exposes callers that fail to set their session roots.
         default_session = write(base / "default-session" / ENDED_SESSION / "file").parents[1]
         _ = self.enterContext(mock.patch.object(tmp_sweep, "SESSION_TEMP_ROOT", str(default_session)))
@@ -102,6 +178,25 @@ class TmpSweepCase(unittest.TestCase):
         return tmp_sweep.default_roots(str(self.tmp), (str(self.delegate), str(self.unit)), (str(self.session_root),), (),
                                        (str(self.tmp / "scratch"),), (), (str(self.tmp / "session"),))
 
+    def run_owner(self, run: Path, session: str) -> staff.StaffRow:
+        owner = fixture_member("showrunner", name="sweep")
+        unit = fixture_member("unit", name=run.name, parent=owner.id, runtime_id=session)
+        _ = write(run / "progress_history_state.json", json.dumps({unit_runs.OWNER_FIELD: unit.id}))
+        return unit
+
+    def open_run(self, run: Path, session: str) -> staff.StaffRow:
+        record = staff.local_snapshot()
+        row = record.by_current_session(session)
+        if row is None:
+            state = run / unit_runs.STATE_FILE
+            fields = cast(dict[str, object], json.loads(state.read_text())) if state.is_file() else {}
+            identity = fields.get(unit_runs.OWNER_FIELD)
+            row = record.by_id(staff.StaffId(identity)) if isinstance(identity, str) else None
+        if row is None:
+            runtime = session if session in (LIVE_SESSION, ENDED_SESSION) else fixture_runtime_id(session)
+            row = fixture_member("showrunner", name="owner-" + session[:8], runtime_id=runtime)
+        return staff.set_run(row.id, staff.OpenRun(run))
+
     def unreadable_sessions(self) -> None:
         self.live = None
 
@@ -109,12 +204,108 @@ class TmpSweepCase(unittest.TestCase):
         os.utime(path, (self.now - 3600, self.now - 3600), follow_symlinks=False)
 
     def sweep(self, dry_run: bool = False) -> tmp_sweep.Sweep:
-        return tmp_sweep.sweep(dry_run, self.roots(), self.now, str(self.proc))
+        self.plan = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
+        mode = removal_guard.ListMode.PRINT_ONLY if dry_run else self.plan
+        return tmp_sweep.sweep(dry_run, self.roots(), self.now, str(self.proc), plan=mode)
+
+    def approve(self, plan: Path) -> str:
+        data = plan.read_bytes()
+        top = self.tmp.parent / "build"
+        guard = removal_guard.read(build_top=top, mount_reader=lambda: (Path("/"), top),
+                                   names=removal_guard.KnownNames(frozenset(), frozenset()))
+        output = io.StringIO()
+        with mock.patch.object(removal_guard, "read", return_value=guard), redirect_stdout(output):
+            self.assertEqual(removal_guard.remove_list(plan, hashlib.sha256(data).hexdigest()), 0)
+        return output.getvalue()
+
+    def assert_reviewed(self, path: Path) -> None:
+        row = self.plan.rows[path]
+        self.assertEqual(row.fingerprint, "")
+        self.assertIn(f"kept {str(path)!r}", self.approve(self.plan.publish()))
+        self.assertTrue(os.path.lexists(path))
+
+
+    def assert_run_tmp_entries(self, run: Path, reason: tmp_sweep.RunKeepReason) -> None:
+        idle = write(run / "tmp" / "idle" / "file").parent
+        fresh = write(run / "tmp" / "fresh" / "file").parent
+        self.recent(fresh / "file")
+        used = write(run / "tmp" / "used" / "file").parent
+        pid = 100 + len(list(self.proc.iterdir()))
+        fake_process(self.proc, pid, fds=(str(used / "file"),))
+        phase_idle = write(run / "phases" / "closed" / "file").parent
+        phase_open = write(run / "phases" / "open" / "file").parent
+        phase_parked = write(run / "phases" / "older-open" / "file").parent
+        phase_named = write(run / "phases" / "adhoc" / "file").parent
+        phase_fresh = write(run / "phases" / "fresh" / "file").parent
+        self.recent(phase_fresh / "file")
+        phase_used = write(run / "phases" / "used" / "file").parent
+        phase_pid = pid + 1
+        fake_process(self.proc, phase_pid, fds=(str(phase_used / "file"),))
+        state_path = run / unit_runs.STATE_FILE
+        state = cast(dict[str, object], json.loads(state_path.read_text())) if state_path.exists() else {}
+        _ = state_path.write_text(json.dumps({**state, "open_phases": [{"id": "older-open"}, {"id": "ad hoc"}, {"id": "open"}]}))
+        eligible = reason in (tmp_sweep.RunKeepReason.DIRECTOR, tmp_sweep.RunKeepReason.SESSION_WORKTREE)
+        if eligible:
+            with mock.patch.object(recorder_state, "read_open_phase_ids", side_effect=ValueError("fixture unreadable state")):
+                kept = self.sweep(dry_run=True)
+            self.assertIn(str(phase_idle), kept.kept[tmp_sweep.UNREADABLE])
+            judged = next(entry for entry in tmp_sweep.judge_entries(self.roots(), self.now, str(self.proc))
+                          if isinstance(entry, tmp_sweep.ClosedPhaseEntry) and entry.path == str(phase_idle))
+            phases = run / "phases"
+            moved = run / "saved-phases"
+            _ = phases.rename(moved)
+            phases.symlink_to(moved, target_is_directory=True)
+            refused = tmp_sweep.Sweep()
+            try:
+                self.assertFalse(tmp_sweep.remove_entry(judged, refused, False))
+                self.assertTrue((moved / "closed" / "file").is_file())
+                self.assertIn(str(phase_idle), refused.kept["its phases parent changed"])
+            finally:
+                phases.unlink()
+                _ = moved.rename(phases)
+        if reason is tmp_sweep.RunKeepReason.SESSION_WORKTREE:
+            plan = run.parent.parent.parent / "closed-phase-plan.json"
+            status, output = self.command("--plan", str(plan))
+            self.assertEqual(status, 0, output)
+            self.assertIn(str(phase_idle), tmp_sweep.planned_removals(plan))
+            self.assertTrue(phase_idle.is_dir())
+            self.assertNotIn(str(phase_open), tmp_sweep.planned_removals(plan))
+            self.assertTrue(phase_idle.is_dir())
+        result = self.sweep()
+        self.assertTrue(phase_idle.exists())
+        if eligible:
+            self.assert_reviewed(phase_idle)
+        self.assertTrue((run / "phases").is_dir())
+        self.assertTrue(phase_open.is_dir())
+        self.assertTrue(phase_parked.is_dir())
+        self.assertTrue(phase_named.is_dir())
+        self.assertTrue(phase_fresh.is_dir())
+        self.assertTrue(phase_used.is_dir())
+        if eligible:
+            self.assertIn(str(phase_open), result.kept[tmp_sweep.PHASE_OPEN])
+            self.assertIn(str(phase_parked), result.kept[tmp_sweep.PHASE_OPEN])
+            self.assertIn(str(phase_named), result.kept[tmp_sweep.PHASE_OPEN])
+            self.assertIn(str(phase_fresh), result.kept[tmp_sweep.RECENT])
+            self.assertIn(f"{phase_used}: pid {phase_pid} holds a file open in it", result.kept[tmp_sweep.IN_USE])
+        self.assert_reviewed(idle)
+        self.assertTrue(fresh.is_dir())
+        self.assertTrue(used.is_dir())
+        self.assertTrue((run / "tmp").is_dir())
+        self.assertTrue(run.is_dir())
+        self.assertIn(str(run), result.kept[reason.value])
+        self.assertIn(str(fresh), result.kept[tmp_sweep.RECENT])
+        self.assertIn(f"{used}: pid {pid} holds a file open in it", result.kept[tmp_sweep.IN_USE])
 
     def run_once(self, dry_run: bool = False) -> tuple[int, str]:
         output = io.StringIO()
         with redirect_stdout(output), redirect_stderr(io.StringIO()):
             status = tmp_sweep.run(dry_run, self.now, self.roots(), str(self.proc))
+        lines = output.getvalue().splitlines()
+        if plans := [Path(line.removeprefix("removal list: ")) for line in lines if line.startswith("removal list: ")]:
+            self.plan = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
+            for line in plans[0].read_text().splitlines():
+                row = removal_guard.ListedEntry.parse(line)
+                self.plan.rows[row.path] = row
         return status, output.getvalue()
 
     def command(self, *arguments: str) -> tuple[int, str]:
@@ -131,31 +322,311 @@ class TmpSweepCase(unittest.TestCase):
         return [cast(dict[str, object], json.loads(line)) for line in lines]
 
 
+class CopyTests(TmpSweepCase):
+    def test_expired_lock_removal_leaves_the_fresh_lease_without_a_folder(self) -> None:
+        folder = self.tmp / "scratch" / "report"
+        lock = write(folder.with_name(folder.name + ".lock"))
+        lease = write(folder.with_name(folder.name + ".lease.json"), "fresh lease")
+        os.utime(lock, (self.now - 10 * DAY, self.now - 10 * DAY))
+        self.recent(lease)
+
+        result = self.sweep()
+
+        self.assertEqual([entry["path"] for entry in result.deleted], [str(lock)])
+        self.assertFalse(folder.exists())
+        self.assert_reviewed(lock)
+        self.assertEqual(lease.read_text(), "fresh lease")
+
+    def test_busy_absent_copy_does_not_block_later_recovery_or_the_sweep(self) -> None:
+        pair = self.tmp / "copies/pair"
+        pair.mkdir(parents=True)
+        first, second = pair / "a-busy", pair / "b-ready"
+        for path in (first, second):
+            scratch.atomic_record(scratch.removal_mark(path), {"task": "gate:recover"})
+            scratch.atomic_record(scratch.cargo_removal_mark(path), [])
+        with first.with_name(first.name + ".lock").open("a") as lock, redirect_stderr(io.StringIO()):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.sweep()
+        self.assertNotIn(first, self.plan.rows)
+        self.assertEqual(result.failed, [])
+        self.assertTrue(scratch.removal_mark(first).is_file())
+        self.assertTrue(scratch.cargo_removal_mark(first).is_file())
+        self.assertTrue(scratch.removal_mark(second).exists())
+        self.assertTrue(scratch.cargo_removal_mark(second).exists())
+
+    now: float = 0.0
+
+    def test_unregistered_checkout_review_does_not_call_cargo_cleanup(self) -> None:
+        checkout = write(self.tmp / "old-checkout" / "file").parent
+        self.now += 8 * DAY
+        with mock.patch.object(scratch, "clean_cargo_outputs") as clean:
+            _ = self.sweep()
+            self.assert_reviewed(checkout)
+        clean.assert_not_called()
+
+    def test_review_keeps_a_folder_with_cargo_output(self) -> None:
+        checkout = write(self.tmp / "kept-checkout" / "Cargo.toml").parent
+        output = write(self.tmp.parent / "cargo" / "output")
+        self.now += 8 * DAY
+        with mock.patch.object(scratch, "clean_cargo_outputs") as clean:
+            _ = self.sweep()
+            self.assert_reviewed(checkout)
+        clean.assert_not_called()
+        self.assertTrue(output.is_file())
+
+    def test_private_root_never_selects_the_live_copies_authority(self) -> None:
+        authority_root = self.tmp.parent / "authority copies"
+        with mock.patch.object(copy_record, "copies_root", return_value=authority_root) as authority:
+            roots = tmp_sweep.default_roots(str(self.tmp), (), (), (), (), (), ())
+        self.assertEqual(roots.copies, (str(self.tmp / "copies"),))
+        self.assertNotIn(str(authority_root), roots.all())
+        authority.assert_not_called()
+
+    def test_default_root_reads_the_current_copies_authority(self) -> None:
+        former = self.tmp.parent / "former copies"
+        cache = self.tmp.parent / "dataclass-code"
+        for name in ("first copies", "second copies"):
+            authority_root = self.tmp.parent / name
+            with (mock.patch.object(copy_record, "copies_root", return_value=authority_root) as authority,
+                  mock.patch.object(copy_record, "FORMER_COPIES_ROOT", former),
+                  mock.patch.object(tmp_sweep, "dataclass_code_root", return_value=str(cache)),
+                  mock.patch.object(tmp_sweep, "TMP_ROOT", str(self.tmp))):
+                roots = tmp_sweep.default_roots(str(self.tmp), run_roots=(), session_roots=(), temp_roots=(),
+                                               scratch_roots=(), wide_roots=(), session_temp_roots=())
+            self.assertEqual(roots.copies, (str(authority_root), str(former)))
+            self.assertEqual(roots.dataclass_code, (str(cache),))
+            authority.assert_called_once_with()
+
+    def copy(self, name: str, **fields: object) -> Path:
+        path = self.tmp / "copies" / "show-maker" / name
+        path.mkdir(parents=True)
+        record: dict[str, object] = {"task": "until:2000-01-01T0000Z", "owner_unit": "maker-unit"}
+        record.update(fields)
+        _ = write(path / copy_record.RECORD, json.dumps(record))
+        self.enterContext(mock.patch.dict(os.environ, {"SCRATCH_COPIES_ROOT": str(self.tmp / "copies")}))
+        self.now = self.now + 8 * DAY
+        return path
+
+    def test_copy_entries_are_individual_and_empty_pair_goes_after_last_copy(self) -> None:
+        old = self.copy("old")
+        live = self.copy("live", task="gate:live")
+        result = self.sweep()
+        self.assert_reviewed(old)
+        self.assertTrue(live.exists())
+        self.assertTrue(live.parent.exists())
+        self.assertIn(str(self.tmp / "copies"), result.kept[tmp_sweep.ROOT])
+        _ = write(live / copy_record.RECORD, json.dumps({"task": "until:2000-01-01T0000Z"}))
+        self.now = self.now + 8 * DAY
+        _ = self.sweep()
+        self.assert_reviewed(live)
+        self.assertTrue(live.parent.exists())
+        self.assertTrue((self.tmp / "copies").is_dir())
+
+    def test_dry_run_does_not_add_a_busy_mark_to_an_unregistered_copy(self) -> None:
+        path = self.copy("unknown")
+        (path / copy_record.RECORD).unlink()
+        _ = self.sweep(True)
+        self.assertFalse((path / scratch.BUSY).exists())
+
+    def test_sweep_keeps_the_copy_and_its_removal_records(self) -> None:
+        path = self.copy("with-intent")
+        mark = scratch.removal_mark(path)
+        saved = {"task": "gate:recover"}
+        scratch.atomic_record(mark, saved)
+        payload = write(path / "source", "keep source")
+        _ = self.sweep()
+        self.assertEqual(json.loads(mark.read_text()), saved)
+        self.assertEqual(payload.read_text(), "keep source")
+
+    def test_review_preserves_the_borrowed_parent(self) -> None:
+        parent = self.copy("parent")
+        child = self.copy("child", borrows_from=str(parent / ".git"))
+        _ = self.sweep()
+        self.assert_reviewed(child)
+        self.assertTrue(parent.is_dir())
+        self.assertTrue((child / copy_record.RECORD).is_file())
+
+    def test_review_keeps_new_work_with_current_and_legacy_marks(self) -> None:
+        for version in ("current", "legacy"):
+            with self.subTest(version=version):
+                path = self.copy(f"pending-{version}")
+                mark = scratch.removal_mark(path)
+                fields: dict[str, object] = {"task": "gate:recover"}
+                if version == "current":
+                    fields["removal_version"] = scratch.REMOVAL_VERSION
+                scratch.atomic_record(mark, fields)
+                work = write(path / "new-work.txt", "work created after the removal intent")
+                _ = self.sweep()
+                self.assertEqual(json.loads(mark.read_text()), fields)
+                self.assertEqual(work.read_text(), "work created after the removal intent")
+
+    def test_review_does_not_resume_partial_git_removal(self) -> None:
+        path = self.copy("partial-git")
+        _ = subprocess.run(["git", "-C", str(path), "init", "-q"], check=True, capture_output=True)
+        (path / ".git/HEAD").unlink()
+        mark = scratch.removal_mark(path)
+        scratch.atomic_record(mark, {"task": "gate:recover"})
+        work = write(path / "new-work.txt", "keep work after partial deletion")
+        _ = self.sweep()
+        self.assertTrue(mark.is_file())
+        self.assertEqual(work.read_text(), "keep work after partial deletion")
+
+    def test_reused_path_keeps_the_new_owners_work_and_old_mark(self) -> None:
+        path = self.copy("reused")
+        info = path.stat()
+        _ = path.rename(path.with_name("former"))
+        mark = scratch.removal_mark(path)
+        scratch.atomic_record(mark, {"task": "gate:recover", "copy_path": str(path),
+                                     "copy_device": info.st_dev, "copy_inode": info.st_ino})
+        path.mkdir()
+        work = write(path / "ordinary", "new owner's work")
+        _ = self.sweep()
+        self.assertTrue(mark.is_file())
+        self.assertEqual(work.read_text(), "new owner's work")
+
+    def test_busy_copy_keeps_even_without_a_record_and_rechecks_before_delete(self) -> None:
+        path = self.copy("busy")
+        (path / copy_record.RECORD).unlink()
+        with (path / ".claude-busy").open("w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_SH)
+            result = self.sweep()
+        self.assertTrue(path.is_dir())
+        self.assertTrue(any("busy" in reason and str(path) in paths for reason, paths in result.kept.items()))
+        _ = write(path / copy_record.RECORD, json.dumps({"task": "until:2000-01-01T0000Z"}))
+        _ = self.sweep()
+        self.assert_reviewed(path)
+
+    def test_open_phase_and_unknown_records_survive_at_any_age(self) -> None:
+        run = self.tmp.parent / "run"
+        progress = write(run / "progress_history_state.json", json.dumps({"open_phases": [{"id": "21", "status": "active"}]}))
+        live = self.copy("phase", task="phase:maker-unit/21", run_dir=str(run), phase_id="21")
+        unknown = self.copy("unknown")
+        _ = (unknown / copy_record.RECORD).write_text("bad json")
+        self.now += 30 * DAY
+        result = self.sweep(True)
+        self.assertTrue(live.is_dir())
+        self.assertTrue(unknown.is_dir())
+        self.assertNotIn(str(live), [entry["path"] for entry in result.deleted])
+        self.assertTrue(any("record" in reason and str(unknown) in paths for reason, paths in result.kept.items()))
+        _ = progress.write_text("bad progress")
+        result = self.sweep()
+        self.assertTrue(live.is_dir())
+        self.assertTrue(any("progress" in reason and str(live) in paths for reason, paths in result.kept.items()))
+
+    def test_landed_copy_needs_seven_idle_days_and_readable_target(self) -> None:
+        path = self.copy("landed", task="landed:maker-unit/work", land_target="origin/main",
+                         source_path=str(self.tmp / "copies" / "show-maker" / "landed"))
+        environment = clean_git_environment()
+        for arguments in (("init", "-q"),
+                          ("-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-qm", "base"),
+                          ("remote", "add", "origin", "https://example.invalid/repo.git"),
+                          ("update-ref", "refs/remotes/origin/work", "HEAD"),
+                          ("update-ref", "refs/remotes/origin/main", "HEAD")):
+            _ = subprocess.run(["git", "-C", str(path), *arguments], check=True, capture_output=True, env=environment)
+        scratch.exclude_copy_metadata(path)
+        self.now = time.time() + DAY
+        _ = self.sweep()
+        self.assertTrue(path.is_dir())
+        _ = subprocess.run(["git", "-C", str(path), "update-ref", "-d", "refs/remotes/origin/main"],
+                           check=True, capture_output=True, env=environment)
+        self.now += 30 * DAY
+        result = self.sweep()
+        self.assertTrue(path.is_dir())
+        self.assertTrue(any("land target" in reason and str(path) in paths for reason, paths in result.kept.items()))
+        _ = subprocess.run(["git", "-C", str(path), "update-ref", "refs/remotes/origin/main", "HEAD"],
+                           check=True, capture_output=True, env=environment)
+        _ = self.sweep()
+        self.assert_reviewed(path)
+
+    def test_landed_dry_run_keeps_a_copy_that_needs_a_remote_check(self) -> None:
+        path = self.copy("stale-landed", task="landed:maker-unit/work", land_target="origin/main",
+                         source_path=str(self.tmp / "copies" / "show-maker" / "stale-landed"))
+        remote = self.tmp.parent / "landed-origin.git"
+        trace = self.tmp.parent / "landed.trace"
+        trace.touch()
+        environment = clean_git_environment() | {"GIT_ALLOW_PROTOCOL": "file"}
+        for arguments in (("init", "-q"),
+                          ("init", "--bare", "-q", str(remote)),
+                          ("-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-qm", "base"),
+                          ("remote", "add", "origin", str(remote)),
+                          ("push", "-q", "origin", "HEAD:refs/heads/work", "HEAD:refs/heads/main"),
+                          ("-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-qm", "published"),
+                          ("push", "-q", str(remote), "HEAD:refs/heads/published")):
+            _ = subprocess.run(["git", "-C", str(path), *arguments], check=True, capture_output=True, env=environment)
+        scratch.exclude_copy_metadata(path)
+        with (mock.patch.dict(os.environ, {**environment, "GIT_TRACE": str(trace)}),
+              mock.patch.object(time_limit, "capture", wraps=time_limit.capture) as query):
+            result = self.sweep(True)
+            query.assert_not_called()
+        self.assertTrue(path.is_dir())
+        self.assertNotIn(str(path), [entry["path"] for entry in result.deleted])
+        self.assertTrue(any("a remote check is needed" in reason and str(path) in paths for reason, paths in result.kept.items()))
+        self.assertNotIn("built-in: git fetch ", trace.read_text())
+        self.assertNotIn("built-in: git ls-remote ", trace.read_text())
+        with (mock.patch.dict(os.environ, {**environment, "GIT_TRACE": str(trace)}),
+              mock.patch.object(time_limit, "capture", wraps=time_limit.capture) as query):
+            result = self.sweep()
+            query.assert_called_once()
+        self.assertIn(str(path), [entry["path"] for entry in result.deleted])
+        self.assert_reviewed(path)
+        self.assertNotIn("built-in: git fetch ", trace.read_text())
+
+    def test_new_work_after_review_stays(self) -> None:
+        path = self.copy("edited")
+        _ = self.sweep()
+        self.assertIn(path, self.plan.rows)
+        work = write(path / "ordinary", "unsaved work")
+        self.assert_reviewed(path)
+        self.assertEqual(work.read_text(), "unsaved work")
+
+    def test_borrowed_parent_stays_until_its_last_child_is_gone(self) -> None:
+        parent = self.copy("parent")
+        child = self.copy("child", task="gate:child", borrows_from=str(parent / ".git"))
+        result = self.sweep()
+        self.assertTrue(parent.is_dir())
+        self.assertTrue(child.is_dir())
+        self.assertTrue(any("borrow" in reason and str(parent) in paths for reason, paths in result.kept.items()))
+        _ = (child / copy_record.RECORD).write_text(json.dumps({"task": "until:2000-01-01T0000Z",
+                                                           "borrows_from": str(parent / ".git")}))
+        _ = self.sweep()
+        self.assertTrue(parent.is_dir())
+        self.assert_reviewed(child)
+        _ = self.sweep()
+        self.assertTrue(parent.exists())
+        self.assert_reviewed(child)
+
+
 class IdleTests(TmpSweepCase):
-    def test_a_recent_entry_stops_the_scan_before_the_rest_is_loaded(self) -> None:
-        folder = write(self.tmp / "large" / "recent").parent
-        self.recent(folder / "recent")
-        with os.scandir(folder) as entries:
-            first = next(entries)
-        closed: list[bool] = []
+    def test_unrecorded_folder_uses_the_shared_removal_age(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "lint.conf",
+                                 "folder_remove_after_seconds=86400\n")
+        output = write(self.tmp / "shots" / "image.png")
 
-        def remaining_entries() -> Iterator[os.DirEntry[str]]:
-            yield first
-            self.fail("The scan loaded more entries after it could decide to keep this folder")
+        result = self.sweep()
 
-        @contextmanager
-        def streamed_entries(_path: str) -> Generator[Iterator[os.DirEntry[str]]]:
-            try:
-                yield remaining_entries()
-            finally:
-                closed.append(True)
+        self.assert_reviewed(output.parent)
+        self.assertEqual([entry["path"] for entry in result.deleted], [str(output.parent)])
 
-        with mock.patch.object(os, "scandir", side_effect=streamed_entries):
-            result = tmp_sweep.last_change(str(folder), tmp_sweep.Limit(self.now - DAY, tmp_sweep.RECENT))
+    def test_dry_run_keeps_stale_removal_evidence_for_a_plain_entry(self) -> None:
+        path = self.tmp / "reused"
+        path.mkdir()
+        previous = path.stat()
+        _ = path.rename(self.tmp.parent / "former")
+        output = write(path / "output")
+        mark = scratch.removal_mark(path)
+        scratch.atomic_record(mark, {
+            "task": "gate:recover", "throwaway": True, "removal_version": scratch.REMOVAL_VERSION,
+            "copy_path": str(path), "copy_device": previous.st_dev, "copy_inode": previous.st_ino,
+        })
+        contents = mark.read_bytes()
+        self.assertIsInstance(scratch.checked_removal(path), scratch.StaleRemoval)
+        self.now = time.time() + 8 * DAY
 
-        self.assertEqual(result, tmp_sweep.RECENT)
-        self.assertEqual(closed, [True])
-        self.assertTrue((folder / "recent").is_file())
+        result = self.sweep(True)
+
+        self.assertIn(str(path), [entry["path"] for entry in result.deleted])
+        self.assertEqual(mark.read_bytes(), contents)
+        self.assertTrue(output.is_file())
 
     def test_streamed_scan_counts_each_hard_linked_file_once(self) -> None:
         folder = self.tmp / "linked"
@@ -178,8 +649,8 @@ class IdleTests(TmpSweepCase):
         busy = write(self.tmp / "trace" / "deep" / "run.json")
         self.recent(busy)
         result = self.sweep()
-        self.assertFalse(idle.parent.exists())
-        self.assertFalse(loose.exists())
+        self.assert_reviewed(idle.parent)
+        self.assert_reviewed(loose)
         self.assertTrue(busy.is_file())
         self.assertEqual(result.kept[tmp_sweep.RECENT], [str(self.tmp / "trace")])
         self.assertEqual(sorted(entry["path"] for entry in result.deleted),
@@ -193,7 +664,7 @@ class IdleTests(TmpSweepCase):
         empty.mkdir()
         self.recent(empty)
         _ = self.sweep()
-        self.assertFalse(touched.exists())
+        self.assert_reviewed(touched)
         self.assertTrue(empty.is_dir())
 
     def test_a_link_out_of_an_entry_is_not_followed(self) -> None:
@@ -202,8 +673,8 @@ class IdleTests(TmpSweepCase):
         (write(self.tmp / "links" / "file").parent / "out").symlink_to(outside.parent)
         (self.tmp / "loose-link").symlink_to(outside)
         _ = self.sweep()
-        self.assertFalse((self.tmp / "links").exists())
-        self.assertFalse((self.tmp / "loose-link").is_symlink())
+        self.assert_reviewed(self.tmp / "links")
+        self.assertTrue((self.tmp / "loose-link").is_symlink())
         self.assertTrue(outside.is_file())
 
     def test_a_read_only_folder_is_deleted(self) -> None:
@@ -213,7 +684,7 @@ class IdleTests(TmpSweepCase):
         self.addCleanup(lambda: locked.chmod(0o700) if locked.exists() else None)
         result = self.sweep()
         self.assertEqual(result.failed, [])
-        self.assertFalse((self.tmp / "store").exists())
+        self.assert_reviewed(self.tmp / "store")
 
     def test_an_entry_that_cannot_be_read_stays(self) -> None:
         hidden = write(self.tmp / "hidden" / "inner" / "file").parent
@@ -229,8 +700,98 @@ class IdleTests(TmpSweepCase):
         status, output = self.run_once(dry_run=True)
         self.assertEqual(status, 0)
         self.assertTrue(idle.is_file())
-        self.assertIn(f"tmp sweep: would delete {self.tmp / 'shots'} (0.0 GiB), last changed ", output)
+        self.assertIn(f"tmp sweep: review {self.tmp / 'shots'} (0.0 GiB), last changed ", output)
         self.assertFalse((self.state / tmp_sweep.LOG_NAME).exists())
+
+
+class NextestLogRetentionTests(TmpSweepCase):
+    def test_mac_sweep_keeps_recent_open_and_unrelated_logs(self) -> None:
+        logs = Path.home() / nextest_log.DIRECTORY
+        expired = write(logs / "nextest.00000001")
+        recent = write(logs / "nextest.00000002")
+        opened = write(logs / "nextest.00000003")
+        unrelated = write(logs / "other.log")
+        linked = logs / "nextest.00000004"
+        linked.symlink_to(unrelated)
+        folder = logs / "nextest.00000005"
+        folder.mkdir()
+        old = self.now - 3 * DAY
+        for path in (expired, opened, unrelated, linked, folder):
+            os.utime(path, (old, old), follow_symlinks=False)
+        host = conf.local_host_key_name()
+        _ = conf.path("mac_test").write_text(f"# whole: 1..\n{nextest_log.RETENTION_DAYS}.{host}=2\n")
+        scan = ("printf", "%s", f"p41\nf4\naw\nn{opened}\n")
+        with mock.patch.object(tmp_sweep, "LSOF", scan):
+            result = tmp_sweep.Sweep()
+            tmp_sweep.remove_expired_nextest_logs(logs, self.now, True, result)
+            self.assertEqual([row["path"] for row in result.deleted], [str(expired)])
+            self.assertFalse((Path.home() / removal_guard.LIST_DIRECTORY).exists())
+            plan = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
+            result = tmp_sweep.Sweep()
+            tmp_sweep.remove_expired_nextest_logs(logs, self.now, False, result, plan=plan)
+        self.plan = plan
+        self.assertEqual(set(self.plan.rows), {expired})
+        self.assert_reviewed(expired)
+        for path in (recent, opened, unrelated, linked, folder):
+            self.assertTrue(path.exists(), path)
+        self.assertEqual(result.kept[tmp_sweep.IN_USE], [str(opened)])
+
+    def test_mac_sweep_keeps_a_log_locked_after_the_process_scan(self) -> None:
+        logs = Path.home() / nextest_log.DIRECTORY
+        expired = write(logs / "nextest.00000001")
+        _ = write_config_fixture(conf.path("mac_test"))
+        old = self.now - nextest_log.retention_days() * DAY - 1
+        os.utime(expired, (old, old))
+        self.plan: removal_guard.RemovalList = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
+        result = tmp_sweep.Sweep()
+        with ExitStack() as readers:
+            def scan(*_args: object, **_kwargs: object) -> tmp_sweep.ProcessUsesKnown:
+                reader = readers.enter_context(expired.open("rb"))
+                fcntl.flock(reader, fcntl.LOCK_SH)
+                return tmp_sweep.ProcessUsesKnown([])
+
+            with mock.patch.object(tmp_sweep, "lsof_paths", side_effect=scan):
+                tmp_sweep.remove_expired_nextest_logs(logs, self.now, False, result, plan=self.plan)
+            self.assertTrue(expired.is_file())
+            self.assertEqual(result.kept, {tmp_sweep.IN_USE: [str(expired)]})
+            self.assertEqual(self.plan.rows, {})
+        with mock.patch.object(tmp_sweep, "lsof_paths", return_value=tmp_sweep.ProcessUsesKnown([])):
+            tmp_sweep.remove_expired_nextest_logs(logs, self.now, False, result, plan=self.plan)
+        self.assert_reviewed(expired)
+
+    def test_incomplete_mac_process_scan_keeps_expired_logs(self) -> None:
+        logs = Path.home() / nextest_log.DIRECTORY
+        expired = write(logs / "nextest.00000001")
+        _ = write_config_fixture(conf.path("mac_test"))
+        old = self.now - nextest_log.retention_days() * DAY - 1
+        os.utime(expired, (old, old))
+        incomplete = subprocess.CompletedProcess(tmp_sweep.LSOF, 1, "p41\nf4\nn/other\n", "")
+        result = tmp_sweep.Sweep()
+        with mock.patch.object(subprocess, "run", return_value=incomplete):
+            tmp_sweep.remove_expired_nextest_logs(logs, self.now, False, result)
+        self.assertTrue(expired.is_file())
+        self.assertEqual(result.kept, {tmp_sweep.NO_PROC: [str(expired)]})
+
+
+class RemovalGuardTests(TmpSweepCase):
+    def test_cli_rejects_an_extra_temporary_root(self) -> None:
+        target = self.tmp.parent / "outside"
+        with mock.patch.object(tmp_sweep, "run") as run, redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(tmp_sweep.main(["--temp-root", str(target)]), 2)
+        run.assert_not_called()
+        self.assertIn("usage: tmp_sweep.py", error.getvalue())
+
+    def test_home_scan_keeps_top_level_folders_and_files(self) -> None:
+        home = Path.home()
+        candidate = write(home / "ordinary" / "file")
+        _ = write(candidate.parent / copy_record.RECORD, '{"task":"gate:fixture"}')
+        loose = write(home / "ordinary-file")
+        roots = tmp_sweep.Roots((str(home),), (), ())
+        plan = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
+        self.plan: removal_guard.RemovalList = plan
+        _ = tmp_sweep.sweep(False, roots, self.now + 8 * DAY, str(self.proc), plan=self.plan)
+        self.assert_reviewed(candidate.parent)
+        self.assert_reviewed(loose)
 
 
 class OwnerEndTests(TmpSweepCase):
@@ -248,9 +809,8 @@ class OwnerEndTests(TmpSweepCase):
                     self.assertIn(str(folder), logged["kept_paths"][
                         "no record proves its owner ended, and it changed in the last 7 days"])
                 else:
-                    self.assertFalse(folder.exists())
-                    row = next(row for row in logged["deleted"] if row["path"] == str(folder))
-                    self.assertEqual(row.get("reason"), "no record proves its owner ended; unchanged for 7 days and unused")
+                    self.assertTrue(folder.exists())
+                    self.assert_reviewed(folder)
 
     def test_old_unknown_folder_in_use_stays(self) -> None:
         folder = write(self.tmp / "backup" / "files.tar").parent
@@ -268,19 +828,12 @@ class OwnerEndTests(TmpSweepCase):
         self.assertTrue(folder.exists())
         self.assertIn(str(folder), result.kept[
             "no record proves its owner ended, and it changed in the last 7 days"])
-        self.now += 8 * DAY
+        self.now = self.now + 8 * DAY
         result = self.sweep()
-        self.assertFalse(folder.exists())
+        self.assert_reviewed(folder)
         self.assertEqual(result.deleted[0].get("reason"),
                          "no record proves its owner ended; unchanged for 7 days and unused")
 
-    def test_recorded_worker_end_still_allows_idle_run_removal(self) -> None:
-        folder = write(self.unit / "ended-run" / "board.log").parent
-        _ = write(folder / "mesh_roster.json", json.dumps({"impl": {"status": "ended"}}))
-        self.now = time.time() + 5 * 3600
-        result = self.sweep()
-        self.assertFalse(folder.exists())
-        self.assertEqual(result.deleted[0].get("reason"), "all recorded workers ended; idle and unused")
 
     def test_top_level_file_and_link_wait_but_tempfile_does_not(self) -> None:
         file = write(self.tmp / "backup.patch")
@@ -291,11 +844,11 @@ class OwnerEndTests(TmpSweepCase):
         _ = self.sweep()
         self.assertTrue(file.exists())
         self.assertTrue(link.is_symlink())
-        self.assertFalse(temporary.exists())
-        self.now += 8 * DAY
+        self.assert_reviewed(temporary)
+        self.now = self.now + 8 * DAY
         _ = self.sweep()
-        self.assertFalse(file.exists())
-        self.assertFalse(link.is_symlink())
+        self.assert_reviewed(file)
+        self.assert_reviewed(link)
 
 
 class ProcessUseTests(TmpSweepCase):
@@ -312,7 +865,7 @@ class ProcessUseTests(TmpSweepCase):
         result = self.sweep()
         for path in (worked, held, mapped, loose):
             self.assertTrue(path.exists(), path)
-        self.assertFalse(idle.exists())
+        self.assert_reviewed(idle)
         self.assertEqual(sorted(result.kept[tmp_sweep.IN_USE]), [
             f"{self.tmp / 'held'}: pid 11 holds a file open in it",
             f"{loose}: pid 11 holds a file open in it",
@@ -338,7 +891,7 @@ class ProcessUseTests(TmpSweepCase):
         lines = f"p42\\nfcwd\\nn{used.parent}\\nf3\\nn/elsewhere\\n"
         with mock.patch.object(tmp_sweep, "LSOF", ("printf", lines)):
             result = self.sweep()
-        self.assertFalse(idle.exists())
+        self.assert_reviewed(idle.parent)
         self.assertTrue(used.is_file())
         self.assertEqual(result.kept[tmp_sweep.IN_USE], [f"{used.parent}: pid 42 works in it"])
 
@@ -353,6 +906,420 @@ class ProcessUseTests(TmpSweepCase):
         used = tmp_sweep.process_paths(str(self.proc), str(self.tmp) + os.sep)
         assert isinstance(used, tmp_sweep.ProcessUsesKnown)
         self.assertEqual(used.paths, [(str(self.tmp / "used"), 17, "works in it")])
+
+    def test_process_scan_can_include_root_and_executable(self) -> None:
+        fake_caller_capabilities(self.proc)
+        root = self.tmp / "root"
+        executable = self.tmp / "bin/tool"
+        fake_process(self.proc, 17)
+        process = self.proc / "17"
+        fake_process_status(process, "S")
+        (process / "root").symlink_to(root)
+        (process / "exe").symlink_to(executable)
+        used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+        self.assertIsInstance(used, tmp_sweep.ProcessUsesKnown)
+        assert isinstance(used, tmp_sweep.ProcessUsesKnown)
+        self.assertEqual(used.paths, [(str(root), 17, tmp_sweep.ROOTS_IN), (str(executable), 17, tmp_sweep.MAPS_FILE)])
+        self.assertEqual(used.unreadable_process_pids, ())
+
+    def test_process_scan_skips_a_zombie(self) -> None:
+        fake_caller_capabilities(self.proc)
+        fake_process(self.proc, 17, cwd=str(self.tmp))
+        process = self.proc / "17"
+        fake_process_status(process, "Z")
+        leader = process / "task/17"
+        leader.mkdir(parents=True)
+        fake_process_status(leader, "Z")
+        with mock.patch.object(os, "readlink", side_effect=AssertionError("read a zombie path")):
+            used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+        self.assertEqual(used, tmp_sweep.ProcessUsesKnown([]))
+
+    def test_process_scan_reads_the_working_directories_of_live_threads(self) -> None:
+        fake_caller_capabilities(self.proc)
+        process = self.proc / "17"
+        (process / "fd").mkdir(parents=True)
+        (process / "cwd").symlink_to("/")
+        (process / "root").symlink_to("/")
+        targets = [self.tmp / "worker-18", self.tmp / "worker-19"]
+        for tid, state, cwd in ((17, "Z", self.tmp / "leader"), (18, "S", targets[0]), (19, "R", targets[1])):
+            task = process / "task" / str(tid)
+            (task / "fd").mkdir(parents=True)
+            fake_process_status(task, state)
+            (task / "cwd").symlink_to(cwd)
+            (task / "root").symlink_to("/")
+        for leader_state in ("Z", "S"):
+            with self.subTest(leader_state=leader_state):
+                fake_process_status(process, leader_state, threads=3)
+                used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+                assert isinstance(used, tmp_sweep.ProcessUsesKnown)
+                self.assertEqual(sorted(used.paths), [(str(cwd), 17, tmp_sweep.WORKS_IN) for cwd in targets])
+                self.assertEqual(used.unreadable_process_pids, ())
+
+    def test_process_scan_reads_a_live_threads_own_root_and_descriptors(self) -> None:
+        fake_caller_capabilities(self.proc)
+        folder = self.tmp / "old"
+        unrelated = self.tmp / "old-backup"
+        fake_process(self.proc, 17, fds=(str(unrelated),))
+        process = self.proc / "17"
+        (process / "root").symlink_to("/")
+        fake_process_status(process, "S", threads=3)
+        fake_process(process / "task", 18, fds=(str(folder / "held"),))
+        fake_process(process / "task", 19)
+        for tid in (18, 19):
+            task = process / "task" / str(tid)
+            fake_process_status(task, "S")
+            (task / "root").symlink_to(self.tmp / "separate-root" if tid == 19 else "/")
+        uses = tmp_sweep.process_paths(
+            str(self.proc), (str(folder), str(self.tmp / "separate-root")), require_readable_user_processes=True)
+        assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
+        self.assertEqual(uses.unreadable_process_pids, ())
+        self.assertCountEqual(uses.paths, [
+            (str(unrelated), 17, tmp_sweep.HOLDS_FILE),
+            (str(folder / "held"), 17, tmp_sweep.HOLDS_FILE),
+            (str(self.tmp / "separate-root"), 17, tmp_sweep.ROOTS_IN),
+        ])
+        with mock.patch.object(os, "readlink", wraps=os.readlink) as readlink:
+            first_use = tmp_sweep.process_paths(str(self.proc), str(folder), require_readable_user_processes=True,
+                                                stop_after_first_use=True)
+        self.assertEqual(first_use, tmp_sweep.ProcessUsesKnown([
+            (str(folder / "held"), 17, tmp_sweep.HOLDS_FILE),
+        ]))
+        matching_read = mock.call(os.fsencode(process / "task/18/fd/0"))
+        self.assertEqual(readlink.call_args_list.count(matching_read), 1)
+        self.assertEqual(readlink.call_args_list[-1], matching_read)
+
+    def test_failed_thread_descriptor_read_makes_the_process_scan_incomplete(self) -> None:
+        fake_caller_capabilities(self.proc)
+        fake_process(self.proc, 17)
+        process = self.proc / "17"
+        (process / "root").symlink_to("/")
+        fake_process_status(process, "S", threads=2)
+        fake_process(process / "task", 18)
+        task = process / "task/18"
+        fake_process_status(task, "S")
+        (task / "root").symlink_to("/")
+        (task / "fd/3").touch()
+        uses = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+        self.assertEqual(uses, tmp_sweep.ProcessUsesKnown([], unreadable_process_pids=(17,)))
+
+    def test_a_thread_with_an_extra_permitted_capability_hides_its_process(self) -> None:
+        fake_caller_capabilities(self.proc)
+        fake_process(self.proc, 17)
+        process = self.proc / "17"
+        (process / "root").symlink_to("/")
+        fake_process_status(process, "S", threads=2)
+        fake_process(process / "task", 18)
+        task = process / "task/18"
+        (task / "root").symlink_to("/")
+        _ = (task / "comm").write_text("fixture-thread\n")
+        readlink = os.readlink
+
+        def refuse_thread(path: AnyStr) -> AnyStr:
+            if os.fsencode(task) in os.fsencode(path):
+                raise PermissionError(EACCES, "denied")
+            return readlink(path)
+
+        for capabilities, expected in (
+            (0b0001, tmp_sweep.ProcessUsesKnown([], unreadable_cwd_pids=(17,), kernel_hidden=(
+                tmp_sweep.KernelHiddenProcess(17, "fixture-thread"),))),
+            (0, tmp_sweep.ProcessUsesKnown([], unreadable_cwd_pids=(17,), unreadable_process_pids=(17,))),
+        ):
+            with self.subTest(capabilities=capabilities), mock.patch.object(os, "readlink", side_effect=refuse_thread):
+                fake_process_status(task, "S", capabilities=capabilities)
+                uses = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+                self.assertEqual(uses, expected)
+
+    def test_fake_proc_never_compares_kernel_resources(self) -> None:
+        (self.proc / "self").symlink_to(str(os.getpid()))
+        held = str(self.tmp / "held")
+        fake_process(self.proc, 17, fds=(held,))
+        process = self.proc / "17"
+        (process / "root").symlink_to("/")
+        (process / "exe").symlink_to(sys.executable)
+        fake_process_status(process, "S", threads=2)
+        fake_process(process / "task", 18, fds=(held,))
+        (process / "task/18/root").symlink_to("/")
+
+        for descriptors, count in (
+            (tmp_sweep.NoWorkerDescriptors.NONE, 2),
+            (tmp_sweep.WorkerRemovalDescriptors(17, frozenset({0})), 1),
+        ):
+            with (self.subTest(descriptors=descriptors),
+                  mock.patch.object(tmp_sweep, "_kcmp_syscall", return_value=None) as kcmp):
+                uses = tmp_sweep.process_paths(str(self.proc), str(self.tmp), worker_fds=descriptors)
+            kcmp.assert_not_called()
+            self.assertEqual(uses, tmp_sweep.ProcessUsesKnown([(held, 17, tmp_sweep.HOLDS_FILE)] * count))
+
+    def test_process_scan_reports_a_cwd_link_owned_by_another_user(self) -> None:
+        fake_caller_capabilities(self.proc)
+        fake_process(self.proc, 17, cwd=str(self.tmp))
+        process = self.proc / "17"
+        fake_process_status(process, "S")
+        _ = (process / "comm").write_text("fixture-monitor\n")
+        with (mock.patch.object(os, "lstat", return_value=mock.Mock(st_uid=os.geteuid() + 1)) as ownership,
+              mock.patch.object(os, "readlink", side_effect=PermissionError(EACCES, "denied"))):
+            used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+        ownership.assert_called_once_with(str(process / "cwd"))
+        self.assertEqual(used, tmp_sweep.ProcessUsesKnown(
+            [], unreadable_cwd_pids=(17,), kernel_hidden=(tmp_sweep.KernelHiddenProcess(17, "fixture-monitor"),)))
+        self.assertEqual(tmp_sweep.process_paths(str(self.proc), str(self.tmp)),
+                         tmp_sweep.ProcessUsesKnown([(str(self.tmp), 17, tmp_sweep.WORKS_IN)]))
+
+    def test_process_scan_checks_readable_paths_of_a_non_dumpable_process(self) -> None:
+        fake_caller_capabilities(self.proc)
+        fake_process(self.proc, 17, cwd=str(self.tmp))
+        fake_process_status(self.proc / "17", "S")
+        with mock.patch.object(os, "lstat", return_value=mock.Mock(st_uid=os.geteuid() + 1)) as ownership:
+            used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+        ownership.assert_not_called()
+        self.assertEqual(used, tmp_sweep.ProcessUsesKnown([(str(self.tmp), 17, tmp_sweep.WORKS_IN)]))
+
+    def test_process_scan_preserves_readable_paths_when_the_kernel_hides_other_paths(self) -> None:
+        fake_caller_capabilities(self.proc)
+        mapped = self.tmp / "mapped"
+        fake_process(self.proc, 17, cwd=str(self.tmp), maps=f"00-01 r--p 0 00:1 1 {mapped}\n")
+        process = self.proc / "17"
+        fake_process_status(process, "S")
+        _ = (process / "comm").write_text("fixture-monitor\n")
+        with (mock.patch.object(os, "lstat", return_value=mock.Mock(st_uid=os.geteuid() + 1)),
+              mock.patch.object(os, "readlink", side_effect=PermissionError(EACCES, "denied"))):
+            used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+        self.assertEqual(used, tmp_sweep.ProcessUsesKnown(
+            [(str(mapped), 17, tmp_sweep.MAPS_FILE)], unreadable_cwd_pids=(17,),
+            kernel_hidden=(tmp_sweep.KernelHiddenProcess(17, "fixture-monitor"),)))
+
+    def test_process_scan_matches_invalid_utf8_in_mapped_paths_and_link_targets(self) -> None:
+        fake_caller_capabilities(self.proc)
+        folder = os.fsencode(self.tmp / "cache") + b"-\xff"
+        mapped = folder + b"/library.so"
+        held = folder + b"/data"
+        fake_process(self.proc, 17, fds=(os.fsdecode(held),))
+        process = self.proc / "17"
+        fake_process_status(process, "S")
+        _ = (process / "maps").write_bytes(b"00-01 r--p 0 00:1 1 " + mapped + b"\n")
+        used = tmp_sweep.process_paths(str(self.proc), os.fsdecode(folder), require_readable_user_processes=True)
+        self.assertEqual(used, tmp_sweep.ProcessUsesKnown([
+            (os.fsdecode(held), 17, tmp_sweep.HOLDS_FILE),
+            (os.fsdecode(mapped), 17, tmp_sweep.MAPS_FILE),
+        ]))
+
+    def test_process_scan_matches_newlines_and_literal_escapes_in_mapped_paths(self) -> None:
+        fake_caller_capabilities(self.proc)
+        newline = self.tmp / "first\nsecond"
+        literal = self.tmp / r"first\012second"
+        fake_process(self.proc, 17)
+        process = self.proc / "17"
+        fake_process_status(process, "S")
+        mixed = self.tmp / ("first\nsecond" + r"\012third")
+        mixed_reverse = self.tmp / (r"first\012second" + "\nthird")
+        for target, printed in ((newline, literal), (literal, literal),
+                                (mixed, self.tmp / r"first\012second\012third"),
+                                (mixed_reverse, self.tmp / r"first\012second\012third")):
+            with self.subTest(target=target):
+                _ = (process / "maps").write_bytes(
+                    b"00-01 r--p 0 00:1 1 " + os.fsencode(printed / "library.so") + b"\n")
+                self.assertEqual(
+                    tmp_sweep.process_paths(str(self.proc), str(target), require_readable_user_processes=True),
+                    tmp_sweep.ProcessUsesKnown([(str(target / "library.so"), 17, tmp_sweep.MAPS_FILE)]),
+                )
+
+    def test_process_scan_keeps_both_meanings_of_the_deleted_suffix(self) -> None:
+        fake_caller_capabilities(self.proc)
+        live = self.tmp / "port-gate-tree-old (deleted)"
+        stripped = self.tmp / "port-gate-tree-old"
+        fake_process(self.proc, 17, cwd=str(live), fds=(str(live),))
+        process = self.proc / "17"
+        fake_process_status(process, "S")
+        (process / "root").symlink_to(live)
+        uses = tmp_sweep.process_paths(str(self.proc), str(stripped), require_readable_user_processes=True)
+        self.assertEqual(uses, tmp_sweep.ProcessUsesKnown([
+            (str(path), 17, how)
+            for how in (tmp_sweep.WORKS_IN, tmp_sweep.ROOTS_IN, tmp_sweep.HOLDS_FILE)
+            for path in (live, stripped)
+        ]))
+
+    def test_process_scan_reports_unexpanded_escape_sequences(self) -> None:
+        fake_caller_capabilities(self.proc)
+        raw = self.tmp / ("start" + r"\012end" * 5)
+        fake_process(self.proc, 17, fds=(str(raw),))
+        fake_process_status(self.proc / "17", "S")
+        for strict in (False, True):
+            with self.subTest(strict=strict):
+                self.assertEqual(
+                    tmp_sweep.process_paths(str(self.proc), str(self.tmp / "old"),
+                                            require_readable_user_processes=strict),
+                    tmp_sweep.ProcessUsesKnown([], unreadable_process_pids=(17,)),
+                )
+
+    def test_process_scan_reports_a_process_with_an_extra_permitted_capability(self) -> None:
+        fake_caller_capabilities(self.proc, 0b1010)
+        fake_process(self.proc, 17, cwd=str(self.tmp))
+        process = self.proc / "17"
+        fake_process_status(process, "S", capabilities=0b0011)
+        _ = (process / "comm").write_text("fixture-capable\n")
+        with mock.patch.object(os, "readlink", side_effect=PermissionError(EACCES, "denied")):
+            used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+        self.assertEqual(used, tmp_sweep.ProcessUsesKnown(
+            [], unreadable_cwd_pids=(17,), kernel_hidden=(tmp_sweep.KernelHiddenProcess(17, "fixture-capable"),)))
+
+    def test_removal_scan_is_complete_beside_system_and_capable_processes(self) -> None:
+        fake_caller_capabilities(self.proc, 0b1010)
+        system = 17
+        fake_process(self.proc, system, cwd=str(self.tmp))
+        other = os.geteuid() + 1
+        _ = (self.proc / str(system) / "status").write_text(
+            f"State:\tS\nUid:\t{other}\t{other}\t{other}\t{other}\nCapPrm:\t0\nThreads:\t1\n")
+        capable = 18
+        fake_process(self.proc, capable, cwd=str(self.tmp))
+        fake_process_status(self.proc / str(capable), "S", capabilities=0b0011)
+        _ = (self.proc / str(capable) / "comm").write_text("fixture-capable\n")
+        user = 19
+        fake_process(self.proc, user, cwd=str(self.tmp / "other"))
+        fake_process_status(self.proc / str(user), "S")
+        read_link = os.readlink
+        hidden = tuple(os.fsencode(self.proc / str(pid)) + b"/" for pid in (system, capable))
+
+        def denied(path: AnyStr) -> AnyStr:
+            if os.fsencode(path).startswith(hidden):
+                raise PermissionError(EACCES, "denied")
+            return read_link(path)
+
+        with (mock.patch.object(tmp_sweep, "PROC_DIR", str(self.proc)), mock.patch.object(sys, "platform", "linux"),
+              mock.patch.object(os, "readlink", side_effect=denied)):
+            self.assertEqual(tmp_sweep.process_scan_failure(tmp_sweep.process_paths(str(self.proc), str(self.tmp))),
+                             tmp_sweep.PROCESS_SCAN_INCOMPLETE)
+            uses = tmp_sweep.removal_process_paths(str(self.tmp / "folder"))
+        self.assertEqual(uses, tmp_sweep.ProcessUsesKnown(
+            [], unreadable_cwd_pids=(capable,), kernel_hidden=(tmp_sweep.KernelHiddenProcess(capable, "fixture-capable"),)))
+        self.assertEqual(tmp_sweep.removal_process_scan_failure(uses), "")
+        self.assertEqual(tmp_sweep.removal_process_scan_failure(
+            tmp_sweep.ProcessUsesKnown([], unreadable_cwd_pids=(user,))), tmp_sweep.PROCESS_SCAN_INCOMPLETE)
+
+    def test_process_scan_distinguishes_denied_paths_from_vanished_paths(self) -> None:
+        fake_caller_capabilities(self.proc, 0b1010)
+        fake_process(self.proc, 17)
+        process = self.proc / "17"
+        fake_process_status(process, "S", capabilities=0b0010)
+        for failure, unreadable in ((PermissionError(EACCES, "denied"), (17,)), (FileNotFoundError("gone"), ())):
+            with self.subTest(failure=failure), mock.patch.object(os, "readlink", side_effect=failure):
+                used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+            self.assertIsInstance(used, tmp_sweep.ProcessUsesKnown)
+            assert isinstance(used, tmp_sweep.ProcessUsesKnown)
+            self.assertEqual(used.unreadable_process_pids, unreadable)
+            self.assertEqual(used.kernel_hidden, ())
+        (process / "maps").unlink()
+        (process / "maps").mkdir()
+        used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+        self.assertIsInstance(used, tmp_sweep.ProcessUsesKnown)
+        assert isinstance(used, tmp_sweep.ProcessUsesKnown)
+        self.assertEqual(used.unreadable_process_pids, (17,))
+
+    def test_missing_descriptor_data_keeps_a_live_process_incomplete(self) -> None:
+        fake_caller_capabilities(self.proc)
+        fake_process(self.proc, 17)
+        fake_process(self.proc, 18, fds=(str(self.tmp / "held"),))
+        fake_process(self.proc, 19, fds=(str(self.tmp / "closed"),))
+        fake_process(self.proc, 20, fds=(str(self.tmp / "unreadable"),))
+        for pid in (17, 18, 19, 20):
+            fake_process_status(self.proc / str(pid), "S")
+        (self.proc / "17/fd").rmdir()
+        readlink = os.readlink
+
+        def read_descriptor(path: bytes) -> bytes:
+            if path == os.fsencode(self.proc / "18/fd/0"):
+                raise FileNotFoundError("descriptor cannot be read")
+            if path == os.fsencode(self.proc / "19/fd/0"):
+                _ = (self.proc / "19").rename(self.proc / "exited")
+                raise FileNotFoundError("the process exited")
+            if path == os.fsencode(self.proc / "20/root"):
+                raise OSError(EIO, "cannot read the process root")
+            if path == os.fsencode(self.proc / "20/fd/0"):
+                _ = (self.proc / "20").rename(self.proc / "exited-with-error")
+                raise FileNotFoundError("the process exited")
+            return readlink(path)
+
+        with mock.patch.object(os, "readlink", side_effect=read_descriptor):
+            used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+        self.assertEqual(used, tmp_sweep.ProcessUsesKnown([], unreadable_process_pids=(17, 18, 20)))
+
+    def test_worker_removal_descriptors_are_ignored_only_for_the_worker(self) -> None:
+        fake_caller_capabilities(self.proc)
+        held = str(self.tmp / "held")
+        for pid in (17, 18):
+            fake_process(self.proc, pid, fds=(held,))
+            fake_process_status(self.proc / str(pid), "S")
+        used = tmp_sweep.process_paths(
+            str(self.proc), str(self.tmp), require_readable_user_processes=True,
+            worker_fds=tmp_sweep.WorkerRemovalDescriptors(17, frozenset((0,))),
+        )
+        self.assertEqual(used, tmp_sweep.ProcessUsesKnown([(held, 18, tmp_sweep.HOLDS_FILE)]))
+
+    def test_only_threads_with_shared_descriptors_ignore_the_held_lease(self) -> None:
+        held = str(self.tmp / "lease")
+        other = str(self.tmp / "other")
+        leader = self.proc / "17"
+        fake_process(self.proc, 17, fds=(held,))
+        fake_process_status(leader, "S", threads=3)
+        fake_process(leader / "task", 18, fds=(held,))
+        fake_process(leader / "task", 19, fds=(other,))
+        for process in (leader, leader / "task/18", leader / "task/19"):
+            (process / "root").symlink_to("/")
+
+        def kcmp(number: int, pid: int, tid: int, resource: int, first: int, second: int) -> int:
+            self.assertEqual((number, pid, resource, first, second), (0, 17, tmp_sweep.KCMP_FILES, 0, 0))
+            return 0 if tid == 18 else 1
+
+        with (mock.patch.object(tmp_sweep, "_live_proc_table", return_value=True),
+              mock.patch.object(tmp_sweep, "_kcmp_syscall", return_value=(0, kcmp))):
+            used = tmp_sweep.process_paths(
+                str(self.proc), str(self.tmp),
+                worker_fds=tmp_sweep.WorkerRemovalDescriptors(17, frozenset({0})),
+            )
+        self.assertEqual(used, tmp_sweep.ProcessUsesKnown([(other, 17, tmp_sweep.HOLDS_FILE)]))
+
+    def test_failed_proc_scan_and_partial_lsof_keep_every_entry(self) -> None:
+        self.now = time.time() + 8 * DAY
+        idle = write(self.tmp / "idle" / "a")
+        used = write(self.tmp / "used" / "a")
+        with mock.patch.object(os, "scandir", side_effect=PermissionError("proc scan failed")):
+            incomplete = tmp_sweep.process_paths(str(self.proc), str(self.tmp))
+        self.assertIsInstance(incomplete, tmp_sweep.ProcessUsesIncomplete)
+        with (mock.patch.object(tmp_sweep, "process_paths", return_value=incomplete),
+              mock.patch.object(tmp_sweep, "lsof_paths", side_effect=AssertionError("unexpected fallback"))):
+            unavailable = self.sweep()
+        self.assertIn(str(idle.parent), unavailable.kept[tmp_sweep.NO_PROC])
+        self.assertIn(str(used.parent), unavailable.kept[tmp_sweep.NO_PROC])
+        self.proc.rmdir()
+        with mock.patch.object(tmp_sweep, "LSOF", ("sh", "-c", "printf 'p42\\nfcwd\\nn/elsewhere\\n'; exit 1")):
+            partial = self.sweep()
+        self.assertIn(str(idle.parent), partial.kept[tmp_sweep.NO_PROC])
+        self.assertIn(str(used.parent), partial.kept[tmp_sweep.NO_PROC])
+
+    def test_sweep_keeps_an_idle_entry_when_a_process_path_is_ambiguous(self) -> None:
+        self.now = time.time() + 8 * DAY
+        idle = write(self.tmp / "idle" / "a").parent
+        fake_process(self.proc, 17, fds=(str(self.tmp / (r"\012name" * 5)),))
+        result = self.sweep()
+        self.assertIn(str(idle), result.kept["process use scan is incomplete"])
+        self.assertNotIn(idle, self.plan.rows)
+
+    def test_live_entry_use_reports_an_incomplete_scan_of_process_paths(self) -> None:
+        candidate = write(self.tmp / "idle" / "a").parent
+        fake_process(self.proc, 17, fds=(str(self.tmp / (r"\012name" * 5)),))
+        with mock.patch.object(tmp_sweep, "PROC_DIR", str(self.proc)):
+            self.assertEqual(tmp_sweep.live_entry_use(candidate), "process use scan is incomplete")
+
+    def test_live_entry_use_reports_a_file_held_only_by_another_thread(self) -> None:
+        held = write(self.tmp / "candidate" / "data")
+        fake_process(self.proc, 17)
+        leader = self.proc / "17"
+        fake_process_status(leader, "S", threads=2)
+        (leader / "root").symlink_to("/")
+        fake_process(leader / "task", 18, fds=(str(held),))
+        thread = leader / "task/18"
+        (thread / "root").symlink_to("/")
+        with mock.patch.object(tmp_sweep, "PROC_DIR", str(self.proc)):
+            self.assertEqual(tmp_sweep.live_entry_use(held.parent), f"pid 17 holds a file open in it {held}")
 
     def test_lsof_scan_has_explicit_known_and_unavailable_results(self) -> None:
         for output in ("p17\nfcwd\nn/tmp/used\n", "p17\nfcwd\nn/elsewhere\n"):
@@ -376,9 +1343,162 @@ class ProcessUseTests(TmpSweepCase):
         self.assertEqual(tmp_sweep.parse_lsof(text, "/tmp/"), [
             ("/tmp/a", 7, "works in it"), ("/tmp/b/lib", 7, "maps a file in it"),
             ("/tmp/c/log", 7, "holds a file open in it"), ("/tmp/d", 8, "maps a file in it")])
+        for access, how in (("r", tmp_sweep.HOLDS_FILE), ("w", tmp_sweep.WRITES_FILE),
+                            ("u", tmp_sweep.WRITES_FILE)):
+            with self.subTest(access=access):
+                paths = tmp_sweep.parse_lsof(f"p7\nf4\na{access}\nn/tmp/open/file\n", "/tmp/")
+                self.assertEqual(paths, [("/tmp/open/file", 7, how)])
+                self.assertEqual(tmp_sweep.entry_uses(paths, ["/tmp"]),
+                                 {"/tmp/open": "pid 7 holds a file open in it"})
+        fake_process(self.proc, 25, fds=(str(self.tmp / "open/file"),))
+        info = self.proc / "25/fdinfo"
+        info.mkdir()
+        for flags, how in (("0100000", tmp_sweep.HOLDS_FILE), ("0100001", tmp_sweep.WRITES_FILE),
+                           ("0100002", tmp_sweep.WRITES_FILE)):
+            with self.subTest(flags=flags):
+                _ = (info / "0").write_text(f"flags:\t{flags}\n")
+                found = tmp_sweep.process_paths(str(self.proc), str(self.tmp))
+                self.assertIsInstance(found, tmp_sweep.ProcessUsesKnown)
+                assert isinstance(found, tmp_sweep.ProcessUsesKnown)
+                self.assertEqual(found.paths, [(str(self.tmp / "open/file"), 25, how)])
+
+
+@unittest.skipUnless(sys.platform == "linux", "Thread path checks require Linux procfs")
+class LiveThreadPathTests(unittest.TestCase):
+    def start_thread(self, mode: str) -> tuple[int, int, Path]:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        held = write(folder / "held")
+        program = """
+import ctypes
+import os
+from pathlib import Path
+import signal
+import sys
+import threading
+
+mode, target = sys.argv[1:]
+signal.alarm(30)
+ready = threading.Event()
+hold = threading.Event()
+leader = Path(f'/proc/{os.getpid()}/stat')
+
+def worker():
+    if mode == 'cwd':
+        os.unshare(os.CLONE_FS)
+        os.chdir(os.path.dirname(target))
+    elif mode == 'fd':
+        os.unshare(os.CLONE_FILES)
+        os.open(target, os.O_RDONLY)
+    elif mode == 'exited':
+        ready.set()
+        while leader.read_text().rpartition(')')[2].split()[0] != 'Z':
+            if hold.wait(0.01):
+                return
+    print(threading.get_native_id(), flush=True)
+    hold.wait()
+
+if mode in ('shared', 'exited'):
+    os.open(target, os.O_RDONLY)
+thread = threading.Thread(target=worker)
+thread.start()
+if mode == 'exited':
+    ready.wait()
+    exit_number = {'x86_64': 60, 'aarch64': 93}[os.uname().machine]
+    ctypes.CDLL(None).syscall(exit_number, 0)
+    raise AssertionError('SYS_exit returned')
+thread.join()
+"""
+        child = self.enterContext(subprocess.Popen([sys.executable, "-IS", "-c", program, mode, str(held)],
+                                                  cwd=folder.parent, stdout=subprocess.PIPE, text=True))
+
+        def stop_child() -> None:
+            child.kill()
+            _ = child.communicate(timeout=5)
+
+        self.addCleanup(stop_child)
+        assert child.stdout is not None
+        output = cast(TextIO, child.stdout)
+        self.assertTrue(select.select([output], [], [], 10)[0], "The child did not report its thread.")
+        thread = output.readline().strip()
+        self.assertTrue(thread.isdecimal(), "The child did not report a thread ID.")
+        return child.pid, int(thread), held
+
+    def test_process_scan_reads_a_thread_with_its_own_filesystem_state(self) -> None:
+        pid, _, held = self.start_thread("cwd")
+        uses = tmp_sweep.process_paths(tmp_sweep.PROC_DIR, str(held.parent))
+        assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
+        self.assertIn((str(held.parent), pid, tmp_sweep.WORKS_IN), uses.paths)
+
+    def test_process_scan_reads_a_thread_with_its_own_descriptor_table(self) -> None:
+        pid, _, held = self.start_thread("fd")
+        uses = tmp_sweep.process_paths(tmp_sweep.PROC_DIR, str(held.parent))
+        assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
+        self.assertIn((str(held), pid, tmp_sweep.HOLDS_FILE), uses.paths)
+
+    @unittest.skipUnless(os.uname().machine in {"x86_64", "aarch64"}, "SYS_exit number is unknown")
+    def test_process_scan_reads_a_thread_after_its_leader_exits(self) -> None:
+        pid, _, held = self.start_thread("exited")
+        self.assertEqual(tmp_sweep.linux_process_stat(Path(tmp_sweep.PROC_DIR) / str(pid)).state, "Z")
+        uses = tmp_sweep.process_paths(tmp_sweep.PROC_DIR, str(held.parent))
+        assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
+        self.assertIn((str(held), pid, tmp_sweep.HOLDS_FILE), uses.paths)
+
+    def test_process_scan_skips_a_thread_that_shares_both_resources(self) -> None:
+        kcmp = tmp_sweep._kcmp_syscall()  # pyright: ignore[reportPrivateUsage]
+        if kcmp is None:
+            self.skipTest("kcmp is unavailable")
+        number, syscall = kcmp
+        self_pid = os.getpid()
+        if syscall(number, self_pid, self_pid, tmp_sweep.KCMP_FILES, 0, 0) != 0:
+            self.skipTest("kcmp cannot compare this process's descriptor table")
+
+        pid, tid, held = self.start_thread("shared")
+        leader = f"{tmp_sweep.PROC_DIR}/{pid}"
+        thread = f"{leader}/task/{tid}"
+        read_status = tmp_sweep._user_task  # pyright: ignore[reportPrivateUsage]
+        read_paths = tmp_sweep._read_process_paths  # pyright: ignore[reportPrivateUsage]
+        with (mock.patch.object(tmp_sweep, "_user_task", wraps=read_status) as status,
+              mock.patch.object(tmp_sweep, "_read_process_paths", wraps=read_paths) as paths):
+            uses = tmp_sweep.process_paths(tmp_sweep.PROC_DIR, str(held.parent))
+        assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
+        self.assertEqual(uses.paths.count((str(held), pid, tmp_sweep.HOLDS_FILE)), 1)
+        for read in (status, paths):
+            paths_read = {cast(str, call.args[0]) for call in read.call_args_list}
+            self.assertIn(leader, paths_read)
+            self.assertNotIn(thread, paths_read)
 
 
 class ScratchRootTests(TmpSweepCase):
+    def test_open_tasks_use_the_configured_idle_limit(self) -> None:
+        self.now = float(int(self.now))
+        idle_seconds = DAY
+        cutoff = self.now - idle_seconds
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "lint.conf",
+                                f"tmp_sweep.task_idle_seconds={idle_seconds}\n")
+        scratch_root = self.tmp / "scratch"
+        boundary = write(scratch_root / "boundary" / "data")
+        older = write(scratch_root / "older" / "data")
+        for file, changed_at in ((boundary, cutoff), (older, cutoff - 1)):
+            scratch.write_record(file.parent, scratch.until_task(self.now + DAY), 0.0)
+            os.utime(file, (changed_at, changed_at))
+
+        result = self.sweep()
+
+        self.assertEqual(result.kept[tmp_sweep.TASK_OPEN], [str(boundary.parent)])
+        self.assert_reviewed(older.parent)
+
+    def test_common_task_folder_keeps_live_ownership_and_expires_through_the_sweep(self) -> None:
+        with mock.patch.dict(os.environ, {copy_record.ROOT_ENV: str(self.tmp / "scratch")}):
+            live = scratch.new(scratch.until_task(self.now + DAY), "build")
+            due = scratch.new(scratch.until_task(self.now - 60), "build")
+            _ = write(live / "Cargo.toml")
+            _ = write(due / "Cargo.toml")
+            result = self.sweep()
+        self.assertTrue(live.is_dir())
+        self.assert_reviewed(due)
+        self.assertIn(str(live), result.kept[tmp_sweep.TASK_OPEN])
+        self.assertIn(str(due), [entry["path"] for entry in result.deleted])
+
     def test_a_task_folder_stays_while_its_task_is_open_and_goes_when_its_time_passes(self) -> None:
         scratch_root = self.tmp / "scratch"
         run = write(scratch_root / "run-x-gate-abc123" / "a").parent
@@ -391,20 +1511,71 @@ class ScratchRootTests(TmpSweepCase):
         for folder, task in tasks:
             scratch.write_record(folder, task, 0.0)
         self.recent(due / "a")
+        files = ((write(scratch_root / "old.txt"), False),
+                 (write(scratch_root / "recent.json"), True))
+        for file, recent in files:
+            if recent:
+                self.recent(file)
+        planned = self.sweep(dry_run=True)
+        planned_paths = [entry["path"] for entry in planned.deleted]
+        for file, recent in files:
+            with self.subTest(file=file.name, recent=recent):
+                self.assertTrue(file.is_file())
+                if recent:
+                    self.assertIn(str(file), planned.kept.get(tmp_sweep.RECENT, []))
+                    self.assertNotIn(str(file), planned_paths)
+                else:
+                    self.assertIn(str(file), planned_paths)
+                self.assertFalse(any("Not a directory" in reason for reason in planned.kept))
         result = self.sweep()
-        self.assertFalse(due.exists())
-        self.assertFalse(loose.exists())
+        for file, recent in files:
+            with self.subTest(file=file.name, recent=recent):
+                self.assertTrue(file.is_file())
+                self.assertEqual(file in self.plan.rows, not recent)
+        self.assert_reviewed(due)
+        self.assert_reviewed(loose)
         for folder in (run, row, later):
             self.assertTrue(folder.is_dir(), folder)
         self.assertEqual(sorted(result.kept[tmp_sweep.TASK_OPEN]), [str(run), str(later)])
         self.assertEqual(result.kept[tmp_sweep.ROW_WAITS], [str(row)])
         self.assertIn(str(scratch_root), result.kept[tmp_sweep.ROOT])
-        _ = tmp_sweep.sweep(False, self.roots(), time.time() + 8 * DAY, str(self.proc))
-        self.assertFalse(run.exists())
+        self.now: float = time.time() + 8 * DAY
+        _ = self.sweep()
+        self.assert_reviewed(run)
         self.assertTrue(row.is_dir())
 
 
+def created_in_ended_process(requests: list[tuple[str, str]]) -> list[Path]:
+    """Allocate (prefix, parent) maker folders in a child; each lease is free once the child exits."""
+    code = ("import json, sys\nfrom pathlib import Path\nfrom scripts.lib import build_folders\n"
+            "for prefix, parent in json.loads(sys.argv[1]):\n"
+            "    print(build_folders.create_build_folder(build_folders.UniqueBuildFolder(\n"
+            "        prefix, build_folders.ExplicitBuildParent(Path(parent)))))\n")
+    child = subprocess.run([sys.executable, "-c", code, json.dumps(requests)], text=True, capture_output=True,
+                           check=True, cwd=Path(__file__).resolve().parents[2], timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+    return [Path(line) for line in child.stdout.splitlines()]
+
+
 class TempParentTests(TmpSweepCase):
+    def test_common_session_owner_keeps_its_root_and_sweeps_only_idle_entries(self) -> None:
+        session_parent = self.tmp / "session"
+        owner = build_folders.create_build_folder(build_folders.StableOwnerFolder(
+            LIVE_SESSION, build_folders.ExplicitBuildParent(session_parent), mode=0o700))
+        idle, recent = created_in_ended_process([("tmp", str(owner)), ("tmp", str(owner))])
+        _ = write(idle / "output")
+        self.recent(write(recent / "output"))
+        result = self.sweep()
+        self.assertTrue(owner.is_dir())
+        self.assert_reviewed(idle)
+        self.assertTrue(recent.is_dir())
+        # The live owner's lease records stay; a free lease's records are free residue.
+        busy = result.kept[tmp_sweep.IN_USE]
+        for name in (LIVE_SESSION + ".lock", LIVE_SESSION + ".lease.json"):
+            record = session_parent / name
+            self.assertIn(str(record), busy)
+            self.assertNotIn(record, self.plan.rows)
+            self.assertTrue(record.is_file())
+
     def test_entries_in_a_live_sessions_temp_root_and_a_run_temp_go_after_4_h(self) -> None:
         live_root = self.tmp / "session" / LIVE_SESSION
         idle = write(live_root / ".tmpAb12Cd" / "a").parent
@@ -413,11 +1584,11 @@ class TempParentTests(TmpSweepCase):
         gone = write(self.tmp / "session" / "ended-session" / "a").parent
         run_idle = write(self.unit / "run-1" / "tmp" / "tmp.abcdefgh" / "a").parent
         result = self.sweep()
-        self.assertFalse(idle.exists())
+        self.assert_reviewed(idle)
         self.assertTrue(fresh.is_dir())
         self.assertTrue(live_root.is_dir())
-        self.assertFalse(gone.exists())
-        self.assertFalse(run_idle.exists())
+        self.assert_reviewed(gone)
+        self.assert_reviewed(run_idle)
         self.assertIn(str(live_root), result.kept[tmp_sweep.SESSION_RUNS])
 
     def test_a_folders_ctime_is_no_change_in_a_temp_folder(self) -> None:
@@ -438,6 +1609,48 @@ class TempParentTests(TmpSweepCase):
 
 
 class TempFolderTests(TmpSweepCase):
+    def test_verify_prefix_changes_after_import(self) -> None:
+        config = self.tmp / "config"
+        config.mkdir()
+        name = "changed-hold.123.abcdefgh"
+        folder = self.tmp / name
+        _ = write(folder / "content")
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(config)}), os.scandir(self.tmp) as entries:
+            entry = next(entry for entry in entries if entry.name == name)
+            _ = write_config_fixture(config / "build_folders.conf", "prefixes.verify-hold=verify-hold.{owner}.\n")
+            roots = self.roots()
+            self.assertFalse(roots.judged_temp(str(self.tmp), entry))
+            _ = write_config_fixture(config / "build_folders.conf", "prefixes.verify-hold=changed-hold.{owner}.\n")
+            self.assertFalse(roots.judged_temp(str(self.tmp), entry))
+            self.assertTrue(self.roots().judged_temp(str(self.tmp), entry))
+
+    def test_every_common_prefix_keeps_its_sweep_classification(self) -> None:
+        pairs: list[tuple[str, Path, Path]] = []
+        parents: list[str] = []
+        requests: list[tuple[str, str]] = []
+        for kind, template in build_folders.FOLDER_PREFIXES.items():
+            parent = self.tmp.parent / "common-prefixes" / kind
+            parent.mkdir(parents=True)
+            parents.append(str(parent))
+            requests.append((template.format(owner="123"), str(parent)))
+        for kind, (prefix, _), allocated in zip(build_folders.FOLDER_PREFIXES, requests,
+                                                created_in_ended_process(requests), strict=True):
+            previous = allocated.parent / (prefix + "Ab12Cd")
+            previous.mkdir()
+            _ = write(allocated / "Cargo.toml")
+            _ = write(previous / "Cargo.toml")
+            pairs.append((kind, previous, allocated))
+        roots = tmp_sweep.default_roots(str(self.tmp.parent / "plain"), (), (), tuple(parents), (),
+                                       tuple(parents), session_temp_roots=())
+        result = tmp_sweep.sweep(False, roots, self.now, str(self.proc))
+        reviewed = {entry["path"] for entry in result.deleted}
+        for kind, previous, allocated in pairs:
+            with self.subTest(kind=kind):
+                self.assertEqual(str(allocated) in reviewed, str(previous) in reviewed,
+                                 "the common suffix must retain the cleanup classification")
+                if kind in ("verify-copy", "verify-hold"):
+                    self.assertIn(str(allocated), reviewed)
+
     def test_only_an_idle_unused_tempfile_folder_in_a_temp_folder_goes(self) -> None:
         temp = self.tmp.parent / "temp"
         idle = write(temp / ".tmpAb12Cd" / "Cargo.toml").parent
@@ -454,7 +1667,7 @@ class TempFolderTests(TmpSweepCase):
                                        session_temp_roots=())
         result = tmp_sweep.sweep(False, roots, self.now, str(self.proc))
         for gone in (idle, idle_mktemp, idle_python):
-            self.assertFalse(gone.exists(), gone)
+            self.assertTrue(gone.exists(), gone)
         self.assertTrue(recent.is_dir())
         self.assertTrue(used.is_dir())
         for other in others:
@@ -499,7 +1712,7 @@ class TempFolderTests(TmpSweepCase):
         empties = sorted(str(path) for path in (empty, nix_empty, nested.parents[1], nix_nested.parents[1]))
         self.assertEqual(sorted(early.kept[tmp_sweep.RECENT_WIDE]), empties)
         late = tmp_sweep.sweep(False, roots, time.time() + 8 * DAY, str(self.proc))
-        self.assertEqual(wide_deleted(late), empties)
+        self.assertEqual(wide_deleted(late), sorted([*empties, str(tempfile_folder), *map(str, logs)]))
         self.assertEqual(late.kept[tmp_sweep.IN_USE], [f"{used}: pid 11 works in it"])
         for path in [full, nix_full, deep_file, other_file, used, *kept]:
             self.assertTrue(path.exists(), path)
@@ -520,13 +1733,43 @@ class TempFolderTests(TmpSweepCase):
         fake_start(self.proc, 22, made - 50, "python3", "copy_watch.py")
         roots = tmp_sweep.default_roots(str(self.tmp.parent / "plain"), (), (), (str(wide),), (), (str(wide),),
                                        session_temp_roots=())
-        soon = tmp_sweep.sweep(False, roots, time.time() + 60, str(self.proc))
+        soon_plan = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
+        soon = tmp_sweep.sweep(False, roots, time.time() + 60, str(self.proc), plan=soon_plan)
+        self.assertCountEqual(soon_plan.rows, (reused, other, gone))
         self.assertEqual(sorted(entry["path"] for entry in soon.deleted), sorted(map(str, (reused, other, gone))))
         self.assertEqual(soon.kept[tmp_sweep.VERIFY_RUNS], [str(live)])
         self.assertEqual(soon.kept[tmp_sweep.RECENT], [str(old_name)])
-        later = tmp_sweep.sweep(False, roots, time.time() + 8 * DAY, str(self.proc))
-        self.assertEqual([entry["path"] for entry in later.deleted], [str(old_name)])
+        later_plan = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
+        later = tmp_sweep.sweep(False, roots, time.time() + 8 * DAY, str(self.proc), plan=later_plan)
+        self.assertCountEqual(later_plan.rows, (old_name, reused, other, gone))
+        self.assertCountEqual([entry["path"] for entry in later.deleted], map(str, (old_name, reused, other, gone)))
+        for row in (*soon_plan.rows.values(), *later_plan.rows.values()):
+            self.assertEqual((row.tool, row.anchor, row.fingerprint), (removal_guard.Tool.TEMPORARY, wide, ""))
+        self.assertTrue(all(folder.is_dir() for folder in (old_name, reused, other, gone)))
         self.assertTrue(copy.is_dir())
+
+    def test_common_verify_suffix_keeps_live_runs_and_removes_ended_runs(self) -> None:
+        made = time.time() - 100
+        fake_start(self.proc, 20, made - 50, "bash", "/private/scripts/direct/verify.sh", "test")
+        for prefix in ("verify-hold.", "verify-copy."):
+            with self.subTest(prefix=prefix):
+                parent = self.tmp.parent / prefix
+                live = write(parent / (prefix + "20.a1b_2c3d") / "output").parent
+                ended = write(parent / (prefix + "21.a1b_2c3d") / "output").parent
+                unnamed = write(parent / (prefix + "a1b_2c3d") / "output").parent
+                for path in (live, ended, unnamed):
+                    os.utime(path, (made, made))
+                roots = tmp_sweep.default_roots(str(self.tmp.parent / "plain"), (), (), (str(parent),), (),
+                                               (str(parent),), session_temp_roots=())
+                soon = tmp_sweep.sweep(False, roots, time.time() + 60, str(self.proc))
+                self.assertEqual([entry["path"] for entry in soon.deleted], [str(ended)])
+                self.assertEqual(soon.kept[tmp_sweep.VERIFY_RUNS], [str(live)])
+                self.assertEqual(soon.kept[tmp_sweep.RECENT], [str(unnamed)])
+                self.assertTrue((live / "output").is_file())
+                self.assertTrue(ended.exists())
+                later = tmp_sweep.sweep(False, roots, time.time() + 8 * DAY, str(self.proc))
+                self.assertEqual({entry["path"] for entry in later.deleted}, {str(unnamed), str(ended)})
+                self.assertTrue((live / "output").is_file())
 
     def test_ps_elapsed_time_reads_in_seconds(self) -> None:
         self.assertEqual(tmp_sweep.elapsed_seconds("05:07"), 307)
@@ -539,8 +1782,9 @@ class TempFolderTests(TmpSweepCase):
         temp = self.tmp.parent / "temp"
         temp.mkdir()
         self.assertEqual(tmp_sweep.default_roots(str(self.tmp), (), (), (str(temp),), (), session_temp_roots=()).wide, ())
-        self.assertEqual(tmp_sweep.default_roots(str(self.tmp), (), (), ("/tmp",), (), session_temp_roots=()).wide,
-                         (os.path.realpath("/tmp"),))
+        with mock.patch.object(tmp_sweep, "SYSTEM_TEMP_ROOT", str(temp)):
+            roots = tmp_sweep.default_roots(str(self.tmp), (), (), (str(temp),), (), session_temp_roots=())
+        self.assertEqual(roots.wide, (str(temp),))
 
     def test_roots_are_real_paths(self) -> None:
         """The Mac's /tmp is a link to /private/tmp, and lsof prints real paths."""
@@ -554,43 +1798,30 @@ class TempFolderTests(TmpSweepCase):
 
 
 class OwnerTests(TmpSweepCase):
-    def markers(self) -> list[Path]:
-        return [write(self.unit / "active" / LIVE_SESSION, f"{self.unit / 'run'}\n"),
-                write(self.delegate / "active" / ENDED_SESSION, f"{self.delegate / 'old'}\n")]
-
-    def test_the_run_marker_folders_and_their_markers_never_go(self) -> None:
-        markers = self.markers()
-        for marker in markers:
-            os.utime(marker, (self.now - 3 * DAY, self.now - 3 * DAY))
-        result = self.sweep()
-        for marker in markers:
-            self.assertTrue(marker.is_file(), marker)
-        self.assertEqual(sorted(result.kept[tmp_sweep.ROOT]), sorted(
-            [str(self.delegate), str(self.unit), str(self.delegate / "active"), str(self.unit / "active")]))
-
     def test_a_run_folder_stays_while_its_director_runs(self) -> None:
         self.now: float = time.time() + 8 * DAY
         live = write(self.unit / "live" / "board.log").parent
-        _ = write(live / "director", f"{LIVE_SESSION}\n")
         ended = write(self.delegate / "ended" / "board.log").parent
-        _ = write(ended / "director", f"{ENDED_SESSION}\n")
+        for run, session in ((live, LIVE_SESSION), (ended, ENDED_SESSION)):
+            _ = self.run_owner(run, session)
         unowned = write(self.unit / "unowned" / "board.log").parent
         result = self.sweep()
         self.assertTrue(live.is_dir())
-        self.assertFalse(ended.exists())
-        self.assertFalse(unowned.exists())
+        self.assert_reviewed(ended)
+        self.assert_reviewed(unowned)
         self.assertEqual(result.kept[tmp_sweep.DIRECTOR_RUNS], [str(live)])
+        self.assert_run_tmp_entries(live, tmp_sweep.RunKeepReason.DIRECTOR)
 
-    def test_a_run_folder_a_live_sessions_marker_names_stays_with_no_director_file(self) -> None:
-        """A run no worker has dispatched in has no `director` file; its marker names it."""
+    def test_a_staff_run_stays_without_a_director_file(self) -> None:
+        """The staff row keeps a run before a worker starts."""
         marked = write(self.unit / "marked" / "progress_history_state.json", "{}").parent
-        _ = write(self.unit / "active" / LIVE_SESSION, f"{marked}\n")
+        _ = self.open_run(marked, LIVE_SESSION)
         ended = write(self.delegate / "ended" / "board.log").parent
-        _ = write(self.delegate / "active" / ENDED_SESSION, f"{ended}\n")
+        _ = self.open_run(ended, ENDED_SESSION)
         result = self.sweep()
         self.assertTrue(marked.is_dir())
         self.assertTrue(ended.is_dir())
-        self.assertEqual(sorted(result.kept[tmp_sweep.RunKeepReason.ACTIVE_MARKER.value]),
+        self.assertEqual(sorted(result.kept[tmp_sweep.RunKeepReason.OPEN_RUN.value]),
                          sorted([str(marked), str(ended)]))
 
     def test_a_run_folder_whose_history_opens_with_a_live_session_stays(self) -> None:
@@ -598,38 +1829,47 @@ class OwnerTests(TmpSweepCase):
         history = self.tmp.parent / "history"
         runs = {LIVE_SESSION: self.unit / "started", ENDED_SESSION: self.unit / "started-ended"}
         for session, run in runs.items():
+            unit = self.run_owner(run, session)
             log = write(history / f"{run.name}.jsonl", json.dumps(
                 {"event_type": "run_started", "main_agent": {"session_id": session}}) + "\n")
-            _ = write(run / "progress_history_state.json", json.dumps({"history_file": str(log)}))
+            _ = write(run / "progress_history_state.json", json.dumps({"owner_staff_id": unit.id, "history_file": str(log)}))
         result = self.sweep()
         self.assertTrue(runs[LIVE_SESSION].is_dir())
-        self.assertFalse(runs[ENDED_SESSION].exists())
+        self.assert_reviewed(runs[ENDED_SESSION])
         self.assertEqual(result.kept[tmp_sweep.DIRECTOR_RUNS], [str(runs[LIVE_SESSION])])
 
     def test_a_running_sessions_folder_stays_and_only_its_large_idle_entries_go(self) -> None:
-        """The size line is three 4 KiB files: an entry at it goes, one a file under it stays."""
+        """An idle entry qualifies when its files total the size limit."""
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "lint.conf", "tmp_sweep.session_entry_min_mib=1\n")
         live = self.project / LIVE_SESSION
         large = live / "scratchpad" / "merge"
-        for name in ("a", "b", "c"):
-            _ = write(large / name)
         small = live / "scratchpad" / "template"
-        for name in ("a", "b"):
-            _ = write(small / name)
-        fresh = live / "scratchpad" / "fresh"
-        for name in ("a", "b", "c"):
-            self.recent(write(fresh / name))
+        fresh_file = live / "scratchpad" / "fresh" / "a"
+        cutoff = 1 << 20
+        for file, size in (
+            (large / "a", cutoff // 2),
+            (large / "b", cutoff // 2),
+            (small / "a", cutoff - (32 << 10)),
+            (fresh_file, cutoff),
+        ):
+            file.parent.mkdir(parents=True, exist_ok=True)
+            _ = file.write_bytes(os.urandom(size))
+            self.assertEqual(file.stat().st_blocks * 512, size, file)
+        self.recent(fresh_file)
         output = write(live / "tasks" / "b1.output")
         ended = write(self.project / ENDED_SESSION / "scratchpad" / "a").parents[1]
         other = write(self.project / "rust" / "kept")
-        with mock.patch.object(tmp_sweep, "SESSION_ENTRY_MIN_BYTES", 3 * 4096):
-            result = self.sweep()
+
+        result = self.sweep()
+
         self.assertTrue((live / "scratchpad").is_dir())
-        self.assertFalse(large.exists())
+        self.assert_reviewed(large)
         self.assertTrue(small.is_dir())
-        self.assertTrue(fresh.is_dir())
+        self.assertTrue(fresh_file.is_file())
+        self.assertIn(str(fresh_file.parent), result.kept[tmp_sweep.RECENT])
         self.assertTrue(output.is_file())
-        self.assertFalse(ended.exists())
-        self.assertFalse(other.exists())
+        self.assert_reviewed(ended)
+        self.assert_reviewed(other.parent)
         self.assertEqual(result.kept[tmp_sweep.SESSION_RUNS], [str(live)])
         self.assertEqual(sorted(result.kept[tmp_sweep.SMALL_IN_LIVE_SESSION]), [str(small), str(output)])
         self.assertIn(str(large), [entry["path"] for entry in result.deleted])
@@ -639,21 +1879,23 @@ class OwnerTests(TmpSweepCase):
         self.unreadable_sessions()
         session = write(self.project / ENDED_SESSION / "scratchpad" / "a")
         run = write(self.unit / "run" / "director", f"{ENDED_SESSION}\n")
+        phase = write(run.parent / "phases" / "closed" / "file")
         marked = write(self.unit / "marked" / "board.log")
-        _ = write(self.unit / "active" / ENDED_SESSION, f"{marked.parent}\n")
+        _ = self.open_run(marked.parent, ENDED_SESSION)
         plain = write(self.tmp / "plain" / "a")
         result = self.sweep()
         self.assertTrue(session.is_file())
         self.assertTrue(run.is_file())
+        self.assertTrue(phase.is_file())
         self.assertTrue(marked.is_file())
-        self.assertFalse(plain.exists())
+        self.assert_reviewed(plain.parent)
         self.assertEqual(sorted(result.kept[tmp_sweep.NO_SESSIONS]),
                          [str(self.project / ENDED_SESSION), str(self.unit / "marked"), str(self.unit / "run")])
 
     def test_a_project_folder_left_empty_goes(self) -> None:
         _ = write(self.project / ENDED_SESSION / "scratchpad" / "a")
         _ = self.sweep()
-        self.assertFalse(self.project.exists())
+        self.assertTrue(self.project.exists())
         self.assertTrue(self.session_root.is_dir())
 
     def test_only_dash_folders_are_projects(self) -> None:
@@ -678,71 +1920,101 @@ class LogTests(TmpSweepCase):
 
         self.assertEqual(self.log(), [*records[1:], current])
 
-    def test_each_run_logs_what_went_and_why_the_rest_stayed(self) -> None:
-        self.now: float = time.time() + 8 * DAY
-        _ = write(self.tmp / "shots" / "1.png")
+    def log_settings(self, sample: int, max_mib: int) -> conf.ConfigRead:
+        return conf.read(write(self.state / "log-settings.conf",
+            f"# whole: 0..\ntmp_sweep.log_sample={sample}\n# whole: 1..\ntmp_sweep.log_max_mib={max_mib}\n"))
+
+    def test_log_line_keeps_each_count_and_a_sample_of_the_paths(self) -> None:
+        result = tmp_sweep.Sweep()
+        for number in range(5):
+            result.keep(f"/tmp/claude/busy-{number}", tmp_sweep.IN_USE)
+        result.keep("/tmp/claude/fresh", tmp_sweep.RECENT)
+
+        entry = tmp_sweep.record(result, False, self.now, lint_settings=self.log_settings(2, 1))
+
+        self.assertEqual(entry["kept"], {tmp_sweep.IN_USE: 5, tmp_sweep.RECENT: 1})
+        self.assertEqual(entry["kept_paths"], {tmp_sweep.IN_USE: ["/tmp/claude/busy-0", "/tmp/claude/busy-1"]})
+
+    def test_log_drops_the_oldest_lines_beyond_its_size_and_keeps_the_new_line(self) -> None:
+        now = float(int(self.now))
+        filler = "x" * (400 << 10)
+        records = [{"at": datetime.fromtimestamp(now - 60 * (4 - index), UTC).isoformat(), "marker": index, "filler": filler}
+                   for index in range(4)]
+        path = write(self.state / tmp_sweep.LOG_NAME, "".join(json.dumps(record) + "\n" for record in records))
+        settings = self.log_settings(20, 1)
+        current = tmp_sweep.record(tmp_sweep.Sweep(), False, now, lint_settings=settings)
+
+        tmp_sweep.append_log(path, current, now, lint_settings=settings)
+
+        self.assertEqual(self.log(), [*records[2:], current])
+        self.assertLessEqual(path.stat().st_size, 1 << 20)
+        big = tmp_sweep.RunRecord(at=current["at"], dry_run=False, freed_gib=0.0, deleted=[], failed=[],
+                                  kept={tmp_sweep.IN_USE: 1}, kept_paths={tmp_sweep.IN_USE: [filler * 4]})
+        tmp_sweep.append_log(path, big, now, lint_settings=settings)
+        self.assertEqual(self.log(), [big])
+
+    def test_each_run_publishes_the_paths_for_review(self) -> None:
+        self.now = time.time() + 8 * DAY
+        idle = write(self.tmp / "shots" / "1.png").parent
         self.recent(write(self.tmp / "fresh.txt"))
         fake_process(self.proc, 10, cwd=str(write(self.tmp / "busy" / "a").parent))
-        old: dict[str, object] = {"at": "2026-01-01T00:00:00-04:00", "deleted": []}
-        _ = write(self.state / tmp_sweep.LOG_NAME, json.dumps(old) + "\n")
         status, output = self.run_once()
         self.assertEqual(status, 0)
-        self.assertRegex(output, r"tmp sweep: deleted 1 entries \(0\.0 GiB\), kept 4: ")
-        [entry] = self.log()
-        deleted = cast(list[dict[str, object]], entry["deleted"])
-        self.assertEqual([item["path"] for item in deleted], [str(self.tmp / "shots")])
-        self.assertEqual(entry["kept"], {tmp_sweep.ROOT: 2, tmp_sweep.IN_USE: 1, tmp_sweep.RECENT: 1})
-        kept_paths = cast(dict[str, list[str]], entry["kept_paths"])
-        self.assertNotIn(tmp_sweep.RECENT, kept_paths)
-        self.assertEqual(kept_paths[tmp_sweep.IN_USE], [f"{self.tmp / 'busy'}: pid 10 works in it"])
-        self.assertIsInstance(entry["freed_gib"], float)
+        self.assertIn(f"tmp sweep: review {idle}", output)
+        self.assertEqual(set(self.plan.rows), {idle})
+        self.assert_reviewed(idle)
+        self.assertFalse((self.state / tmp_sweep.LOG_NAME).exists())
+
+    def test_due_failure_and_not_due_skip_have_distinct_assessments(self) -> None:
+        self.now: float = time.time() + 8 * DAY
+        payload = write(self.tmp / "idle-file")
+        with (mock.patch.object(tmp_sweep, "default_roots", return_value=self.roots()),
+              mock.patch.object(tmp_sweep, "process_paths", return_value=tmp_sweep.ProcessUsesKnown([])),
+              mock.patch.object(removal_guard.RemovalList, "report", side_effect=OSError("private list failure")) as report,
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+            self.assertEqual(tmp_sweep.run_if_due(False, self.now), tmp_sweep.CompletedSweepAssessment(1))
+            self.assertTrue(payload.is_file())
+            self.assertEqual(tmp_sweep.run_if_due(False, self.now + 1), tmp_sweep.SkippedSweepAssessment())
+            report.assert_called_once()
+        self.now += tmp_sweep.RUN_INTERVAL_SECONDS
+        status, output = self.run_once()
+        self.assertEqual(status, 0, output)
+        self.assert_reviewed(payload)
 
     def test_a_run_waits_an_hour_after_the_last(self) -> None:
         self.now = time.time() + 8 * DAY
         idle = write(self.tmp / "shots" / "1.png")
         run = tmp_sweep.run
 
-        def fixture_run(dry_run: bool, now: float) -> int:
-            return run(dry_run, now, self.roots(), str(self.proc))
+        def fixture_run(dry_run: bool, now: float, *, lint_settings: conf.ConfigRead,
+                        scratch_settings: conf.ConfigRead) -> int:
+            return run(dry_run, now, self.roots(), str(self.proc),
+                       lint_settings=lint_settings, scratch_settings=scratch_settings)
 
         with (mock.patch.object(tmp_sweep, "default_roots", return_value=self.roots()),
               mock.patch.object(tmp_sweep, "run", side_effect=fixture_run),
               redirect_stdout(io.StringIO())):
-            self.assertEqual(tmp_sweep.run_if_due(False, self.now), 0)
-            self.assertFalse(idle.exists())
+            self.assertEqual(tmp_sweep.run_if_due(False, self.now), tmp_sweep.CompletedSweepAssessment(0))
+            self.assertTrue(idle.exists())
             idle = write(self.tmp / "shots" / "2.png")
-            self.assertEqual(tmp_sweep.run_if_due(False, self.now + 3500), 0)
+            self.assertEqual(tmp_sweep.run_if_due(False, self.now + 3500), tmp_sweep.SkippedSweepAssessment())
             self.assertTrue(idle.is_file())
-            self.assertEqual(tmp_sweep.run_if_due(False, self.now + 3600), 0)
-            self.assertFalse(idle.exists())
-        self.assertEqual(len(self.log()), 2)
+            self.assertEqual(tmp_sweep.run_if_due(False, self.now + 3600), tmp_sweep.CompletedSweepAssessment(0))
+            self.assertTrue(idle.exists())
+        self.assertEqual(len(list((Path.home() / removal_guard.LIST_DIRECTORY).iterdir())), 2)
 
 
 class RunFolderTests(TmpSweepCase):
-    def test_an_active_marker_keeps_a_run_after_its_session_stops(self) -> None:
+    def test_a_staff_run_pointer_keeps_a_run_after_its_session_stops(self) -> None:
         for root in (self.unit, self.delegate):
             with self.subTest(root=root.name):
-                payload = write(root / "marked" / "tmp" / "old" / "file")
-                _ = write(root / "active" / ENDED_SESSION, f"{payload.parents[2]}\n")
-                _ = self.sweep()
-                self.assertTrue(payload.is_file())
+                run = write(root / "marked" / "board.log").parent
+                _ = self.open_run(run, ENDED_SESSION)
+                self.assert_run_tmp_entries(run, tmp_sweep.RunKeepReason.OPEN_RUN)
+                self.assertTrue((run / "board.log").is_file())
 
-    def test_an_unended_roster_worker_keeps_its_idle_run(self) -> None:
-        for status in ("starting", "running", "done", "failed"):
-            with self.subTest(status=status):
-                payload = write(self.unit / status / "board.log")
-                _ = write(payload.parent / "mesh_roster.json", json.dumps({"impl": {"status": status}}))
-                _ = self.sweep()
-                self.assertTrue(payload.is_file())
 
-    def test_a_paused_roster_worker_keeps_the_run_and_its_temp_entries(self) -> None:
-        payload = write(self.delegate / "paused" / "tmp" / "old" / "file")
-        roster = write(payload.parents[2] / "mesh_roster.json", json.dumps({"fix": {"status": "paused"}}))
-        _ = self.sweep()
-        self.assertTrue(payload.is_file())
-        self.assertTrue(roster.is_file())
-
-    def test_a_paused_unit_keeps_a_run_that_records_its_worktree(self) -> None:
+    def test_stale_pause_does_not_keep_a_dead_units_worktree(self) -> None:
         self.now: float = time.time() + 8 * DAY
         worktree = self.tmp.parent / "worktree"
         payload = write(self.unit / "paused-unit" / "board.log")
@@ -753,11 +2025,12 @@ class RunFolderTests(TmpSweepCase):
         }))
         other = write(self.delegate / "ended" / "board.log")
         result = self.sweep()
-        self.assertTrue(payload.is_file())
-        self.assertFalse(other.exists())
-        self.assertIn(str(payload.parent), result.kept[tmp_sweep.RunKeepReason.SESSION_WORKTREE.value])
+        self.assert_reviewed(payload.parent)
+        self.assert_reviewed(other.parent)
+        self.assertNotIn(str(payload.parent), result.kept.get(tmp_sweep.RunKeepReason.SESSION_WORKTREE.value, []))
 
-    def test_a_legacy_paused_unit_keeps_the_worktree_run(self) -> None:
+    def test_stale_legacy_pause_does_not_keep_a_dead_units_run(self) -> None:
+        self.now = time.time() + 8 * DAY
         worktree = self.tmp.parent / "legacy-worktree"
         payload = write(self.delegate / "legacy-unit" / "board.log")
         _ = write(payload.parent / "progress_history_state.json", json.dumps({"working_dir": str(worktree)}))
@@ -766,7 +2039,7 @@ class RunFolderTests(TmpSweepCase):
                                             "progress": {"kind": "stopped"}}],
         }))
         _ = self.sweep()
-        self.assertTrue(payload.is_file())
+        self.assert_reviewed(payload.parent)
 
     def test_a_live_units_worktree_keeps_a_run_without_a_director_record(self) -> None:
         worktree = self.tmp.parent / "worktree"
@@ -778,62 +2051,110 @@ class RunFolderTests(TmpSweepCase):
         }))
         _ = self.sweep()
         self.assertTrue(payload.is_file())
+        self.assert_run_tmp_entries(payload.parent, tmp_sweep.RunKeepReason.SESSION_WORKTREE)
 
     def test_unreadable_ownership_records_keep_the_run(self) -> None:
-        for name in ("mesh_roster.json", "progress_history_state.json", "director", "marker", "pause", "session"):
+        for name in ("progress_history_state.json", "history", "session"):
             with self.subTest(record=name):
                 payload = write(self.unit / name / "tmp" / "old" / "file")
                 run = payload.parents[2]
-                if name == "marker":
-                    broken = self.unit / "active" / ENDED_SESSION
-                    broken.mkdir(parents=True)
-                elif name == "director":
+                phase = write(run / "phases" / "closed" / "file")
+                if name == "history":
                     broken = run / name
                     broken.mkdir()
-                elif name == "pause":
-                    broken = write(Path(os.environ["SHUTDOWN_STATE_DIR"]) / "account" / "sessions" / "bad.json", "{")
+                    _ = write(run / "progress_history_state.json", json.dumps({"history_file": str(broken)}))
                 elif name == "session":
                     broken = write(Path(os.environ["NOTIFIER_SESSIONS_DIR"]) / "bad.json", "{")
                 else:
                     broken = write(run / name, "{")
                 result = self.sweep()
                 self.assertTrue(payload.is_file())
+                self.assertTrue(phase.is_file())
                 self.assertIn(str(run), result.kept[tmp_sweep.RunKeepReason.UNREADABLE_RECORD.value])
-                if broken.is_dir():
-                    broken.rmdir()
-                else:
-                    broken.unlink()
+                remove_marker(broken)
 
     def test_an_ended_idle_run_is_still_removed(self) -> None:
         for root in (self.unit, self.delegate):
             with self.subTest(root=root.name):
                 run = write(root / "ended" / "board.log").parent
-                _ = write(run / "mesh_roster.json", json.dumps({"fix": {"status": "ended"}}))
-                _ = write(run / "director", ENDED_SESSION)
+                owner = fixture_member("showrunner", name="sweep")
+                unit = fixture_member("unit", name=root.name, parent=owner.id,
+                                      worktree=staff.PresentWorktree(remote.local_machine(), self.tmp.parent / root.name))
+                child = fixture_worker(root.name + "-fix", unit.id)
+                self.pane_world.add(unit, f"w1:p{len(self.pane_world.locations) + 1}")
+                self.pane_world.add(child, f"w1:p{len(self.pane_world.locations) + 1}", live=False)
+                write_text_atomic(run / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: unit.id}))
                 result = self.sweep()
-                self.assertFalse(run.exists())
+                self.assert_reviewed(run)
                 self.assertIn(str(run), [entry["path"] for entry in result.deleted])
 
 
+    def test_a_run_of_a_retired_owner_is_removed(self) -> None:
+        # A run unchanged for the removal age with no live owner goes; nothing reads its owner as an error.
+        self.now = time.time() + 9 * DAY
+        for root in (self.unit, self.delegate):
+            for name, fields in (("completed", {"status": "completed", "finished_at": 1.0}), ("unfinished", {})):
+                with self.subTest(root=root.name, run=name):
+                    run = write(root / f"retired-{name}" / "board.log").parent
+                    write_text_atomic(run / unit_runs.STATE_FILE, json.dumps(
+                        {unit_runs.OWNER_FIELD: "da82452f-3640-4dec-b6c5-0c783d77e79f", **fields}))
+                    result = self.sweep()
+                    self.assertIn(str(run), [entry["path"] for entry in result.deleted])
+                    self.assertNotIn(str(run), result.kept.get(tmp_sweep.RunKeepReason.UNREADABLE_RECORD.value, []))
+
+
 class HandCleanupTests(TmpSweepCase):
+    def test_stopped_plan_write_can_be_planned_again(self) -> None:
+        ended = self.ended_run("ended")
+        plan = self.tmp.parent / "plan.json"
+        with mock.patch.object(json, "dumps", side_effect=RuntimeError("stopped during serialization")):
+            with self.assertRaisesRegex(RuntimeError, "stopped during serialization"):
+                _ = tmp_sweep.write_cleanup_plan(plan, self.roots(), self.now, str(self.proc))
+        self.assertFalse(plan.exists())
+        self.assertEqual(tmp_sweep.write_cleanup_plan(plan, self.roots(), self.now, str(self.proc)), 0)
+        self.assertEqual(tmp_sweep.planned_removals(plan), [str(ended)])
+        before = plan.read_bytes()
+        with self.assertRaises(FileExistsError):
+            _ = tmp_sweep.write_cleanup_plan(plan, self.roots(), self.now, str(self.proc))
+        self.assertEqual(plan.read_bytes(), before)
+
+    def test_incomplete_legacy_plan_names_file_and_clear_action(self) -> None:
+        plan = self.tmp.parent / "plan.json"
+        _ = plan.write_text('{"version":')
+        with self.assertRaisesRegex(FileExistsError, str(plan) + ".*remove"):
+            _ = tmp_sweep.write_cleanup_plan(plan, self.roots(), self.now, str(self.proc))
+        self.assertEqual(plan.read_text(), '{"version":')
+
     def ended_run(self, name: str) -> Path:
         run = write(self.unit / name / "board.log").parent
-        _ = write(run / "mesh_roster.json", json.dumps({"fix": {"status": "ended"}}))
+        owner = fixture_member("showrunner", name="sweep")
+        unit = fixture_member("unit", name=name, parent=owner.id, worktree=staff.PresentWorktree(remote.local_machine(), self.tmp.parent / name))
+        child = fixture_worker(name + "-fix", unit.id)
+        self.pane_world.add(unit, f"w1:p{len(self.pane_world.locations) + 1}")
+        self.pane_world.add(child, f"w1:p{len(self.pane_world.locations) + 1}", live=False)
+        write_text_atomic(run / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: unit.id}))
         return run
 
     def test_plan_lists_keep_and_remove_reasons_and_changes_nothing(self) -> None:
         ended = self.ended_run("ended")
         paused = self.ended_run("paused")
-        _ = write(paused / "mesh_roster.json", json.dumps({"fix": {"status": "paused"}}))
+        _ = self.open_run(paused, "paused")
+        plain = write(self.tmp / "scratch" / "old.txt")
         plan = self.tmp.parent / "plan.json"
         status, output = self.command("--plan", str(plan))
         self.assertEqual(status, 0, output)
         self.assertTrue((ended / "board.log").is_file())
         self.assertTrue((paused / "board.log").is_file())
-        self.assertIn(f"remove {ended}: all recorded workers ended", output)
-        self.assertIn(f"keep {paused}: a worker has not ended", output)
+        self.assertIn(f"remove {ended}: all pane workers stopped or closed", output)
+        self.assertIn(f"keep {paused}: a staff run pointer", output)
         self.assertIn(f"tmp sweep: plan {plan}", output)
         self.assertEqual(tmp_sweep.planned_removals(plan), [str(ended)])
+        saved = cast(dict[str, object], json.loads(plan.read_text()))
+        entries = cast(list[tmp_sweep.PlanEntry], saved["entries"])
+        self.assertIn(tmp_sweep.PlanEntry(path=str(plain), action="keep",
+            reason=tmp_sweep.CleanupKeepReason.NO_END.value), entries)
+        self.assertFalse(any("Not a directory" in entry["reason"] for entry in entries))
+        self.assertTrue(plain.is_file())
         self.assertFalse(self.state.exists())
 
     def test_age_without_end_evidence_keeps_an_unused_folder(self) -> None:
@@ -842,58 +2163,26 @@ class HandCleanupTests(TmpSweepCase):
         status, output = self.command("--plan", str(plan))
         self.assertEqual(status, 0, output)
         self.assertIn(f"keep {idle}: no recorded end", output)
-        status, output = self.command("--apply", str(plan))
-        self.assertEqual(status, 0, output)
         self.assertTrue((idle / "file").is_file())
 
-    def test_apply_removes_only_planned_paths_and_logs_each_removal(self) -> None:
+    def test_review_does_not_remove_a_run_after_approval(self) -> None:
         ended = self.ended_run("ended")
         kept = self.ended_run("kept")
-        _ = write(kept / "mesh_roster.json", json.dumps({"fix": {"status": "paused"}}))
-        plan = self.tmp.parent / "plan.json"
-        status, output = self.command("--plan", str(plan))
-        self.assertEqual(status, 0, output)
+        owner = self.open_run(kept, "kept")
+        _ = self.sweep()
+        self.assertNotIn(kept, self.plan.rows)
         added = self.ended_run("added-after-plan")
-        _ = write(kept / "mesh_roster.json", json.dumps({"fix": {"status": "ended"}}))
-        status, output = self.command("--apply", str(plan))
-        self.assertEqual(status, 0, output)
-        self.assertFalse(ended.exists())
+        _ = staff.clear_run(owner.id, kept)
+        self.assert_reviewed(ended)
         self.assertTrue((added / "board.log").is_file())
         self.assertTrue((kept / "board.log").is_file())
-        self.assertIn(f"tmp sweep: deleted {ended}", output)
-        deleted = cast(list[dict[str, object]], self.log()[0]["deleted"])
-        self.assertEqual([entry["path"] for entry in deleted], [str(ended)])
 
-    def test_apply_rechecks_worker_marker_process_and_unreadable_record(self) -> None:
-        for change in ("worker", "marker", "process", "unreadable"):
-            with self.subTest(change=change):
-                run = self.ended_run(change)
-                plan = self.tmp.parent / f"{change}.json"
-                status, output = self.command("--plan", str(plan))
-                self.assertEqual(status, 0, output)
-                if change == "worker":
-                    _ = write(run / "mesh_roster.json", json.dumps({"fix": {"status": "paused"}}))
-                elif change == "marker":
-                    _ = write(self.unit / "active" / change, str(run) + "\n")
-                elif change == "process":
-                    fake_process(self.proc, 123, cwd=str(run))
-                else:
-                    _ = write(run / "mesh_roster.json", "{")
-                status, output = self.command("--apply", str(plan))
-                self.assertEqual(status, 0, output)
-                self.assertTrue((run / "board.log").is_file())
-                self.assertIn(f"keep {run}:", output)
-                self.assertNotIn(f"deleted {run}", output)
-
-    def test_apply_cannot_delete_a_path_outside_the_current_candidates(self) -> None:
+    def test_review_list_cannot_remove_an_outside_folder(self) -> None:
         outside = write(self.tmp.parent / "outside" / "file").parent
-        plan = write(self.tmp.parent / "plan.json", json.dumps({"version": 1, "entries": [
-            {"path": str(outside), "action": "remove", "reason": "all recorded workers ended"},
-        ]}))
-        status, output = self.command("--apply", str(plan))
-        self.assertEqual(status, 0, output)
+        self.plan: removal_guard.RemovalList = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
+        _ = self.plan.add_manual(removal_guard.Tool.TEMPORARY, outside, outside.parent, 1, "manual review")
+        self.assert_reviewed(outside)
         self.assertTrue((outside / "file").is_file())
-        self.assertIn(f"keep {outside}: no current sweep candidate", output)
 
     def test_an_existing_plan_is_preserved_and_bad_plans_remove_nothing(self) -> None:
         run = self.ended_run("ended")
@@ -901,16 +2190,114 @@ class HandCleanupTests(TmpSweepCase):
         status, output = self.command("--plan", str(plan))
         self.assertEqual(status, 1, output)
         self.assertEqual(plan.read_text(), "not json")
-        status, output = self.command("--apply", str(plan))
-        self.assertEqual(status, 1, output)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(removal_guard.remove_list(plan, hashlib.sha256(plan.read_bytes()).hexdigest()), 1)
         self.assertTrue((run / "board.log").is_file())
 
 
 class WorkerAndGitTests(TmpSweepCase):
+    def test_an_unreadable_legacy_pair_does_not_stop_review_in_another_root(self) -> None:
+        source_root = copy_record.worktree_root()
+        unreadable = source_root / "unreadable-pair"
+        unreadable.mkdir(parents=True)
+        other_root = self.tmp.parent / "other-root"
+        obsolete = write(other_root / "old-file")
+        roots = tmp_sweep.Roots(plain=(str(other_root),), runs=(), projects=(), copies=(str(source_root),))
+        iterdir = Path.iterdir
+
+        def entries(folder: Path) -> Iterator[Path]:
+            if folder == unreadable:
+                raise PermissionError(f"{folder}: permission denied")
+            return iterdir(folder)
+
+        with mock.patch.object(Path, "iterdir", entries):
+            result = tmp_sweep.sweep(False, roots, self.now + 8 * DAY, str(self.proc))
+        self.assertEqual(result.failed, [{"path": str(unreadable), "error": f"{unreadable}: permission denied"}])
+        self.assertEqual([entry["path"] for entry in result.deleted], [str(obsolete)])
+        self.assertTrue(unreadable.is_dir())
+        self.assertTrue(obsolete.is_file())
+
+    def test_finished_detached_records_do_not_keep_a_folder_for_a_worker(self) -> None:
+        self.now = time.time() + 8 * DAY
+        for guard in ("paused worker", "active run"):
+            with self.subTest(guard=guard):
+                folder = write(self.tmp / "scratch" / guard.replace(" ", "-") / "repo" / "file").parents[1]
+                run = self.live_worker(folder / "repo", run_status="finished")
+                if guard == "active run":
+                    self.pane_world.remove_leaf("w1:p2")
+                    _ = self.open_run(run, LIVE_SESSION)
+                for exit_code in (0, 1, 143):
+                    write_text_atomic(run / "detached_runs" / f"finished-{exit_code}.json", json.dumps({
+                        "cwd": str(folder / "repo"), "status": "finished", "exit_code": exit_code,
+                    }))
+                result = self.sweep()
+                self.assertNotIn(str(folder), result.kept.get(tmp_sweep.WORKER_USES, []))
+                self.assertIn(str(folder), [entry["path"] for entry in result.deleted])
+                self.assert_reviewed(folder)
+
+    def test_a_killed_numbered_copy_stays_outside_scratch_expiry(self) -> None:
+        source = self.tmp.parent / "fresh-source"
+        source.mkdir()
+        self.git(source, "init", "-q")
+        self.git(source, "remote", "add", "origin", str(self.tmp.parent / "unused-origin/fresh-source"))
+        _ = write(source / "file", "saved\n")
+        self.git(source, "add", "file")
+        self.git(source, "commit", "-qm", "saved")
+        _ = write(source / "file", "working edit\n")
+        code = '''
+from pathlib import Path
+import signal
+import sys
+from scripts.copies import copies
+source = Path(sys.argv[1])
+with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source)) as tree:
+    (tree / "untracked").write_text("test output\\n")
+    print(tree, flush=True)
+    signal.pause()
+'''
+        environment = {**os.environ, **copies_environment(self.tmp.parent / "fresh-settings"),
+                       "SCRATCH_ROOT": str(self.tmp / "scratch"), "TMPDIR": str(self.tmp),
+                       "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "lib/python_startup")}
+        for cargo in (False, True):
+            if cargo:
+                _ = write(source / "Cargo.toml", "[workspace]\n")
+                self.git(source, "add", "Cargo.toml")
+                self.git(source, "commit", "-qm", "add a Cargo manifest")
+            with self.subTest(cargo=cargo), mock.patch.dict(os.environ, environment):
+                with subprocess.Popen([sys.executable, "-c", code, str(source)], env=environment,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+                    try:
+                        assert child.stdout is not None
+                        output = cast(TextIO, child.stdout)
+                        ready, _, _ = select.select([output.fileno()], [], [], 30)
+                        self.assertTrue(ready, "The child must enter the numbered copy before the kill")
+                        line = output.readline().strip()
+                        self.assertTrue(line, "The child must report its numbered copy")
+                        folder = Path(line)
+                        self.now = time.time() + 8 * DAY
+                        _ = self.sweep()
+                        self.assertTrue(folder.exists())
+                    finally:
+                        child.kill()
+                        _, errors = child.communicate(timeout=30)
+                    self.assertEqual(child.returncode, -signal.SIGKILL, errors)
+                checkout = folder
+                self.assertEqual((checkout / "file").read_text(), "working edit\n")
+                self.assertEqual((checkout / "untracked").read_text(), "test output\n")
+                self.assertEqual(folder, build_folders.copy_path("fresh-source", "verify-unit", 1))
+                self.assertFalse((folder / copy_record.RECORD).exists())
+                build_unit = str(folder.parent)
+                roots = tmp_sweep.Roots((build_unit,), (), ())
+                self.assertEqual(list(roots.entries(build_unit)), [])
+                result = self.sweep()
+                self.assertTrue(folder.exists())
+                self.assertNotIn(str(folder), [entry["path"] for entry in result.deleted])
+                self.assertEqual(build_folders.build_folder_state(folder), "free")
+
     def git(self, repo: Path, *arguments: str) -> None:
         _ = subprocess.run(["git", "-C", str(repo), "-c", "user.name=test", "-c", "user.email=test@test",
-                            *arguments], check=True, capture_output=True, timeout=10,
-                           env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+                            *arguments], check=True, capture_output=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
+                           env=clean_git_environment() | {"GIT_OPTIONAL_LOCKS": "0"})
 
     def clone(self, name: str, *options: str) -> Path:
         source = self.tmp.parent / f"source-{name}"
@@ -925,12 +2312,16 @@ class WorkerAndGitTests(TmpSweepCase):
         self.now: float = time.time() + 5 * 3600
         return destination
 
-    def live_worker(self, cwd: Path, status: str = "paused") -> Path:
+    def live_worker(self, cwd: Path, status: str = "paused", *, run_status: str = "running") -> Path:
         run = self.unit / "worker-run"
-        _ = write(run / "mesh_roster.json", json.dumps({
-            "impl": {"status": status, "thread_id": "worker-thread"},
-        }))
-        _ = write(run / "mesh_runs" / "run.json", json.dumps({"cwd": str(cwd)}))
+        owner = fixture_member("showrunner", name="sweep")
+        unit = fixture_member("unit", name="sweep-unit", parent=owner.id, worktree=staff.PresentWorktree(remote.local_machine(), self.tmp.parent))
+        worker = fixture_worker("impl", unit.id, runtime_id=WORKER_SESSION,
+                                backend=staff.CodexBackend(self.tmp.parent / "codex"))
+        write_text_atomic(run / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: unit.id}))
+        self.pane_world.add(unit, "w1:p1")
+        self.pane_world.add(worker, "w1:p2", family="codex", live=status != "ended")
+        _ = write(run / "detached_runs" / "run.json", json.dumps({"cwd": str(cwd), "status": run_status}))
         return run
 
     def test_dirty_clone_without_worker_stays_and_plan_names_unsaved_work(self) -> None:
@@ -962,7 +2353,7 @@ class WorkerAndGitTests(TmpSweepCase):
     def test_clean_pushed_clone_without_worker_is_removed(self) -> None:
         repo = self.clone("pushed")
         result = self.sweep()
-        self.assertFalse(repo.exists())
+        self.assert_reviewed(repo.parent)
         self.assertIn(str(repo.parent), [entry["path"] for entry in result.deleted])
 
     def test_clone_source_refs_save_a_local_clone_without_remote_tracking_refs(self) -> None:
@@ -973,7 +2364,7 @@ class WorkerAndGitTests(TmpSweepCase):
                 if kind == "local":
                     self.git(repo, "remote", "add", "origin", str(self.tmp.parent / f"source-{kind}"))
                 result = self.sweep()
-                self.assertFalse(repo.exists())
+                self.assert_reviewed(repo.parent)
                 self.assertIn(str(repo.parent), [entry["path"] for entry in result.deleted])
 
     def test_git_file_worktree_with_an_unsaved_edit_stays(self) -> None:
@@ -999,6 +2390,26 @@ class WorkerAndGitTests(TmpSweepCase):
                 result = self.sweep()
                 self.assertTrue(repo.exists())
                 self.assertIn(str(repo.parent), result.kept[tmp_sweep.UNSAVED_WORK])
+
+    def test_clone_tag_that_the_source_holds_unchanged_is_not_unsaved_work(self) -> None:
+        for kind in ("same-tag", "moved-tag"):
+            with self.subTest(kind=kind):
+                repo = self.clone(kind)
+                source = self.tmp.parent / f"source-{kind}"
+                self.git(source, "checkout", "-q", "--detach")
+                _ = write(source / "file", "release\n")
+                self.git(source, "commit", "-qam", "release")
+                self.git(source, "tag", "-a", "-m", "release", "release-v1")
+                self.git(repo, "fetch", "-q", "--tags", "origin")
+                if kind == "moved-tag":
+                    self.git(source, "tag", "-f", "-a", "-m", "moved", "release-v1", "HEAD~1")
+                result = self.sweep()
+                if kind == "same-tag":
+                    self.assert_reviewed(repo.parent)
+                    self.assertIn(str(repo.parent), [entry["path"] for entry in result.deleted])
+                else:
+                    self.assertTrue(repo.exists())
+                    self.assertIn(str(repo.parent), result.kept[tmp_sweep.UNSAVED_WORK])
 
     def test_git_failure_or_timeout_keeps_the_idle_clone(self) -> None:
         repo = self.clone("error")
@@ -1029,32 +2440,52 @@ class WorkerAndGitTests(TmpSweepCase):
         result = self.sweep()
         self.assertTrue(folder.exists())
         self.assertIn(str(folder), tmp_sweep.record(result, False, self.now)["kept_paths"][tmp_sweep.WORKER_USES])
-        _ = write(run / "mesh_roster.json", json.dumps({"impl": {"status": "ended", "thread_id": "worker-thread"}}))
+        self.pane_world.foreground.clear()
+        write_text_atomic(run / "detached_runs" / "run.json", json.dumps({"status": "finished"}))
         _ = self.sweep()
-        self.assertFalse(folder.exists())
+        self.assert_reviewed(folder)
 
-    def test_active_run_mesh_record_keeps_its_working_folder_under_any_root(self) -> None:
+
+    def test_a_running_detached_record_keeps_a_folder_among_finished_records(self) -> None:
+        self.now = time.time() + 8 * DAY
+        folder = write(self.tmp / "scratch" / "running-worker" / "repo" / "file").parents[1]
+        run = self.live_worker(folder / "repo")
+        for exit_code in (0, 1):
+            _ = write(run / "detached_runs" / f"finished-{exit_code}.json", json.dumps({
+                "cwd": str(folder / "repo"), "status": "finished", "exit_code": exit_code,
+            }))
+        result = self.sweep()
+        self.assertTrue(folder.exists())
+        self.assertIn(str(folder), result.kept[tmp_sweep.WORKER_USES])
+        _ = write(run / "detached_runs" / "run.json", json.dumps({
+            "cwd": str(folder / "repo"), "status": "finished", "exit_code": 0,
+        }))
+        result = self.sweep()
+        self.assert_reviewed(folder)
+        self.assertIn(str(folder), [entry["path"] for entry in result.deleted])
+
+    def test_active_run_detached_record_keeps_its_working_folder_under_any_root(self) -> None:
         folder = write(self.tmp / "copy" / "repo" / "file").parents[1]
         run = self.unit / "marked-run"
-        _ = write(run / "mesh_runs" / "run.json", json.dumps({"cwd": str(folder / "repo")}))
-        _ = write(self.unit / "active" / LIVE_SESSION, str(run))
+        _ = write(run / "detached_runs" / "run.json", json.dumps({"cwd": str(folder / "repo"), "status": "running"}))
+        _ = self.open_run(run, LIVE_SESSION)
         result = self.sweep()
         self.assertTrue(folder.exists())
         self.assertIn(str(folder), result.kept[tmp_sweep.WORKER_USES])
 
-    def test_empty_pending_and_mesh_run_files_do_not_keep_an_idle_pushed_clone(self) -> None:
-        for kind in ("pending", "mesh", "both"):
+    def test_empty_pending_and_detached_run_files_do_not_keep_an_idle_pushed_clone(self) -> None:
+        for kind in ("pending", "detached", "both"):
             with self.subTest(kind=kind):
                 repo = self.clone(f"empty-{kind}")
                 run = self.live_worker(self.tmp.parent / "outside")
                 if kind in ("pending", "both"):
                     _ = write(run / "impl.pending.json", "")
-                if kind in ("mesh", "both"):
-                    _ = write(run / "mesh_runs" / "empty.json", "")
+                if kind in ("detached", "both"):
+                    _ = write(run / "detached_runs" / "empty.json", "")
                 errors = io.StringIO()
                 with redirect_stderr(errors):
                     result = self.sweep()
-                self.assertFalse(repo.exists())
+                self.assert_reviewed(repo.parent)
                 self.assertIn(str(repo.parent), [entry["path"] for entry in result.deleted])
                 self.assertEqual(errors.getvalue(), "")
 
@@ -1062,14 +2493,14 @@ class WorkerAndGitTests(TmpSweepCase):
         folder = write(self.tmp / "scratch" / "unknown-clone" / "file").parent
         other = write(self.tmp / "unknown-copy" / "file").parent
         run = self.live_worker(self.tmp.parent / "unknown")
-        temp = write(self.tmp / "session" / "worker-thread" / "tmpabcdefgh" / "file").parent
-        broken = write(run / "mesh_runs" / "bad.json", "{")
+        temp = write(self.tmp / "session" / WORKER_SESSION / "tmpabcdefgh" / "file").parent
+        broken = write(run / "detached_runs" / "bad.json", "{")
         errors = io.StringIO()
         with redirect_stderr(errors):
             result = self.sweep()
         self.assertTrue(folder.exists())
         self.assertTrue(other.exists())
-        self.assertFalse(temp.exists())
+        self.assert_reviewed(temp)
         self.assertIn(str(temp), [entry["path"] for entry in result.deleted])
         self.assertIn(str(broken), errors.getvalue())
         self.assertIn(str(folder), result.kept[tmp_sweep.UNREADABLE])
@@ -1078,55 +2509,51 @@ class WorkerAndGitTests(TmpSweepCase):
     def test_known_worker_folder_keeps_its_reason_when_another_record_is_unreadable(self) -> None:
         folder = write(self.tmp / "scratch" / "known" / "file").parent
         run = self.live_worker(folder)
-        _ = write(run / "mesh_runs" / "bad.json", "{")
+        _ = write(run / "detached_runs" / "bad.json", "{")
         with redirect_stderr(io.StringIO()):
             result = self.sweep()
         self.assertTrue(folder.exists())
         self.assertIn(str(folder), result.kept[tmp_sweep.WORKER_USES])
 
-    def test_only_mesh_run_cwd_keeps_a_working_folder(self) -> None:
+    def test_only_detached_run_cwd_keeps_a_working_folder(self) -> None:
         self.now = time.time() + 8 * DAY
         folder = write(self.tmp / "scratch" / "listed" / "file").parent
         unrelated = write(self.tmp / "unrelated" / "file").parent
         run = self.live_worker(folder)
         _ = write(run / "evidence.json", json.dumps(["pass", {"cwd": str(unrelated)}]))
         _ = write(run / "impl.pending.json", json.dumps({"working_dir": str(unrelated)}))
-        _ = write(run / "mesh_runs" / "results.json", json.dumps(["pass", {"cwd": str(unrelated)}]))
-        _ = write(run / "mesh_runs" / "run.json", json.dumps({
-            "cwd": str(folder), "metadata": {"cwd": str(unrelated)},
+        _ = write(run / "detached_runs" / "results.json", json.dumps(["pass", {"cwd": str(unrelated)}]))
+        _ = write(run / "detached_runs" / "run.json", json.dumps({
+            "cwd": str(folder), "status": "running", "metadata": {"cwd": str(unrelated)},
         }))
         result = self.sweep()
         self.assertTrue(folder.exists())
-        self.assertFalse(unrelated.exists())
+        self.assert_reviewed(unrelated)
         self.assertIn(str(folder), result.kept[tmp_sweep.WORKER_USES])
 
     def test_live_worker_session_parent_stays_while_old_entries_go(self) -> None:
-        parent = self.tmp / "session" / "worker-thread"
+        parent = self.tmp / "session" / WORKER_SESSION
         run = self.live_worker(parent)
         old = write(parent / "old" / "file").parent
         fresh = write(parent / "fresh" / "file")
         self.recent(fresh)
         _ = self.sweep()
         self.assertTrue(parent.exists())
-        self.assertFalse(old.exists())
+        self.assert_reviewed(old)
         self.assertTrue(fresh.exists())
-        _ = write(run / "mesh_roster.json", json.dumps({"impl": {"status": "ended", "thread_id": "worker-thread"}}))
+        self.pane_world.foreground.clear()
+        write_text_atomic(run / "detached_runs" / "run.json", json.dumps({"status": "finished"}))
         os.utime(fresh, (0, 0))
         _ = self.sweep()
-        self.assertFalse(parent.exists())
+        self.assert_reviewed(parent)
 
-    def test_apply_rechecks_unsaved_work_added_after_a_remove_plan(self) -> None:
+    def test_review_keeps_an_edit_created_after_the_list(self) -> None:
         repo = self.clone("apply")
         scratch.write_record(repo.parent, scratch.until_task(self.now - 60), 0.0)
-        plan = self.tmp.parent / "apply-plan.json"
-        status, output = self.command("--plan", str(plan))
-        self.assertEqual(status, 0, output)
-        self.assertIn(f"remove {repo.parent}:", output)
+        _ = self.sweep()
         _ = write(repo / "file", "unsaved after plan\n")
-        status, output = self.command("--apply", str(plan))
-        self.assertEqual(status, 0, output)
-        self.assertTrue(repo.exists())
-        self.assertIn(f"keep {repo.parent}: {tmp_sweep.UNSAVED_WORK}", output)
+        self.assert_reviewed(repo.parent)
+        self.assertEqual((repo / "file").read_text(), "unsaved after plan\n")
 
 
 class RunningSessionTests(unittest.TestCase):
@@ -1149,6 +2576,112 @@ class RunningSessionTests(unittest.TestCase):
         registry = sessions.RegistryRead((), (Path("/sessions/1.json"),))
         with mock.patch.object(sessions, "read_registry", return_value=registry):
             self.assertIsNone(tmp_sweep.running_session_ids())
+
+
+class PaneRunTests(TmpSweepCase):
+    def test_live_director_keeps_its_run_without_an_extra_staff_read(self) -> None:
+        parent = fixture_member("unit", name="native-unit", parent=fixture_member("showrunner", name="runner").id,
+                                runtime_id=LIVE_SESSION)
+        payload = write(self.unit / "native-run" / "payload")
+        write_text_atomic(payload.parent / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: parent.id}))
+        with mock.patch.object(staff, "snapshot", wraps=staff.snapshot) as snapshot, mock.patch.object(
+                staff, "local_snapshot", side_effect=AssertionError("extra local staff read")):
+            result = self.sweep()
+        self.assertTrue(payload.exists())
+        self.assertIn(str(payload.parent), result.kept[tmp_sweep.DIRECTOR_RUNS])
+        self.assertEqual(snapshot.call_count, 1)
+
+    now: float = 0.0
+
+
+    def test_five_states_keep_only_open_or_unproved_runs(self) -> None:
+        parent = fixture_member("unit", name="pane-unit", parent=fixture_member("showrunner", name="pane-runner").id, worktree=staff.PresentWorktree(remote.local_machine(), self.tmp.parent))
+        worker = fixture_worker("reader", parent.id)
+        run = self.unit / "pane-run"
+        self.now = self.now + 8 * DAY
+        cases: tuple[tuple[worker_panes.WorkerPane, bool, bool], ...] = (
+            (worker_panes.OpenWorker(worker, "p1", "t1", herdr.AgentStatus.IDLE), True, False),
+            (worker_panes.StoppedWorker(worker, "p1", "t1"), False, False),
+            (worker_panes.ClosedWorker(worker), False, False),
+            (worker_panes.ProcessUnknownWorker(worker, "p1", "t1", "process unreadable"), True, False),
+            (worker_panes.UncertainWorker(worker, "pane read incomplete"), True, False),
+            (worker_panes.OpenWorker(worker, "p1", "t1", herdr.AgentStatus.IDLE), True, True),
+        )
+        for state, keep, live_worktree in cases:
+            if live_worktree:
+                _ = write(Path(os.environ["NOTIFIER_SESSIONS_DIR"]) / "123.json", json.dumps({
+                    "pid": 123, "sessionId": LIVE_SESSION, "name": "unit", "messagingSocketPath": "",
+                    "updatedAt": 1, "cwd": str(self.tmp.parent),
+                }))
+            payload = write(run / "payload")
+            phase = write(run / "phases" / "closed" / "file")
+            write_text_atomic(run / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: parent.id}))
+            error = io.StringIO()
+            with self.subTest(state=state, live_worktree=live_worktree), mock.patch.object(unit_runs, "held", return_value=[str(run)]), mock.patch.object(
+                    worker_panes, "observe_parents", return_value={parent.id: [state]}), mock.patch.object(
+                    staff, "snapshot", wraps=staff.snapshot) as snapshot, redirect_stderr(error):
+                result = self.sweep()
+            self.assertTrue(payload.exists())
+            self.assertTrue(phase.exists())
+            self.assertEqual(run in self.plan.rows, not keep)
+            self.assertEqual(snapshot.call_count, 1)
+            if isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
+                self.assertIn(state.reason, error.getvalue())
+                self.assertIn("reader", error.getvalue())
+                self.assertIn(str(run), result.kept[tmp_sweep.RunKeepReason.UNENDED_WORKER.value])
+
+    def test_pane_worker_thread_keeps_its_session_folder(self) -> None:
+        parent = fixture_member("unit", name="pane-unit", parent=fixture_member("showrunner", name="pane-runner").id, worktree=staff.PresentWorktree(remote.local_machine(), self.tmp.parent))
+        worker = fixture_worker("reader", parent.id)
+        run = self.unit / "pane-run"
+        write_text_atomic(run / "payload", "payload")
+        write_text_atomic(run / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: parent.id}))
+        state = worker_panes.ProcessUnknownWorker(worker, "p1", "t1", "process unreadable")
+        with mock.patch.object(unit_runs, "held", return_value=[str(run)]), mock.patch.object(
+                worker_panes, "observe_parents", return_value={parent.id: [state]}):
+            use = tmp_sweep.pane_run_use()
+            observed = tmp_sweep.worker_use({str(run): tmp_sweep.RunKeepReason.UNENDED_WORKER}, use)
+        self.assertIn(worker.current_session, observed.threads)
+        self.assertEqual(observed.unreadable_records, ())
+
+    def test_a_recent_run_of_a_retired_owner_stays_without_a_line(self) -> None:
+        payload = write(self.unit / "missing-member" / "payload")
+        missing = fixture_runtime_id("absent-sweep-parent")
+        write_text_atomic(payload.parent / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: missing}))
+        error = io.StringIO()
+        with redirect_stderr(error):
+            result = self.sweep()
+        self.assertTrue(payload.exists())
+        self.assertNotIn(missing, error.getvalue())
+        self.assertNotIn(str(payload.parent), result.kept.get(tmp_sweep.RunKeepReason.UNREADABLE_RECORD.value, []))
+
+    def test_malformed_staff_keeps_the_folder_and_names_the_cause(self) -> None:
+        payload = write(self.unit / "bad-record" / "payload")
+        write_text_atomic(self.tmp.parent / "staff.json", "not json")
+        error = io.StringIO()
+        with redirect_stderr(error):
+            result = self.sweep()
+        self.assertTrue(payload.exists())
+        self.assertIn("staff", error.getvalue())
+        self.assertIn(str(payload.parent), result.kept[tmp_sweep.RunKeepReason.UNREADABLE_RECORD.value])
+
+
+class PaneSweepOwnerTests(StaffTestCase):
+    def test_unreachable_owner_keeps_the_run_and_names_the_cause(self) -> None:
+        root = self.root / "tmp"
+        run = root / "unit" / "run"
+        payload = write(run / "payload")
+        roots = tmp_sweep.Roots((str(root.resolve()),), (str(run.parent.resolve()),), ())
+        error = io.StringIO()
+        with self.machine("mac"), mock.patch.dict(os.environ, {"STAFF_TEST_SSH_FAIL": "1"}), mock.patch.object(
+                tmp_sweep, "running_session_ids", return_value=frozenset()), mock.patch.object(
+                tmp_sweep, "process_paths", return_value=tmp_sweep.ProcessUsesKnown([])), mock.patch.object(
+                copy_record, "build_root", return_value=self.root / "build"), redirect_stderr(error):
+            entries = list(tmp_sweep.judge_entries(roots, time.time() + 8 * DAY, str(self.root / "proc")))
+        self.assertTrue(payload.exists())
+        self.assertIn("natedev not reached", error.getvalue())
+        self.assertTrue(any(isinstance(entry, tmp_sweep.KeptEntry) and entry.path == str(run)
+                            and entry.reason == tmp_sweep.RunKeepReason.UNREADABLE_RECORD.value for entry in entries))
 
 
 if __name__ == "__main__":

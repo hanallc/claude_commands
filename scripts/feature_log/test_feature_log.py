@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
 """Specification tests for the feature-log note writer and reader."""
 
 from __future__ import annotations
@@ -20,12 +20,11 @@ from pathlib import Path
 from typing import Callable, Literal, NamedTuple, NotRequired, Protocol, TypedDict, cast, final, override
 from unittest.mock import patch
 
-import feature_log
-from feature_log import locked, state_dir, vault_dir
+from scripts.feature_log import feature_log
+from scripts.feature_log.feature_log import locked, state_dir, vault_dir
+from scripts.lib import test_hang_guard
+from scripts.production import session_staff
 
-
-# Hang guards allow for load 136 on natedev (2026-10-29).
-TEST_HANG_GUARD_SECS = 300
 
 TODAY = "2026-10-10"
 EVENT_TIME = "2026-10-10T12:34:56-07:00"
@@ -77,7 +76,7 @@ crate:
 date_created: "[[2026-10-10]]"
 date_modified: "[[2026-10-10]]"
 kind: feature
-link: https://github.com/natepiano/hana/commit/afb0f5e992069a3e2d948bfff093292eff8f41a4
+link: https://github.com/hanallc/hana/commit/afb0f5e992069a3e2d948bfff093292eff8f41a4
 production: tool-based-ui
 project: "[[hana]]"
 release: []
@@ -111,7 +110,7 @@ crate: []
 date_created: "[[2026-10-10]]"
 date_modified: "[[2026-10-10]]"
 kind: feature
-link: https://github.com/natepiano/nixos/commit/408b3d881969ac71ec9d622708f0b40dcb2e1de4
+link: https://github.com/hanallc/nixos/commit/408b3d881969ac71ec9d622708f0b40dcb2e1de4
 project: "[[natedev]]"
 release: []
 replaced_by: []
@@ -608,13 +607,16 @@ class FeatureLogTests(unittest.TestCase):
 
     def test_project_of_never_forwards_and_maps_supported_origin_forms(self) -> None:
         cases = (
-            ("git@github.com:natepiano/cargo-liner.git\n", "cargo-liner"),
-            ("https://github.com/natepiano/bevy_brp\n", "bevy_brp"),
-            ("git@github.com:natepiano/claude_commands\n", "claude"),
-            ("https://github.com/someone/unknown.git\n", "none"),
+            ("git@github.com:natepiano/cargo-liner.git\n", "cargo-liner", False),
+            ("https://github.com/natepiano/bevy_brp\n", "bevy_brp", False),
+            ("git@github.com:hanallc/claude_commands\n", "claude", True),
+            ("https://github.com/hanallc/hana.git\n", "hana", True),
+            ("https://github.com/hanallc/nixos.git\n", "natedev", False),
+            ("git@github.com:natepiano/claude_commands\n", "claude", True),
+            ("https://github.com/someone/unknown.git\n", "none", False),
         )
         checkout = self.root / "checkout"
-        for origin, expected in cases:
+        for origin, expected, closes_by_change_review in cases:
             with self.subTest(origin):
                 ssh_runner = RecordingSshRunner(returncode=99)
                 git_runner = RecordingGitRunner(origin)
@@ -636,6 +638,8 @@ class FeatureLogTests(unittest.TestCase):
                             ["project-of", str(checkout)], ssh_runner
                         )
                 self.assertEqual(result, CliResult(0, f"{expected}\n", ""))
+                project = feature_log.PROJECTS.get(result.stdout.strip())
+                self.assertEqual(project.closes_by_change_review if project else False, closes_by_change_review)
                 self.assertEqual(ssh_runner.commands, [])
                 self.assertEqual(
                     git_runner.commands,
@@ -714,7 +718,7 @@ class FeatureLogTests(unittest.TestCase):
                 with patch.dict(os.environ, {"USER_ZONE": zone}):
                     title = "Pacific result" if zone == "America/Los_Angeles" else "Tokyo result"
                     arguments = self.add_arguments(
-                        title=title, link=f"https://github.com/natepiano/hana/commit/{sha}",
+                        title=title, link=f"https://github.com/hanallc/hana/commit/{sha}",
                     ) + ["--separate-result"]
 
                     result = self.cli(arguments)
@@ -744,14 +748,19 @@ class FeatureLogTests(unittest.TestCase):
         _ = temporary_checkout(empty, dates=())
         dated = self.root / "dated-checkout"
         (sha,) = temporary_checkout(dated, dates=("2026-10-03T01:30:00+00:00",))
+        document = dated / "hana-production.md"
+        _ = document.write_text("# Hana production\n")
         for first in (empty, self.root / "missing-checkout"):
             with self.subTest(first=first.name):
-                project = feature_log.PROJECTS["hana"]._replace(checkouts=(first, dated))
-                with patch.dict(feature_log.PROJECTS, {"hana": project}):
+                project = feature_log.PROJECTS["hana"]._replace(
+                    checkouts=(first, feature_log.StaffShowrunnerCheckout("hana")))
+                with (patch.dict(feature_log.PROJECTS, {"hana": project}),
+                      patch.object(session_staff, "local_showrunner_document", return_value=document) as locate):
                     result = self.cli(self.add_arguments(
                         title=first.name, link=sha,
                     ) + ["--separate-result"])
 
+                locate.assert_called_once_with("hana")
                 self.assertEqual(result.status, 0, result.stderr)
                 note = feature_log.parse_note(self.note("hana", first.name.replace("-", " ")))
                 self.assertEqual(note["completed_date"], "2026-10-02")
@@ -801,7 +810,7 @@ class FeatureLogTests(unittest.TestCase):
 
                 self.assertEqual(result, CliResult(
                     2, "", f"feature_log: cannot date commit {unknown_sha}: "
-                    + "no checkout of natepiano/hana holds it; pass --completed\n",
+                    + "no checkout of hanallc/hana holds it; pass --completed\n",
                 ))
                 self.assertEqual(self.vault_snapshot(), before_vault)
                 self.assertEqual((self.state / "events.jsonl").read_bytes(), before_events)
@@ -862,7 +871,7 @@ class FeatureLogTests(unittest.TestCase):
         self.assertEqual(note["completed_date"], "2026-10-06")
         self.assertEqual(note["date_created"], TODAY)
         self.assertEqual(note["date_modified"], TODAY)
-        self.assertEqual(note["link"], f"https://github.com/natepiano/hana/commit/{sha_two}")
+        self.assertEqual(note["link"], f"https://github.com/hanallc/hana/commit/{sha_two}")
         self.assertEqual(self.proposal("C900")["status"], "landed")
 
     def test_all_basic_rejections_leave_the_vault_unchanged(self) -> None:
@@ -1037,16 +1046,19 @@ class FeatureLogTests(unittest.TestCase):
         )
 
     def test_exact_repeat_is_unchanged_and_changed_repeat_requires_amend(self) -> None:
-        arguments = self.add_arguments(title="Repeatable Result")
+        former_link = f"https://github.com/natepiano/hana/commit/{sha_one}"
+        arguments = self.add_arguments(title="Repeatable Result", link=former_link)
         first = self.cli(arguments)
-        original = self.note("hana", "repeatable result").read_bytes()
-
-        repeated = self.cli(arguments)
+        path = self.note("hana", "repeatable result")
+        original = path.read_bytes()
 
         relative = "feature-log/hana/repeatable result.md"
         self.assertEqual(first.stdout, f"added: {relative}\n")
-        self.assertEqual(repeated, CliResult(0, f"unchanged: {relative}\n", ""))
-        self.assertEqual(self.note("hana", "repeatable result").read_bytes(), original)
+        for retry_link in (former_link, sha_one.upper()):
+            with self.subTest(link=retry_link):
+                repeated = self.cli(self.add_arguments(title="Repeatable Result", link=retry_link))
+                self.assertEqual(repeated, CliResult(0, f"unchanged: {relative}\n", ""))
+                self.assertEqual(path.read_bytes(), original)
         self.assert_rejected(
             self.add_arguments(title="Repeatable Result", summary="A changed summary."),
             "amend",
@@ -1098,8 +1110,13 @@ class FeatureLogTests(unittest.TestCase):
         )
 
     def test_same_link_needs_separate_result_for_another_title(self) -> None:
-        self.assertEqual(self.cli(self.add_arguments(title="First Result")).status, 0)
-        self.assert_rejected(self.add_arguments(title="Second Result"), "separate-result")
+        former_link = f"https://github.com/natepiano/hana/commit/{sha_one}"
+        self.assertEqual(self.cli(self.add_arguments(title="First Result", link=former_link)).status, 0)
+        for link in (former_link, sha_one):
+            with self.subTest(link=link):
+                self.assert_rejected(
+                    self.add_arguments(title="Second Result", link=link), "separate-result"
+                )
 
         allowed = self.cli(self.add_arguments(title="Second Result") + ["--separate-result"])
 
@@ -1333,7 +1350,7 @@ class FeatureLogTests(unittest.TestCase):
                 self.assertIn(f"superseded: broad result → {title}\n", result.stdout)
                 note = feature_log.parse_note(self.note("hana", title))
                 self.assertEqual(note["state"], "live")
-                self.assertEqual(note["link"], f"https://github.com/natepiano/hana/commit/{sha_two}")
+                self.assertEqual(note["link"], f"https://github.com/hanallc/hana/commit/{sha_two}")
                 self.assertEqual(note["release"], ["hana_lagrange@Unreleased"])
         old = feature_log.parse_note(self.note("hana", "broad result"))
         self.assertEqual(old["state"], "superseded")
@@ -1454,7 +1471,7 @@ class FeatureLogTests(unittest.TestCase):
         self.assertEqual(added.status, 0, added.stderr)
         path = self.note("hana", title.lower())
         original = feature_log.parse_note(path)
-        corrected_link = f"https://github.com/natepiano/hana/commit/{sha_two}"
+        corrected_link = f"https://github.com/hanallc/hana/commit/{sha_two}"
 
         result = self.cli(
             [
@@ -1501,7 +1518,7 @@ class FeatureLogTests(unittest.TestCase):
     def test_amend_accepting_provenance_requires_backfill_and_both_fields(self) -> None:
         self.assertEqual(self.cli(self.add_arguments(title="Paired provenance")).status, 0)
         prefix = ["amend", "--project", "hana", "--title", "Paired provenance"]
-        link = f"https://github.com/natepiano/hana/commit/{sha_two}"
+        link = f"https://github.com/hanallc/hana/commit/{sha_two}"
         for label, suffix, reason in (
             ("link alone", ["--backfill", "--link", link], "completed"),
             ("date alone", ["--backfill", "--completed", "2026-10-01"], "link"),
@@ -1522,11 +1539,11 @@ class FeatureLogTests(unittest.TestCase):
             "amend", "--project", "hana", "--title", "Validated provenance",
             "--backfill",
         ]
-        valid_link = f"https://github.com/natepiano/hana/commit/{sha_two}"
+        valid_link = f"https://github.com/hanallc/hana/commit/{sha_two}"
         for link, completed, reason in (
             ("", "2026-10-01", "link"),
-            ("https://github.com/natepiano/hana/commit/abc", "2026-10-01", "link"),
-            (f"https://github.com/natepiano/nixos/commit/{sha_two}", "2026-10-01", "link"),
+            ("https://github.com/hanallc/hana/commit/abc", "2026-10-01", "link"),
+            (f"https://github.com/hanallc/nixos/commit/{sha_two}", "2026-10-01", "link"),
             (valid_link, "2026-02-30", "completed"),
             (valid_link, "October 1", "completed"),
         ):
@@ -1537,44 +1554,71 @@ class FeatureLogTests(unittest.TestCase):
 
     def test_amend_duplicate_live_link_needs_separate_result(self) -> None:
         self.assertEqual(self.cli(self.add_arguments(title="Correction target")).status, 0)
+        former_link = f"https://github.com/natepiano/hana/commit/{sha_two}"
         self.assertEqual(
-            self.cli(self.add_arguments(title="Other live result", link=sha_two)).status,
+            self.cli(self.add_arguments(title="Other live result", link=former_link)).status,
             0,
         )
         other_path = self.note("hana", "other live result")
         other_contents = other_path.read_bytes()
-        shared_link = f"https://github.com/natepiano/hana/commit/{sha_two}"
-        arguments = [
+        shared_link = f"https://github.com/hanallc/hana/commit/{sha_two}"
+        prefix = [
             "amend", "--project", "hana", "--title", "Correction target",
-            "--backfill", "--link", shared_link, "--completed", "2026-10-01",
+            "--backfill", "--link", shared_link,
         ]
+        arguments = prefix + ["--completed", "2026-10-01"]
         self.assert_rejected(arguments, "other live result")
 
         result = self.cli(arguments + ["--separate-result"])
 
         self.assertEqual(result.status, 0, result.stderr)
-        target = feature_log.parse_note(self.note("hana", "correction target"))
+        target_path = self.note("hana", "correction target")
+        target = feature_log.parse_note(target_path)
         self.assertEqual(target["link"], shared_link)
         self.assertEqual(target["completed_date"], "2026-10-01")
+
+        date_only = prefix + ["--completed", "2026-10-02"]
+        self.assert_rejected(date_only, "--separate-result")
+
+        result = self.cli(date_only + ["--separate-result"])
+
+        self.assertEqual(result.status, 0, result.stderr)
+        target = feature_log.parse_note(target_path)
+        self.assertEqual(target["link"], shared_link)
+        self.assertEqual(target["completed_date"], "2026-10-02")
         self.assertEqual(other_path.read_bytes(), other_contents)
         self.assertEqual(len(list(other_path.parent.glob("*.md"))), 2)
 
     def test_amend_same_note_link_allows_a_corrected_date(self) -> None:
-        self.assertEqual(self.cli(self.add_arguments(title="Same accepting merge")).status, 0)
+        former_link = f"https://github.com/natepiano/hana/commit/{sha_one}"
+        added = self.cli(self.add_arguments(title="Same accepting merge", link=former_link))
+        self.assertEqual(added.status, 0, added.stderr)
         path = self.note("hana", "same accepting merge")
+        original_contents = path.read_bytes()
         original = feature_log.parse_note(path)
+        prefix = [
+            "amend", "--project", "hana", "--title", "Same accepting merge",
+            "--backfill", "--link", sha_one,
+        ]
 
-        result = self.cli(
-            [
-                "amend", "--project", "hana", "--title", "Same accepting merge",
-                "--backfill", "--link", original["link"],
-                "--completed", "2026-10-01",
-            ]
+        owner_only = self.cli(prefix + ["--completed", original["completed_date"]])
+
+        self.assertEqual(
+            owner_only, CliResult(0, "unchanged: feature-log/hana/same accepting merge.md\n", "")
         )
+        self.assertEqual(path.read_bytes(), original_contents)
+        event = self.events()[-1]
+        if event["verb"] != "amend" or "old_link" not in event:
+            self.fail("Expected an amend event with the stored link.")
+        self.assertEqual(event["old_link"], former_link)
+        self.assertEqual(event["new_link"], former_link)
+        self.assertEqual(event["old_completed"], event["new_completed"])
+
+        result = self.cli(prefix + ["--completed", "2026-10-01"])
 
         self.assertEqual(result.status, 0, result.stderr)
         updated = feature_log.parse_note(path)
-        self.assertEqual(updated["link"], original["link"])
+        self.assertEqual(updated["link"], former_link)
         self.assertEqual(updated["completed_date"], "2026-10-01")
 
     def test_amend_link_held_only_by_a_superseded_note_is_allowed(self) -> None:
@@ -1588,7 +1632,7 @@ class FeatureLogTests(unittest.TestCase):
         self.assertEqual(self.cli(replacement + ["--old", "Retired result"]).status, 0)
         old_path = self.note("hana", "retired result")
         old_contents = old_path.read_bytes()
-        link = f"https://github.com/natepiano/hana/commit/{sha_two}"
+        link = f"https://github.com/hanallc/hana/commit/{sha_two}"
 
         result = self.cli(
             [
@@ -2065,7 +2109,7 @@ class FeatureLogTests(unittest.TestCase):
                     self.assertEqual(added.status, 0, added.stderr)
                     path = self.note("hana", feature_log.normalize_title(title))
                     original = feature_log.parse_note(path)
-                    new_link = f"https://github.com/natepiano/hana/commit/{sha_two}"
+                    new_link = f"https://github.com/hanallc/hana/commit/{sha_two}"
                     release = "hana_lagrange@1.2.3"
                     arguments = [
                         "amend", "--project", "hana", "--title", title,
@@ -2199,7 +2243,7 @@ class FeatureLogTests(unittest.TestCase):
         self.assertEqual(events[0], events[2])
         self.assertEqual(
             feature_log.parse_note(self.note("hana", title.lower()))["link"],
-            f"https://github.com/natepiano/hana/commit/{sha_two}",
+            f"https://github.com/hanallc/hana/commit/{sha_two}",
         )
 
     def test_amend_event_records_provenance_and_releases_in_one_correction(self) -> None:
@@ -2209,7 +2253,7 @@ class FeatureLogTests(unittest.TestCase):
             + ["--backfill", "--completed", "2026-10-01"]
         )
         self.assertEqual(added.status, 0, added.stderr)
-        new_link = f"https://github.com/natepiano/hana/commit/{sha_two}"
+        new_link = f"https://github.com/hanallc/hana/commit/{sha_two}"
         result = self.cli(
             [
                 "amend", "--project", "hana", "--title", title, "--backfill",
@@ -2231,7 +2275,7 @@ class FeatureLogTests(unittest.TestCase):
                 "title": title.lower(),
                 "fields": ["completed_date", "link", "release"],
                 "backfill": True,
-                "old_link": f"https://github.com/natepiano/hana/commit/{sha_one}",
+                "old_link": f"https://github.com/hanallc/hana/commit/{sha_one}",
                 "new_link": new_link,
                 "old_completed": "2026-10-01",
                 "new_completed": "2026-09-30",
@@ -2337,11 +2381,11 @@ class FeatureLogTests(unittest.TestCase):
             CliResult(
                 0,
                 "2026-10-10 perf newest widget — The newest widget is quick. [hana] (widgets) "
-                + f"https://github.com/natepiano/hana/commit/{sha_three}\n"
+                + f"https://github.com/hanallc/hana/commit/{sha_three}\n"
                 + "2026-10-09 feature newer panel — The newer panel is visible. [hana] (panels) "
-                + f"https://github.com/natepiano/hana/commit/{sha_two}\n"
+                + f"https://github.com/hanallc/hana/commit/{sha_two}\n"
                 + "2026-10-01 fix older widget — The older widget works. [hana, hana_catalyst] (widgets) "
-                + f"https://github.com/natepiano/hana/commit/{sha_one}\n",
+                + f"https://github.com/hanallc/hana/commit/{sha_one}\n",
                 "",
             ),
         )
@@ -2399,8 +2443,10 @@ class FeatureLogTests(unittest.TestCase):
         self.assertEqual(self.cli(["check"]), CliResult(0, "ok: 1 notes\n", ""))
 
     def test_check_accepts_single_quoted_scalars_and_inline_lists(self) -> None:
-        self.assertEqual(self.cli(self.add_arguments(title="Linter Forms")).status, 0)
+        link = f"https://github.com/natepiano/hana/commit/{sha_one}"
+        self.assertEqual(self.cli(self.add_arguments(title="Linter Forms", link=link)).status, 0)
         path = self.note("hana", "linter forms")
+        self.assertEqual(feature_log.parse_note(path)["link"], link)
         contents = path.read_text(encoding="utf-8")
         contents = contents.replace(
             'completed_date: "[[2026-10-10]]"\n',
@@ -2913,6 +2959,97 @@ class FeatureLogTests(unittest.TestCase):
         self.assertIn("landed", refused.stderr)
         self.assertEqual(proposal_path.read_bytes(), proposal_before)
 
+    def test_optional_review_operations_skip_only_absent_proposals_under_the_writer_lock(self) -> None:
+        exists = Path.exists
+        checked: list[Path] = []
+
+        def proposal_exists_under_lock(path: Path) -> bool:
+            if path == self.state / "proposals/natedev/C908.json":
+                checked.append(path)
+                with (self.state / "lock").open("a+", encoding="utf-8") as contender:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(contender.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return exists(path)
+
+        for verb in ("add", "supersede", "drop"):
+            arguments = [verb, "--review", "natedev/C908"]
+            if verb == "drop":
+                arguments.extend(("--verdict", "not works"))
+            with self.subTest(verb=verb):
+                self.assert_rejected(arguments, "no proposal for natedev/C908")
+                checked.clear()
+                with patch.object(Path, "exists", new=proposal_exists_under_lock):
+                    self.assertEqual(self.cli([*arguments, "--if-proposed"]),
+                                     CliResult(0, "skipped: no proposal for natedev/C908\n", ""))
+                self.assertEqual(checked, [self.state / "proposals/natedev/C908.json"])
+                self.assert_rejected([*arguments, "--if-proposed", "--review", "../C908"], "review row")
+        self.assertFalse((self.state / "proposals").exists())
+
+    def test_optional_review_operations_preserve_proposal_errors_and_apply_existing_proposals(self) -> None:
+        arguments = self.proposal_arguments("C908", self.add_arguments(title="Optional result"))
+        self.assertEqual(self.cli(arguments).status, 0)
+        self.assert_rejected(["supersede", "--review", "C908", "--if-proposed"], "uses add")
+        self.assertEqual(self.cli(["add", "--review", "C908", "--if-proposed"]).status, 0)
+        self.assertTrue(self.note("hana", "optional result").exists())
+        self.assert_rejected(["drop", "--review", "C908", "--verdict", "not works", "--if-proposed"], "landed")
+        path = self.state / "proposals/C909.json"
+        _ = path.write_text("{", encoding="utf-8")
+        for verb in ("add", "supersede", "drop"):
+            arguments = [verb, "--review", "C909", "--if-proposed"]
+            if verb == "drop":
+                arguments.extend(("--verdict", "not works"))
+            with self.subTest(verb=verb):
+                self.assert_rejected(arguments, "cannot read proposal")
+
+    def test_optional_review_flag_reaches_the_writer_host_and_keeps_ssh_failures(self) -> None:
+        for verb in ("add", "supersede", "land", "drop"):
+            arguments = [verb, "--review", "natedev/C908", "--if-proposed"]
+            if verb == "drop":
+                arguments.extend(("--verdict", "not works"))
+            runner = RecordingSshRunner(stderr="ssh failed\n", returncode=7)
+            with self.subTest(verb=verb), patch.dict(os.environ, {}, clear=False):
+                _ = os.environ.pop("FEATURE_LOG_VAULT")
+                with patch.object(socket, "gethostname", return_value="macbook.local"):
+                    result = self.cli_with_runner(arguments, runner)
+                remote = ("~/.claude/scripts/lib/py ~/.claude/scripts/feature_log/feature_log.py "
+                          + shlex.join(arguments))
+                self.assertEqual(runner.commands, [["ssh", "natedev", remote]])
+                self.assertEqual(result, CliResult(7, "", "ssh failed\n"))
+
+        transport = self.root / "bin"
+        transport.mkdir()
+        ssh = transport / "ssh"
+        _ = ssh.write_text(
+            "\n".join([
+                f"#!{sys.executable}",
+                "import os, shlex, sys",
+                "if os.environ['FEATURE_LOG_TEST_SSH_FAILURE'] == '1':",
+                "    sys.stderr.write('ssh failed\\n')",
+                "    sys.exit(7)",
+                f"os.environ['FEATURE_LOG_VAULT'] = {str(self.vault)!r}",
+                f"os.execv(sys.executable, [sys.executable, {feature_log.__file__!r}, *shlex.split(sys.argv[2])[2:]])",
+                "",
+            ]),
+            encoding="utf-8",
+        )
+        ssh.chmod(0o700)
+        actions: tuple[Callable[[], list[str]], ...] = (
+            lambda: feature_log.land_review("natedev/C908", if_proposed=True),
+            lambda: feature_log.drop_review("natedev/C908", "not works", if_proposed=True),
+        )
+        for action in actions:
+            for failure in (False, True):
+                with (self.subTest(action=action, failure=failure),
+                      patch.dict(os.environ, {"PATH": f"{transport}{os.pathsep}{os.environ['PATH']}",
+                                              "FEATURE_LOG_TEST_SSH_FAILURE": str(int(failure))}),
+                      patch.object(socket, "gethostname", return_value="macbook.local")):
+                    _ = os.environ.pop("FEATURE_LOG_VAULT")
+                    if failure:
+                        with self.assertRaisesRegex(feature_log.FeatureLogError, "^ssh failed$"):
+                            _ = action()
+                    else:
+                        self.assertEqual(action(), ["skipped: no proposal for natedev/C908"])
+
     def test_review_requires_a_proposal_and_the_matching_verb(self) -> None:
         missing = self.cli(["add", "--review", "A999"])
         self.assertEqual(
@@ -2952,7 +3089,7 @@ class FeatureLogTests(unittest.TestCase):
         self.assertEqual(self.cli(add_proposal).status, 0)
         self.assert_rejected(["supersede", "--review", "C903"], "add")
 
-    def test_same_merge_results_require_separate_result_to_land_together(self) -> None:
+    def test_same_merge_review_results_land_together_without_separate_result(self) -> None:
         first = self.proposal_arguments(
             "C906",
             self.add_arguments(title="Shared Merge First", link=sha_one),
@@ -2974,23 +3111,29 @@ class FeatureLogTests(unittest.TestCase):
         self.assertTrue(self.note("hana", "shared merge first").is_file())
         self.assertTrue(self.note("hana", "shared merge second").is_file())
 
-        unmarked_first = self.proposal_arguments(
-            "C908",
-            self.add_arguments(title="Unmarked Merge First", link=sha_two),
-        )
-        unmarked_second = self.proposal_arguments(
-            "C909",
-            self.add_arguments(title="Unmarked Merge Second", link=sha_two),
-        )
-        self.assertEqual(self.cli(unmarked_first).status, 0)
-        self.assertEqual(self.cli(unmarked_second).status, 0)
-        self.assertEqual(self.cli(["add", "--review", "C908"]).status, 0)
-
-        refused = self.cli(["add", "--review", "C909"])
-
-        self.assertEqual(refused.status, 2)
-        self.assertIn("--separate-result", refused.stderr)
-        self.assertFalse(self.note("hana", "unmarked merge second").exists())
+        for project in ("hana", "claude"):
+            rows = tuple((f"C{number}" if project == "hana" else f"natedev/C{number}", title)
+                         for number, title in ((908, "Unmarked Merge First"), (909, "Unmarked Merge Second"),
+                                               (910, "Unmarked Merge Third")))
+            for row, title in rows:
+                arguments = self.proposal_arguments(row, self.add_arguments(
+                    project=project, title=title, link=sha_two, crates=("hana",) if project == "hana" else ()))
+                self.assertEqual(self.cli(arguments).status, 0)
+                self.assertFalse(self.proposal(row)["args"]["separate_result"])
+            for row, title in rows:
+                with self.subTest(project=project, row=row):
+                    landed = self.cli(["land", "--review", row])
+                    self.assertEqual(landed.status, 0, landed.stderr)
+                    self.assertEqual(self.proposal(row)["status"], "landed")
+                    self.assertFalse(self.proposal(row)["args"]["separate_result"])
+                    note = feature_log.parse_note(self.note(project, title.lower()))
+                    self.assertEqual((note["link"], note["state"]), (self.proposal(row)["args"]["link"], "live"))
+                    self.assertTrue(note["link"].endswith("/commit/" + sha_two))
+                    before = self.vault_snapshot(), self.events()
+                    self.assertEqual(self.cli(["land", "--review", row]).status, 0)
+                    self.assertEqual((self.vault_snapshot(), self.events()), before)
+            self.assert_rejected(self.add_arguments(project=project, title="Unreviewed shared result", link=sha_two,
+                crates=("hana",) if project == "hana" else ()), "--separate-result")
 
     def test_drop_closes_an_open_proposal_without_a_note(self) -> None:
         arguments = self.proposal_arguments(
@@ -3029,7 +3172,7 @@ class FeatureLogTests(unittest.TestCase):
         self.assertIn("dropped", refused.stderr)
 
     def test_claude_review_rows_name_their_list_and_land_beside_hana_rows(self) -> None:
-        claude_link = f"https://github.com/natepiano/claude_commands/commit/{sha_two}"
+        claude_link = f"https://github.com/hanallc/claude_commands/commit/{sha_two}"
         claude = self.add_arguments(
             project="claude", title="Change Review List", crates=(), link=sha_two,
             summary="Every production keeps a change review list.",
@@ -3216,10 +3359,10 @@ class FeatureLogTests(unittest.TestCase):
                 stderr=subprocess.PIPE,
                 text=True, pass_fds=(attempted_write,),
             )
-            self.addCleanup(process.communicate, timeout=TEST_HANG_GUARD_SECS)
+            self.addCleanup(process.communicate, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
             self.addCleanup(process.kill)
             try:
-                ready, _, _ = select.select([attempted_read], [], [], TEST_HANG_GUARD_SECS)
+                ready, _, _ = select.select([attempted_read], [], [], test_hang_guard.TEST_HANG_GUARD_SECS)
                 self.assertEqual(ready, [attempted_read], "digest never attempted its held cursor lock")
                 self.assertEqual(os.read(attempted_read, 1), b"B")
                 self.assertIsNone(process.poll())
@@ -3227,10 +3370,10 @@ class FeatureLogTests(unittest.TestCase):
                 fcntl.flock(held_lock.fileno(), fcntl.LOCK_UN)
 
         try:
-            stdout, stderr = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+            stdout, stderr = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
         except subprocess.TimeoutExpired:
             process.kill()
-            _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+            _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
             raise
         self.assertEqual(process.returncode, 0, stderr)
         self.assertIn("+ locked digest result", stdout)

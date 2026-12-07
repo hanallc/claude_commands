@@ -1,59 +1,55 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
 """Notify standing style productions and record workspace lint coverage."""
 
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import argparse
 import fcntl
 import json
 import os
 import re
-import shutil
-import signal
+import sqlite3
+import stat
 import subprocess
 import sys
-import tempfile
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from types import FrameType, MappingProxyType
+
+from scripts.lib import build_folders, conf, copy_record, process_group
+from types import MappingProxyType
 from typing import Literal, cast
 
 SCRIPTS = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(SCRIPTS / "production"))
-sys.path.insert(0, str(SCRIPTS / "lib"))
 
-from add_style import NoStyleProduction, standing_style_production
-from production_units import Refusal
-import showrunners
-import style_ledger
-import scratch
+from scripts.style.add_style import NoStyleProduction, standing_style_production
+from scripts.production.production_doc import Refusal
+from scripts.production import session_staff, staff
+from scripts.copies import copies
+from scripts.message import send_result, send_budget, session_send
+from scripts.production import showrunners
+from scripts.style import style_ledger
+from scripts.style import rules as rule_catalog
+from scripts.style import style_config
+from scripts.style import style_plan
+from scripts.style.lint_dir import VERIFIER_FILE, LintCompleted, LintPreparationFailed, OwnerRecord, git, lint_prefix
+from scripts.style.unit_files import changed_files
+from scripts.lib.process_failure import failure_detail
+from scripts.lib import scratch
 
 PYTHON = SCRIPTS / "lib/py"
-SEND = SCRIPTS / "message/send.py"
-# send.py delivers for up to --timeout, then may spend its KILL_GRACE (10 s) stopping a relay, then logs.
-# Its own run is the bound: stopping it sooner reports a send it delivered as failed.
 SEND_SECONDS = 10
-SEND_RUN_SECONDS = SEND_SECONDS + 10 + 15
 ROSTER = SCRIPTS / "message/roster.py"
 SHOWRUNNERS = SCRIPTS / "production/showrunners.py"
 VERIFY = SCRIPTS / "direct/verify.sh"
-LEDGER = SCRIPTS / "style/style_ledger.py"
 TOOLS: tuple[style_ledger.LintTool, ...] = ("clippy", "mend", "rustfmt")
 # Each lint run owns one `style-sync-lint-*` dir here; a later run removes the dir of a run that was killed.
-LINT_TEMP_PARENT = Path(tempfile.gettempdir())
-LINT_PREFIX = "style-sync-lint-"
-OWNER_FILE = "owner.json"
-# Written by the verifier itself, so a SIGKILL of the owner right after Popen still leaves its group recorded.
-VERIFIER_FILE = "verifier.pgid"
-# Publishes its group, then runs verify.sh only while the owner lives: a sweep that found the owner dead
-# either reads the group (and keeps the dir) or this check stops the wrapper before verify.sh starts.
-VERIFIER_WRAPPER = ('printf %s "$$" > "$1.part" && mv "$1.part" "$1" && kill -0 "$2" 2>/dev/null'
-                    ' && shift 2 && exec "$@"')
-STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
-# Held everywhere in a run except its work, so no signal lands between the dir, its record and its cleanup.
-HELD_SIGNALS = {*STOP_SIGNALS, signal.SIGINT}
+LINT_TEMP_PARENT: Path | build_folders.InheritedTemporaryParent = build_folders.InheritedTemporaryParent()
 CHILD_STOP_SECONDS = 5.0
 # send.py's QUEUED (exit 1) keeps the notice for the parent's session, so it arrives later.
 HandoffDelivery = Literal["sent", "queued"]
@@ -66,30 +62,118 @@ class ToolLintRecord:
     diagnostics: Mapping[str, int]
 
 
+@dataclass(frozen=True)
+class ConfiguredStyleProduction:
+    name: str
+    config: style_config.StyleRepositoryConfig
+
+
+@dataclass(frozen=True)
+class DirectUnitSync:
+    """A direct sync uses the parent route and the unit's current branch."""
+    route: style_config.ParentUnitRoute
+    branch: session_staff.Branch
+    unit: staff.StaffId
+    worktree: Path
+
+
+@dataclass(frozen=True)
+class NoDirectRoute:
+    """The repository has no configured direct style unit."""
+
+
+def sync_productions(repo: Path) -> tuple[ConfiguredStyleProduction, ...]:
+    """Find style configurations in this repository's worktrees."""
+    trees = tuple(Path(line.removeprefix("worktree ")).resolve() for line in
+                  git(repo, "worktree", "list", "--porcelain").splitlines() if line.startswith("worktree "))
+    productions: list[ConfiguredStyleProduction] = []
+    for row in staff.snapshot().find(kind="showrunner"):
+        if not isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)) or not row.doc.path.is_file():
+            continue
+        document = row.doc.path.resolve()
+        if not any(document.is_relative_to(tree) for tree in trees):
+            continue
+        lines = row.doc.path.read_text().splitlines()
+        if not style_config.has_style_units(lines):
+            continue
+        config = style_config.read_config(row.doc.path)
+        if isinstance(config.route, style_config.ParentUnitRoute) and not config.assignments:
+            continue
+        productions.append(ConfiguredStyleProduction(row.name, config))
+    return tuple(productions)
+
+
+def direct_route(repo: Path, unit: str = "") -> DirectUnitSync | NoDirectRoute:
+    """Resolve the parent route and the unit branch for a direct sync."""
+    productions = tuple(production for production in sync_productions(repo)
+                        if isinstance(production.config.route, style_config.ParentUnitRoute))
+    if not productions:
+        return NoDirectRoute()
+    assignments = tuple(assignment for production in productions for assignment in production.config.assignments)
+    if not unit:
+        if len(assignments) != 1:
+            raise Refusal("specify --unit for a repository with multiple direct style units")
+        unit = assignments[0].unit
+    if unit not in {assignment.unit for assignment in assignments}:
+        raise Refusal(f"{unit}: no direct style assignment in this repository")
+    record = staff.snapshot()
+    route = style_config.config_for_unit(unit, record).route
+    assert isinstance(route, style_config.ParentUnitRoute)
+    row = next(row for row in record.find(kind="unit") if row.name == unit)
+    branch = session_staff.RowResolver(record, rows=(row,)).unit_branch(row)
+    if not isinstance(branch, session_staff.Branch):
+        raise style_config.StyleConfigError(f"{row.name}: {branch.reason}")
+    if not isinstance(row.worktree, staff.PresentWorktree):
+        raise style_config.StyleConfigError(f"{row.name}: no unit worktree")
+    return DirectUnitSync(route, branch, row.id, row.worktree.path)
+
+
+def sync_notice(address: str, target: str, branch: str, tip: str) -> None:
+    caller = showrunners.own_name() or "style_sync"
+    sent = subprocess.run(session_send.send_argv("--to", address, "--from", caller,
+        "--text", f"branch point {branch} moved to {tip[:7]}; sync.",
+        "--key", f"style-sync:{target}",
+        "--timeout", str(SEND_SECONDS), python_interpreter=PYTHON,
+    ), capture_output=True, text=True, check=False, timeout=send_budget.seconds(SEND_SECONDS))
+    outcome = send_result.send_outcome(sent.returncode, sent.stdout)
+    if isinstance(outcome, send_result.ConfirmedSendOutcome):
+        if outcome.header.outcome in {"sent", "skipped", "kept", "replaced"}:
+            return
+        if outcome.header.outcome == "retry":
+            raise Refusal(f"send.py: needs a retry: {outcome.header.detail}")
+    raise Refusal(f"send.py: {failure_detail(sent)}")
+
+
 def notify(repo_dir: Path, branch: str, tip: str) -> None:
     """A failed notification must never turn a completed merge into a failure."""
     try:
-        standing = standing_style_production(repo_dir)
         branch = branch.removeprefix("refs/heads/")
-        if isinstance(standing, NoStyleProduction) or standing.branch_point != branch:
-            return
-        address = subprocess.run([str(PYTHON), str(SHOWRUNNERS), "address", standing.slug],
-                                 capture_output=True, text=True, check=False, timeout=10)
-        if address.returncode or not address.stdout.strip():
-            raise Refusal(address.stderr.strip() or f"no address for {standing.slug}")
-        caller_doc = showrunners.production_of(os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
-        caller = showrunners.production_slug(str(caller_doc)) if caller_doc else "style_sync"
-        sent = subprocess.run([
-            str(PYTHON), str(SEND), "--to", address.stdout.strip(), "--from", caller,
-            "--text", f"From {caller}: branch point {branch} moved to {tip[:7]}; sync.",
-            "--key", f"style-sync:{standing.slug}",
-            "--timeout", str(SEND_SECONDS),
-        ], capture_output=True, text=True, check=False, timeout=SEND_RUN_SECONDS)
-        if sent.returncode:
-            raise Refusal(sent.stderr.strip() or sent.stdout.strip() or f"send.py exited {sent.returncode}")
+        for production in sync_productions(repo_dir):
+            if production.config.route.branch_point.removeprefix("refs/heads/") != branch:
+                continue
+            if isinstance(production.config.route, style_config.ParentUnitRoute):
+                directors = _waiting_directors(production.name)
+                targets = tuple(assignment.unit for assignment in production.config.assignments)
+            else:
+                directors = (WaitingUnitDirector(production.name, runner_value("address", production.name)),)
+                targets = (production.name,)
+            for target in targets:
+                try:
+                    sync_notice(director_address(directors, target), target, branch, tip)
+                except (Refusal, OSError, ValueError, subprocess.TimeoutExpired) as error:
+                    if isinstance(production.config.route, style_config.StyleShowrunnerRoute):
+                        raise
+                    print(f"style_sync: notify {target}: " + " ".join(str(error).splitlines()))
     except (Refusal, OSError, ValueError, subprocess.TimeoutExpired) as error:
         detail = " ".join(str(error).splitlines()).removeprefix("style_sync: ")
         print("style_sync: notify: " + detail)
+
+
+def lint_temp_parent() -> Path:
+    """Read the current temporary parent unless a test supplies its own parent."""
+    if isinstance(LINT_TEMP_PARENT, Path):
+        return LINT_TEMP_PARENT
+    return build_folders.inherited_temporary_parent()
 
 
 def lint_records(output: str, checkout: Path) -> tuple[ToolLintRecord, ...]:
@@ -120,58 +204,40 @@ def lint_records(output: str, checkout: Path) -> tuple[ToolLintRecord, ...]:
     return tuple(ToolLintRecord(tool, passed[tool], MappingProxyType(diagnostics[tool])) for tool in TOOLS)
 
 
-def git(repo: Path, *arguments: str) -> str:
-    result = subprocess.run(["git", "-C", str(repo), *arguments], capture_output=True, text=True, check=False)
-    if result.returncode:
-        raise Refusal(result.stderr.strip() or f"git {' '.join(arguments)} failed")
-    return result.stdout.strip()
-
-
-def own_handoff(repo: Path, tip: str, style_branch: str) -> int:
-    """Finish a tip holding the style branch's own tree without a new lint run."""
+def own_handoff(repo: Path, tip: str, style_branch: str, unit: str = "") -> int:
+    """Compare the tip with the unit branch or the style branch."""
     tip = git(repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
+    sync = direct_route(repo, unit)
+    comparison_branch = sync.branch.name if isinstance(sync, DirectUnitSync) else style_branch
+    if isinstance(sync, DirectUnitSync):
+        style_branch = sync.route.receiving_branch
+        worktree = sync.worktree.resolve()
+        with style_ledger.publication_lock(worktree), style_ledger.open_ledger(repo) as ledger:
+            _ = style_plan.recover_publication(worktree, ledger)
+            opened = ledger.ticket_open(str(sync.unit))
+            if any(ticket["state"] == "assigned" for ticket in opened) or changed_files(worktree):
+                ledger.wait_for_sync(str(sync.unit))
+                return 4
+            _ = git(worktree, "merge", "--no-edit", tip)
+            for ticket in opened:
+                ledger.check_ticket_pipeline(ticket["id"])
+            pending = style_ledger.publication_path(worktree, "pending-sync")
+            if pending.exists():
+                target = pending.read_text().strip()
+                if subprocess.run(["git", "-C", str(worktree), "merge-base", "--is-ancestor", target, "HEAD"],
+                                  capture_output=True, check=False).returncode == 0:
+                    pending.unlink()
+            ledger.clear_sync_wait(str(sync.unit))
     style_branch = "refs/heads/" + style_branch.removeprefix("refs/heads/")
+    comparison_branch = "refs/heads/" + comparison_branch.removeprefix("refs/heads/")
     tree = git(repo, "rev-parse", "--verify", f"{tip}^{{tree}}")
-    if tree != git(repo, "rev-parse", "--verify", f"{style_branch}^{{tree}}"):
+    if tree != git(repo, "rev-parse", "--verify", f"{comparison_branch}^{{tree}}"):
         return 1
     with style_ledger.open_ledger(repo) as ledger:
         ledger.set_tip(tip, style_branch)
         ledger.tip_done(tip, "own hand-off")
     print("seen (own hand-off: synced with no lint run)")
     return 0
-
-
-class LintStopped(BaseException):
-    """SIGTERM or SIGHUP reached a lint run; like KeyboardInterrupt, no `except Exception` catches it."""
-
-    def __init__(self, signum: int) -> None:
-        super().__init__(f"lint stopped by {signal.Signals(signum).name}")
-        self.signum: int = signum
-
-
-@contextmanager
-def stop_signals_raise() -> Generator[None]:
-    """SIGTERM and SIGHUP raise LintStopped, as SIGINT raises KeyboardInterrupt, so `finally` runs."""
-    def stop(signum: int, _frame: FrameType | None) -> None:
-        raise LintStopped(signum)
-
-    previous = {signum: signal.signal(signum, stop) for signum in STOP_SIGNALS}
-    try:
-        yield
-    finally:
-        for signum, handler in previous.items():
-            _ = signal.signal(signum, handler)
-
-
-@contextmanager
-def signal_mask(how: int) -> Generator[None]:
-    """Block or unblock HELD_SIGNALS for the enclosed code; a held signal raises once it is unblocked."""
-    previous = signal.pthread_sigmask(signal.SIG_BLOCK, set())
-    try:
-        _ = signal.pthread_sigmask(how, HELD_SIGNALS)
-        yield
-    finally:
-        _ = signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
 def probe(send: Callable[[int, int], None], target: int) -> bool:
@@ -185,30 +251,6 @@ def probe(send: Callable[[int, int], None], target: int) -> bool:
     return True
 
 
-@dataclass(frozen=True)
-class OwnerRecord:
-    """Who owns a lint dir, and the git dir its checkout is registered in."""
-    owner: int
-    repo: Path
-
-    def write(self, directory: Path) -> None:
-        """One rename replaces the record, so a sweep never reads half a pid."""
-        part = directory / f"{OWNER_FILE}.part"
-        _ = part.write_text(json.dumps({"owner": self.owner, "repo": str(self.repo)}))
-        _ = part.replace(directory / OWNER_FILE)
-
-    @staticmethod
-    def read(directory: Path) -> OwnerRecord:
-        payload = cast(object, json.loads((directory / OWNER_FILE).read_text()))
-        if not isinstance(payload, dict):
-            raise ValueError("owner record is not an object")
-        fields = cast(dict[str, object], payload)
-        owner, repo = fields.get("owner"), fields.get("repo")
-        if not (isinstance(owner, int) and owner > 0 and isinstance(repo, str)):
-            raise ValueError("owner record fields are invalid")
-        return OwnerRecord(owner, Path(repo))
-
-
 def lint_run_running(directory: Path, owner_record: OwnerRecord) -> bool:
     """The sweep only probes the verifier group: a reused group id must never get a signal."""
     # Order: owner dead first, then read verifier.pgid, then the caller deletes (see VERIFIER_WRAPPER).
@@ -220,97 +262,487 @@ def lint_run_running(directory: Path, owner_record: OwnerRecord) -> bool:
     group = int(verifier_file.read_text())
     if group <= 0:
         raise ValueError(f"{VERIFIER_FILE} names no process group")
-    return probe(os.killpg, group)
+    return probe(process_group.send_process_group, group)
 
 
-def stop_lint_child(child: subprocess.Popen[str]) -> None:
-    """Stop verify.sh and every process it started, so no cargo build writes into a removed checkout."""
-    with suppress(ProcessLookupError):
-        os.killpg(child.pid, signal.SIGTERM)
-    with suppress(subprocess.TimeoutExpired):
-        _ = child.wait(CHILD_STOP_SECONDS)
-    with suppress(ProcessLookupError):
-        os.killpg(child.pid, signal.SIGKILL)
-    _ = child.wait()
+@dataclass(frozen=True)
+class LintSession:
+    start: Callable[[], None]
+    read: Callable[[], str]
 
 
-def unblock_held_signals() -> None:
-    """The child starts with the parent's held mask; preexec_fn is safe here, a lint run starts no threads."""
-    _ = signal.pthread_sigmask(signal.SIG_UNBLOCK, HELD_SIGNALS)
+@contextmanager
+def lint_session(common_dir: Path, checkout: Path, tip: str, owner: str) -> Generator[LintSession]:
+    locks = copies.COMMAND_LOCKS.get()
+    command = [sys.executable, "-m", "scripts.style.lint_keeper", str(os.getpid()), str(common_dir),
+               str(lint_temp_parent()), str(checkout), tip, owner, str(VERIFY), str(CHILD_STOP_SECONDS),
+               *map(str, locks)]
+    with subprocess.Popen(command, cwd=SCRIPTS.parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True, start_new_session=True, pass_fds=locks) as keeper:
+        writer, reader = keeper.stdin, keeper.stdout
+        assert writer is not None and reader is not None
 
+        def start() -> None:
+            _ = writer.write("\n")
+            writer.flush()
 
-def verifier_command(directory: Path, owner: int) -> list[str]:
-    return ["sh", "-c", VERIFIER_WRAPPER, "sh", str(directory / VERIFIER_FILE), str(owner),
-            "bash", str(VERIFY), "lint", "--workspace", "--check", "--no-cache"]
-
-
-def verify_lint(directory: Path) -> tuple[int, str]:
-    # Held from Popen until the child stop below is in force; start_new_session makes `$$` the group id.
-    with signal_mask(signal.SIG_BLOCK), subprocess.Popen(
-        verifier_command(directory, os.getpid()), cwd=directory / "checkout", env={**os.environ, "UNIT_DETACHED_RUN": "1"},
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        start_new_session=True, preexec_fn=unblock_held_signals,
-    ) as child:
         try:
-            with signal_mask(signal.SIG_UNBLOCK):
-                output, _ = child.communicate()
-        except BaseException:
-            stop_lint_child(child)
-            raise
-    return child.returncode, output
+            yield LintSession(start, reader.readline)
+        finally:
+            with suppress(BrokenPipeError):
+                writer.close()
 
 
-def remove_lint_dir(repo: Path, directory: Path) -> bool:
-    """Delete the checkout, then its registration; the owner record goes last, once nothing is registered.
+def verify_lint(session: LintSession) -> LintCompleted:
+    reply = session.read()
+    if reply == "ready\n":
+        session.start()
+        reply = session.read()
+    if not reply:
+        raise Refusal("lint keeper exited before it returned a result")
+    result = cast(LintCompleted | LintPreparationFailed, json.loads(reply))
+    if "error" in result:
+        raise Refusal(result["error"])
+    return result
 
-    git removes the registration of a deleted checkout, also one without its `.git` file, which it
-    refuses to validate while the checkout exists. `--force` twice also removes a locked registration,
-    which a killed `worktree add` leaves and `git worktree prune` keeps. When either step fails,
-    the dir keeps its owner record, so the next sweep retries it. rmtree unlinks checkout/target
-    without following it, keeping the repo's warm target.
-    """
-    snapshot = directory / "checkout"
-    # git lists the real path of the dir it was given; only the lint dir is resolved, never the checkout.
-    listed = directory.resolve() / "checkout"
+
+@contextmanager
+def _hold_lint_busy_mark(parent: build_folders.AuthorizedRemovalParent) -> Generator[None]:
+    with ExitStack() as opened:
+        try:
+            descriptor = opened.enter_context(parent.open_file(scratch.BUSY))
+        except FileNotFoundError:
+            pass
+        else:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not os.path.samestat(os.fstat(descriptor), parent.check_entry(scratch.BUSY)):
+                raise Refusal(f"{parent.path}: the busy mark changed")
+        yield
+
+
+@dataclass(frozen=True)
+class LintRegistration:
+    name: str
+    identity: os.stat_result
+    entry: build_folders.AuthorizedRemovalParent
+    common: build_folders.AuthorizedRemovalParent
+
+    def review(self, tree: build_folders.AuthorizedRemovalParent) -> scratch.CheckedCheckoutReview:
+        marker = tree.read_file(".git").strip()
+        location = marker.removeprefix("gitdir:").strip()
+        if (not marker.startswith("gitdir:") or not location
+                or Path(os.path.normpath(tree.path / location)) != self.entry.path
+                or Path(os.path.normpath(self.entry.path / self.entry.read_file("commondir").strip())) != self.common.path):
+            raise Refusal(f"{tree.path}: the checkout does not name the selected Git registration")
+        return scratch.CheckedCheckoutReview(tree, self.entry, self.common)
+
+    def complete(self, files: tuple[str, ...]) -> bool:
+        try:
+            entries = _lint_checkout_entries(self.entry)
+            return all(name in entries for name in files) and all(
+                name in entries and stat.S_ISREG(entries[name][2]) for name in ("HEAD", "gitdir", "commondir"))
+        except OSError:
+            return False
+
+
+@dataclass(frozen=True)
+class LintCheckoutReview:
+    entries: dict[str, tuple[int, ...]]
+    head: str
+    registration_files: tuple[str, ...] = ()
+
+
+def _lint_checkout_entries(tree: build_folders.AuthorizedRemovalParent) -> dict[str, tuple[int, ...]]:
+    """Record the checkout entries through the held directory."""
+    entries: dict[str, tuple[int, ...]] = {}
+
+    def inspect(folder: build_folders.AuthorizedRemovalParent, relative: Path) -> None:
+        for name in os.listdir(folder.directory):
+            path = relative / name
+            info = folder.check_entry(name)
+            entries[str(path)] = (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+                                  info.st_mtime_ns, info.st_ctime_ns)
+            if stat.S_ISDIR(info.st_mode):
+                with folder.open_child(name, info) as child:
+                    inspect(child, path)
+
+    inspect(tree, Path("."))
+    return entries
+
+
+def _review_lint_checkout(tree: build_folders.AuthorizedRemovalParent) -> LintCheckoutReview:
+    """Check saved work from the checkout descriptor."""
+    entries = _lint_checkout_entries(tree)
+    if ".git" not in entries:
+        return LintCheckoutReview(entries, "")
+    if not (stat.S_ISREG(entries[".git"][2]) or stat.S_ISDIR(entries[".git"][2])):
+        raise Refusal(f"{tree.path}: the Git entry has changed")
+
+    def query(*arguments: str) -> str:
+        with scratch.held_git_checkout(tree) as held:
+            paths = held.child_paths()
+            with paths.checked():
+                result = subprocess.run(["git", "-C", str(paths.work_tree), "--no-optional-locks", *arguments],
+                                        pass_fds=tuple(dict.fromkeys((*held.descriptors, *copies.COMMAND_LOCKS.get()))),
+                                        env={**os.environ, **paths.environment()}, capture_output=True,
+                                        text=True, check=False)
+        if result.returncode:
+            raise Refusal(result.stderr.strip() or f"{tree.path}: Git review failed")
+        return result.stdout
+
+    changes = query("status", "--porcelain=v1", "-z", "--untracked-files=normal")
+    if changes:
+        raise Refusal(f"{tree.path}: the checkout has uncommitted changes")
+    head = query("rev-parse", "HEAD")
+    if stat.S_ISREG(entries[".git"][2]):
+        unprotected = query("rev-list", "-n1", "HEAD", "--not", "--branches", "--remotes")
+        if unprotected:
+            raise Refusal(f"{tree.path}: it has commits that are on no remote")
+    else:
+        # Legacy lint checkouts can also contain a standalone Git repository.
+        reason = scratch.checked_repository_problem(tree)
+        if reason is not None:
+            raise Refusal(reason)
+    return LintCheckoutReview(entries, head)
+
+
+def _find_lint_registration(checkout: Path, worktrees: build_folders.AuthorizedRemovalParent,
+                            common: build_folders.AuthorizedRemovalParent, opened: ExitStack,
+                            saved_identity: object) -> LintRegistration | None:
+    """Hold the Git registration that names this checkout or matches its saved identity."""
+    registration = None
+    for name in os.listdir(worktrees.directory):
+        with ExitStack() as candidate:
+            try:
+                info = worktrees.check_entry(name)
+                if not stat.S_ISDIR(info.st_mode):
+                    continue
+                entry = candidate.enter_context(worktrees.open_child(name, info))
+                saved = saved_identity == [info.st_dev, info.st_ino]
+                try:
+                    names_checkout = _registration_names_checkout(entry, checkout)
+                except FileNotFoundError:
+                    names_checkout = saved
+                if not names_checkout:
+                    if saved:
+                        raise Refusal(f"{checkout}: the saved Git registration names a different checkout")
+                    continue
+            except FileNotFoundError:
+                continue
+            if registration is not None:
+                raise Refusal(f"{checkout}: more than one Git registration names this checkout")
+            _ = opened.enter_context(candidate.pop_all())
+            registration = LintRegistration(name, info, entry, common)
+    return registration
+
+
+def _registration_names_checkout(entry: build_folders.AuthorizedRemovalParent, checkout: Path) -> bool:
+    location = Path(entry.read_file("gitdir").rstrip("\n"))
+    return Path(os.path.normpath(entry.path / location)) == checkout / ".git"
+
+
+def _remove_lint_registration(checkout: Path, worktrees: build_folders.AuthorizedRemovalParent,
+                              registration: LintRegistration, *, saved_identity: object) -> None:
+    """Remove the checked Git registration without opening the checkout path."""
+    name, info = registration.name, registration.identity
+    entry = registration.entry
+
+    def still_registered() -> bool:
+        try:
+            return _registration_names_checkout(entry, checkout)
+        except FileNotFoundError:
+            return saved_identity == [info.st_dev, info.st_ino]
+
+    with _hold_lint_busy_mark(entry):
+        if not build_folders.remove_build_folder(worktrees.path / name, parent=worktrees, expected=info,
+                                                 wait=False, transient_lock=True, prepare=still_registered):
+            raise Refusal(f"{checkout}: Git registration could not be removed")
+
+
+def _lint_checkout_info(parent: build_folders.AuthorizedRemovalParent) -> os.stat_result | None:
     try:
-        if snapshot.is_symlink():
-            snapshot.unlink()
-        elif snapshot.is_dir():
-            shutil.rmtree(snapshot)
-        registered = {Path(line.removeprefix("worktree "))
-                      for line in git(repo, "worktree", "list", "--porcelain").splitlines()
-                      if line.startswith("worktree ")}
-        if listed in registered:
-            _ = git(repo, "worktree", "remove", "--force", "--force", str(listed))
-    except (Refusal, OSError) as error:
+        return parent.check_entry("checkout")
+    except FileNotFoundError:
+        return None
+
+
+def _review_lint_cargo(checkout: Path, parent: build_folders.AuthorizedRemovalParent,
+                       discovered: tuple[scratch.SavedCargoOutput, ...] = ()) -> None:
+    mark = scratch.cargo_removal_mark(checkout).name
+    try:
+        text = parent.read_file(mark)
+    except FileNotFoundError:
+        if not discovered:
+            return
+        cargo = discovered
+    else:
+        cargo = scratch.decode_cargo_removal(checkout, text, checked_parent=True)
+    scratch.clean_cargo_outputs(checkout, cargo)
+
+
+def _restored_lint_review(checkout: Path, tree: build_folders.AuthorizedRemovalParent,
+                          info: os.stat_result, registration: LintRegistration | None) -> LintCheckoutReview | None:
+    """Allow recovery only for the reviewed checkout with no new or changed entries."""
+    with tree.enclosing_parent() as parent:
+        try:
+            raw = cast(object, json.loads(parent.read_file(scratch.removal_mark(checkout).name)))
+        except FileNotFoundError:
+            return None
+    if not isinstance(raw, dict):
+        raise ValueError(f"{checkout}: invalid removal intent")
+    fields = cast(dict[str, object], raw)
+    stage = build_folders.StagedRemoval.read(fields)
+    saved = fields.get("reviewed_entries")
+    if (stage is None or fields.get("registration_reviewed") is not True or not isinstance(saved, dict)
+            or (stage.device, stage.inode) != (info.st_dev, info.st_ino)):
+        return None
+    files = fields.get("registration_files", [])
+    if not isinstance(files, list) or not all(isinstance(name, str) for name in cast(list[object], files)):
+        raise Refusal(f"{checkout}: invalid saved registration files")
+    registration_files = tuple(cast(list[str], files))
+    if registration is not None:
+        expected = [registration.identity.st_dev, registration.identity.st_ino]
+        if fields.get("registration_identity") != expected:
+            raise Refusal(f"{checkout}: the Git registration changed after removal began")
+        if registration.complete(registration_files):
+            return None
+    previous = cast(dict[str, object], saved)
+    current = _lint_checkout_entries(tree)
+    for name, identity in current.items():
+        prior = previous.get(name)
+        if not isinstance(prior, list):
+            raise Refusal(f"{checkout}: entries changed after removal began")
+        values = cast(list[object], prior)
+        if (list(identity[:3]) if stat.S_ISDIR(identity[2]) else list(identity)) != values:
+            raise Refusal(f"{checkout}: entries changed after removal began")
+    return LintCheckoutReview(current, "", registration_files)
+
+
+def _finish_lint_checkout(checkout: Path, parent: build_folders.AuthorizedRemovalParent,
+                          clear_registration: Callable[[], None], *, recover_stage: bool = True) -> None:
+    """Finish a checkout removal while the caller holds its lease."""
+    mark = scratch.removal_mark(checkout).name
+    cargo_mark = scratch.cargo_removal_mark(checkout).name
+    if recover_stage:
+        try:
+            raw = cast(object, json.loads(parent.read_file(mark)))
+        except FileNotFoundError:
+            pass
+        else:
+            if not isinstance(raw, dict):
+                raise ValueError(f"{checkout}: invalid removal intent")
+            fields = cast(dict[str, object], raw)
+            stage = build_folders.StagedRemoval.read(fields)
+            prepare = None if fields.get("remove_registration_first") is False else clear_registration
+            if stage is not None and not scratch.recover_removal_stage(checkout, stage, conf.read("scratch"), parent,
+                                                                       prepare_staged=prepare):
+                raise Refusal(f"{checkout}: could not recover the staged checkout")
+    clear_registration()
+    for name in (cargo_mark, mark):
+        with suppress(FileNotFoundError):
+            os.unlink(name, dir_fd=parent.directory)
+
+
+def remove_lint_dir(repo: Path, directory: Path, *, expected: os.stat_result | None = None) -> bool:
+    """Remove the lint checkout and its registration through checked descriptors."""
+    def kept(error: Exception) -> bool:
         print(f"style_sync: kept {directory} for the next lint run; worktree registration: "
               + " ".join(str(error).splitlines()))
         return False
-    record = directory / OWNER_FILE
-    for entry in directory.iterdir():
-        if entry == record:
-            continue
-        if entry.is_dir() and not entry.is_symlink():
-            shutil.rmtree(entry)
-        else:
-            entry.unlink()
-    record.unlink(missing_ok=True)
-    directory.rmdir()
-    return True
+
+    with ExitStack() as opened:
+        try:
+            authority = opened.enter_context(build_folders.authorized_removal_parent(directory))
+            status = authority.check_entry(directory.name)
+            if expected is not None and not os.path.samestat(expected, status):
+                return False
+            if not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid():
+                return False
+            parent = opened.enter_context(authority.open_child(directory.name, status))
+            checkout = parent.path / "checkout"
+            pending = scratch.read_checked_task_record(parent, scratch.removal_mark(checkout).name)
+            if isinstance(pending, copy_record.UnreadableRecord):
+                raise Refusal(pending.reason)
+            saved_identity = (pending.fields.get("registration_identity")
+                              if isinstance(pending, copy_record.Registered) else None)
+            common_path = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+            worktrees = None
+            registration = None
+            with suppress(FileNotFoundError):
+                common_parent = opened.enter_context(build_folders.authorized_removal_parent(
+                    common_path, root=common_path.parent))
+                common = opened.enter_context(common_parent.open_child(
+                    common_path.name, common_parent.check_entry(common_path.name)))
+                worktrees = opened.enter_context(common.open_child("worktrees", common.check_entry("worktrees")))
+                registration = _find_lint_registration(checkout, worktrees, common, opened, saved_identity)
+            if registration is not None and saved_identity not in (None, []):
+                if saved_identity != [registration.identity.st_dev, registration.identity.st_ino]:
+                    raise Refusal(f"{checkout}: the Git registration changed after removal began")
+            before = _lint_checkout_info(parent)
+            cargo: tuple[scratch.SavedCargoOutput, ...] = ()
+            reviewed = None
+            restoring = False
+            checkout_review = None
+            if before is not None and stat.S_ISDIR(before.st_mode):
+                tree = opened.enter_context(parent.open_child(checkout.name, before))
+                reviewed = _restored_lint_review(checkout, tree, before, registration)
+                restoring = reviewed is not None
+                if reviewed is None:
+                    if tree.contains(".git") and stat.S_ISREG(tree.check_entry(".git").st_mode):
+                        if registration is None:
+                            raise Refusal(f"{checkout}: no matching Git registration")
+                        checkout_review = registration.review(tree)
+                    with (nullcontext() if checkout_review is None else scratch.review_checked_checkout(checkout_review)):
+                        review = scratch.remove_folder(checkout, dry_run=True)
+                        if isinstance(review, scratch.KeptFolder):
+                            raise Refusal(review.reason)
+                        cargo = scratch.discover_cargo_outputs(checkout)
+                        reviewed = _review_lint_checkout(tree)
+
+        except (Refusal, OSError, ValueError, scratch.ScratchError) as error:
+            return kept(error)
+
+        def prepare() -> bool:
+            try:
+                if not os.path.samestat(authority.check_entry(directory.name), status):
+                    return False
+                current = _lint_checkout_info(parent)
+                if (current is None) != (before is None) or (
+                        current is not None and before is not None and not os.path.samestat(before, current)):
+                    return False
+
+                registration_removed = False
+
+                def clear_registration() -> None:
+                    nonlocal registration_removed
+                    if parent.contains(checkout.name):
+                        raise Refusal(f"{checkout}: the checkout path is occupied")
+                    if worktrees is not None and registration is not None and not registration_removed:
+                        _remove_lint_registration(checkout, worktrees, registration, saved_identity=saved_identity)
+                        registration_removed = True
+
+                mark = scratch.removal_mark(checkout).name
+                previous = None
+                registration_files: tuple[str, ...] = ()
+                remove_registration_first = False
+                missing_alternates: set[Path] = set()
+                other_sources = (registration.entry.path,) if registration is not None else ()
+                scratch_settings = conf.read("scratch")
+
+                def record_stage(staged: build_folders.CheckedRemovalTree) -> None:
+                    nonlocal previous, registration_files, remove_registration_first
+                    try:
+                        previous = parent.read_file(mark)
+                    except FileNotFoundError:
+                        previous = None
+                    if reviewed is None:
+                        raise Refusal(f"{checkout}: no checkout review")
+                    git_entry = reviewed.entries.get(".git")
+                    remove_registration_first = git_entry is None or not stat.S_ISREG(git_entry[2])
+                    entries = {name: identity[:3] if stat.S_ISDIR(identity[2]) else identity
+                               for name, identity in reviewed.entries.items()}
+                    registration_files = (reviewed.registration_files if restoring else
+                                          () if registration is None else tuple(_lint_checkout_entries(registration.entry)))
+                    stage = build_folders.StagedRemoval.from_tree(staged)
+                    staged.write_intent(mark, {"task": "gate:folder-removal", **stage.fields(),
+                                               "remove_registration_first": remove_registration_first,
+                                               "reviewed_entries": entries,
+                                               "registration_reviewed": restoring or registration is not None,
+                                               "registration_files": registration_files,
+                                               "registration_identity": [] if registration is None else
+                                               [registration.identity.st_dev, registration.identity.st_ino]})
+
+                def delete(staged: build_folders.CheckedRemovalTree) -> None:
+                    scratch.require_unused_removal_stage(checkout, staged, scratch_settings,
+                                                         known_missing=missing_alternates, other_sources=other_sources)
+                    if not remove_registration_first:
+                        staged.remove(repair_access=True)
+                        return
+                    try:
+                        clear_registration()
+                    except (OSError, Refusal):
+                        if (not restoring and worktrees is not None and registration is not None
+                                and registration.complete(registration_files) and worktrees.contains(registration.name)
+                                and os.path.samestat(registration.identity, worktrees.check_entry(registration.name))):
+                            if previous is None:
+                                parent.unlink(mark)
+                            else:
+                                build_folders.write_checked_removal_text(parent, mark, previous)
+                        raise
+                    staged.remove(repair_access=True)
+
+                if current is not None and stat.S_ISDIR(current.st_mode):
+                    with (_hold_lint_busy_mark(parent), parent.open_child(checkout.name, current) as tree,
+                          _hold_lint_busy_mark(tree)):
+                        _review_lint_cargo(checkout, parent, cargo)
+
+                        def review_again() -> bool:
+                            if restoring:
+                                confirmed = _restored_lint_review(checkout, tree, current, registration)
+                            else:
+                                if registration is not None and checkout_review is not None:
+                                    _ = registration.review(tree)
+                                with (nullcontext() if checkout_review is None
+                                      else scratch.review_checked_checkout(checkout_review)):
+                                    confirmed = _review_lint_checkout(tree)
+                            if confirmed != reviewed:
+                                raise Refusal(f"{checkout}: the checkout changed after its first review")
+                            with (nullcontext() if checkout_review is None
+                                  else scratch.review_checked_checkout(checkout_review)):
+                                state = scratch.borrow_lifetime(
+                                    checkout, scratch_settings=scratch_settings,
+                                    intent=scratch.RemovalIntentAccess.READ_ONLY,
+                                    object_roots=(checkout, *other_sources),
+                                    remember_missing_alternates=missing_alternates.update)
+                            if not isinstance(state, scratch.Ended):
+                                raise Refusal(state.why if isinstance(state, scratch.Live) else state.reason)
+                            return True
+
+                        def finish_checkout(path: Path) -> None:
+                            _finish_lint_checkout(path, parent, clear_registration, recover_stage=False)
+
+                        if not build_folders.remove_build_folder(checkout, parent=parent, expected=current,
+                                                                 wait=False, repair_access=True, delete=delete,
+                                                                 prepare=review_again, before_stage=record_stage,
+                                                                 before_release=finish_checkout):
+                            return False
+                else:
+                    with scratch.removal_lock(checkout, parent=parent) as idle:
+                        if not idle:
+                            return False
+                        locked = _lint_checkout_info(parent)
+                        if locked is not None:
+                            if (current is None or not os.path.samestat(current, locked)
+                                    or not stat.S_ISLNK(locked.st_mode)):
+                                raise Refusal(f"{checkout}: the checkout name is occupied")
+                            os.unlink(checkout.name, dir_fd=parent.directory)
+                        _review_lint_cargo(checkout, parent)
+                        _finish_lint_checkout(checkout, parent, clear_registration)
+                return True
+            except (Refusal, OSError, ValueError, scratch.ScratchError) as error:
+                return kept(error)
+
+        return build_folders.remove_build_folder(directory, parent=authority, expected=status, prepare=prepare)
 
 
 def remove_if_stale(directory: Path) -> None:
     # A link or another user's entry in a shared temp dir would aim the deletes below at its target.
-    if directory.is_symlink() or not directory.is_dir() or directory.stat().st_uid != os.getuid():
-        return
     try:
+        status = directory.lstat()
+        if not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid():
+            return
         owner_record = OwnerRecord.read(directory)
         if lint_run_running(directory, owner_record):
             return
     except (OSError, ValueError):
         return
-    if remove_lint_dir(owner_record.repo, directory):
-        print(f"style_sync: removed stale lint checkout {directory} (owner {owner_record.owner} not running)")
+    try:
+        if remove_lint_dir(owner_record.repo, directory, expected=status):
+            print(f"style_sync: removed stale lint checkout {directory} (owner {owner_record.owner} not running)")
+    except FileNotFoundError:
+        # The keeper may finish cleanup while the sweep waits for the lock.
+        if directory.exists():
+            raise
 
 
 def sweep_stale_lint_dirs() -> None:
@@ -319,76 +751,50 @@ def sweep_stale_lint_dirs() -> None:
     A dir without a readable owner record, or whose owner or verifier group runs, stays: a reused id
     keeps a dir, it never removes a running checkout. A failure prints one line and the run continues.
     """
-    for directory in sorted(LINT_TEMP_PARENT.glob(f"{LINT_PREFIX}*")):
+    for directory in sorted(lint_temp_parent().glob(f"{lint_prefix()}*")):
         try:
             remove_if_stale(directory)
-        # Any failure of one dir's sweep; LintStopped and KeyboardInterrupt are not an Exception.
         except Exception as error:
             print(f"style_sync: sweep {directory}: " + " ".join(str(error).splitlines()))
 
 
-def lint_target(common_dir: Path) -> Path:
-    """One Cargo target per main repo, held until its standing style production wraps."""
-    target = common_dir / "style-sync-target"
-    target.mkdir(exist_ok=True)
-    _ = scratch.hold(target, f"run:{common_dir.parent.name}-style", "standing style production sync lint target")
-    return target
+def gate_owner(repo: Path) -> str:
+    """Use the registered style production, or the calling production."""
+    from scripts.production import staff, unit_lookup
 
-
-@contextmanager
-def locked_lint_target(common_dir: Path) -> Generator[Path]:
-    """Serialize checkout creation through cleanup, so source times postdate prior fingerprints."""
-    target = lint_target(common_dir)
-    with (target / "sync.lock").open("a") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        yield target
+    standing = standing_style_production(repo)
+    if not isinstance(standing, NoStyleProduction):
+        return str(unit_lookup.doc_owner(standing.doc, staff.local_snapshot()).id)
+    row = staff.local_snapshot().owner_of(staff.caller_identity())
+    return str(row.id) if row is not None else copies.fallback_owner("style")
 
 
 def lint(repo: Path, checkout: Path, tip: str) -> int:
     """Judge the requested commit, never a style branch with additional fixes."""
     tip = git(checkout, "rev-parse", "--verify", f"{tip}^{{commit}}")
-    common_dir = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if common_dir != git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir"):
+    common_dir = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+    if common_dir != Path(git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve():
         raise Refusal("--repo and --checkout must belong to the same repository")
     sweep_stale_lint_dirs()
-    # Signals stay held outside the work, so the dir never exists without its record and its cleanup path.
-    with stop_signals_raise(), locked_lint_target(Path(common_dir)) as target, signal_mask(signal.SIG_BLOCK):
-        directory = Path(tempfile.mkdtemp(prefix=LINT_PREFIX, dir=LINT_TEMP_PARENT))
-        snapshot = directory / "checkout"
-        try:
-            OwnerRecord(os.getpid(), Path(common_dir)).write(directory)
-            with signal_mask(signal.SIG_UNBLOCK):
-                _ = git(checkout, "worktree", "add", "--detach", str(snapshot), tip)
-                target_link = snapshot / "target"
-                target_link.symlink_to(target, target_is_directory=True)
-                returncode, output = verify_lint(directory)
-                print(output, end="")
-                # The generated target link is ours, including in a repo without a target ignore rule.
-                rewritten = bool(git(snapshot, "status", "--porcelain", "--", ".", ":(exclude)target"))
-                rewritten = rewritten or not target_link.is_symlink() or target_link.readlink() != target
-                records = lint_records(output, snapshot)
-                for record in records:
-                    passed = record.passed and not rewritten
-                    diagnostic_file = directory / f"{record.tool}.json"
-                    _ = diagnostic_file.write_text(json.dumps(dict(record.diagnostics), sort_keys=True))
-                    recorded = subprocess.run([
-                        str(PYTHON), str(LEDGER), "lint-record", "--repo", str(repo), "--tip", tip,
-                        "--tool", record.tool, "--passed", str(int(passed)),
-                        "--diagnostics", str(diagnostic_file),
-                    ], capture_output=True, text=True, check=False)
-                    if recorded.returncode:
-                        raise Refusal(recorded.stderr.strip() or f"lint-record exited {recorded.returncode}")
-                if rewritten:
-                    print("style_sync: lint rewrote the checked tree; no successful coverage recorded")
-                return int(returncode != 0 or rewritten
-                           or not all(record.passed and not record.diagnostics for record in records))
-        finally:
-            _ = remove_lint_dir(Path(common_dir), directory)
+    with lint_session(common_dir, checkout.resolve(), tip, gate_owner(repo)) as session:
+        result = verify_lint(session)
+    print(result["output"], end="")
+    rewritten = result["rewritten"]
+    records = lint_records(result["output"], Path(result["checkout"]))
+    if records:
+        with style_ledger.open_ledger(repo) as ledger:
+            for record in records:
+                passed = record.passed and not rewritten
+                ledger.lint_record(tip, record.tool, passed, dict(record.diagnostics))
+    if rewritten:
+        print("style_sync: lint rewrote the checked tree; no successful coverage recorded")
+    return int(result["status"] != 0 or rewritten
+               or not all(record.passed and not record.diagnostics for record in records))
 
 
-def runner_value(action: str, slug: str) -> str:
+def runner_value(action: str, name: str) -> str:
     result = subprocess.run(
-        [str(PYTHON), str(SHOWRUNNERS), action, slug],
+        [str(PYTHON), str(SHOWRUNNERS), action, name],
         capture_output=True, text=True, check=False, timeout=10,
     )
     if result.returncode:
@@ -396,20 +802,21 @@ def runner_value(action: str, slug: str) -> str:
     return result.stdout.strip()
 
 
-def handoff_notice(slug: str, parent: str, checkpoint: str) -> HandoffDelivery:
+def handoff_notice(name: str, parent: str, checkpoint: str) -> HandoffDelivery:
     address = runner_value("address", parent)
     if not address:
         raise Refusal(f"no address for {parent}")
-    result = subprocess.run([
-        str(PYTHON), str(SEND), "--to", address, "--from", slug,
-        "--text", f"From the showrunner of {slug}: hand-off {checkpoint}",
-        "--timeout", str(SEND_SECONDS),
-    ], capture_output=True, text=True, check=False, timeout=SEND_RUN_SECONDS)
-    if result.returncode == 1 and result.stdout.startswith("QUEUED:"):
-        return "queued"
-    if result.returncode:
-        raise Refusal(result.stderr.strip() or result.stdout.strip() or f"send.py exited {result.returncode}")
-    return "sent"
+    result = subprocess.run(session_send.send_argv("--to", address, "--from", name,
+        "--text", f"hand-off {checkpoint}",
+        "--timeout", str(SEND_SECONDS), python_interpreter=PYTHON,
+    ), capture_output=True, text=True, check=False, timeout=send_budget.seconds(SEND_SECONDS))
+    outcome = send_result.send_outcome(result.returncode, result.stdout)
+    if isinstance(outcome, send_result.ConfirmedSendOutcome):
+        if outcome.header.outcome in {"queued", "kept"}:
+            return "queued"
+        if outcome.header.outcome in {"sent", "skipped", "replaced"}:
+            return "sent"
+    raise Refusal(f"send.py: {failure_detail(result)}")
 
 
 @dataclass(frozen=True)
@@ -418,7 +825,16 @@ class WaitingUnitDirector:
     address: str
 
 
-def _waiting_directors(slug: str) -> tuple[WaitingUnitDirector, ...]:
+def director_address(directors: tuple[WaitingUnitDirector, ...], unit: str) -> str:
+    addresses = [director.address for director in directors if director.unit == unit]
+    if not addresses:
+        raise Refusal("no live director")
+    if len(addresses) != 1:
+        raise Refusal(f"{len(addresses)} directors")
+    return addresses[0]
+
+
+def _waiting_directors(name: str) -> tuple[WaitingUnitDirector, ...]:
     try:
         result = subprocess.run(
             [str(PYTHON), str(ROSTER), "--json"],
@@ -437,7 +853,7 @@ def _waiting_directors(slug: str) -> tuple[WaitingUnitDirector, ...]:
             if not isinstance(entry, dict):
                 raise Refusal("invalid entry")
             fields = cast(dict[str, object], entry)
-            if fields.get("role") != "unit director" or fields.get("production") != slug:
+            if fields.get("role") != "unit director" or fields.get("production") != name:
                 continue
             unit, address = fields.get("unit"), fields.get("address")
             if not isinstance(unit, str) or not isinstance(address, str):
@@ -456,40 +872,39 @@ def wake_waiters(repo: Path, ticket_id: str) -> None:
         if not waits:
             return
         try:
-            standing = standing_style_production(repo)
+            productions = sync_productions(repo)
         except (Refusal, OSError, ValueError, subprocess.TimeoutExpired) as error:
             for wait in waits:
                 print(f"style_ledger: wake {wait.unit}: " + " ".join(str(error).splitlines()))
             return
-        if isinstance(standing, NoStyleProduction):
+        if not productions:
             return
         try:
-            directors = _waiting_directors(standing.slug)
+            directors = tuple(director for production in productions for director in _waiting_directors(production.name)
+                              if director.unit in {assignment.unit for assignment in production.config.assignments})
         except Refusal as error:
             for wait in waits:
                 print(f"style_ledger: wake {wait.unit}: {error}")
             return
         for wait in waits:
             try:
-                addresses = [director.address for director in directors if director.unit == wait.unit]
-                if not addresses:
-                    raise Refusal("no live director")
-                if len(addresses) != 1:
-                    raise Refusal(f"{len(addresses)} directors")
-                result = subprocess.run([
-                    str(PYTHON), str(SEND), "--to", addresses[0], "--from", standing.slug,
-                    "--text", f"From the showrunner of {standing.slug}: ticket {ticket_id} merged; refill.",
-                    "--timeout", str(SEND_SECONDS),
-                ], capture_output=True, text=True, check=False, timeout=SEND_RUN_SECONDS)
+                unit = ledger.unit_name(wait.unit)
+                address = director_address(directors, unit)
+                name = next(production.name for production in productions
+                            if unit in {assignment.unit for assignment in production.config.assignments})
+                result = subprocess.run(session_send.send_argv("--to", address, "--from", name,
+                    "--text", f"ticket {ticket_id} merged; refill.",
+                    "--timeout", str(SEND_SECONDS), python_interpreter=PYTHON,
+                ), capture_output=True, text=True, check=False, timeout=send_budget.seconds(SEND_SECONDS))
                 if result.returncode:
-                    raise Refusal(result.stderr.strip() or result.stdout.strip() or f"send.py exited {result.returncode}")
-            except (Refusal, OSError, ValueError, subprocess.TimeoutExpired) as error:
+                    raise Refusal(f"send.py: {failure_detail(result)}")
+            except (Refusal, OSError, ValueError, style_ledger.LedgerError, subprocess.TimeoutExpired) as error:
                 print(f"style_ledger: wake {wait.unit}: " + " ".join(str(error).splitlines()))
                 continue
             ledger.acknowledge_sync_wait(wait)
 
 
-def replay_handoffs(ledger: style_ledger.Ledger, slug: str, parent: str) -> int:
+def replay_handoffs(ledger: style_ledger.Ledger, name: str, parent: str) -> int:
     failed = False
     for row in ledger.pending_handoffs():
         checkpoint = row["checkpoint"]
@@ -497,7 +912,7 @@ def replay_handoffs(ledger: style_ledger.Ledger, slug: str, parent: str) -> int:
             print(f"root: merge {checkpoint[:7]} with --root-self")
             continue
         try:
-            delivery = handoff_notice(slug, parent, checkpoint)
+            delivery = handoff_notice(name, parent, checkpoint)
         except (Refusal, OSError, ValueError, subprocess.TimeoutExpired) as error:
             print("style_sync: hand-off: " + " ".join(str(error).splitlines()))
             failed = True
@@ -511,23 +926,31 @@ def replay_handoffs(ledger: style_ledger.Ledger, slug: str, parent: str) -> int:
     return int(failed)
 
 
-def resume(repo: Path, slug: str, branch_point: str, style_branch: str) -> int:
+def resume(repo: Path, name: str, branch_point: str, style_branch: str) -> int:
+    productions = sync_productions(repo)
+    production = next((production for production in productions if production.name == name
+                       or name in {assignment.unit for assignment in production.config.assignments}), None)
+    if production is not None:
+        route = production.config.route
+        branch_point, style_branch = route.branch_point, route.receiving_branch
     with style_ledger.open_ledger(repo) as ledger:
         for change in ledger.reconcile(branch_point, style_branch):
             print(change, flush=True)
-        return replay_handoffs(ledger, slug, runner_value("parent", slug))
+        if production is not None and isinstance(production.config.route, style_config.ParentUnitRoute):
+            return 0
+        return replay_handoffs(ledger, name, runner_value("parent", name))
 
 
-def send_handoff(repo: Path, slug: str, checkpoint: str) -> int:
+def send_handoff(repo: Path, name: str, checkpoint: str) -> int:
     with style_ledger.open_ledger(repo) as ledger:
         checkpoint = git(repo, "rev-parse", "--verify", f"{checkpoint}^{{commit}}")
         ledger.handoff_add(checkpoint)
-        parent = runner_value("parent", slug)
+        parent = runner_value("parent", name)
         if not parent:
             print(f"root: merge {checkpoint[:7]} with --root-self")
             return 0
         try:
-            delivery = handoff_notice(slug, parent, checkpoint)
+            delivery = handoff_notice(name, parent, checkpoint)
         except (Refusal, OSError, ValueError, subprocess.TimeoutExpired) as error:
             print("style_sync: hand-off: " + " ".join(str(error).splitlines()))
             return 1
@@ -557,6 +980,7 @@ def main(argv: list[str] | None = None) -> int:
     _ = own.add_argument("--repo", type=Path, required=True)
     _ = own.add_argument("--tip", required=True)
     _ = own.add_argument("--style-branch", required=True)
+    _ = own.add_argument("--unit", default="")
     replay = commands.add_parser("resume")
     handoff = commands.add_parser("send-handoff")
     wake = commands.add_parser("wake-waiters")
@@ -564,7 +988,7 @@ def main(argv: list[str] | None = None) -> int:
     _ = wake.add_argument("--ticket", required=True)
     for command in (replay, handoff):
         _ = command.add_argument("--repo", type=Path, required=True)
-        _ = command.add_argument("--slug", required=True)
+        _ = command.add_argument("--production", required=True)
     _ = replay.add_argument("--branch-point", required=True)
     _ = replay.add_argument("--style-branch", required=True)
     _ = handoff.add_argument("--checkpoint", required=True)
@@ -574,20 +998,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         if cast(str, args.command) == "own-handoff":
-            return own_handoff(cast(Path, args.repo), cast(str, args.tip), cast(str, args.style_branch))
+            return own_handoff(cast(Path, args.repo), cast(str, args.tip), cast(str, args.style_branch), cast(str, args.unit))
         if cast(str, args.command) == "wake-waiters":
             wake_waiters(cast(Path, args.repo), cast(str, args.ticket))
             return 0
         if cast(str, args.command) == "resume":
-            return resume(cast(Path, args.repo), cast(str, args.slug),
+            return resume(cast(Path, args.repo), cast(str, args.production),
                           cast(str, args.branch_point), cast(str, args.style_branch))
         if cast(str, args.command) == "send-handoff":
-            return send_handoff(cast(Path, args.repo), cast(str, args.slug), cast(str, args.checkpoint))
+            return send_handoff(cast(Path, args.repo), cast(str, args.production), cast(str, args.checkpoint))
         return lint(cast(Path, args.repo), cast(Path, args.checkout), cast(str, args.tip))
-    except LintStopped as stopped:
-        print(f"style_sync: {stopped}", file=sys.stderr)
-        return 128 + stopped.signum
-    except (Refusal, style_ledger.LedgerError, scratch.ScratchError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+    except (copies.CopyError, Refusal, style_ledger.LedgerError, rule_catalog.RuleValidationError,
+            scratch.ScratchError, OSError, sqlite3.Error, ValueError, subprocess.TimeoutExpired) as error:
         print("style_sync: " + " ".join(str(error).splitlines()), file=sys.stderr)
         return 2
 

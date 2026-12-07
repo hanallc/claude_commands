@@ -10,22 +10,20 @@ import fcntl
 import json
 import math
 import os
-import sys
 import tempfile
 from dataclasses import dataclass
 from collections.abc import Generator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Literal, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
-# Package callers and sibling scripts share the same store and claim types.
-if __name__ == "usage_store":
-    _ = sys.modules.setdefault("scripts.whoami.usage_store", sys.modules[__name__])
-elif __name__ == "scripts.whoami.usage_store":
-    _ = sys.modules.setdefault("usage_store", sys.modules[__name__])
 
 from scripts.whoami.agent_accounts import AccountSourceUnspecified, ClaudeDirectorySource, CodexHomeSource, KnownUsageLogin, NoWeeklyReadSkip, Quota, Report, StaleTokenSkip, UsageReadOutcome, UsageReadClaim, UsageReadHeld
+from scripts.whoami.agent_accounts import FABLE_WEEKLY_QUOTA_LABEL, LoginEndUnknown, login_end_from_iso, login_end_iso
+from scripts.whoami.agent_accounts import ClaudeCreditAmountUnavailable, ClaudeCreditUsage, ClaudeProviderCreditUse, NoClaudeCreditReading, claude_usd_number
+from scripts.whoami.agent_accounts import ClaudeCreditsCanPay
 from scripts.whoami.note_file import canonical_label
 
 
@@ -45,12 +43,28 @@ class StoredCredits(TypedDict):
     at: str
 
 
+class StoredClaudeCredits(TypedDict):
+    provider_use: ClaudeProviderCreditUse
+    credits_can_pay: ClaudeCreditsCanPay
+    at: str
+    balance_usd: NotRequired[float]
+    spent_usd: NotRequired[float]
+    limit_usd: NotRequired[float]
+
+
 class StoredUsage(TypedDict, total=False):
+    # Claude only: the server login time limit in UTC. Absent when unknown.
+    login_ends_at: str
     # Absent beside a weekly window when the account has no 5-hour window.
     five_hour: StoredWindow
     weekly: StoredWindow
+    # Claude only: the scoped weekly window for Fable.
+    weekly_fable: StoredWindow
+    # Claude only. Absent when the reset count is unknown.
+    fable_reset_count: int
     # Codex only: the credits that carry work once an allowance is used up.
     credits: StoredCredits
+    claude_credits: StoredClaudeCredits
     # The latest attempt skipped this login; successful reading timestamps stay unchanged.
     weekly_read_skip: Literal["stale_token"]
     # Identifies a later failed attempt even when authentication returns no login.
@@ -142,13 +156,17 @@ def save_timer_usage(signature: str, reports: list[Report], at: datetime) -> Non
     encoded: list[TimerReport] = []
     for report in reports:
         usage = StoredUsage()
+        _ = _merge_login_end(usage, report)
         for quota in report.quotas:
             if quota.label == "Weekly" and (window := _read(quota, at)) is not None:
                 usage["weekly"] = window
         if report.five_hour is not None and (window := _read(report.five_hour, at)) is not None:
             usage["five_hour"] = window
+        if isinstance(report.weekly_fable, Quota) and (window := _read(report.weekly_fable, at)) is not None:
+            usage["weekly_fable"] = window
         if report.credit_balance is not None:
             usage["credits"] = StoredCredits(balance=report.credit_balance, at=at.isoformat())
+        _ = _merge_claude_usage_details(usage, report, at)
         usage["read_outcome"] = report.usage_read_outcome
         directory = (str(report.source.directory) if isinstance(report.source, ClaudeDirectorySource)
                      else str(report.source.home) if isinstance(report.source, CodexHomeSource) else "")
@@ -185,6 +203,8 @@ def recent_timer_usage(signature: str, now: datetime) -> RecentTimerUsage | Time
             report = Report(entry["tool"], email=entry["login"] or None, source=source,
                             problem=entry["problem"] or None, quota_problem=entry["quota_problem"] or None,
                             usage_read_outcome=UsageReadOutcome(entry["usage"].get("read_outcome", UsageReadOutcome.ERROR)))
+            report.login_ends_at = (login_end_from_iso(entry["usage"].get("login_ends_at"))
+                                    if report.tool == "Claude" else LoginEndUnknown())
             for name in ("weekly", "five_hour"):
                 window = _window(entry["usage"].get(name))
                 if window is None:
@@ -200,8 +220,22 @@ def recent_timer_usage(signature: str, now: datetime) -> RecentTimerUsage | Time
                     report.quotas.append(quota)
                 else:
                     report.five_hour = quota
+            if report.tool == "Claude" and (fable := _window(entry["usage"].get("weekly_fable"))) is not None:
+                try:
+                    reset = datetime.fromisoformat(fable["resets"]) if fable["resets"] else None
+                except ValueError:
+                    pass
+                else:
+                    if 0 <= fable["left"] <= 100 and (reset is None or reset.tzinfo is not None and reset > now):
+                        report.weekly_fable = Quota(FABLE_WEEKLY_QUOTA_LABEL, 100 - fable["left"], reset)
             credits = _credits(entry["usage"].get("credits"))
             report.credit_balance = credits["balance"] if credits is not None else None
+            if report.tool == "Claude":
+                if (claude_credits := _claude_credits(entry["usage"].get("claude_credits"))) is not None:
+                    report.claude_credits = stored_claude_credit_usage(claude_credits)
+                count = entry["usage"].get("fable_reset_count")
+                if type(count) is int:
+                    report.limit_reset_count = count
             reports.append(report)
         return RecentTimerUsage(reports, at)
     except (OSError, ValueError, TypeError, KeyError, OverflowError):
@@ -222,6 +256,19 @@ def read_lock() -> Generator[None]:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
+READ_INTERVAL_SECONDS: ContextVar[float] = ContextVar("usage_read_interval_seconds", default=90)
+
+
+@contextmanager
+def read_cadence(interval_seconds: float) -> Generator[None]:
+    """Use this pass's cadence in its tasks and worker threads, then restore it."""
+    token = READ_INTERVAL_SECONDS.set(interval_seconds)
+    try:
+        yield
+    finally:
+        READ_INTERVAL_SECONDS.reset(token)
+
+
 def claim_read(login: str, now: datetime) -> UsageReadClaim | UsageReadHeld:
     with read_lock():
         stored = load()
@@ -233,7 +280,7 @@ def claim_read(login: str, now: datetime) -> UsageReadClaim | UsageReadHeld:
             at = None
         if at is not None and at.tzinfo is not None:
             age = (now - at).total_seconds()
-            if age < 90 or (age < 600 and usage.get("attempt_outcome") == UsageReadOutcome.RATE_LIMITED_429):
+            if age < READ_INTERVAL_SECONDS.get() or (age < 600 and usage.get("attempt_outcome") == UsageReadOutcome.RATE_LIMITED_429):
                 return UsageReadHeld()
         usage["attempted_at"] = now.isoformat()
         # The claim replaces the previous attempt. A prior 429 cannot extend it.
@@ -283,6 +330,64 @@ def _credits(value: object) -> StoredCredits | None:
     return StoredCredits(balance=balance, at=at)
 
 
+def _store_claude_credits(credits: ClaudeCreditUsage, at: str) -> StoredClaudeCredits:
+    stored = StoredClaudeCredits(provider_use=credits.provider_use, credits_can_pay=credits.credits_can_pay, at=at)
+    if not isinstance(credits.balance_usd, ClaudeCreditAmountUnavailable):
+        stored["balance_usd"] = credits.balance_usd
+    if not isinstance(credits.spent_usd, ClaudeCreditAmountUnavailable):
+        stored["spent_usd"] = credits.spent_usd
+    if not isinstance(credits.limit_usd, ClaudeCreditAmountUnavailable):
+        stored["limit_usd"] = credits.limit_usd
+    return stored
+
+
+def stored_claude_credit_usage(held: StoredClaudeCredits) -> ClaudeCreditUsage:
+    return ClaudeCreditUsage(held["provider_use"], claude_usd_number(held.get("balance_usd")),
+                             claude_usd_number(held.get("spent_usd")), claude_usd_number(held.get("limit_usd")),
+                             credits_can_pay=held["credits_can_pay"])
+
+
+def _claude_credits(value: object) -> StoredClaudeCredits | None:
+    if not isinstance(value, dict):
+        return None
+    held = cast(dict[str, object], value)
+    at = held.get("at")
+    if not isinstance(at, str):
+        return None
+    try:
+        provider_use = ClaudeProviderCreditUse(held.get("provider_use"))
+    except ValueError:
+        provider_use = ClaudeProviderCreditUse.UNKNOWN
+    return _store_claude_credits(ClaudeCreditUsage(provider_use, claude_usd_number(held.get("balance_usd")),
+        claude_usd_number(held.get("spent_usd")), claude_usd_number(held.get("limit_usd")),
+        credits_can_pay=ClaudeCreditsCanPay.decode(held.get("credits_can_pay"))), at)
+
+
+def _merge_claude_credits(usage: StoredUsage, report: Report, at: datetime) -> bool:
+    if report.tool != "Claude" or isinstance(report.claude_credits, NoClaudeCreditReading):
+        return False
+    current = usage.get("claude_credits")
+    if current is not None:
+        try:
+            if at < datetime.fromisoformat(current["at"]):
+                return False
+        except (TypeError, ValueError):
+            pass
+    usage["claude_credits"] = _store_claude_credits(report.claude_credits, at.isoformat())
+    return True
+
+
+def _merge_claude_usage_details(usage: StoredUsage, report: Report, at: datetime) -> bool:
+    # Credits and reset grants share the same response and observation time.
+    if not _merge_claude_credits(usage, report, at):
+        return False
+    if report.limit_reset_count is None:
+        _ = usage.pop("fable_reset_count", None)
+    else:
+        usage["fable_reset_count"] = report.limit_reset_count
+    return True
+
+
 def load() -> UsageReadings:
     """Every login's stored readings, keyed by `key`. Empty when the file cannot be read."""
     try:
@@ -301,12 +406,21 @@ def load() -> UsageReadings:
             continue
         held = cast(dict[str, object], value)
         usage = StoredUsage()
+        if not login.startswith("codex:") and (login_end := login_end_iso(login_end_from_iso(held.get("login_ends_at")))) is not None:
+            usage["login_ends_at"] = login_end
         if (five_hour := _window(held.get("five_hour"))) is not None:
             usage["five_hour"] = five_hour
         if (weekly := _window(held.get("weekly"))) is not None:
             usage["weekly"] = weekly
+        if not login.startswith("codex:"):
+            if (fable := _window(held.get("weekly_fable"))) is not None:
+                usage["weekly_fable"] = fable
+            if type(count := held.get("fable_reset_count")) is int:
+                usage["fable_reset_count"] = count
         if (credits := _credits(held.get("credits"))) is not None:
             usage["credits"] = credits
+        if not login.startswith("codex:") and (claude_credits := _claude_credits(held.get("claude_credits"))) is not None:
+            usage["claude_credits"] = claude_credits
         if held.get("weekly_read_skip") == "stale_token":
             usage["weekly_read_skip"] = "stale_token"
             directory = held.get("weekly_read_skip_directory")
@@ -345,6 +459,17 @@ def _read(quota: Quota, checked_at: datetime) -> StoredWindow | None:
     )
 
 
+def _merge_login_end(usage: StoredUsage, report: Report) -> bool:
+    """Replace the login end date with this reading's value, including an unknown value."""
+    value = login_end_iso(report.login_ends_at) if report.tool == "Claude" else None
+    if value is None:
+        return usage.pop("login_ends_at", None) is not None
+    if usage.get("login_ends_at") == value:
+        return False
+    usage["login_ends_at"] = value
+    return True
+
+
 def merge(stored: UsageReadings, reports: list[Report], checked_at: datetime) -> bool:
     """Save the latest attempt outcome, preserving last good numbers and times on failure.
 
@@ -352,7 +477,8 @@ def merge(stored: UsageReadings, reports: list[Report], checked_at: datetime) ->
     """
     changed = False
     for report in reports:
-        if report.usage_read_outcome == UsageReadOutcome.HELD or report.tool not in ("Claude", "Codex"):
+        if (report.usage_read_outcome in (UsageReadOutcome.HELD, UsageReadOutcome.CREDENTIALS_UNAVAILABLE)
+                or report.tool not in ("Claude", "Codex")):
             continue
         if report.tool == "Claude" and isinstance(report.usage_read_claim, UsageReadClaim):
             current = stored.get(key("Claude", report.email or ""), StoredUsage())
@@ -379,6 +505,8 @@ def merge(stored: UsageReadings, reports: list[Report], checked_at: datetime) ->
         if not login:
             continue
         usage = stored.setdefault(login, StoredUsage())
+        changed = _merge_login_end(usage, report) or changed
+        changed = _merge_claude_usage_details(usage, report, read_at) or changed
         if isinstance(report.weekly_read_skip, StaleTokenSkip):
             usage = stored.setdefault(login, StoredUsage())
             if "weekly_read_skip" not in usage:
@@ -403,6 +531,12 @@ def merge(stored: UsageReadings, reports: list[Report], checked_at: datetime) ->
         if weekly is None:
             continue
         usage["weekly"] = weekly
+        if report.tool == "Claude":
+            fable = _read(report.weekly_fable, read_at) if isinstance(report.weekly_fable, Quota) else None
+            if fable is None:
+                _ = usage.pop("weekly_fable", None)
+            else:
+                usage["weekly_fable"] = fable
         if report.credit_balance is not None:
             usage["credits"] = StoredCredits(
                 balance=report.credit_balance, at=read_at.isoformat(timespec="seconds"),

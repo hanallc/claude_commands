@@ -1,7 +1,6 @@
 """Log Codex five-hour warnings and relay Claude warnings once per low spell."""
 from __future__ import annotations
 
-import sys
 import os
 import subprocess
 import fcntl
@@ -17,18 +16,20 @@ from typing import Literal, TypedDict, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.whoami.agent_accounts import KnownCodexAccount
-from agent_accounts import Report, observe_workers_home
-from quota_alert import (PROTOCOL, load_config, recipients, relay, showrunners_now,
+from scripts.whoami.agent_accounts import Report, observe_workers_home
+from scripts.whoami import account
+from scripts.production import staff
+from scripts.whoami.quota_alert import (PROTOCOL, load_config, recipients, relay, showrunners_now,
                          CodexAlertPassReadings, ReadCurrentCodexReadings, READ_CURRENT_CODEX_READINGS,
                          codex_alert_pass, selected_codex_report, codex_swap_line)
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "message"))
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "notify"))
-import escalate  # noqa: E402
+from scripts.alerts import switch  # noqa: E402
+from scripts.message import escalate, session_send  # noqa: E402
 # Percent of the five-hour window left at which the alert list is told.
 THRESHOLD = 20
+# The Five-hour limit row on the Alerts page (scripts/alerts/registry.py).
+FIVE_HOUR_ALERT = 33
 STATE = Path(os.environ.get("FIVE_HOUR_STATE_DIR")
              or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "five_hour")
 
@@ -113,13 +114,19 @@ def notice_state_lock(key: str) -> Generator[None]:
 @contextmanager
 def notice_claim(key: str) -> Generator[WarningDelivery | NoticeNotClaimed]:
     """Hold the send claim until this pass ends; a stopped owner releases it."""
-    with (STATE / f"{key}.claim").open("a") as claim:
+    with (STATE / f"{key}.claim").open("a+") as claim:
         try:
             fcntl.flock(claim.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            _ = claim.seek(0)
+            print(f"already claimed by {claim.read().strip() or key}")
             yield NoticeNotClaimed()
             return
         try:
+            _ = claim.seek(0)
+            _ = claim.truncate()
+            _ = claim.write(str(os.getpid()))
+            claim.flush()
             delivery: WarningDelivery | NoticeNotClaimed = NoticeNotClaimed()
             with notice_state_lock(key):
                 previous = read_delivery(key)
@@ -170,8 +177,8 @@ def cancel_outgoing_notices(key: str, names: list[str]) -> None:
         name = path.read_text(encoding="utf-8")
         retired = True
         for recipient in names:
-            result = subprocess.run([sys.executable, str(escalate.SEND), "retire", "--to", recipient,
-                                "--from", "quota_alert", "--key", f"5-hour {name}"],
+            result = subprocess.run(session_send.send_argv("retire", "--to", recipient,
+                                "--from", "quota_alert", "--key", f"5-hour {name}", send_script=escalate.SEND),
                                capture_output=True, text=True, check=False)
             if result.returncode != 0:
                 retired = False
@@ -180,10 +187,11 @@ def cancel_outgoing_notices(key: str, names: list[str]) -> None:
 
 
 def watch(reports: list[Report], *,
+          now: datetime | None = None,
           codex_readings: CodexAlertPassReadings | ReadCurrentCodexReadings = READ_CURRENT_CODEX_READINGS) -> list[str]:
     """One line per Codex warning, Claude session told and alert closed."""
     lines: list[str] = []
-    now = datetime.now(timezone.utc)
+    now = now or datetime.now(timezone.utc)
     readings = (codex_alert_pass(observe_workers_home(), reports, now)
                 if isinstance(codex_readings, ReadCurrentCodexReadings) else codex_readings)
     selected = readings.selected_account
@@ -200,6 +208,13 @@ def watch(reports: list[Report], *,
             identity = hashlib.sha256(f"{selected.home}\0{selected.login.casefold()}".encode()).hexdigest()[:24]
             key += "-" + identity
             cancel_outgoing_notices(key, recipients(load_config()))
+        elif report.tool.lower() == "claude":
+            if not report.email:
+                continue
+            identity = hashlib.sha256(report.email.casefold().encode()).hexdigest()[:24]
+            key += "-" + identity
+            label = account.label_for("claude", report.email)
+            name = "Claude" if label == report.email else label
         old_hold_closed = escalate.close(key)
         marker = notice_path(key)
         if report.problem:
@@ -240,7 +255,8 @@ def watch(reports: list[Report], *,
                 continue
             delivery: WarningDelivery = claimed
             names = recipients(config)
-            if not old_hold_closed:
+            # A switched-off alert records each recipient as told, so it never sends later.
+            if not old_hold_closed and switch.allowed(FIVE_HOUR_ALERT):
                 owed = [recipient for recipient in names if recipient not in delivery.delivered]
                 text = (f"5-hour limit: {news}\nTell the user in one line and change nothing else."
                         + f"\nProtocol: {PROTOCOL}")
@@ -253,7 +269,9 @@ def watch(reports: list[Report], *,
 
                 with ThreadPoolExecutor() as pool:
                     problems = list(pool.map(send_notice, owed))
-                lines += [f"5-hour limit: {name} {left:.0f}% left -> {recipient}"
+                membership = staff.snapshot()
+                lines += [f"5-hour limit: {name} {left:.0f}% left -> "
+                          + (owner.name if (owner := membership.by_id(staff.StaffId(recipient))) is not None else recipient)
                           + (f": NOT sent: {problem}" if problem else "") for recipient, problem in zip(owed, problems)]
             else:
                 for recipient in names:

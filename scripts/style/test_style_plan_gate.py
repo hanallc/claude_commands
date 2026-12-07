@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from scripts.style.ledger_test_support import merged_not_built, ticket_owner_id
+from scripts.production.cli_fixture import process_boundary
+
 import io
 import os
 import re
@@ -9,78 +12,573 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
-import sys
+import tempfile
 import unittest
 from contextlib import closing, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast, final
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import style_plan
-import style_proposals
-import proposal_issue
-from issues import frontmatter
+from scripts.style import style_plan
+from scripts.style import style_proposals
+from scripts.production import proposal_issue
+from scripts.production.issues import frontmatter
 
-import berth_board
-import fake_fmt
-import rules
-import style_ledger
+from scripts.lib import berth_board
+from scripts.style import fake_fmt
+from scripts.style import rules
+from scripts.style import style_ledger
+from scripts.style.approved_renames import NoAppliedCheck
 
-from style_plan_test_support import StylePlanFixture
+from scripts.style.style_plan_test_support import StylePlanFixture, unit_staff_id
 
 
 @final
 class StylePlanTests(StylePlanFixture):
+    def test_gate_and_checkpoint_use_only_current_parameter_blockers(self) -> None:
+        from scripts.style.test_approved_renames import PARAMETER_CHANGES
+        for label, source, current, blocked in PARAMETER_CHANGES:
+            with self.subTest(parameter=label):
+                case = StylePlanTests()
+                root = Path(case.enterContext(tempfile.TemporaryDirectory())) / "case"
+                _ = case.enterContext(mock.patch.object(StylePlanTests, "fixture_root", root))
+                case.setUp()
+                try:
+                    ticket, ledger, finding, issue, path = case.outer_binding_ticket(source)
+                    case.write(path, current)
+                    build_base = case.commit()
+                    with closing(sqlite3.connect(ledger.database)) as connection, connection:
+                        _ = connection.execute("UPDATE tickets SET base=? WHERE id=?", (build_base, ticket))
+                    case.write(path, current.replace("|g| g", "|checkout_info| checkout_info"))
+                    first = case.reference_gate(ticket)
+                    if blocked:
+                        self.assertEqual(first[0], 1, first)
+                        self.assertIn("blocked by outer binding", first[1])
+                    else:
+                        self.assertEqual(first, (0, "approved proposal\n"))
+                    before = ledger.database.read_bytes()
+                    self.assertEqual(case.reference_gate(ticket), first)
+                    self.assertEqual(ledger.database.read_bytes(), before)
+                    checkpoint = case.commit()
+                    ledger = case.ledger()
+                    ledger.set_tip(checkpoint, "main")
+                    ledger.ticket_checkpoint(ticket, checkpoint)
+                    refused = merged_not_built(ledger.ticket_merge(ticket))
+                    reopened, = case.ledger().proposal_findings(issue)
+                    self.assertEqual(reopened.finding_id, finding.finding_id)
+                    if blocked:
+                        self.assertEqual(len(refused), 1)
+                        self.assertIsInstance(refused[0].cause, style_ledger.OuterBindingBlocked)
+                        self.assertEqual(reopened.state, style_ledger.Filed(issue))
+                    else:
+                        self.assertEqual(refused, ())
+                        self.assertIsInstance(reopened.state, style_ledger.Built)
+                finally:
+                    case.tearDown()
+                    case.doCleanups()
+
+    def test_unread_local_body_refuses_gate_and_checkpoint_after_a_signature_change(self) -> None:
+        from scripts.style.test_approved_renames import UNREAD_LOCAL_BODIES
+        for label, source in UNREAD_LOCAL_BODIES:
+            with self.subTest(body=label):
+                case = StylePlanTests()
+                root = Path(case.enterContext(tempfile.TemporaryDirectory())) / "case"
+                _ = case.enterContext(mock.patch.object(StylePlanTests, "fixture_root", root))
+                case.setUp()
+                try:
+                    ticket, ledger, finding, issue, path = case.outer_binding_ticket(source)
+                    current = source.replace("label()", "label(extra: usize)").replace("|g| g", "|checkout_info| checkout_info")
+                    case.write(path, current)
+                    first = case.reference_gate(ticket)
+                    self.assertEqual(first[0], 1, first)
+                    self.assertIn("containing item body unread", first[1])
+                    before = ledger.database.read_bytes()
+                    self.assertEqual(case.reference_gate(ticket), first)
+                    self.assertEqual(ledger.database.read_bytes(), before)
+                    checkpoint = case.commit()
+                    ledger = case.ledger()
+                    ledger.set_tip(checkpoint, "main")
+                    ledger.ticket_checkpoint(ticket, checkpoint)
+                    refused = merged_not_built(ledger.ticket_merge(ticket))
+                    self.assertEqual(len(refused), 1)
+                    self.assertIsInstance(refused[0].cause, style_ledger.OuterBindingUnproved)
+                    reopened, = case.ledger().proposal_findings(issue)
+                    self.assertEqual(reopened.finding_id, finding.finding_id)
+                    self.assertEqual(reopened.state, style_ledger.Filed(issue))
+                    self.assertIsInstance(reopened.rename_disposition, style_ledger.OuterBindingUnproved)
+                finally:
+                    case.tearDown()
+                    case.doCleanups()
+
+    def test_item_with_unread_body_refuses_gate_and_accepts_a_persons_reading_after_merge(self) -> None:
+        from scripts.style.test_approved_renames import UNREAD_ITEM_BODIES
+        for label, source in UNREAD_ITEM_BODIES:
+            with self.subTest(body=label):
+                case = StylePlanTests()
+                root = Path(case.enterContext(tempfile.TemporaryDirectory())) / "case"
+                _ = case.enterContext(mock.patch.object(StylePlanTests, "fixture_root", root))
+                case.setUp()
+                try:
+                    ticket, ledger, finding, issue, path = case.outer_binding_ticket(source)
+                    case.write(path, source.replace("fn g(", "fn checkout_info("))
+                    result, output = case.reference_gate(ticket)
+                    self.assertEqual(result, 1, output)
+                    self.assertIn("has no applied proof", output)
+                    checkpoint = case.commit()
+                    ledger = case.ledger()
+                    ledger.set_tip(checkpoint, "main")
+                    ledger.ticket_checkpoint(ticket, checkpoint)
+                    refused = merged_not_built(ledger.ticket_merge(ticket))
+                    self.assertEqual(refused, (style_ledger.FindingNotBuilt(finding.finding_id, NoAppliedCheck("rename")),))
+                    current, = case.ledger().proposal_findings(issue)
+                    self.assertEqual(current.finding_id, finding.finding_id)
+                    self.assertNotIsInstance(current.rename_disposition, style_ledger.OuterBindingBlocked | style_ledger.OuterBindingUnproved)
+                    built, = ledger.mark_built_at_merge((finding.finding_id,), checkpoint, style_ledger.ReadByPerson("reader"))
+                    self.assertEqual(built.reading, style_ledger.ReadByPerson("reader"))
+                finally:
+                    case.tearDown()
+                    case.doCleanups()
+
+    def test_generic_parameters_refuse_gate_and_checkpoint(self) -> None:
+        from scripts.style.test_approved_renames import GENERIC_PARAMETER_BINDINGS
+        self.assert_local_declarations_refuse_gate_and_checkpoint(GENERIC_PARAMETER_BINDINGS)
+
+    def assert_local_declarations_refuse_gate_and_checkpoint(self, forms: tuple[tuple[str, str], ...]) -> None:
+        for label, source in forms:
+            with self.subTest(form=label):
+                case = StylePlanTests()
+                root = Path(case.enterContext(tempfile.TemporaryDirectory())) / "case"
+                _ = case.enterContext(mock.patch.object(StylePlanTests, "fixture_root", root))
+                case.setUp()
+                try:
+                    ticket, ledger, finding, issue, path = case.outer_binding_ticket(source)
+                    with closing(sqlite3.connect(ledger.database)) as connection, connection:
+                        _ = connection.execute("UPDATE tickets SET base='' WHERE id=?", (ticket,))
+                    first = case.reference_gate(ticket)
+                    self.assertEqual(first[0], 1, first)
+                    before = ledger.database.read_bytes()
+                    self.assertEqual(case.reference_gate(ticket), first)
+                    self.assertEqual(ledger.database.read_bytes(), before)
+                    case.write(path, re.sub(r"\bg\b", "checkout_info", source))
+                    checkpoint = case.commit()
+                    ledger = case.ledger()
+                    ledger.set_tip(checkpoint, "main")
+                    ledger.ticket_checkpoint(ticket, checkpoint)
+                    refused = merged_not_built(ledger.ticket_merge(ticket))
+                    self.assertEqual(len(refused), 1)
+                    self.assertIsInstance(refused[0].cause, style_ledger.OuterBindingBlocked | style_ledger.OuterBindingUnproved)
+                    current, = case.ledger().proposal_findings(issue)
+                    self.assertEqual(current.finding_id, finding.finding_id)
+                    self.assertEqual(current.state, style_ledger.Filed(issue))
+                finally:
+                    case.tearDown()
+                    case.doCleanups()
+
+    def test_field_expression_bindings_refuse_gate_and_checkpoint(self) -> None:
+        from scripts.style.test_approved_renames import FIELD_EXPRESSION_BINDINGS
+        self.assert_local_declarations_refuse_gate_and_checkpoint(FIELD_EXPRESSION_BINDINGS)
+
+    def test_gate_anchor_matrix_never_adopts_a_build_coordinate_or_current_sibling(self) -> None:
+        from scripts.style.test_approved_renames import IDENTICAL_BINDING_ITEMS
+        for probe in ("missing_anchor", "later_field", "removed", "raw_pair"):
+            with self.subTest(probe=probe):
+                case = StylePlanTests()
+                root = Path(case.enterContext(tempfile.TemporaryDirectory())) / "case"
+                _ = case.enterContext(mock.patch.object(StylePlanTests, "fixture_root", root))
+                case.setUp()
+                try:
+                    source = IDENTICAL_BINDING_ITEMS
+                    if probe == "raw_pair":
+                        source = source.replace("|g| g", "|r#g| r#g", 1)
+                    ticket, ledger, finding, issue, path = case.outer_binding_ticket(source)
+                    current = source.replace("first()", "first(checkout_info: usize)")
+                    comparison = ""
+                    if probe == "later_field":
+                        case.write(path, "struct Other {\n    g: usize,\n}\n")
+                        comparison = case.commit()
+                    if probe == "removed":
+                        current = source.replace("map(|g| g + 1)", "consume(42)", 1)
+                    if probe == "missing_anchor":
+                        current = source[source.index("fn second"):]+source[:source.index("fn second")]
+                    with closing(sqlite3.connect(ledger.database)) as connection, connection:
+                        _ = connection.execute("UPDATE tickets SET base=? WHERE id=?", (comparison, ticket))
+                        if probe == "missing_anchor":
+                            _ = connection.execute("UPDATE held_findings SET anchor_commit='',ticket='missing-judgment' WHERE finding_id=?", (finding.finding_id,))
+                        if probe == "raw_pair":
+                            _ = connection.execute("UPDATE held_findings SET before='r#g' WHERE finding_id=?", (finding.finding_id,))
+                    case.write(path, current)
+                    first = case.reference_gate(ticket)
+                    self.assertEqual(first[0], 1, first)
+                    before = ledger.database.read_bytes()
+                    self.assertEqual(case.reference_gate(ticket), first)
+                    self.assertEqual(ledger.database.read_bytes(), before)
+                    checkpoint = case.commit()
+                    ledger = case.ledger()
+                    ledger.set_tip(checkpoint, "main")
+                    ledger.ticket_checkpoint(ticket, checkpoint)
+                    refused = merged_not_built(ledger.ticket_merge(ticket))
+                    self.assertEqual(len(refused), 1)
+                    current_finding, = case.ledger().proposal_findings(issue)
+                    self.assertEqual(current_finding.state, style_ledger.Filed(issue))
+                    self.assertIsInstance(current_finding.rename_disposition, style_ledger.OuterBindingBlocked | style_ledger.OuterBindingUnproved)
+                finally:
+                    case.tearDown()
+                    case.doCleanups()
+
+    def test_gate_and_checkpoint_cannot_admit_an_identical_sibling_instead_of_the_recorded_item(self) -> None:
+        from scripts.style.test_approved_renames import IDENTICAL_BINDING_ITEMS
+        source = IDENTICAL_BINDING_ITEMS
+        ticket, ledger, finding, issue, path = self.outer_binding_ticket(source)
+        edited = source.replace("first()", "first(checkout_info: usize)").replace("|g| g", "|checkout_info| checkout_info", 1)
+        self.write(path, edited)
+        code, output = self.reference_gate(ticket)
+        self.assertEqual(code, 1, output)
+        self.assertIn("rename blocked by outer binding 'checkout_info' at line 1", output)
+        checkpoint = self.commit()
+        ledger = self.ledger()
+        ledger.set_tip(checkpoint, "main")
+        ledger.ticket_checkpoint(ticket, checkpoint)
+        refused = merged_not_built(ledger.ticket_merge(ticket))
+        self.assertEqual(len(refused), 1)
+        self.assertIsInstance(refused[0].cause, style_ledger.OuterBindingBlocked)
+        self.assertEqual(ledger.proposal_findings(issue)[0].finding_id, finding.finding_id)
+        self.assertEqual(ledger.proposal_findings(issue)[0].state, style_ledger.Filed(issue))
+
+    def test_gate_and_checkpoint_refuse_a_duplicate_recorded_item_path(self) -> None:
+        from scripts.style.test_approved_renames import DUPLICATE_BINDING_ITEM_PATH
+        source = DUPLICATE_BINDING_ITEM_PATH
+        ticket, ledger, finding, issue, path = self.outer_binding_ticket(source)
+        self.write(path, source.replace("|g| g", "|checkout_info| checkout_info", 1))
+        code, output = self.reference_gate(ticket)
+        self.assertEqual(code, 1, output)
+        self.assertIn("recorded item path is not unique", output)
+        checkpoint = self.commit()
+        ledger = self.ledger()
+        ledger.set_tip(checkpoint, "main")
+        ledger.ticket_checkpoint(ticket, checkpoint)
+        refused = merged_not_built(ledger.ticket_merge(ticket))
+        self.assertEqual(len(refused), 1)
+        self.assertIsInstance(refused[0].cause, style_ledger.OuterBindingUnproved)
+        self.assertEqual(ledger.proposal_findings(issue)[0].finding_id, finding.finding_id)
+        self.assertEqual(ledger.proposal_findings(issue)[0].state, style_ledger.Filed(issue))
+
+    def test_gate_and_checkpoint_accept_a_precisely_proved_format_capture_rename(self) -> None:
+        from scripts.style.test_approved_renames import CAPTURE_BINDING_ITEM
+        ticket, ledger, finding, issue, path = self.outer_binding_ticket(CAPTURE_BINDING_ITEM)
+        edited = CAPTURE_BINDING_ITEM.replace("g =", "checkout_info =").replace("{g}", "{checkout_info}")
+        self.write(path, edited)
+        self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+        checkpoint = self.commit()
+        ledger = self.ledger()
+        ledger.set_tip(checkpoint, "main")
+        ledger.ticket_checkpoint(ticket, checkpoint)
+        self.assertEqual(ledger.ticket_merge(ticket), ())
+        self.assertEqual(ledger.proposal_findings(issue)[0].finding_id, finding.finding_id)
+        self.assertIsInstance(ledger.proposal_findings(issue)[0].state, style_ledger.Built)
+
+    def test_gate_and_checkpoint_read_a_later_outer_binding_from_the_current_item(self) -> None:
+        source = "fn label() {\n    map(|g| g + 1)\n}\n"
+        ticket, ledger, finding, issue, path = self.outer_binding_ticket(source)
+        edited = source.replace("label()", "label(checkout_info: usize)").replace("|g| g", "|checkout_info| checkout_info")
+        self.write(path, edited)
+        first = self.reference_gate(ticket)
+        self.assertEqual(first, (1, f"review: {finding.finding_id}: rename blocked by outer binding "
+                                   + f"'checkout_info' at line 1 in {path}\n"))
+        self.assertEqual(self.reference_gate(ticket), first)
+        checkpoint = self.commit()
+        ledger = self.ledger()
+        ledger.set_tip(checkpoint, "main")
+        ledger.ticket_checkpoint(ticket, checkpoint)
+        refused = merged_not_built(ledger.ticket_merge(ticket))
+        self.assertEqual(len(refused), 1)
+        self.assertIsInstance(refused[0].cause, style_ledger.OuterBindingBlocked)
+        self.assertEqual(ledger.proposal_findings(issue)[0].state, style_ledger.Filed(issue))
+
+    def test_gate_and_checkpoint_refuse_an_impl_inner_attribute(self) -> None:
+        self.assert_inner_attribute_refuses_gate_and_checkpoint("impl")
+
+    def test_gate_and_checkpoint_refuse_a_trait_inner_attribute(self) -> None:
+        self.assert_inner_attribute_refuses_gate_and_checkpoint("trait")
+
+    def assert_inner_attribute_refuses_gate_and_checkpoint(self, kind: str) -> None:
+        from scripts.style.test_approved_renames import INHERITED_INNER_ATTRIBUTES
+        source = next(source for label, source in INHERITED_INNER_ATTRIBUTES if label == kind)
+        ticket, ledger, finding, issue, path = self.outer_binding_ticket(source)
+        self.write(path, source.replace("|g| g", "|checkout_info| checkout_info"))
+        code, output = self.reference_gate(ticket)
+        self.assertEqual(code, 1, output)
+        self.assertIn("unresolved attribute macro 'inject'", output)
+        checkpoint = self.commit()
+        ledger = self.ledger()
+        ledger.set_tip(checkpoint, "main")
+        ledger.ticket_checkpoint(ticket, checkpoint)
+        refused = merged_not_built(ledger.ticket_merge(ticket))
+        self.assertEqual(len(refused), 1)
+        self.assertIsInstance(refused[0].cause, style_ledger.OuterBindingUnproved)
+        self.assertEqual(ledger.proposal_findings(issue)[0].finding_id, finding.finding_id)
+        self.assertEqual(ledger.proposal_findings(issue)[0].state, style_ledger.Filed(issue))
+
+    def test_gate_and_checkpoint_keep_stale_local_admission_terminal(self) -> None:
+        source = "fn label(checkout_info: usize) {\n    map(|g| g + 1)\n}\n"
+        ticket, ledger, finding, issue, path = self.outer_binding_ticket(source)
+        with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            _ = connection.execute("UPDATE held_findings SET text=? WHERE finding_id=?",
+                                   (finding.text + " // stale judgment", finding.finding_id))
+        first = self.reference_gate(ticket)
+        self.assertEqual(first, (1, f"review: {finding.finding_id}: rename blocked by outer binding "
+                                    + f"'checkout_info' at line 1 in {path}\n"))
+        self.assertEqual(self.reference_gate(ticket), first)
+        ledger = self.ledger()
+        current, = ledger.proposal_findings(issue)
+        self.assertIsInstance(current.rename_disposition, style_ledger.OuterBindingBlocked)
+        assert isinstance(current.rename_disposition, style_ledger.OuterBindingBlocked)
+        self.assertEqual(current.state, style_ledger.Filed(issue))
+        checkpoint = self.git("rev-parse", "HEAD")
+        ledger.set_tip(checkpoint, "main")
+        ledger.ticket_checkpoint(ticket, checkpoint)
+        self.assertEqual(ledger.ticket_merge(ticket), (
+            style_ledger.FindingNotBuilt(current.finding_id, current.rename_disposition),))
+        self.assertEqual(ledger.proposal_findings(issue)[0].state, style_ledger.Filed(issue))
+
+    def test_gate_refuses_an_inherited_inner_attribute_after_the_rename(self) -> None:
+        source = "mod outer { #![inject] fn label() {\n    map(|g| g + 1)\n} }\n"
+        ticket, ledger, finding, issue, path = self.outer_binding_ticket(source)
+        self.write(path, source.replace("|g| g", "|checkout_info| checkout_info"))
+        code, output = self.reference_gate(ticket)
+        self.assertEqual(code, 1, output)
+        self.assertIn("unresolved attribute macro 'inject'", output)
+        current, = ledger.proposal_findings(issue)
+        self.assertIsInstance(current.rename_disposition, style_ledger.OuterBindingUnproved)
+        self.assertEqual(current.state, style_ledger.Filed(issue))
+        self.assertEqual(current.finding_id, finding.finding_id)
+
+    def test_gate_records_the_outer_binding_block_and_repeating_it_changes_nothing(self) -> None:
+        source = "fn label(checkout_info: usize) -> usize {\n    map(|g| g + 1)\n}\n"
+        ticket, ledger, finding, issue, path = self.outer_binding_ticket(source)
+        first = self.reference_gate(ticket)
+        self.assertEqual(first, (1, f"review: {finding.finding_id}: rename blocked by outer binding "
+                                   + f"'checkout_info' at line 1 in {path}\n"))
+        current, = ledger.proposal_findings(issue)
+        self.assertIsInstance(current.rename_disposition, style_ledger.OuterBindingBlocked)
+        self.assertEqual(current.state, style_ledger.Filed(issue))
+        with closing(sqlite3.connect(ledger.database)) as connection:
+            before = connection.execute("SELECT * FROM rename_outer_binding_blocks").fetchall()
+        database = ledger.database.read_bytes()
+        self.assertEqual(self.reference_gate(ticket), first)
+        self.assertEqual(ledger.database.read_bytes(), database)
+        with closing(sqlite3.connect(ledger.database)) as connection:
+            self.assertEqual(connection.execute("SELECT * FROM rename_outer_binding_blocks").fetchall(), before)
+
+    def test_gate_persists_an_unproved_attribute_outcome_and_is_idempotent(self) -> None:
+        source = "#[inject] fn label() {\n    map(|g| g + 1)\n}\n"
+        ticket, ledger, finding, issue, path = self.outer_binding_ticket(source)
+        expected = (1, f"review: {finding.finding_id}: unresolved attribute macro 'inject' at line 1 in {path}\n")
+        self.assertEqual(self.reference_gate(ticket), expected)
+        current, = ledger.proposal_findings(issue)
+        self.assertIsInstance(current.rename_disposition, style_ledger.OuterBindingUnproved)
+        self.assertEqual(current.state, style_ledger.Filed(issue))
+        before = ledger.database.read_bytes()
+        self.assertEqual(self.reference_gate(ticket), expected)
+        self.assertEqual(ledger.database.read_bytes(), before)
+        self.assertEqual(self.ledger().named_held((finding.finding_id,))[0].rename_disposition, current.rename_disposition)
+
+    def outer_binding_ticket(self, source: str) -> tuple[str, style_ledger.Ledger, style_ledger.HeldFinding, Path, str]:
+        path = self.sources[0]
+        self.write(path, source)
+        self.commit_to_every_checkout()
+        rule = self.rule("prefer-type-named-fields-and-bindings", "tier: C\nfamily: names\ninput_scope: file\n")
+        issue = self.approved_decision(rule, (), "rename")
+        ledger = self.ledger()
+        blob = next(item.blob for item in rules.load_rules(self.repo) if item.rule_id == rule)
+        ticket = ledger.next_ticket_id()
+        judging = ledger.next_ticket_id()
+        ledger.ticket_add(judging, ticket_owner_id("judging"), "read", "names", ".", [path], [rule])
+        ledger.ticket_assign(judging, "main")
+        _ = ledger.ticket_base(judging)
+        finding = ledger.hold(rule, path, 2, source.splitlines()[1], "rename", "g", "checkout_info", blob, judging)
+        ledger.file_held(finding.finding_id, issue)
+        ledger.ticket_drop(judging)
+        ledger.ticket_add(ticket, ticket_owner_id("names"), "proposal", "names", "crates/alpha", [path], [rule],
+                          proposal=str(issue), finding_ids=(finding.finding_id,))
+        ledger.ticket_assign(ticket, "main")
+        _ = ledger.ticket_base(ticket)
+        return ticket, ledger, finding, issue, path
+
+    def approved_documentation_ticket(
+        self, source: str = "//! The old module name.\n\n//! Other documentation.\nfn value() {}\n", line: int = 1,
+    ) -> tuple[str, Path]:
+        """A structure ticket reading an approved, filed documentation finding at its source line."""
+        path = self.sources[0]
+        self.write(path, source)
+        self.commit_to_every_checkout()
+        rule = self.rule("documented-module", "tier: D\nfamily: modules\ninput_scope: file\n")
+        issue = self.approved_decision(rule, (), "restructure")
+        ledger = self.ledger()
+        ticket = "3001"
+        ledger.ticket_add(ticket, ticket_owner_id("modules"), "structure", "modules", "crates/alpha", [path], [rule],
+                          cells=((rule, path),))
+        ledger.ticket_assign(ticket, "main")
+        _ = ledger.ticket_base(ticket)
+        blob = next(item.blob for item in rules.load_rules(self.repo) if item.rule_id == rule)
+        finding = ledger.hold(rule, path, line, "The documentation names a removed module", "restructure",
+                              "The old module name", "The current module name", blob, ticket)
+        ledger.file_held(finding.finding_id, issue)
+        ledger.record(rule=rule, path=path, commit=self.tip, verdict="held", detail="", ticket=ticket, worker="test",
+                      rule_blob=blob, input_scope=style_ledger.DeclaredInputScope.RULE)
+        return ticket, issue
+
+    def test_approved_finding_doc_comment_edit_passes_and_repeated_gate_agrees(self) -> None:
+        ticket, issue = self.approved_documentation_ticket()
+        path = self.sources[0]
+        _ = (self.repo / path).write_text((self.repo / path).read_text().replace("old module", "current module"))
+        approval = issue.read_text()
+        for actor in ("user", "rule global:rust/documented-module.md"):
+            with self.subTest(approved_by=actor):
+                _ = issue.write_text(approval.replace("plan: approved", f'plan: approved\napproved_by: "{actor}"'))
+                first = self.reference_gate(ticket)
+                self.assertEqual(first, (0, "mechanical\n"))
+                self.assertEqual(self.reference_gate(ticket), first)
+
+    def test_approved_doc_site_does_not_exempt_another_comment_in_the_same_file(self) -> None:
+        ticket, _ = self.approved_documentation_ticket()
+        target = self.repo / self.sources[0]
+        _ = target.write_text(target.read_text().replace("old module", "current module"))
+        self.assertEqual(self.reference_gate(ticket), (0, "mechanical\n"))
+        _ = target.write_text(target.read_text().replace("Other documentation", "Changed unrelated documentation"))
+        code, output = self.reference_gate(ticket)
+        self.assertEqual(code, 1, output)
+        self.assertIn("check 6: serialized, reflected, configured or documented name flagged", output)
+
+    def test_doc_site_loses_its_exemption_when_approval_is_removed(self) -> None:
+        ticket, issue = self.approved_documentation_ticket()
+        target = self.repo / self.sources[0]
+        _ = target.write_text(target.read_text().replace("old module", "current module"))
+        self.assertEqual(self.reference_gate(ticket), (0, "mechanical\n"))
+        _ = issue.write_text(re.sub(r"unit: [^\n]*\n", "", issue.read_text()))
+        code, output = self.reference_gate(ticket)
+        self.assertEqual(code, 1, output)
+        self.assertIn("check 6: serialized, reflected, configured or documented name flagged", output)
+
+    def test_approved_doc_site_does_not_exempt_a_serialized_name_change(self) -> None:
+        ticket, _ = self.approved_documentation_ticket(
+            '//! The old module name.\n\n#[serde(rename = "old")]\nstruct Value;\n')
+        target = self.repo / self.sources[0]
+        _ = target.write_text(target.read_text().replace("old module", "current module"))
+        self.assertEqual(self.reference_gate(ticket), (0, "mechanical\n"))
+        _ = target.write_text(target.read_text().replace('rename = "old"', 'rename = "new"'))
+        code, output = self.reference_gate(ticket)
+        self.assertEqual(code, 1, output)
+        self.assertIn("check 6: serialized, reflected, configured or documented name flagged", output)
+
+    def test_approved_doc_replacement_does_not_exempt_new_documentation_in_the_same_hunk(self) -> None:
+        ticket, _ = self.approved_documentation_ticket("//! The old module name.\nfn value() {}\n")
+        target = self.repo / self.sources[0]
+        _ = target.write_text("//! The current module name.\n/// New documentation for the function.\nfn value() {}\n")
+        code, output = self.reference_gate(ticket)
+        self.assertEqual(code, 1, output)
+        self.assertIn("check 6: serialized, reflected, configured or documented name flagged", output)
+
+    def test_approved_doc_replacement_allows_an_adjacent_ordinary_comment_edit(self) -> None:
+        ticket, _ = self.approved_documentation_ticket(
+            "//! The old module name.\n// Old ordinary comment.\nfn value() {}\n")
+        target = self.repo / self.sources[0]
+        _ = target.write_text("//! The current module name.\n// Updated ordinary comment.\nfn value() {}\n")
+        self.assertEqual(self.reference_gate(ticket), (0, "mechanical\n"))
+
+    def test_approval_does_not_move_from_module_comment_to_function_documentation(self) -> None:
+        ticket, _ = self.approved_documentation_ticket(
+            "//! The old module name.\n// Old ordinary comment.\nfn value() {}\n")
+        target = self.repo / self.sources[0]
+        _ = target.write_text("// Updated ordinary comment.\n/// New function contract.\nfn value() {}\n")
+        code, output = self.reference_gate(ticket)
+        self.assertEqual(code, 1, output)
+        self.assertIn("check 6: serialized, reflected, configured or documented name flagged", output)
+
+    def test_approved_doc_edit_uses_its_position_among_duplicate_comments(self) -> None:
+        ticket, _ = self.approved_documentation_ticket(
+            "/// Same description.\nfn value() {}\n\n/// Same description.\nfn other() {}\n")
+        target = self.repo / self.sources[0]
+        _ = target.write_text(target.read_text().replace("/// Same description.", "/// Updated description.", 1))
+        self.assertEqual(self.reference_gate(ticket), (0, "mechanical\n"))
+
+    def test_approved_doc_edit_allows_an_ordinary_line_added_above_its_site(self) -> None:
+        ticket, _ = self.approved_documentation_ticket(
+            "// Old ordinary.\n//! Old module.\nfn value() {}\n", line=2)
+        target = self.repo / self.sources[0]
+        _ = target.write_text("// New ordinary.\n// Extra ordinary.\n//! New module.\nfn value() {}\n")
+        self.assertEqual(self.reference_gate(ticket), (0, "mechanical\n"))
+
+    def test_approved_doc_edit_allows_an_ordinary_line_removed_above_its_site(self) -> None:
+        ticket, _ = self.approved_documentation_ticket(
+            "// Old ordinary.\n//! Old module.\nfn value() {}\n", line=2)
+        target = self.repo / self.sources[0]
+        _ = target.write_text("//! New module.\nfn value() {}\n")
+        self.assertEqual(self.reference_gate(ticket), (0, "mechanical\n"))
+
+    def test_approved_block_doc_edit_ignores_ordinary_lines_but_not_an_extra_outer_doc(self) -> None:
+        ticket, _ = self.approved_documentation_ticket(
+            "// Old ordinary.\n/** Old module. */\nfn value() {}\n", line=2)
+        target = self.repo / self.sources[0]
+        replacement = "// New ordinary.\n// Extra ordinary.\n/** New module. */\n"
+        _ = target.write_text(replacement + "fn value() {}\n")
+        self.assertEqual(self.reference_gate(ticket), (0, "mechanical\n"))
+        _ = target.write_text(replacement + "/// New function contract.\nfn value() {}\n")
+        code, output = self.reference_gate(ticket)
+        self.assertEqual(code, 1, output)
+        self.assertIn("check 6: serialized, reflected, configured or documented name flagged", output)
+
+    # Keep one gate case in a child interpreter with the shared queue fake.
+    @process_boundary
     def test_structure_file_cells_gate_and_checkpoint_require_the_last_file_verdict(self) -> None:
         rule = self.rule("structure", "tier: D\nfamily: modules\n")
         second = self.rule("structure-other", "tier: D\nfamily: modules\n")
         self.sync()
         ledger = self.ledger()
         paths = self.sources[:2]
-        ledger.ticket_add("modules-unit-1", "modules-unit", "structure", "modules", "crates/alpha",
+        ledger.ticket_add("3001", ticket_owner_id("modules"), "structure", "modules", "crates/alpha",
                           list(paths), [rule, second], cells=tuple((name, path) for name in (rule, second) for path in paths))
-        ledger.ticket_assign("modules-unit-1", "demo-style-names")
-        _ = ledger.ticket_base("modules-unit-1")
+        ledger.ticket_assign("3001", "demo-style-names")
+        _ = ledger.ticket_base("3001")
         for path in paths:
-            self.record(second, path, self.tip, "modules-unit-1")
-        self.record(rule, paths[0], self.tip, "modules-unit-1")
-        result = subprocess.run([sys.executable, str(Path(style_plan.__file__)), "gate", "--repo", str(self.unit),
-                                 "--ticket", "modules-unit-1"], capture_output=True, text=True, check=False)
+            self.record(second, path, self.tip, "3001")
+        self.record(rule, paths[0], self.tip, "3001")
+        result = subprocess.run([str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(style_plan.__file__)), "gate", "--repo", str(self.unit),
+                                 "--ticket", "3001"], capture_output=True, text=True, check=False)
         self.assertEqual((result.returncode, result.stdout), (1, f"unjudged: {rule} {paths[1]}\n"))
         with self.assertRaisesRegex(style_ledger.LedgerError, f"unjudged cells: {rule} {paths[1]}"):
-            ledger.ticket_checkpoint("modules-unit-1", self.tip)
-        self.record(rule, paths[1], self.tip, "modules-unit-1")
-        result = subprocess.run([sys.executable, str(Path(style_plan.__file__)), "gate", "--repo", str(self.unit),
-                                 "--ticket", "modules-unit-1"], capture_output=True, text=True, check=False)
+            ledger.ticket_checkpoint("3001", self.tip)
+        self.record(rule, paths[1], self.tip, "3001")
+        result = subprocess.run([str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(style_plan.__file__)), "gate", "--repo", str(self.unit),
+                                 "--ticket", "3001"], capture_output=True, text=True, check=False)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "mechanical\n", ""))
-        ledger.ticket_checkpoint("modules-unit-1", self.tip)
-        self.assertEqual(ledger.ticket_open("modules-unit")[0]["state"], "checkpointed")
+        ledger.ticket_checkpoint("3001", self.tip)
+        self.assertEqual(ledger.ticket_open(ticket_owner_id("modules"))[0]["state"], "checkpointed")
 
     def test_gate_reports_a_locked_ledger_as_an_error_and_a_rerun_gives_the_review(self) -> None:
         database = self.ledger().database
         _ = self.enterContext(mock.patch.object(style_ledger, "BUSY_TIMEOUT_SECONDS", 0.05))
         with closing(sqlite3.connect(database)) as holder:
             _ = holder.execute("BEGIN EXCLUSIVE")
-            self.assertEqual(self.reference_gate("names-unit-9"), (2, "error: database is locked\n"))
+            self.assertEqual(self.reference_gate("9"), (2, "error: database is locked\n"))
             holder.rollback()
-        self.assertEqual(self.reference_gate("names-unit-9"), (1, "review: unknown ticket names-unit-9\n"))
+        self.assertEqual(self.reference_gate("9"), (1, "review: unknown ticket 9\n"))
 
     def test_gate_passes_a_footprint_error_through_as_exit_two(self) -> None:
         rule = self.rule("structure", "tier: D\nfamily: modules\n")
         ledger = self.ledger()
         ledger.set_tip(self.tip)
         path = self.sources[0]
-        ledger.ticket_add("modules-unit-1", "modules-unit", "structure", "modules", "crates/alpha",
+        ledger.ticket_add("3001", ticket_owner_id("modules"), "structure", "modules", "crates/alpha",
                           [path], [rule], cells=((rule, path),))
-        ledger.ticket_assign("modules-unit-1", "demo-style-names")
-        _ = ledger.ticket_base("modules-unit-1")
-        self.record(rule, path, self.tip, "modules-unit-1")
+        ledger.ticket_assign("3001", "demo-style-names")
+        _ = ledger.ticket_base("3001")
+        self.record(rule, path, self.tip, "3001")
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
-            _ = connection.execute("UPDATE tickets SET base=? WHERE id=?", ("0" * 40, "modules-unit-1"))
-        result = subprocess.run([sys.executable, str(Path(style_plan.__file__)), "gate", "--repo", str(self.unit),
-                                 "--ticket", "modules-unit-1"], capture_output=True, text=True, check=False)
+            _ = connection.execute("UPDATE tickets SET base=? WHERE id=?", ("0" * 40, "3001"))
+        result = subprocess.run([str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(style_plan.__file__)), "gate", "--repo", str(self.unit),
+                                 "--ticket", "3001"], capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertTrue(result.stdout.startswith("error: "), result.stdout)
 
@@ -89,15 +587,15 @@ class StylePlanTests(StylePlanFixture):
         ledger = self.ledger()
         ledger.set_tip(self.tip)
         path = self.sources[0]
-        ledger.ticket_add("modules-unit-1", "modules-unit", "structure", "modules", "crates/alpha",
+        ledger.ticket_add("3001", ticket_owner_id("modules"), "structure", "modules", "crates/alpha",
                           [path], [rule], cells=((rule, path),))
-        ledger.ticket_assign("modules-unit-1", "demo-style-names")
-        _ = ledger.ticket_base("modules-unit-1")
-        self.record(rule, path, self.tip, "modules-unit-1")
+        ledger.ticket_assign("3001", "demo-style-names")
+        _ = ledger.ticket_base("3001")
+        self.record(rule, path, self.tip, "3001")
         _ = (self.unit / path).write_text("pub fn value()  {}\n")
         self.unformatted(path)
-        result = subprocess.run([sys.executable, str(Path(style_plan.__file__)), "gate", "--repo", str(self.unit),
-                                 "--ticket", "modules-unit-1"], capture_output=True, text=True, check=False)
+        result = subprocess.run([str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(style_plan.__file__)), "gate", "--repo", str(self.unit),
+                                 "--ticket", "3001"], capture_output=True, text=True, check=False)
         self.assertEqual((result.returncode, result.stdout, result.stderr),
                          (1, f"mechanical\nreview: not formatted (rustfmt +nightly): {path}\n", ""))
 
@@ -189,19 +687,19 @@ class StylePlanTests(StylePlanFixture):
         self.assertIn("crates/alpha/Cargo.toml", selected.files)
         self.assertEqual(set(selected.cells), {(structure, path) for path in self.sources[:2]} | {(manifest, "crates/alpha")})
         ledger = self.ledger()
-        ledger.ticket_add("modules-unit-1", "modules-unit", "structure", "modules", selected.crate,
+        ledger.ticket_add("3001", ticket_owner_id("modules"), "structure", "modules", selected.crate,
                           list(selected.files), list(selected.rules), cells=selected.cells)
-        ledger.ticket_assign("modules-unit-1", "demo-style-names")
-        _ = ledger.ticket_base("modules-unit-1")
+        ledger.ticket_assign("3001", "demo-style-names")
+        _ = ledger.ticket_base("3001")
         for path in self.sources[:2]:
-            self.record(structure, path, self.tip, "modules-unit-1")
+            self.record(structure, path, self.tip, "3001")
         output = io.StringIO()
         with redirect_stdout(output):
-            self.assertEqual(style_plan.gate(self.unit, "modules-unit-1"), 1)
+            self.assertEqual(style_plan.gate(self.unit, "3001"), 1)
         self.assertEqual(output.getvalue(), f"unjudged: {manifest} crates/alpha\n")
-        self.record(manifest, "crates/alpha", self.tip, "modules-unit-1")
-        self.assertEqual(style_plan.gate(self.unit, "modules-unit-1"), 0)
-        phase = style_plan.phase_text(ledger.ticket_open("modules-unit")[0], ledger.pinned_rule_texts("modules-unit-1"),
+        self.record(manifest, "crates/alpha", self.tip, "3001")
+        self.assertEqual(style_plan.gate(self.unit, "3001"), 0)
+        phase = style_plan.phase_text(ledger.ticket_open(ticket_owner_id("modules"))[0], ledger.pinned_rule_texts("3001"),
                                       self.plan, "context")
         self.assertIn(f"Record `{manifest}` once with `--path crates/alpha` after reading the manifests.", phase)
         self.assertIn("Owned pending verdict cells (record only these rule/path pairs):", phase)
@@ -221,8 +719,9 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual([(ticket.files, ticket.rules, ticket.cells) for ticket in batches], [
             (("crates/alpha/Cargo.toml",), (manifest,), ((manifest, "crates/alpha"),)),
         ])
-        self.assertFalse(any(ticket.crate == "crates/alpha" for ticket in
-                             self.candidates("modules", ("crates/alpha/Cargo.toml",))))
+        held_batches = [ticket for ticket in self.candidates("modules", ("crates/alpha/Cargo.toml",))
+                        if ticket.crate == "crates/alpha"]
+        self.assertEqual(held_batches, [])
         self.record(manifest, "crates/alpha", self.tip)
         self.write(self.sources[0], "pub fn changed() {}\n")
         self.tip = self.commit()
@@ -448,13 +947,15 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(result, 1, output)
         self.assertIn(self.sources[1], output)
 
-    def test_a_bare_rename_beside_a_qualified_pair_leaves_the_pair_approved_and_approves_nothing_itself(self) -> None:
+    def test_an_unproved_bare_rename_beside_a_qualified_pair_refuses_the_gate(self) -> None:
         before = "fn read() { Outcome::OldName; helper(); }\n"
         self.write(self.sources[1], before)
         _ = self.commit()
         ticket = self.approved_reference_ticket((("Outcome::OldName", "Outcome::NewName"), ("helper", "assistant")))
         self.write(self.sources[1], before.replace("OldName", "NewName"))
-        self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+        result, output = self.reference_gate(ticket)
+        self.assertEqual(result, 1, output)
+        self.assertIn(f"helper -> assistant has no applied proof in {self.sources[0]}", output)
         for after in (before.replace("helper", "assistant"), before.replace("OldName", "NewName").replace("read", "load")):
             with self.subTest(after=after):
                 self.write(self.sources[1], after)
@@ -469,7 +970,7 @@ class StylePlanTests(StylePlanFixture):
         self.write(self.sources[1], "fn read() { Outcome::NewName; }\n")
         result, output = self.reference_gate(ticket)
         self.assertEqual(result, 1, output)
-        self.assertIn(self.sources[1], output)
+        self.assertIn("cannot parse all file renames", output)
 
     def test_type_approval_still_allows_any_change_in_the_finding_file(self) -> None:
         ticket = self.approved_reference_ticket(kinds=("type",))
@@ -503,9 +1004,9 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual([argument for argument in arguments if argument.startswith("--")], ["--repo", "--ticket"])
         self.assertEqual(arguments[arguments.index("--repo") + 1], ".")
         self.assertNotIn("--head", arguments)
-        self.assertEqual(arguments[arguments.index("--ticket") + 1], "names-unit-1")
+        self.assertEqual(arguments[arguments.index("--ticket") + 1], "1")
         base = self.tip
-        self.assertEqual(self.ledger().ticket_open("names-unit")[0]["base"], base)
+        self.assertEqual(self.ledger().ticket_open(ticket_owner_id("names"))[0]["base"], base)
         self.assertEqual(self.git("for-each-ref", "refs/style-tickets"), "")
         expected = self.plan.read_bytes()
         _ = (self.unit / self.sources[0]).write_text("pub fn changed() {}\n")
@@ -513,7 +1014,7 @@ class StylePlanTests(StylePlanFixture):
         _ = self.git("commit", "-qm", "Ticket change", cwd=self.unit)
         _ = self.plan.write_text(self.plan_header())
         self.assertEqual(self.run_next()[0], 0)
-        self.assertEqual(self.ledger().ticket_open("names-unit")[0]["base"], base)
+        self.assertEqual(self.ledger().ticket_open(ticket_owner_id("names"))[0]["base"], base)
         self.assertEqual(self.git("for-each-ref", "refs/style-tickets"), "")
         self.assertNotEqual(self.git("rev-parse", "HEAD", cwd=self.unit), self.tip)
         self.assertIn(gate, self.plan.read_text())
@@ -532,8 +1033,8 @@ class StylePlanTests(StylePlanFixture):
             finding = ledger.hold(rule, self.sources[0], 1, "value", "type", "u32", "u64", blob, "outside")
             ledger.file_held(finding.finding_id, issue)
         _ = issue.write_text('---\nstatus: open\nstage: backlog\ntags: [issue, proposal, style]\n'
-                             + f'unit: names-unit\nplan: "{self.plan} Phase 1"\nstyle_rule: {rule}\nstyle_crate: crates/alpha\nstyle_rule_blob: {blob}\n---\n')
-        _ = self.doc.write_text(self.doc.read_text().replace("## Units", f"- **Proposals:** {folder}\n\n## Units"))
+                             + f'unit: {unit_staff_id("names")}\nplan: "{self.plan} Phase 1"\nstyle_rule: {rule}\nstyle_crate: crates/alpha\nstyle_rule_blob: {blob}\n---\n')
+        self.proposals_field(folder)
         with (mock.patch.object(berth_board, "read_board", return_value=self.board(self.sources[0])),
               mock.patch.object(style_proposals, "proposal_command") as start,
               mock.patch.object(style_ledger.Ledger, "cells", autospec=True, side_effect=style_ledger.Ledger.cells) as coverage):
@@ -550,7 +1051,7 @@ class StylePlanTests(StylePlanFixture):
         with mock.patch.object(style_proposals, "proposal_command", side_effect=start_issue):
             result = self.run_next()
         self.assertEqual(result[0], 0, result)
-        ticket = self.ledger().ticket_open("names-unit")[0]
+        ticket = self.ledger().ticket_open(ticket_owner_id("names"))[0]
         self.assertEqual((ticket["kind"], ticket["proposal"], ticket["files"]), ("proposal", str(issue), [self.sources[0]]))
         self.assertEqual(frontmatter(issue)["stage"], ["active"])
 
@@ -559,26 +1060,27 @@ class StylePlanTests(StylePlanFixture):
         last = self.rule("structure-last", "tier: D\nfamily: modules\n")
         self.sync()
         with style_ledger.open_ledger(self.repo) as ledger:
-            ledger.ticket_add("modules-unit-1", "modules-unit", "structure", "modules", "crates/alpha", [], [last, first])
-            ledger.ticket_assign("modules-unit-1", "style/main")
-            _ = ledger.ticket_base("modules-unit-1")
-        self.record(first, "crates/alpha", self.tip, "modules-unit-1")
+            ledger.ticket_add("3001", ticket_owner_id("modules"), "structure", "modules", "crates/alpha", [], [last, first])
+            ledger.ticket_assign("3001", "style/main")
+            _ = ledger.ticket_base("3001")
+        self.record(first, "crates/alpha", self.tip, "3001")
         output = io.StringIO()
+        footprint = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
         with (style_ledger.open_ledger(self.repo) as ledger,
               mock.patch.object(style_ledger, "open_ledger", return_value=ledger),
-              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as footprint,
+              mock.patch.object(style_plan, "subprocess", SimpleNamespace(run=footprint)),
               redirect_stdout(output)):
-            self.assertEqual(style_plan.gate(self.repo, "modules-unit-1"), 1)
+            self.assertEqual(style_plan.gate(self.repo, "3001"), 1)
             footprint.assert_not_called()
         self.assertEqual(output.getvalue(), f"unjudged: {last} crates/alpha\n")
 
-        self.record(last, "crates/alpha", self.tip, "modules-unit-1")
+        self.record(last, "crates/alpha", self.tip, "3001")
         with (style_ledger.open_ledger(self.repo) as ledger,
               mock.patch.object(style_ledger, "open_ledger", return_value=ledger),
               mock.patch.object(style_plan, "synced_style_branch", return_value=""),
               mock.patch.object(style_plan, "format_check", return_value=0),
-              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as footprint):
-            self.assertEqual(style_plan.gate(self.repo, "modules-unit-1"), 0)
+              mock.patch.object(style_plan, "subprocess", SimpleNamespace(run=footprint))):
+            self.assertEqual(style_plan.gate(self.repo, "3001"), 0)
             footprint.assert_called_once()
         arguments = cast(list[str], footprint.call_args.args[0])
         self.assertIn("style_footprint.py", arguments[1])
@@ -588,60 +1090,62 @@ class StylePlanTests(StylePlanFixture):
         first, last = self.rule("read-first"), self.rule("read-last")
         self.sync()
         ledger = self.ledger()
-        ledger.ticket_add("names-unit-1", "names-unit", "read", "names", "crates/alpha",
+        ledger.ticket_add("1", ticket_owner_id("names"), "read", "names", "crates/alpha",
                           list(self.sources[:2]), [first, last])
-        ledger.ticket_assign("names-unit-1", "style/main")
-        _ = ledger.ticket_base("names-unit-1")
+        ledger.ticket_assign("1", "style/main")
+        _ = ledger.ticket_base("1")
         before = {(cell.rule, cell.path): cell.state for cell in ledger.cells() if cell.path == self.sources[0]}
         for rule in (first, last):
             for path in self.sources[:2]:
-                self.record(rule, path, self.tip, "names-unit-1")
-        _ = ledger.ticket_yield("names-unit-1", self.sources[0])
+                self.record(rule, path, self.tip, "1")
+        _ = ledger.ticket_yield("1", self.sources[0])
         self.assertEqual({(cell.rule, cell.path): cell.state for cell in ledger.cells() if cell.path == self.sources[0]}, before)
+        footprint = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
         with (mock.patch.object(style_ledger, "open_ledger", return_value=ledger),
               mock.patch.object(style_plan, "synced_style_branch", return_value=""),
               mock.patch.object(style_plan, "format_check", return_value=0),
-              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as footprint):
-            self.assertEqual(style_plan.gate(self.repo, "names-unit-1"), 0)
+              mock.patch.object(style_plan, "subprocess", SimpleNamespace(run=footprint))):
+            self.assertEqual(style_plan.gate(self.repo, "1"), 0)
             footprint.assert_called_once()
         with style_ledger.open_ledger(self.repo) as reopened:
-            reopened.ticket_checkpoint("names-unit-1", self.tip)
-            self.assertEqual(reopened.ticket_open("names-unit")[0]["state"], "checkpointed")
+            reopened.ticket_checkpoint("1", self.tip)
+            self.assertEqual(reopened.ticket_open(ticket_owner_id("names"))[0]["state"], "checkpointed")
 
     def test_coverage_gate_uses_the_base_exposed_by_ticket_origin(self) -> None:
         _ = self.rule("read")
         self.sync()
         self.assertEqual(self.run_next()[0], 0)
-        ticket = self.ledger().ticket_open("names-unit")[0]
+        ticket = self.ledger().ticket_open(ticket_owner_id("names"))[0]
         for rule in ticket["rules"]:
             for path in ticket["files"]:
                 self.record(rule, path, self.tip, ticket["id"])
         origin = style_ledger.SelectedByCoverage("base-from-origin")
+        footprint = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
         with (style_ledger.open_ledger(self.repo) as ledger,
               mock.patch.object(style_ledger, "open_ledger", return_value=ledger),
               mock.patch.object(style_ledger.Ledger, "ticket_origin", return_value=origin),
               mock.patch.object(style_plan, "synced_style_branch", return_value=""),
               mock.patch.object(style_plan, "format_check", return_value=0),
-              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run):
-            self.assertEqual(style_plan.gate(self.repo, "names-unit-1"), 0)
-        arguments = cast(list[str], run.call_args.args[0])
+              mock.patch.object(style_plan, "subprocess", SimpleNamespace(run=footprint))):
+            self.assertEqual(style_plan.gate(self.repo, "1"), 0)
+        arguments = cast(list[str], footprint.call_args.args[0])
         self.assertEqual(arguments[arguments.index("--base") + 1], "base-from-origin")
 
     def test_coverage_gate_excludes_direct_branch_point_work_taken_in_from_the_style_branch(self) -> None:
         ticket = self.take_style_work_into_judged_ticket()
         result = subprocess.run(
-            [sys.executable, str(Path(style_plan.__file__)), "gate", "--repo", str(self.unit), "--ticket", ticket["id"]],
+            [str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(style_plan.__file__)), "gate", "--repo", str(self.unit), "--ticket", ticket["id"]],
             capture_output=True, text=True, check=False,
         )
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "mechanical\n", ""))
-        self.assertEqual(self.ledger().ticket_open("names-unit")[0]["base"], ticket["base"])
+        self.assertEqual(self.ledger().ticket_open(ticket_owner_id("names"))[0]["base"], ticket["base"])
         self.assertEqual(ticket["base"], self.tip)
 
     def test_coverage_gate_still_reviews_ticket_edits_after_taking_in_style_branch_work(self) -> None:
         ticket = self.take_style_work_into_judged_ticket()
         _ = (self.unit / ticket["files"][0]).write_text("pub fn value() { let count = 7; }\n")
         result = subprocess.run(
-            [sys.executable, str(Path(style_plan.__file__)), "gate", "--repo", str(self.unit), "--ticket", ticket["id"]],
+            [str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(style_plan.__file__)), "gate", "--repo", str(self.unit), "--ticket", ticket["id"]],
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(result.returncode, 1, result)

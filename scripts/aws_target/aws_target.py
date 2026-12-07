@@ -1,0 +1,897 @@
+#!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
+"""Refresh regional prices and account charges."""
+from __future__ import annotations
+
+import time
+
+SERVE_IMPORT_STARTED_AT_NS = time.time_ns()
+
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
+
+import argparse
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+import fcntl
+from functools import partial
+import json
+from pathlib import Path
+import re
+import os
+import subprocess
+import sys
+from time import monotonic
+from typing import cast, final
+from uuid import uuid4
+
+from scripts.alerts import switch
+from scripts.aws_target import key_refusal, ledger, machines, measurement, price_days, quota_requests, run_cost
+from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, aws_error_code
+from scripts.aws_target.aws_cli import AwsCli as AwsCli, AwsExecutor as AwsExecutor, AwsUnavailable as AwsUnavailable, execute_command as execute_command
+from scripts.aws_target.config import AwsOff, AwsOn, aws_switch, default_gate_types, read_settings
+from scripts.aws_target.controller_lock import control_lock as control_lock
+from scripts.build_targets.target_config import ssh_target_state_directory
+from scripts.for_you.action import ActionStore, ActionStoreError, PRICE_READ_REQUESTER, action_id
+from scripts.lib import conf
+from scripts.message import send_budget, send_result
+from scripts.message.session_send import send_argv
+from scripts.notify import push_texts
+from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.code_version import changed_since, loaded_source_paths, source_version
+
+
+SNAPSHOT_ERROR_PATTERNS = (
+    r'^An error occurred \(',
+    r'^aws:\s*(?i:error|\[error\]):',
+    r'^Invalid choice\b',
+    r'^Parameter validation failed\b',
+    r'^Unable to locate credentials\b',
+    r'^Could not connect to the endpoint\b',
+    r'^[A-Z][A-Za-z]*:\s',
+)
+SNAPSHOT_DUMP_LINE = re.compile(
+    r'(?i)^(?:(?:request|response|headers?)\b|'
+    + r'(?:[a-z0-9]+(?:-[a-z0-9]+)+|authorization|host|date|connection|cookie)\s*:|[{\[<])')
+# The Billed hours gap and Snapshot failed rows on the Alerts page (scripts/alerts/registry.py).
+HOURS_GAP_ALERT = 24
+SNAPSHOT_FAILED_ALERT = 27
+HOURS_GAP_RECIPIENT = 'staff:a898cb38-dbac-4751-b72b-d0b14ab9c38d'
+PRICE_READ_ACTION_KEY = 'aws-price-read'
+
+
+def largest_gate_vcpus(instance_types: tuple[str, ...]) -> int:
+    """Return the largest known count, or zero when all types have unknown counts."""
+    return max((run_cost.gate_vcpus(name) for name in instance_types), default=0)
+
+
+def spot_quota(api: AwsCli, code: str = quota_requests.STANDARD_SPOT_QUOTA) -> Decimal:
+    """Read the applied regional Spot quota in vCPUs."""
+    reply = api.call('get-service-quota', '--service-code', 'ec2',
+                     '--quota-code', code, service='service-quotas')
+    value = conf.decimal(str(ledger.mapping(reply['Quota'])['Value']))
+    if not value.is_finite() or value < 0:
+        raise ValueError('The Spot quota is invalid')
+    return value
+
+
+def fetch_spot_prices(api: AwsCli, sizes: Sequence[str], now: int) -> tuple[ledger.RegionalSpotPrice, ...]:
+    """Read every page and select the latest price for each type and zone."""
+    reply = api.call('describe-spot-price-history', '--instance-types', *sizes,
+        '--product-descriptions', 'Linux/UNIX', '--start-time', datetime.fromtimestamp(now, UTC).isoformat())
+    return ledger.regional_spot_prices(api.region, reply, sizes, now)
+
+
+def read_snapshot(directory: Path) -> dict[str, object]:
+    """Read the local price and quota snapshot without creating files."""
+    try:
+        return ledger.mapping(cast(object, json.loads((directory / 'spot-prices.json').read_text())))
+    except FileNotFoundError:
+        return {'prices': [], 'regions': []}
+
+
+@dataclass(frozen=True)
+class SnapshotFailure:
+    region: str
+    at: int
+    read: str
+    error: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class SnapshotFailureStreak:
+    since: int
+    notice_claimed: bool
+    action_key: str
+    action_created: bool
+
+    def record(self) -> dict[str, object]:
+        output: dict[str, object] = {'since': self.since, 'notice_claimed': self.notice_claimed}
+        if self.action_key:
+            output.update(action_key=self.action_key, action_created=self.action_created)
+        return output
+
+
+@dataclass(frozen=True)
+class SnapshotHealthy:
+    """Every regional read succeeded."""
+
+
+def snapshot_failures(document: dict[str, object]) -> tuple[SnapshotFailure, ...]:
+    """Read the latest failed attempt for each region."""
+    return tuple(SnapshotFailure(ledger.text(row, 'region'), ledger.instant(row, 'at'),
+        ledger.text(row, 'read'), ledger.text(row, 'error'), str(row.get('reason', '')))
+        for row in ledger.rows(document, 'failures')) if 'failures' in document else ()
+
+
+def snapshot_failure_notice(key: str, push: push_texts.RenderedPush, timeout: float) -> bool:
+    """Send a keyed user notice through the existing message interface. A switched-off alert counts as sent."""
+    if not switch.allowed(SNAPSHOT_FAILED_ALERT):
+        return True
+    try:
+        result = subprocess.run(push_texts.user_send_argv(push, key=key),
+                                capture_output=True, text=True, check=False, timeout=timeout)
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def snapshot_permission_failure(failure: SnapshotFailure) -> bool:
+    """Select permission failures that the gate deployment can repair."""
+    return re.search(r'\b(?:AccessDenied(?:Exception)?|UnauthorizedOperation|not authorized)\b',
+                     failure.error + ' ' + failure.reason, re.IGNORECASE) is not None
+
+
+def snapshot_failure_push(failures: Sequence[SnapshotFailure]) -> push_texts.RenderedPush:
+    """Render the refused reads and include a console link when available."""
+    reads = [{'region': failure.region, 'read': failure.read} for failure in failures]
+    values = {'failures': json.dumps(reads)}
+    try:
+        # The verify offload tree imports this module without review_links.
+        from scripts.review_links import review_link
+
+        host = review_link.link_host()
+        port = conf.read('review_links').whole('server_port')
+        if host:
+            values['for_you_url'] = f'http://{host}:{port}/console/?page=for-you'
+    except (ImportError, OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return push_texts.render('aws.snapshot_failed', **values)
+
+
+def withdraw_price_read_action(actions: ActionStore, *, reason: str, keep_key: str = '') -> None:
+    """Withdraw the open price read action unless its key matches keep_key."""
+    for record in actions.list():
+        if (record.status == 'open' and record.requested_by == PRICE_READ_REQUESTER
+                and record.dedupe_key == PRICE_READ_ACTION_KEY and record.key != keep_key):
+            _ = actions.withdraw(record.key, requested_by=PRICE_READ_REQUESTER, reason=reason)
+            return
+
+
+def file_price_read_action(failures: Sequence[SnapshotFailure], *, key: str) -> None:
+    """File the action for a permission refusal with the saved key."""
+    key = f'action/{action_id(key)}'
+    actions = ActionStore()
+    withdraw_price_read_action(actions, reason='A new refused read replaced this action.', keep_key=key)
+    regions = ', '.join(failure.region for failure in failures)
+    record = actions.add(
+        title='Allow AWS price reads',
+        command='~/.claude/scripts/lib/py ~/.claude/scripts/aws_target/deploy.py up --approve-resources',
+        machine='natedev', cwd='/home/natepiano', requested_by=PRICE_READ_REQUESTER,
+        reason=f'AWS refused the price read in {regions}. '
+               + 'After 2 hours without the read, test runs on AWS can pick a region that costs more. '
+               + 'The command allows the read, costs nothing, and asks for your AWS admin passphrase.',
+        waits=f'Test runs on AWS in {regions}', concerns='aws', dedupe_key=PRICE_READ_ACTION_KEY, key=key,
+        completion='automatic',
+    )
+    if record.key != key:
+        raise ActionStoreError('Another open action appeared before the new action could be added.')
+
+
+def gpu_price_sizes(values: conf.ConfigRead) -> tuple[str, ...]:
+    """Read the GPU types for price reports."""
+    return machines.listed('gpu', values)
+
+
+def gate_sizes(values: conf.ConfigRead) -> tuple[str, ...]:
+    """Read the CPU and GPU types for price reports."""
+    return (*machines.listed('cpu', values), *gpu_price_sizes(values))
+
+
+def hours_check_scope(gate: conf.ConfigRead) -> run_cost.SpotHoursScope:
+    return run_cost.SpotHoursScope(gate_sizes(gate))
+
+
+def spot_placement_requests(values: conf.ConfigRead) -> tuple[ledger.SpotPlacementRequest, ...]:
+    """Use the same ordered batches for each hour of the collection."""
+    regions = tuple(dict.fromkeys(values.words('regions')))
+    batches = tuple(regions[start:start + 10] for start in range(0, len(regions), 10))
+    gate_types = tuple(dict.fromkeys(default_gate_types(values)))
+    gate_32_vcpu = tuple(size for size in gate_types if ledger.gate_vcpus(size) == 32)
+    pair, all_types = ledger.SpotPlacementTypeSet.GATE_32_VCPU, ledger.SpotPlacementTypeSet.ALL_GATE_TYPES
+    regional, zonal = ledger.SpotPlacementScope.REGION, ledger.SpotPlacementScope.ZONE
+    shapes = (
+        (regional, 8, pair, gate_32_vcpu),
+        (regional, 8, all_types, gate_types),
+        (zonal, 8, pair, gate_32_vcpu),
+        (zonal, 8, all_types, gate_types),
+        (regional, 20, all_types, gate_types),
+    )
+    return tuple(ledger.SpotPlacementRequest(scope, type_set, boxes, types, batch)
+                 for scope, boxes, type_set, types in shapes if types for batch in batches)
+
+
+def read_spot_placement(api: AwsCli, request: ledger.SpotPlacementRequest, now: int) -> ledger.SpotPlacementReading:
+    """Keep the scores that AWS returns and record any failed request once."""
+    zonal = request.scope is ledger.SpotPlacementScope.ZONE
+    try:
+        reply = api.call('get-spot-placement-scores', '--instance-types', *request.instance_types,
+                         '--target-capacity', str(request.boxes), '--target-capacity-unit-type', 'units',
+                         '--single-availability-zone' if zonal else '--no-single-availability-zone',
+                         '--region-names', *request.regions)
+        if reply.get('NextToken'):
+            raise ValueError('The Spot placement score reply is incomplete')
+        scores: dict[ledger.SpotPlacementLocation, ledger.SpotPlacementScore] = {}
+        for row in ledger.rows(reply, 'SpotPlacementScores'):
+            region = ledger.text(row, 'Region')
+            if region not in request.regions:
+                continue
+            place = (ledger.SpotPlacementZone(region, ledger.text(row, 'AvailabilityZoneId')) if zonal
+                     else ledger.SpotPlacementRegion(region))
+            scores[place] = ledger.SpotPlacementScore(place, ledger.instant(row, 'Score'))
+        return ledger.SpotPlacementSample(request, now, tuple(scores.values()))
+    except AwsUnavailable as error:
+        reason = aws_error_code(error, operation='GetSpotPlacementScores') or 'AWS request failed'
+        return ledger.SpotPlacementFailure(request, now, reason)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return ledger.SpotPlacementFailure(request, now, type(error).__name__)
+
+
+def collect_spot_placement(api: AwsCli, requests: Sequence[ledger.SpotPlacementRequest],
+                           history: Sequence[ledger.SpotPlacementReading], now: int) -> tuple[ledger.SpotPlacementReading, ...]:
+    """Refresh accepted shapes and add at most one shape after the initial shapes."""
+    first = now - ledger.SPOT_PLACEMENT_RETENTION_SECONDS
+    accepted = {row.request for row in history if isinstance(row, ledger.SpotPlacementSample) and first <= row.at <= now}
+    recent = {row.request for row in history if now - 24 * 3600 < row.at <= now}
+    shapes: dict[tuple[ledger.SpotPlacementScope, int, ledger.SpotPlacementTypeSet],
+                 list[ledger.SpotPlacementRequest]] = {}
+    for request in requests:
+        shapes.setdefault((request.scope, request.boxes, request.type_set), []).append(request)
+    scheduled: list[list[ledger.SpotPlacementRequest]] = []
+    pending: list[list[ledger.SpotPlacementRequest]] = []
+    initial_accepted = True
+    for (scope, boxes, _), batches in shapes.items():
+        if scope is ledger.SpotPlacementScope.REGION and boxes == 8:
+            scheduled.append(batches)
+            initial_accepted = initial_accepted and accepted.issuperset(batches)
+        elif accepted.issuperset(batches):
+            scheduled.append(batches)
+        else:
+            pending.append(batches)
+
+    readings: list[ledger.SpotPlacementReading] = []
+    can_start = True
+    for batches in (*scheduled, *(pending[:1] if initial_accepted else ())):
+        new = set(batches) - recent
+        if not can_start and (new or batches in pending):
+            continue
+        if new and len(recent) + len(new) > ledger.SPOT_PLACEMENT_AWS_24_HOUR_CONFIGURATION_LIMIT:
+            can_start = False
+            continue
+        recent.update(new)
+        results = tuple(read_spot_placement(api, request, now) for request in batches)
+        readings.extend(results)
+        can_start = can_start and all(isinstance(result, ledger.SpotPlacementSample) for result in results)
+    return tuple(readings)
+
+
+def scaler_snapshot_api(configuration: conf.ConfigRead, credential_file: Path, execute: AwsExecutor,
+                        *, single_attempt: bool = False) -> AwsCli:
+    environment = {key: value for key, value in os.environ.items() if key not in (
+        'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'AWS_SECURITY_TOKEN',
+        'AWS_CONFIG_FILE', 'AWS_PROFILE', 'AWS_DEFAULT_PROFILE')}
+    environment['AWS_SHARED_CREDENTIALS_FILE'] = str(credential_file)
+    environment['AWS_CONFIG_FILE'] = os.devnull
+    environment['AWS_EC2_METADATA_DISABLED'] = 'true'
+    if single_attempt:
+        environment['AWS_MAX_ATTEMPTS'] = '1'
+
+    def scaler_execute(arguments: Sequence[str], *, capture_output: bool, text: bool,
+                       timeout: float, check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        _ = env
+        return execute(arguments, capture_output=capture_output, text=text, timeout=timeout, check=check, env=environment)
+
+    return AwsCli(configuration.text('credentials_profile'), configuration.text('region'),
+                  configuration.number('aws_timeout_s'), scaler_execute)
+
+
+def placement_snapshot(settings_path: Path, directory: Path, *, execute: AwsExecutor = execute_command,
+                       clock: Callable[[], float] = time.time) -> None:
+    """Collect placement scores once per UTC hour, independent of prices."""
+    from scripts.aws_target import admin_secrets
+
+    try:
+        credential_file = admin_secrets.credentials_file()
+        if not credential_file.is_file():
+            return
+        requests = spot_placement_requests(conf.read_or_repository('cloud_gate'))
+        api = scaler_snapshot_api(conf.read(settings_path), credential_file, execute, single_attempt=True)
+        directory.mkdir(parents=True, exist_ok=True)
+        with (directory / 'spot-placement-scores.lock').open('a+') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            now = int(clock())
+            hour = str(now // 3600)
+            _ = lock.seek(0)
+            if lock.read().strip() == hour:
+                return
+            try:
+                history = ledger.read_spot_placement_scores(directory)
+            except (OSError, ValueError, KeyError) as error:
+                print(f'aws_target: Spot placement history unreadable: {type(error).__name__}', file=sys.stderr)
+                history = ()
+            # Claim the hour before AWS calls so a restart does not repeat them.
+            _ = lock.seek(0)
+            _ = lock.truncate()
+            _ = lock.write(hour)
+            lock.flush()
+            readings = collect_spot_placement(api, requests, history, now)
+            ledger.write_spot_placement_scores(directory, (*history, *readings), now)
+    except (OSError, ValueError, KeyError) as error:
+        print(f'aws_target: Spot placement scores unavailable: {type(error).__name__}', file=sys.stderr)
+
+
+def hours_gap_message(day: str, size: str, region: str, check: run_cost.HoursCheck, limit: Decimal) -> str:
+    gap = (f'The gap is {check.hours_gap_ratio:.0%}.' if check.hours_gap_ratio is not None
+           else 'The gap covers all billed hours.')
+    return '\n'.join((
+        'AWS Spot hours differ from the cost ledger.',
+        f'On {day} UTC, AWS billed {check.billed_hours or 0:.2f} h of {size} Spot in {region}.',
+        f'The cost ledger records {check.box_hours:.2f} h for that size, region, and day.',
+        f'{gap} The limit is {limit:.0%}.',
+        'File an investigation for this gap and add it to the list.',
+    ))
+
+
+def send_hours_gap(message: str, delivery_timeout: float) -> bool:
+    """Check whether send.py delivers the message, keeps it for bob's next batch, or accepts it for bob's queue.
+    A switched-off alert counts as sent."""
+    if not switch.allowed(HOURS_GAP_ALERT):
+        return True
+    command = send_argv('--to', HOURS_GAP_RECIPIENT, '--from', 'AWS hours check',
+                        '--timeout', f'{delivery_timeout:g}', '--text', message)
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=False,
+                                timeout=send_budget.seconds(delivery_timeout))
+    except (OSError, subprocess.SubprocessError):
+        return False
+    outcome = send_result.send_outcome(result.returncode, result.stdout)
+    return (isinstance(outcome, send_result.ConfirmedSendOutcome)
+            and outcome.header.outcome in ('sent', 'kept', 'skipped', 'queued'))
+
+
+def hours_gap_notices(settings_path: Path, directory: Path, *, clock: Callable[[], float] = time.time) -> int:
+    """Send bob one message per type, region, and UTC day above the gap limit."""
+    configuration = conf.read(settings_path)
+    limit = conf.decimal(configuration.text('billed_hours_gap_max_ratio'))
+    end = datetime.fromtimestamp(clock(), UTC)
+    days = configuration.whole('run_cost_days')
+    start = end - timedelta(days=days)
+    try:
+        scope = hours_check_scope(conf.read_or_repository('cloud_gate'))
+        settlement = run_cost.read_bill_settlement_policy(configuration)
+        checks = run_cost.day_hours_checks(ledger.CostLedger(directory), start, end, configuration.text('region'),
+                                           configuration.text('instance_type'), scope, limit, settlement=settlement)
+    except (ledger.LedgerUnavailable, OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
+        print(f'aws_target: hours check unavailable: {type(error).__name__}: {error}', file=sys.stderr)
+        return 1
+    path = directory / 'hours-gap-notices.json'
+    saved = ledger.mapping(cast(object, json.loads(path.read_text()))).get('claimed') if path.exists() else None
+    # A day before the window is never checked again, so its key is dropped.
+    claimed = {key for key in (cast(list[object], saved) if isinstance(saved, list) else [])
+               if isinstance(key, str) and key.rpartition(':')[2] >= start.date().isoformat()}
+    def save() -> None:
+        write_text_atomic(path, json.dumps({'claimed': sorted(claimed)}) + '\n')
+    status = 0
+    for (size, region, day), check in sorted(checks.items()):
+        key = f'aws-hours-gap:{size}:{region}:{day}'
+        if not check.hours_gap_over or key in claimed:
+            continue
+        message = hours_gap_message(day, size, region, check, limit)
+        if send_hours_gap(message, configuration.number('snapshot_notification_timeout_s')):
+            claimed.add(key)
+            save()
+        else:
+            print(f'aws_target: hours gap notice for {size} in {region} on {day} remains pending', file=sys.stderr)
+            status = 1
+    save()
+    return status
+
+
+def read_snapshot_quota_requests(regions: tuple[str, ...], timeout: float,
+                                 execute: AwsExecutor) -> tuple[quota_requests.RegionalQuotaRequests, ...]:
+    """Collect independent quota request readings with the plan identity."""
+    from scripts.aws_target import plan_identity, plan_run
+
+    if not regions:
+        return ()
+    deadline = monotonic() + timeout
+    missed_deadline = quota_requests.QuotaRequestsNotMeasured('The quota request history deadline expired.')
+    plan = plan_run.PlanRun(plan_identity.plan_credentials, execute, time.sleep)
+
+    def read(region: str, code: str) -> quota_requests.QuotaRequestReading:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return missed_deadline
+        api = plan.api(region, remaining)
+        try:
+            requests = quota_requests.read_quota_requests(api, code)
+            reading: quota_requests.QuotaRequestReading = max(requests, key=lambda request: request.order_time,
+                                                              default=quota_requests.NoQuotaRequest())
+        except Exception as error:
+            code_text = aws_error_code(error) if isinstance(error, AwsUnavailable) else ''
+            known_codes = {'AccessDenied', 'AccessDeniedException', 'NoSuchResourceException',
+                           'ServiceException', 'ThrottlingException', 'TooManyRequestsException'}
+            reading = quota_requests.QuotaRequestReadFailed(
+                code_text if code_text in known_codes else 'QuotaHistoryUnavailable')
+        return reading if monotonic() < deadline else missed_deadline
+
+    workers = ThreadPoolExecutor(max_workers=8)
+    try:
+        try:
+            _ = workers.submit(lambda: plan.credential).result(timeout=max(0, deadline - monotonic()))
+        except TimeoutError:
+            return tuple(quota_requests.RegionalQuotaRequests(region, missed_deadline, missed_deadline)
+                         for region in regions)
+        except plan_identity.PlanIdentityRefused as error:
+            not_measured = quota_requests.QuotaRequestsNotMeasured(str(error))
+            return tuple(quota_requests.RegionalQuotaRequests(region, not_measured, not_measured)
+                         for region in regions)
+        codes = (quota_requests.STANDARD_SPOT_QUOTA, quota_requests.GPU_SPOT_QUOTA)
+        pending = {(region, code): workers.submit(read, region, code) for region in regions for code in codes}
+        done, _ = wait(pending.values(), timeout=max(0, deadline - monotonic()))
+        readings = {key: future.result() if future in done else missed_deadline for key, future in pending.items()}
+        return tuple(quota_requests.RegionalQuotaRequests(
+            region, readings[region, codes[0]], readings[region, codes[1]]) for region in regions)
+    finally:
+        workers.shutdown(wait=False, cancel_futures=True)
+
+
+def snapshot(settings_path: Path, directory: Path, *, execute: AwsExecutor = execute_command,
+             clock: Callable[[], float] = time.time,
+             notify: Callable[[str, push_texts.RenderedPush, float], bool] = snapshot_failure_notice,
+             force: bool = False, allow_aws_unavailable: bool = False) -> int:
+    """Replace successful regional reads and preserve failed regional reads.
+
+    Use force to read early without moving the refresh interval.
+    Use allow_aws_unavailable to accept AWS read failures."""
+    # Import here because administrator deployment also uses the shared read functions.
+    from scripts.aws_target import admin_secrets
+
+    configuration = conf.read(settings_path)
+    values = conf.read_or_repository('cloud_gate')
+    regions = tuple(dict.fromkeys(values.words('spot_candidate_regions')))
+    sizes = gate_sizes(values)
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / 'spot-prices.lock').open('a+') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        now = int(clock())
+        _ = lock.seek(0)
+        try:
+            last = int(lock.read().strip() or '0')
+        except ValueError:
+            last = 0
+        if not force and last and 0 <= now - last < configuration.whole('price_refresh_seconds'):
+            return 0
+        # The stamp is the last scheduled read, written before the reads, so a read that fails or stops does not
+        # repeat within the refresh interval. A forced read leaves it, so the next hourly read still runs.
+        if not force:
+            _ = lock.seek(0)
+            _ = lock.truncate()
+            _ = lock.write(str(now))
+            lock.flush()
+        api = scaler_snapshot_api(configuration, admin_secrets.credentials_file(), execute)
+        document = read_snapshot(directory)
+        prices = list(ledger.rows(document, 'prices'))
+        readings = list(ledger.rows(document, 'regions')) if 'regions' in document else []
+        reason_limit = configuration.whole('snapshot_error_reason_max_chars')
+        failures = {row.region: row for row in snapshot_failures(document)}
+        status = 0
+        aws_unavailable = False
+        read_prices: list[ledger.RegionalSpotPrice] = []
+        for region in regions:
+            read_name = 'price'
+            try:
+                target = api.in_region(region)
+                regional = fetch_spot_prices(target, sizes, now)
+                read_name = 'Standard quota'
+                standard = spot_quota(target)
+                read_name = 'G and VT quota'
+                gpu = spot_quota(target, quota_requests.GPU_SPOT_QUOTA)
+                prices = [row for row in prices if row.get('region') != region]
+                prices.extend(dict(region=row.region, zone=row.zone, instance_type=row.instance_type,
+                    usd_per_hour=str(row.usd_per_hour), read_at=row.read_at) for row in regional)
+                readings = [row for row in readings if row.get('region') != region]
+                readings.append(dict(region=region, read_at=now, requested_types=list(sizes),
+                                     standard_vcpus=str(standard), gpu_vcpus=str(gpu)))
+                read_prices.extend(regional)
+                _ = failures.pop(region, None)
+            except (AwsUnavailable, OSError, ValueError, KeyError, TypeError, ArithmeticError, subprocess.SubprocessError) as error:
+                raw_lines: list[str] = []
+                for raw_line in str(error).splitlines():
+                    if SNAPSHOT_DUMP_LINE.match(raw_line.lstrip()):
+                        break
+                    raw_lines.append(raw_line)
+                redacted = admin_secrets.redact('\n'.join(raw_lines))
+                lines = [line.strip() for line in redacted.splitlines() if line.strip()]
+                error_line = next((line for line in lines if any(re.match(pattern, line)
+                    for pattern in SNAPSHOT_ERROR_PATTERNS)), lines[0] if lines else '')
+                reason = admin_secrets.redact(' '.join(error_line.split()))[:reason_limit]
+                print(f'aws_target: snapshot {region} {read_name} unavailable: {type(error).__name__}: {reason}', file=sys.stderr)
+                failures[region] = SnapshotFailure(region, now, read_name, type(error).__name__, reason)
+                if isinstance(error, AwsUnavailable):
+                    aws_unavailable = True
+                else:
+                    status = 1
+        current_failures = tuple(failures[region] for region in regions if region in failures)
+        output: dict[str, object] = {'prices': prices, 'regions': readings, 'failures': [
+            dict(region=row.region, at=row.at, read=row.read, error=row.error, reason=row.reason)
+            for row in current_failures]}
+        try:
+            request_readings = read_snapshot_quota_requests(regions, api.timeout_s, execute)
+        except Exception:
+            unavailable = quota_requests.QuotaRequestReadFailed('QuotaHistoryUnavailable')
+            request_readings = tuple(quota_requests.RegionalQuotaRequests(region, unavailable, unavailable)
+                                     for region in regions)
+        output['quota_requests'] = [
+            {'region': row.region, 'standard': quota_requests.request_record(row.standard),
+             'gpu': quota_requests.request_record(row.gpu)}
+            for row in request_readings]
+        access_failures = tuple(row for row in current_failures if snapshot_permission_failure(row))
+        streak: SnapshotFailureStreak | SnapshotHealthy = SnapshotHealthy()
+        if current_failures:
+            previous = ledger.mapping(document['failure_streak']) if 'failure_streak' in document else {}
+            since = ledger.instant(previous, 'since') if previous else now
+            notice_claimed = previous.get('notice_claimed', previous.get('notified')) is True
+            action_key = ledger.text(previous, 'action_key') if 'action_key' in previous else ''
+            if access_failures and not action_key:
+                # Save the key before creating the action so a retry uses the same key.
+                action_key = f'action/{uuid4()}'
+            streak = SnapshotFailureStreak(since, notice_claimed, action_key,
+                                           previous.get('action_created') is True)
+
+        def save_snapshot() -> None:
+            if isinstance(streak, SnapshotFailureStreak):
+                output['failure_streak'] = streak.record()
+            write_text_atomic(directory / 'spot-prices.json', json.dumps(output, sort_keys=True) + '\n')
+
+        save_snapshot()
+        try:
+            price_days.record(directory, read_prices, now, configuration.whole('spot_price_days_keep'))
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
+            print(f'aws_target: daily Spot prices not saved: {type(error).__name__}: {error}', file=sys.stderr)
+            status = 1
+        action_filed = False
+        try:
+            if isinstance(streak, SnapshotHealthy):
+                stamp = datetime.fromtimestamp(now, UTC).isoformat()
+                withdraw_price_read_action(ActionStore(), reason=f'The hourly read succeeded at {stamp}.')
+            elif access_failures and not streak.action_created:
+                file_price_read_action(access_failures, key=streak.action_key)
+                action_filed = True
+        except (ActionStoreError, OSError) as error:
+            detail = ' '.join(str(error).split())
+            print(f'aws_target: cannot update the AWS price read action: {detail}', file=sys.stderr)
+            status = 1
+        if access_failures and isinstance(streak, SnapshotFailureStreak):
+            if action_filed:
+                streak = replace(streak, action_created=True)
+                save_snapshot()
+            if not streak.notice_claimed:
+                try:
+                    push = snapshot_failure_push(access_failures)
+                    timeout = configuration.number('snapshot_notification_timeout_s')
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    detail = ' '.join(str(error).split())
+                    print(f'aws_target: snapshot user notice remains pending: {detail}', file=sys.stderr)
+                else:
+                    # Save the claim before delivery because note keys alone do not suppress repeats.
+                    streak = replace(streak, notice_claimed=True)
+                    save_snapshot()
+                    if not notify(f'aws-spot-snapshot:{streak.since}', push, timeout):
+                        streak = replace(streak, notice_claimed=False)
+                        save_snapshot()
+                        print('aws_target: snapshot user notice remains pending', file=sys.stderr)
+        if aws_unavailable and allow_aws_unavailable:
+            print('aws_target: AWS not available', file=sys.stderr)
+        return status or int(aws_unavailable and not allow_aws_unavailable)
+
+
+USAGE_ONLY = json.dumps({'Not': {'Dimensions': {'Key': 'RECORD_TYPE', 'Values': ['Credit', 'Refund']}}})
+
+
+def fetch_account_charges(api: AwsCli, start: int, end: int, now: int,
+                          read_usd: Decimal) -> tuple[ledger.ChargeRead, ...]:
+    """Read daily account costs by usage type and count every API page.
+
+    A read that fails after AWS answered a page raises ChargeReadError with the fee of the answered pages.
+    """
+    period = f'Start={datetime.fromtimestamp(start, UTC):%Y-%m-%d},End={datetime.fromtimestamp(end, UTC):%Y-%m-%d}'
+    days: dict[str, ledger.ChargeRead] = {}
+    token = ''
+    pages = 0
+    try:
+        while True:
+            arguments = ['--time-period', period, '--granularity', 'DAILY', '--metrics', 'UnblendedCost', 'UsageQuantity',
+                         '--group-by', 'Type=DIMENSION,Key=USAGE_TYPE', '--filter', USAGE_ONLY, '--no-paginate']
+            if token:
+                arguments.extend(('--next-page-token', token))
+            reply = api.call('get-cost-and-usage', *arguments, service='ce')
+            pages += 1
+            items = ledger.rows(reply, 'ResultsByTime')
+            if not items:
+                raise ValueError('Cost Explorer daily reply is unavailable')
+            for item in items:
+                bounds = ledger.mapping(item['TimePeriod'])
+                day = ledger.text(bounds, 'Start')
+                usage: list[ledger.UsageTypeCost] = []
+                for group in ledger.rows(item, 'Groups'):
+                    keys = cast(list[str], group['Keys'])
+                    metrics = ledger.mapping(group['Metrics'])
+                    cost = ledger.mapping(metrics['UnblendedCost'])
+                    quantity = ledger.mapping(metrics['UsageQuantity'])
+                    if cost.get('Unit') != 'USD':
+                        raise ValueError('Cost Explorer requires USD')
+                    # AWS can send a usage group with an empty quantity Unit. The Unit is only a label, so keep it as ''.
+                    unit = quantity.get('Unit', '')
+                    if not isinstance(unit, str):
+                        raise ValueError('Cost Explorer usage unit is not text')
+                    usage.append(ledger.UsageTypeCost(keys[0], conf.decimal(ledger.text(cost, 'Amount')),
+                                                      conf.decimal(ledger.text(quantity, 'Amount')), unit))
+                previous = days.get(day)
+                combined: dict[str, ledger.UsageTypeCost] = {}
+                for row in (*previous.usage_types, *usage) if previous else usage:
+                    old = combined.get(row.usage_type, ledger.UsageTypeCost(row.usage_type, Decimal(0)))
+                    combined[row.usage_type] = replace(row, usd=old.usd + row.usd, quantity=old.quantity + row.quantity)
+                types = tuple(row for _, row in sorted(combined.items()))
+                days[day] = ledger.ChargeRead(day, now,
+                    int(datetime.fromisoformat(day).replace(tzinfo=UTC).timestamp()),
+                    int(datetime.fromisoformat(ledger.text(bounds, 'End')).replace(tzinfo=UTC).timestamp()),
+                    sum((row.usd for row in types), Decimal(0)), Decimal(0), Decimal(0), types,
+                    item['Estimated'] is True or bool(previous and previous.provisional))
+            token = str(reply.get('NextPageToken', ''))
+            if not token:
+                break
+    except Exception as error:
+        if not pages:
+            raise
+        raise ledger.ChargeReadError(str(error) or type(error).__name__, read_usd * pages) from error
+    readings = tuple(days[day] for day in sorted(days))
+    return (*readings[:-1], replace(readings[-1], query_usd=read_usd * pages))
+
+
+def price_read_due(directory: Path, configuration: conf.ConfigRead, now: int) -> bool:
+    """Say if no Spot quota row is current and no scheduled price read started in the refresh interval.
+
+    The hourly read skips while AWS is off, so after AWS turns on the gate has no current quota row."""
+    try:
+        quotas = ledger.read_spot_quotas(directory)
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+        quotas = ()
+    if any(0 <= now - row.read_at <= configuration.whole('price_max_age_seconds') for row in quotas):
+        return False
+    try:
+        last = int((directory / 'spot-prices.lock').read_text().strip() or '0')
+    except FileNotFoundError:
+        last = 0
+    except (OSError, ValueError):
+        return False
+    return not (last and 0 <= now - last < configuration.whole('price_refresh_seconds'))
+
+
+def start_price_read(settings_path: Path, directory: Path) -> None:
+    """Start the hourly price read apart from the tick, because the read takes longer than the tick time limit."""
+    _ = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'snapshot', '--settings', str(settings_path),
+                          '--directory', str(directory)], stdin=subprocess.DEVNULL, start_new_session=True)
+
+
+@final
+class AccountRefresh:
+    def __init__(self, settings_path: Path, directory: Path, *,
+                 execute: AwsExecutor = execute_command, clock: Callable[[], float] = time.time,
+                 start_read: Callable[[Path, Path], None] | None = None) -> None:
+        self.settings_path = settings_path
+        self.directory = directory
+        self.execute = execute
+        self.clock = clock
+        self.start_read = start_read
+
+    def tick(self) -> None:
+        if not isinstance(aws_switch("claude-aws", "hana-gpu"), AwsOn):
+            return
+        now = int(self.clock())
+        configuration = conf.read(self.settings_path)
+        if price_read_due(self.directory, configuration, now):
+            (start_price_read if self.start_read is None else self.start_read)(self.settings_path, self.directory)
+        api = AwsCli(configuration.text('credentials_profile'), configuration.text('region'),
+                     configuration.number('aws_timeout_s'), self.execute)
+        _ = self.refresh_charges(api, now)
+
+    def refresh_charges(self, api: AwsCli, now: int) -> measurement.ChargeRead | measurement.MeasurementUnavailable:
+
+        def fetch(start: int, end: int) -> tuple[ledger.ChargeRead, ...]:
+            settings = read_settings(self.settings_path)
+            return fetch_account_charges(api, start, end, now, settings.cost_explorer_read_usd)
+
+        return measurement.read_charges(self.settings_path, self.directory, now, fetch)
+
+
+def refused_key_code(error: Exception) -> str:
+    """Name the AWS code when AWS refused the key itself; empty for every other failure."""
+    code = aws_error_code(error) if isinstance(error, AwsUnavailable) else ''
+    return code if code in KEY_REFUSED_CODES else ''
+
+
+def key_refusal_holds(directory: Path) -> bool:
+    """Hold every AWS call after a refused key until a tick sees all AWS machines off and a later tick sees one on."""
+    refusal = key_refusal.read(directory)
+    if isinstance(refusal, key_refusal.NoKeyRefusal):
+        return False
+    switch = aws_switch("claude-aws", "hana-gpu")
+    if not isinstance(switch, AwsOn):
+        # An unusable value is no proof that a person turned the machines off.
+        if isinstance(switch, AwsOff) and not refusal.off_seen:
+            key_refusal.write(directory, replace(refusal, off_seen=True))
+        return True
+    if not refusal.off_seen:
+        return True
+    key_refusal.clear(directory)
+    print('aws_target: an AWS machine is on again after a refused key; AWS calls start again', file=sys.stderr)
+    return False
+
+
+def controller_tick(settings_path: Path, directory: Path, *, refresh: Callable[[], object] | None = None,
+                    clock: Callable[[], float] = time.time) -> int:
+    """Refresh the account charges; make no call after a refused key."""
+    if key_refusal_holds(directory):
+        return 0
+    try:
+        _ = (AccountRefresh(settings_path, directory).tick if refresh is None else refresh)()
+    except (OSError, ValueError, RuntimeError, ArithmeticError, subprocess.SubprocessError) as error:
+        print(f'aws_target: account refresh unavailable: {type(error).__name__}', file=sys.stderr)
+        code = refused_key_code(error)
+        if code:
+            key_refusal.write(directory, key_refusal.KeyRefused(code, int(clock()), off_seen=False))
+            print(f'aws_target: {key_refusal.REFUSED_REASON} ({code})', file=sys.stderr)
+        return 1
+    return 0
+
+
+def serve(settings_path: Path, directory: Path, *,
+          run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+          pause: Callable[[float], None] = time.sleep, keep_running: Callable[[], bool] = lambda: True,
+          code_version: Callable[[], str] | None = None) -> int:
+    """Bound each tick in a child process and release all tick locks between attempts."""
+    if code_version is None:
+        source_root = Path(__file__).resolve().parents[2]
+        paths = loaded_source_paths(source_root)
+        code_version = partial(source_version, source_root, paths)
+        started_version = code_version()
+        if changed_since(source_root, paths, SERVE_IMPORT_STARTED_AT_NS):
+            started_version = 'source changed during import'
+    else:
+        started_version = code_version()
+    while keep_running():
+        if code_version() != started_version:
+            print('aws_target: the installed code changed; exiting so systemd restarts the service', file=sys.stderr)
+            return 1
+        settings = conf.read(settings_path)
+        try:
+            _ = run([sys.executable, str(Path(__file__).resolve()), 'tick', '--settings', str(settings_path),
+                '--directory', str(directory)], timeout=settings.number('refresh_timeout_s'), check=False, text=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f'aws_target: bounded tick failed: {type(error).__name__}', file=sys.stderr)
+        pause(settings.number('refresh_interval_s'))
+    return 0
+
+
+def hana_disk_check(settings_path: Path, directory: Path, *, execute: AwsExecutor = execute_command,
+                    clock: Callable[[], float] = time.time) -> int:
+    """Close the open Hana storage row when AWS reports the saved data disk absent.
+
+    AWS can remove the disk without a down run (List 1041). Before this check, only a down run or a setup clear closed the row.
+    The read runs only while a storage row is open and no compute row is open."""
+    from scripts.aws_target import admin_secrets
+
+    book = ledger.CostLedger(directory)
+    setup = directory / 'hana' / 'setup.json'
+    if not book.path.exists() or not setup.is_file():
+        return 0
+    evidence = book.read_snapshot()
+    if (not any(isinstance(row.state, ledger.HanaExposureOpen) for row in evidence.hana_storage)
+            or any(isinstance(row.state, ledger.HanaExposureOpen) for row in evidence.hana_compute)):
+        return 0
+    saved = ledger.mapping(cast(object, json.loads(setup.read_text())))
+    volume, region = str(saved.get('data_volume') or ''), str(saved.get('region') or '')
+    credential_file = admin_secrets.credentials_file()
+    if not volume or not region or not credential_file.is_file():
+        return 0
+    api = scaler_snapshot_api(conf.read(settings_path), credential_file, execute, single_attempt=True).in_region(region)
+    volumes: tuple[dict[str, object], ...] = ()
+    try:
+        volumes = ledger.rows(api.call('describe-volumes', '--volume-ids', volume), 'Volumes')
+    except AwsUnavailable as error:
+        if 'InvalidVolume.NotFound' not in str(error):
+            raise
+    if any(row.get('State') != 'deleted' for row in volumes):
+        return 0
+    book.close_hana_storage(int(clock()))
+    print(f'aws_target: the Hana data disk {volume} is gone; its storage cost row is closed', file=sys.stderr)
+    return 0
+
+
+def hourly(settings_path: Path, directory: Path, *, allow_aws_unavailable: bool = False) -> int:
+    """Read prices and placement scores, check billed hours and the Hana disk, only while AWS is on."""
+    # With AWS off, no charge refresh runs, so a provisional bill would give false hours-gap notices.
+    if not isinstance(aws_switch("claude-aws", "hana-gpu"), AwsOn):
+        return 0
+    # After a refused key, each call is refused too; only the controller tick clears the record.
+    if isinstance(key_refusal.read(directory), key_refusal.KeyRefused):
+        return 0
+    status = 0
+    read_prices = partial(snapshot, allow_aws_unavailable=True) if allow_aws_unavailable else snapshot
+    for label, operation in (('price snapshot', read_prices), ('hours-gap check', hours_gap_notices),
+                             ('Hana disk check', hana_disk_check)):
+        try:
+            status = max(status, operation(settings_path, directory))
+        except Exception as error:
+            if allow_aws_unavailable and isinstance(error, AwsUnavailable):
+                print(f'aws_target: {label}: AWS not available', file=sys.stderr)
+                continue
+            print(f'aws_target: {label} failed: {type(error).__name__}', file=sys.stderr)
+            status = max(status, 1)
+    if not isinstance(aws_switch("claude-aws"), AwsOn):
+        return status
+    try:
+        placement_snapshot(settings_path, directory)
+    except Exception as error:
+        print(f'aws_target: placement snapshot failed: {type(error).__name__}', file=sys.stderr)
+    return status
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    _ = parser.add_argument('command', choices=('tick', 'snapshot', 'serve', 'open-gates'))
+    _ = parser.add_argument('--settings', type=Path)
+    _ = parser.add_argument('--directory', type=Path)
+    args = parser.parse_args(namespace=RefreshArguments())
+    if args.command == 'open-gates':
+        from scripts.aws_target.open_gates import report
+        return report(args.directory, int(time.time()))
+    if args.command == 'snapshot':
+        return hourly(args.settings, args.directory)
+    if args.command == 'serve':
+        return serve(args.settings, args.directory)
+    return controller_tick(args.settings, args.directory)
+
+
+class RefreshArguments(argparse.Namespace):
+    def __init__(self) -> None:
+        super().__init__()
+        self.command: str = ''
+        self.settings: Path = conf.path('aws_target')
+        self.directory: Path = ssh_target_state_directory('aws')
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

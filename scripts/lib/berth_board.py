@@ -24,6 +24,53 @@ class BoardModel(TypedDict):
 
 
 @dataclass(frozen=True)
+class MergeNotDerived:
+    protection: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class MergeEmpty:
+    pass
+
+
+@dataclass(frozen=True)
+class MergeProtected:
+    scopes: tuple[str, ...]
+
+
+type RetainedMergeEvidence = MergeNotDerived | MergeEmpty | MergeProtected
+
+
+@dataclass(frozen=True)
+class MergeUnavailable:
+    retained_evidence: RetainedMergeEvidence
+    failure: str
+
+
+type LiveMergeExtent = RetainedMergeEvidence | MergeUnavailable
+
+
+@dataclass(frozen=True)
+class MergeReleased:
+    at_release: LiveMergeExtent
+
+
+type MergeExtent = LiveMergeExtent | MergeReleased
+
+
+def _blocks(scopes: tuple[str, ...], path: str | Path) -> bool:
+    candidate = PurePosixPath(path).as_posix()
+    for scope in scopes:
+        if scope.startswith("tree:"):
+            root = scope.removeprefix("tree:").rstrip("/")
+            if root == "." or candidate == root or candidate.startswith(root + "/"):
+                return True
+        elif candidate == scope.removeprefix("file:"):
+            return True
+    return False
+
+
+@dataclass(frozen=True)
 class Reservation:
     reservation_id: str
     target: str
@@ -32,32 +79,65 @@ class Reservation:
     scopes: tuple[str, ...]
     lifecycle: str
     edit_blocking_status: Literal["blocking", "clear"]
+    # The commit an outstanding reservation protects; empty in every other stage.
+    protected_tip: str = ""
+    merge_extent: MergeExtent = MergeEmpty()
+    source_kind: str = "explicit"
 
     def blocks(self, path: str | Path) -> bool:
+        return self.edit_blocking_status == "blocking" and _blocks(self.scopes, path)
+
+    def blocks_foreign(self, path: str | Path) -> bool:
+        """Use cargo-berth's Reservation::protection_in_worktree for a foreign holder."""
+        if self.edit_blocking_status != "blocking":
+            return False
+        if self.source_kind == "plan_shrink" and self.lifecycle == "active":
+            return _blocks(self.scopes, path)
+        extent = self.merge_extent
+        # MergeExtent::protection uses the last evidence when observation fails.
+        if isinstance(extent, MergeUnavailable):
+            extent = extent.retained_evidence
+        if isinstance(extent, MergeProtected):
+            return _blocks(extent.scopes, path)
+        if isinstance(extent, MergeNotDerived):
+            return _blocks(extent.protection, path)
+        return False
+
+    def names_file(self, path: str | Path) -> bool:
+        """Whether a blocking file scope names this exact path; a tree scope does not."""
         if self.edit_blocking_status != "blocking":
             return False
         candidate = PurePosixPath(path).as_posix()
-        for scope in self.scopes:
-            if scope.startswith("tree:"):
-                root = scope.removeprefix("tree:").rstrip("/")
-                if root == "." or candidate == root or candidate.startswith(root + "/"):
-                    return True
-            elif candidate == scope.removeprefix("file:"):
-                return True
-        return False
+        return any(not scope.startswith("tree:") and candidate == scope.removeprefix("file:")
+                   for scope in self.scopes)
 
 
 @dataclass(frozen=True)
 class Board:
+    """The reservations; configured is False for a repository that berth does not configure."""
+
     entries: tuple[Reservation, ...]
+    configured: bool = True
 
     def reservations(self) -> tuple[Reservation, ...]:
         return self.entries
 
 
+# cargo-berth's message for a repository where `cargo-berth init` never ran,
+# such as a fresh clone. Its envelope has no other field for this case.
+LEDGER_NOT_INITIALIZED = "the cargo-berth ledger is not initialized"
+
+
 @dataclass(frozen=True)
 class BoardUnavailable:
+    """No board; ledger_missing is True when the repository has no ledger yet."""
+
     reason: str
+    ledger_missing: bool = False
+
+
+class LedgerMissing(ValueError):
+    """The repository has no cargo-berth ledger, so it has no reservations."""
 
 
 def _object(value: object) -> dict[str, object]:
@@ -83,6 +163,77 @@ def _section(value: object) -> BoardSection:
     return {"journal_position": _object(fields["journal_position"]), "entries": _list(fields["entries"])}
 
 
+def _merge_path(value: object) -> str:
+    path = _string(value)
+    if ("\\" in path or (len(path) > 1 and path[0].isascii() and path[0].isalpha() and path[1] == ":")
+            or any(part.lower() in ("", ".", "..", ".git") for part in path.split("/"))):
+        raise ValueError("invalid merge extent path")
+    return path
+
+
+def _scopes(value: object, *, declared: bool = False) -> tuple[str, ...]:
+    scopes: list[str] = []
+    for scope in _list(value):
+        if declared and isinstance(scope, str):
+            scopes.append(_string(scope))
+            continue
+        fields = _object(scope)
+        kind = fields["kind"]
+        if kind not in ("tree", "file"):
+            raise ValueError("unknown scope kind")
+        if declared:
+            path = _string(fields["path"])
+            scopes.append("tree:" + path if kind == "tree" else path)
+        else:
+            scopes.append(f"{kind}:{_merge_path(fields['path'])}")
+    if not scopes:
+        raise ValueError("reservation has no scopes")
+    return tuple(scopes)
+
+
+def _validate_merge_key(value: object) -> None:
+    key = _object(value)
+    _ = _string(key["trunk"]), _string(key["head"])
+    working_tree = _object(key["working_tree"])
+    for field in ("tracked_paths", "untracked_paths"):
+        for path in _list(working_tree[field]):
+            _ = _merge_path(path)
+    if "reservation_group" in key:
+        group = _object(key["reservation_group"])
+        if group["kind"] == "reservation_shares":
+            for identity in _list(group["reservation_ids"]):
+                _ = _string(identity)
+        elif group["kind"] != "full_holder":
+            raise ValueError("unknown merge extent reservation group")
+
+
+def _merge_evidence(fields: dict[str, object]) -> RetainedMergeEvidence:
+    match fields["status"]:
+        case "not_derived":
+            return MergeNotDerived(_scopes(fields["protection"]))
+        case "empty":
+            _validate_merge_key(fields["key"])
+            return MergeEmpty()
+        case "protected":
+            _validate_merge_key(fields["key"])
+            return MergeProtected(_scopes(fields["scopes"]))
+        case _:
+            raise ValueError("unknown merge extent evidence status")
+
+
+def _live_merge_extent(fields: dict[str, object]) -> LiveMergeExtent:
+    if fields["status"] == "unavailable":
+        return MergeUnavailable(_merge_evidence(_object(fields["retained_evidence"])), _string(fields["failure"]))
+    return _merge_evidence(fields)
+
+
+def _merge_extent(value: object) -> MergeExtent:
+    fields = _object(value)
+    if fields["status"] == "released":
+        return MergeReleased(_live_merge_extent(_object(fields["at_release"])))
+    return _live_merge_extent(fields)
+
+
 def _reservation(value: dict[str, object]) -> Reservation:
     holder = _object(value["holder"])
     branch = holder["branch"]
@@ -96,27 +247,19 @@ def _reservation(value: dict[str, object]) -> Reservation:
     if isinstance(target, dict):
         target = cast(dict[str, object], target)["ref"]
     lifecycle = value["lifecycle"]
+    protected_tip = ""
     if isinstance(lifecycle, dict):
-        lifecycle = cast(dict[str, object], lifecycle)["stage"]
+        lifecycle_fields = cast(dict[str, object], lifecycle)
+        lifecycle = lifecycle_fields["stage"]
+        tip = lifecycle_fields.get("protected_tip")
+        protected_tip = tip if isinstance(tip, str) else ""
     status = value["edit_blocking_status"]
     if status not in ("blocking", "clear"):
         raise ValueError("unknown edit blocking status")
-    scopes: list[str] = []
-    for scope in _list(value["scopes"]):
-        if isinstance(scope, str):
-            scopes.append(_string(scope))
-        else:
-            fields = _object(scope)
-            kind = fields["kind"]
-            if kind not in ("tree", "file"):
-                raise ValueError("unknown scope kind")
-            path = _string(fields["path"])
-            scopes.append("tree:" + path if kind == "tree" else path)
-    if not scopes:
-        raise ValueError("reservation has no scopes")
     return Reservation(
         _string(value["reservation_id"]), _string(target), Path(_string(holder["worktree_root"])),
-        _string(branch), tuple(scopes), _string(lifecycle), status,
+        _string(branch), _scopes(value["scopes"], declared=True), _string(lifecycle), status, protected_tip,
+        merge_extent=_merge_extent(value["merge_extent"]), source_kind=_string(_object(value["source"])["kind"]),
     )
 
 
@@ -126,9 +269,10 @@ def _parse_board(value: object) -> Board:
         raise ValueError("not a cargo-berth board envelope")
     payload = _object(envelope["payload"])
     if envelope.get("status") == "ledger_unreadable":
-        raise ValueError(envelope.get("message") or "cargo-berth ledger unreadable")
+        message = str(envelope.get("message") or "cargo-berth ledger unreadable")
+        raise (LedgerMissing if LEDGER_NOT_INITIALIZED in message else ValueError)(message)
     if envelope.get("status") == "unconfigured" and payload.get("kind") == "no_facts":
-        return Board(())
+        return Board((), configured=False)
     if payload.get("kind") != "board":
         raise ValueError("envelope contains no board facts")
     fields = _object(payload["data"])
@@ -181,5 +325,7 @@ def read_board(repo: Path) -> Board | BoardUnavailable:
             return BoardUnavailable(result.stderr.strip() or f"cargo-berth returned no board (exit {result.returncode})")
         value = cast(object, json.loads(result.stdout))
         return _parse_board(value)
+    except LedgerMissing as error:
+        return BoardUnavailable(str(error), ledger_missing=True)
     except (OSError, ValueError, KeyError, TypeError) as error:
         return BoardUnavailable(str(error))

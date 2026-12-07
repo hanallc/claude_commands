@@ -1,44 +1,65 @@
 ---
-description: Put a question for the user on this production's open-questions list without showing it in a reply, for a unit that asked or for the showrunner itself; the answer goes back through /next question.
-argument-hint: "[<unit>] <the question in full>"
+description: Queue a user question for later review.
+argument-hint: "[<unit staff id>] <the question in full>"
 ---
 
 # Question
 
-The showrunner uses this when a question for the user should wait on the
-open-questions list and not come up in a reply. Use it:
+Use this command for a unit's question or your own question. Do not file questions you can decide under <DecisionEconomy/>.
 
-- when a unit director sends you a question for the user: file it for that
-  unit (most units file their own with `/unit:question`);
-- when the user asked you to add a question to the list, not to ask it now.
+1. Write the question in parts, as **Question form** below says.
+2. Resolve the asker through the staff record.
+3. Run the command below.
+4. Tell the asking unit that you filed its question.
+5. Add the question to your next `open_for_user` state.
 
-The status line's count and `/next question` show the question. User,
-2026-10-28: "i asked it to add it to your question list not to bring it
-directly to my attention". A question you settle yourself under
-<DecisionEconomy/> is never filed.
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/production/update_registration.py ask --production <showrunner name> [--unit <unit staff id>] --ask "<question in one line>" --context "<why now>" --item "<fact>" [--item ...] --recommend "<choice and why>" --choice "<answer>" [--choice ...] [--urgency blocks]
+```
 
-## Steps
+`--ask` is the only form for a new question. Pass `--text` for a list title other than `--ask`. A question stored as one text before this form still shows on the page.
 
-1. **The question in full**, so it stands alone when the user reads it later:
-   what is asked and where, why, each choice and what it does, and the
-   recommended choice with its reason. Keep the unit's words where they are
-   complete. Write a one-line text for the lists, led by the unit when a unit
-   asked (`alpha-unit: keep the old key binding?`).
-2. **File it.** Run
-   ```sh
-   python3 ~/.claude/scripts/production/update_registration.py ask --production PRODUCTION_DOC [--unit <unit>] --text "<one line>" --question "<the full question>" [--urgency blocks]
-   ```
-   `--unit` names the asking unit as the Units table writes it; leave it out
-   for your own question. The question review runs as for `questions`.
-   - `ask: ok`: it is on this production's list. Put nothing about it in your
-     reply to the user. Tell the unit in one line that it is filed, if the unit
-     sent it to you.
-   - `question held for review:` (exit 2): rewrite it with what the review
-     names, or send that back to the unit, and file it again.
-3. **Your state.** Add the item to `open_for_user` in `SHOWRUNNER_STATE` the
-   next time you rewrite the list. `questions` keeps a filed item even when
-   your list leaves it out, and says `kept`; it leaves the list only through
-   `answer` (`/next` → question).
+Omit `--unit` for your own question. A current unit label is also accepted. The stored `asked_by` always holds the fixed staff id.
 
-The answer: when the user answers it through `/next question`, `answer` names
-whom to send it to (`/next` → question).
+A producer omits `--production` for `ask`, `answer`, and `withdraw`. Omit `--unit` when you ask as a producer.
+Use `answer --item "<question title>"` to record the user's answer. Use `withdraw --item "<question title>"` to close it without an answer.
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/production/update_registration.py ask --ask "<question>" --context "<why now>"
+```
+
+The same question parts and review apply.
+The producer's fixed staff id owns its question folder, status count, and Questions page filter.
+Answers and follow-ups go to the producer's current session.
+
+`ask: ok` means the question is filed. Add nothing about it to your reply to the user.
+
+`question held for review:` means the question needs correction. Correct the named defects before you file it again.
+
+Questions are separate records beside proposals in the production's `Proposals` folder. `/showrunner:questions` lists them. Reminders remain separate.
+
+The status count and `/next question` retain their behavior. The queue keeps a filed question until `answer` removes it.
+
+After the user answers, follow the `answer` relay line. It resolves the asker's current staff row after a rename or transfer.
+
+A follow-up from the Questions page comes to the asker with a `reply` command. Run it with your reply:
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/production/update_registration.py reply --production <showrunner name> --item "<question text>" --text "<your reply>"
+```
+
+The question then returns to the user with the follow-up and the reply.
+An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
+
+## Question form
+
+@~/.claude/docs/question_template.md
+
+## Investigations
+
+File an investigation when the user wants you to find an answer.
+Use a question when you need the user's answer.
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/production/investigation.py file --title "<one line>" --question "<full question>" --waiting-why "<why it waits>"
+```

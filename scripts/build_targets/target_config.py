@@ -2,29 +2,52 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-import os
+from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from enum import Enum, auto
 from pathlib import Path
-import sys
+import os
 from typing import Literal
+from scripts.build_targets.execution_transport import (
+    ExecutionTransport, HanaGpuNextestTransport, SshCommandTransport,
+)
 
 
 SCRIPTS = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(SCRIPTS / "lint"))
-from config_values import config_values
+from scripts.lib import atomic_file, conf
 
 
 Platform = Literal["linux", "macos"]
 
+# One wait for every machine that the queue sends a run to (build_targets.conf).
+UNREACHABLE_WAIT_KEY = "unreachable_wait_seconds"
+MAX_UNREACHABLE_WAIT_SECONDS = 86400
+
+
+def _unreachable_wait(value: str) -> int:
+    seconds = conf.positive_whole(value)
+    if seconds > MAX_UNREACHABLE_WAIT_SECONDS:
+        raise ValueError(f"expected at most {MAX_UNREACHABLE_WAIT_SECONDS} seconds")
+    return seconds
+
+
+def unreachable_wait_seconds(registry: conf.ConfigRead) -> int:
+    """Read how long a machine may send nothing before its run ends as unreachable."""
+    return registry.value(UNREACHABLE_WAIT_KEY, _unreachable_wait, recover_invalid=False)
+
 
 @dataclass(frozen=True)
 class LocalTarget:
+    """The local target holds its name and platform."""
     name: str
     platform: Platform
 
 
 @dataclass(frozen=True)
 class SshTarget:
+    """The SSH target holds its name, platform, and settings path."""
     name: str
     platform: Platform
     settings: Path
@@ -33,36 +56,451 @@ class SshTarget:
 Target = LocalTarget | SshTarget
 
 
-class ConfigError(ValueError):
-    """A build-target key is missing or has an unsupported value."""
+@dataclass(frozen=True)
+class ScalerTarget:
+    """The registry names the scaler and its settings file."""
+    name: str
+    settings: Path
 
 
-def read_targets(path: Path | None = None) -> tuple[Target, ...]:
-    default = path if path is not None else SCRIPTS.parent / "config/build_targets.conf"
-    config = Path(os.environ.get("BUILD_TARGETS_CONFIG", str(default))).expanduser().resolve()
-    values = config_values(str(config))
-    names = tuple(name.strip() for name in values.get("targets", "").split(","))
+RegisteredTarget = Target | ScalerTarget
+
+
+@dataclass(frozen=True)
+class AnyEligibleTarget:
+    """The step can use any target that supports its repository and package."""
+
+
+@dataclass(frozen=True)
+class LocalRequired:
+    """The reason requires local execution."""
+    reason: str
+
+
+Routing = AnyEligibleTarget | LocalRequired
+ANY_ELIGIBLE_TARGET = AnyEligibleTarget()
+# verify.sh --local pins a step to natedev.
+LOCAL_CALLER = LocalRequired("local caller")
+# A step that writes the tree runs on natedev.
+WRITES_TREE = LocalRequired("step writes the tree")
+
+
+@dataclass(frozen=True)
+class MacOnly:
+    """verify.sh --mac-only: the step runs only on the Mac."""
+
+
+@dataclass(frozen=True)
+class PinnedTarget:
+    """verify.sh --target or --mac: the step runs only on the named target."""
+
+    target: str
+
+
+# The Mac target. The Mac queue route pins each Mac command to it.
+MAC_TARGET = "mac"
+
+
+@dataclass(frozen=True)
+class MacQueueRoute(PinnedTarget):
+    """mac_queue_run.py --mac-queue: the Mac queue route of a Mac command.
+
+    It places as a pin to the Mac target. List 845 lets it pass with no showrunner only when the
+    nightly service (claude-nightly.service) runs the installed mac_queue_run.py on the caller's chain.
+    """
+
+
+# Where a step can run, as the caller asked. The placement request carries it to the queue's waiter record.
+StepRoute = AnyEligibleTarget | LocalRequired | MacOnly | PinnedTarget | MacQueueRoute
+MAC_ONLY = MacOnly()
+
+
+def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, local_reason: str = "",
+               mac_queue: bool = False) -> StepRoute:
+    """Apply the placement client's order: tree writes and --local stay on natedev, then --mac-only, then a pin."""
+    if local_reason:
+        return LocalRequired(local_reason)
+    if writes_tree:
+        return WRITES_TREE
+    if local:
+        return LOCAL_CALLER
+    if mac_only:
+        return MAC_ONLY
+    if mac_queue:
+        return MacQueueRoute(MAC_TARGET)
+    if target:
+        return PinnedTarget(target)
+    return ANY_ELIGIBLE_TARGET
+
+
+@dataclass(frozen=True)
+class EligibleTarget:
+    """This target is eligible for execution."""
+    target: Target
+
+
+@dataclass(frozen=True)
+class ExcludedTarget:
+    """The target is excluded for this reason."""
+    target: Target
+    reason: str
+
+
+ConfigError = conf.Unusable
+
+
+LANE_EXEMPT_UNIT_KEY = "lanes.exempt_unit"
+SINGLE_LANE_TARGETS = frozenset({"mac", "mac-linux"})
+CLOUD_GATE_OFF_REASON = "cloud gates are off (check the switch and lane in build_targets.conf)"
+
+
+class MacSwitchCheck(Enum):
+    """Select when to check the switch for new Mac work."""
+
+    BEFORE_CLAIM = auto()
+    AT_LAUNCH_PERMISSION = auto()
+
+
+def live_target_value[T](registry: conf.ConfigRead, key: str, convert: Callable[[str], T]) -> T:
+    """Read a required value from the live target registry."""
+    if not isinstance(registry.settings, dict):
+        raise conf.Unusable(f"{registry.source}: {key}='<missing>': cannot read the live registry")
+    if registry.effective_key(key) not in registry.settings:
+        raise conf.Unusable(f"{registry.source}: {key}='<missing>': key is missing")
+    return registry.value(key, convert, recover_invalid=False)
+
+
+def target_enabled(registry: conf.ConfigRead, target: str, *,
+                   missing: bool | conf.UseConfiguredValue = False, recover_missing: bool = False) -> bool:
+    """Read the switch for new work on this target."""
+    key = f"enabled.{target}"
+    if isinstance(missing, conf.UseConfiguredValue) and not recover_missing:
+        return live_target_value(registry, key, conf.on_off)
+    if not recover_missing:
+        registry = replace(registry, repository_allowed=False)
+    return registry.value(key, conf.on_off, default=missing, recover_invalid=False)
+
+
+def lane_repository_name(repository: str) -> str:
+    """Use the same lane name for the Claude checkout and both aliases."""
+    name = repository.lower()
+    return "claude_commands" if name in {"claude", ".claude"} else name
+
+
+@dataclass(frozen=True)
+class MissingLane:
+    key: str
+
+    def reason(self, *, local: bool = False) -> str:
+        lane = "local lane" if local else "lane"
+        return f"The {lane} is missing. Set {self.key} in build_targets.conf."
+
+
+@dataclass(frozen=True)
+class ClosedLane:
+    pass
+
+
+@dataclass(frozen=True)
+class CappedLane:
+    count: int
+
+
+@dataclass(frozen=True)
+class UnlimitedLane:
+    pass
+
+
+type LaneLimit = ClosedLane | CappedLane | UnlimitedLane
+
+
+def lane_count(limit: LaneLimit) -> int | None:
+    """Convert a lane to the count used in existing queue records and page data."""
+    match limit:
+        case ClosedLane():
+            return 0
+        case CappedLane(count):
+            return count
+        case UnlimitedLane():
+            return None
+
+
+def lane_key(target: str, repository: str, *, gpu_tests: bool = False) -> str:
+    """Name the lane for the target and repository."""
+    key = f"lanes.{target}.{lane_repository_name(repository)}"
+    return f"{key}.gpu_tests" if gpu_tests else key
+
+
+def lane_key_is_missing(registry: conf.ConfigRead, key: str) -> bool:
+    """Check for an absent key in the readable live registry."""
+    return isinstance(registry.settings, dict) and registry.effective_key(key) not in registry.settings
+
+
+def lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, gpu_tests: bool = False,
+               required: bool = False) -> LaneLimit:
+    """Read the configured lane. A missing lane is closed."""
+    key = lane_key(target, repository, gpu_tests=gpu_tests)
+
+    def limit(raw: str) -> LaneLimit:
+        if target in SINGLE_LANE_TARGETS and raw not in {"0", "1"}:
+            raise ValueError("expected 0 or 1")
+        if raw == "unlimited":
+            return UnlimitedLane()
+        if not raw.isascii() or not raw.isdecimal():
+            raise ValueError("expected 0, a positive integer, or unlimited")
+        count = int(raw)
+        return CappedLane(count) if count else ClosedLane()
+
+    if required:
+        return live_target_value(registry, key, limit)
+    return replace(registry, repository_allowed=False).value(key, limit, default=ClosedLane(), recover_invalid=False)
+
+
+def repository_lanes(registry: conf.ConfigRead, target: str, *, gpu_tests: bool = False) -> dict[str, LaneLimit]:
+    """Read the configured lane for each repository on the target."""
+    prefix = f"lanes.{target}."
+    names = (key.removeprefix(prefix) for key in registry.values() if key.startswith(prefix))
+    return {name.removesuffix(".gpu_tests"): lane_limit(registry, target, name.removesuffix(".gpu_tests"),
+                                                       gpu_tests=gpu_tests)
+            for name in names if name.endswith(".gpu_tests") == gpu_tests}
+
+
+def enabled_lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, required: bool = False) -> LaneLimit:
+    """Return zero when the target switch denies new work."""
+    recover_switch = target == "mac-linux" and not required and registry.repository_allowed
+    missing = conf.UseConfiguredValue.CURRENT if required or recover_switch else False
+    return (lane_limit(registry, target, repository, required=required)
+            if target_enabled(registry, target, missing=missing, recover_missing=recover_switch) else ClosedLane())
+
+
+class LiveConfiguration(Enum):
+    CURRENT = auto()
+
+
+@dataclass
+class CommandConfiguration:
+    """Configuration reads retained only during one short command."""
+
+    configurations: dict[Path, conf.ConfigRead] = field(default_factory=dict)
+
+
+COMMAND_CONFIGURATION: ContextVar[LiveConfiguration | CommandConfiguration] = ContextVar(
+    "build_target_command_configuration", default=LiveConfiguration.CURRENT)
+
+
+@contextmanager
+def command_configuration() -> Generator[None]:
+    """Share configuration reads until the command returns."""
+    token = COMMAND_CONFIGURATION.set(CommandConfiguration())
+    try:
+        yield
+    finally:
+        COMMAND_CONFIGURATION.reset(token)
+
+
+def read_registry(path: Path | None = None, *, repository_if_fixture_missing: bool = False) -> conf.ConfigRead:
+    """Read the registry once during a command with shared configuration."""
+    current = COMMAND_CONFIGURATION.get()
+    if not isinstance(current, CommandConfiguration):
+        if path is None and repository_if_fixture_missing:
+            return conf.read_or_repository("build_targets")
+        return conf.read("build_targets" if path is None else path)
+    registry = conf.path("build_targets") if path is None else path
+    if path is None and repository_if_fixture_missing and "CONF_DIR" in os.environ and not registry.exists():
+        return conf.read_or_repository("build_targets")
+    if registry not in current.configurations:
+        current.configurations[registry] = conf.read(registry)
+    return current.configurations[registry]
+
+
+def require_target_name(target: str) -> None:
+    if target in (".", "..") or Path(target).name != target:
+        raise ConfigError(f"invalid target name: {target}")
+
+
+def ssh_target_state_directory(target: str) -> Path:
+    """Return the absolute state path for a target."""
+    require_target_name(target)
+    if target != "mac":
+        return build_targets_state_root() / target
+    configured = os.environ.get("MAC_TEST_STATE_DIR", "~/.local/state/mac-test")
+    return Path(configured).expanduser().absolute()
+
+
+def build_targets_state_root() -> Path:
+    """Return the absolute state root for SSH build targets."""
+    configured = os.environ.get("BUILD_TARGETS_STATE_DIR")
+    root = Path(configured).expanduser() if configured else Path.home() / ".local/state/build-targets"
+    return root.absolute()
+
+
+def provision_mac_linux_state_root(root: Path) -> None:
+    """Create the root and sync each directory entry up to home or the filesystem root."""
+    root = root.absolute()
+    home = Path.home().absolute()
+    boundary = home if root.is_relative_to(home) else Path(root.anchor)
+    folders = (root, *root.parents)
+    for folder in reversed(folders[:folders.index(boundary)]):
+        if folder.is_symlink():
+            raise OSError(f"The Mac Linux state root path {folder} is a symbolic link. Use a real directory")
+    for folder in reversed(folders):
+        if not folder.is_dir():
+            folder.mkdir(exist_ok=True)
+    for folder in folders:
+        if folder == boundary:
+            break
+        atomic_file.sync_folder(folder.parent)
+
+
+def mac_linux_end_proof_journal() -> Path:
+    """Return the journal for guest launch and end proof."""
+    return ssh_target_state_directory("mac-linux") / "end-proofs.jsonl"
+
+
+def uses_legacy_mac_layout(platform: Platform) -> bool:
+    """Mac targets retain one mirror per source repository name."""
+    return platform == "macos"
+
+
+class RegistryRead(Enum):
+    REQUIRE_SETTINGS_FILES = auto()
+    PLACEMENT = auto()
+
+
+def _target_names(value: str) -> tuple[str, ...]:
+    names = tuple(name.strip() for name in value.split(","))
     if not all(names) or len(set(names)) != len(names):
-        raise ConfigError(f"targets: expected distinct target names in {config}")
-    targets: list[Target] = []
-    for name in names:
-        kind = values.get(f"kind.{name}", "")
-        if kind not in ("local", "ssh"):
-            raise ConfigError(f"kind.{name}: expected local or ssh, got {kind!r}")
-        platform = values.get(f"platform.{name}", "")
-        if platform not in ("linux", "macos"):
-            raise ConfigError(f"platform.{name}: expected linux or macos, got {platform!r}")
-        if kind == "local":
-            targets.append(LocalTarget(name, platform))
+        raise ConfigError("expected distinct target names")
+    return names
+
+
+def _target_kind(value: str) -> Literal["local", "ssh", "scaler"]:
+    if value not in ("local", "ssh", "scaler"):
+        raise ValueError(f"expected local, ssh or scaler, got {value!r}")
+    return value
+
+
+def _target_platform(value: str) -> Platform:
+    if value not in ("linux", "macos"):
+        raise ValueError(f"expected linux or macos, got {value!r}")
+    return value
+
+
+def _settings_path(value: str, registry: Path) -> Path:
+    if not value:
+        raise ValueError("expected a settings file")
+    try:
+        return (registry.parent / Path(value).expanduser()).resolve()
+    except RuntimeError as error:
+        raise ValueError(str(error)) from error
+
+
+def _registry_value[Value](config: conf.ConfigRead, key: str, convert: Callable[[str], Value],
+                           purpose: RegistryRead) -> Value:
+    if purpose is RegistryRead.PLACEMENT:
+        return config.value(key, convert)
+    value = config.value(key, str, default="", allow_blank=True)
+    try:
+        return convert(value)
+    except (OSError, ValueError) as error:
+        raise ConfigError(f"{key}: {error} in {config.source}") from error
+
+
+def _read_target(config: conf.ConfigRead, name: str, purpose: RegistryRead) -> RegisteredTarget:
+    if purpose is RegistryRead.PLACEMENT:
+        require_target_name(name)
+    kind = _registry_value(config, f"kind.{name}", _target_kind, purpose)
+    if kind == "local":
+        return LocalTarget(name, _registry_value(config, f"platform.{name}", _target_platform, purpose))
+    key = f"settings.{name}"
+    settings = _registry_value(config, key, lambda value: _settings_path(value, config.source), purpose)
+    if purpose is RegistryRead.REQUIRE_SETTINGS_FILES and not settings.is_file():
+        raise ConfigError(f"{key}: settings file does not exist: {settings}")
+    if kind == "scaler":
+        return ScalerTarget(name, settings)
+    if name == "aws" or settings.name == "aws_target.conf":
+        raise ConfigError("The permanent AWS builder was removed; use cloud gates")
+    return SshTarget(name, _registry_value(config, f"platform.{name}", _target_platform, purpose), settings)
+
+
+def pinned_target_names(configuration: conf.ConfigRead) -> tuple[str, ...]:
+    """Read the names that a caller can select explicitly."""
+    pinned = configuration.value("pinned_targets", str, default="", allow_blank=True)
+    return tuple(name for item in pinned.split(",") if (name := item.strip()))
+
+
+def read_targets(path: Path | None = None, *, selected: str = "", target_name: str = "",
+                 purpose: RegistryRead = RegistryRead.REQUIRE_SETTINGS_FILES,
+                 configuration: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT
+                 ) -> tuple[Target, ...]:
+    """Read the targets that local and SSH commands can use."""
+    return tuple(target for target in read_registered_targets(path, selected=selected, target_name=target_name,
+        purpose=purpose, configuration=configuration) if not isinstance(target, ScalerTarget))
+
+
+def read_registered_targets(path: Path | None = None, *, selected: str = "", target_name: str = "",
+                            purpose: RegistryRead = RegistryRead.REQUIRE_SETTINGS_FILES,
+                            configuration: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT
+                            ) -> tuple[RegisteredTarget, ...]:
+    """Read the local, SSH, and scaler entries in the target registry."""
+    if selected and target_name and selected != target_name:
+        raise ConfigError("expected one selected target")
+    selected = selected or target_name
+    if isinstance(configuration, conf.UseConfiguredValue):
+        configuration = read_registry(path)
+    names = _registry_value(configuration, "targets", _target_names, purpose)
+    pinned = bool(selected and selected not in names and selected in pinned_target_names(configuration))
+    targets: list[RegisteredTarget] = []
+    for name in (selected,) if pinned else names:
+        if selected and name != selected:
             continue
-        key = f"settings.{name}"
-        setting = values.get(key, "")
-        if not setting:
-            raise ConfigError(f"{key}: expected a settings file")
-        settings = (config.parent / Path(setting).expanduser()).resolve()
-        if not settings.is_file():
-            raise ConfigError(f"{key}: settings file does not exist: {settings}")
-        targets.append(SshTarget(name, platform, settings))
+        try:
+            target = _read_target(configuration, name, purpose)
+            if not (pinned and isinstance(target, ScalerTarget)):
+                targets.append(target)
+        except ConfigError:
+            if selected or purpose is RegistryRead.REQUIRE_SETTINGS_FILES:
+                raise
     return tuple(targets)
 
 
+def configured_ssh_target(target: str) -> SshTarget:
+    """Resolve one SSH target before access to its coordination state."""
+    for configured in read_targets(selected=target, purpose=RegistryRead.PLACEMENT):
+        if configured.name == target and isinstance(configured, SshTarget):
+            require_target_name(target)
+            if target == "hana-gpu" and not configured.settings.is_file():
+                raise ConfigError(f"settings.{target}: settings file does not exist: {configured.settings}")
+            return configured
+    raise ConfigError(f"unknown SSH target: {target}")
+
+
+def read_execution_transport(target: SshTarget, *,
+                             configuration: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT
+                             ) -> ExecutionTransport:
+    """Select the transport before reading connection settings."""
+    def transport_kind(value: str) -> str:
+        if value == "ssh":
+            return value
+        if value == "hana-gpu" and target.platform == "linux" and target.name == "hana-gpu":
+            return value
+        raise ValueError("expected ssh or the Linux hana-gpu target")
+
+    settings = conf.read(target.settings) if isinstance(configuration, conf.UseConfiguredValue) else configuration
+    transport = settings.value("execution_transport", transport_kind, default="ssh",
+                               recover_invalid=target.name != "hana-gpu")
+    if transport == "hana-gpu":
+        return HanaGpuNextestTransport(target.settings, target.name)
+    return SshCommandTransport(target.settings)
+
+
+def command_target_name(given: str | None) -> str:
+    """Resolve a positional target for clear, drain, or release."""
+    configuration = conf.read_or_repository("build_targets")
+    selected = given if given is not None else configuration.text("default_target")
+    configured = read_targets(selected="" if selected == "all" else selected, configuration=configuration)
+    names = {target.name for target in configured}
+    names.update(key.removeprefix("sync.hosts.") for key in configuration.values() if key.startswith("sync.hosts."))
+    if selected != "all" and selected not in names:
+        raise ConfigError(f"unknown target {selected}")
+    return selected

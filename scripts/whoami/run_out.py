@@ -1,47 +1,27 @@
-"""How fast an account's week is being used, from the readings agent_notes.py logs.
-
-`weighted_rate` is the pace the dailies footer extends to 100% used. Each rise in
-used percent counts half as much per `HALF_LIFE` of age, and a refill only skips
-the drop, so the night before a morning refill still counts toward the next day.
-Time an account sat logged out is skipped too, so it does not read as quiet use.
-Replayed hourly over 2026-10-05 to 10-07 (claude1 and codex2, three run-outs),
-it cut the footer's run-out error from a 3.4 h median and 8.2 h p90, 2.9 h early
-on average, to 1.7 h and 4.0 h, 0.3 h early. The footer it replaced took a plain
-rate over the day since the last refill and scaled the time left by how much
-sooner past run-outs came. Half-lives from 6 to 24 h scored within the noise of
-one another; 12 h is their middle.
-"""
+"""Weekly usage rates and credit use from saved account readings."""
 
 from __future__ import annotations
 
 import json
 import math
-import sys
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from enum import Enum, auto
 from pathlib import Path
-from typing import NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, TypedDict, TypeGuard, cast
 
-if __package__:
-    from .note_file import canonical_label
-else:
-    from note_file import canonical_label
 
-# Timer and package callers share credit observation types and the log location.
-if __name__ == "run_out":
-    _ = sys.modules.setdefault("scripts.whoami.run_out", sys.modules[__name__])
-elif __name__ == "scripts.whoami.run_out":
-    _ = sys.modules.setdefault("run_out", sys.modules[__name__])
+from scripts.lib import conf
+from scripts.lib.conf import UseConfiguredValue
+from scripts.whoami.note_file import NoResetKnown, NumberedAccountLabel, canonical_label
+
+if TYPE_CHECKING:
+    from scripts.whoami.agent_accounts import ClaudeCreditAmount
 
 STATE = Path.home() / ".local/state/agent-notes"
 READINGS_LOG = STATE / "readings.jsonl"
-HALF_LIFE = timedelta(hours=12)
-# agent_notes.py logs the logged-in account every two minutes. A longer gap is an account that sat logged out, which says nothing about its pace in use.
 MAX_GAP = timedelta(minutes=15)
-# Weighted time the readings must cover before their pace is trusted: one point on the meter is a large step over a few minutes.
-MIN_SPAN = timedelta(hours=1)
-# Until the readings give a pace, the footer's is the week's use over at most this long since its refill.
-WINDOW = timedelta(hours=24)
 
 
 @dataclass(frozen=True, order=True)
@@ -50,17 +30,41 @@ class Reading:
     used_percent: float
 
 
-class StoredReading(TypedDict):
-    account: str
-    at: str
-    remaining: NotRequired[float]
-    credits: NotRequired[float]
+@dataclass(frozen=True)
+class FableReading:
+    reading: Reading
+    reset: datetime | NoResetKnown
 
 
 @dataclass(frozen=True, order=True)
 class CreditReading:
     at: datetime
     credits: float
+
+
+class ClaudeCreditSpend(TypedDict):
+    limit_usd: float
+    spent_usd: float
+
+
+@dataclass(frozen=True)
+class NoClaudeCreditSpend:
+    """The reading lacks a numeric credit limit or spend."""
+
+
+def claude_credit_spend(limit: object, spent: object) -> ClaudeCreditSpend | NoClaudeCreditSpend:
+    if _numeric(limit) and _numeric(spent) and limit >= 0 and spent >= 0:
+        return ClaudeCreditSpend(limit_usd=limit, spent_usd=spent)
+    return NoClaudeCreditSpend()
+
+
+@dataclass(frozen=True)
+class ClaudeSpendReading:
+    at: datetime
+    spend: ClaudeCreditSpend
+
+    def remaining_limit(self) -> CreditReading:
+        return CreditReading(self.at, max(0, self.spend["limit_usd"] - self.spend["spent_usd"]))
 
 
 @dataclass(frozen=True)
@@ -76,17 +80,52 @@ class NoCreditReading:
 
 
 @dataclass(frozen=True)
+class UnlimitedCreditBalance:
+    """The provider reports that the credit balance has no limit."""
+
+
+@dataclass(frozen=True)
+class CreditBalanceUnavailable:
+    """The forecast has no current balance from the provider."""
+
+
+CurrentCreditBalance = CreditReading | UnlimitedCreditBalance | CreditBalanceUnavailable
+
+
+@dataclass(frozen=True)
 class UsageUnknown:
     reason: str
 
 
-def _reading_records(path: Path) -> list[StoredReading]:
-    """Parse the shared observations once for either allowance or credits."""
-    records: list[StoredReading] = []
+@dataclass(frozen=True)
+class AccountReadingHistory:
+    weekly: dict[str, list[Reading]]
+    credits: dict[str, list[CreditReading]]
+    claude_spend: dict[str, list[ClaudeSpendReading]] = field(default_factory=dict)
+    fable: dict[str, list[FableReading]] = field(default_factory=dict)
+
+
+def _fable_reset(value: object) -> datetime | NoResetKnown:
+    if isinstance(value, str):
+        try:
+            reset = datetime.fromisoformat(value)
+        except ValueError:
+            return NoResetKnown()
+        if reset.tzinfo is not None:
+            return reset
+    return NoResetKnown()
+
+
+def read_account_history(path: Path) -> AccountReadingHistory:
+    """Read weekly usage, Fable usage and credit balances from the same log."""
+    weekly: dict[str, list[Reading]] = {}
+    credits: dict[str, list[CreditReading]] = {}
+    claude_spend: dict[str, list[ClaudeSpendReading]] = {}
+    fable: dict[str, list[FableReading]] = {}
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError):
-        return records
+        return AccountReadingHistory(weekly, credits)
     for line in lines:
         try:
             item = cast(object, json.loads(line))
@@ -96,41 +135,52 @@ def _reading_records(path: Path) -> list[StoredReading]:
             if not isinstance(value.get("account"), str) or not isinstance(value.get("at"), str):
                 continue
             at = datetime.fromisoformat(cast(str, value["at"]))
-            if at.tzinfo is not None:
-                record = StoredReading(account=canonical_label(cast(str, value["account"])), at=cast(str, value["at"]))
-                if _numeric(value.get("remaining")):
-                    record["remaining"] = cast(float, value["remaining"])
-                if _numeric(value.get("credits")):
-                    record["credits"] = cast(float, value["credits"])
-                records.append(record)
+            if at.tzinfo is None:
+                continue
+            account = canonical_label(cast(str, value["account"]))
+            remaining = value.get("remaining")
+            fable_remaining = value.get("fable_remaining")
+            balance = value.get("credits")
+            if _numeric(remaining):
+                weekly.setdefault(account, []).append(Reading(at, 100 - remaining))
+            if _numeric(fable_remaining) and 0 <= fable_remaining <= 100:
+                fable.setdefault(account, []).append(FableReading(Reading(at, 100 - fable_remaining),
+                                                                 _fable_reset(value.get("fable_reset"))))
+            if _numeric(balance) and balance >= 0:
+                credits.setdefault(account, []).append(CreditReading(at, balance))
+            if "claude_spend" in value:
+                spend = decode_claude_spend(value["claude_spend"])
+                if not isinstance(spend, NoClaudeCreditSpend):
+                    claude_spend.setdefault(account, []).append(ClaudeSpendReading(at, spend))
         except (ValueError, TypeError):
             continue
-    return records
+    return AccountReadingHistory({account: sorted(found) for account, found in weekly.items()},
+                                 {account: sorted(found) for account, found in credits.items()}, claude_spend,
+                                 fable={account: sorted(found, key=lambda entry: entry.reading.at)
+                                        for account, found in fable.items()})
 
 
-def _numeric(value: object) -> bool:
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+def decode_claude_spend(value: object) -> ClaudeCreditSpend | NoClaudeCreditSpend:
+    if not isinstance(value, dict):
+        return NoClaudeCreditSpend()
+    fields = cast(dict[str, object], value)
+    return claude_credit_spend(fields.get("limit_usd"), fields.get("spent_usd"))
+
+
+def _numeric(value: object) -> TypeGuard[int | float]:
+    try:
+        return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def read_readings(path: Path) -> dict[str, list[Reading]]:
     """Each account's readings in time order; a line that does not parse is skipped."""
-    readings: dict[str, list[Reading]] = {}
-    for record in _reading_records(path):
-        remaining = record.get("remaining")
-        if _numeric(remaining):
-            readings.setdefault(record["account"], []).append(
-                Reading(datetime.fromisoformat(record["at"]), 100 - cast(float, remaining)))
-    return {account: sorted(found) for account, found in readings.items()}
+    return read_account_history(path).weekly
 
 
 def read_credit_readings(path: Path) -> dict[str, list[CreditReading]]:
-    readings: dict[str, list[CreditReading]] = {}
-    for record in _reading_records(path):
-        credits = record.get("credits")
-        if _numeric(credits) and cast(float, credits) >= 0:
-            readings.setdefault(record["account"], []).append(
-                CreditReading(datetime.fromisoformat(record["at"]), cast(float, credits)))
-    return {account: sorted(found) for account, found in readings.items()}
+    return read_account_history(path).credits
 
 
 def credits_used(readings: dict[str, list[CreditReading]], label: str, *,
@@ -150,37 +200,381 @@ def credits_used(readings: dict[str, list[CreditReading]], label: str, *,
     return CreditsUsed(used, start.at, newest.at)
 
 
-def weighted_rate(readings: list[Reading], end: float) -> float | None:
-    """Percent used per second by `end`, each rise weighted by half per HALF_LIFE of age.
+@dataclass(frozen=True)
+class UsageRate:
+    points_per_hour: float
 
-    Only time the log watched counts. A drop in used percent (a weekly refill or a
-    redeemed reset), time at 100% and a gap longer than `MAX_GAP` are skipped; the
-    readings on either side of one still count, weighted by age. Time before an
-    account's first rise after a refill, or after the log began, is skipped too: an
-    account untouched since then is waiting its turn, not quietly in use, and one
-    still waiting after `MIN_SPAN` of watched time has a pace of 0. Otherwise None
-    until the counted time, weighted, reaches `MIN_SPAN`.
-    """
-    used = seconds = waited = 0.0
-    waiting = True
+
+@dataclass(frozen=True)
+class NoUsageRate:
+    """The readings do not support a positive usage rate."""
+
+
+@dataclass(frozen=True)
+class ObservedUsage:
+    """The usage rise and duration of the spans that count."""
+
+    used: float
+    duration: timedelta
+    first_reading_at: datetime
+    last_reading_at: datetime
+
+    @property
+    def per_hour(self) -> float:
+        return self.used * 3600 / self.duration.total_seconds()
+
+
+@dataclass(frozen=True)
+class ExcludedUsageSpan:
+    """This span contributes neither usage nor duration to the rate."""
+
+
+def _weekly_spend(before: Reading, after: Reading) -> float | ExcludedUsageSpan:
+    if (before.used_percent >= 100 or after.used_percent < before.used_percent
+            or before.used_percent == after.used_percent == 0):
+        return ExcludedUsageSpan()
+    return after.used_percent - before.used_percent
+
+
+def _credit_spend(before: CreditReading, after: CreditReading) -> float | ExcludedUsageSpan:
+    if before.credits <= 0 or after.credits > before.credits:
+        return ExcludedUsageSpan()
+    return before.credits - after.credits
+
+
+def _observed_usage[T: (Reading, CreditReading)](
+    readings: list[T], cutoff: datetime, spend: Callable[[T, T], float | ExcludedUsageSpan],
+) -> ObservedUsage | NoUsageRate:
+    used = 0.0
+    duration = timedelta()
+    first_reading_at = last_reading_at = cutoff
     for before, after in zip(readings, readings[1:]):
-        at = after.at.timestamp()
-        if at > end:
+        span = after.at - before.at
+        if span > MAX_GAP:
+            continue
+        amount = spend(before, after)
+        if isinstance(amount, ExcludedUsageSpan):
+            continue
+        observed = after.at - max(before.at, cutoff)
+        used += amount * (observed / span)
+        if not duration:
+            first_reading_at = before.at
+        duration += observed
+        last_reading_at = after.at
+    if not duration or not math.isfinite(used):
+        return NoUsageRate()
+    return ObservedUsage(used, duration, first_reading_at, last_reading_at)
+
+
+def _whole_window_usage[T: (Reading, CreditReading)](
+    readings: list[T], now: datetime, lookback: timedelta, spend: Callable[[T, T], float | ExcludedUsageSpan],
+) -> ObservedUsage | NoUsageRate:
+    cutoff = now - lookback
+    start_reading: T | None = None
+    by_time: dict[datetime, T] = {}
+    for reading in readings:
+        if reading.at <= cutoff:
+            if start_reading is None or reading.at >= start_reading.at:
+                start_reading = reading
+        elif reading.at <= now:
+            by_time[reading.at] = reading
+    if start_reading is None:
+        return NoUsageRate()
+
+    recent = [start_reading, *sorted(by_time.values())]
+    if now - recent[-1].at > MAX_GAP:
+        return NoUsageRate()
+    usage = _observed_usage(recent, cutoff, spend)
+    return usage if isinstance(usage, ObservedUsage) and usage.used > 0 else NoUsageRate()
+
+
+def hourly_usage_rate(readings: list[Reading], now: datetime, *,
+                      account_config: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT
+                      ) -> UsageRate | NoUsageRate:
+    """Divide the usage rise by the observed hours in the lookback window."""
+    if isinstance(account_config, UseConfiguredValue):
+        account_config = conf.read("accounts")
+    lookback = timedelta(minutes=account_config.whole("rate.lookback_minutes"))
+    usage = _whole_window_usage(readings, now, lookback, _weekly_spend)
+    return UsageRate(usage.per_hour) if isinstance(usage, ObservedUsage) else usage
+
+
+@dataclass(frozen=True)
+class CreditUsageRate:
+    usage: ObservedUsage
+
+    @property
+    def credits_per_hour(self) -> float:
+        return self.usage.per_hour
+
+
+def hourly_credit_rate(readings: list[CreditReading], now: datetime, *, lookback: timedelta) -> CreditUsageRate | NoUsageRate:
+    """Apply the weekly lookback and gap rules to credit balances."""
+    usage = _whole_window_usage(readings, now, lookback, _credit_spend)
+    return CreditUsageRate(usage) if isinstance(usage, ObservedUsage) else usage
+
+
+@dataclass(frozen=True)
+class UnknownMoveSource:
+    """The records do not identify the account that the role left."""
+
+
+@dataclass(frozen=True)
+class RoleArrival:
+    role: str
+    source: NumberedAccountLabel | UnknownMoveSource
+    destination: NumberedAccountLabel
+    at: datetime
+
+
+@dataclass(frozen=True)
+class LastKnownRoleRate:
+    role: str
+    account: NumberedAccountLabel
+    points_per_hour: float
+    until: datetime
+
+
+@dataclass(frozen=True)
+class WholeWindowRate:
+    usage: ObservedUsage
+
+    @property
+    def points_per_hour(self) -> float:
+        return self.usage.per_hour
+
+
+@dataclass(frozen=True)
+class LastStepRate:
+    """The rise since the last whole point step, when the last hour holds no rise."""
+
+    usage: ObservedUsage
+
+    @property
+    def points_per_hour(self) -> float:
+        return self.usage.per_hour
+
+
+@dataclass(frozen=True)
+class LastKnownRate:
+    sources: tuple[LastKnownRoleRate, ...]
+
+    @property
+    def points_per_hour(self) -> float:
+        return sum(source.points_per_hour for source in self.sources)
+
+
+@dataclass(frozen=True)
+class PartialWindowRate:
+    since: datetime
+    usage: ObservedUsage
+    lookback: timedelta
+    prior: LastKnownRate | NoUsageRate
+
+    @property
+    def points_per_hour(self) -> float:
+        measured = self.usage.per_hour
+        if isinstance(self.prior, NoUsageRate):
+            return measured
+        covered = self.usage.duration / self.lookback
+        return covered * measured + (1 - covered) * self.prior.points_per_hour
+
+
+PageUsageRate = WholeWindowRate | LastStepRate | PartialWindowRate | LastKnownRate | NoUsageRate
+WEEK = timedelta(weeks=1)
+
+
+@dataclass(frozen=True)
+class WeeklyReadingUnavailable:
+    """The account status has no weekly balance with a time."""
+
+
+def is_current_weekly_reading(current: Reading | WeeklyReadingUnavailable, now: datetime,
+                              reset: datetime | NoResetKnown) -> TypeGuard[Reading]:
+    return (isinstance(current, Reading) and now - MAX_GAP <= current.at <= now
+            and 0 <= current.used_percent <= 100
+            and (isinstance(reset, NoResetKnown) or reset - WEEK <= current.at and now < reset))
+
+
+def _partial_window_usage(readings: Iterable[Reading], since: datetime, now: datetime) -> ObservedUsage | NoUsageRate:
+    recent = {reading.at: reading for reading in readings
+              if since <= reading.at <= now and 0 <= reading.used_percent <= 100}
+    return _observed_usage(sorted(recent.values()), since, _weekly_spend)
+
+
+def _rate_before_move(arrival: RoleArrival, histories: Mapping[str, list[Reading]],
+                      lookback: timedelta) -> LastKnownRoleRate | NoUsageRate:
+    source = arrival.source
+    if not isinstance(source, NumberedAccountLabel) or source.tool != arrival.destination.tool:
+        return NoUsageRate()
+    readings = histories.get(source.label, [])
+    usage = _whole_window_usage(readings, arrival.at, lookback, _weekly_spend)
+    if isinstance(usage, NoUsageRate):
+        return NoUsageRate()
+    return LastKnownRoleRate(arrival.role, source, usage.per_hour, arrival.at)
+
+
+def _last_step_usage(readings: list[Reading], now: datetime, lookback: timedelta,
+                     reach: timedelta) -> ObservedUsage | NoUsageRate:
+    """Measure from the reading before the last rise, when that rise is older than the lookback window.
+
+    Weekly readings rise in whole points, so a slow account can hold no rise for a full hour.
+    The search stops at a reading gap, a weekly reset or the reach, so an idle account keeps no rate.
+    """
+    by_time = {reading.at: reading for reading in readings if reading.at <= now}
+    ordered = sorted(by_time.values())
+    if not ordered or now - ordered[-1].at > MAX_GAP:
+        return NoUsageRate()
+    for index in range(len(ordered) - 1, 0, -1):
+        before, after = ordered[index - 1], ordered[index]
+        if after.at - before.at > MAX_GAP or after.at < now - reach:
+            return NoUsageRate()
+        amount = _weekly_spend(before, after)
+        if isinstance(amount, ExcludedUsageSpan):
+            return NoUsageRate()
+        if amount > 0:
+            if after.at > now - lookback:
+                return NoUsageRate()
+            usage = _observed_usage(ordered[index - 1:], before.at, _weekly_spend)
+            return usage if isinstance(usage, ObservedUsage) and usage.used > 0 else NoUsageRate()
+    return NoUsageRate()
+
+
+def observed_quota_rate(stored: Sequence[Reading], current: Reading, now: datetime, *,
+                        lookback: timedelta, last_rise_reach: timedelta) -> WholeWindowRate | LastStepRate | NoUsageRate:
+    """Measure usage during the lookback or since the last rise."""
+    readings = [reading for reading in stored if reading.at < current.at] + [current]
+    usage = _whole_window_usage(readings, now, lookback, _weekly_spend)
+    if isinstance(usage, ObservedUsage):
+        return WholeWindowRate(usage)
+    step = _last_step_usage(readings, now, lookback, last_rise_reach)
+    return LastStepRate(step) if isinstance(step, ObservedUsage) else usage
+
+
+def page_usage_rate(label: str, current: Reading | WeeklyReadingUnavailable, now: datetime, *, lookback: timedelta,
+                    last_rise_reach: timedelta, histories: Mapping[str, list[Reading]], current_reset: datetime | NoResetKnown,
+                    arrivals: Sequence[RoleArrival]) -> PageUsageRate:
+    """Estimate the page rate from this account and the roles that moved onto it."""
+    cutoff = now - lookback
+    recent = [arrival for arrival in arrivals if cutoff < arrival.at <= now]
+    sources = tuple(rate for arrival in recent
+                    if isinstance(rate := _rate_before_move(arrival, histories, lookback), LastKnownRoleRate))
+    prior = LastKnownRate(sources) if sources else NoUsageRate()
+    stored = histories.get(label, [])
+    if not recent:
+        if not is_current_weekly_reading(current, now, current_reset):
+            return prior
+        return observed_quota_rate(stored, current, now, lookback=lookback, last_rise_reach=last_rise_reach)
+
+    since = max(arrival.at for arrival in recent)
+    readings = [*stored, current] if isinstance(current, Reading) else stored
+    partial = _partial_window_usage(readings, since, now)
+    return PartialWindowRate(since, partial, lookback, prior) if isinstance(partial, ObservedUsage) else prior
+
+
+# The estimate stays one tenth under the next whole reading, so it never shows that reading early.
+ESTIMATE_STEP_LIMIT = 0.9
+
+
+def estimated_weekly_left(readings: Sequence[Reading], current: Reading, points_per_hour: float,
+                          now: datetime) -> float:
+    """Estimate the percent left in a weekly quota between two whole readings.
+
+    The estimate uses the quota's rate and starts at the last change.
+    It stays above the next whole value.
+    """
+    changed = current.at
+    for reading in reversed(readings):
+        if reading.at > current.at:
+            continue
+        if reading.used_percent != current.used_percent:
             break
-        span = at - before.at.timestamp()
-        if after.used_percent < before.used_percent:
-            waiting, waited = True, 0.0
-            continue
-        if after.used_percent > before.used_percent:
-            waiting = False
-        if before.used_percent >= 100 or span > MAX_GAP.total_seconds():
-            continue
-        if waiting:
-            waited += span
-            continue
-        weight = math.pow(0.5, (end - at) / HALF_LIFE.total_seconds())
-        used += weight * (after.used_percent - before.used_percent)
-        seconds += weight * span
-    if waiting and waited >= MIN_SPAN.total_seconds():
-        return 0.0
-    return used / seconds if seconds >= MIN_SPAN.total_seconds() else None
+        changed = reading.at
+    hours = max((now - changed).total_seconds() / 3600, 0.0)
+    used = current.used_percent + min(max(points_per_hour, 0.0) * hours, ESTIMATE_STEP_LIMIT)
+    return max(100 - used, 0.0) if current.used_percent < 100 else 0.0
+
+
+@dataclass(frozen=True)
+class RunOutAt:
+    at: datetime
+
+
+class RunOutWithoutTime(Enum):
+    NO_USAGE_RATE = auto()
+    NO_CURRENT_BALANCE = auto()
+    ALREADY_EMPTY = auto()
+    NO_CREDIT_BALANCE = auto()
+    UNLIMITED_CREDITS = auto()
+    CREDITS_EMPTY = auto()
+    BEYOND_CALENDAR = auto()
+
+
+RunOut = RunOutAt | RunOutWithoutTime
+
+
+def _run_out_at(balance: float, per_hour: float, now: datetime) -> RunOut:
+    if not math.isfinite(per_hour) or per_hour <= 0:
+        return RunOutWithoutTime.NO_USAGE_RATE
+    try:
+        return RunOutAt(now + timedelta(hours=balance / per_hour))
+    except OverflowError:
+        return RunOutWithoutTime.BEYOND_CALENDAR
+
+
+def weekly_run_out(rate: PageUsageRate, reset: datetime | NoResetKnown,
+                   current: Reading | WeeklyReadingUnavailable, now: datetime) -> RunOut:
+    """Estimate when the weekly balance runs out at the displayed rate."""
+    if not is_current_weekly_reading(current, now, reset):
+        if isinstance(rate, NoUsageRate):
+            return RunOutWithoutTime.NO_USAGE_RATE
+        return RunOutWithoutTime.NO_CURRENT_BALANCE
+    if current.used_percent == 100:
+        return RunOutWithoutTime.ALREADY_EMPTY
+    if isinstance(rate, NoUsageRate):
+        return RunOutWithoutTime.NO_USAGE_RATE
+    return _run_out_at(100 - current.used_percent, rate.points_per_hour, now)
+
+
+def credit_run_out(rate: CreditUsageRate | NoUsageRate, balance: float, now: datetime) -> RunOut:
+    """Estimate when the remaining credits reach zero."""
+    if not math.isfinite(balance) or balance < 0:
+        return RunOutWithoutTime.NO_CREDIT_BALANCE
+    if balance == 0:
+        return RunOutWithoutTime.CREDITS_EMPTY
+    if isinstance(rate, NoUsageRate):
+        return RunOutWithoutTime.NO_USAGE_RATE
+    return _run_out_at(balance, rate.credits_per_hour, now)
+
+
+@dataclass(frozen=True)
+class CreditForecast:
+    rate: CreditUsageRate | NoUsageRate
+    empty: RunOut
+
+
+def credit_forecast(history: list[CreditReading], current: CurrentCreditBalance,
+                    now: datetime, *, lookback: timedelta) -> CreditForecast:
+    """Use the current credit observation and saved history to forecast exhaustion."""
+    if isinstance(current, CreditReading) and math.isfinite(current.credits) and current.credits >= 0:
+        rate = hourly_credit_rate([*history, current], now, lookback=lookback)
+        return CreditForecast(rate, credit_run_out(rate, current.credits, now))
+    rate = hourly_credit_rate(history, now, lookback=lookback)
+    empty = (RunOutWithoutTime.UNLIMITED_CREDITS if isinstance(current, UnlimitedCreditBalance)
+             else RunOutWithoutTime.NO_CREDIT_BALANCE)
+    return CreditForecast(rate, empty)
+
+
+def claude_credit_run_out(history: list[ClaudeSpendReading], current: ClaudeSpendReading,
+                         now: datetime, *, reported_balance: ClaudeCreditAmount,
+                         lookback: timedelta, weekly_empty: datetime) -> RunOut:
+    """Estimate when recent spending uses the available credit balance."""
+    limit = current.spend["limit_usd"]
+    earlier = [item for item in history if item.at < current.at]
+    changed = max((item.at for item in earlier if item.spend["limit_usd"] != limit), default=None)
+    current_limit_room = current.remaining_limit()
+    available = (min(reported_balance, current_limit_room.credits)
+                 if isinstance(reported_balance, (int, float)) else current_limit_room.credits)
+    balances = [item.remaining_limit() for item in earlier if changed is None or item.at > changed]
+    rate = hourly_credit_rate([*balances, current_limit_room], now, lookback=lookback)
+    return credit_run_out(rate, available, max(now, weekly_empty))

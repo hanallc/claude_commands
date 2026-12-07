@@ -11,30 +11,22 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import cast, override
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
-
-# Hang guards allow for load 136 on natedev (2026-10-29).
-TEST_HANG_GUARD_SECS = 300
 
 SCRIPT = Path(__file__).with_name("history.py")
 BASE = 1_792_454_400
 
 
 class RoutedHistoryTests(unittest.TestCase):
-    temporary: tempfile.TemporaryDirectory[str]  # pyright: ignore[reportUninitializedInstanceVariable]
     root: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     runs: Path  # pyright: ignore[reportUninitializedInstanceVariable]
 
     @override
     def setUp(self) -> None:
-        self.temporary = tempfile.TemporaryDirectory()
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.runs = self.root / "unit-history" / "runs"
         self.runs.mkdir(parents=True)
-
-    @override
-    def tearDown(self) -> None:
-        self.temporary.cleanup()
 
     def write_run(self, name: str, records: list[dict[str, object]]) -> Path:
         path = self.runs / f"{name}.jsonl"

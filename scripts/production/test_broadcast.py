@@ -1,27 +1,33 @@
 """Prove group membership, sender identity, and one concurrent delivery per address."""
 from __future__ import annotations
 
+from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib import names
 from scripts.lib.test_names import fixture_names
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 import io
 import json
 import os
-import sys
 import shlex
+import subprocess
 import tempfile
+import time
 import unittest
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from typing import cast, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from uuid import uuid4
 
-import broadcast
-import codex_daemon
-import process_table
-import roster
+from scripts.production import broadcast
+from scripts.message import codex_daemon
+from scripts.message import process_table
+from scripts.message import roster
+from scripts.message import sessions
+from scripts.production import staff
 
 NO_SHOWRUNNER = roster.NoShowrunner()
 NO_DIRECTOR = roster.NoDirector()
@@ -30,18 +36,32 @@ NO_CODEX_THREAD = roster.NoCodexThread()
 # Every send must start before any can finish, proving deliveries run together.
 SEND_STUB = """import hashlib, json, os, sys, time, uuid
 from pathlib import Path
+TEST_HANG_GUARD_SECS = __TEST_HANG_GUARD_SECS__
 root = Path(os.environ["LOG"])
 args = sys.argv[1:]
 to = args[args.index("--to") + 1]
 (root / ("started-" + hashlib.sha256(to.encode()).hexdigest())).touch()
-deadline = time.monotonic() + 3
+deadline = time.monotonic() + TEST_HANG_GUARD_SECS
 while len(list(root.glob("started-*"))) < int(os.environ["TOGETHER"]) and time.monotonic() < deadline:
     time.sleep(0.01)
 (root / ("send-" + uuid.uuid4().hex + ".json")).write_text(json.dumps(args))
 if to == os.environ.get("REFUSED") or len(list(root.glob("started-*"))) < int(os.environ["TOGETHER"]):
     print("QUEUED: relay timed out after 40 s")
     raise SystemExit(1)
-"""
+if to == os.environ.get("RELAY_UNCONFIRMED"):
+    print("QUEUED: relay exit 1: the relay made no SendMessage call")
+    raise SystemExit(1)
+if to == os.environ.get("SKIPPED_FOR"):
+    print("SKIPPED: inside the repeat window")
+    raise SystemExit(0)
+if to == os.environ.get("REPLACED_FOR"):
+    print("REPLACED: a newer message took its place")
+    raise SystemExit(0)
+if to in os.environ.get("KEPT_FOR", "").split():
+    print(f"KEPT: {to} is in a review; delivered at its end")
+else:
+    print("SENT: delivered")
+""".replace("__TEST_HANG_GUARD_SECS__", str(TEST_HANG_GUARD_SECS))
 
 
 def entry(
@@ -68,6 +88,8 @@ class BroadcastTests(unittest.TestCase):
     problems: list[str] = []
     peer_rows: list[roster.RosterEntry] = []
     peer_problems: list[str] = []
+    warnings: list[str] = []
+    peer_warnings: list[str] = []
 
     @override
     def setUp(self) -> None:
@@ -80,31 +102,30 @@ class BroadcastTests(unittest.TestCase):
         (self.root / "peer-log").mkdir()
         peer_driver = binaries / "ssh"
         _ = peer_driver.write_text(
-            f"#!{sys.executable}\n"
-            + "import json, os, shlex, sys\n"
+            f"#!/usr/bin/env {Path(__file__).resolve().parents[1] / 'lib/py'}\n"
+            + "import base64, gzip, json, os, shlex, sys\n"
             + "from pathlib import Path\n"
             + "with open(os.environ['SSH_RECORD'], 'a') as log: log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
             + "if os.environ.get('SSH_FAIL'): print('ssh: connection refused', file=sys.stderr); raise SystemExit(255)\n"
-            + "if 'roster.py' in sys.argv[-1]: print(os.environ['SSH_SNAPSHOT']); raise SystemExit(0)\n"
+            + "if 'roster.py' in sys.argv[-1]: print(base64.b64encode(gzip.compress(os.environ['SSH_SNAPSHOT'].encode())).decode() if '--gzip' in sys.argv[-1] else os.environ['SSH_SNAPSHOT']); raise SystemExit(0)\n"
             + "arguments = shlex.split(sys.argv[-1])\n"
             + "index = next(i for i, item in enumerate(arguments) if item.endswith('/broadcast.py'))\n"
             + "for item in arguments[:index]:\n"
             + "    if item.startswith(('BROADCAST_SEND=', 'BROADCAST_CLOSING_MACHINES=')): key, value = item.split('=', 1); os.environ[key] = value\n"
             + "os.environ.pop('CODEX_THREAD_ID', None); os.environ.pop('CLAUDE_CODE_SESSION_ID', None)\n"
             + "os.environ['LOG'] = os.environ['PEER_LOG']; os.environ['TOGETHER'] = '1'\n"
-            + f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
-            + "import broadcast, roster\n"
+            + "from scripts.production import broadcast\nfrom scripts.message import roster\n"
             + "from scripts.lib import names\nfrom scripts.lib.test_names import fixture_names\n"
             + "names.load_names = lambda: fixture_names()\n"
             + "broadcast.SEND = Path(os.environ.get('BROADCAST_SEND') or os.environ['SAFE_PEER_SEND'])\n"
             + "roster.machine_name = lambda: 'mac'\n"
-            + "roster.roster = lambda environment, scope: roster.RosterSnapshot.decode(os.environ['SSH_SNAPSHOT']).result\n"
+            + "roster.roster = lambda environment, scope, **kwargs: roster.RosterSnapshot.decode(os.environ['SSH_SNAPSHOT']).result\n"
             + "raise SystemExit(broadcast.main(arguments[index + 1:]))\n",
             encoding="utf-8",
         )
         peer_driver.chmod(0o755)
         self.environment = {
-            "HOME": str(self.root), "PATH": f"{binaries}{os.pathsep}{os.environ.get('PATH', '')}",
+            **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.root), "PATH": f"{binaries}{os.pathsep}{os.environ.get('PATH', '')}",
             "SSH_RECORD": str(self.root / "ssh.jsonl"),
             "SSH_SNAPSHOT": roster.RosterSnapshot(roster.Roster([], [])).encode(),
             "PEER_LOG": str(self.root / "peer-log"), "SAFE_PEER_SEND": str(self.root / "send.py"),
@@ -123,16 +144,17 @@ class BroadcastTests(unittest.TestCase):
                   showrunner=roster.RunsProduction("other")),
             entry("trunk", "session:id-trunk", role="unit director",
                   showrunner=roster.UnderShowrunner("show", "hana", "session:id-hana"),
-                  director=roster.DirectsUnit("trunk-unit")),
+                  director=roster.DirectsUnit("trunk")),
             entry("ups", "session:id-ups"),
             entry("fps-impl", "worker:run-a/fps-impl", role="worker", kind="codex",
                   showrunner=roster.UnderShowrunner("show", "hana", "session:id-hana"),
-                  director=roster.UnderDirector("trunk-unit", "trunk", "session:id-trunk"),
+                  director=roster.UnderDirector("trunk", "trunk", "session:id-trunk"),
                   thread=roster.CodexThread("thread-worker")),
             entry("Codex window", "codex:thread-window", kind="codex",
                   thread=roster.CodexThread("thread-window")),
         ]
         self.problems, self.peer_problems, self.peer_rows = [], [], []
+        self.warnings, self.peer_warnings = [], []
         _ = self.enterContext(cast(
             AbstractContextManager[object], patch.dict(os.environ, self.environment, clear=True),
         ))
@@ -147,24 +169,37 @@ class BroadcastTests(unittest.TestCase):
             codex_daemon, "loaded_sessions", side_effect=AssertionError("use the fake roster"),
         ))
 
-    def fixture_roster(self, environment: Mapping[str, str], scope: roster.RosterScope) -> roster.Roster:
-        local = roster.Roster(self.rows, self.problems)
+    def fixture_roster(
+        self, environment: Mapping[str, str], scope: roster.RosterScope, *,
+        membership: staff.StaffSnapshot | None = None,
+    ) -> roster.Roster:
+        _ = membership
+        local = roster.Roster(self.rows, self.problems, self.warnings)
         if isinstance(scope, roster.AllMachines):
             peer = roster.peer_roster(environment)
-            return roster.Roster([*local.entries, *peer.entries], [*local.problems, *peer.problems])
+            return roster.Roster([*local.entries, *peer.entries], [*local.problems, *peer.problems],
+                                 [*local.warnings, *peer.warnings])
         self.assertEqual(scope, roster.ThisMachine())
         return local
 
-    def run_main(self, *arguments: str, here: bool = True, **environment: str) -> tuple[int, str, str]:
+    def run_main(
+        self, *arguments: str, here: bool = True, roster_reads: int = 1, **environment: str,
+    ) -> tuple[int, str, str]:
         output, errors = io.StringIO(), io.StringIO()
-        os.environ["SSH_SNAPSHOT"] = roster.RosterSnapshot(roster.Roster(self.peer_rows, self.peer_problems)).encode()
+        os.environ["SSH_SNAPSHOT"] = roster.RosterSnapshot(
+            roster.Roster(self.peer_rows, self.peer_problems, self.peer_warnings)).encode()
         with (patch.dict(os.environ, environment),
+              patch.object(staff, "runtime_id", return_value=environment.get(
+                  "CLAUDE_CODE_SESSION_ID", self.environment["CLAUDE_CODE_SESSION_ID"])),
               patch.object(roster, "roster", side_effect=self.fixture_roster) as read_roster,
               patch.object(roster, "sender_identity", wraps=roster.sender_identity) as read_identity,
               redirect_stdout(output), redirect_stderr(errors)):
             result = broadcast.main([*(["--here"] if here else []), "--from", "natedev", *arguments])
         if result != 2:
-            read_roster.assert_called_once()
+            if roster_reads == 1:
+                read_roster.assert_called_once()
+            else:
+                self.assertEqual(read_roster.call_count, roster_reads)
             read_identity.assert_called_once()
         return result, output.getvalue(), errors.getvalue()
 
@@ -174,23 +209,110 @@ class BroadcastTests(unittest.TestCase):
         for command in commands:
             self.assertEqual(command[:1], ["--to"])
             self.assertEqual(command[2:4], ["--from", "natedev"])
-            self.assertEqual(command[4:6], ["--here", "--text"])
-            self.assertEqual(len(command), 7)
+            self.assertIn(command[4:-2], (["--here"], ["--here", "--announcement"]))
+            self.assertEqual(command[-2], "--text")
         return commands
 
     def sent_texts(self) -> dict[str, str]:
         commands = self.sends()
         addresses = [command[1] for command in commands]
         self.assertEqual(len(addresses), len(set(addresses)), "an address was sent twice")
-        return {command[1]: command[6] for command in commands}
+        return {command[1]: command[command.index("--text") + 1] for command in commands}
+
+    def producer_staff_file(self, members: Mapping[str, str]) -> str:
+        record = staff.StaffSnapshot(tuple(
+            staff.StaffRow(staff.native_id(str(uuid4())), "producer", name, staff.StaffRoot(),
+                           current_session=staff.native_id(session))
+            for name, session in members.items()
+        ))
+        path = self.root / "staff.json"
+        _ = path.write_text(record.encode(), encoding="utf-8")
+        return str(path)
+
+    def test_producers_reach_both_machines_by_current_staff_session(self) -> None:
+        sender, local, peer, offline = (str(uuid4()) for _ in range(4))
+        self.rows.extend([
+            entry("natedev", f"session:{sender}"),
+            entry("local", f"session:{local}"),
+            entry("peer", "session:unregistered"),
+        ])
+        peer_row = replace(entry("peer", f"codex:{peer}", kind="codex", thread=roster.CodexThread(peer)),
+                           machine="mac")
+        self.peer_rows = [peer_row, peer_row]
+        staff_file = self.producer_staff_file({
+            "natedev": sender, "local": local, "peer": peer, "offline": offline,
+        })
+        message = "From the user (via natedev): Keep these words."
+        result, output, errors = self.run_main("--producers", message, here=False,
+                                              STAFF_FILE=staff_file, CLAUDE_CODE_SESSION_ID=sender)
+        self.assertEqual((result, errors), (0, ""), output)
+        expected = f"{message}\n\nSent directly to producers on fixture and mac; do not pass it on."
+        self.assertEqual(self.sent_texts(), {f"session:{local}": expected})
+        self.assertEqual([(command[1], command[-1]) for command in self.peer_sends()], [(f"codex:{peer}", expected)])
+        self.assertRegex(output.splitlines()[-2], r"^2 sent in \d+ s$")
+
+    def test_producer_broadcast_uses_one_staff_snapshot(self) -> None:
+        session = staff.native_id(str(uuid4()))
+        address = f"session:{session}"
+        member = staff.StaffRow(staff.native_id(str(uuid4())), "producer", "local", staff.StaffRoot(),
+                                current_session=session)
+        membership = staff.StaffSnapshot((member,))
+        unreadable = staff.StaffUnreadable("cannot read the staff fixture")
+        local = roster.Roster([entry(member.name, address)], [])
+        for first_read in (unreadable, membership):
+            with self.subTest(first_read=first_read):
+                output, errors = io.StringIO(), io.StringIO()
+                with (patch.object(staff, "initial_snapshot", side_effect=[first_read, membership]) as read,
+                      patch.object(roster, "_local_roster", return_value=local) as build,
+                      redirect_stdout(output), redirect_stderr(errors)):
+                    result = broadcast.main(["--here", "--from", "natedev", "--producers", "Review update."])
+                read.assert_called_once_with()
+                self.assertNotIn("producers - none on this machine", output.getvalue())
+                if isinstance(first_read, staff.StaffUnreadable):
+                    self.assertEqual(result, 1, output.getvalue())
+                    self.assertIn(f"producers - NOT sent: staff membership: {unreadable}", output.getvalue())
+                    build.assert_not_called()
+                    self.assertEqual(self.sends(), [])
+                else:
+                    self.assertEqual((result, errors.getvalue()), (0, ""), output.getvalue())
+                    build.assert_called_once()
+                    supplied = cast(staff.StaffSnapshot, build.call_args.kwargs["membership"])
+                    self.assertIs(supplied, membership)
+                    self.assertEqual([command[1] for command in self.sends()], [address])
+
+    def test_producer_with_open_review_reports_held_on_the_peer(self) -> None:
+        peer = str(uuid4())
+        self.peer_rows = [replace(entry("registry name", f"session:{peer}"), machine="mac")]
+        staff_file = self.producer_staff_file({"reviewing": peer})
+        result, output, errors = self.run_main("--producers", "Review update.", here=False,
+                                              STAFF_FILE=staff_file, KEPT_FOR=f"session:{peer}")
+        self.assertEqual((result, errors), (0, ""), output)
+        self.assertIn(f"mac: reviewing [session:{peer}] - held: in a review", output)
+        self.assertEqual([command[1] for command in self.peer_sends()], [f"session:{peer}"])
+        self.assertRegex(output.splitlines()[-2], r"^0 sent in \d+ s$")
 
     def test_all_reaches_every_role_at_once_and_never_the_sender(self) -> None:
+        worker = self.rows[4]
+        inactive = {
+            "closed": "closed",
+            "stopped": "stopped; pane w1:p2",
+            "unknown": "unknown; pane w1:p3: process evidence is unavailable",
+            "incomplete": "incomplete: pane evidence is incomplete",
+        }
+        for state, reason in inactive.items():
+            closure = roster.WorkerClosure.CONFIRMED if state == "closed" else roster.WorkerClosure.UNCONFIRMED
+            self.rows.append(replace(worker, name=f"{state} worker", status=reason,
+                                     reach=roster.CannotReceiveMessages(reason),
+                                     thread=roster.CodexThread(f"thread-{state}"), worker_closure=closure))
         result, output, errors = self.run_main("--all", "From the user: stop builds.", TOGETHER="5")
         self.assertEqual((result, errors), (0, ""), output)
         self.assertEqual(set(self.sent_texts()), {
             "session:id-hana", "session:id-trunk", "session:id-ups",
             "worker:run-a/fps-impl", "codex:thread-window",
         })
+        for state in inactive:
+            with self.subTest(state=state):
+                self.assertNotIn(f"{state} worker", output)
         self.assertRegex(output.splitlines()[-2], r"^5 sent in \d+ s$")
         for text in self.sent_texts().values():
             self.assertTrue(text.startswith("From the user: stop builds.\n\n"))
@@ -238,7 +360,7 @@ class BroadcastTests(unittest.TestCase):
                     showrunner=roster.UnderShowrunner("show", "runner", "session:runner")),
             replace(base, name="showrunner", role="worker", assignment=roster.WorkerAssignment(
                 "review", "/run", "review", "code6"),
-                    director=roster.UnderDirector("roles-unit", "director", "session:director")),
+                    director=roster.UnderDirector("roles", "director", "session:director")),
             replace(base, name="unit-director", role="freestanding"),
             replace(base, name="held-designer", kind="codex", role="astra-designer",
                     assignment=roster.HeldDesignRole("designer", "/held")),
@@ -248,7 +370,7 @@ class BroadcastTests(unittest.TestCase):
         for group, expected in ((broadcast.Showrunners(), {"misleading-impl"}),
                                 (broadcast.UnitDirectors(), {"code6"}),
                                 (broadcast.Workers(), {"showrunner"}),
-                                (broadcast.WorkersOfUnit("session:director", "roles-unit", "fixture"), {"showrunner"}),
+                                (broadcast.WorkersOfUnit("session:director", "roles", "fixture"), {"showrunner"}),
                                 (broadcast.Agents(), {"showrunner", "unit-director"}),
                                 (broadcast.TopLevel(), {"misleading-impl", "unit-director"}),
                                 (broadcast.AllRoles(), {row.name for row in rows})):
@@ -270,6 +392,86 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual(result, 0, output + errors)
         self.assertEqual(len(self.sends()), 5)
         self.assertEqual(errors.splitlines(), ["broadcast: roster: sessions/broken.json: invalid JSON"])
+
+    def test_kept_messages_report_storage_without_increasing_the_sent_count(self) -> None:
+        peer = replace(entry("Mac Claude", "session:mac-claude"), machine="mac")
+        rows = self.rows
+        for flags, kept, unconfirmed, local_names, expected_exit, sent_count in (
+            ([], "session:id-hana session:mac-claude", "", (), 0, 4),
+            (["--announcement"], "", "session:mac-claude", ("ups",), 1, 1),
+            (["--announcement"], "session:id-hana", "session:mac-claude", ("hana", "ups"), 1, 1),
+        ):
+            with self.subTest(flags=flags, kept=kept, unconfirmed=unconfirmed):
+                self.rows = [row for row in rows if row.name in local_names] if local_names else rows
+                self.peer_rows = [replace(peer, registry_name=roster.RegistryName("bond")) if flags else peer]
+                result, output, errors = self.run_main(
+                    *flags, "--all", "Review update.", here=False, KEPT_FOR=kept, RELAY_UNCONFIRMED=unconfirmed,
+                )
+                self.assertEqual((result, errors), (expected_exit, ""), output)
+                self.assertRegex(output.splitlines()[-2], rf"^{sent_count} sent in \d+ s$")
+                if not flags:
+                    self.assertRegex(output, r"\[session:id-hana\] - kept: in a review")
+                    self.assertIn("mac: session:mac-claude - kept: in a review", output)
+                    continue
+                reason = "queued: relay exit 1: the relay made no SendMessage call"
+                self.assertIn(f"mac: bond [session:mac-claude] - not reached: {reason}", output)
+                self.assertIn("session:id-ups - sent", output)
+                missing = f"mac: bond [session:mac-claude] ({reason})"
+                if kept:
+                    missing = f"show · showrunner [session:id-hana] (kept: in a review) | {missing}"
+                self.assertEqual([line for line in output.splitlines() if "Sessions not reached" in line],
+                                 ["Sessions not reached - " + missing])
+                self.assertNotIn("mac: NOT sent: exit 1", output)
+
+    def test_skipped_and_replaced_messages_do_not_increase_the_sent_count(self) -> None:
+        self.rows = [entry("Local Claude", "session:local-claude")]
+        self.peer_rows = [replace(entry("Mac Claude", "session:mac-claude"), machine="mac")]
+        for flags, expected_exit in (((), 0), (("--announcement",), 1)):
+            with self.subTest(flags=flags):
+                result, output, errors = self.run_main(
+                    *flags, "--all", "The build is ready.", here=False,
+                    SKIPPED_FOR="session:local-claude", REPLACED_FOR="session:mac-claude",
+                )
+                self.assertEqual((result, errors), (expected_exit, ""), output)
+                lines = output.splitlines()
+                self.assertRegex(lines[-2], r"^0 sent in \d+ s$")
+                self.assertRegex(output, r"(?m)^mac: 0 sent in \d+ s$")
+                if flags:
+                    self.assertEqual(lines[:2], [
+                        "session:local-claude - not reached: skipped: inside the repeat window",
+                        "mac: session:mac-claude - not reached: replaced: a newer message took its place",
+                    ])
+                    self.assertEqual([line for line in lines if line.startswith(broadcast.NOT_REACHED_SUMMARY)], [
+                        "Sessions not reached - session:local-claude (skipped: inside the repeat window) | "
+                        + "mac: session:mac-claude (replaced: a newer message took its place)",
+                    ])
+                else:
+                    self.assertEqual(lines[:2], [
+                        "session:local-claude - skipped: inside the repeat window",
+                        "mac: session:mac-claude - skipped: a newer message took its place",
+                    ])
+
+    def test_library_send_returns_the_skip_reason(self) -> None:
+        for reason, expected in (("inside the repeat window", "inside the repeat window"), ("", "skipped")):
+            with self.subTest(reason=reason):
+                done = subprocess.CompletedProcess(["send.py"], 0, f"SKIPPED: {reason}\n", "")
+                with patch.object(subprocess, "run", return_value=done):
+                    self.assertEqual(broadcast.send("session:claude", "natedev", "The build is ready."), expected)
+
+    def test_peer_outcomes_survive_colons_in_session_names(self) -> None:
+        output = [
+            "Build: Mac [session:build] - skipped: inside the repeat window - retry later",
+            "Test - held: Mac [session:test] - sent",
+            "Review: Mac [session:review] - kept: in a review",
+            "Producer: Mac [session:producer] - held: in a review",
+            "Release: Mac [session:release] - NOT sent: relay failed",
+        ]
+        done = subprocess.CompletedProcess(["ssh"], 1, "\n".join(output), "")
+        group = broadcast.WorkersOfUnit("session:director", "build", "mac")
+        with (patch.object(roster, "roster", side_effect=self.fixture_roster),
+              patch.object(subprocess, "run", return_value=done)):
+            deliveries = broadcast.broadcast("natedev", {group: "The build is ready."})
+        self.assertEqual([delivery.outcome for delivery in deliveries], ["skipped", "sent", "kept", "held", "NOT sent"])
 
     def test_showrunners_with_no_members_say_none_and_send_nothing(self) -> None:
         self.rows = [row for row in self.rows if row.role != "showrunner"]
@@ -300,12 +502,18 @@ class BroadcastTests(unittest.TestCase):
         self.assertRegex(output.splitlines()[-2], r"^0 sent in \d+ s$")
 
     def test_a_unit_with_no_workers_says_none_for_its_scoped_group(self) -> None:
-        self.rows = [row for row in self.rows if row.role != "worker"]
-        result, output, errors = self.run_main("--of", "trunk-unit", "--workers", "finish")
-        self.assertEqual((result, errors), (0, ""), output)
-        self.assertEqual(self.sends(), [])
-        self.assertEqual(output.splitlines()[:-2], ["workers of trunk-unit - none on this machine"])
-        self.assertRegex(output.splitlines()[-2], r"^0 sent in \d+ s$")
+        worker = self.rows[4]
+        nonworkers = [row for row in self.rows if row.role != "worker"]
+        closed = replace(worker, status="closed", reach=roster.CannotReceiveMessages("closed"),
+                         worker_closure=roster.WorkerClosure.CONFIRMED)
+        for case, workers in (("no workers", ()), ("only closed workers", (closed,))):
+            with self.subTest(case=case):
+                self.rows = [*nonworkers, *workers]
+                result, output, errors = self.run_main("--of", "trunk", "--workers", "finish")
+                self.assertEqual((result, errors), (0, ""), output)
+                self.assertEqual(self.sends(), [])
+                self.assertEqual(output.splitlines()[:-2], ["workers of trunk - none on this machine"])
+                self.assertRegex(output.splitlines()[-2], r"^0 sent in \d+ s$")
 
     def test_empty_groups_are_named_once_in_command_line_order(self) -> None:
         self.rows = []
@@ -359,7 +567,7 @@ class BroadcastTests(unittest.TestCase):
             with self.subTest(flag=flag):
                 result, output, errors = self.run_main(flag, "merge freeze")
                 self.assertEqual((result, errors), (0, ""), output)
-                latest = next(command[6] for command in self.sends() if command[1] == address)
+                latest = next(command[command.index("--text") + 1] for command in self.sends() if command[1] == address)
                 closing = latest.split("\n\n")[-1]
                 self.assertIn(inside, closing)
                 self.assertNotIn(outside, closing)
@@ -375,7 +583,9 @@ class BroadcastTests(unittest.TestCase):
 
     def test_any_other_arguments_print_the_usage(self) -> None:
         for arguments in ([], ["--everyone", "a"], ["--all"], ["--all", "a", "--units"],
-                          ["--workers", "a", "--of", "trunk"]):
+                          ["--workers", "a", "--of", "trunk"],
+                          ["--production", "hana", "--workers", "a"],
+                          ["--units", "a", "--production", "hana"]):
             with self.subTest(arguments=arguments):
                 result, _output, errors = self.run_main(*arguments)
                 self.assertEqual(result, 2)
@@ -413,7 +623,7 @@ class BroadcastTests(unittest.TestCase):
     def test_all_workers_include_claude_codex_and_orphans_but_no_directors(self) -> None:
         self.rows.extend([
             entry("claude-worker", "session:worker", role="worker",
-                  director=roster.UnderDirector("trunk-unit", "trunk", "session:id-trunk")),
+                  director=roster.UnderDirector("trunk", "trunk", "session:id-trunk")),
             entry("orphan", "worker:orphan/impl", role="worker", kind="codex"),
         ])
         result, output, errors = self.run_main("--workers", "finish")
@@ -456,18 +666,19 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual((result, errors), (0, ""), output)
         self.assertEqual(set(self.sent_texts()), {"worker:run-a/fps-impl"})
         self.assertTrue(self.sent_texts()["worker:run-a/fps-impl"].startswith("finish\n\n"))
-        self.assertIn("workers of trunk-unit", self.sent_texts()["worker:run-a/fps-impl"])
+        self.assertIn("workers of trunk", self.sent_texts()["worker:run-a/fps-impl"])
 
     def test_socketless_directors_workers_are_selected_by_name_and_unit(self) -> None:
         self.rows = [replace(row, reach=roster.CannotReceiveMessages("no messaging socket"))
                      if row.role == "unit director" else row for row in self.rows]
-        for target in ("trunk", "trunk-unit"):
+        for target in ("trunk", "session:id-trunk"):
             with self.subTest(target=target):
                 result, output, errors = self.run_main("--of", target, "--workers", target)
                 self.assertEqual((result, errors), (0, ""), output)
                 commands = self.sends()
                 self.assertTrue(all(command[1] == "worker:run-a/fps-impl" for command in commands))
-                self.assertEqual(sum(command[6].startswith(target + "\n\n") for command in commands), 1)
+                self.assertEqual(sum(command[command.index("--text") + 1].startswith(target + "\n\n")
+                                     for command in commands), 1)
         self.assertEqual(len(self.sends()), 2)
 
     def test_socketless_directors_keep_their_session_addresses_in_usage_errors(self) -> None:
@@ -487,10 +698,10 @@ class BroadcastTests(unittest.TestCase):
     def test_of_matching_two_directors_is_a_usage_error_with_both_addresses(self) -> None:
         self.rows.extend([
             entry("trunk", "session:second-trunk", role="unit director",
-                  director=roster.DirectsUnit("trunk-unit"),
+                  director=roster.DirectsUnit("trunk"),
                   showrunner=roster.UnderShowrunner("other", "natedev", "session:id-natedev")),
         ])
-        for target in ("trunk", "trunk-unit"):
+        for target in ("trunk", "trunk"):
             with self.subTest(target=target):
                 result, _output, errors = self.run_main("--of", target, "--workers", "finish")
                 self.assertEqual(result, 2)
@@ -499,15 +710,24 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual(self.sends(), [])
 
     def test_unknown_unit_names_the_known_units(self) -> None:
-        result, _output, errors = self.run_main("--of", "unknown-unit", "--workers", "finish")
+        result, _output, errors = self.run_main("--of", "unknown", "--workers", "finish")
         self.assertEqual(result, 2)
-        self.assertIn("unknown-unit", errors)
-        self.assertIn("trunk-unit", errors)
+        self.assertIn("unknown", errors)
+        self.assertIn("trunk", errors)
         self.assertEqual(self.sends(), [])
+        with self.subTest(scope="production"):
+            self.peer_rows = [replace(entry("remote runner", "session:remote-runner", role="showrunner",
+                                           showrunner=roster.RunsProduction("remote")), machine="mac")]
+            result, _output, errors = self.run_main("--production", "unknown", "--units", "finish", here=False)
+            self.assertEqual(result, 2)
+            self.assertIn("unknown production unknown; known showrunners:", errors)
+            for address in ("session:id-hana", "session:id-natedev", "session:remote-runner"):
+                self.assertIn(address, errors)
+            self.assertEqual(self.sends() + self.peer_sends(), [])
 
-    def test_unmessageable_reviewers_report_both_director_states_without_failure(self) -> None:
+    def test_broadcast_omits_blind_reviewers(self) -> None:
         for name, relationship in (
-            ("reviewer", roster.UnderDirector("trunk-unit", "trunk", "session:id-trunk")),
+            ("reviewer", roster.UnderDirector("trunk", "trunk", "session:id-trunk")),
             ("orphan reviewer", roster.NoDirector()),
         ):
             self.rows.append(replace(
@@ -517,25 +737,24 @@ class BroadcastTests(unittest.TestCase):
         result, output, errors = self.run_main("--workers", "finish")
         self.assertEqual((result, errors), (0, ""), output)
         self.assertEqual(set(self.sent_texts()), {"worker:run-a/fps-impl"})
-        self.assertIn("reviewer cannot take messages (blind reviewer); contact its unit director trunk or wait", output)
-        self.assertIn("orphan reviewer cannot take messages (blind reviewer)", output)
+        self.assertNotIn("reviewer", output)
         self.assertRegex(output.splitlines()[-2], r"^1 sent in \d+ s$")
 
-    def test_between_turns_worker_is_reported_without_a_send_or_failure(self) -> None:
-        self.rows.append(replace(
+    def test_workers_group_with_only_a_worker_between_turns_is_empty(self) -> None:
+        self.rows = [replace(
             entry("waiting", "", role="worker", kind="codex",
-                  director=roster.UnderDirector("trunk-unit", "trunk", "session:id-trunk")),
+                  director=roster.UnderDirector("trunk", "trunk", "session:id-trunk")),
             reach=roster.CannotReceiveMessages("between turns; its unit director resumes it"),
-        ))
+        )]
         result, output, errors = self.run_main("--workers", "finish")
         self.assertEqual((result, errors), (0, ""), output)
-        self.assertEqual(len(self.sends()), 1)
-        self.assertIn("between turns; its unit director resumes it", output)
-        self.assertIn("contact its unit director trunk or wait", output)
+        self.assertEqual(self.sends(), [])
+        self.assertEqual(output.splitlines()[:-2], ["workers - none on this machine"])
+        self.assertRegex(output.splitlines()[-2], r"^0 sent in \d+ s$")
 
     def test_top_level_includes_independent_directors_but_excludes_workers_and_codex(self) -> None:
         self.rows.extend([
-            entry("solo", "session:solo", role="unit director", director=roster.DirectsUnit("solo-unit")),
+            entry("solo", "session:solo", role="unit director", director=roster.DirectsUnit("solo")),
             entry("unhosted", "session:unhosted", role="unit director", director=roster.DirectsUnit("unhosted"),
                   showrunner=roster.ProductionWithoutRunningShowrunner("gone")),
             entry("claude worker", "session:worker", role="worker"),
@@ -625,26 +844,109 @@ class BroadcastTests(unittest.TestCase):
             {"worker:run-a/impl": "A text", "worker:run-b/impl": "B text"},
         )
 
+    def test_broadcast_replays_showrunner_and_director_texts_in_one_ssh_call(self) -> None:
+        self.peer_rows = [
+            replace(entry("peer runner", "session:peer-runner", role="showrunner"), machine="mac"),
+            replace(entry("peer director", "session:peer-director", role="unit director"), machine="mac"),
+        ]
+        os.environ["SSH_SNAPSHOT"] = roster.RosterSnapshot(roster.Roster(self.peer_rows, [])).encode()
+        with (patch.object(staff, "runtime_id", return_value="id-natedev"),
+              patch.object(roster, "roster", side_effect=self.fixture_roster) as read,
+              redirect_stdout(io.StringIO()) as output):
+            deliveries = broadcast.broadcast("natedev", {
+                broadcast.Showrunners(): "Runner update",
+                broadcast.UnitDirectors(): "Director update",
+            })
+            self.assertTrue(broadcast.report(deliveries))
+
+        read.assert_called_once_with(os.environ, roster.ThisMachine(), membership=None)
+        self.assertCountEqual([command[1] for command in self.sends()], ["session:id-hana", "session:id-trunk"])
+        calls = self.ssh_calls()
+        self.assertEqual(len(calls), 1)
+        remote = shlex.split(calls[0][-1])
+        self.assertEqual(remote[remote.index("--here"):],
+                         ["--here", "--from", "natedev", "--showrunners", "Runner update",
+                          "--all-units", "Director update"])
+        self.assertIn("mac: showrunner [session:peer-runner] - sent", output.getvalue())
+        self.assertIn("mac: unit director [session:peer-director] - sent", output.getvalue())
+
     def test_here_never_runs_ssh_and_every_recipient_send_stays_here(self) -> None:
         result, output, errors = self.run_main("--all", "stop")
         self.assertEqual((result, errors), (0, ""), output)
         self.assertEqual(self.ssh_calls(), [])
         self.assertTrue(self.sends())
         self.assertTrue(all("--here" in command for command in self.sends()))
+        self.assertFalse(any("--announcement" in command for command in self.sends()))
 
     def test_both_machines_deliver_each_selected_recipient_once_and_name_both_in_the_closing_line(self) -> None:
         self.peer_rows = [replace(entry("Mac Claude", "session:mac-claude"), machine="mac"),
                           replace(entry("Mac Codex", "codex:mac-thread", kind="codex"), machine="mac")]
-        result, output, errors = self.run_main("--all", "all", "--agents", "agents", here=False)
+        result, output, errors = self.run_main("--announcement", "--all", "all", "--agents", "agents", here=False)
         self.assertEqual((result, errors), (0, ""), output)
         self.assertEqual(len(self.sends()), 5)
         peer = self.peer_sends()
         self.assertCountEqual([command[1] for command in peer], ["session:mac-claude", "codex:mac-thread"])
         self.assertTrue(all("--here" in command for command in peer))
+        for machine, commands in (("local", self.sends()), ("peer", peer)):
+            with self.subTest(machine=machine):
+                self.assertTrue(all("--announcement" in command for command in commands))
         self.assertTrue(all(command[command.index("--text") + 1].startswith("agents\n\n") for command in peer))
         self.assertIn("mac: session:mac-claude - sent", output)
+        self.assertNotIn("Sessions not reached", output)
         self.assertIn("fixture and mac", output.splitlines()[-1])
+        for target, runner_machine in (("hana", "fixture"), ("session:id-hana", "mac")):
+            with self.subTest(production=target, runner_machine=runner_machine):
+                case = BroadcastTests("runTest")
+                case.setUp()
+                try:
+                    runner = case.rows[0]
+                    case.rows.append(entry("foreign unit", "session:foreign-unit", role="unit director",
+                        showrunner=roster.UnderShowrunner("show", "other", "session:id-natedev"),
+                        director=roster.DirectsUnit("foreign")))
+                    case.peer_rows = [
+                        replace(entry("fps", "session:peer-fps", role="unit director",
+                            showrunner=roster.UnderShowrunner("show", "hana", "session:id-hana"),
+                            director=roster.DirectsUnit("fps")), machine="mac"),
+                        replace(entry("foreign unit", "session:peer-foreign", role="unit director",
+                            showrunner=roster.UnderShowrunner("show", "other", "session:id-natedev"),
+                            director=roster.DirectsUnit("foreign")), machine="mac"),
+                        replace(case.rows[4], machine="mac"),
+                    ]
+                    if runner_machine == "mac":
+                        case.rows.remove(runner)
+                        case.peer_rows.append(replace(runner, machine="mac"))
+                    result, output, errors = case.run_main("--production", target, "--units", "production rule", here=False)
+                    self.assertEqual((result, errors), (0, ""), output)
+                    self.assertEqual([command[1] for command in case.sends()], ["session:id-trunk"])
+                    self.assertEqual([command[1] for command in case.peer_sends()], ["session:peer-fps"])
+                    for command in case.sends() + case.peer_sends():
+                        text = command[command.index("--text") + 1]
+                        self.assertTrue(text.startswith("production rule\n\n"))
+                        self.assertIn("unit directors of show", text)
+                        self.assertIn("fixture and mac", text)
+                    self.assertIn("unit directors of show", output.splitlines()[-1])
+                finally:
+                    case.doCleanups()
         self.assertEqual(len(self.ssh_calls()), 1)
+
+        with self.subTest(production="warnings only"):
+            case = BroadcastTests("runTest")
+            case.setUp()
+            try:
+                case.warnings = ["local account attribution unavailable"]
+                case.peer_warnings = ["peer account attribution unavailable"]
+                case.peer_rows = [replace(case.rows[2], machine="mac", name="fps",
+                                         session=roster.ClaudeSession("peer-fps"),
+                                         reach=roster.Messageable("session:peer-fps"))]
+                result, output, errors = case.run_main("--production", "hana", "--units", "rule", here=False)
+                self.assertEqual(result, 0, output + errors)
+                self.assertEqual([command[1] for command in case.sends()], ["session:id-trunk"])
+                self.assertEqual([command[1] for command in case.peer_sends()], ["session:peer-fps"])
+                self.assertIn("warning: local account attribution unavailable", errors)
+                self.assertIn("warning: mac: peer account attribution unavailable", errors)
+                self.assertNotIn("NOT sent", output)
+            finally:
+                case.doCleanups()
 
     def test_remote_run_clears_sender_identities_and_leaves_every_peer_row_in(self) -> None:
         self.peer_rows = [replace(entry("same id", "session:id-natedev"), machine="mac"),
@@ -659,10 +961,16 @@ class BroadcastTests(unittest.TestCase):
         self.assertIn("-u CLAUDE_CODE_SESSION_ID", command)
 
     def test_unreachable_peer_prints_one_failed_machine_line_while_local_sends_continue(self) -> None:
-        result, output, errors = self.run_main("--all", "all", here=False, SSH_FAIL="1")
-        self.assertEqual(result, 1, errors)
-        self.assertEqual(len(self.sends()), 5)
-        self.assertEqual(len([line for line in output.splitlines() if "mac:" in line and "NOT sent" in line]), 1)
+        for flags, summary in (((), []), (("--announcement",), [broadcast.NOT_REACHED_SUMMARY + "mac (ssh: connection refused)"])):
+            with self.subTest(flags=flags):
+                for path in self.root.glob("send-*.json"):
+                    path.unlink()
+                result, output, errors = self.run_main(*flags, "--all", "all", here=False, SSH_FAIL="1")
+                self.assertEqual(result, 1, errors)
+                self.assertEqual(len(self.sends()), 5)
+                self.assertEqual(len([line for line in output.splitlines() if "mac:" in line and "NOT sent" in line]), 1)
+                self.assertEqual([line for line in output.splitlines() if line.startswith(broadcast.NOT_REACHED_SUMMARY)],
+                                 summary)
 
     def test_recording_sender_is_forwarded_only_when_selected_in_the_environment(self) -> None:
         for selected in (True, False):
@@ -697,10 +1005,10 @@ class BroadcastTests(unittest.TestCase):
 
     def test_of_a_peer_director_uses_its_resolved_identity_and_only_its_machine(self) -> None:
         director = replace(entry("peer director", "session:peer-director", role="unit director",
-                                 director=roster.DirectsUnit("peer-unit")), machine="mac",
+                                 director=roster.DirectsUnit("peer")), machine="mac",
                            reach=roster.CannotReceiveMessages("no messaging socket"))
         worker = replace(entry("impl", "worker:peer/impl", kind="codex", role="worker",
-                               director=roster.UnderDirector("peer-unit", "peer director", "session:peer-director")), machine="mac")
+                               director=roster.UnderDirector("peer", "peer director", "session:peer-director")), machine="mac")
         self.peer_rows = [director, worker]
         result, output, errors = self.run_main("--of", "peer director", "--workers", "finish", here=False)
         self.assertEqual((result, errors), (0, ""), output)
@@ -712,24 +1020,118 @@ class BroadcastTests(unittest.TestCase):
 
     def test_of_a_name_shared_across_machines_refuses_before_any_delivery(self) -> None:
         self.peer_rows = [replace(entry("trunk", "session:peer-trunk", role="unit director",
-                                       director=roster.DirectsUnit("peer-unit")), machine="mac")]
+                                       director=roster.DirectsUnit("peer")), machine="mac")]
         result, output, errors = self.run_main("--all", "all", "--of", "trunk", "--workers", "finish", here=False)
         self.assertEqual(result, 2, output + errors)
         self.assertIn("session:id-trunk", errors)
         self.assertIn("session:peer-trunk", errors)
         self.assertEqual(self.sends() + self.peer_sends(), [])
         self.assertTrue(all("roster.py" in call[-1] for call in self.ssh_calls()))
+        with self.subTest(scope="production"):
+            self.peer_rows.append(replace(entry("hana", "session:peer-hana", role="showrunner",
+                                               showrunner=roster.RunsProduction("peer")), machine="mac"))
+            result, output, errors = self.run_main("--all", "all", "--production", "hana", "--units", "finish", here=False)
+            self.assertEqual(result, 2, output + errors)
+            self.assertIn("matches more than one showrunner", errors)
+            self.assertIn("session:id-hana", errors)
+            self.assertIn("session:peer-hana", errors)
+            self.assertEqual(self.sends() + self.peer_sends(), [])
 
     def test_of_refuses_before_delivery_when_the_peer_cannot_prove_director_uniqueness(self) -> None:
-        result, output, errors = self.run_main(
-            "--of", "trunk", "--workers", "finish", here=False, SSH_FAIL="1",
-        )
+        for scope, target, group in (("--of", "trunk", "--workers"), ("--production", "hana", "--units")):
+            with self.subTest(scope=scope):
+                result, output, errors = self.run_main(
+                    scope, target, group, "finish", here=False, SSH_FAIL="1",
+                )
+                self.assertEqual(result, 1, output + errors)
+                self.assertEqual(self.sends() + self.peer_sends(), [])
+                self.assertEqual(len([line for line in output.splitlines() if "NOT sent" in line]), 1)
+                self.assertTrue(all("roster.py" in call[-1] for call in self.ssh_calls()))
+
+        for scope, target, here, local_problems, peer_problems in (
+            ("--production", "hana", False, ["Claude session records: cannot list /local/sessions"], []),
+            ("--production", "hana", False, [], ["Claude session records: cannot list /peer/sessions"]),
+            ("--resolved-production", json.dumps(["session:id-hana", "show"]), True,
+             ["Claude session records: cannot list /peer/sessions"], []),
+        ):
+            with self.subTest(scope=scope, local=local_problems, peer=peer_problems):
+                case = BroadcastTests("runTest")
+                case.setUp()
+                try:
+                    case.problems = local_problems
+                    case.peer_problems = peer_problems
+                    result, output, errors = case.run_main(
+                        "--all", "all", scope, target, "--units", "finish", here=here)
+                    self.assertEqual(result, 1, output + errors)
+                    self.assertEqual(case.sends() + case.peer_sends(), [])
+                    failed = [line for line in output.splitlines() if "NOT sent" in line]
+                    self.assertEqual(len(failed), 1, output)
+                    self.assertIn((local_problems or peer_problems)[0], failed[0])
+                    self.assertTrue(all("roster.py" in call[-1] for call in case.ssh_calls()))
+                finally:
+                    case.doCleanups()
+
+    def test_production_sends_when_unreadable_records_clear_on_the_second_read(self) -> None:
+        self.problems = [roster.UnreadableSessionRecordProblem("Claude session records: cannot read /local/1.json")]
+        self.peer_problems = [roster.UnreadableSessionRecordProblem("Claude session records: cannot read /peer/2.json")]
+        self.peer_rows = [replace(self.rows[2], machine="mac", name="fps",
+                                  session=roster.ClaudeSession("peer-fps"),
+                                  reach=roster.Messageable("session:peer-fps"))]
+        recovered = entry("recovered", "session:recovered", role="unit director",
+                          showrunner=self.rows[2].showrunner, director=roster.DirectsUnit("recovered"))
+        retry_policy = replace(sessions.retry_policy(), registry_delay_seconds=0.37)
+
+        def clear_unreadable_records(_seconds: float) -> None:
+            self.problems.clear()
+            self.rows = [*self.rows, recovered]
+            os.environ["SSH_SNAPSHOT"] = roster.RosterSnapshot(roster.Roster(self.peer_rows, [])).encode()
+
+        retry_delay = Mock(side_effect=clear_unreadable_records)
+        with (patch.object(sessions, "retry_policy", return_value=retry_policy),
+              patch.object(broadcast, "time", wraps=time, sleep=retry_delay)):
+            result, output, errors = self.run_main("--production", "hana", "--units", "rule",
+                                                   here=False, roster_reads=2)
+
+        retry_delay.assert_called_once_with(retry_policy.registry_delay_seconds)
+        self.assertEqual((result, errors), (0, ""), output)
+        self.assertCountEqual([command[1] for command in self.sends()], ["session:id-trunk", "session:recovered"])
+        self.assertEqual([command[1] for command in self.peer_sends()], ["session:peer-fps"])
+        self.assertEqual(sum("roster.py" in call[-1] for call in self.ssh_calls()), 2)
+
+    def test_production_sends_nothing_when_a_record_stays_unreadable(self) -> None:
+        problem = roster.UnreadableSessionRecordProblem("Claude session records: cannot read /peer/2.json")
+        self.peer_problems = [problem]
+
+        retry_delay = Mock(return_value=None)
+        with patch.object(broadcast, "time", wraps=time, sleep=retry_delay):
+            result, output, errors = self.run_main("--production", "hana", "--units", "rule",
+                                                   here=False, roster_reads=2)
+
+        retry_delay.assert_called_once_with(sessions.retry_policy().registry_delay_seconds)
         self.assertEqual(result, 1, output + errors)
+        self.assertIn(f"NOT sent: mac: {problem}", output)
         self.assertEqual(self.sends() + self.peer_sends(), [])
-        self.assertEqual(len([line for line in output.splitlines() if "NOT sent" in line]), 1)
+        self.assertEqual(len(self.ssh_calls()), 2)
         self.assertTrue(all("roster.py" in call[-1] for call in self.ssh_calls()))
 
-    def test_refusal_advice_reports_worker_and_socketless_states_without_failure(self) -> None:
+    def test_production_sends_nothing_without_a_retry_for_other_problems(self) -> None:
+        self.problems = [roster.UnreadableSessionRecordProblem("Claude session records: cannot read /local/1.json")]
+        self.peer_problems = ["Claude session records: cannot read /peer/2.json"]
+
+        retry_delay = Mock(return_value=None)
+        with patch.object(broadcast, "time", wraps=time, sleep=retry_delay):
+            result, output, errors = self.run_main("--all", "all", "--production", "hana", "--units", "rule",
+                                                   here=False)
+
+        retry_delay.assert_not_called()
+        self.assertEqual(result, 1, output + errors)
+        self.assertIn("NOT sent:", output)
+        self.assertIn(f"mac: {self.peer_problems[0]}", errors)
+        self.assertEqual(self.sends() + self.peer_sends(), [])
+        self.assertEqual(len(self.ssh_calls()), 1)
+        self.assertIn("roster.py", self.ssh_calls()[0][-1])
+
+    def test_broadcast_reports_refusal_advice_for_socketless_nonworkers(self) -> None:
         self.rows = [
             replace(entry("owned", "", role="worker", kind="codex",
                           director=roster.UnderDirector("unit", "director", "session:director")),
@@ -738,13 +1140,19 @@ class BroadcastTests(unittest.TestCase):
                     reach=roster.CannotReceiveMessages("between turns; no unit director is running")),
             replace(entry("Claude", "session:socketless"), reach=roster.CannotReceiveMessages("no messaging socket")),
         ]
-        result, output, errors = self.run_main("--all", "all")
-        self.assertEqual((result, errors), (0, ""), output)
-        self.assertIn("owned cannot take messages (blind reviewer); contact its unit director director or wait\n", output)
-        self.assertIn("orphan cannot take messages (between turns; no unit director is running)\n", output)
-        self.assertIn("Claude cannot take messages (no messaging socket); wait for it to open its messaging socket, then read the roster again and send again\n", output)
-        self.assertNotIn("NOT sent", output)
-        self.assertEqual(self.sends(), [])
+        for flags, expected_exit in (([], 0), (["--announcement"], 1)):
+            with self.subTest(flags=flags):
+                result, output, errors = self.run_main(*flags, "--all", "all")
+                self.assertEqual((result, errors), (expected_exit, ""), output)
+                if flags:
+                    self.assertEqual(output.splitlines()[:-2], [
+                        "session:socketless - not reached: no messaging socket",
+                        "Sessions not reached - session:socketless (no messaging socket)",
+                    ])
+                else:
+                    self.assertEqual(len(output.splitlines()[:-2]), 1)
+                    self.assertIn("Claude cannot take messages (no messaging socket); wait for it to open its messaging socket, then read the roster again and send again\n", output)
+                self.assertEqual(self.sends(), [])
 
     def test_a_recipient_disappearing_after_roster_read_is_never_looked_up_on_peer(self) -> None:
         result, output, errors = self.run_main("--units", "finish", REFUSED="session:id-trunk")

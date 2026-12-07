@@ -1,6 +1,6 @@
 # Folder names expected in ~/rust on natedev and on the Mac, one per line. folder_audit.py names
 # every other folder there that is idle for a day. Add a name here when a long-lived checkout or
-# worktree comes; scratch goes in ~/rust/repro through scratch.py, never here.
+# worktree comes; scratch goes through scratch.py, never here.
 .claude
 bevy
 bevy-0.20.0
@@ -50,5 +50,4 @@ bevy_enhanced_input
 blender
 cache-apt-pkgs-action
 hana videos
-hana_catalyst_mac  # mac_run.sh standing clone: it fetches and builds here on every Mac run
 worktrees

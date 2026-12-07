@@ -1,48 +1,30 @@
 #!/usr/bin/env bash
-# Admit when MemAvailable covers this step, pending starts, and earlyoom's
-# 5% reserve. Running steps use measured resident plus swap memory.
-# The gate does not charge their historical peaks again. At
-# BUILDLOG_MEM_WAIT_LIMIT_S the gate prints one notice and goes on waiting, and
-# the step becomes first in line. BUILDLOG_MEM_WAIT_SINCE (epoch seconds) keeps
-# the place of a step that waits again; the gate sets BUILDLOG_MEM_WAIT_FROM. The first check resolves git and history;
-# held polls read meminfo, process trees and the ledger under its lock. Release starts
-# Python once more. With hana nextest's 5,397 index rows, measured first check
-# 431 ms, cached poll 102 ms, and release 97 ms (temporary ledger and real
-# read-only index, 2026-10-06 PDT).
-#
-# LINT_QUEUE_LEAVE_HOOK, when set, is a shell command run on every held poll
-# after the first; status 0 ends the wait with BUILDLOG_MEM_OUTCOME=LeftQueue
-# and no reservation, so the caller can run the step elsewhere. A poll that
-# admits never runs it: a step that can start here starts at once.
-# verify's Mac hook atomically claims capacity before returning success.
+# Each step uses one client process to wait for the admission service.
 
 BUILD_OVERRIDE_GUARD_DIR="${BASH_SOURCE[0]%/*}"
 [[ "$BUILD_OVERRIDE_GUARD_DIR" != "${BASH_SOURCE[0]}" ]] || BUILD_OVERRIDE_GUARD_DIR=.
 source "$BUILD_OVERRIDE_GUARD_DIR/../build_hold/override_guard.sh" || exit 2
 build_override_refusal "${BASH_SOURCE[0]}" lint/memory_gate.sh || exit 2
+BUILD_HELPER_ROOT="$(build_helper_root "${BASH_SOURCE[0]}")" || exit 2
 UNIT_ENV_SHIM="${BASH_SOURCE[0]%/*}/../lib/unit_env.sh"
 [[ ! -r "$UNIT_ENV_SHIM" ]] || source "$UNIT_ENV_SHIM"
-BUILD_TARGETS_SCRIPT="${BUILD_TARGETS_SCRIPT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../build_targets" && pwd)/build_targets.py}"
-BUILDLOG_MEM_ADMIT_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/memory_admit.py"
-USER_ZONE_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../lib" && pwd)/user_zone.py"
+BUILD_TARGETS_SCRIPT="${BUILD_TARGETS_SCRIPT:-$BUILD_HELPER_ROOT/build_targets/build_targets.py}"
+BUILDLOG_MEM_ADMIT_SCRIPT="$BUILD_HELPER_ROOT/build_queue/admission_client.py"
+# The build queue is the one way in: steps admit, launch and release through queue_place.py.
+BUILDLOG_QUEUE_PLACE_SCRIPT="$BUILD_HELPER_ROOT/build_queue/queue_place.py"
+BUILDLOG_MEM_PY="$BUILD_HELPER_ROOT/lib/py"
 
-# A rejoined wait reports its full age; a fresh wait retains the local
-# elapsed clock (also used by launch callers with no queue identity).
-buildlog_memory_wait_time() {
-    if [[ -n "${BUILDLOG_MEM_WAIT_SINCE:-}" ]]; then
-        BUILDLOG_MEM_WAIT_S=$(( ${EPOCHSECONDS:-$(date +%s)} - BUILDLOG_MEM_WAIT_FROM ))
-        (( BUILDLOG_MEM_WAIT_S >= 0 )) || BUILDLOG_MEM_WAIT_S=0
-    else
-        BUILDLOG_MEM_WAIT_S=$(( SECONDS - $1 ))
-    fi
-}
+# Each new wait uses its own identity. Rejoining callers restore it after sourcing.
+BUILDLOG_MEM_WAIT_SINCE="" BUILDLOG_MEM_WAIT_FIRST_FILE=""
+export -n BUILDLOG_MEM_WAIT_SINCE BUILDLOG_MEM_WAIT_FIRST_FILE
 
 buildlog_memory_python() {
-    if [[ -x "$HOME/.claude/scripts/lib/py" ]]; then
-        "$HOME/.claude/scripts/lib/py" "$@"
-    else
-        python3 "$@"
-    fi
+    "$BUILDLOG_MEM_PY" "$@"
+}
+
+buildlog_check_nested_step() {
+    [[ -n "${BUILDLOG_RESERVED_STEP:-}" ]] || return 0
+    buildlog_memory_python "$BUILDLOG_MEM_ADMIT_SCRIPT" check-nested
 }
 
 # Status 0 when the holder directory is missing or readable with no entry.
@@ -68,11 +50,17 @@ build_hold_nothing_held() {
 # no call record.
 BUILDLOG_HOLD_CALL_ID="${BUILDLOG_HOLD_CALL_ID:-}" BUILDLOG_HOLD_CALLER=""
 
+# Linux target slots and their build budget provide admission on the target.
+buildlog_target_admitted() {
+    [[ "${BUILDLOG_CALLER:-}" == verify-linux ]]
+}
+
 # Status 0 when natedev's hold applies to this step's caller. The Mac leg of a
 # test (verify-mac) and every run on the Mac answer to the Mac's claims, not
 # to natedev's hold. Other callers ask the check when the fast path cannot
 # prove that the holder directory is empty.
 build_hold_applies() {
+    buildlog_target_admitted && return 1
     if [[ -n "${BUILDLOG_CALL_ID:-}" && "${BUILDLOG_CALLER:-}" == verify ]]; then return 0; fi
     [[ "${BUILDLOG_CALLER:-}" != verify-mac && "${OSTYPE:-}" != darwin* ]] || return 1
     return 0
@@ -93,11 +81,16 @@ build_hold_call() {
 
 # Only the check's allow status permits local work. Keep hold and leave
 # statuses for callers that wait or select another machine.
-build_check_stop() {
-    local status=$1 reason=$2
+build_check_record_failure() {
+    local reason=$1
     if [[ -n "${BUILDLOG_CHECK_FAILED_FILE:-}" ]]; then
         printf '%s\n' "$reason" > "$BUILDLOG_CHECK_FAILED_FILE" || true
     fi
+}
+
+build_check_stop() {
+    local status=$1 reason=$2
+    build_check_record_failure "$reason"
     printf '%s; step refused\n' "$reason" >&2
     return "$status"
 }
@@ -116,10 +109,11 @@ build_hold_wait_local() {
     build_hold_call
     local waiter_pid status=0 diagnostics output_fd output_pid output_status=0
     local arguments=(wait-local --call-id "$BUILDLOG_HOLD_CALL_ID" --pid "${BUILDLOG_HOLD_PID:-$$}")
+    if [[ -n "${BUILDLOG_PLACEMENT_EPISODE:-}" ]]; then arguments+=(--session "${PLACEMENT_SESSION:-}"); fi
     if [[ -n "$BUILDLOG_HOLD_CALLER" ]]; then arguments+=(--caller "$BUILDLOG_HOLD_CALLER"); fi
     # A held natedev cannot start the step, so the leave hook also runs here:
     # status 75 (LINT_LEFT_QUEUE_STATUS) means another machine is free.
-    if [[ -n "${LINT_QUEUE_LEAVE_HOOK:-${BUILDLOG_MAC_IDLE_HOOK:-}}" ]]; then
+    if [[ -z "${BUILDLOG_PLACEMENT_EPISODE:-}" && -n "${LINT_QUEUE_LEAVE_HOOK:-${BUILDLOG_MAC_IDLE_HOOK:-}}" ]]; then
         arguments+=(--leave-hook "${LINT_QUEUE_LEAVE_HOOK:-$BUILDLOG_MAC_IDLE_HOOK}")
     fi
     diagnostics=$(mktemp "${TMPDIR:-/tmp}/hold-check.XXXXXX") || {
@@ -133,7 +127,7 @@ build_hold_wait_local() {
         return 2
     fi
     output_pid=$!
-    python3 "$BUILD_TARGETS_SCRIPT" "${arguments[@]}" 2>&"$output_fd" &
+    buildlog_memory_python "$BUILD_TARGETS_SCRIPT" "${arguments[@]}" 2>&"$output_fd" &
     waiter_pid=$!
     exec {output_fd}>&-
     wait "$waiter_pid" || status=$?
@@ -157,7 +151,13 @@ build_hold_check_local() {
     if build_hold_nothing_held; then return 0; fi
     build_hold_call
     local status=0
-    python3 "$BUILD_TARGETS_SCRIPT" check-local --caller "${BUILDLOG_HOLD_CALLER:-verify}" || status=$?
+    local session_args=()
+    if [[ -n "${BUILDLOG_PLACEMENT_EPISODE:-}" ]]; then session_args=(--session "${PLACEMENT_SESSION:-}"); fi
+    (
+        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+        buildlog_memory_python "$BUILD_TARGETS_SCRIPT" check-local --caller "${BUILDLOG_HOLD_CALLER:-verify}" \
+            ${session_args[@]+"${session_args[@]}"}
+    ) || status=$?
     build_hold_check_result "$status" check-local
 }
 
@@ -166,160 +166,90 @@ buildlog_memory_refuse() {
     build_check_stop 2 "memory admission check failed ($1)"
 }
 
-buildlog_memory_line_inner() {
-    local kind=$1 available=$2 threshold=$3 need=$4 source=$5 count=$6 promised=$7 running=$8 reserve=$9 summary=${10}
-    local description
-    case "$source" in
-        measured) description="the 90th percentile of $count measured runs" ;;
-        buildlog) description="0.65 of the 90th percentile peak of $count runs" ;;
-        pooled) description="the 90th percentile of $count measured runs of this step in every repo" ;;
-        *) description="no history, so the fallback" ;;
-    esac
-    if [[ "$kind" == first || "$kind" == periodic ]]; then
-        awk -v a="$available" -v t="$threshold" -v n="$need" -v p="$promised" -v m="$running" -v r="$reserve" \
-            -v measured="${13:-0}" -v head_need="${14:-0}" -v head_label="${15:-}" -v kind="$kind" -v minutes="$(( BUILDLOG_MEM_WAIT_S / 60 ))" \
-            -v since="$(TZ="$(buildlog_memory_python "$USER_ZONE_SCRIPT" 2>/dev/null)" date '+%H:%M %Z')" -v repo="${11:-}" -v step="${12:-build}" -v desc="$description" -v summary="$summary" \
-            'BEGIN { subject=(repo == "" ? step : repo " " step); if (kind == "first") printf "waiting for memory since %s: ",since > "/dev/stderr"; else printf "still waiting for memory (%d min): ",minutes > "/dev/stderr"; printf "the machine has %.1f GiB free; a build starts at %.1f (%s needs %.1f GiB",a/1073741824,t/1073741824,subject,n/1073741824 > "/dev/stderr"; if (kind == "first") printf ", %s",desc > "/dev/stderr"; if (head_need>0) printf "; head %s needs %.1f GiB",head_label,head_need/1073741824 > "/dev/stderr"; if (m==0 && summary!="") printf "; %s",summary > "/dev/stderr"; else { printf "; %.1f GiB promised, %.1f GiB measured across %d running steps",p/1073741824,measured/1073741824,m > "/dev/stderr"; if (m>0) printf ": %s",summary > "/dev/stderr"; }; if (r>0) printf "; %.1f GiB kept for earlyoom",r/1073741824 > "/dev/stderr"; print ")" > "/dev/stderr" }'
-    elif [[ "$kind" == left ]]; then
-        printf 'another machine is free after %d min %d s: leaving the memory wait\n' "$(( BUILDLOG_MEM_WAIT_S / 60 ))" "$(( BUILDLOG_MEM_WAIT_S % 60 ))" >&2
-    else
-        printf 'memory free after %d min %d s: starting\n' "$(( BUILDLOG_MEM_WAIT_S / 60 ))" "$(( BUILDLOG_MEM_WAIT_S % 60 ))" >&2
-    fi
-}
-
-buildlog_memory_line() {
-    buildlog_memory_line_inner "$@"
-}
+buildlog_memory_event() { :; }
 
 buildlog_wait_for_memory() {
-    BUILDLOG_MEM_WAIT_S=0 BUILDLOG_MEM_OUTCOME=MeminfoUnavailable BUILDLOG_MEM_RESERVATION=""
-    # This admission gate serves Linux. The Mac uses its claim admission.
-    if [[ "${OSTYPE:-}" == darwin* && -z "${BUILDLOG_MEMINFO+x}" ]]; then
+    buildlog_check_nested_step || return $?
+    BUILDLOG_MEM_WAIT_S=0 BUILDLOG_MEM_OUTCOME=MeminfoUnavailable BUILDLOG_MEM_RESERVATION="" BUILDLOG_MEM_REPLACED=""
+    if [[ -n "${BUILDLOG_SELECTED_LOCAL_GRANT:-}" ]]; then
+        source "$BUILDLOG_SELECTED_LOCAL_GRANT" || return $?
+        return 0
+    fi
+    if buildlog_target_admitted || [[ "${OSTYPE:-}" == darwin* && -z "${BUILDLOG_MEMINFO+x}" ]]; then
         BUILDLOG_MEM_OUTCOME=Granted
         return 0
     fi
-    local meminfo="${BUILDLOG_MEMINFO:-/proc/meminfo}" live_path line available_kb available result error_line
-    local started=0 announced=0 next_notice=60 interval="${BUILDLOG_MEM_POLL_S:-5}" limit="${BUILDLOG_MEM_WAIT_LIMIT_S:-900}"
-    local state threshold need source count promised running reserve summary reservation repo step fresh reason worktree measured head_need head_label fields numeric noticed=0 caller_pid=$BASHPID
-    local cached_repo="" cached_step="" cached_worktree="" cached_need=- cached_source="" cached_count=0
-    [[ "$interval" =~ ^[0-9]+$ && "$interval" -gt 0 ]] || interval=5
-    [[ "$limit" =~ ^[0-9]+$ && "$limit" -ge 0 ]] || limit=900
+    local grant status=0 action=admit owner=$BASHPID
+    local -x BUILDLOG_STEP_PLAN="${BUILDLOG_STEP_PLAN:-}"
+    if [[ -z "${BUILDLOG_RUN:-}" && -z "$BUILDLOG_STEP_PLAN" ]]; then BUILDLOG_STEP_PLAN=1/1; fi
+    grant=$(mktemp) || {
+        buildlog_memory_refuse 'cannot record admission client output'
+        return 2
+    }
     BUILDLOG_MEM_WAIT_FROM="${BUILDLOG_MEM_WAIT_SINCE:-${EPOCHSECONDS:-$(date +%s)}}"
-    if [[ -n "${BUILDLOG_MEM_WAIT_FIRST_FILE:-}" && -s "$BUILDLOG_MEM_WAIT_FIRST_FILE" ]]; then
-        read -r BUILDLOG_MEM_WAIT_FROM < "$BUILDLOG_MEM_WAIT_FIRST_FILE"
+    (( $# > 0 )) || action=launch
+    (
+        set -o pipefail
+        LINT_QUEUE_LEAVE_HOOK="${LINT_QUEUE_LEAVE_HOOK:-}" \
+        BUILDLOG_MAC_IDLE_HOOK="${BUILDLOG_MAC_IDLE_HOOK:-}" \
+        buildlog_memory_python "$BUILDLOG_QUEUE_PLACE_SCRIPT" "$action" --pid "$owner" \
+            --since "$BUILDLOG_MEM_WAIT_FROM" --sidecar "${BUILDLOG_PEAK:+$BUILDLOG_PEAK.cgroup}" \
+            --shell-state "$grant" --wait-events -- "$@" |
+            while IFS= read -r event; do buildlog_memory_event "$event"; done
+    ) || status=$?
+    source "$grant"
+    if (( status == 75 )); then
+        BUILDLOG_MEM_OUTCOME=LeftQueue
+        status=0
+    elif (( status != 0 )); then
+        if [[ "$BUILDLOG_MEM_OUTCOME" != Refused ]]; then
+            buildlog_memory_refuse "admission client failed (exit $status)" || true
+        else
+            build_check_record_failure "${BUILDLOG_MEM_REPLACED:-memory admission client refused the step}"
+        fi
+        BUILDLOG_MEM_OUTCOME=Refused
     fi
-    [[ "$BUILDLOG_MEM_WAIT_FROM" =~ ^[0-9]+$ ]] || { buildlog_memory_refuse 'invalid first wait time'; return 2; }
-    while [[ -r "$meminfo" ]]; do
-        if [[ -n "${BUILDLOG_LIVE_MEMORY_TRIPWIRE:-}" ]]; then
-            if ! live_path=$(realpath -m -- "$meminfo"); then
-                buildlog_memory_refuse 'cannot resolve memory reading path'
-                return 2
-            fi
-            if [[ "$live_path" == /proc/meminfo || "$live_path" == /proc/pressure/memory ]]; then
-                result=$(buildlog_memory_python "$BUILDLOG_MEM_ADMIT_SCRIPT" tripwire "$live_path" 2>&1) || true
-                error_line=${result##*$'\n'}
-                buildlog_memory_refuse "${error_line:-live memory tripwire failed}"
-                return 2
-            fi
-        fi
-        available_kb=""
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            if [[ "$line" =~ ^MemAvailable:[[:space:]]+([0-9]+)[[:space:]]+kB[[:space:]]*$ ]]; then
-                available_kb="${BASH_REMATCH[1]}"
-            fi
-        done < "$meminfo" 2>/dev/null || break
-        [[ -n "$available_kb" ]] || break
-        # A single-write FIFO has no second read for Python. Launch hooks have
-        # no reservation, and their alone threshold is always the old 12 GiB.
-        if [[ -p "$meminfo" && $# -eq 0 ]] && (( 10#$available_kb >= 12582912 )); then
-            BUILDLOG_MEM_OUTCOME=Granted
-            break
-        fi
-        if (( announced != 0 )); then
-            buildlog_memory_wait_time "$started"
-            if (( $# > 0 && BUILDLOG_MEM_WAIT_S >= limit && noticed == 0 )); then
-                noticed=1
-                printf 'still waiting for memory after %d min: this step is now first in line, and no build starts without memory\n' "$(( BUILDLOG_MEM_WAIT_S / 60 ))" >&2
-            fi
-        fi
-        if ! result="$(BUILDLOG_MEM_DETAIL=1 buildlog_memory_python "$BUILDLOG_MEM_ADMIT_SCRIPT" check "$meminfo" "$caller_pid" "${BUILDLOG_PEAK:+$BUILDLOG_PEAK.cgroup}" "$BUILDLOG_MEM_WAIT_FROM" "$cached_repo" "$cached_step" "$cached_worktree" "$cached_need" "$cached_source" "$cached_count" "$@" 2>&1)"; then
-            error_line=${result##*$'\n'}
-            buildlog_memory_refuse "${error_line:-checker returned an error}"
-            return 2
-        fi
-        fields=${result//[^|]/}
-        if [[ "$result" == *$'\n'* || ( ${#fields} != 14 && ${#fields} != 17 ) ]]; then
-            buildlog_memory_refuse 'invalid checker output'
-            return 2
-        fi
-        IFS='|' read -r state threshold need source count promised running reserve summary reservation repo step fresh reason worktree measured head_need head_label <<< "$result"
-        if [[ ${#fields} == 14 ]]; then measured=0 head_need=0; fi
-        case "$state:$reason" in
-            admit:reserved|admit:launch|hold:held|hold:launch) ;;
-            *) buildlog_memory_refuse "invalid admission answer $state:$reason"; return 2 ;;
-        esac
-        case "$source" in
-            measured|buildlog|pooled|fallback) ;;
-            *) buildlog_memory_refuse 'invalid memory source'; return 2 ;;
-        esac
-        for numeric in "$threshold" "$need" "$count" "$promised" "$running" "$reserve" "$fresh" "$measured" "$head_need"; do
-            if [[ ! "$numeric" =~ ^[0-9]+$ ]]; then
-                buildlog_memory_refuse 'invalid memory reading'
-                return 2
-            fi
-        done
-        if [[ "$state" == admit && $# -gt 0 && ( "$reason" != reserved || -z "$reservation" ) ]]; then
-            buildlog_memory_refuse 'step has no memory reservation'
-            return 2
-        fi
-        available=$fresh
-        # A refreshed estimate replaces the shell cache on every answer.
-        cached_repo=$repo cached_step=$step cached_worktree=$worktree
-        cached_need=$need cached_source=$source cached_count=$count
-        if [[ -n "${BUILDLOG_MEM_WAIT_SINCE:-}" ]]; then buildlog_memory_wait_time "$started"; fi
-        if [[ "$state" == admit ]]; then
-            BUILDLOG_MEM_RESERVATION="$reservation"
-            BUILDLOG_MEM_OUTCOME=Granted
-            if (( announced != 0 || BUILDLOG_MEM_WAIT_S > 0 )); then
-                buildlog_memory_line done "$available" "$threshold" "$need" "$source" "$count" "$promised" "$running" "$reserve" "$summary"
-            fi
-            break
-        fi
-        # An app launch (no argv) has no reservation and its hook a 960 s timeout: it alone keeps the limit.
-        if (( $# == 0 && announced != 0 && BUILDLOG_MEM_WAIT_S >= limit )) || (( $# == 0 && limit == 0 )); then
-            buildlog_memory_refuse 'launch wait limit reached without admission'
-            return 2
-        fi
-        if (( announced == 0 )); then
-            if [[ -n "${BUILDLOG_MEM_WAIT_FIRST_FILE:-}" && ! -s "$BUILDLOG_MEM_WAIT_FIRST_FILE" ]]; then
-                printf '%s\n' "$BUILDLOG_MEM_WAIT_FROM" > "$BUILDLOG_MEM_WAIT_FIRST_FILE"
-            fi
-            started=$SECONDS
-            announced=1
-            buildlog_memory_line first "$available" "$threshold" "$need" "$source" "$count" "$promised" "$running" "$reserve" "$summary" "$repo" "$step" "${measured:-0}" "${head_need:-0}" "${head_label:-}"
-        elif [[ -n "${LINT_QUEUE_LEAVE_HOOK:-${BUILDLOG_MAC_IDLE_HOOK:-}}" ]] \
-              && /bin/sh -c "${LINT_QUEUE_LEAVE_HOOK:-$BUILDLOG_MAC_IDLE_HOOK}" </dev/null >/dev/null 2>&1; then
-            BUILDLOG_MEM_OUTCOME=LeftQueue
-            buildlog_memory_line left "$available" "$threshold" "$need" "$source" "$count" "$promised" "$running" "$reserve" "$summary"
-            break
-        elif (( BUILDLOG_MEM_WAIT_S >= next_notice )); then
-            buildlog_memory_line periodic "$available" "$threshold" "$need" "$source" "$count" "$promised" "$running" "$reserve" "$summary" "$repo" "$step" "${measured:-0}" "${head_need:-0}" "${head_label:-}"
-            next_notice=$(( next_notice + 60 ))
-        fi
-        sleep "$interval"
-    done
-    if (( announced != 0 )) || [[ -n "${BUILDLOG_MEM_WAIT_SINCE:-}" ]]; then
-        buildlog_memory_wait_time "$started"
-    fi
-    case "$BUILDLOG_MEM_OUTCOME" in
-        Granted|LeftQueue) return 0 ;;
-        *) buildlog_memory_refuse "cannot read MemAvailable from $meminfo" ;;
-    esac
+    rm -f "$grant"
+    return "$status"
 }
 
 buildlog_release_memory() {
-    local reservation="${BUILDLOG_MEM_RESERVATION:-}"
+    local reservation="${BUILDLOG_MEM_RESERVATION:-}" prelaunch_outcome="${2:-${BUILDLOG_PRELAUNCH_OUTCOME:-retry}}"
     BUILDLOG_MEM_RESERVATION=""
-    [[ -n "$reservation" ]] || return 0
-    buildlog_memory_python "$BUILDLOG_MEM_ADMIT_SCRIPT" release "$reservation" "${1:-0}" >/dev/null 2>&1 || true
+    export BUILDLOG_MEM_CLEANUP_TIMING
+    [[ -n "$reservation" || "$prelaunch_outcome" == abandon ]] || return 0
+    if [[ -n "${BUILDLOG_PLACEMENT_FILE:-}" ]]; then
+        local outcome=done episode="${BUILDLOG_PLACEMENT_EPISODE:-}" cancel_reason=""
+        local prelaunch_reason="${BUILDLOG_MEM_PRELAUNCH_REASON:-}"
+        local finish_args=(finish-step --assignment-file "$BUILDLOG_PLACEMENT_FILE" --status "${1:-0}")
+        if [[ -s "${HOLD_WAIT_DIR:-/nonexistent}/token-lost" ]]; then
+            prelaunch_reason="${prelaunch_reason:-execution token ownership changed}"
+            finish_args+=(--token after-grant)
+        fi
+        if [[ -n "$prelaunch_reason" ]]; then
+            outcome=$prelaunch_outcome
+            finish_args+=(--reason "$prelaunch_reason")
+        fi
+        if [[ "$outcome" == abandon ]]; then
+            cancel_reason=$prelaunch_reason
+        elif ! buildlog_memory_python "$BUILDLOG_MEM_ADMIT_SCRIPT" "${finish_args[@]}" >/dev/null 2>&1; then
+            cancel_reason="finish-step failed"
+        fi
+        if [[ -n "$cancel_reason" ]]; then
+            if buildlog_memory_python "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$episode" \
+                    --pid "${PLACEMENT_OWNER_PID:-$$}" --reason "$cancel_reason" >/dev/null 2>&1; then
+                outcome=abandon
+            else
+                outcome=unresolved
+            fi
+        fi
+        if [[ -n "${BUILDLOG_SELECTED_LOCAL_GRANT:-}" ]]; then
+            printf '%s\t%s\n' "$episode" "$outcome" > "$BUILDLOG_SELECTED_LOCAL_GRANT.outcome" || true
+        fi
+        BUILDLOG_MEM_PRELAUNCH_REASON=""
+        rm -f "${BUILDLOG_SELECTED_LOCAL_GRANT:-/nonexistent}" || true
+        BUILDLOG_SELECTED_LOCAL_GRANT="" BUILDLOG_PLACEMENT_FILE=""
+    else
+        buildlog_memory_python "$BUILDLOG_QUEUE_PLACE_SCRIPT" release "$reservation" "${1:-0}" >/dev/null 2>&1 || true
+    fi
 }

@@ -1,24 +1,29 @@
 #!/usr/bin/env python3
 """Show resident PSS and swap by process kind from /proc.
 
-Ownership is loaded once from the adjacent working_set_owners.json snapshot.
-Regenerate it when production Units / Owns cells change. The command writes
-nothing. Unknown ownership is printed as unassigned.
+Ownership comes from the staff worktree that contains each process's working folder.
+The command writes nothing. Unknown ownership is printed as unassigned.
 PSS shares resident pages between the processes that map them. It excludes
 kernel memory and unmapped cache, so it is not the machine's used memory.
 """
 
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import fnmatch
 import json
 import os
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
 from typing import cast
 
+from scripts.production import session_staff, staff
+from scripts.agents import remote
 
 @dataclass(frozen=True)
 class Category:
@@ -40,16 +45,12 @@ def load_owners(path: Path) -> tuple[tuple[str, str], ...]:
     try:
         data = cast(object, json.loads(path.read_text(encoding="utf-8")))
         if not isinstance(data, dict):
-            raise ValueError("expected an object with generated_on, sources and rules")
+            raise ValueError("expected an object with generated_on and rules")
         document = cast(dict[str, object], data)
-        generated_on, sources, rows = (document.get(key) for key in ("generated_on", "sources", "rules"))
+        generated_on, rows = document.get("generated_on"), document.get("rules")
         if not isinstance(generated_on, str):
             raise ValueError("generated_on must be an ISO date")
         _ = date.fromisoformat(generated_on)
-        if not isinstance(sources, list) or not sources:
-            raise ValueError("sources must be a nonempty list of document paths")
-        if any(not isinstance(source, str) or not source for source in cast(list[object], sources)):
-            raise ValueError("sources must contain nonempty document paths")
         if not isinstance(rows, list) or not rows:
             raise ValueError("rules must be a nonempty list")
         rules: list[tuple[str, str]] = []
@@ -68,22 +69,35 @@ def load_owners(path: Path) -> tuple[tuple[str, str], ...]:
         raise ValueError(f"cannot load ownership snapshot {path}: {error}") from error
 
 
-try:
-    OWNERS = load_owners(Path(__file__).with_name("working_set_owners.json"))
-except ValueError as error:
-    if __name__ != "__main__":
-        raise
-    print(f"working-set: {error}", file=sys.stderr)
-    sys.exit(1)
-
-
-# Node options whose value can be the next argument. Equals forms need no skip.
+# Separate-value options from Node v24.19.0 --help, plus the existing V8 options.
+# Equals forms need no skip.
 NODE_VALUE_OPTIONS = frozenset((
-    "-r", "--require", "--import", "--loader", "--experimental-loader",
-    "--inspect-port", "--max-old-space-size", "--max-semi-space-size",
-    "--stack-size", "--stack_size", "--conditions", "-C", "--input-type",
-    "--title", "--env-file", "--env-file-if-exists",
+    "-C", "-e", "-p", "-r",
+    "--allow-fs-read", "--allow-fs-write", "--build-snapshot-config",
+    "--conditions", "--cpu-prof-dir", "--cpu-prof-interval", "--cpu-prof-name",
+    "--debug-port", "--diagnostic-dir", "--disable-proto", "--disable-warning",
+    "--dns-result-order", "--env-file", "--env-file-if-exists", "--eval",
+    "--experimental-config-file", "--experimental-loader", "--experimental-sea-config",
+    "--experimental-test-isolation", "--experimental-test-tag-filter",
+    "--heap-prof-dir", "--heap-prof-interval", "--heap-prof-name",
+    "--heapsnapshot-near-heap-limit", "--heapsnapshot-signal", "--icu-data-dir",
+    "--import", "--input-type", "--inspect-port", "--inspect-publish-uid",
+    "--loader", "--localstorage-file", "--max-http-header-size",
+    "--max-old-space-size", "--max-old-space-size-percentage", "--max-semi-space-size",
+    "--network-family-autoselection-attempt-timeout", "--openssl-config", "--print",
+    "--redirect-warnings", "--report-dir", "--report-directory", "--report-filename",
+    "--report-signal", "--require", "--run", "--secure-heap", "--secure-heap-min",
+    "--snapshot-blob", "--stack-size", "--stack_size", "--test-concurrency",
+    "--test-coverage-branches", "--test-coverage-exclude", "--test-coverage-functions",
+    "--test-coverage-include", "--test-coverage-lines", "--test-global-setup",
+    "--test-isolation", "--test-name-pattern", "--test-random-seed", "--test-reporter",
+    "--test-reporter-destination", "--test-rerun-failures", "--test-shard",
+    "--test-skip-pattern", "--test-timeout", "--title", "--tls-cipher-list", "--tls-keylog",
+    "--trace-event-categories", "--trace-event-file-pattern", "--trace-require-module",
+    "--unhandled-rejections", "--use-largepages", "--v8-pool-size",
+    "--watch-kill-signal", "--watch-path",
 ))
+NO_NODE_ENTRY = ""
 
 
 def node_entry(arguments: tuple[str, ...]) -> str:
@@ -97,25 +111,39 @@ def node_entry(arguments: tuple[str, ...]) -> str:
         if argument == "-" or not argument.startswith("-"):
             break
         option = argument.split("=", 1)[0]
-        if option in ("--eval", "--print") or argument.startswith(("-e", "-p")) and not argument.startswith("--"):
-            return ""
+        if option in ("--eval", "--print", "--run") or argument.startswith(("-e", "-p")) and not argument.startswith("--"):
+            return NO_NODE_ENTRY
         index += 2 if argument in NODE_VALUE_OPTIONS else 1
-    return arguments[index] if index < len(arguments) else ""
+    return arguments[index] if index < len(arguments) else NO_NODE_ENTRY
 
 
+@dataclass(frozen=True)
+class ProcessClassification:
+    category: str
+    node_script: str
 
-def classify(arguments: tuple[str, ...]) -> str:
+
+def classify_process(arguments: tuple[str, ...]) -> ProcessClassification:
     program = os.path.basename(arguments[0]) if arguments else ""
+    node_script = node_entry(arguments) if program in ("node", "nodejs") else NO_NODE_ENTRY
     if program in ("node", "nodejs", "bun") and len(arguments) > 1:
-        entry = node_entry(arguments) if program in ("node", "nodejs") else arguments[1]
+        entry = arguments[1] if program == "bun" else node_script
         if "/@anthropic-ai/claude-code/" in entry:
             program = "claude"
         elif "/@openai/codex/" in entry:
             program = "codex"
     for category in CATEGORIES:
         if any(fnmatch.fnmatchcase(program, pattern) for pattern in category.programs):
-            return category.name
-    return "other"
+            return ProcessClassification(category.name, node_script)
+    return ProcessClassification("other", node_script)
+
+
+def classify(arguments: tuple[str, ...]) -> str:
+    return classify_process(arguments).category
+
+
+def script_path(script: str, cwd: str) -> str:
+    return os.path.normpath(script if os.path.isabs(script) else os.path.join(cwd, script))
 
 
 def python_script(arguments: tuple[str, ...], cwd: str) -> str:
@@ -151,15 +179,15 @@ def python_script(arguments: tuple[str, ...], cwd: str) -> str:
     script = arguments[index]
     if script == "-":
         return "<stdin>"
-    return os.path.normpath(script if os.path.isabs(script) else os.path.join(cwd, script))
+    return script_path(script, cwd)
 
 
-def owner_for(script: str) -> str:
-    # Normalize checkout prefixes without following links outside /proc.
-    relative = "scripts/" + script.split("/scripts/", 1)[1] if "/scripts/" in script else script
-    for path, owner in OWNERS:
-        if fnmatch.fnmatchcase(relative, path) or (path.endswith("/") and relative.startswith(path)):
-            return owner
+def owner_for(folder: str, resolver: session_staff.RowResolver) -> str:
+    path = Path(folder)
+    if path.is_absolute():
+        found = resolver.member_by_folder(remote.local_machine(), path)
+        if isinstance(found, session_staff.MemberFound) and found.row.kind == "unit":
+            return found.row.name
     return "unassigned"
 
 
@@ -220,11 +248,22 @@ PROC = Path("/proc")
 
 
 def collect(proc: Path = PROC) -> WorkingSet:
+    try:
+        record = staff.local_snapshot()
+    except (OSError, ValueError) as error:
+        print(f"working-set: staff is unavailable: {error}", file=sys.stderr)
+        record = staff.StaffSnapshot(())
+    unit_record = replace(record, rows=tuple(row for row in record.rows if row.kind == "unit"))
+    resolver = session_staff.RowResolver(unit_record)
+    for row in record.rows:
+        if row.kind == "unit" and isinstance(row.worktree, staff.WorktreeUnfilled):
+            print(f"working-set: {row.name}: the worktree is not recorded", file=sys.stderr)
     memory = memory_fields(proc / "meminfo")
     machine = MachineMemory(memory["MemTotal"], memory["MemAvailable"], memory["SwapTotal"],
                             memory["SwapTotal"] - memory["SwapFree"])
     categories = {category.name: MemoryGroup(category.name) for category in CATEGORIES}
-    helpers: dict[str, MemoryGroup] = {}
+    helpers: dict[tuple[str, str, str], MemoryGroup] = {}
+    owners: dict[str, str] = {}
     unreadable = 0
     with os.scandir(proc) as entries:
         for entry in entries:
@@ -245,23 +284,28 @@ def collect(proc: Path = PROC) -> WorkingSet:
             except (OSError, KeyError, ValueError):
                 unreadable += 1
                 continue
-            category = classify(arguments)
+            classification = classify_process(arguments)
+            category = classification.category
             command = os.path.basename(arguments[0])
             sample = ProcessMemory(int(entry.name), command, pss, swap)
             categories[category].add(sample)
-            if category == "Python helpers":
+            if category == "Python helpers" or classification.node_script:
                 try:
                     cwd = os.readlink(process / "cwd")
                 except OSError:
                     cwd = "<cwd unreadable>"
-                script = python_script(arguments, cwd)
-                group = helpers.setdefault(script, MemoryGroup(category, script, owner_for(script)))
+                script = (python_script(arguments, cwd) if category == "Python helpers"
+                          else script_path(classification.node_script, cwd))
+                if cwd not in owners:
+                    owners[cwd] = owner_for(cwd, resolver)
+                owner = owners[cwd]
+                group = helpers.setdefault((category, script, owner), MemoryGroup(category, script, owner))
                 group.add(sample)
     groups: list[MemoryGroup] = []
     for category in CATEGORIES:
         groups.append(categories[category.name])
-        if category.name == "Python helpers":
-            groups.extend(sorted(helpers.values(), key=lambda group: group.pss_kib, reverse=True))
+        groups.extend(sorted((group for group in helpers.values() if group.category == category.name),
+                             key=lambda group: group.pss_kib, reverse=True))
     return WorkingSet(tuple(groups), machine, unreadable)
 
 
@@ -269,7 +313,7 @@ def render(report: WorkingSet) -> str:
     lines = ["Memory in MiB; PSS is resident shared memory divided between its users.",
              f"{'Category / script [owner]':76} {'Count':>5} {'PSS':>10} {'Swap':>10}"]
     for group in report.groups:
-        label = f"  {group.script} [{group.owner.removesuffix('-unit')}]" if group.script else group.category
+        label = f"  {group.script} [{group.owner}]" if group.script else group.category
         # Escape control characters from process-controlled names before terminal output.
         label = label.encode("unicode_escape").decode("ascii")
         lines.append(f"{label:76} {group.count:5d} {group.pss_kib / 1024:10.1f} {group.swap_kib / 1024:10.1f}")
@@ -280,7 +324,7 @@ def render(report: WorkingSet) -> str:
     machine = report.machine
     lines.append(f"Machine: {machine.total_kib / 1024:.1f} MiB total; {machine.available_kib / 1024:.1f} MiB available; "
                  + f"swap {machine.swap_used_kib / 1024:.1f} / {machine.swap_total_kib / 1024:.1f} MiB used.")
-    lines.append(f"Unreadable or exited processes: {report.unreadable}. Python detail rows are part of the Python total.")
+    lines.append(f"Unreadable or exited processes: {report.unreadable}. Script detail rows are part of their category totals.")
     return "\n".join(lines)
 
 

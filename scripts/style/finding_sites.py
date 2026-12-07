@@ -4,14 +4,26 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import Counter
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from functools import cached_property
 from enum import Enum, auto
 import re
+import zlib
 from typing import final
 
-import declarations
-import style_footprint
+from scripts.style import declarations
+from scripts.style import style_footprint
+
+
+@final
+@dataclass(frozen=True)
+class FindingAnchor:
+    """The commit and coordinate whose bytes a finding actually names."""
+
+    commit: str
+    path: str
+    line: int
 
 
 @final
@@ -19,6 +31,7 @@ import style_footprint
 class UnchangedSite:
     path: str
     line: int
+    anchor: FindingAnchor
 
 
 @final
@@ -27,7 +40,47 @@ class NeedsJudgment:
     reason: str
 
 
-SiteEvidence = UnchangedSite | NeedsJudgment
+@final
+@dataclass(frozen=True)
+class FilingEligibleWithoutHistory:
+    """An existing finding may be filed, but no judgment proves its source bytes."""
+
+    path: str
+    line: int
+
+    @property
+    def reason(self) -> str:
+        return "no judging ticket for source anchor"
+
+
+SiteEvidence = UnchangedSite | NeedsJudgment | FilingEligibleWithoutHistory
+
+
+@dataclass(frozen=True)
+class ReadItemHeader:
+    """An item keyword at item position and its independently read header."""
+
+    keyword: int
+    end: int
+    tokens: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class UnreadItemHeader:
+    keyword: int
+    reason: str
+
+
+@dataclass(frozen=True)
+class ReadItemBody:
+    """The only body token range whose nested syntax has been read completely."""
+
+    tokens: range
+
+
+@dataclass(frozen=True)
+class UnreadItemBody:
+    lines: range
 
 
 @dataclass(frozen=True)
@@ -36,7 +89,18 @@ class EnclosingItem:
     kind: str
     first: int
     last: int
-    unproved_lines: range = range(0)
+    header_reading: ReadItemHeader | UnreadItemHeader
+    body_reading: ReadItemBody | UnreadItemBody
+    token_start: int
+    token_end: int
+
+    @property
+    def unproved_lines(self) -> range:
+        return self.body_reading.lines if isinstance(self.body_reading, UnreadItemBody) else range(0)
+
+    @property
+    def header(self) -> tuple[str, ...]:
+        return self.header_reading.tokens if isinstance(self.header_reading, ReadItemHeader) else ()
 
 
 class UnreadableSourceItems(ValueError):
@@ -55,14 +119,29 @@ class NestedSyntax(Enum):
 class SourceSites:
     """A single immutable UTF-8 blob; parsing and ownership indexes are shared by its findings."""
 
-    def __init__(self, source: str) -> None:
-        self.source: str = source
-        self.lines: tuple[str, ...] = tuple(source.splitlines(keepends=True))
+    def __init__(self, source: str, reader: Callable[[str], declarations.DeclaredFile] = declarations.read_declarations) -> None:
+        self._read_declarations: Callable[[str], declarations.DeclaredFile] = reader
+        self._compressed_source: bytes = zlib.compress(source.encode(), level=1)
         self._owners: dict[int, declarations.DeclaredItem | declarations.NoDeclarationAtLine] = {}
+
+    @property
+    def source(self) -> str:
+        return zlib.decompress(self._compressed_source).decode()
+
+    @cached_property
+    def lines(self) -> tuple[str, ...]:
+        return tuple(self.source.splitlines(keepends=True))
+
+    def release_parsed(self) -> None:
+        """Release indexes after the current findings finish their source reads."""
+        self._owners.clear()
+        for name in ("lines", "declared", "identities", "occurrences", "skeleton", "span_reading", "item_reading"):
+            if name in self.__dict__:
+                del self.__dict__[name]
 
     @cached_property
     def declared(self) -> declarations.DeclaredFile:
-        return declarations.read_declarations(self.source)
+        return self._read_declarations(self.source)
 
     def owner(self, line: int) -> declarations.DeclaredItem | declarations.NoDeclarationAtLine:
         if line not in self._owners:
@@ -89,9 +168,9 @@ class SourceSites:
     @cached_property
     def span_reading(self) -> tuple[style_footprint.TokenSpan, ...] | style_footprint.UnreadableTokenSpans:
         try:
-            return style_footprint.token_spans(self.source)
+            return self.declared.source_token_spans
         except style_footprint.UnreadableTokenSpans as error:
-            return error
+            return style_footprint.UnreadableTokenSpans(str(error))
 
     @property
     def spans(self) -> tuple[style_footprint.TokenSpan, ...]:
@@ -108,6 +187,7 @@ class SourceSites:
             return UnreadableSourceItems("unreadable Rust tokens")
         words = tuple(span.token.value for span in spans)
         ends = style_footprint.delimiter_ends(words)
+        openers = {closing: opening for opening, closing in ends.items()}
         attributes = dict(style_footprint.attribute_spans(words))
         offsets = [0]
         for line in self.lines:
@@ -140,14 +220,17 @@ class SourceSites:
             last_line = bisect_right(offsets, spans[last - 1].end - 1)
             identity = (*owner, item.title)
             position = len(result)
-            result.append(EnclosingItem(identity, item.kind, first_line, last_line))
+            result.append(EnclosingItem(identity, item.kind, first_line, last_line,
+                                        UnreadItemHeader(keyword, "item header not established"),
+                                        UnreadItemBody(range(first_line, last_line + 1)),
+                                        first, last))
 
             def refuse_body() -> bool:
-                # An unparsed body may conceal descendants. Retain its outer span
-                # as a refusal, and keep independent sibling owners readable.
+                # Body uncertainty cannot erase an already proved header. Discard
+                # hidden descendants while preserving independent sibling owners.
+                retained = replace(result[position], body_reading=UnreadItemBody(range(first_line, last_line + 1)))
                 del result[position:]
-                result.append(EnclosingItem(identity, item.kind, first_line, last_line,
-                                            range(first_line, last_line + 1)))
+                result.append(retained)
                 return True
 
             if not item_prefix_is_closed(first, keyword):
@@ -156,9 +239,10 @@ class SourceSites:
                 opening = keyword + (3 if item.kind == "macro_rules" else 2)
                 if opening not in ends:
                     return refuse_body()
-                result[position] = EnclosingItem(identity, item.kind, first_line, last_line,
-                    range(bisect_right(offsets, spans[opening].start),
-                          bisect_right(offsets, spans[ends[opening]].end - 1) + 1))
+                result[position] = replace(result[position],
+                    header_reading=ReadItemHeader(keyword, opening, words[first:opening]),
+                    body_reading=UnreadItemBody(range(bisect_right(offsets, spans[opening].start),
+                                                     bisect_right(offsets, spans[ends[opening]].end - 1) + 1)))
                 return True
             cursor = keyword + 1
             while cursor < last:
@@ -166,8 +250,14 @@ class SourceSites:
                     close = ends.get(cursor)
                     if close is None or close >= last:
                         return refuse_body()
+                    if words[cursor] == "{" and close == last - 1:
+                        result[position] = replace(result[position],
+                            header_reading=ReadItemHeader(keyword, cursor, words[first:cursor]))
                     if item.kind in {"mod", "impl", "trait", "extern"} and words[cursor] == "{" and close == last - 1:
-                        return visit(cursor + 1, close, identity) or refuse_body()
+                        if not visit(cursor + 1, close, identity):
+                            return refuse_body()
+                        result[position] = replace(result[position], body_reading=ReadItemBody(range(cursor, last)))
+                        return True
                     syntax = (NestedSyntax.PARAMETERS if item.kind == "fn" and words[cursor] == "("
                               else NestedSyntax.CONTINUATION)
                     if words[cursor] == "{":
@@ -178,6 +268,12 @@ class SourceSites:
                     cursor = close + 1
                 else:
                     cursor += 1
+            if isinstance(result[position].header_reading, UnreadItemHeader):
+                result[position] = replace(result[position],
+                    header_reading=ReadItemHeader(keyword, last, words[first:last]))
+            header = result[position].header_reading
+            assert isinstance(header, ReadItemHeader)
+            result[position] = replace(result[position], body_reading=ReadItemBody(range(header.end, last)))
             return True
 
         def qualified_path(start: int, end: int) -> bool:
@@ -324,6 +420,11 @@ class SourceSites:
                             at_item = False
                         elif continuation in {"?", "."}:
                             at_item = False
+                        elif continuation == ">" and style_footprint.closes_named_generics(
+                                words, cursor, openers):
+                            # A const argument's block continues its proved turbofish;
+                            # its closing angle is not the start of a new statement.
+                            at_item = False
                         elif continuation == "else":
                             at_item = True
                     if at_item:
@@ -385,6 +486,11 @@ class SourceSites:
                 or any(sum(item.identity == identity for item in self.items) != 1
                        or sum(item.identity == identity for item in other.items) != 1 for identity in chain)):
             return False
+        # Names and nesting alone do not retain a judgment across a changed signature.
+        # Headers come from the same item parser; comments and body edits are not headers.
+        if (tuple(item.header for item in self.items if item.first <= old_line <= item.last)
+                != tuple(item.header for item in other.items if item.first <= new_line <= item.last)):
+            return False
         text = self.lines[old_line - 1].strip()
         if isinstance(old, declarations.DeclaredItem) and isinstance(new, declarations.DeclaredItem):
             if any(isinstance(owner, (declarations.UnreadableImplementedType, declarations.UnreadableImplementedTrait))
@@ -411,8 +517,8 @@ class SourceSites:
                 return False
             item = min(enclosing, key=lambda item: item.last - item.first)
             source = "".join(self.lines[item.first - 1:item.last])
-        before = style_footprint.tokens(subject)
-        words = style_footprint.tokens(source)
+        before = declarations.source_tokens(subject)
+        words = declarations.source_tokens(source)
         return bool(before) and any(words[start:start + len(before)] == before
                                     for start in range(len(words) - len(before) + 1))
 

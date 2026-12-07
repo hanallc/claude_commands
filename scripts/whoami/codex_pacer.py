@@ -3,7 +3,7 @@
 
 agent_notes.py calls `tick` every two minutes from the agent-sessions timer,
 after it has written every Codex account's remaining usage, weekly reset and
-limit resets. The registry tier `pace` (`/agent pace`) makes each codex launch
+limit resets. The registry tier `pace` (`/default_models pace`) makes each codex launch
 read the decision written here; under any other tier nothing reads it, and the
 measuring carries on regardless.
 
@@ -36,6 +36,10 @@ agent_notes.py by hand is one tick.
 """
 
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import argparse
 import json
@@ -46,16 +50,15 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from scripts.lib.transcripts import open_transcript, transcript_paths, uncompressed_path
 from typing import Protocol, TypedDict, cast
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from scripts.lib import agents_registry  # noqa: E402
+from scripts.lib import conf, models_registry  # noqa: E402
 
-from note_file import InvalidReset, KnownReset, NoResetKnown, reset_time
+from scripts.whoami.note_file import InvalidReset, KnownReset, NoResetKnown, reset_time
 
 STATE_DIR = Path(os.environ.get("CODEX_PACER_STATE_DIR", Path.home() / ".local" / "state" / "codex-pacer"))
 SESSIONS = Path.home() / ".codex" / "sessions"
-AGENTS_CONF = Path.home() / ".claude" / "config" / "agents.conf"
 CODEX_CONFIG = Path.home() / ".codex" / "config.toml"
 
 BUFFER = 5.0                 # percent left at every checkpoint
@@ -67,7 +70,6 @@ SCAN_DAYS = 3                 # rollout directories a tick re-reads: a thread ca
 K_PRIOR = 2.3                 # fit over Sep 22 - Oct 1, 2026, before the pacer measured its own
 MIN_TIER_SHARE = 0.1          # each tier needs this share of the tokens for the fit to stand
 PURE_MODEL = 0.95             # an hour enters the fit when the dominant model ran this share of it
-MAX_STEP = 3.0                # a larger rise between readings is a switch of account, not spend
 RESET_DROP = 5.0              # a larger fall within one window is a limit reset
 
 # Relative token costs, in proportion to API prices: a cached input token is a
@@ -77,7 +79,7 @@ OUTPUT_WEIGHT = 8.0
 
 STATE_FILE = STATE_DIR / "state.json"
 PLAN_FILE = STATE_DIR / "plan.json"
-TIER_FILE = STATE_DIR / "tier"  # read by _agents_pace_tier in agents_config.sh
+TIER_FILE = STATE_DIR / "tier"  # read by _agents_pace_tier in models_config.sh
 
 
 class AgentNote(Protocol):
@@ -230,25 +232,29 @@ def rollout_files(now: datetime, days: int) -> Iterator[Path]:
     for back in range(days, -1, -1):
         day = local - timedelta(days=back)
         # Paths share one parent. Filename order keeps the same ingestion order.
-        yield from sorted((SESSIONS / day.strftime("%Y/%m/%d")).glob("rollout-*.jsonl"), key=str)
+        yield from transcript_paths(SESSIONS / day.strftime("%Y/%m/%d"), "rollout-*.jsonl")
 
 
 def ingest(state: State, files: Iterator[Path]) -> None:
     """Read what each rollout appended since the last pass into the hourly buckets."""
     readings: list[tuple[datetime, float, str]] = []
     for path in files:
-        key = str(path)
+        key = str(uncompressed_path(path))
         known = state["files"].get(key)
         try:
             size = path.stat().st_size
+            if path.suffix != ".zst" and known and known["offset"] == size:
+                continue
+            with open_transcript(path) as handle:
+                if path.suffix == ".zst":
+                    size = handle.seek(0, os.SEEK_END)
+                offset = known["offset"] if known and known["offset"] <= size else 0
+                if known and offset == size:
+                    continue
+                _ = handle.seek(offset)
+                data = handle.read()
         except OSError:
             continue
-        offset = known["offset"] if known and known["offset"] <= size else 0
-        if known and offset == size:
-            continue
-        with path.open("rb") as handle:
-            _ = handle.seek(offset)
-            data = handle.read()
         end = data.rfind(b"\n") + 1
         entry: FileState = known or {"offset": 0, "tier": "", "model": ""}
         entry["offset"] = offset + end
@@ -258,10 +264,13 @@ def ingest(state: State, files: Iterator[Path]) -> None:
                 read_line(state, entry, raw, readings)
             except (ValueError, KeyError, TypeError):
                 continue  # a line codex wrote in a shape this does not know
+    if not readings:
+        return
+    max_step_percent = conf.read("codex_pacer").number("sampling.max_step_percent")
     readings.sort()
     for at, used, window in readings:
         high = state["windows"].get(window)
-        if high is not None and high < used <= high + MAX_STEP:
+        if high is not None and high < used <= high + max_step_percent:
             bucket(state, at)["spent"] += used - high
         if high is None or used > high or used < high - RESET_DROP:
             state["windows"][window] = used
@@ -435,18 +444,11 @@ def make_plan(state: State, notes: Sequence[AgentNote], registry: str, now: date
 
 def registry_tier() -> str:
     """The worker rows' stored tier: what the bulk of codex launches carry."""
-    section = ""
     try:
-        lines = agents_registry.registry_text(AGENTS_CONF).splitlines()
+        rows = models_registry.parse_registry(models_registry.registry_text())
     except OSError:
         return ""
-    for line in lines:
-        text = line.split("#", 1)[0].strip()
-        if text.startswith("["):
-            section = text.strip("[]")
-        elif section == "direct.options" and text.startswith("codex_service_tier="):
-            return text.split("=", 1)[1].strip()
-    return ""
+    return rows.get("direct.options", {}).get("codex_service_tier", "")
 
 
 def config_tier() -> str:
@@ -473,7 +475,7 @@ def prune(state: State, now: datetime, retained_rollouts: Iterable[Path]) -> Non
     oldest = hour_key(now - timedelta(days=FIT_DAYS + 1))
     state["buckets"] = {k: b for k, b in state["buckets"].items() if k >= oldest}
     # A rollout deleted during ingestion must not leave an offset for its replacement.
-    keep = {str(p) for p in retained_rollouts if p.exists()}
+    keep = {str(uncompressed_path(p)) for p in retained_rollouts if p.exists()}
     state["files"] = {k: f for k, f in state["files"].items() if k in keep}
     hour = now.timestamp() / 3600
     state["windows"] = {k: v for k, v in state["windows"].items() if float(k) > hour - 24}
@@ -520,7 +522,7 @@ def describe(plan: Plan) -> list[str]:
     in_charge = plan["registry_tier"] == "pace"
     lines = [
         f"Tier now: {plan['tier']}" + ("" if in_charge else
-            f" (not in force: the registry tier is {plan['registry_tier'] or 'inherit'}; `/agent pace` hands it over)"),
+            f" (not in force: the registry tier is {plan['registry_tier'] or 'inherit'}; `/default_models pace` hands it over)"),
         f"Fast share: {plan['fast_share']:.0%} of each half hour",
         f"Fast costs {plan['k']:.2f}x default per {plan['model']} token: "
         + (f"fit over {plan['k_hours']} hours" if plan["k_hours"] else "prior from Sep 22 - Oct 1; not enough of both tiers to fit"),
@@ -553,7 +555,10 @@ def main() -> None:
     args = parser.parse_args()
     command = cast(str, args.command)
     if command == "backfill":
-        state = backfill(cast(int, args.days), cast(datetime | None, args.fast_from), cast(datetime | None, args.fast_until))
+        try:
+            state = backfill(cast(int, args.days), cast(datetime | None, args.fast_from), cast(datetime | None, args.fast_until))
+        except conf.Unusable as error:
+            sys.exit(f"codex_pacer: {error}")
         print(f"rebuilt {len(state['buckets'])} hours from {len(state['files'])} recent rollouts")
         return
     try:

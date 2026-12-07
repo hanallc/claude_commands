@@ -1,28 +1,33 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
 """Conservatively separate mechanical style diffs from findings needing review."""
 
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import argparse
 from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Mapping
 from functools import lru_cache
+from itertools import batched
 import difflib
+import io
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
-import tempfile
 import tomllib
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path, PurePosixPath
 from typing import Literal, TypedDict, cast
+from unicodedata import normalize
 
-from candidate_generators import boilerplate_allows, mask_source
+from scripts.style.candidate_generators import boilerplate_allows, mask_source
 
 RAW_STRING = re.compile(r'(?:br|cr|r)(#*)"')
 QUOTED_LITERAL = re.compile(r'''(?:b|c)?"(?:\\.|[^"\\])*"|b?'(?:\\u\{[0-9A-Fa-f_]+\}|\\x[0-9A-Fa-f]{2}|\\.|[^'\\\n])' ''',
@@ -112,6 +117,15 @@ class Finding:
     changes: tuple[FileChange, ...]
 
 
+@dataclass(frozen=True)
+class ApprovedDocumentationSite:
+    """An approved finding's exact source line at the comparison base, supplied by the ticket gate."""
+
+    path: str
+    line: int
+    text: str
+
+
 class FindingOwnershipInput(TypedDict, total=False):
     files: object
     hunks: object
@@ -177,6 +191,8 @@ def folded_base(repo: Path, base: str, head: str) -> str:
 class TokenizedText:
     tokens: tuple[Token, ...]
     lines: tuple[int, ...]
+    # The source offset where each token starts.
+    starts: tuple[int, ...]
 
 
 @lru_cache(maxsize=128)
@@ -184,6 +200,7 @@ def tokenized_text(text: str) -> TokenizedText:
     """Keep literals opaque; comments cannot turn their contents into Rust code."""
     result: list[Token] = []
     lines: list[int] = []
+    starts: list[int] = []
     previous, line = 0, 1
 
     def append(token: Token) -> None:
@@ -192,6 +209,7 @@ def tokenized_text(text: str) -> TokenizedText:
         previous = cursor
         result.append(token)
         lines.append(line)
+        starts.append(cursor)
 
     cursor = 0
     while cursor < len(text):
@@ -248,7 +266,7 @@ def tokenized_text(text: str) -> TokenizedText:
             continue
         append(Token(text[cursor], "unknown"))
         cursor += 1
-    return TokenizedText(tuple(result), tuple(lines))
+    return TokenizedText(tuple(result), tuple(lines), tuple(starts))
 
 
 def tokens(text: str) -> tuple[Token, ...]:
@@ -272,34 +290,12 @@ class UnreadableTokenSpans(MoveRefused):
 
 def token_spans(text: str) -> tuple[TokenSpan, ...]:
     """Locate code tokens without treating comments as replacement sites."""
+    tokenized = tokenized_text(text)
     result: list[TokenSpan] = []
-    cursor = 0
-    for token in tokens(text):
-        while cursor < len(text):
-            if text[cursor].isspace():
-                cursor += 1
-            elif text.startswith("//", cursor):
-                end = text.find("\n", cursor)
-                cursor = len(text) if end < 0 else end
-            elif text.startswith("/*", cursor):
-                depth = 1
-                cursor += 2
-                while cursor < len(text) and depth:
-                    if text.startswith("/*", cursor):
-                        depth += 1
-                        cursor += 2
-                    elif text.startswith("*/", cursor):
-                        depth -= 1
-                        cursor += 2
-                    else:
-                        cursor += 1
-            else:
-                break
-        if token.kind == "unknown" or not text.startswith(token.value, cursor):
+    for token, start in zip(tokenized.tokens, tokenized.starts, strict=True):
+        if token.kind == "unknown":
             raise UnreadableTokenSpans("source token offsets are unavailable")
-        end = cursor + len(token.value)
-        result.append(TokenSpan(token, cursor, end))
-        cursor = end
+        result.append(TokenSpan(token, start, start + len(token.value)))
     return tuple(result)
 
 
@@ -326,19 +322,75 @@ def parse_hunks(patch: str) -> tuple[Hunk, ...]:
     return tuple(hunks)
 
 
+# The text encoding that `git()` output uses: the default of a text stream.
+GIT_TEXT_ENCODING = io.TextIOWrapper(io.BytesIO()).encoding
+
+
+# The object types that `git cat-file --batch` names in a header with content.
+GIT_OBJECT_TYPES = frozenset({b"blob", b"tree", b"commit", b"tag"})
+
+
+def revision_texts(repo: Path, names: list[str]) -> dict[str, str]:
+    """Read each `<revision>:<path>` blob as `git show` text, in one `git cat-file` process."""
+    texts: dict[str, str] = {}
+    batch = [name for name in names if "\n" not in name]
+    if batch:
+        result = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch"],
+                                input=("\n".join(batch) + "\n").encode(errors="surrogateescape"),
+                                capture_output=True, check=False)
+        if result.returncode:
+            raise CheckCouldNotRun(result.stderr.decode(errors="replace").strip() or "git cat-file --batch failed")
+        output, offset = result.stdout, 0
+        for name in batch:
+            end = output.index(b"\n", offset)
+            header = output[offset:end].split()
+            offset = end + 1
+            # Only `<object> <type> <size>` has content after it; `<name> missing` can also have three words.
+            if len(header) != 3 or header[1] not in GIT_OBJECT_TYPES or not header[2].isdigit():
+                continue
+            size = int(header[2])
+            if header[1] == b"blob":
+                # The same decoding and newline translation as `git()` text output.
+                texts[name] = (output[offset:offset + size].decode(GIT_TEXT_ENCODING, "surrogateescape")
+                               .replace("\r\n", "\n").replace("\r", "\n"))
+            offset += size + 1
+    for name in names:
+        if name not in texts:
+            # Anything but a plain blob keeps the exact `git show` result or refusal.
+            texts[name] = git(repo, "show", name)
+    return texts
+
+
 def changes_between(repo: Path, base: str, head: str) -> tuple[FileChange, ...]:
     entries = iter(git(repo, "diff", "--no-ext-diff", "--name-status", "-z", "-M", base, head, "--").split("\0"))
-    result: list[FileChange] = []
+    rows: list[tuple[str, str, str]] = []
     for status in entries:
         if not status:
             continue
         old_path = next(entries)
-        path = next(entries) if status.startswith(("R", "C")) else old_path
-        before = "" if status == "A" else git(repo, "show", f"{base}:{old_path}")
-        after = "" if status == "D" else git(repo, "show", f"{head}:{path}")
-        patch = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--unified=0", "-M", base, head, "--", old_path, path)
+        rows.append((status, old_path, next(entries) if status.startswith(("R", "C")) else old_path))
+    texts = revision_texts(repo, [name for status, old_path, path in rows for name in (
+        *(() if status == "A" else (f"{base}:{old_path}",)), *(() if status == "D" else (f"{head}:{path}",)))])
+    patches = file_patches(repo, base, head, rows)
+    result: list[FileChange] = []
+    for (status, old_path, path), patch in zip(rows, patches, strict=True):
+        before = "" if status == "A" else texts[f"{base}:{old_path}"]
+        after = "" if status == "D" else texts[f"{head}:{path}"]
         result.append(FileChange(FileStatus(status[0]), old_path, path, before, after, parse_hunks(patch)))
     return tuple(result)
+
+
+def file_patches(repo: Path, base: str, head: str, rows: list[tuple[str, str, str]]) -> list[str]:
+    """Split one whole diff into the patch of each name-status row, in the same order.
+
+    A block whose header does not name the row's paths gets its own diff of those paths.
+    """
+    arguments = ("diff", "--no-ext-diff", "--no-textconv", "--unified=0", "-M", base, head, "--")
+    blocks = [block for block in re.split(r"(?m)^(?=diff --git )", git(repo, *arguments) if rows else "") if block]
+    if len(blocks) != len(rows):
+        blocks = [""] * len(rows)
+    return [block if block.startswith(f"diff --git a/{old_path} b/{path}\n") else git(repo, *arguments, old_path, path)
+            for block, (_, old_path, path) in zip(blocks, rows, strict=True)]
 
 
 def select_hunks(change: FileChange, selected: tuple[Hunk, ...]) -> FileChange:
@@ -481,17 +533,27 @@ def public_glob(source: str) -> bool:
     return False
 
 
-def documented_text(source: str) -> tuple[str, ...]:
+class DocumentationKind(Enum):
+    INNER = "inner"
+    OUTER = "outer"
+
+
+@dataclass(frozen=True)
+class DocumentationComment:
+    line: int
+    text: str
+    kind: DocumentationKind
+
+
+def documentation_comments(source: str) -> tuple[DocumentationComment, ...]:
     """Read complete doc comments, including interior lines outside diff prefixes."""
-    comments: list[str] = []
+    comments: list[DocumentationComment] = []
     cursor = 0
     while cursor < len(source):
         start = cursor
         if source.startswith("//", cursor):
             end = source.find("\n", cursor)
             cursor = len(source) if end < 0 else end
-            if source.startswith(("///", "//!"), start):
-                comments.append(source[start:cursor])
         elif source.startswith("/*", cursor):
             depth = 1
             cursor += 2
@@ -504,8 +566,6 @@ def documented_text(source: str) -> tuple[str, ...]:
                     cursor += 2
                 else:
                     cursor += 1
-            if source.startswith(("/**", "/*!"), start):
-                comments.append(source[start:cursor])
         else:
             raw = RAW_STRING.match(source, cursor)
             quoted = QUOTED_LITERAL.match(source, cursor)
@@ -517,7 +577,53 @@ def documented_text(source: str) -> tuple[str, ...]:
                 cursor = quoted.end()
             else:
                 cursor += 1
+        if source.startswith(("///", "//!", "/**", "/*!"), start):
+            kind = DocumentationKind.INNER if source[start + 2] == "!" else DocumentationKind.OUTER
+            comments.append(DocumentationComment(source.count("\n", 0, start) + 1, source[start:cursor], kind))
     return tuple(comments)
+
+
+def documented_text(source: str) -> tuple[str, ...]:
+    return tuple(comment.text for comment in documentation_comments(source))
+
+
+@dataclass(frozen=True)
+class DocumentationLine:
+    line: int
+    text: str
+    kind: DocumentationKind
+
+
+def documentation_lines(source: str) -> tuple[DocumentationLine, ...]:
+    return tuple(DocumentationLine(comment.line + offset, text, comment.kind)
+                 for comment in documentation_comments(source)
+                 for offset, text in enumerate(comment.text.splitlines(keepends=True)))
+
+
+def unapproved_documentation_changed(change: FileChange, sites: tuple[ApprovedDocumentationSite, ...]) -> bool:
+    """Pair doc lines by kind and order within each hunk; only approved pairs are exempt."""
+    lines = change.before.splitlines()
+    before, after = documentation_lines(change.before), documentation_lines(change.after)
+    doc_lines = {part.line for part in before}
+    approved = {site.line for site in sites if site.path == change.old_path and site.line in doc_lines
+                and 1 <= site.line <= len(lines) and lines[site.line - 1] == site.text}
+    if not approved:
+        return documented_text(change.before) != documented_text(change.after)
+    exempt_old: set[int] = set()
+    exempt_new: set[int] = set()
+    for hunk in change.hunks:
+        for kind in DocumentationKind:
+            removed = tuple(part for part in before if part.kind == kind
+                            and hunk.old_start <= part.line < hunk.old_start + hunk.old_count)
+            added = tuple(part for part in after if part.kind == kind
+                          and hunk.new_start <= part.line < hunk.new_start + len(hunk.added))
+            for index, part in enumerate(removed):
+                if part.line in approved:
+                    exempt_old.add(part.line)
+                    if index < len(added):
+                        exempt_new.add(added[index].line)
+    return (tuple(part.text for part in before if part.line not in exempt_old)
+            != tuple(part.text for part in after if part.line not in exempt_new))
 
 
 def attribute_spans(words: tuple[str, ...]) -> tuple[tuple[int, int], ...]:
@@ -2588,6 +2694,10 @@ def crate_manifest(sources: RevisionTree, crate: str) -> dict[str, object]:
             targets.extend(cast(list[object], entries))
     if any(isinstance(target, dict) and "path" in target for target in targets):
         raise MoveRefused(f"{manifest} sets a target path")
+    package = data.get("package")
+    if isinstance(package, dict) and any(cast(dict[str, object], package).get(key) is False
+                                         for key in ("autolib", "autobins", "autoexamples", "autotests", "autobenches")):
+        raise MoveRefused(f"{manifest} changes target discovery")
     main = str(root / "src" / "main.rs")
     if (str(root / "src" / "lib.rs") in sources.paths and main in sources.paths
             and any(token.value == "mod" for token in tokens(sources.text(main)))):
@@ -2958,8 +3068,8 @@ def prove_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) -> 
     """Prove that the change only moves items between module files of the same crate: from each file A to one or
     more files B, and no file is both an A and a B.
 
-    Each moved item keeps its words and comments, and every other edit re-points a path from the old module to the
-    new one or adds or removes a `use` line the move needs. The proof refuses whenever it is not sure.
+    Each moved item keeps its words and comments. Other edits can re-point paths or change the `use` lines.
+    A use that keeps an old path needs a re-export there.
     """
     try:
         return proven_item_moves(changes, sources)
@@ -3315,6 +3425,7 @@ def proven_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) ->
                                       + f"associated path in {item.title} can change")
 
     # A still binds each name its other code uses.
+    without_reexport = {name: pair for name, pair in pair_of.items() if name not in reexported}
     for path_a in sorted(sources_of):
         a_names = bare_names(afters[path_a].words, source_use_cuts[path_a])
         for item, _, source, _ in moved:
@@ -3324,9 +3435,6 @@ def proven_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) ->
                 raise MoveRefused(f"{path_a} still names {item.name}, and no use brings it")
             if item.visibility == "" and item.name in source_uses:
                 raise MoveRefused(f"the private item {item.name} is still used outside {pair_of[item.name][1]}")
-            if item.visibility == "pub" and item.name not in reexported and sources.externally_reachable(path_a):
-                raise MoveRefused(f"the public item {item.name} leaves {path_a} without a re-export, and other "
-                                  + f"crates can reach {path_a}")
 
     # Private members change who can see them. The kept code of A holds the items of A's other pairs.
     files = crate_files(sources, crate, changes)
@@ -3360,6 +3468,7 @@ def proven_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) ->
 
     # Every path to a moved item names A before and B after, or A through its re-export.
     sites: list[FileSpan] = []
+    proved_names: dict[str, set[FileSpan]] = {}
     heads: set[str] = set()
     cuts: dict[tuple[str, bool], frozenset[int]] = {}
     for path in sources_of:
@@ -3384,22 +3493,29 @@ def proven_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) ->
                 continue
             for text in texts:
                 blocked: tuple[tuple[int, int], ...] | None = None
-                for first, index, target in path_sites(text, item.name, cuts.get((path, text.after), frozenset())):
+                current = text.after or path not in befores
+                old_module = module_a if current and item.name not in reexported else None
+                for first, index, target in path_sites(text, item.name, cuts.get((path, text.after), frozenset()),
+                                                       old_module=old_module):
                     if target not in {("crate", *module_a), ("crate", *module_b)}:
                         continue
                     if item.visibility == "":
                         raise MoveRefused(f"the private item {item.name} is still used outside {path_b}")
-                    if text.after or path not in befores:
+                    if current:
                         if target == ("crate", *module_a) and item.name not in reexported:
                             raise MoveRefused(f"{item.name} leaves {path_a} without a re-export, and {path} still "
                                               + f"uses its old path")
                     elif target != ("crate", *module_a):
                         raise MoveRefused(f"{path}: a path to {item.name} names {path_b} before the move")
-                    if path not in befores:
-                        continue
                     if blocked is None:
                         blocked = (*attribute_spans(text.words), *macro_spans(text.words, delimiter_ends(text.words)))
-                    if any(start <= index < end for start, end in blocked):
+                    in_expansion = any(start <= index < end for start, end in blocked)
+                    if current and item.name in without_reexport and not in_expansion and (
+                            path in befores or text.words[first:index - 1:2] == ("crate", *module_b)):
+                        proved_names.setdefault(path, set()).add(word_span(text, index, index + 1, " "))
+                    if path not in befores:
+                        continue
+                    if in_expansion:
                         raise MoveRefused(f"{path}: a path to {item.name} is inside a macro or an attribute")
                     if isinstance(module, OutsideCrate) and library is None:
                         raise MoveRefused(f"{path}: cannot read the library name")
@@ -3437,7 +3553,63 @@ def proven_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) ->
                 raise MoveRefused(f"{change.path}: a new file holds more than the moved items and their uses")
         elif canonical_text(old, keywords) != canonical_text(new, keywords):
             raise MoveRefused(f"{change.path}: an edit is not a moved item, a re-pointed path or a use line")
+    if without_reexport:
+        new_modules = {name: ("crate", *module_of[path]) for name, (_, path) in without_reexport.items()}
+        for path, text in afters.items():
+            proved_names.setdefault(path, set()).update(
+                local_move_names(text, new_modules, cuts.get((path, True), frozenset())))
+        refuse_unproved_move_names(sources, afters, without_reexport, proved_names)
     return proof
+
+
+def local_move_names(text: MoveText, modules: Mapping[str, tuple[str, ...]], cut: frozenset[int]) -> tuple[FileSpan, ...]:
+    """Find bare code names and proved imports that bind to the new module."""
+    names = {name for name, module in modules.items() if bound_path(name, text.scope) == (*module, name)}
+    if not names:
+        return ()
+    words = text.words
+    context = import_context(words)
+    imports = use_trees(words, code_item_starts(words))
+    blocked = (*attribute_spans(words), *macro_spans(words, delimiter_ends(words)))
+    spans: list[FileSpan] = []
+    for index, name in enumerate(words):
+        if (name not in names or context.scopes[index].module or name in text.scope.blocks
+                or words[index + 1:index + 2] == ("!",) or any(start <= index < end for start, end in blocked)):
+            continue
+        if index in imports.keywords:
+            prefix = imports.prefixes.get(index)
+            if index not in cut or prefix is None or scoped_path(prefix, text.scope) != modules[name]:
+                continue
+        elif words[index - 1:index] in {("::",), (".",), ("'",)}:
+            continue
+        spans.append(word_span(text, index, index + 1, " "))
+    return tuple(spans)
+
+
+def refuse_unproved_move_names(sources: RevisionTree, afters: Mapping[str, MoveText],
+                              moves: Mapping[str, tuple[str, str]], proved: Mapping[str, set[FileSpan]]) -> None:
+    """Refuse a remaining name in any tracked file after the move."""
+    origins = {normalize("NFC", name): source for name, (source, _) in moves.items()}
+    pattern = re.compile("|".join(map(re.escape, sorted(origins, key=lambda name: (-len(name), name)))))
+
+    def check(path: str, text: str) -> None:
+        spans = tuple(sorted(proved.get(path, ()), key=lambda span: span.start))
+        match = pattern.search(normalize("NFC", edited_text(text, spans)))
+        if match:
+            name = match[0]
+            raise MoveRefused(f"{name} leaves {origins[name]} without a re-export, and {path} may use its old path")
+
+    for path, text in afters.items():
+        check(path, text.text)
+    for paths in batched(sorted(sources.paths - afters.keys()), 128):
+        unread = [f"{sources.revision}:{path}" for path in paths if path not in sources.cache]
+        try:
+            texts = revision_texts(sources.repo, unread)
+        except CheckCouldNotRun as failure:
+            raise MoveRefused(f"cannot read the workspace for the move: {failure}") from failure
+        for path in paths:
+            text = sources.cache[path] if path in sources.cache else texts[f"{sources.revision}:{path}"]
+            check(path, text)
 
 
 def item_level_expansion(words: tuple[str, ...], cut: frozenset[int], keywords: frozenset[str]) -> str | None:
@@ -3577,14 +3749,39 @@ def configured(words: tuple[str, ...], start: int, end: int, inner: bool) -> boo
                and attribute_name(words, begin) in {"cfg", "cfg_attr"} for begin, _ in attribute_spans(words))
 
 
-def module_chain(module: tuple[str, ...], sources: RevisionTree, crate: str,
-                 texts: Mapping[str, MoveText]) -> str | None:
-    """Why the crate does not compile the module's file plainly in the tree of texts, or None.
+class ModulePathConditions(Enum):
+    """The cfg attributes that a module path can contain."""
 
-    Each module on the path from the crate root needs a `mod <name>;` line in its parent's file whose attributes are
-    all inert and hold no comment, and no file below the crate root on the path may hold an inner `cfg` or
-    `cfg_attr`.
+    UNCONDITIONAL = "unconditional"
+    ALLOW_CFG = "allow_cfg"
+
+
+def module_path_attribute(words: tuple[str, ...], allowed: frozenset[str],
+                          conditions: ModulePathConditions) -> str | None:
+    """Return the first unsupported attribute, including attributes carried by cfg_attr."""
+    start = 3 if words[1] == "!" else 2
+    if (conditions is ModulePathConditions.ALLOW_CFG
+            and words[start:start + 2] == ("cfg_attr", "(")):
+        for argument in attribute_arguments(words)[1:]:
+            name = module_path_attribute(("#", "[", *argument, "]"), allowed, conditions)
+            if name is not None:
+                return name
+        return None
+    return macro_attribute(words, allowed)
+
+
+def module_chain(module: tuple[str, ...], sources: RevisionTree, crate: str,
+                 texts: Mapping[str, MoveText],
+                 conditions: ModulePathConditions = ModulePathConditions.UNCONDITIONAL) -> str | None:
+    """Return the reason that the module path is unsupported, or None.
+
+    Each parent must declare its child with a `mod <name>;` line.
+    Declaration attributes must be inert and contain no comments.
+    By default, declarations and files below the crate root must contain no `cfg` or `cfg_attr` attributes.
+    ALLOW_CFG permits outer and inner `cfg` attributes.
+    It also permits `cfg_attr` when each carried attribute passes the same rules.
     """
+    allowed_cfg = frozenset({"cfg"}) if conditions is ModulePathConditions.ALLOW_CFG else frozenset[str]()
     files = crate_files(sources, crate, tuple())
     files.update({path: text.scope.module for path, text in texts.items()})
     for size in range(len(module) + 1):
@@ -3595,12 +3792,12 @@ def module_chain(module: tuple[str, ...], sources: RevisionTree, crate: str,
             text = texts[path].text if path in texts else sources.text(path)
             spans = texts[path].spans if path in texts else token_spans(text)
             words = tuple(span.token.value for span in spans)
-            if size and configured(words, 0, len(words), inner=True):
+            if size and conditions is ModulePathConditions.UNCONDITIONAL and configured(words, 0, len(words), inner=True):
                 return f"{path}: a cfg attribute on the path to {module_path(module)}"
-            # An inner attribute such as `no_implicit_prelude` reaches the child modules. The crate root's reach A
-            # and B alike.
+            # Inner attributes reach child modules. Crate root attributes reach both source and destination modules.
             for begin, end in attribute_spans(words) if size else ():
-                name = macro_attribute(words[begin:end], INNER_ATTRIBUTES) if words[begin + 1] == "!" else None
+                name = (module_path_attribute(words[begin:end], INNER_ATTRIBUTES | allowed_cfg, conditions)
+                        if words[begin + 1] == "!" else None)
                 if name is not None:
                     return f"{path}: the inner attribute {name} on the path to {module_path(module)}"
             if size == len(module):
@@ -3610,10 +3807,12 @@ def module_chain(module: tuple[str, ...], sources: RevisionTree, crate: str,
                 return f"{path}: cannot read its items"
             for item in items:
                 if item.kind == "mod" and item.name == module[size] and words[item.end - 1] == ";":
-                    if configured(words, item.start, item.keyword, inner=False):
+                    if (conditions is ModulePathConditions.UNCONDITIONAL
+                            and configured(words, item.start, item.keyword, inner=False)):
                         return f"{path}: a cfg attribute on the path to {module_path(module)}"
                     for begin, end in attribute_spans(words[item.start:item.keyword]):
-                        name = macro_attribute(words[item.start + begin:item.start + end])
+                        name = module_path_attribute(
+                            words[item.start + begin:item.start + end], INERT_ATTRIBUTES | allowed_cfg, conditions)
                         if name is not None:
                             return f"{path}: the attribute {name} on the path to {module_path(module)}"
                         if attribute_comment(text, spans, item.start + begin, item.start + end):
@@ -3736,29 +3935,41 @@ def glob_module_problem(target: tuple[str, ...], files: Mapping[str, CrateModule
 
 
 def path_sites(text: MoveText, name: str,
-               cut: frozenset[int]) -> tuple[tuple[int, int, tuple[str, ...] | UnresolvedPath], ...]:
+               cut: frozenset[int], *,
+               old_module: tuple[str, ...] | None) -> tuple[tuple[int, int, tuple[str, ...] | UnresolvedPath], ...]:
     """Each module path written before `::name` outside cut: its first word, the word of the name and what it names.
 
     A path in a use group, or a path in an inline module that does not start at an anchor, raises MoveRefused.
     """
-    words = text.words
-    found = [index for index, word in enumerate(words) if word == name and index not in cut and index >= 2
-             and words[index - 1] == "::" and words[index + 1:index + 2] != ("!",)]
+    words = plain_words(text.text) if old_module is not None else text.words
+    found = [index for index, word in enumerate(words) if word == name and index not in cut
+             and (old_module is not None or (index >= 2 and words[index - 1] == "::"))
+             and words[index + 1:index + 2] != ("!",)]
     if not found:
         return ()
     context = import_context(words)
     trees = use_trees(words, code_item_starts(words))
     result: list[tuple[int, int, tuple[str, ...] | UnresolvedPath]] = []
     for index in found:
+        inline = tuple(module.split("@")[0] for module in context.scopes[index].module)
+        if index < 2 or words[index - 1] != "::":
+            grouped = trees.prefixes.get(index)
+            if grouped and old_module is not None:
+                target = scoped_path(grouped, text.scope, inline)
+                if target == ("crate", *old_module) or isinstance(target, UnresolvedPath):
+                    raise MoveRefused(f"{text.path}: a use group names {name}")
+            continue
         first = index
         while first >= 2 and words[first - 1] == "::" and IDENTIFIER.fullmatch(words[first - 2]):
             first -= 2
-        if first and words[first - 1] == "::":
-            continue  # A path after a type, `<T>::name`, or after `::`, an extern crate.
         prefix = words[first:index - 1:2]
+        if first and words[first - 1] == "::":
+            if (old_module is not None and isinstance(text.scope.module, OutsideCrate)
+                    and prefix == (text.scope.library, *old_module)):
+                raise MoveRefused(f"{text.path}: an absolute library path names {name}")
+            continue  # The path starts at a type or an external crate.
         if index in trees.prefixes and trees.prefixes[index] != prefix:
             raise MoveRefused(f"{text.path}: a use group names {name}")
-        inline = tuple(module.split("@")[0] for module in context.scopes[index].module)
         target = scoped_path(prefix, text.scope, inline)
         if isinstance(target, UnresolvedPath):
             raise MoveRefused(f"{text.path}: cannot resolve the path {'::'.join(prefix)}::{name}")
@@ -3766,8 +3977,9 @@ def path_sites(text: MoveText, name: str,
     return tuple(result)
 
 
-def judge(finding: Finding, before: RevisionTree) -> Mechanical | Review:
-    return judge_changes(finding.changes, before, prove_item_moves(finding.changes, before))
+def judge(finding: Finding, before: RevisionTree,
+          approved_documentation: tuple[ApprovedDocumentationSite, ...] = ()) -> Mechanical | Review:
+    return judge_changes(finding.changes, before, prove_item_moves(finding.changes, before), approved_documentation)
 
 
 def moved_files(changes: tuple[FileChange, ...], before: RevisionTree) -> frozenset[str]:
@@ -3854,8 +4066,8 @@ def stale_lint_removal(change: FileChange, before: RevisionTree) -> bool:
             whole_file = test_file(before, change.path) if whole_file is None else whole_file
             if not whole_file:
                 return False
-        if following is not None and lint_arguments(new[following.start:following.end]) != [
-                group for group in lint_arguments(old[previous.start:previous.end])
+        if following is not None and attribute_arguments(new[following.start:following.end]) != [
+                group for group in attribute_arguments(old[previous.start:previous.end])
                 if tuple(token.value for token in group) not in removed]:
             return False
         if following is not None and (old[previous.start:previous.start + 4] != new[following.start:following.start + 4]
@@ -3950,16 +4162,20 @@ def test_file(sources: RevisionTree, path: str) -> bool:
     return test_module(path, frozenset({path}))
 
 
-def lint_arguments(attribute: tuple[Token, ...]) -> list[tuple[Token, ...]]:
-    """The comma-separated arguments of an outer `#[level(...)]` attribute, with no empty group for a trailing comma."""
-    groups: list[tuple[Token, ...]] = []
-    current: list[Token] = []
-    for token in attribute[4:-2]:
-        if token.value == ",":
+def attribute_arguments[T: (Token, str)](attribute: tuple[T, ...]) -> list[tuple[T, ...]]:
+    """Read comma-separated attribute arguments and preserve nested groups. Omit an empty group after a trailing comma."""
+    words = tuple(token.value if isinstance(token, Token) else token for token in attribute)
+    groups: list[tuple[T, ...]] = []
+    current: list[T] = []
+    depth = 0
+    start = 5 if words[1] == "!" else 4
+    for token, word in zip(attribute[start:-2], words[start:-2]):
+        if word == "," and depth == 0:
             groups.append(tuple(current))
             current = []
         else:
             current.append(token)
+            depth += (word in {"(", "[", "{"}) - (word in {")", "]", "}"})
     if current:
         groups.append(tuple(current))
     return groups
@@ -4002,7 +4218,8 @@ def serialized_name_on(text: str, changed: set[int]) -> bool:
 
 
 def judge_changes(changes: tuple[FileChange, ...], before: RevisionTree,
-                  moves: ItemMoves | NoItemMoves) -> Mechanical | Review:
+                  moves: ItemMoves | NoItemMoves,
+                  approved_documentation: tuple[ApprovedDocumentationSite, ...] = ()) -> Mechanical | Review:
     reasons: list[str] = []
     # A proven item move is mechanical at any size: the checks judge only what is left once its spans are taken out.
     if isinstance(moves, ItemMoves):
@@ -4035,7 +4252,7 @@ def judge_changes(changes: tuple[FileChange, ...], before: RevisionTree,
             reasons.append("check 6: condition, literal or control flow flagged")
         if changes_macro_invocation(semantic_change):
             reasons.append("check 6: macro invocation requires review")
-        if documented_text(change.before) != documented_text(change.after) or changes_serialized_name(change):
+        if unapproved_documentation_changed(change, approved_documentation) or changes_serialized_name(change):
             reasons.append("check 6: serialized, reflected, configured or documented name flagged")
         old_tokens = without_trailing_commas(without_derives(normalized))
         new_tokens = without_trailing_commas(without_derives(
@@ -4058,16 +4275,31 @@ def unmoved_change(change: FileChange, moves: ItemMoves) -> FileChange:
     return FileChange(FileStatus.MODIFIED, change.old_path, change.path, old, new, parse_hunks(patch))
 
 
-def worktree_commit(repo: Path) -> str:
-    """Snapshot tracked and non-ignored work through a disposable index."""
+@dataclass(frozen=True)
+class WholeWorktree:
+    """Capture all tracked and non-ignored work."""
+
+
+@dataclass(frozen=True)
+class TicketSourcePaths:
+    """Capture only the ticket's source paths over the current HEAD."""
+
+    paths: tuple[str, ...]
+
+
+_WHOLE_WORKTREE = WholeWorktree()
+
+
+def worktree_commit(repo: Path, source: WholeWorktree | TicketSourcePaths = _WHOLE_WORKTREE) -> str:
+    """Capture source paths through a disposable index without changing the real index."""
+    from scripts.lib import build_folders, git_index
+
     head = git(repo, "rev-parse", "--verify", "HEAD^{commit}").strip()
     index = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-path", "index").strip())
-    with tempfile.TemporaryDirectory(prefix="style-footprint-") as directory:
-        temporary_index = Path(directory) / "index"
-        if index.exists():
-            # Git uses the index timestamp to recheck files whose stat data may
-            # still match after a same-size edit. Preserve that timestamp.
-            _ = shutil.copy2(index, temporary_index)
+    with build_folders.temporary_build_folder(build_folders.UniqueBuildFolder("style-footprint-")) as directory:
+        temporary_index = directory / "index"
+        if isinstance(source, WholeWorktree) and index.exists():
+            git_index.private_copy(index, temporary_index)
         environment = {**os.environ, "GIT_INDEX_FILE": str(temporary_index)}
 
         def snapshot_git(*arguments: str) -> str:
@@ -4075,13 +4307,23 @@ def worktree_commit(repo: Path) -> str:
                                     capture_output=True, text=True, check=False)
             if result.returncode:
                 raise CheckCouldNotRun(result.stderr.strip() or f"git {' '.join(arguments)} failed")
-            return result.stdout.strip()
+            return result.stdout
 
-        _ = snapshot_git("add", "-A", "--", ":/")
-        tree = snapshot_git("write-tree")
-        if tree == git(repo, "rev-parse", f"{head}^{{tree}}").strip():
+        if isinstance(source, TicketSourcePaths):
+            _ = snapshot_git("read-tree", head)
+            if source.paths:
+                requested = tuple(f":(literal){path}" for path in source.paths)
+                tracked = snapshot_git("ls-tree", "-rz", "--name-only", head, "--", *requested)
+                paths = tuple(dict.fromkeys((*(path for path in tracked.split("\0") if path),
+                                             *(path for path in source.paths if os.path.lexists(repo / path)))))
+                if paths:
+                    _ = snapshot_git("add", "-A", "--", *(f":(literal){path}" for path in paths))
+        else:
+            _ = snapshot_git("add", "-A", "--", ":/")
+        tree = snapshot_git("write-tree").strip()
+        if isinstance(source, WholeWorktree) and tree == git(repo, "rev-parse", f"{head}^{{tree}}").strip():
             return head
-        return snapshot_git("commit-tree", "--no-gpg-sign", tree, "-p", head, "-m", "style-footprint")
+        return snapshot_git("commit-tree", "--no-gpg-sign", tree, "-p", head, "-m", "style-footprint").strip()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -4094,11 +4336,15 @@ def main(argv: list[str] | None = None) -> int:
     _ = after.add_argument("--head")
     _ = after.add_argument("--worktree", action="store_true")
     _ = check.add_argument("--finding-map", type=Path)
+    _ = check.add_argument("--approved-documentation-site", nargs=3, action="append", default=[],
+                           metavar=("PATH", "LINE", "TEXT"), help="approved source site supplied by the ticket gate")
     arguments = parser.parse_args(argv)
     repo = cast(Path, arguments.repo)
     base = cast(str, arguments.base)
     finding_map = cast(Path | None, arguments.finding_map)
     try:
+        approved_documentation = tuple(ApprovedDocumentationSite(path, int(line), text) for path, line, text in
+                                       cast(list[list[str]], arguments.approved_documentation_site))
         head = worktree_commit(repo) if cast(bool, arguments.worktree) else git(
             repo, "rev-parse", "--verify", f"{cast(str, arguments.head)}^{{commit}}",
         ).strip()
@@ -4106,9 +4352,12 @@ def main(argv: list[str] | None = None) -> int:
         changes = changes_between(repo, base, head)
         findings = (Finding(WholeDiff(), changes),) if finding_map is None else finding_groups(finding_map, changes)
         before = RevisionTree(repo, base)
+        # changes_between already read each changed file at base.
+        before.cache.update((change.old_path, change.before) for change in changes
+                            if change.status is not FileStatus.ADDED)
         needs_review = False
         for finding in findings:
-            decision = judge(finding, before)
+            decision = judge(finding, before, approved_documentation)
             prefix = f"{finding.label.finding_id}: " if isinstance(finding.label, MappedFinding) else ""
             if isinstance(decision, Review):
                 needs_review = True

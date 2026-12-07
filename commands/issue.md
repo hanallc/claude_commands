@@ -1,5 +1,5 @@
 ---
-description: Create a new issue in the hanadocs vault from a project shorthand, title, and optional body.
+description: Create a Hanadocs issue.
 ---
 
 Create a new issue in the hanadocs vault.
@@ -84,8 +84,10 @@ Read the canonical project from `~/rust/hanadocs/home-base/issues - <short>.base
    - `{{BACKLOG_URGENCY}}` — the confirmed urgency stars
    - `{{BACKLOG_EFFORT}}` — the confirmed effort stars
    - `{{DEPENDS_ON}}` — a YAML inline list of existing issue wikilinks, e.g. `["[[render backend]]"]`, or `[]`
-   - `{{PROPOSED_BY}}` — for a proposal, the unit or session that wrote it; empty otherwise
-   - `{{SHOWRUNNER}}`, `{{UNIT}}`, `{{PLAN}}`, `{{AS_BUILT}}` — empty unless already known; `proposal_issue.py` sets them as the work is approved and built (`/showrunner:proposal`)
+   - `{{PROPOSED_BY}}` — for a proposal, the writer’s fixed staff id; empty otherwise
+   - `{{UNIT}}` — the unit’s fixed staff id after approval
+   - `{{SHOWRUNNER}}`, `{{PLAN}}` — remove these fields from proposals
+   - `{{AS_BUILT}}` — the completed document
 
    A proposal's `tags` are `[issue, proposal]`.
 
@@ -100,9 +102,14 @@ Read the canonical project from `~/rust/hanadocs/home-base/issues - <short>.base
    area: "[[unfiled]]"
    ```
 
-8. Create the file at `~/rust/hanadocs/issues/<derived-filename>.md` with the filled-in frontmatter followed by the body content. If the title was shortened in step 3, prepend the original long title as a `## ` heading before the body content.
+8. If step 3 shortened the title, put the original title in a `##` heading above the body.
 
-   For a proposal, then give it its P number: `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/production/proposal_issue.py" number "<issue path>"`.
+   For an ordinary issue, write the completed record to `~/rust/hanadocs/issues/<derived-filename>.md`.
+
+   For a proposal, write the completed record to a private scratch file.
+   Run `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/production/proposal_issue.py" number --draft-file "<draft>" "<issue path>"`.
+   The command checks the draft once and publishes it with its P number.
+   If it fails, report the reason and stop.
 
 9. Show the user the created file path and a summary of what was created.
 

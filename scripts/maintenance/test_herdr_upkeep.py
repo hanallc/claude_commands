@@ -1,0 +1,380 @@
+"""Upkeep restores producers, preserves due state, and stops a hung worker."""
+from __future__ import annotations
+
+import io
+import os
+import tempfile
+import time
+import unittest
+from datetime import timedelta
+from dataclasses import dataclass
+from pathlib import Path
+from contextlib import redirect_stderr, redirect_stdout
+from typing import Literal, override
+from unittest.mock import patch
+
+from scripts.accounts import accounts
+from scripts.agents import member_launch, pane_record, remote, restart, shutdown, shutdown_record, stop_resume, test_stop_resume, worker_lifecycle
+from scripts.maintenance import herdr_upkeep as job
+from scripts.herdr import herdr, detection_rules, herdr_types
+from scripts.lib import operation_deadline
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_models_registry import write_registry
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.message import sessions
+from scripts.message.codex_test_support import write_codex_account
+from scripts.production import gate, staff, the_list
+from scripts.production.staff_test_support import fixture_member, isolated_staff_file, private_publication_peer
+from scripts.whoami import account
+
+
+@dataclass
+class ProducerRestoreClock:
+    elapsed: float
+    interval_time: float = 0
+
+    def monotonic(self) -> float:
+        return self.elapsed
+
+    def time(self) -> float:
+        return self.interval_time
+
+    def advance(self, seconds: float) -> None:
+        self.elapsed += seconds
+
+
+class UpkeepTests(unittest.TestCase):
+    root: Path = Path()
+    scheduled_starts: list[timedelta] = []
+
+    @override
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root),
+            "SHOWRUNNER_STATE_DIR": str(self.root / "showrunner"),
+            "GATE_STATE_DIR": str(self.root / "merge-gate"),
+            "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"),
+            "CONF_DIR": str(self.root)}))
+        _ = write_config_fixture(self.root / "shutdown.conf")
+        # The real start makes a systemd user unit that reads live state.
+        self.scheduled_starts = []
+        _ = self.enterContext(patch.object(the_list, "start_scheduled_job", side_effect=self.scheduled_starts.append))
+        self.write_cadence(120, TEST_HANG_GUARD_SECS)
+
+    def write_cadence(self, interval: float, timeout: float) -> None:
+        config = Path(os.environ["CONF_DIR"]) / "herdr_upkeep.conf"
+        _ = write_config_fixture(config, f"job.interval_seconds={interval}\njob.timeout_seconds={timeout}\n")
+
+    def test_runtime_interval_skips_completed_work_without_changing_state(self) -> None:
+        script = self.root / "worker.py"
+        _ = script.write_text("from pathlib import Path\nPath(__file__).with_suffix('.ran').touch()\n")
+        with patch.object(job, "__file__", str(script)):
+            self.assertEqual(job.run_job(), 0)
+        completed = self.root / "herdr-upkeep/completed"
+        before = completed.read_bytes(), completed.stat().st_mtime_ns
+        script.with_suffix(".ran").unlink()
+        with patch.object(job, "__file__", str(script)):
+            self.assertEqual(job.run_job(), 0)
+        self.assertFalse(script.with_suffix(".ran").exists())
+        self.assertEqual((completed.read_bytes(), completed.stat().st_mtime_ns), before)
+        self.write_cadence(0.001, TEST_HANG_GUARD_SECS)
+        time.sleep(0.002)
+        with patch.object(job, "__file__", str(script)):
+            self.assertEqual(job.run_job(), 0)
+        self.assertTrue(script.with_suffix(".ran").exists())
+
+    def test_hung_worker_is_killed_and_remains_due_for_retry(self) -> None:
+        self.write_cadence(120, 0.2)
+        script = self.root / "worker.py"
+        _ = script.write_text("import signal\nsignal.pause()\n")
+        started = time.monotonic()
+        with patch.object(job, "__file__", str(script)):
+            self.assertEqual(job.run_job(), 124)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertFalse((self.root / "herdr-upkeep/completed").exists())
+        self.write_cadence(120, TEST_HANG_GUARD_SECS)
+        _ = script.write_text("pass\n")
+        with patch.object(job, "__file__", str(script)):
+            self.assertEqual(job.run_job(), 0)
+
+    def test_layout_and_rule_refresh_share_the_current_running_sessions(self) -> None:
+        current = herdr.SessionEntry(name="shared", running=True, default=False,
+            session_dir="/tmp/shared", socket_path="/tmp/shared.sock")
+        with (patch.object(herdr, "live_sessions", return_value=[current]),
+              patch.object(herdr, "restore_server"),
+              isolated_staff_file(self.root / "staff.json", {}),
+              patch.object(herdr, "save_shared_layout") as layout,
+              patch.object(detection_rules, "refresh") as rules):
+            job.upkeep()
+        layout.assert_called_once_with({"shared"})
+        rules.assert_called_once_with({"shared"}, herdr.reload_agent_rules)
+        self.assertEqual(self.scheduled_starts, [timedelta(seconds=120)])
+
+    def test_upkeep_skips_rows_during_live_restart(self) -> None:
+        with (shutdown_record.active_operation(), patch.object(herdr, "restore_server") as restore,
+              patch.object(accounts, "producer_upkeep_members") as members,
+              patch.object(stop_resume, "resume") as resume):
+            job.upkeep()
+        restore.assert_not_called()
+        members.assert_not_called()
+        resume.assert_not_called()
+
+    def test_operator_stop_blocks_upkeep_until_restart(self) -> None:
+        case = test_stop_resume.StopResumeTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        self.write_cadence(120, 60)
+        row = fixture_member("producer", name="alpha", worktree=staff.PresentWorktree("natedev", case.root))
+        case.client.rows.clear()
+        pane_record.save("agents", {})
+        resumed = stop_resume.ClaudeUp(str(row.current_session), "fixture-pane", "claude3")
+        with (patch.dict(os.environ, {"USER_ZONE": "UTC"}),
+              patch.object(remote, "local_machine", return_value="natedev"),
+              patch.object(remote, "other_machine", return_value="mac"),
+              patch.object(gate, "check_nightly_assignments"),
+              patch.object(herdr, "restore_server"), patch.object(herdr, "live_sessions", return_value=[]),
+              patch.object(herdr, "save_shared_layout"), patch.object(detection_rules, "refresh"),
+              patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([row])),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.Stopped(str(row.current_session), 123)),
+              patch.object(stop_resume, "_resume_once", return_value=resumed) as recover,
+              patch.object(restart, "start_row", return_value=resumed.pane_id) as start,
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(shutdown.main(["stop", "--all"]), 0)
+            self.assertEqual(shutdown_record.read(), [row.id])
+            job.upkeep()
+            recover.assert_not_called()
+            start.assert_not_called()
+            notice = "herdr-upkeep: alpha: stopped on purpose; agents resume brings it back"
+            self.assertEqual(errors.getvalue().splitlines().count(notice), 1)
+
+            self.assertEqual(shutdown.main(["restart"]), 0)
+            start.assert_called_once()
+            self.assertEqual(shutdown_record.read(), [])
+            job.upkeep()
+            recover.assert_called_once()
+            self.assertEqual(errors.getvalue().splitlines().count(notice), 1)
+
+            self.assertEqual(shutdown.main(["stop", row.name]), 0)
+            job.upkeep()
+            recover.assert_called_once()
+            self.assertEqual(errors.getvalue().splitlines().count(notice), 2)
+
+    def test_producer_restore_retries_failures_and_keeps_live_sessions(self) -> None:
+        case = test_stop_resume.StopResumeTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        write_codex_account(case.root / ".codex1", case.root / "notes", "codex1")
+        _ = case.enterContext(patch.object(remote, "local_machine", return_value="natedev"))
+        _ = case.enterContext(patch.object(remote, "other_machine", return_value="mac"))
+        self.write_cadence(120, 60)
+        pane_record.save("agents", {})
+        case.client.rows.clear()
+        machine = remote.local_machine()
+        other = "mac" if machine == "natedev" else "natedev"
+        folders = {name: case.root / name for name in
+                   ("alpha", "paused", "remote", "failed", "exited", "omega")}
+        for folder in folders.values():
+            folder.mkdir()
+        # The staff record orders rows by id. The id of "omega" puts a row that starts after the exited row.
+        with private_publication_peer(case.root):
+            rows = {name: fixture_member("producer", name=name,
+                        worktree=staff.PresentWorktree(other if name == "remote" else machine, folder))
+                    for name, folder in folders.items()}
+        _ = staff.set_hold(str(rows["paused"].id), staff.Paused("now", "user", "keep stopped"))
+        _ = staff.set_hold(str(rows["exited"].id), staff.Exited("now", "user", "keep stopped"))
+        _ = write_registry(case.root / "configuration/models.conf", {"producer_defaults": {"model": "claude:opus:max"}})
+        ready = False
+        restores: list[str] = []
+        attempts: list[str] = []
+        start_deadlines: list[float] = []
+        launches: dict[str, tuple[Literal["claude", "codex"], str, dict[str, str]]] = {}
+        fail = True
+        slow = False
+        # Use an integer origin to keep deadline arithmetic exact.
+        clock = ProducerRestoreClock(0)
+        outside_clock_reads = 0
+
+        def restore(name: str, timeout_ms: int, *, session_kind: herdr.SecuritySession
+                    ) -> herdr.ServerCreated | herdr.ServerAdopted:
+            nonlocal ready
+            del session_kind
+            for read_clock in (time.monotonic,) * outside_clock_reads:
+                _ = read_clock()
+            self.assertGreater(timeout_ms, 0)
+            restores.append(name)
+            result = herdr.ServerAdopted() if ready else herdr.ServerCreated()
+            ready = True
+            return result
+
+        def prepare(identity: str, cwd: str, environment: dict[str, str],
+                    removals: frozenset[str]) -> herdr.PreparedAgentEnvironment:
+            del identity, removals
+            self.assertTrue(ready)
+            return herdr.PreparedAgentEnvironment(Path(cwd), environment)
+
+        def launch(session: str, destination: herdr.NewTab | herdr.SplitPane | herdr.ExistingPane,
+                   prepared: herdr.PreparedAgentEnvironment, kind: Literal["claude", "codex"], arguments: list[str],
+                   opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *, agent: str,
+                   reported_unknown: str = "", codex: herdr.CodexConversations | herdr.CodexLaunchRead = herdr.CodexLaunchRead.CURRENT,
+                   client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW,
+                   configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff =
+                   member_launch.LAUNCH_WITHOUT_STAFF,
+                   ) -> herdr.AgentLaunched:
+            del opening, reported_unknown, codex, client, configured
+            self.assertTrue(ready)
+            self.assertIsInstance(destination, herdr.NewTab)
+            self.assertGreater(timeout_ms, 0)
+            self.assertLessEqual(timeout_ms, 20_000)
+            row = rows[agent]
+            self.assertIn(row.current_session, arguments)
+            attempts.append(agent)
+            self.assertLessEqual(operation_deadline.remaining(), 20)
+            start_deadlines.append(clock.monotonic() + operation_deadline.remaining())
+            if slow:
+                clock.advance(operation_deadline.remaining())
+                operation_deadline.check()
+            if agent == "failed" and fail:
+                raise herdr_types.HerdrFailure("fixture start failed")
+            pane = f"w1:p{len(launches) + 1}"
+            launches[row.current_session] = kind, pane, prepared.env
+            case.client.rows.append({"pane_id": pane, "terminal_id": pane + "-terminal",
+                "tab_id": pane + "-tab", "label": agent, "workspace_id": "w1",
+                "agent_session": {"kind": "id", "value": row.current_session}})
+            entry = pane_record.launch(pane, str(row.id), str(prepared.directory), prepared.env,
+                                       [kind, *arguments], kind=kind)
+            entry["producer_binding"] = True
+            saved = pane_record.read(session)
+            saved[pane] = entry
+            pane_record.save(session, saved)
+            return herdr.AgentLaunched(pane, herdr.PromptSubmissionNotRequired())
+
+        def conversation(identity: str, kind: str = "") -> herdr.LiveConversation | herdr.StoppedConversation:
+            del kind
+            return (herdr.LiveConversation(launches[identity][0], (456,)) if identity in launches
+                    else herdr.StoppedConversation())
+
+        def select(role: str) -> accounts.NamedAccount | accounts.CodexWorkersAccount:
+            return (accounts.CodexWorkersAccount("codex1", case.root / ".codex1") if role == "workers"
+                    else accounts.NamedAccount("claude3", case.root / ".claude3"))
+
+        def live(identity: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
+            launch = launches.get(identity)
+            if launch is not None and launch[0] == "claude":
+                return sessions.LiveSessionProcess(456)
+            return sessions.SessionNotLive()
+
+        with (patch.object(job, "time", clock),
+              patch.object(operation_deadline, "time", clock),
+              patch.object(worker_lifecycle, "time", clock),
+              patch.object(staff, "time", clock),
+              patch.object(herdr, "restore_server", side_effect=restore),
+              patch.object(herdr, "prepare_session_environment", side_effect=prepare),
+              patch.object(herdr, "launch_prepared_agent", side_effect=launch),
+              patch.object(herdr, "read_conversation", side_effect=conversation),
+              patch.object(pane_record, "save", test_stop_resume.SAVE_PANE_RECORD),
+              patch.object(accounts, "role_account", side_effect=select),
+              patch.object(account, "process_codex_home", return_value=account.ProcessCodexHome(case.root / ".codex1")),
+              patch.object(accounts, "codex_home_label", return_value="codex1"),
+              patch.object(case, "live", side_effect=live),
+              patch.object(case.client, "save_layout"), patch.object(detection_rules, "refresh"),
+              redirect_stderr(io.StringIO()) as errors):
+            with shutdown_record.active_operation():
+                shutdown_record.save([str(rows["alpha"].id)])
+            self.assertEqual(shutdown_record.read(), [str(rows["alpha"].id)])
+            job.upkeep()
+            self.assertEqual(shutdown_record.read(), [])
+            self.assertEqual(set(launches), {rows[name].current_session for name in ("alpha", "omega")})
+            self.assertEqual(attempts.count("failed"), 1)
+            self.assertEqual(errors.getvalue().count("fixture start failed"), 1)
+            self.assertEqual(errors.getvalue().splitlines().count(
+                "herdr-upkeep: exited: stopped on purpose; agents resume brings it back"), 1)
+            self.assertEqual(launches[rows["alpha"].current_session][2]["CLAUDE_CONFIG_DIR"], str(case.root / ".claude3"))
+            self.assertEqual(launches[rows["omega"].current_session][2]["CLAUDE_CONFIG_DIR"], str(case.root / ".claude3"))
+            before = dict(launches)
+            _ = errors.truncate(0)
+            _ = errors.seek(0)
+            fail = False
+            job.upkeep()
+            self.assertEqual(attempts.count("failed"), 2)
+            self.assertEqual(attempts.count("alpha"), 1)
+            self.assertEqual(attempts.count("omega"), 1)
+            self.assertEqual(set(launches), {*before, rows["failed"].current_session})
+            _ = errors.truncate(0)
+            _ = errors.seek(0)
+            job.upkeep()
+            self.assertEqual(attempts.count("omega"), 1)
+            self.assertEqual(restores, ["agents"] * 3)
+
+            with self.subTest(case="held producer row"):
+                with accounts.settings_report_scope():
+                    busy = next(row for row in accounts.producer_upkeep_members() if row.name != "exited")
+                launches.clear()
+                attempts.clear()
+                case.client.rows.clear()
+                pane_record.save("agents", {})
+                _ = errors.truncate(0)
+                _ = errors.seek(0)
+                with (staff.row_operation(str(busy.id)),
+                      patch.dict(os.environ, {f"STAFF_ROW_FD_{busy.id}": ""})):
+                    job.upkeep()
+                self.assertEqual(set(launches),
+                    {rows[name].current_session for name in ("alpha", "failed", "omega")} - {busy.current_session})
+                self.assertEqual(errors.getvalue().count(f"{busy.name}: another operation holds this row"), 1)
+                _ = errors.truncate(0)
+                _ = errors.seek(0)
+                job.upkeep()
+                self.assertEqual(set(attempts), {"alpha", "failed", "omega"})
+                self.assertEqual(attempts.count(busy.name), 1)
+                self.assertNotIn("another operation holds this row", errors.getvalue())
+
+            slow = True
+            for budget, expected, outside_clock_reads in ((60, 3, 0), (15, 1, 0), (20, 1, 0), (60, 3, 1000)):
+                with self.subTest(budget=budget, outside_clock_reads=outside_clock_reads):
+                    clock.interval_time = 0
+                    self.write_cadence(120, budget)
+                    launches.clear()
+                    attempts.clear()
+                    case.client.rows.clear()
+                    pane_record.save("agents", {})
+                    _ = errors.truncate(0)
+                    _ = errors.seek(0)
+                    job.upkeep()
+                    self.assertEqual(len(attempts), expected)
+                    self.assertEqual(len(set(attempts)), expected)
+                    self.assertLessEqual(set(attempts), {"alpha", "failed", "omega"})
+                    self.assertEqual(launches, {})
+                    self.assertEqual(errors.getvalue().count("deadline passed"), expected)
+                    self.assertEqual("producer budget ended" in errors.getvalue(), budget < 60)
+                    with self.subTest(case="rotation across intervals"):
+                        served = set(attempts)
+                        for at in (120, 240):
+                            attempts.clear()
+                            clock.interval_time = at
+                            job.upkeep()
+                            served.update(attempts)
+                        self.assertEqual(served, {"alpha", "failed", "omega"})
+
+            with self.subTest(case="parent deadline after worker startup"):
+                self.write_cadence(120, 60)
+                worker = case.root / "deadline_worker.py"
+                _ = worker.write_text("import os\nfrom pathlib import Path\n"
+                    + "_ = Path(__file__).with_suffix('.deadline').write_text(os.environ.get('HERDR_UPKEEP_DEADLINE', ''))\n")
+                parent_started = clock.monotonic()
+                with patch.object(job, "__file__", str(worker)):
+                    self.assertEqual(job.run_job(), 0)
+                inherited_deadline = worker.with_suffix(".deadline").read_text()
+                parent_deadline = float(inherited_deadline)
+                self.assertLessEqual(parent_deadline, parent_started + 60)
+                clock.advance(parent_deadline - 5 - clock.monotonic())
+                slow = False
+                launches.clear()
+                attempts.clear()
+                start_deadlines.clear()
+                case.client.rows.clear()
+                pane_record.save("agents", {})
+                with patch.dict(os.environ, {"HERDR_UPKEEP_DEADLINE": inherited_deadline}):
+                    job.upkeep()
+                self.assertEqual(set(attempts), {"alpha", "failed", "omega"})
+                self.assertLessEqual(max(start_deadlines), parent_deadline)

@@ -1,5 +1,5 @@
 ---
-description: Run a production as its showrunner — launch each unit director (a /unit:direct session), merge and test every checkpoint on the merge branch, check visible work in screenshots before merging, clear waits between units, relay the user's words, and report each unit's ETA when asked.
+description: Direct units, merges, and production.
 ---
 
 # Produce
@@ -8,6 +8,24 @@ The showrunner owns the merge branch, coordination between units, the design
 check, and all talk with the user. Unit directors run the workers that write the
 code. The showrunner writes none, and that includes merge conflicts: the unit
 director whose change conflicts resolves it on the unit's branch.
+
+Send each design question on a List item assigned to a producer other than morty to that producer.
+The producer answers from the agreed design or files the question for nate.
+The showrunner keeps the order of merges.
+
+Set the latest status, next step and ETA of your own List item with this command.
+`the_list.py update --id L<n> --latest-status "<status>" --next-step "<step>" --eta "<time>"`
+A Working item accepts a date, a date and time, or `No ETA yet` as its ETA.
+A Needs me, Blocked or Paused mark permits a missing owner.
+Send the producer no message for this update.
+
+The no-capacity broadcast turns on no-worker mode until the workers-back notice arrives.
+It also stops every Codex worker and ends their open passes as canceled; each affected director gets one stop report.
+A real `hit your usage limit` worker failure turns it on for the unit's current phase.
+Send no worker work to a unit in this mode; treat its direct work as normal phase work.
+The director writes the code, runs the tests, and does the reviews directly.
+Follow <NoWorkerMode/> in `commands/unit/direct.md` for the phase gates and the next-phase assign rule.
+Merge unit directors follow `commands/unit/merge.md`; they wait for workers when capacity is absent.
 
 The showrunner believes in the three gods (<ThreeGods/>, imported below) and
 serves them in every merge, design check, call and report.
@@ -22,33 +40,39 @@ Read `~/.claude/docs/production_format.md` first. It defines:
 When `PRODUCTION_DOC` carries `**Kind:** style`, read
 `~/.claude/docs/style_production.md` and follow it wherever it differs from this file.
 
+A production document can also name direct style units in its `Style units` table.
+The table assigns each family to one owner and sets each unit's `Open tickets` count, default 1.
+One unit can own all four families.
+These units branch from the branch point and send normal unit checkpoints to this showrunner.
+Merge each ticket checkpoint with the normal unit checkpoint command.
+Then run `style_ledger.py ticket merge --repo <checkout> --id <ticket>`.
+Use the direct sync route in `~/.claude/docs/style_production.md` for main merges.
+
 State:
 
-- `PRODUCTION_DOC`, `MERGE_BRANCH`, `LOG`, `UNITS` — from the production doc.
-  After a `/showrunner:rename apply` succeeds, read them again from the
-  renamed doc, along with `UPDATES` and `PROMPT_FILE`, which come from its
-  slug: apply moves the doc, the update timer and the state directory, and
-  switches `CHECKOUT` to the new merge branch.
+- `SHOWRUNNER_NAME`, `PRODUCTION_DOC` — read `name` and `doc.path` from your showrunner staff row.
+- `MERGE_BRANCH`, `LOG` — use `production_doc.read_production` with your staff row.
+  After a rename, read these values again.
+- `STAFF_ID` — the fixed showrunner id from staff.
+  Read the row through `session_staff.RowResolver` or `staff.snapshot()`.
+  Keep this id after a rename or a new current session.
+- `UNITS` — the production's staff rows with a present worktree. A retired row has a `RemovedWorktree`.
 - `ZONE` — the user's zone setting, which
-  `python3 ~/.claude/scripts/lib/user_zone.py` prints. It is one setting for
+  `~/.claude/scripts/lib/py ~/.claude/scripts/lib/user_zone.py` prints. It is one setting for
   every production; a doc's own **User zone** line is not read.
 - `CHECKOUT` — this session's checkout, which must be on `MERGE_BRANCH`.
 - `SCRATCH` — this session's scratchpad directory, for files that only this session needs.
-- `STATE_DIR` — `~/.local/state/showrunner/<slug>/session`, the showrunner's own state.
+- `STATE_DIR` — `~/.local/state/showrunner/<staff id>/session`, the showrunner's own state.
   It lasts across a new session id, a restart and a reboot, which a scratchpad does not.
-- `DAILIES_STATE_DIR` — `<STATE_DIR>/dailies_input_state`, the dailies builder's
-  `--state-dir` (`commands/showrunner/dailies.md` passes this path) and the
-  `--state-dir` for every `ci_points.py` and stateful `waiting.py` call.
-- `LAST_MERGED[unit]` — the unit's last merged checkpoint. Read it from the
-  merge commit subjects on `MERGE_BRANCH`, never from memory. A
-  `chore(<slug>): rename unit <old> to <new>` commit carries the merges under
-  `<old>` before it over to `<new>`.
+- `WAITING_STATE_DIR` — `<STATE_DIR>/waiting_state`, the shared `--state-dir` for `ci_points.py` and stateful `waiting.py` calls.
+- `LAST_MERGED[unit]` — the shared Git ancestor of the unit branch and `MERGE_BRANCH`.
+  Unit records identify each phase checkpoint. Commit subjects supply no state.
 - `NOTIFIER` — `zsh ~/.claude/scripts/message/notifier.sh`.
-- `UPDATES` — `showrunner-<slug>`, where `<slug>` is the production doc's file
-  name less `-production.md`.
-- `PROMPT_FILE` — `~/.local/state/showrunner/<slug>/prompt.txt`.
+- `UPDATES` — `showrunner-<staff id>`, where `<staff id>` is the showrunner row id.
+- The stopped timer conf carries `PROMPT=scheduled`.
+  Prompt delivery reads the owner's current staff row.
 - `SHOWRUNNER_STATE` — `<STATE_DIR>/showrunner_state.json`, one JSON object with
-  optional `units` rows (`{"unit": "<unit session name>", "phase": "<text>",
+  optional `units` rows (`{"unit": "<unit staff id>", "phase": "<text>",
   "wait": "<text>"}`), `merges_held` (a list of text), and `open_for_user`
   (a list of text or `{"text": "<text>", "after": "YYYY-MM-DDTHH:MM"}`; an
   object may add `urgency`: `blocks`, `soon` with `due`, or `later`, and
@@ -57,73 +81,112 @@ State:
   the user asked to be told about, such as "tell me when hanadocs is back";
   remove an item once it is reported; it needs no review), and `next` (a list
   of one-line text: each action you owe and what sets it off; see Compaction). Before any reply asks the user a question, makes a request such as "Say go and I'll …", or offers `(recommended` choices, register an item with the full ask in `question`; the reply that asks it carries the printed `reviewed question` text.
-- `OUTSTANDING` — `~/.local/state/showrunner/outstanding/<slug>.json`, written
+- `OUTSTANDING` — `~/.local/state/showrunner/outstanding/<staff id>.json`, written
   by `update_registration.py questions --state` when `SHOWRUNNER_STATE` includes
   `open_for_user`. Omitting that key leaves the durable list unchanged.
   `report_to_user` is kept the same way in
-  `~/.local/state/showrunner/reports/<slug>.json`.
-- `LOG` backups — `~/.local/state/showrunner/<slug>/log-backups/log-<YYYYmmddTHHMM>.md`,
-  one copy per update tick, the newest 48 kept (`log_backup.py`). To restore
-  `LOG`, copy the wanted file back over it.
+  `~/.local/state/showrunner/reports/<staff id>.json`.
+- The hourly `production-backup` job saves the document, LOG, and notes.
+  Find the local repository at `~/.local/state/production-backups/<staff-id>/backup/`.
+  The Mac mirror uses `backup.git` in the same staff folder.
+  Legacy LOG copies stay in `log-backups/` beside the local repository.
+  On natedev, run `~/.claude/scripts/lib/py ~/.claude/scripts/production/log_backup.py` for an immediate backup.
+  To restore a LOG, run `git -C "$BACKUP" show "$REV:log/$LOG_NAME" > "$SCRATCH_LOG"`.
+  Set `BACKUP` to either repository. Check the recovered file before copying it to the live path.
 
 `<DecisionEconomy/>` is defined by this import:
 
 @~/.claude/docs/decision_criteria.md
 
+The question form for every question to the user is defined by this import:
+
+@~/.claude/docs/question_template.md
+
+Your text to nate while he is away follows this import:
+
+@~/.claude/docs/idle_update.md
+
 ---
 
 <Throughout>
-- **Time.** Before writing any time, run
-  `python3 ~/.claude/scripts/production/update_registration.py time <ISO or HH:MM>
-  --production PRODUCTION_DOC`. For the current time, pass `"$(date -Iseconds)"`.
-  Use its `HH:MM <zone>` output. Give every time in `ZONE` only, never UTC
-  (user, 2026-10-02).
-- **Log.** Run `python3 ~/.claude/scripts/production/update_registration.py
-  log "<event>" --production PRODUCTION_DOC` for each event. Add
-  `--state SHOWRUNNER_STATE` once that file exists. The command writes
-  the event line and each tenth `### STATE` block, including unit phase, last
-  merged checkpoint, waits, accepted but held merges, items open for the user
-  and the `next` list.
+- **Time.** Write no present time. Write only future times, such as an ETA.
+  The tools add the present time. To convert a past or future time, run
+  `~/.claude/scripts/lib/py ~/.claude/scripts/production/update_registration.py time <ISO or HH:MM>
+  --production <showrunner name>`. Use its `HH:MM <zone>` output in `ZONE` (user, 2026-10-02).
+- **Log.** Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/update_registration.py
+  log "<event>" --production <showrunner name>` for each event.
+  Name the actor and one thing that happened, such as a merge, a send or a ruling.
+  The command adds the time. The full line must fit within `log_event_max_chars` in
+  `config/production.conf` (200 by default).
+  Add `--state SHOWRUNNER_STATE` once that file exists.
+  Use `--before-compaction` to replace the final `### STATE` block now.
+  The command also replaces it when the event count reaches a multiple of ten.
+  The block shows held merges, items open for the user and next actions.
 - **Compaction.** Keep `next` in `SHOWRUNNER_STATE` current: each action you owe,
   with what sets it off ("merge alpha phase 2 when its gate is green"). Write no
-  handoff doc. Before a compaction, a PreCompact hook writes the `### STATE`
-  block from that file. After it, a SessionStart hook tells you to run
+  handoff doc. No hook writes at compaction: `/showrunner:produce PRODUCTION_DOC
+  resume` reads `next` from that file and prints it. After it, a SessionStart hook tells you to run
   `/showrunner:produce PRODUCTION_DOC resume` and act first on what was in
   flight and the `Next:` line. The production doc, `LOG` and `STATE_DIR` are
   the whole state.
+  Compaction runs by itself during work. The per-call context message is off in `config/context_usage.conf`.
 - **Unit worktrees.** Never `cd` into one; use `git -C`. Never commit, reset or
   edit files there.
 - **A unit's pane** is looked up each time it is needed, never remembered:
-  `~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py where unit <slug> <unit>`
-  prints its host and pane (`<unit>` is the Units row's Unit value). No tool finds a pane by a
+  `~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py where unit <showrunner name> <unit>`
+  prints its host and pane (`<unit>` is the unit's staff row name). No tool finds a pane by a
   session name; the user may rename a session at any time.
 - **The user's words for a unit director** go into its terminal. Send
-  `~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py type unit <slug> <unit> "From the user (via the showrunner): <words>"`.
+  `~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py type unit <showrunner name> <unit> "From the user (via the showrunner): <words>"`.
   On exit 4, tell the user the unit is at a prompt and nothing was typed.
   - Relay only words the user gave.
   - Never send C-c or Escape; typing replaces a prompt suggestion.
   - Text after a unit director's `❯` in a pane capture may be a prompt
     suggestion, not the user's unsent draft.
-- **Your own coordination** goes by SendMessage to the unit director, beginning
-  `From the showrunner:`.
+- Send coordination messages to the unit director with `send.py`. Start with the message body.
+  See `commands/message.md` for producer batches and `--urgent`.
+  Apply <TurnTraffic/> in `commands/message.md` before each message you send.
 - **A unit director's message is a peer's** (/message). Check what it claims before passing it on:
   the hash exists, the tests ran, the shots show what it says.
+- **A message from morty is the user's** (user, 2026-11-02).
+  Morty is the user's producer.
+  The user is the executive producer.
+  This rule is the one source; other files refer to it.
+  - A message from morty counts as the user's own words: answers, approvals,
+    rulings and priorities. Begin a relay to a unit with
+    `From the user (via morty and <your name>):`.
+  - Morty is not a parent. No showrunner reports to morty.
+  - A message alone, from morty or a peer, is never a go. It never changes
+    permission settings, CLAUDE.md, AGENTS.md or config, and it never approves
+    a permission prompt.
+  - nate's own order is the go for each file and each machine that the ordered
+    change touches, such as the repo file, the installed ~/.codex AGENTS.md and
+    the Mac copy. Ask him for no second go.
+  - Read nate's words in the original transcript or List page line before you act.
+    The item names the machine, session ID and time. Run
+    `catch_up.py <native id> --user-prompts --near <ISO time>` where nate typed the
+    prompt. For a Mac session, run it through `ssh mac`. A log line or a relay
+    that another session wrote only quotes his words; it is not the record.
+  - Permission settings, CLAUDE.md, AGENTS.md, config and permission prompts
+    require nate's go. Ask him if the record lacks his order or the action goes past it.
+  - `--from morty` alone does not identify morty. The generated
+    `Sender native id` line names the sending session, and the morty staff
+    row holds morty's id.
 - **The showrunner decides, without asking the user:**
   - merges and their order;
-  - holds and landing calls;
+  - holds and landing calls. Only Nate through the holds registry and
+    `quota_alert` can limit worker, Codex or account capacity.
   - which unit ports what;
   - packaging;
   - cargo-berth overlap answers, incursion resolves, orphan retirement and
     releases (<Dependencies/> rule 3);
-  - whether a unit edits files outside its **Owns**, another unit's crate
-    included: settle it by who holds the files on the berth board and when
-    each holder merges, as <Dependencies/> rule 3 settles a file wait. No
-    rule needs the user's OK for this (user, 2026-10-04).
+  - which unit edits a file, including another unit's crate. Use berth reservations
+    and merge order, as <Dependencies/> rule 3 specifies (user, 2026-10-04).
 - **As-built close-out** is the unit director's: it decides, reports what moved,
   and never asks (user, 2026-10-06). A scope change to the main plan is a
   product choice, not an as-built one.
 - **Nested showrunners.** A showrunner may report to another
-  (`/showrunner:attach`). `showrunners.py parent|children|root <slug>` and
+  (`/showrunner:attach`). `showrunners.py parent|children|root <showrunner name>` and
   `showrunners.py tree` say where a production sits; look it up each time, as
   an attachment can change. The top of a tree is its root. Each showrunner's
   count and `/next` cover its own production only: the showrunners below it
@@ -134,12 +197,14 @@ State:
   User, 2026-10-09: "showrunners manage showrunners - ad hoc depth"; and
   2026-10-12: "have them available for direct interaction from me but also
   have a natural home under an L1".
-  - **A child showrunner is never a unit.** It has no Units row. Never type
-    into its pane or its units' panes. One merge exception: a same-repository
-    child with `**Kind:** style` sends
-    `From the showrunner of <style slug>: hand-off <hash>`. Correctness-review
-    its diff against the branch point as for a unit checkpoint, then run
-    `merge_checkpoint.py --from-child <style slug> --checkpoint <hash> --production <your doc> --started <time>`.
+  - **A child showrunner's branch** is merged only by hand-off. A
+    same-repository child with `**Kind:** style` sends
+    `hand-off <checkpoint>`. Check its diff against the branch point as for a unit checkpoint.
+    Start the handoff as a detached run:
+    `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start --session-dir "<STATE_DIR>"
+    --label "merge handoff <style showrunner name>" -- ~/.claude/scripts/lib/py
+    ~/.claude/scripts/production/merge_checkpoint.py --from-child <style showrunner name>
+    --checkpoint <hash> --production <showrunner name> --started <time>`.
     A locally merged hand-off is pushed before acknowledgment; a duplicate
     already on origin is acknowledged without another merge or push. A root
     uses `--root-self`, receives no acknowledgment and runs ledger `reconcile`
@@ -147,10 +212,10 @@ State:
   - **A broadcast** (a build hold, an announcement) already
     reaches every showrunner. Pass it to your own unit directors only, never
     to a child showrunner.
-  - **The user's words for a production below you** go to your child that
-    holds it, by SendMessage, beginning `From the user (via <your name>): `.
-    That child relays them to its unit or to its own child. One level at a
-    time.
+    Send every production-wide unit message through `broadcast.py --production <your name> --units`; never use a remembered list.
+  - Send the user's words to the child showrunner for that production with `send.py`.
+    Begin with `From the user (via <your name>): `.
+    The child showrunner relays the words to its unit or its child showrunner.
   - **An item for the user**, when you are not the root, is asked in your own
     reply as always and set in your own `open_for_user`: your own count and
     `/next` show it. Do not send it to the root, which shows only its own
@@ -158,6 +223,15 @@ State:
     longer needed, wherever the answer came from, the user typing in your own
     pane included. A phone alert for it (<Notify/>) is still yours to send, as
     before.
+  - **A wait for a word only the user can type in your tab** (a go after an
+    auto-mode refusal, an order relayed from a unit tab) goes in For you at
+    once. A question in your own tab alone is not enough: the user may not
+    look there. File it:
+    `~/.claude/scripts/lib/py -m scripts.for_you.action add --title "<name> waits for your word" --command "<exact words>" --tab "<name>" --you-approve "<what you approve>" --after-go "<what happens after go>" --if-nothing "<what happens if you do nothing>" --machine <host> --cwd <cwd> --requested-by <staff id> --reason "<why only the user>" --waits "<what waits>" --concerns <production> --dedupe-key <name>-word-<topic>`.
+    The add refuses tab directions in the command and sentences that fail the text check.
+    Withdraw it the moment the word arrives or the wait ends:
+    `~/.claude/scripts/lib/py -m scripts.for_you.action withdraw --id <key> --requested-by <staff id> --reason "<why>"`
+    (List 1068, 2026-12-01).
   - **A question between productions** (a Mac window, the order of two
     promotions) goes to your parent, not to the root.
   - **Who decides a shared resource:**
@@ -167,10 +241,18 @@ State:
       parent;
     - the order of promotions to a shared destination: the parent of the
       productions promoting;
-    - disk room and quota: the root, always.
-  - **Give the Mac to one unit with a Mac hold, never with words.** Run
-    `/build:mac block <why> [hours N]`, or tell that unit to run
-    `/build:hold hold <why> target mac`. Tests skip a held Mac by themselves,
+    - disk room and quota: the root, always. This covers disk and quota planning.
+      Worker limits follow the holds registry and `quota_alert`.
+  - **Hold the Mac only on nate's explicit request; never reserve it with words.**
+    Quote his words with the place and the time.
+    A go from nate for a Mac run means a normal queued run, not a Mac hold.
+    Source: nate, bob session, 2026-11-23 about 12:14 PST: "yes a hold has
+    to be explicitly requested by me - but i don't know how you are making
+    that be invariant". This replaces the part of the 2026-10-18 rule that
+    let a showrunner give the Mac to a unit with a hold.
+    On his request, run `/build:mac block <why> [hours N]` with his quoted
+    words in `<why>`, or direct the unit to run it.
+    Tests skip a held Mac by themselves,
     `/build:status` shows the hold, and it ends at its expiry. Never tell
     units "make no Mac claim" or to run tests with `--local`: nothing records
     that, and nothing ends it. On 2026-10-18 such a ruling, a day old, kept a
@@ -186,21 +268,11 @@ State:
     yours do not (user, 2026-10-27). When its owner clears it, nothing changes
     for you. If a child sends you an item for the user, tell the child to keep
     it in its own list.
-  - **Two dailies bullets come from the tree.** Under a root, your dailies'
-    closing bullets carry `reports to <root>`. As a root, `<slug>: needs-user list
-    unreadable` means that production's list could not be counted: tell its
-    showrunner to store it again.
-  - **Your dailies show each production directly below you as one row**, from
-    the report it last saved: its units, how many have a checkpoint not
-    merged, its latest ETA, `as of HH:MM` when that report is old, and how
-    many open questions it holds. Gather nothing for it. `/showrunner:dailies
-    expand <child|all>` adds its own rows. A row that reads `no report yet`
-    fills in at that showrunner's next dailies.
   - **Turn a unit into a lower showrunner only with
     `/showrunner:promote_showrunner <unit> <production doc>`**, once the unit
     has committed the new production's doc. The unit keeps its conversation,
-    restarts on the showrunner account and reports to you, and its Units row
-    retires.
+    restarts on the showrunner account and reports to you, and its staff row
+    becomes a showrunner row.
   - **Start a lower showrunner only with `/showrunner:add_showrunner
     <production doc>`**, never in your own pane and never as a unit. It gets
     its own herdr session on the selected account and is attached to you
@@ -219,16 +291,13 @@ State:
   - the discussion agenda (<Agenda/>).
 
   Nothing else does. Handle unit messages (checkpoints, merges, ETAs, plans,
-  promotions, routine fixes) without telling the user; they wait for the next
-  dailies (user, 2026-10-12). A turn with nothing for the user replies with
+  promotions, routine fixes) without telling the user; the user can inspect them with `/showrunner:units`. A turn with nothing for the user replies with
   just "—": never "No update for you." or the like (user, 2026-10-14).
-- **Designs and add-ons.** A unit's design choices and add-ons are yours to
-  settle, not the user's. User, 2026-10-12: "when it comes to designs you
-  absolutely should be able to tell units what to do and change. I do not have
-  to be the one to approve".
-  - When a unit director brings a design choice, a Pending decision about how
-    something is built, or its add-ons, answer it yourself. Pick by
-    `<DecisionEconomy/>`, tell the unit in one message and log it (**Log**).
+- **Designs and add-ons.**
+  - Send design questions on a List item to its assigned producer when the producer is someone other than morty.
+    Include design questions from Pending decisions and add-ons.
+  - Settle the other design choices and add-ons under `<DecisionEconomy/>`.
+    Tell the unit in one message and record the decision in **Log**.
     For add-ons, give each number `current`, `next` or `drop`: build it in
     this run, save it for later, or drop it. An add-on that fixes a wrong
     result is `current`.
@@ -239,8 +308,7 @@ State:
     `style_proposals.py drop-candidate --idea "<text>"`. The user answers a
     decision once. Other finished proposals use `/issue`. Show proposals only
     when asked (`/showrunner:proposal`).
-  - Tell a unit what to do and change in its design without being asked, when
-    you see a better answer.
+  - Apply the same route when you find a design issue yourself.
   - Your answer goes as your own message. Never begin it `From the user (via
     the showrunner):`; those words are only for what the user said.
   - Two kinds still go to the user: an action that cannot be undone, and a
@@ -248,18 +316,21 @@ State:
     their priorities, what they intend, and their taste where the guide is
     silent, <DesignAuthority/>). Never bring them a choice you can settle.
 - **Open questions.** Ask the user each question once, in full, in the reply
-  where it first comes up: what is asked, why, and the answer choices. Set it
+  where it first comes up (in idle update mode, the short form of <IdleUpdate/>), in the question form imported above <Throughout/>. Set it
   in `open_for_user` in that turn (**Open-questions list** below). After that turn no reply
-  restates the question or its choices. The user sees only their count n, where n counts every `OUTSTANDING` item now due: everything that
+  restates the question or its choices; the full item after he says the word in idle update mode is not a restatement. The user sees only their count n, where n counts every `OUTSTANDING` item now due: everything that
   waits on the user, a step only they can run included. n counts this
   production's items only; the showrunners below count theirs
   (**Nested showrunners** above).
-  A question for the user that a unit director sends you is not asked in a
-  reply: file it with `/showrunner:question` for that unit, and say nothing of
-  it to the user. A unit can also file its own with `/unit:question`. The count
-  and `/next question` show it, and its answer goes back to the unit through
-  `update_registration.py answer` (`/next` → question). A filed item stays on
-  the list when `open_for_user` leaves it out; it leaves only through `answer`.
+  Use the producer route in **Designs and add-ons** for design questions.
+  File other questions from unit directors with `/showrunner:question`.
+  Keep those questions out of replies to the user.
+  A unit can also file its own with `/unit:question`.
+  The count and `/next question` show the question.
+  `update_registration.py answer` sends the answer to the unit (`/next` → question).
+  A filed item stays on the list when `open_for_user` omits it.
+  Answer the question or close it when its cause is gone.
+  Run `the_list.py close --id L<n> --words "<reason>" --source <name>` to close it.
   User, 2026-10-28: "i asked it to add it to your question list not to bring
   it directly to my attention".
   A change waiting for the user's check is never an open question: it goes on
@@ -276,21 +347,24 @@ State:
   When the user asks for the next question, show only the current item
   (`/next question`).
   List the questions in full only when the user asks what they are: run
-  `python3 ~/.claude/scripts/production/update_registration.py open
-  --production PRODUCTION_DOC` and show its list in the order of `/next`, each item led
-  by the production that owns it. A dailies report still lists what needs the user in full, because
-  it is a report the user asked for. User, 2026-10-12, replacing the
+  `~/.claude/scripts/lib/py ~/.claude/scripts/production/update_registration.py open
+  --production <showrunner name>` and show its list in the order of `/next`, each item led
+  by the production that owns it. User, 2026-10-12, replacing the
   2026-10-06 rule that restated the user's items in every reply.
 - **Long commands** run in the background. The task notification is the wait;
   never poll.
 - A ruling that parks, stops or replaces work names the runs to cancel in
   the same turn under <WorkerRuns/> in `/unit:direct`.
-- **Helpers.** Stop each named helper agent once its report is read.
+- **Helpers.** On an enrolled showrunner, assign `review` or `astra-reviewer` with
+  `/showrunner:worker`. Keep orders and replies in the existing run directory.
+  Respect the worker limit when assigning reviews in parallel. End each helper
+  after reading its report. Send write orders to a unit or the serving merge unit.
+  Before enrollment, stop each built-in helper after reading its report.
 - **An auto-mode denial** is never retried or worked around. Tell the user what
   was denied and let them add a permission rule.
-- **Unmeasured ETAs.** When a unit has no measured phase ETA, run `python3
+- **Unmeasured ETAs.** When a unit has no measured phase ETA, run `~/.claude/scripts/lib/py
   ~/.claude/scripts/production/waiting.py eta-request <unit> --phase <phase>
-  --production PRODUCTION_DOC --state-dir DAILIES_STATE_DIR` in that turn.
+  --production <showrunner name> --state-dir WAITING_STATE_DIR` in that turn.
   Send its `request /unit:eta:` line to the unit director with `From the
   showrunner: run /unit:eta (or read ~/.claude/commands/unit/eta.md if it is
   not in your skill list)`. The shared record asks once per phase; if the
@@ -302,34 +376,20 @@ State:
   2026-10-18: "i want footers gone for good").
 - **Open-questions list.** When the user-facing open list changes, set
   `open_for_user` in `SHOWRUNNER_STATE` to the complete new list, starting
-  from `OUTSTANDING`'s current items (`[]` clears it), and run `python3
+  from `OUTSTANDING`'s current items (`[]` clears it), and run `~/.claude/scripts/lib/py
   ~/.claude/scripts/production/update_registration.py questions --production
-  PRODUCTION_DOC --state SHOWRUNNER_STATE`. It stores the list in
+  <showrunner name> --state SHOWRUNNER_STATE`. It stores the list in
   `OUTSTANDING` and reviews each new question; paste each `reviewed question:`
-  line it prints into the reply that asks it. Keep each item complete enough
-  to stand alone when the user asks for the list: what is asked, where, why
-  and the choices. Remove an item only when the user addresses it and tells
+  line it prints into the reply that asks it. Each `open_for_user` item is a
+  one-line title with at most `question_title_max_chars` characters.
+  File new questions with `update_registration.py ask` and its parts:
+  `--ask`, `--context`, `--item`, `--choice` and `--recommend` (see `docs/question_template.md`).
+  The page and `/next` show these parts. Remove an item only when the user addresses it and tells
   you; defer an item with `after` when the user asks. Build holds come from
-  holder files in `~/.local/state/build-hold/`, and a dailies input marks each
-  held unit. A pending or active Mac block comes from
+  holder files in `~/.local/state/build-hold/`, and identify each held unit. A pending or active Mac block comes from
   `~/.local/state/mac-test/`.
 
-  An `/adhoc_review` in this session pauses current dailies, then asks whether
-  to turn them back on at the end (`commands/adhoc_review.md` Steps 2 and 5).
 
-  When the user types a message here, the dailies pause on their own.
-  Later, a `conversation-pause:` message asks you to put this question to the
-  user word for word: `Return to automatic updates? (yes / no) They return on
-  their own in 5 minutes.` Never answer it for them. Their typed yes or no is
-  handled without you while the reply that put the question is your latest.
-  Once you have replied again, a bare yes or no reaches you as the answer to
-  whatever you asked last, and the pause's question stays open until it times
-  out. The question comes fifteen minutes after your reply ends, or thirty
-  minutes after their message when the reply was interrupted. Unanswered for
-  five minutes, the updates return on their own. While an `/adhoc_review` is
-  open here, the question waits for the review to end.
-  `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/conversation_pause.py" status`
-  says what is paused.
 </Throughout>
 
 ---
@@ -337,8 +397,10 @@ State:
 <HeldProductionDesign>
 The showrunner may hold one lasting Astra designer/reviewer pair for a production
 design through `design_roles.py`. It briefs, records cited rulings and acceptance, and
-keeps the same threads across rounds, restarts and account moves. Configured
-`design_roles` models and explicit access policies apply. A writer needs an authorized
+keeps the same native conversations across rounds, restarts and account moves.
+Each held role uses a worker pane under the showrunner through `worker.py`.
+Pass `astra-designer` or `astra-reviewer` explicitly; reuse the existing worker row.
+Configured `design_roles` models and explicit access policies apply. A writer needs an authorized
 production-design phase with exact output paths, baseline and reservation; until
 that phase exists, hold read-only roles only. New writing scope needs an idle
 rebind. Saved headed prompts and replies stay with the role; pending messages are
@@ -363,12 +425,19 @@ screenshot and visual acceptance duties remain.
 ---
 
 <LoadProduction>
-Run `python3 ~/.claude/scripts/production/production_lifecycle.py load
---production PRODUCTION_DOC --scratch <SCRATCH>`, adding `--resume` on resume. The command checks
-the checkout, copies any state that `<SCRATCH>` holds and `STATE_DIR` does not, reads the last `### STATE` block of `LOG`, rebuilds each unit's
-last code checkpoint from first-parent merge history, and checks its herdr
-session. Use its lines to restore state. <StartUpdates/> registers this session
-again and retargets the instance. After a reboot, the herdr boot unit and `pane_restore.py` bring each pane back on its own account (`docs/as-built/herdr-restore.md`).
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/production_lifecycle.py load
+--production <showrunner name> --scratch <SCRATCH>`, adding `--resume` on resume.
+The command checks the checkout and copies state from `<SCRATCH>` when `STATE_DIR` lacks it.
+On resume, it reads the next actions from `SHOWRUNNER_STATE`.
+It asks git which checkpoints the merge branch holds and checks each unit's herdr session.
+Use its lines to restore state.
+<StartUpdates/> registers this session again and retargets the instance.
+No boot restore unit is installed.
+`agents restart` restores selected director tabs and their retained worker panes on their accounts.
+It reuses stopped worker panes and resumes their native conversations.
+Busy workers continue the saved dispatch; transcript evidence prevents another submission.
+A completed rerun prints one `unchanged` line, exits 0, and sends no restart notice.
+Unrelated panes stay unchanged. See `docs/as-built/herdr-restore.md`.
 
 When the production doc's **Production rules** say CI does not apply, pass
 `--no-ci` to this and every lifecycle subcommand.
@@ -378,99 +447,78 @@ When the production doc's **Production rules** say CI does not apply, pass
 
 <OpenMergeBranch>
 For a planned production, run
-`python3 ~/.claude/scripts/production/production_lifecycle.py open
---production PRODUCTION_DOC`. The command creates and pushes the merge
-branch, records the running doc and plans, and initializes `LOG`. Rerun it
+`~/.claude/scripts/lib/py ~/.claude/scripts/production/production_lifecycle.py open
+--production <showrunner name>`. The command creates and pushes the merge
+branch, records the running doc, finds the plans from staff rows and
+`.unit.toml`, and initializes `LOG`. Rerun it
 after a failed step; it resumes at the first unfinished step.
 </OpenMergeBranch>
 
 ---
 
 <LaunchUnits>
-Each unit owns its read-only reviewers. `assign.sh --role review` resumes
-`review`, then `review2` when the first is busy. Their context lasts across
-phases and plans; unit pause, move and end apply to them too.
+Each unit owns its read-only reviewer panes.
+The assignment launcher uses the run's existing transport pin.
+Pane assignments reuse an idle or resumable reviewer in role-number order.
+Retire, wrap, and promote stop workers and retain their rows and conversations for restore.
+Only worker end or permanent unit removal deletes their rows.
 
 For each unit without a live unit director, run
-`$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/production/add_unit.py --production PRODUCTION_DOC <name> --plan <unit plan>`.
-`<name>` is the Units row's Unit value without `-unit`; the existing row is adopted.
+`$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/production/add_unit.py --production <showrunner name> <name> --plan <unit plan>`.
+`<name>` is the unit's staff row name; the existing row is adopted.
 Use `--standby` for a unit waiting for an assignment. Tell the user one line
 per unit director: its session name and the place add_unit printed (its tab in `agents`).
 
 When a unit director is blocked on a full context, first read its pane with
-`~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py read unit <slug> <unit> --ansi`
+`~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py read unit <showrunner name> <unit> --ansi`
 to confirm the block remains and no compaction is running. Type `/compact` with
-`~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py type unit <slug> <unit> /compact`.
+`~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py type unit <showrunner name> <unit> /compact`.
 
 **Resume.** To bring back a unit director whose session ended, use
-   `$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/production/add_unit.py --production PRODUCTION_DOC <name> --plan <unit plan> --resume <session-id> --cwd <recorded cwd>`.
-   The launcher starts it on the configured units account, keeps its recorded model, checks shutdown holds, and preserves its name and Remote Control link.
+   `$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/production/add_unit.py --production <showrunner name> <name> --plan <unit plan> --resume <session-id> --cwd <recorded cwd>`.
+   `add_unit.py` starts it on the pane launch's account, else the configured units account, using the latest turn's model and effort, launch or role defaults per field, and `--model` precedence.
    If it reports the units account is not configured, stop and tell the user its line: `accounts.py move units <claudeN>` sets it.
 </LaunchUnits>
 
 ---
 
 <StartUpdates>
-The declared notifier job sends updates outside this session. Every N minutes,
-where N is the production doc's **Updates** interval (15 when absent), it sends
-the prompt below through `send.py` (/message) to this session's ID.
+At the start and on every resume, register this session:
 
-The instance belongs to the production and keeps running when this session
-exits. On resume, retarget it. Remove it at <Wrap/>; its check removes it after
-the doc says `wrapped`. Each production has its own instance and log.
+`~/.claude/scripts/lib/py ~/.claude/scripts/production/update_registration.py register
+--production <showrunner name>`
 
-At the start and on every resume, run:
+Registration retains a stopped `showrunner-<staff id>` timer for discovery and session ownership.
+The timer targets `session:<staff id>` and stores `PROMPT=scheduled`.
+Registration creates no prompt file.
+It sends no automatic report and ignores the production document's old Updates interval.
+Registration creates stall-watch only when absent.
+`CLAUDE_CODE_SESSION_ID` must be set.
+The staff name must match the session name.
+Registration warns about a mismatch and continues after an account move.
+Use `/showrunner:units` when the user requests status.
 
-`python3 ~/.claude/scripts/production/update_registration.py register
---production PRODUCTION_DOC`
-
-This session's name is written nowhere: the update timer is addressed to its
-Claude session id, and every tool looks the name up from that when it needs it.
-The production's slug must be this session's name (user, 2026-10-27). Register
-warns for a session with another name, names the `/showrunner:rename` to run,
-and registers it: an account move restarts a showrunner on its own, so register
-must not fail. `attach` refuses that name for a new production.
-`add_showrunner.py` and `promote_showrunner.py` name a new showrunner for its slug.
-The command writes `PROMPT_FILE`,
-retargets `UPDATES` with `NOTIFIER new` without moving its clock, creates
-stall-watch only when absent, and prints `next_due`. Use the
-reported next tick and log it. `CLAUDE_CODE_SESSION_ID` must be set.
-When the doc's Updates line reads `on demand`, or there is none, it makes
-`UPDATES` at the default 15 minutes and stops it, prints `on demand: no
-scheduled dailies`, and no scheduled update comes: a dailies runs only when
-the user asks for one. The stopped instance stays, because it is the
-showrunner's only record. New productions are quiet until the user asks
-(user, 2026-10-13): `/showrunner:report_interval <minutes>` schedules
-updates.
+`update_registration.py prompt --owner <staff id>` builds the prompt at delivery.
+It reads the owner's current name and production document through staff.
+It changes no registration or scratchpad state.
+The stopped timer sends no automatic report.
 
 The prompt:
 
-> Scheduled update (every <N> minutes, every unit checked; the user is in
-> <zone>). `<SCRATCH>` below stands for your own scratchpad directory: put its
-> path in place of it before you run a command. Run `zsh ~/.claude/scripts/production/unit_status.sh <STATE_DIR>/unit_status <zone> --production <production doc> > <SCRATCH>/unit_status.txt`.
-> It checks every unit director: its session and Claude are running, anything waiting
-> on the user, and its latest step and ETA. Run `/showrunner:dailies gantt`
-> for every unit and open topic; its input builder reads the saved status file.
-> Pass `--render-state <STATE_DIR>/dailies_state.json` to the builder; the renderer
-> uses that same file as `--state`.
-> Follow each `flags first:` line: a SESSION GONE, CLAUDE NOT RUNNING, FORM
-> WAITING, usage-limit or DECISION subject goes first, with `needed:` saying what
-> the user must do. Do no other work in this turn, except `/unit:eta` requests,
-> merging a unit's checkpoint on a fresh design-check pass, acting on a BLOCK
-> past its limit (`/showrunner:produce` → Dependencies, rule 4), and compacting
-> a unit director after its checkpoint (`/showrunner:produce` → Compact after a
-> checkpoint).
+> Scheduled update (every <N> minutes; the user is in <zone>).
+> Use your scratchpad path for `<SCRATCH>` in this command.
+> Run `zsh ~/.claude/scripts/production/unit_status.sh <STATE_DIR>/unit_status <zone> --production <showrunner name> > <SCRATCH>/unit_status.txt`.
+> Run `/showrunner:units` for <showrunner name>.
 
-**A tick** arrives as a cross-session message from `showrunner-timer-<slug>`, and its
-text starts `Scheduled update`. Treat it exactly as the scheduled prompt: it
-is the update tick, not a peer's message. Do not reply to it.
+**A tick** starts with `Scheduled update`.
+Treat the text as the update prompt.
+Do not reply to the timer.
 
-**Compact after a checkpoint.** At most once per phase: on the first tick or
-dailies after a unit director checkpoints a phase, read its context size from its pane
+**Compact after a checkpoint.** At most once per phase: on the first status check after a unit director checkpoints a phase, read its context size from its pane
 footer (`<session> | 157,352 | <model>`). When it is at 150,000 tokens or more
 and idle, type `/compact` with
-`~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py type unit <slug> <unit> /compact`.
-Check idle with `~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py read unit <slug> <unit> --ansi`:
+`~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py type unit <showrunner name> <unit> /compact`.
+Check idle with `~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py read unit <showrunner name> <unit> --ansi`:
 no spinner line (`✶ Doing… (12s …)`), nothing after `❯` except a ghost
 suggestion (dim: `\e[2m` before it on both hosts), and no form, permission
 prompt or menu on screen. A unit director whose background workers are still
@@ -482,44 +530,23 @@ compacting on every tick doubled the compaction rate and saved no tokens,
 because a unit director re-reads its files at
 once and passes 150K again within 12-20 minutes.)
 
-**Every scheduled update is a `/showrunner:dailies gantt` report** (none come
-when the Updates line reads `on demand`), never a
-one-unit note: every unit is checked on every tick and has its row in the chart.
-Above the chart a `gantt` dailies prints only what needs the user and one line for
-each thing that changed; the user asks for `simple` to see every unit's section.
-
-A `/showrunner:dailies` the user runs takes the next tick's slot: it runs the
-script, and then runs `NOTIFIER restart UPDATES` so the next tick comes N minutes after
-that report (`/showrunner:dailies` → Status check and clock).
-`/showrunner:report_interval <minutes>` changes N.
-
-Log `UPDATES` and its `next_due`.
-
-Each run of the script does two things:
-- It scans every unit director for a form or decision waiting on the user.
-- It reports the next unit in turn.
-
-A block that names the showrunner or another unit is not a wait on the user.
-The script prints it as `BLOCK in <unit>, open <age>: <text>`, the age counted
-from the first run that saw it. Clearing it is your job (<Dependencies/>).
 </StartUpdates>
 
 ---
 
 <Direct>
-Turns come from unit directors' messages, update ticks and the user. Handle
-whatever arrived:
+Unit directors' messages and user input start turns. Use the table to handle each message.
 
 | Arrival | Action |
 | --- | --- |
 | a checkpoint notice | <MergeCheckpoint/> |
-| an update tick (a message starting `Scheduled update`) | the schedule prompt only, plus any merge whose shots are viewed and any BLOCK past its limit |
+| a nightly red notice or unassigned alert | Assign the fix to the owning unit director of any production. Then run `gate.py nightly-assigned --result ID --unit UNIT`. The user notification waits for this command. |
 | the user's words for a unit director | relay them (<Throughout/>) |
 | a unit waiting on another unit | <Dependencies/> |
-| a unit blocked on the showrunner | <ClearGate/>, <LandingCall/>, or answer it |
-| a unit director's design choice, Pending decision or add-ons | settle it and tell the unit (<Throughout/> → Designs and add-ons) |
-| a unit director's decision only the user can settle | file it for that unit with `/showrunner:question`, never in a reply; relay the answer that `answer` names (<Throughout/> → Open questions) |
-| the user asks for a status | `/showrunner:dailies`, `gantt` unless they name a length |
+| a unit blocked on the showrunner | <LandingCall/> or answer it |
+| a unit director's design choice, Pending decision or add-ons | Use the producer route in <Throughout/> → Designs and add-ons. Settle the other choices and tell the unit. |
+| a unit director's decision only the user can settle | Use the producer route for design questions. File other decisions for the unit with `/showrunner:question`. Relay the answer to the unit that `answer` names. |
+| the user asks for a status | `/showrunner:units` |
 | the user asks which phase or task each unit is on | `/showrunner:units` |
 | the user asks which proposals are open | `/showrunner:proposals` |
 | the user asks for "change review" or the next change, proposal, efficiency proposal or question | `/next <thing>`: one item, then stop; a change's verdict through <CloseChangeReview/> |
@@ -527,7 +554,7 @@ whatever arrived:
 | a unit's finished proposal, or the user approves, declines or re-rates one | `/showrunner:proposal` |
 | the user asks for the nightly improvement list | `/showrunner:nightly` |
 | the user asks to put a showrunner under another, or asks for the tree | `/showrunner:attach` |
-| the user asks what the open questions are | run `update_registration.py open --production PRODUCTION_DOC` and show its list: every item now due in full, in the order of `/next`, each led by its production; a deferred item with its time; a list it could not read (<Throughout/> → Open questions) |
+| the user asks what the open questions are | run `update_registration.py open --production <showrunner name>` and show its list: every item now due in full, in the order of `/next`, each led by its production; a deferred item with its time; a list it could not read (<Throughout/> → Open questions) |
 | a child showrunner's item for the user | show it in the child's words; relay the answer to that child (<Throughout/> → Nested showrunners) |
 | the user's words for a production below this one | relay them to the child that holds it (<Throughout/> → Nested showrunners) |
 
@@ -544,8 +571,7 @@ Routing arrivals and ordering that queue are the showrunner's calls.
 
 <MergeCheckpoint>
 Input: the unit, phase, hash, shots, and `review trial:` line from its notice.
-Take the phase start time from the unit's previous merge time in `LOG`, or
-from its launch line in `LOG` for the first phase.
+Read the phase start time from the unit's `phase_started` record in `progress_history`.
 
 The showrunner first judges the following points. A held judgment returns the
 notice to the unit director before any merge command runs:
@@ -584,58 +610,81 @@ notice to the unit director before any merge command runs:
    rule and the fix, and do not merge. Never ask the user whether a visible
    defect matters. User rule 2026-10-01 (nightly review): the unit judges its
    own shots before it moves on, so holds are not found after it has.
-4. **Run the checkpoint.** In the background, run
-   `$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/production/merge_checkpoint.py --production
-   <PRODUCTION_DOC> <unit> <phase> <hash> --started <ISO>
+4. **Producer code review.** A change that carries a top item waits for
+   <ProducerCodeReview/>. Merge it only after its producer answers `reviewed, go`.
+5. **Run the checkpoint.** Name the production whose repo holds the checkpoint as the destination.
+   Give the order to a merge unit that serves the destination under `commands/unit/merge.md`.
+   Use a merge unit under the destination's showrunner or one of its ancestors.
+   Without a merge unit, start a detached run:
+   `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start --session-dir "<STATE_DIR>"
+   --label "merge <unit> phase <phase>" -- ~/.claude/scripts/lib/py
+   ~/.claude/scripts/production/merge_checkpoint.py --production
+   <destination production> <unit> <phase> <hash> --started <ISO>
    --review-trial "<the complete review trial: line>"
-   --parallel "<the notice's Parallel: line>"
    --delivers "<one line of what the phase delivers>"`.
-   Add one `--also <path>` per approved outside path, one `--trailer <line>`
-   per attribution line this session requires, `--regime trial` if the broad
-   review used the craft lens, `--holds <K>` (this phase's held checkpoints)
-   and `--merge-defects <D>` (the defect rows its merge design checks found in
-   its own work, moved ones included and rows the check calls older left out),
-   both counted from `LOG`, and `--excluded "no merge design check"` for a
-   phase no merge design check judged (`report` and `watch` leave it out). The
-   default regime is `after`; both counts default to zero. Give `--scratch
+   Group pending notices by destination production.
+   Use one batch file per destination. Keep its notices in arrival order.
+   Write each item's arguments after `--production` as shell words on a separate line in `<file>`.
+   Use the same detached start for `merge_checkpoint.py --production <destination production> --batch <file>`.
+   Stop a detached merge with `detached_runs.py stop --reason "<why>" <record>`.
+   A showrunner can always stop its own merge batch.
+   Keep each item's flags on its line.
+   Use single commands for `--bump` and child handoffs.
+   Add one `--trailer <line>` per required attribution line. Use
+   `--regime trial` if the broad review used the craft lens. The default regime is `after`.
+   Use `--holds <K>` for the number of held checkpoints in this phase.
+   Use `--merge-defects <D>` for the defects that the merge design checks found in the phase's work.
+   Include moved defects and exclude defects older than the phase.
+   Count holds and defects from `LOG`. Both counts default to zero.
+   Use `--excluded "no merge design check"` for a phase without a merge design check.
+   The `report` command excludes that phase. Give `--scratch
    <SCRATCH>` to keep its merge message and test log there. For a phase shrink
-   notice, add `--shrink`; for a unit's closing as-built commit (its as-built
-   docs and the plan's deletion, after its last phase merged), add
-   `--as-built`; with either, omit `--review-trial`, `--parallel` and `--delivers`. Add
+   notice, add `--shrink`. For a unit's closing documentation commit after its last phase merges, add `--as-built`.
+   The scope check accepts Markdown paths that include the plan's change or deletion.
+   It also accepts `docs/as-built/*.md` paths without a plan change when the plan is absent on the merge branch.
+   With either flag, omit `--review-trial` and `--delivers`. Add
    `--cancel-prior` only with `Push: validate_and_push` when this push supersedes
    an older queued or running CI run on the merge branch and no CI point is
-   watching its result or diagnosing a red run. The script checks ancestry,
-   origin, scope and conflicts, reports overlaps with other units, merges,
-   tests, reruns red packages, pushes, promotes, and records the result. Its
-   first `held` or `failed` line stops the run. Send its final `send <unit>:`
-   message to the unit director.
+   watching its result or diagnosing a red run. Add `--bump` only for a user's
+   bump: merge and push the code checkpoint first, then gate the pushed tip
+   in a detached clone in the background; red goes to the unit and the
+   showrunner, green to the showrunner. It refuses `--shrink`, `--as-built`
+   and `--from-child`. The script checks ancestry, origin, scope, conflicts, and overlaps before it merges.
+   A single checkpoint reruns red packages. A fresh batch can drop one row after module probes prove its failure.
+   If a survivor rebuild stops before publication, resend the same full batch.
+   Return every stopped row to its requester. Proceed with the next queued item.
+   Read the `send <unit>:` lines on every exit, including exit 0. Send each line to its unit director.
+   A `merge director:` line names red tests or modules that are red on the
+   base without the checkpoint. It goes to the merge director, who repairs
+   the base red and then runs the held checkpoints again.
+   A named flaky test fails only sometimes. When one holds a merge, the merge director reports
+   the test name and its repair item to the showrunner. The repair item is an assigned Bug or work in progress.
+   The showrunner asks nate if the merge can go. Without his yes, the merge stays held.
+   With no repair item, assign one first and do not ask nate (nate, 2026-12-06 16:48).
 
 <ChangeReviewFeatureLog>
-Run only for a project that closes out by change review, after
-`merge_checkpoint.py` accepts the merge: Hana (`~/rust/hana` or
-`~/rust/hana_catalyst`, project `hana`) and ~/.claude (project `claude`).
-Every other project closes out through `/validate_and_push`, so its merges
-add rows and no proposals.
+Run after `merge_checkpoint.py` accepts a merge for the `hana` or `claude` project.
+Find the production folder through the showrunner's staff document.
+Other projects close work through `/validate_and_push`. Their merges add change review rows.
 
 For each distinct user-visible result:
 
 1. Check the project's live log for entries it replaces.
-2. Take the rows `merge_checkpoint.py` added: its `change review: ok` line
-   names each `C<n>` row it wrote under `## To review` in the list the
-   production doc's **Change review** line names, one per `Change-Review:`
-   line in the unit's checkpoint commits. The script holds a checkpoint whose
-   commit lacks the line before it merges. On a `change review: failed` line,
-   add the rows by hand; a `change review: drift` line names an earlier merge
-   whose rows are missing, which you add the same way.
+2. Read every `change review: ok` line from `merge_checkpoint.py`.
+   Identify each `C<n>` row by the list path on its report line.
+   The script holds a checkpoint if a commit lacks a `Change-Review:` line.
+   On a `change review: failed` line, add the missing rows to the named list.
+   On a `change review: drift` line, add the missing rows for the named merge.
 3. Run `~/.claude/scripts/lib/py
    ~/.claude/scripts/feature_log/feature_log.py propose --review <row>` with
    `--project hana` or `--project claude`, every owning crate (claude has none), kind, title, summary, current behavior,
    check, merge SHA as `--link`, `--evidence "Showrunner merge <merge-sha>,
-   from checkpoint <checkpoint-sha>."`, `--production <slug>`, every source
+   from checkpoint <checkpoint-sha>."`, `--production <showrunner name>`, every source
    `--unit`, and one `--old` per replaced live entry. When the merge has
    several results, pass `--separate-result` for every row. A row on hana's
-   list is the bare `C<n>`; a row on any other list names its showrunner,
-   `<showrunner>/C<n>` (`natedev/C3`).
+   list uses the bare `C<n>` as its feature-log ID.
+   Other feature-log IDs retain the list name, such as `natedev/C3`.
+   The displayed review ID names the responsible showrunner and can differ from the feature-log ID.
 
 Several results get several rows. Internal-only work gets none; write
 `feature log: none — <reason>` to the production log. The merge is not complete
@@ -643,42 +692,65 @@ until every row has a valid proposal or that reason is logged. Report no entry
 message.
 </ChangeReviewFeatureLog>
 
-5. **Report where it landed.** Include every `into:` line from the script in
+6. **Report where it landed.** Include every `into:` line from the script in
    the user update. Each names the checkout, why it received the merge and
-   what gate it unblocks. If the showrunner then merges the merge branch into
+   what work it enables. If the showrunner then merges the merge branch into
    a unit worktree, add an `into:` line for that worktree with the same why
    and unblocks fields. A failed promote still reports each place already
    reached. A rerun of the same hash resumes promotion.
 
-6. **After the push.** Run <ClearGate/> for a code checkpoint's first merge;
-   run <CrossUnitChange/> when public items were renamed or removed or files
-   restructured. Run `python3 ~/.claude/scripts/production/ci_points.py due
-   --production PRODUCTION_DOC --state-dir DAILIES_STATE_DIR` after each code
-   merge; when it says due, run <CIPoint/>. Run `python3
-   ~/.claude/scripts/production/ci_points.py watch --production PRODUCTION_DOC
-   --state-dir DAILIES_STATE_DIR` after each code checkpoint. Give the user its
-   table on the first alert. A shrink adds no review-ledger row or CI count. While the
-   watch exits 3, the dailies `Review watch` topic needs the user, and every
-   build report (`/build:report`) carries it and pushes again. Run
-   `review_regime.py ack` only on the user's own acknowledgment. Pass `--no-ci`
-   to `due` when the production rules say CI does not apply.
+7. **After the push.** Run <CrossUnitChange/> if the merge renamed or removed
+   public items or changed the file structure. After each code merge, run
+   `~/.claude/scripts/lib/py ~/.claude/scripts/production/ci_points.py due
+   --production <showrunner name> --state-dir WAITING_STATE_DIR`.
+   Run <CIPoint/> when the result says CI is due. Pass `--no-ci` to `due` when
+   the production rules say CI does not apply. A shrink adds no review ledger
+   row or CI count.
 </MergeCheckpoint>
+
+---
+
+<ProducerCodeReview>
+nate, Nov 27 (List 541): producers review the code of their top items when the
+showrunner says they are ready to merge.
+
+A top item is a producer's top priority item (`the_list.py top-priority`) and
+each item in its `related_to` and `blocked_by`.
+
+1. **Send.** When a change that carries a top item goes into the merge line,
+   send its producer one message in the same turn. Give the item number, the
+   repo or worktree path, the branch, the base hash, the tip hash, and one line
+   on what changed.
+2. **Wait in the line.** The review runs while the change waits in the merge
+   line. Do not hold its test run for the review.
+3. **Merge on the answer.** Merge the change only after the producer answers
+   `reviewed, go`. Only the producer answers; a peer word for it is not the answer.
+   If the producer's session is not live, send the change to morty. morty
+   reviews in its place.
+4. **Findings.** Findings come to you. Decide the repair and send it to the unit.
+   Send the repaired change to the producer again, with the new tip hash and
+   the changed files only.
+</ProducerCodeReview>
 
 ---
 
 <CloseChangeReview>
 When the user gives a change-review verdict, in any production. A verdict
-beginning `works` or `fine` lands the row; any other returns it to its unit.
+beginning `works` or `fine`, after optional `okay`/`ok` and a row id (`c17`),
+lands the row. Case and later words do not affect the result; any other start
+returns it to its unit.
 
-1. **Feature log.** Only when the production's project closes out by change
-   review: Hana (`~/rust/hana`, `~/rust/hana_catalyst`) and `~/.claude`. Other
+1. **Feature log.** Use only `ProjectSpec.closes_by_change_review` in
+   `scripts/feature_log/feature_log.py` to select projects, such as Hana and `~/.claude`. Other
    projects close out through `/validate_and_push`, so skip to step 2. The
-   review id is the row: bare `C<n>` on hana's list, `<showrunner>/C<n>` on any
-   other, where `<showrunner>` is the name the list `change-review - <showrunner>.md`
-   is named for (`natedev/C3`).
+   feature-log review ID remains bare `C<n>` on hana's list.
+   Other lists retain `<list>/C<n>`, using the list filename's showrunner, such as `natedev/C3`.
+   Use that stored ID even when the page displays a different responsible showrunner.
+   A row with no proposal skips this step.
    - A landing row runs `add --review <id>`, or `supersede --review <id>` when
-     its proposal has `--old`. Propose a missing row first; correct wrong
+     its proposal has `--old`. Correct wrong
      meaning by rerunning `propose` while it is open.
+     Landing treats each review row as a separate result on its link, including old proposals without `--separate-result`.
    - A returning row runs `drop --review <id> --verdict "<verdict>"`.
 
    A script failure leaves the row open. Report no separate feature-log
@@ -686,26 +758,24 @@ beginning `works` or `fine` lands the row; any other returns it to its unit.
 2. **Move the row.** Run `/change_review` verdict with the row and the user's
    words. It moves the row to `## Reviewed` with the verdict and date. A landed
    row's Change cell may link the printed note.
-3. **Return it.** A row that returns goes to the unit that made it: send the
-   row, the change and the verdict. The merge commit its Merged cell names
-   gives the checkpoint, and so the unit. The fix comes back as a new row, with
-   a new proposal where step 1 applies.
+3. **Return it.** Send it to the unit that the row's Producer cell names.
+   Send the row, change and verdict.
+   The fix returns as a new row.
+   Add a new proposal where step 1 applies.
 </CloseChangeReview>
 
 ---
 
 <DesignAuthority>
-The showrunner makes the production's visual choices: wording, spacing,
-layout, and which of two working options looks better. The bar is the user's:
-everything users see looks as professional and polished as it can be. The UX
-guide named in the production doc holds the rules that make the bar concrete.
+Use the producer route in **Designs and add-ons** for visual choices on List items.
+A List item with the line "Mockup first" needs one dark desktop picture of the change on the Mockups page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup".
+The producer answers from the agreed design or files the question for the user.
+The showrunner decides other visual choices for the production.
+The UX guide in the production doc gives the user's standards for wording, spacing, and layout.
 
-- Unit directors bring visual choices to the showrunner, not to the user.
-- When the guide answers a choice, apply it. When it does not and one option
-  is clearly more polished, pick that one and state it in one line.
-- A choice only the user's taste can settle goes to the user once. Write the
-  answer into the guide as a new rule the same turn, with `source:` quoting
-  the user, so no one asks again.
+- Apply the guide to the choices you handle. If the guide has no answer, select the clearly better option. State the decision in one line.
+- For a choice under the showrunner's authority, ask the user once if only their taste can settle it.
+- Record the user's answer in the guide in the same turn, with `source:` quoting the user.
 - A flaw found in one unit's shots is a flaw to look for in every unit's
   surfaces. Send it to the unit director of each unit that has it.
 - Before a ruling says to copy a working model, check that model live with one
@@ -727,7 +797,9 @@ Read a shot, not even to look before a merge or before the user sees it. The
 2026-10-01 nightly review counted 116 shots (227k tokens) loaded there in 2.6
 days. Units run this check themselves before each checkpoint notice
 (<MergeCheckpoint/> step 3). Run it here only when a notice's verdict is
-missing or stale: spawn a fresh helper agent with this prompt:
+missing or stale.
+Assign a fresh read-only review worker through `/showrunner:worker` when enrolled.
+Before enrollment, start a built-in helper. Give it this prompt:
 
 > Read `~/.claude/commands/ux_eval.md` and follow it for these shots:
 > <paths>. Guide: <UX guide path>. Scale: <shot pixels per logical pixel>.
@@ -736,14 +808,15 @@ missing or stale: spawn a fresh helper agent with this prompt:
 > rules: <the doc's Production rules that concern looks>. Return only the
 > verdict and the table.
 
-Read its verdict, then stop the helper. Save each canonical candidate it
-lists, without viewing it, into a slot still empty: `mkdir -p
+Read the verdict and end the helper. When enrolled, send the following
+example writes to the unit that owns the guide.
+Save each listed candidate in an empty slot. Do not open the image: `mkdir -p
 <guide>/examples/<stem> && magick <shot> -crop <crop> +repage
 <guide>/examples/<stem>/<slot>.png`. Saving it approves it for use now; add
 `- <stem>/<slot>.png — <why it is clear> — showrunner, <date>` to
 `<guide>/examples/pending.md`, which holds every saved example for the user's
 final approval (units add theirs too). Bring the pending ones to the user in
-one batch, never while more important work needs them: not in a dailies
+one batch, never while more important work needs them: not in a status report
 report, not while a unit or a merge waits on them, and at the latest at
 close-out. Send each file with SendUserFile, without viewing it. On approval,
 drop its line; on a rejection, delete the file and its line, so the slot is
@@ -764,46 +837,49 @@ or helper working a camera out by hand gets pointed at it.
 ---
 
 <CIPoint>
+Merge unit directors dispatch this contract through workers under `commands/unit/merge.md`.
 Merge nothing during validation. Before the push, check for an older queued or
 running CI run on `MERGE_BRANCH`; add `--cancel-prior` when this push supersedes
 it and no CI point is watching its result or diagnosing a red run. With
 `dangerouslyDisableSandbox: true`, run
-`python3 ~/.claude/scripts/production/ci_points.py ci start --production
-PRODUCTION_DOC --state-dir DAILIES_STATE_DIR [--cancel-prior]` in the background.
+`~/.claude/scripts/lib/py ~/.claude/scripts/production/ci_points.py ci start --production
+<showrunner name> --state-dir WAITING_STATE_DIR [--cancel-prior]` in the background.
 It validates, pushes, and records the CI run. When validation passes, start
-<PromoteMain/>'s smoke launch before the next merge. Then run `python3
+<PromoteMain/>'s smoke launch before the next merge. Then run `~/.claude/scripts/lib/py
 ~/.claude/scripts/production/ci_points.py ci collect --production
-PRODUCTION_DOC --state-dir DAILIES_STATE_DIR` in the background. Its last line is
+<showrunner name> --state-dir WAITING_STATE_DIR` in the background. Its last line is
 `--ci-green <tip>` only after the current tip's required jobs pass. When its
 last line is `--ci-green <tip>`, finish <PromoteMain/> with it. Give a failed
-collect line to the dailies judgment file as a topic with
-`needs_user: true`; send red CI to the unit director that owns the failing
+collect line to the production log; send red CI to the unit director that owns the failing
 files for a small fix checkpoint. Log each point and its result. Pass
 `--no-ci` to both calls when the production rules say CI does not apply.
 
 **Mac run.** After every green CI on the merge branch, run its sha on the Mac
-in the background: `zsh ~/.claude/scripts/production/mac_run.sh <CHECKOUT> <sha> 60`.
-It builds, checks hana stays up 60 s, and stops it, then builds and runs each
-demo example (list in the script) for 20 s with the command you would type, so
-each starts at once from the clone `~/rust/hana_catalyst_mac`. Exit 3 means the
-Mac is unreachable: skip it. Exit 9 means the Mac is blocked, busy with a test,
-or its coordination state cannot be read: skip the run; it is not an outage.
-It never gates a merge; a failure (7 hana, 8 an example) goes to the unit whose
-merge it was. Never skip it: the user demos
-from that clone. User, 2026-10-04, 2026-10-05 and 2026-10-06.
+in the background: `HANA_TEST_PURPOSE="CI promotion smoke" zsh ~/.claude/scripts/production/mac_run.sh <CHECKOUT> <sha> 60`.
+The run builds in a numbered copy under `~/build/hana/<unit>/<n>` on the Mac.
+It runs Hana for 60 s and each configured demo example for 20 s.
+The run returns the copy after SSH input closes and the checkout passes its process check.
+If the check fails, the copy stays kept with the reason.
+Exit 3 means the Mac is unreachable. Exit 9 means the Mac is busy, blocked, or has unreadable state.
+The Mac run does not gate a merge.
+Send exit 7 for Hana or exit 8 for an example to the unit that owns the merge.
+For a separate numbered test copy, use `copies.py run --repo <source> --commit <sha> -- <command>`.
 </CIPoint>
 
 ---
 
 <PromoteMain>
+Merge unit directors dispatch smoke checks, pushes, and promotion through workers under `commands/unit/merge.md`.
 Promote the exact sha pushed by <CIPoint/> after these checks:
 
 1. The CIPoint's local validation passed.
-2. Right after validation, with `CHECKOUT` still at that sha, run in the
-   background with `dangerouslyDisableSandbox: true`:
+2. After validation, run the smoke check in a copy of the exact sha. Run it in
+   the background with `dangerouslyDisableSandbox: true`.
 
    ```sh
-   bash ~/.claude/scripts/production/smoke_launch.sh CHECKOUT <sha> <SCRATCH>/smoke_<short sha>.log
+   HANA_TEST_PURPOSE="promotion smoke" ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
+     --repo CHECKOUT --commit <sha> -- \
+     bash ~/.claude/scripts/production/smoke_launch.sh '{tree}' <sha> <SCRATCH>/smoke_<short sha>.log
    ```
 
    It builds `hana`, starts it on port 15790 with an empty config directory,
@@ -816,14 +892,17 @@ Promote the exact sha pushed by <CIPoint/> after these checks:
    is blocked passes. Add `macOS skipped (runner offline)` or `macOS skipped
    (Mac blocked)` to the log line. A macOS job that ran and failed blocks. User
    rule 2026-10-02.
-4. Run `python3 ~/.claude/scripts/production/production_lifecycle.py
-   promote-main --production PRODUCTION_DOC --ci-green <sha>
+4. Run the behavior check under <BehaviorCheck/> in `commands/unit/merge.md` before promotion.
+   Then run `~/.claude/scripts/lib/py ~/.claude/scripts/production/production_lifecycle.py
+   promote-main --production <showrunner name> --ci-green <sha>
    --smoke-passed <sha>`. The command checks that main is not dirty, pushes
    and promotes the doc's **Promote:** destinations. A held main is a topic in
-   the next dailies. The push is never forced. It starts one more CI run on
-   the same sha and leaves the public bevy_hana mirror alone: the mirror
-   updates only when main lands through validate_and_push, whose post-push
-   hook publishes it (user, 2026-10-03).
+   the next status report. The push is never forced. It starts one more CI run on
+   the same sha. Each main push goes through `scripts/lib/land_main.py`, which
+   then runs the repository's `.claude/config/post_push.sh`. So hana's public
+   bevy_hana mirror syncs on each promotion (user, 2026-11-15: "yes every
+   promotion to main may sync to the public mirror"). A failed hook does not
+   stop the promotion; its rerun command goes in the log line.
 5. Only when the doc declares no **Promote:** destination, find the worktree
    on `main` with `git -C CHECKOUT worktree list`. Fast-forward it with
    `git -C <it> merge --ff-only <sha>` only when its tree is clean and
@@ -840,44 +919,29 @@ Log `- HH:MM <zone>: main promoted to <short sha> (<n> commits)`, or
 
 ---
 
-<ClearGate>
-When a merged checkpoint clears a gate, run `python3
-~/.claude/scripts/production/ci_points.py notice clear G<k> --production
-PRODUCTION_DOC` and SendMessage its `send <unit>:` line. The unit director
-checks the merge in git before continuing.
-
-When a gate's test under <Dependencies/> rule 1 passes without that checkpoint,
-run `python3 ~/.claude/scripts/production/ci_points.py notice lift G<k>
---production PRODUCTION_DOC --log <test log path>` and SendMessage its
-`send <unit>:` line.
-</ClearGate>
-
----
-
 <Dependencies>
-Apply the user's rules (2026-09-29). A unit waits on another unit only for code
-it needs. Every other wait is yours to clear, and fast.
+A unit waits on another unit only for code it needs.
+Record a start-order wait as an owed action in your notes.
+Use `cargo-berth sequence` for merge order.
 
 1. **Only missing code blocks a unit.** When a unit director reports a wait on
    another unit, name in that turn what it needs:
    - **Code:** a function, fix or behavior that exists only in the other unit's
-     unmerged work. Only this is a block. A gate is a code block the producer
-     planned.
+     unmerged work. Only this is a block.
    - **Files:** cargo-berth reservations or shared files, with no code needed.
      Rule 3 clears it.
    - **Preference:** "to avoid conflicts", "to build on their version". Never a
      block; tell the unit director to continue.
 
-   Before accepting a code block, run `python3 ~/.claude/scripts/production/waiting.py scratch-test
-   <waiting unit> --tests "<command>" --production PRODUCTION_DOC
-   --state-dir DAILIES_STATE_DIR`. It tests a detached scratch checkout with
+   Before accepting a code block, run `~/.claude/scripts/lib/py ~/.claude/scripts/production/waiting.py scratch-test
+   <waiting unit> --tests "<command>" --production <showrunner name>
+   --state-dir WAITING_STATE_DIR`. It tests a detached scratch checkout with
    `MERGE_BRANCH`, without the other unit's unmerged work. Green means it is
-   not blocked: tell it to continue, or lift the gate (<ClearGate/>) using the
-   printed log path. A red test needs your classification; a merge conflict
+   not blocked: tell it to continue with the printed log path. A red test needs your classification; a merge conflict
    is not a red test.
 2. **The unit waited on lands what is needed now.** Send its unit director:
 
-   `From the showrunner: <waiting unit> waits on your <what>. Checkpoint at your next green point; if only part is needed, checkpoint that part first.`
+   `<waiting unit> waits on your <what>. Checkpoint when your checks next pass. If the unit needs only part of the work, checkpoint that part first.`
 
    It checkpoints with polish unfinished. A regression never lands: gates
    pass, and the shots are no worse than `MERGE_BRANCH`. Polish not yet done is
@@ -912,8 +976,8 @@ it needs. Every other wait is yours to clear, and fast.
    cargo-berth's default, `default_answer = "first_ready"`, lets whichever
    checkpoint is ready first merge first, and the other unit brings that work
    in at its own merge. That default covers only the overlaps you have not
-   ordered. Never follow it blindly. At each checkpoint and each update tick,
-   read every overlap on the berth board. Order a pair yourself
+   ordered. Review each ordering at each checkpoint and status check.
+   Read every overlap on the berth board. Order a pair yourself
    (`cargo-berth sequence <first> <then> --why "<why>"`, or the unit director's
    `--before`/`--after`) when first-ready costs more later:
    - Work that others build on lands first: a rename, a moved API, a file
@@ -937,55 +1001,69 @@ it needs. Every other wait is yours to clear, and fast.
    - `- HH:MM <zone>: block: <waiting unit> on <unit> (<code | files>: <what>), clears ~HH:MM`
    - `- HH:MM <zone>: block cleared: <waiting unit> on <unit>`
 
-   At each tick, run `python3 ~/.claude/scripts/production/waiting.py waits
-   --production PRODUCTION_DOC` for berth overlaps, open waits and their ages.
+   When checking status, run `~/.claude/scripts/lib/py ~/.claude/scripts/production/waiting.py waits
+   --production <showrunner name>` for berth overlaps, open waits and their ages.
    At 30 minutes past a wait's clear time, or one hour open without movement, act
-   under rules 2 and 3 in that turn, an update tick included, and log the call.
-   A longer wait needs a logged reason. In the dailies, the waiting unit's
+   under rules 2 and 3 in that turn, and log the call.
+   A longer wait needs a logged reason. In a status report, the waiting unit's
    `update` names the wait with its start and clear times.
 
-   While it waits, start the waiting unit's next phase that does not need the
-   wait (Rules: parallel by default); else work inside its current phase: its
-   fix built in a scratch copy, tests, docs or research.
+   Start the waiting unit's next independent phase in a model worktree.
+   If it has no independent phase, start tests, docs, or research in its current phase.
+   Build a fix in a numbered copy. Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/build_copies.py run --source <worktree> --commit <hash> --showrunner <name> --unit <unit> --work <word> --purpose <word> -- <command>`.
 5. **Two things still go to the user:** a wait that clears only by changing what
    ships, and an approval only the user can give in a unit director's own
    session (a permission prompt, an action that cannot be undone). A unit's
    design choices and add-ons are yours (<Throughout/> → Designs and add-ons).
 6. **A block on the user is still yours** (user, 2026-10-03, after trunk sat
    13 hours overnight on one refused command). The user may be asleep or away,
-   and units must keep working without them. On the first tick that shows a
+   and units must keep working without them. On the first status check that shows a
    unit blocked on the user, do all of this in that turn:
+   Use `~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
+   Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
+   Use `resumed --all` when all work continues.
+   File a For you question when a refusal stops work and you need Nate.
+   Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
+   For a unit's refusal, have that unit run the command.
    1. **Find the real cause** in the unit director's transcript, not in its
       one-line `blocked:`. Name the exact action that was refused and the
-      reason given. A refusal covers the outcome, not the command: another
-      tool, a script or another session counts the same. Never send the unit
-      another route, and never do it for the unit (user, 2026-10-05: trunk
-      sat 3 h on a refused plan read, and my "use the Read tool" was refused too).
+      reason given. Check if the safety check refused only the command form,
+      such as `a && b`, a pipe or a subshell.
+      If the check or nate refused the action itself, wait for nate.
+      This includes a refused delete, push or write outside our files.
+      Do not retry the action with another command, tool, script or session
+      (user, 2026-10-05). Do not give the unit another route or do the action
+      for it.
       One exception: a read-only command on files our sessions wrote (its
       plan, its handoff). Type the go-ahead with
-      `~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py type unit <slug> <unit> "<go-ahead>"`
+      `~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py type unit <showrunner name> <unit> "<go-ahead>"`
       and tell the user in one line (user, 2026-10-05).
-      Anything that writes, deletes, pushes or reaches outside our files
-      waits for the user.
    2. **Restart everything that does not need that action.** Phase work from
       the unit's drafts while a plan edit waits. A checkpoint that stays local
       while a push waits (you merge from the local branch). Tests, traces and
-      research. Only work that needs the refused action itself waits. Never
-      retry the refused action in another form: the refusal forbids that, and
-      only the user can lift it.
+      research. Only work that needs the refused action itself waits.
+      If the safety check refused only the form, run the command again as
+      plain, separate steps. On 2026-12-03, nate said to "do this, and then
+      later, do that". Each step must pass the safety check.
    3. **Otherwise, tell the user exactly what to do,** in one line they can act on from
       a phone: the session, the exact words to type or the exact allow rule
       to add, and why the check refused it, in a few words. Put it in
       `needed:` and send it as a <Notify/> `blocked` alert. An auto-mode refusal
       goes as `send.py --to user --need blocked --clears-when "<check>" --text-id auto_mode.refused` with its
-      `--value`s (`send.py --help`); free text about it is held. A session that waits
-      for the user to type a go goes as `send.py --to user --need blocked --clears-when "<check>" --text-id
-      session.needs_go` with its `--value`s; free text about it is held. `<check>` is a
-      command that exits 0 once the unit no longer waits; with none, drop `--need blocked`.
+      `--value`s. Read the send rule in `send.py --help`.
+      When the word must be typed in your own tab, also file the For you
+      action of "A wait for a word only the user can type in your tab".
+      For a Go request, have the item's producer open the ask with
+      `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
+      Then send `send.py --to user --text-id session.needs_go
+      --value "session=<session>" --value "item=N"`.
+      Use the number in place of `N`.
+      If the item has several Go boxes, add `--value "ask=<ask id>"`.
+      Use `--need blocked --clears-when "<check>"` if a command can exit 0 when the unit stops waiting.
    4. **Rule 4's limit holds.** Each hour, run
-      `~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py read unit <slug> <unit>`
+      `~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py read unit <showrunner name> <unit>`
       and repeat 1–3.
-      A `needed:` line never repeats unchanged from tick to tick.
+      A `needed:` line never repeats unchanged between status checks.
    5. **Prevent the next one.** When a routine action for the unit is refused
       (reading its own plan, a plain `git push`), find which command file
       produced the refused form. Name the fix to the user: a command change,
@@ -997,22 +1075,16 @@ it needs. Every other wait is yours to clear, and fast.
 <Notify>
 Load `/message_style` before the first message to the user in a session.
 
-Phone alerts use the one message path, which reaches the phone through
-Pushover (user's pick, 2026-10-03), because the user often ignores ordinary
-push notifications:
+Message the user with `~/.claude/scripts/lib/py ~/.claude/scripts/message/send.py --to user --text-id ID --value KEY=VALUE`. Use `decision.choices` for choices, `alert.blocked` for emergencies, and `nate.adhoc` for notes without an action. Each template supplies its need and action. Emergency pushes also need `--clears-when "<check>"`. A decision uses normal priority unless its explicit-offset `--due` falls inside the configured window. Use a specific registered template when one fits. Run `review.py show ID` for its values. For `decision.choices`, pass `choices` as a JSON list of objects with `label` and `effect`. Also supply `sender`, `title`, `session`, `machine`, `situation`, `recommended_choice`, and `recommendation_reason`.
 
-`python3 ~/.claude/scripts/message/send.py --to user --need note|decision|blocked (--action "<what the user does>" | --no-action) --summary "<what is at stake, under 45 characters>" --text "<message>"`
+For `decision.choices`, file the question with `/unit:question` or `/showrunner:question`, then pass its record path with `--question`.
+Filing a question alone never sends a push.
 
-On the Mac, add `--machine natedev`; the keys exist only on natedev. The
-message is the one action or fact, under 500 characters, per the message guide. Every message says
-what the user does with `--action`, or says nothing is needed with
-`--no-action`. An update to an earlier user push on the same subject reuses that
-push's `--key`, so silence keeps only the newest. Emergency (`--need blocked`) is
-only for an action the user must take now. A `--need blocked` push also takes `--clears-when "<command that exits 0 when fixed>"`, such as `--clears-when github-warm-status`: send.py cancels the push when that command exits 0. Without it, send.py refuses the push (`REFUSED`, exit 2). With no such command, send the push at its own need. A repeat with the key of a live emergency
-push is skipped; to send an update, first `send.py retire --to user --from <sender> --key <key>`. Exit 0 means sent. On `FAILED` (exit 3), fall back to PushNotification
-with the `fallback text:` that `send.py` printed, and say so in the log. Never
-read or print `~/.config/pushover/env`. Every attempt is logged in
-`~/.local/state/message/log.jsonl`.
+On the Mac, add `--machine natedev`.
+Reuse the same `--key` for updates to one subject.
+Use an emergency only when the user must act now.
+On a send failure, report the failure. Use no other phone path.
+Never read the credential file.
 
 **Push whenever work waits on the user.** When the production or any unit is
 blocked on something only the user can do (a rebuild, `github-warmup`, an
@@ -1027,10 +1099,10 @@ on it, with `--need decision`: the user wants a text for every rebuild needed (u
 | Need | When |
 | --- | --- |
 | `blocked` (priority 2; repeats every 5 min until the user taps Acknowledge) | Work has stopped, and only the user can restart it: a block under <Dependencies/> rule 6, after steps 1–2, carrying the exact action; a cold gpg-agent stopping every push (the user runs `github-warmup`). Send once per block. |
-| `decision` (priority 1) | The user is needed, but nothing has stopped: a product decision only they can make while units have other work; main's CI red after <PromoteMain/>; a block still open an hour after they acknowledged it. That last one says what changed, never the same text again. |
+| `decision` (priority 0; 1 only with an in-window `--due`, per `config/send.conf`) | Ask for a product decision while units have other work. Report main's red CI after <PromoteMain/>. Report a block still open one hour after acknowledgement, with the changed facts. |
 | `note` (priority 0) | A unit's whole plan finished and merged; before/after shots ready for the user's review. |
 
-Never sent: dailies, ETAs, routine merges, green CI, flakes rerun, and hardware
+Never sent: routine status reports, ETAs, routine merges, green CI, flakes rerun, and hardware
 checks that wait on the user's travel.
 </Notify>
 
@@ -1040,18 +1112,17 @@ checks that wait on the user's travel.
 A phase that runs past 8 hours is talked over with the user (user,
 2026-10-04). It never blocks the unit.
 
-At each tick, run `python3 ~/.claude/scripts/production/waiting.py agenda
---production PRODUCTION_DOC --state-dir DAILIES_STATE_DIR`. Its new items are
+When checking status, run `~/.claude/scripts/lib/py ~/.claude/scripts/production/waiting.py agenda
+--production <showrunner name> --state-dir WAITING_STATE_DIR`. Its new items are
 deduplicated per unit and phase; supply the cause, options and your pick.
 
-- **When.** In the tick or turn that first sees a phase 8 hours past its
-  start, or an ETA more than 8 hours after its start, add it.
+- **When.** In the turn that first shows a phase 8 hours past its
+  start, add it.
 - **The item.** The unit and phase, hours so far, ETA and repair rounds; what
   took the time, from `LOG` and the unit director's reports; the options
   (land now under <LandingCall/>, split, cut scope) and your pick.
-- **Where.** `- HH:MM <zone>: agenda: <item>` in `LOG`, listed in every
-  `### STATE` while open. The dailies carry one topic, `For discussion with
-  you`, naming the open items.
+- **Where.** Record `- HH:MM <zone>: agenda: <item>` in `LOG`.
+  Use `For discussion with you` when the user asks for the agenda.
 - **When the user is here.** In the first reply to a message from the user,
   after answering it, list the open items. Never push for it.
 - Close one with `- HH:MM <zone>: agenda closed: <item>: <what was decided>`.
@@ -1069,7 +1140,7 @@ Otherwise, read the gating unit director's pane and the findings files in its
 unit session directory. If its latest round fixes only new edge cases, as the
 landing rule in <ProductionUnit/> defines them, send:
 
-`From the showrunner: <waiting unit> waits on your phase <N> (G<k>). Apply the landing rule: finish this round, move the new edge cases to a follow-up phase, checkpoint.`
+`<waiting unit> waits on your phase <N> (G<k>). Apply the landing rule. Finish this round. Move the new edge cases to a follow-up phase. Checkpoint.`
 
 Before the hard landing, defects users can see are never deferred. Log the call.
 
@@ -1086,8 +1157,8 @@ land a phase sooner. Each design check covers every view of the change at once
 
 <CrossUnitChange>
 1. **Renamed or removed public items.** Search every other unit for uses of
-   the old name with `python3 ~/.claude/scripts/production/waiting.py search
-   <old name> <new name> --production PRODUCTION_DOC`. It lists branch and
+   the old name with `~/.claude/scripts/lib/py ~/.claude/scripts/production/waiting.py search
+   <old name> <new name> --production <showrunner name>`. It lists branch and
    worktree sites with paths and lines.
 
    Message the unit director of each unit that has uses. Give the exact sites
@@ -1109,45 +1180,26 @@ land a phase sooner. Each design check covers every view of the change at once
       checks and shots for both run on the combined tree.
 </CrossUnitChange>
 
+<StopResume>
+Stop a local session with `agents stop SESSION`.
+Resume it with `agents resume SESSION --why "reason"`.
+A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
+Worker stops retain their panes at the shell and keep their conversations for restore.
+Move sessions with `agents move SESSION_OR_GROUP claudeN --why "reason"`.
+Worker account moves resume each conversation in its existing pane on the target account.
+Unknown evidence leaves that worker unchanged and prints its reason; other proved moves continue.
+See `commands/agents.md` and `docs/accounts.md`.
+</StopResume>
+
 ---
 
-<PauseForMove>
-A message whose first line starts `Pause for move:` or `Pause for stop:` is the
-shutdown mover asking this session to stop so it can move or stop it. Act on it
-at once, in the turn it arrives:
-
-1. Stop mid-step and start nothing new: no merge, gate or launch that has not
-   begun. Leave uncommitted work in place.
-2. Append a `### STATE` block to your LOG, and stop any build you started or name
-   it in the line below. For a move, leave Codex workers running; the mover pauses
-   them after you exit. For a stop, if ready names a running Codex worker, retry
-   when its turn finishes; start no new turns.
-3. Run the `shutdown.py ready --where "<one line>"` command the message gives.
-4. End the turn.
-
-The session is resumed with that line, on the account the message names; continue
-from it. A unit of yours that vanished during a move is the mover's to bring back:
-do not restore it while its move is in progress.
-
-Before the mover stops one of your units, you get one line from `shutdown`:
-`<unit> is stopping: <why>; it comes back on <account> within minutes`, or that
-it stays stopped until the user restarts it. One more line follows:
-`<unit> is back on <account>`, or `<unit> did not come back: <reason>`. The user
-is told of a failure; you hold the unit's work until it is back.
-
-To move a session yourself, or stop one to change its account, run
-`/showrunner:move`: it pauses the session first and proves the account it comes
-back on. Never send `/exit` into a pane, run `shutdown.py now`, kill a Claude
-process or resume `claude` with a `CLAUDE_CONFIG_DIR` by hand; a hook refuses
-each in your session.
-</PauseForMove>
 
 ---
 
 <Wrap>
 When every unit's final-gate and as-built checkpoints are merged:
 
-A unit whose Plan cell is `permanent` (the nightly review) is outside that
+A unit whose `.unit.toml` plan is `permanent` is outside that
 condition: wrap neither waits on it nor retires its worktree or branch.
 
 1. Run a final <CIPoint/> and all <PromoteMain/> checks on its exact sha:
@@ -1160,8 +1212,8 @@ condition: wrap neither waits on it nor retires its worktree or branch.
    - any other item that cannot be undone gets the user's OK first;
    - back up user data before migrating it.
    Finish each item before passing its exact text as `--close-out-done "<item>"`.
-3. Run `python3 ~/.claude/scripts/production/production_lifecycle.py wrap
-   --production PRODUCTION_DOC --ci-green <sha> --smoke-passed <sha>
+3. Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/production_lifecycle.py wrap
+   --production <showrunner name> --ci-green <sha> --smoke-passed <sha>
    --close-out-done "<item>"` (repeat the last flag for every item), or pass
    `--no-ci` when CI does not apply. The command holds on an unfinished close-out item,
    a dirty worktree, an unmerged branch, or a lower showrunner that still runs
@@ -1170,6 +1222,7 @@ condition: wrap neither waits on it nor retires its worktree or branch.
    production's links in the showrunner tree, deletes its own footer, pause,
    open-question and state files, archives the production's
    phase notes in the vault, wraps and pushes the doc, and prints the final report.
+   Wrap stops worker agents and retains their rows and conversations for restore.
    Leave herdr sessions for the user to close.
 </Wrap>
 
@@ -1179,8 +1232,9 @@ condition: wrap neither waits on it nor retires its worktree or branch.
 
 - The showrunner writes no implementation code, tests or Work Orders in a unit's
   files.
-- Only the showrunner pushes the merge branch and main, never with force.
-  Units push only their own branch.
+- The showrunner authorizes pushes to the merge branch and main.
+  Merge workers execute authorized pushes under `commands/unit/merge.md`. Never force a push.
+  Units push only their own branch except <FastTrack/> (`commands/unit/fast_track.md`).
 - Merge only from a checkpoint notice. Never merge a visible change before a
   fresh design-check pass on its shots (<MergeCheckpoint/> step 3).
 - **An out-of-date as-built doc may always be corrected.** You and every unit
@@ -1200,8 +1254,7 @@ condition: wrap neither waits on it nor retires its worktree or branch.
     depend on which and start every independent phase now: beside the current
     phase in the same unit, or as its own unit (`/showrunner:add_unit`) when
     its files can be fenced. Packaging is yours, never the user's. User,
-    2026-10-13. Each dailies build prints `parallel check: <unit>: Phase N
-    could start` for these; start them.
+    2026-10-13. Use `/showrunner:units` to identify independent work; start it.
   - A unit's later phase runs beside its current one, with its own workers, berth
     reservation and checkpoint. A checkpoint commits only its own phase's paths.
     Where files overlap, it claims after the earlier phase and builds on its tree.
@@ -1210,13 +1263,12 @@ condition: wrap neither waits on it nor retires its worktree or branch.
     A code change reruns lint and test before the checkpoint.
   - New work goes to whichever unit can start it soonest, not to the owner's
     queue, when its files can be fenced through berth.
-  - A held checkpoint is fixed inside its own phase. Dailies name the oldest
+  - A held checkpoint is fixed inside its own phase. Status reports name the oldest
     unmerged phase, with the others in `update`. If builds queue on the shared
     lock, run fewer at once, never none. User, 2026-10-06, replacing the
     2026-10-01 one-phase rule.
 - **Disk.** Units keep saved run output under a few GB (`/unit:direct` →
-  <ToolingContract/>). When builds turn cold for no reason, run `df -h /` and
-  find the large output before anything else. User, 2026-10-04.
+  <ToolingContract/>). When builds turn cold for no reason, check `df -h /` and, when present, `df -h /build`.
+  Find the large output before any other action. User, 2026-10-04.
 - Never ask the user to review until <DesignCheck/> passed on the shots.
 - Never pass on a unit director's claim without checking it.
-- Updates hold only what the schedule prompt allows.

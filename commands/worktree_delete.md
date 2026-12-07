@@ -1,107 +1,50 @@
 ---
-description: Discover worktrees and safely delete one and its branch, locally and on origin, checking for uncommitted and unpushed work first.
+description: Check a worktree and report it for manual removal.
 ---
 
 PROTECTED_BRANCHES = main
-DEFAULT_REMOTE = origin
 
-I'll discover available worktrees and help you safely delete a worktree and its branch.
-
-First, let me create a todo list to track our progress:
-
-Use TodoWrite tool with todos:
-1. content: "Discover and validate worktree options", activeForm: "Discovering and validating worktree options", status: "pending"
-2. content: "Get user selection and validate target", activeForm: "Getting user selection and validating target", status: "pending"
-3. content: "Check for uncommitted changes", activeForm: "Checking for uncommitted changes", status: "pending"
-4. content: "Check for unpushed commits", activeForm: "Checking for unpushed commits", status: "pending"
-5. content: "Get final confirmation", activeForm: "Getting final confirmation", status: "pending"
-6. content: "Perform worktree and branch deletion", activeForm: "Performing worktree and branch deletion", status: "pending"
-
-Update each todo status to "in_progress" when starting that step, and "completed" when finished.
+Track discovery, validation, change checks, and reporting with TodoWrite.
+Set each step to `in_progress` before execution and `completed` after execution.
 
 <ExecutionSteps>
-    **EXECUTE THESE STEPS IN ORDER:**
-
-    **STEP 1:** Execute <DiscoverWorktrees/>
-    **STEP 2:** Execute <ValidateDeletionTarget/>
-    **STEP 3:** Execute <CheckUncommittedChanges/>
-    **STEP 4:** Execute <CheckUnpushedCommits/>
-    **STEP 5:** Execute <GetFinalConfirmation/>
-    **STEP 6:** Execute <PerformDeletion/>
+    1. Execute <DiscoverWorktrees/>.
+    2. Execute <ValidateTarget/>.
+    3. Execute <ReportTarget/>.
 </ExecutionSteps>
 
 <DiscoverWorktrees>
-    - Run `bash ~/.claude/scripts/worktree_delete/discover_worktrees.sh` to get current context and all worktrees
-    - Parse the output to identify deletable worktrees (excluding current one and ${PROTECTED_BRANCHES})
-    - Display current worktree and available worktrees for deletion
+    1. Run `bash ~/.claude/scripts/worktree_delete/discover_worktrees.sh`.
+    2. Exclude the current worktree and `${PROTECTED_BRANCHES}` from the options.
+    3. Display the current worktree and the options.
 
-    **If exactly one eligible worktree exists:** auto-select it, announce the selection (e.g. "Only one eligible worktree found: [PATH] — proceeding to confirmation"), and continue to <ValidateDeletionTarget/> without prompting.
-
-    **If zero eligible worktrees exist:** inform the user and STOP.
-
-    **If multiple eligible worktrees exist:**
-
-    ## Worktree Selection
-    - **select** - Choose a worktree to delete by entering its number
-    - **cancel** - Exit without deleting any worktrees
-
-    Please select one of the keywords above.
-
-    [STOP and wait for user response]
+    If one option exists, select it and announce its path.
+    If no option exists, tell the user and stop.
+    If multiple options exist, ask the user to select a number or enter `cancel`.
+    Wait for the selection before validation.
 </DiscoverWorktrees>
 
-<ValidateDeletionTarget>
-    - Run validation script: `bash ~/.claude/scripts/worktree_delete/worktree_delete_validation.sh "$SELECTED_WORKTREE"`
-    - Parse JSON result to check validation status
-    - If status is "error", display the message and STOP
-    - Store validation results for later use
-</ValidateDeletionTarget>
+<ValidateTarget>
+    1. Run `bash ~/.claude/scripts/worktree_delete/worktree_delete_validation.sh "$SELECTED_WORKTREE"`.
+    2. Read the JSON status.
+    3. If the status is `error`, display the message and stop.
+    4. Store `target_branch` as `TARGET_BRANCH` and `preview_id` as `PREVIEW_ID`.
+</ValidateTarget>
 
-<CheckUncommittedChanges>
-    - Check the validation results from <ValidateDeletionTarget/>
-    - If has_uncommitted is true, STOP and inform user they'll be lost
-</CheckUncommittedChanges>
+<ReportTarget>
+    Display the worktree path, `branch_ref`, and `local_commit`.
+    Display the `origin_action` from the preview and the observed `origin_commit` when present.
+    Display `retention_reason` if the preview marks the origin ref for retention.
+    For `has_uncommitted`, report the changes and stop.
+    For `has_unpushed`, report `unpushed_count` as the commits without a known copy on origin.
+    For `has_remote_only`, report `remote_only_count` as the commits without a known copy on another origin branch.
 
-<CheckUnpushedCommits>
-    - Check the validation results from <ValidateDeletionTarget/>
-    - If has_unpushed is true with unpushed_count > 0, WARN user they'll be lost and ask for confirmation
-    - If has_remote_only is true, WARN the same way: origin/[BRANCH_NAME] holds remote_only_count commits no other branch on origin has, and deletion removes it
-</CheckUnpushedCommits>
+    If `cleanup` is true, complete these steps.
 
-<GetFinalConfirmation>
-    - Display summary of what will be deleted:
-      - Worktree path
-      - Branch name
-      - origin/[BRANCH_NAME], when has_remote_branch is true
-      - Whether it has unpushed commits, or commits only origin/[BRANCH_NAME] holds
+    1. Run `bash ~/.claude/scripts/worktree_delete/perform_deletion.sh "$SELECTED_WORKTREE" "$TARGET_BRANCH" "$PREVIEW_ID" --automatic`.
+    2. Report the checkout and output paths from the script.
 
-    ## Confirm Deletion
-    - **confirm** - Proceed with deletion of [WORKTREE_PATH] and branch [BRANCH_NAME], plus origin/[BRANCH_NAME] when it exists
-    - **cancel** - Exit without deleting
-
-    Please select one of the keywords above.
-
-    [STOP and wait for user response]
-
-    **If the user selects confirm:** record the confirmation gate by running
-    `bash ~/.claude/scripts/worktree_delete/record_confirmation.sh "$SELECTED_WORKTREE" "$TARGET_BRANCH"`,
-    then proceed to <PerformDeletion/>. This nonce is what authorizes the deletion at execution time — without it `perform_deletion.sh` refuses.
-
-    **If the user selects cancel:** STOP without deleting.
-</GetFinalConfirmation>
-
-<PerformDeletion>
-    - **IMPORTANT**: Use `dangerouslyDisableSandbox: true` — `git worktree remove` deletes files outside the sandbox's allowed write paths
-    - Run `bash ~/.claude/scripts/worktree_delete/perform_deletion.sh $SELECTED_WORKTREE $TARGET_BRANCH` to remove the worktree and delete the branch, locally and on origin. A non-zero exit after "Branch deleted." means only the origin deletion failed; report it
-    - The script requires the confirmation nonce from <GetFinalConfirmation/>; if it reports "no confirmation nonce", the confirm step was skipped — return to <GetFinalConfirmation/> rather than retrying
-    - Report success to user
-</PerformDeletion>
-
-HAPPY PATH: If all validations pass and user confirms, proceed with deletion
-UNHAPPY PATH: Stop and ask user for guidance if:
-- Not in a git worktree
-- Trying to delete ${PROTECTED_BRANCHES} worktree or branch
-- Trying to delete current worktree
-- Target worktree has uncommitted changes (unless user acknowledges)
-- Target branch has unpushed commits, or commits only its origin branch holds (unless user acknowledges)
-- User doesn't explicitly confirm deletion
+    If `cleanup` is false, report the preview and its reason.
+    If the preview expires or the files or refs change, validate the target again.
+    Tell the user that the checkout and refs stay in place.
+</ReportTarget>

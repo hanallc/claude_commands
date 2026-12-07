@@ -1,6 +1,8 @@
 """Tree cancellation pauses checkpoint validation without retrying or rolling back."""
 from __future__ import annotations
 
+from scripts.production import checkpoint_gate
+
 from contextlib import redirect_stdout
 from io import StringIO
 import json
@@ -12,16 +14,21 @@ import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-import merge_checkpoint
-import test_merge_checkpoint as checkpoint_fixture
-from production_units import Production
+from scripts.production import merge_checkpoint
+from scripts.production import test_merge_checkpoint as checkpoint_fixture
+from scripts.production.production_doc import ProductionDocument
+from scripts.production.merge_checkpoint_test_support import configure_test_environment
+
+
+def setUpModule() -> None:
+    configure_test_environment()
 
 
 class CheckpointTreeCancelTests(unittest.TestCase):
     def assert_checkpoint_cancellation(self, statuses: tuple[int, ...]) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            production = Production(root / "production.md", "fixture", "merge", root,
+            production = ProductionDocument(root / "production.md", "fixture", "merge", root,
                                     root / "production.log", ZoneInfo("UTC"))
             command = ["verify.sh", "test", "sample"]
             results = [subprocess.CompletedProcess(command, status,
@@ -29,11 +36,12 @@ class CheckpointTreeCancelTests(unittest.TestCase):
                         + "would be stale. Resubmit the test when your edits are done.\n"
                         if status == 77 else "a test failed\n", "") for status in statuses]
             output = StringIO()
-            with (patch.object(merge_checkpoint, "test_steps", return_value=[("package sample", command)]),
-                  patch.object(merge_checkpoint, "run_test_command", side_effect=results) as run,
+            step = checkpoint_gate.CheckpointTestStep("package sample", command, root)
+            with (patch.object(checkpoint_gate, "test_steps", return_value=[step]),
+                  patch.object(checkpoint_gate, "run_test_command", side_effect=results) as run,
                   patch.object(merge_checkpoint, "undo_unpushed_merge") as undo,
                   redirect_stdout(output)):
-                with self.assertRaises(merge_checkpoint.Stop) as stopped:
+                with self.assertRaises(checkpoint_gate.Stop) as stopped:
                     _ = merge_checkpoint.checkpoint_tests(production, (), "abcdef0123", (),
                             frozenset(), root / "scratch", "merged-head", frozenset())
             self.assertEqual(run.call_count, len(statuses), "cancelled verification was retried")
@@ -96,9 +104,10 @@ class CancelledHandoffResumeTests(unittest.TestCase):
         self.assertEqual(fixture.events("push"), [])
         self.assertEqual(fixture.events("send.py"), [])
         self.assertEqual(fixture.git("rev-parse", "production", cwd=fixture.origin), before)
-        merge = fixture.git("rev-parse", "HEAD")
-        self.assertEqual(fixture.git("rev-parse", "HEAD^1"), before)
-        self.assertEqual(fixture.git("rev-parse", "HEAD^2"), checkpoint)
+        self.assertEqual(fixture.git("rev-parse", "HEAD"), before)
+        merge = fixture.git("rev-parse", "HEAD", cwd=fixture.gate_checkout)
+        self.assertEqual(fixture.git("rev-parse", f"{merge}^1"), before)
+        self.assertEqual(fixture.git("rev-parse", f"{merge}^2"), checkpoint)
         # Resubmit in a new process with a different scratch directory: the test obligation
         # belongs to the merge, not to the original session or its disposable test log.
         fixture.env["MERGE_CHECKPOINT_SCRATCH"] = str(fixture.root / "new-session-scratch")
@@ -116,9 +125,11 @@ class CancelledHandoffResumeTests(unittest.TestCase):
                     (fixture.state / "events.jsonl").read_text().splitlines()]
         self.assertEqual([name for name in commands if name in ("verify.sh", "push")],
                          ["verify.sh", "verify.sh", "push"])
-        self.assertEqual(fixture.git("rev-parse", "HEAD"), merge)
-        self.assertEqual(fixture.git("rev-parse", "production", cwd=fixture.origin), merge)
-        self.assertEqual(fixture.git("rev-parse", "HEAD", cwd=fixture.promote), merge)
+        published = fixture.git("rev-parse", "production", cwd=fixture.origin)
+        self.assertEqual(fixture.git("show", "-s", "--format=%P", published),
+                         fixture.git("show", "-s", "--format=%P", merge))
+        self.assertEqual(fixture.git("rev-parse", "HEAD"), published)
+        self.assertEqual(fixture.git("rev-parse", "HEAD", cwd=fixture.promote), published)
         self.assertEqual(len(fixture.events("send.py")), 1)
 
     def test_resubmitted_cancelled_handoff_with_failing_tests_never_pushes_or_promotes(self) -> None:
@@ -141,17 +152,18 @@ class CancelledHandoffResumeTests(unittest.TestCase):
         fixture = self.handoff_fixture(0)
         before = fixture.git("rev-parse", "HEAD")
         checkpoint = fixture.checkpoint("crates/widget/src/lib.rs", "fn checked() {}\n")
-        merge = self.assert_cancelled_handoff_kept_locally(fixture, checkpoint, before)
+        _ = self.assert_cancelled_handoff_kept_locally(fixture, checkpoint, before)
         (fixture.state / "reject-next-push").touch()
         rejected = fixture.run_handoff(checkpoint)
         self.assertNotEqual(rejected.returncode, 0, rejected.stdout + rejected.stderr)
         self.assertEqual(fixture.events("verify.sh"), [["test", "widget"]] * 2)
-        self.assertEqual(fixture.git("rev-parse", "HEAD"), merge)
+        self.assertEqual(fixture.git("rev-parse", "HEAD"), before)
+        green = fixture.git("rev-parse", "HEAD", cwd=fixture.gate_checkout)
         accepted = fixture.run_handoff(checkpoint)
         self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
         self.assertEqual(fixture.events("verify.sh"), [["test", "widget"]] * 2)
         self.assertEqual(len(fixture.events("push")), 2)
-        self.assertEqual(fixture.git("rev-parse", "production", cwd=fixture.origin), merge)
+        self.assertEqual(fixture.git("rev-parse", "production", cwd=fixture.origin), green)
 
 
 if __name__ == "__main__":

@@ -1,45 +1,38 @@
 #!/usr/bin/env python3
-"""Track whether the extra review workers pay for themselves.
+"""Record merged phases and compare their review results.
 
 Usage:
-  review_regime.py add --unit <unit> --plan <plan path> --phase <N> --regime before|trial|after
+  review_regime.py add --unit <unit> --plan <plan path> --phase <N> --checkpoint <commit>
+                       --regime before|trial|after
                        --started <ISO> --merged <ISO> --holds <K> --merge-defects <D>
                        [--ux-findings <N>] [--code-findings <N>] [--review-minutes <M>]
                        [--ux-check-minutes <U>] [--ux-repair-minutes <R>]
                        [--excluded <reason>] [--note <text>]
   review_regime.py report [--since <ISO date>]
-  review_regime.py watch
-  review_regime.py ack
 
-The trial (user decision 2026-10-01) added a UX reviewer to every phase that
-changes the screen and a code-quality reviewer (the `craft` lens) to every
-phase, both judging by the three gods in ~/.claude/docs/decision_criteria.md.
-It ended 2026-10-04 (user decision): the code-quality reviewer was dropped, and
-a phase started after that is `after`. The showrunner adds one row per merged
-phase; `report` compares the phases before, under and after the trial:
+The review trial began on 2026-10-01. It added a UX reviewer to each phase
+with visible changes and a code-quality reviewer to each phase.
+The trial ended on 2026-10-04. The showrunner removed the extra code reviewer.
+Phases that began after the trial use the `after` regime.
 
-- better: fewer holds at merge and fewer defects found by the merge design check;
-- cost: longer phases (start to merge) and more review-worker minutes.
+The showrunner adds one row per merged phase. The report compares holds,
+defects, elapsed time, and review time across the three regimes.
+From 2026-10-07, the code finding count includes all code findings from the
+phase review. Earlier counts include only the code-quality reviewer's findings.
 
-From 2026-10-07, the code number is every code finding the phase's review
-raised; before that it was the code-quality reviewer's alone.
+`holds` counts the checkpoints that the showrunner held.
+`merge-defects` counts defects that merge design checks found in the phase's
+work. It includes moved defects and excludes defects older than the phase.
 
-`holds` counts the checkpoints of the phase the showrunner held; `merge-defects`
-counts the defect rows its merge design checks found in the phase's own work,
-moved ones included and rows the check calls older than the phase left out.
-
-A phase the comparison cannot use carries the reason in `excluded`: it changed
-nothing on screen (`--ux-check-minutes 0` records that), no merge design check
-judged it, or the log lacks the check's count. `report` and `watch` use only the
-rest (user, 2026-10-05: eleven build-tool phases made the first count bad; every
-row was marked from the production logs that day). Once `watch` counts
-WATCH_PHASES `after` phases it exits 3, the report waiting for the user, until
-`ack` records their acknowledgment.
+The report skips rows that have an `excluded` reason. Typical reasons include
+no visible change, no merge design check, and no defect count in the log.
+`--ux-check-minutes 0` records `no visible change` unless a reason is supplied.
 """
 
 import argparse
 import json
 import statistics
+import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -48,12 +41,7 @@ from pathlib import Path
 from typing import cast
 
 LEDGER = Path.home() / ".claude/data/review_regime.jsonl"
-WATCH = Path.home() / ".claude/data/review_regime_watch.json"
 REGIMES = ("before", "trial", "after")
-# User decision 2026-10-04: the `after` phases watched before the report goes to the user.
-WATCH_PHASES = 12
-# `watch` exits with this while the finished report waits for the user's acknowledgment.
-WAITING_FOR_ACKNOWLEDGMENT = 3
 # `add` records this reason for a phase whose screenshot check took no minutes.
 NO_VISIBLE_CHANGE = "no visible change"
 
@@ -76,6 +64,8 @@ class Row:
     ux_repair_minutes: float | None
     note: str | None
     excluded: str | None
+    # Older rows can have no checkpoint.
+    checkpoint: str | None
 
     def hours(self) -> float:
         return (datetime.fromisoformat(self.merged) - datetime.fromisoformat(self.started)).total_seconds() / 3600
@@ -86,6 +76,11 @@ def optional_int(record: dict[str, object], key: str) -> int | None:
     return value if isinstance(value, int) else None
 
 
+def optional_float(record: dict[str, object], key: str) -> float | None:
+    value = record.get(key)
+    return float(value) if isinstance(value, int | float) else None
+
+
 def read_rows() -> list[Row]:
     if not LEDGER.exists():
         return []
@@ -94,12 +89,10 @@ def read_rows() -> list[Row]:
         if not line.strip():
             continue
         record = cast(dict[str, object], json.loads(line))
-        minutes = record.get("review_minutes")
-        check_minutes = record.get("ux_check_minutes")
-        repair_minutes = record.get("ux_repair_minutes")
         note = record.get("note")
         excluded = record.get("excluded")
         plan = record.get("plan")
+        checkpoint = record.get("checkpoint")
         rows.append(
             Row(
                 unit=str(record["unit"]),
@@ -112,11 +105,12 @@ def read_rows() -> list[Row]:
                 merge_defects=int(cast(int, record["merge_defects"])),
                 ux_findings=optional_int(record, "ux_findings"),
                 code_findings=optional_int(record, "code_findings"),
-                review_minutes=float(minutes) if isinstance(minutes, int | float) else None,
-                ux_check_minutes=float(check_minutes) if isinstance(check_minutes, int | float) else None,
-                ux_repair_minutes=float(repair_minutes) if isinstance(repair_minutes, int | float) else None,
+                review_minutes=optional_float(record, "review_minutes"),
+                ux_check_minutes=optional_float(record, "ux_check_minutes"),
+                ux_repair_minutes=optional_float(record, "ux_repair_minutes"),
                 note=note if isinstance(note, str) else None,
                 excluded=excluded if isinstance(excluded, str) else None,
+                checkpoint=checkpoint if isinstance(checkpoint, str) else None,
             )
         )
     return rows
@@ -129,6 +123,12 @@ def add(arguments: argparse.Namespace) -> None:
         parsed = datetime.fromisoformat(moment)
         if parsed.tzinfo is None:
             raise SystemExit(f"review_regime: --{label} {moment!r} needs a UTC offset")
+    checkpoint_ref = cast(str, arguments.checkpoint)
+    resolved = subprocess.run(["git", "rev-parse", "--verify", "--end-of-options", f"{checkpoint_ref}^{{commit}}"],
+                              capture_output=True, text=True, check=False)
+    if resolved.returncode:
+        raise SystemExit(f"review_regime: cannot resolve --checkpoint {checkpoint_ref!r}: {resolved.stderr.strip()}")
+    checkpoint = resolved.stdout.strip()
     check_minutes = cast(float | None, arguments.ux_check_minutes)
     excluded = cast(str | None, arguments.excluded)
     if excluded is None and check_minutes == 0:
@@ -149,18 +149,20 @@ def add(arguments: argparse.Namespace) -> None:
         ux_repair_minutes=cast(float | None, arguments.ux_repair_minutes),
         note=cast(str | None, arguments.note),
         excluded=excluded,
+        checkpoint=checkpoint,
     )
     if row.hours() < 0:
         raise SystemExit("review_regime: --merged is before --started")
-    # A unit that runs a second plan starts again at phase 1, so the plan is part of what names a row.
+    identity = (row.unit, row.plan, row.phase, checkpoint)
     for existing in read_rows():
-        if (existing.unit, existing.plan, existing.phase) == (row.unit, row.plan, row.phase):
+        if (existing.unit, existing.plan, existing.phase, existing.checkpoint) == identity:
             print(f"kept {row.unit} phase {row.phase} of {row.plan}: "
                   + f"a row exists from the merge at {existing.merged}; nothing added")
             return
     LEDGER.parent.mkdir(parents=True, exist_ok=True)
+    record = cast(dict[str, object], asdict(row))
     with LEDGER.open("a") as ledger:
-        _ = ledger.write(json.dumps(asdict(row)) + "\n")
+        _ = ledger.write(json.dumps(record) + "\n")
     print(f"added {row.unit} phase {row.phase} ({row.regime}): {row.holds} holds, {row.merge_defects} merge defects, {row.hours():.1f} h" + (f"; excluded: {row.excluded}" if row.excluded else ""))
 
 
@@ -201,40 +203,6 @@ def report(since: str | None) -> None:
     print("\n".join(lines))
 
 
-def watched_phases() -> int:
-    return sum(1 for row in read_rows() if row.regime == "after" and row.excluded is None)
-
-
-def acknowledged() -> str | None:
-    if not WATCH.exists():
-        return None
-    moment = cast(dict[str, object], json.loads(WATCH.read_text())).get("acknowledged")
-    return moment if isinstance(moment, str) else None
-
-
-def watch() -> int:
-    moment = acknowledged()
-    if moment is not None:
-        print(f"acknowledged {moment}")
-        return 0
-    merged = watched_phases()
-    if merged < WATCH_PHASES:
-        print(f"{merged} of {WATCH_PHASES} phases that change the screen merged without the extra code reviewer")
-        return 0
-    print(f"{WATCH_PHASES} of {WATCH_PHASES} phases that change the screen merged without the extra code reviewer: report ready, waiting for your acknowledgment")
-    return WAITING_FOR_ACKNOWLEDGMENT
-
-
-def ack() -> None:
-    merged = watched_phases()
-    if merged < WATCH_PHASES:
-        raise SystemExit(f"review_regime: the watch has {merged} of {WATCH_PHASES} phases; nothing to acknowledge yet")
-    moment = datetime.now().astimezone().isoformat(timespec="minutes")
-    WATCH.parent.mkdir(parents=True, exist_ok=True)
-    _ = WATCH.write_text(json.dumps({"acknowledged": moment}) + "\n")
-    print(f"acknowledged {moment}")
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -242,6 +210,7 @@ def main() -> int:
     _ = adding.add_argument("--unit", required=True)
     _ = adding.add_argument("--plan", required=True, help="the unit's plan, as its production doc names it")
     _ = adding.add_argument("--phase", required=True)
+    _ = adding.add_argument("--checkpoint", required=True, help="the checkpoint commit in the current repository")
     _ = adding.add_argument("--regime", choices=REGIMES, required=True)
     _ = adding.add_argument("--started", required=True)
     _ = adding.add_argument("--merged", required=True)
@@ -256,18 +225,12 @@ def main() -> int:
     _ = adding.add_argument("--note")
     reporting = commands.add_parser("report")
     _ = reporting.add_argument("--since", help="only phases merged on or after this ISO date; design checks began 2026-09-28")
-    _ = commands.add_parser("watch", help=f"count `after` phases toward {WATCH_PHASES}; exit {WAITING_FOR_ACKNOWLEDGMENT} while the report waits for the user")
-    _ = commands.add_parser("ack", help="record the user's acknowledgment of the finished watch")
     arguments = parser.parse_args()
     command = cast(str, arguments.command)
     if command == "add":
         add(arguments)
-    elif command == "report":
-        report(cast(str | None, arguments.since))
-    elif command == "watch":
-        return watch()
     else:
-        ack()
+        report(cast(str | None, arguments.since))
     return 0
 
 

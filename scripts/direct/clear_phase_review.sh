@@ -39,6 +39,22 @@ FILES=(
   "${SESSION_DIR}/phases/${PHASE_ID}"/ux_shots_*
 )
 
+
+# Select reviewers from staff before removing their phase files.
+# A file program keeps the working directory off the import path; a failed read stops the script.
+SCRIPT_DIR="${BASH_SOURCE[0]%/*}"
+REVIEWERS="$("${SCRIPT_DIR}/../lib/py" "${SCRIPT_DIR}/phase_reviewers.py" "${SESSION_DIR}")"
+while IFS= read -r worker; do
+  [[ -n "${worker}" ]] || continue
+  FILES+=(
+    "${SESSION_DIR}/phases/${PHASE_ID}/${worker}_status"*
+    "${SESSION_DIR}/phases/${PHASE_ID}/${worker}_pid"*
+    "${SESSION_DIR}/phases/${PHASE_ID}/${worker}_summary"*
+    "${SESSION_DIR}/phases/${PHASE_ID}/${worker}_reply"*
+    "${SESSION_DIR}/phases/${PHASE_ID}/${worker}_agent"*.log
+  )
+done <<< "${REVIEWERS}"
+
 if ((${#FILES[@]})); then
   rm -f -- "${FILES[@]}"
 fi
