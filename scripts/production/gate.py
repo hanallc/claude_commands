@@ -98,6 +98,7 @@ from scripts.lib.build_steps import (
 from scripts.lint import memory_admit
 from scripts.production import affected_modules, showrunners, staff  # noqa: E402
 from scripts.production.gate_modules import GateRefused, discover_test_modules, is_test_module, test_module_name
+from scripts.production.nightly_run import FailedTestModules
 from scripts.production.gate_routes import (
     ALL_MODULES as ALL_MODULES, AllModules as AllModules, GatePlacementIncomplete, GateResultUnknown, GateTookNoRun,
     GateJobKind as GateJobKind, GateJobResult as GateJobResult, GateRun as GateRun, GuestGateBlocked,
@@ -3491,26 +3492,29 @@ def type_check_summaries(output: str) -> list[str]:
 _NIGHTLY_TESTS_INCOMPLETE = "did not finish"
 
 
-def nightly_check_values(result: GateRun, *, tests_due: bool = True) -> dict[str, str]:
+def nightly_check_values(result: GateRun, *, tests_due: bool = True) -> tuple[str, str, FailedTestModules | None]:
     types = [job for job in result.jobs if job.kind is GateJobKind.TYPE_CHECK]
     failed_types = [job for job in types if job.returncode]
     summaries = type_check_summaries("\n".join(job.output for job in failed_types))
-    failed = [f"{job.suite}/{job.module}" for job in result.jobs
-              if job.kind is GateJobKind.TEST_MODULE and job.returncode]
+    type_summary = ("did not run" if not types else "passed" if not failed_types
+                    else "failed with " + summaries[-1] if summaries else "failed")
     unfinished = (bool(result.time_limit_report)
                   or any(job.kind is GateJobKind.RUNNER_FAILURE for job in result.jobs)
                   or not result.jobs and not result.passed)
+    if unfinished:
+        return type_summary, _NIGHTLY_TESTS_INCOMPLETE, None
+    if not tests_due:
+        return type_summary, "not part of this check", None
+    failed = tuple(f"{job.suite}/{job.module}" for job in result.jobs
+                   if job.kind is GateJobKind.TEST_MODULE and job.returncode)
+    if not failed:
+        return type_summary, "passed", None
     config = conf.read("gate")
     limit = (config.whole("nightly_result_modules")
-             if failed and not unfinished and config.text("nightly_result_push") != "off" else len(failed))
-    return {
-        "types": ("did not run" if not types else "passed" if not failed_types
-                  else "failed with " + summaries[-1] if summaries else "failed"),
-        "tests": (_NIGHTLY_TESTS_INCOMPLETE if unfinished else "not part of this check" if not tests_due
-                  else "failed in " + ", ".join(failed[:limit])
-                  + (f" and {len(failed) - limit} more" if len(failed) > limit else "")
-                  if failed else "passed"),
-    }
+             if config.text("nightly_result_push") != "off" else len(failed))
+    names = failed[:limit]
+    modules = FailedTestModules(names, len(failed) - len(names))
+    return type_summary, modules.summary(), modules
 
 
 @dataclass(frozen=True)
@@ -3567,6 +3571,7 @@ class NightlyRedResult:
     assignment: NightlyFixUnassigned | NightlyFixAssigned = NightlyFixUnassigned()
     delivery: NightlyPushPending | NightlyPushAccepted = NightlyPushPending()
     alerted: NightlyAlertUnsent | NightlyAlertSent = NightlyAlertUnsent()
+    failed_modules: FailedTestModules | None = None
 
 
 @contextmanager
@@ -3648,13 +3653,20 @@ def read_nightly_red(path: Path) -> NightlyRedResult:
     # A legacy type-only runner failure records the runner name before its output.
     if tests == "not part of this check" and failures[:1] == ("runner/suite-run",):
         tests = _NIGHTLY_TESTS_INCOMPLETE
+    modules = None
+    if (saved_modules := saved.get("failed_modules")) is not None:
+        fields = record.table(saved_modules)
+        omitted = fields.get("omitted")
+        if type(omitted) is not int or omitted < 0:
+            raise GateRefused(f"{path}: invalid omitted module count")
+        modules = FailedTestModules(record.lines(fields, "names"), omitted)
     return NightlyRedResult(identity, record.text(saved, "branch"), record.text(saved, "tree"),
         record.at(saved, "finished"), failures, record.text(saved, "types"), tests,
         NightlyNoticeReceived(record.at(received, "at")) if received else NightlyNoticeUnreceived(),
         record.assignment(saved),
         NightlyPushAccepted(record.at(delivery, "at")) if delivery else NightlyPushPending(),
         # A result saved before the owner alert existed has no alert table.
-        record.alert(saved.get("alerted", {})))
+        record.alert(saved.get("alerted", {})), modules)
 
 
 def send_nightly_red(directory: Path, result: NightlyRedResult, *, assignment_minutes: int | None = None) -> bool:
@@ -3668,7 +3680,8 @@ def send_nightly_red(directory: Path, result: NightlyRedResult, *, assignment_mi
     elif assignment_minutes is not None and isinstance(result.assignment, NightlyFixUnassigned):
         minutes = assignment_minutes
         sent = nightly_run.send_push(result.branch, "nightly.unassigned",
-            lambda: nightly_run.unassigned_values(result.types, result.tests, minutes), result_id=result.id)
+            lambda: nightly_run.unassigned_values(result.types, result.tests, minutes, result.failed_modules),
+            result_id=result.id)
     else:
         return False
     if not sent:
@@ -4293,10 +4306,10 @@ def report_nightly_red(args: GateArguments, repo: Path, commit: str, tree: str, 
     type_failures, failed = nightly_failures(run)
     at = datetime.now(UTC).isoformat()
     identity = hashlib.sha256(f"{args.merge_branch}\n{tree}\n{at}".encode()).hexdigest()[:24]
-    values = nightly_check_values(run, tests_due=not types_only)
+    types, tests, modules = nightly_check_values(run, tests_due=not types_only)
     failures = tuple(line for job in run.jobs if job.returncode
                      for line in (f"{job.suite}/{job.module}", *job.output.splitlines()))
-    result = NightlyRedResult(identity, args.merge_branch, tree, at, failures, values["types"], values["tests"])
+    result = NightlyRedResult(identity, args.merge_branch, tree, at, failures, types, tests, failed_modules=modules)
     with nightly_red_lock(wait=True) as directory:
         save_nightly_red(directory, result)
         notices = _notify_nightly_type_authors(repo, commit, identity, type_failures,

@@ -888,6 +888,23 @@ class NightlyPushTests(unittest.TestCase):
             self.assertLess(len(modules), 32)
             self.assertEqual(omitted, f"{len(names) - len(modules)} more")
 
+    def test_phone_push_keeps_commas_inside_module_names(self) -> None:
+        _ = write_config_fixture(self.root / "config/gate.conf", "nightly_result_modules=32\n")
+        names = ["test_render, snapshots.py"]
+        names.extend(f"test_{index:02}, {'a' * 225}.py" for index in range(1, 33))
+        jobs = tuple(gate.GateJobResult("production", name, 1, 0, "") for name in names)
+        finished = datetime(2026, 11, 11, 8, 0, tzinfo=UTC)
+        with (self.execution(gate.GateRun(jobs, 0, 0)) as sent,
+              mock.patch.object(gate, "datetime", NightlyClock), redirect_stdout(io.StringIO())):
+            _ = self.red_nightly(finished)
+            NightlyClock.current = finished + timedelta(minutes=30)
+            self.assertEqual(gate.main(["nightly-check"]), 0)
+            sent.assert_called_once()
+            command = cast(list[str], sent.call_args.args[0])
+            shown = ", ".join(f"production/{name}" for name in names[:4])
+            _ = self.assert_result_push(command, "nightly.unassigned", "Nightly check failed: no fix assigned",
+                f"No unit took the fix in 30 minutes.\nType check: did not run.\nTests: failed in {shown} and 29 more.")
+
     def test_a_failed_incomplete_push_preserves_the_red_exit_and_marker(self) -> None:
         for error in (subprocess.CompletedProcess([], 3, "", "unavailable\nmore detail"),
                       OSError("cannot start sender")):

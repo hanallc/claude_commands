@@ -4,9 +4,9 @@ This module imports neither copies.py nor gate.py, so each one can use it.
 """
 
 import os
-import re
 import subprocess
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 
@@ -57,11 +57,31 @@ def not_run_reason(error: BaseException) -> str:
     return " ".join(str(error).split()).rstrip(".") or type(error).__name__
 
 
-def unassigned_values(types: str, tests: str, minutes: int) -> dict[str, str]:
+@dataclass(frozen=True)
+class FailedTestModules:
+    names: tuple[str, ...]
+    omitted: int
+
+    def summary(self, room: int | None = None) -> str:
+        prefix, separator = "failed in ", ", "
+        count = len(self.names)
+        total = count + self.omitted
+        length = len(prefix) + sum(map(len, self.names)) + (count - 1) * len(separator)
+        while count:
+            omitted = total - count
+            suffix = f" and {omitted} more" if omitted else ""
+            if room is None or length + len(suffix) <= room:
+                return prefix + separator.join(self.names[:count]) + suffix
+            count -= 1
+            length -= len(separator) + len(self.names[count])
+        return f"{total} failed modules" if total != 1 else "1 failed module"
+
+
+def unassigned_values(types: str, tests: str, minutes: int,
+                      failed_modules: FailedTestModules | None) -> dict[str, str]:
     """Fit complete module names and the omitted count in the phone push."""
     values = {"types": types, "tests": tests, "minutes": str(minutes)}
-    failed = re.fullmatch(r"failed in (.*?)(?: and ([0-9]+) more)?", tests)
-    if failed is None:
+    if failed_modules is None and not tests.startswith("failed in "):
         return values
 
     from scripts.notify import push_texts
@@ -69,19 +89,11 @@ def unassigned_values(types: str, tests: str, minutes: int) -> dict[str, str]:
 
     empty = push_texts.render("nightly.unassigned", **(values | {"tests": ""}))
     room = phone_message_limit(empty.sender, empty.id) - len(empty.phone_message)
-    if len(tests) <= room:
-        return values
-
-    modules = failed[1].split(", ")
-    total = len(modules) + int(failed[2] or "0")
-    values["tests"] = f"{total} failed modules" if total > 1 else "1 failed module"
-    summary = "failed in "
-    for count, module in enumerate(modules, start=1):
-        summary += module if count == 1 else ", " + module
-        candidate = f"{summary} and {total - count} more"
-        if len(candidate) > room:
-            break
-        values["tests"] = candidate
+    if failed_modules is not None:
+        values["tests"] = failed_modules.summary(room)
+    elif len(tests) > room:
+        # A legacy record stores the names as one string.
+        values["tests"] = "failed"
     return values
 
 
