@@ -149,7 +149,7 @@ def add(name: str, *, job: str = "") -> int:
             require_free_name(name, record, own=own, pane=_text(reservation, "pane") if reservation else "")
         else:
             require_free_name(name, record)
-            _ = models_registry.producer_launch_settings()
+            _ = models_registry.producer_launch_settings(name=name)
             template = TEMPLATE.read_text(encoding="utf-8")
             values = {"name": name, "job": job}
             readme = re.sub(r"\{(name|job)\}", lambda match: values[match[1]], template)

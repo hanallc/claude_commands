@@ -231,7 +231,7 @@ class AgentsUsageTests(unittest.TestCase):
         self.assertIn("clone NAME NEW_NAME", output)
         self.assertIn("transfer NAME\n", output)
         self.assertIn("add-producer NAME [--job TEXT]", output)
-        self.assertIn("set-model ROLE MODEL [EFFORT]", output)
+        self.assertIn("set-model ROLE [MODEL [EFFORT]]", output)
         self.assertIn("retire NAME [--to PRODUCER]", output)
         self.assertIn("reboot [--dry-run]", output)
         self.assertIn("stop SESSION", output)
@@ -285,11 +285,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     def test_subcommand_help_shows_its_usage_and_guidance(self) -> None:
         cases = (
             ("move", "usage: agents move [-h] [--dry-run] [--why WHY] SESSION_OR_GROUP ACCOUNT",
-             "Move Claude sessions to <claudeN>.", ("default",)),
-            ("set-model", "usage: agents set-model [-h] ROLE MODEL [EFFORT]",
-             "Example: agents set-model producers fable high", ("--member", "--remove-override")),
+             "Move Claude sessions to <claudeN>.", ("default",), ()),
+            ("set-model", "usage: agents set-model [-h] ROLE [MODEL [EFFORT]] [--member MEMBER] [OPTIONS]",
+             "Example: agents set-model producers fable high", (), ("--member", "--remove-override")),
         )
-        for command, usage, guidance, forbidden_text in cases:
+        for command, usage, guidance, forbidden_text, required_text in cases:
             # The script start is tested in test_help_option_prints_the_same_public_usage; this help runs in this process.
             with self.subTest(command=command), mock.patch.dict(os.environ, {"COLUMNS": "100"}):
                 status, output, errors = self.invoke([command, "--help"])
@@ -299,12 +299,15 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.assertEqual(lines[:2], [usage, guidance])
                 for forbidden in forbidden_text:
                     self.assertNotIn(forbidden, output)
+                for required in required_text:
+                    self.assertIn(required, output)
 
     def test_set_model_reports_usage_for_invalid_options(self) -> None:
         for arguments, diagnostic in (
-            (["units", "sol", "--member=i1716-00e4a339-3-unit"],
-             "unrecognized arguments: --member=i1716-00e4a339-3-unit"),
-            (["units", "sol", "--remove-override"], "unrecognized arguments: --remove-override"),
+            (["units"], "the following arguments are required: MODEL"),
+            (["units", "sol", "--member"], "argument --member: expected one argument"),
+            (["units", "sol", "--member", "i1716-00e4a339-5-unit", "--remove-override"],
+             "--remove-override needs --member and accepts no model, effort or account"),
             (["producers", "fable", "high", "--account", "claude2"], "--account requires --dry-run"),
         ):
             with self.subTest(arguments=arguments):
@@ -609,6 +612,23 @@ def git(where: Path, *arguments: str) -> str:
 def session(session_id: str, name: str, pid: int) -> SessionRecord:
     return SessionRecord(pid=pid, sessionId=session_id, name=name, messagingSocketPath="/nonexistent.sock",
                          updatedAt=0, tmux="", formerNames=[])
+
+class NamedModelCommandTests(StaffTestCase):
+    def test_a_live_role_or_profile_refuses_a_named_model_edit(self) -> None:
+        name = "fixture-i1716-model-5-producer"
+        row = fixture_member("producer", name=name, runtime_id=fixture_runtime_id(name))
+        registry = write_registry(self.root / "models.conf", {"producer_defaults": {"model": "claude:opus:high"}})
+        before = registry.read_bytes()
+        with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}):
+            for role, selector, flags in (("producers", name, []), ("producers", str(row.id), ["--dry-run"]),
+                                          ("astra-designer", "fixture-i1716-design-5", []),
+                                          ("astra-reviewer", "fixture-i1716-review-5", ["--dry-run"])):
+                with self.subTest(role=role, selector=selector), redirect_stderr(io.StringIO()) as errors:
+                    status = shutdown.main(["set-model", role, "opus", "high", "--member", selector, *flags])
+                    self.assertEqual(status, 2)
+                    self.assertIn("--member requires a test role", errors.getvalue())
+                    self.assertEqual(registry.read_bytes(), before)
+
 
 @final
 class MoveTests(unittest.TestCase):
