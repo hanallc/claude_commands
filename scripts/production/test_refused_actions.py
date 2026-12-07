@@ -319,6 +319,36 @@ class RefusedActionTests(RefusedActionFixture):
         filed, = the_list.records(route.destination.keeper, include_closed=True)
         self.assertEqual(filed.number, route.destination.number)
 
+    def test_file_reports_a_pending_exchange_read_failure(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        read_text = Path.read_text
+        exchange_folder = record_store.state_root() / ".list-exchanges"
+
+        def deny_pending_read(path: Path, encoding: str | None = None, errors: str | None = None,
+                              newline: str | None = None) -> str:
+            if path.parent == exchange_folder and path.suffix == ".pending":
+                raise PermissionError("Cannot read the pending exchange.")
+            return read_text(path, encoding=encoding, errors=errors, newline=newline)
+
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              patch.object(Path, "read_text", deny_pending_read),
+              redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(refused_actions.main(self.file_words("move")), 1)
+
+        self.assertIn("Cannot read the pending exchange.", errors.getvalue())
+        self.assertEqual(output.getvalue(), "")
+        saved, = self.questions()
+        self.assertEqual(saved.item.get("studio_filing_error"), "The List file could not be read.")
+        self.assertIsNone(update_registration.refusal_studio_item(saved))
+        self.assertFalse(the_list.exchange_filing_started(review_items.question_record_key(saved)))
+
+        self.file("move")
+
+        repaired, = self.questions()
+        self.assertEqual(repaired.path, saved.path)
+        self.assertNotIn("studio_filing_error", repaired.item)
+        self.assertIsNotNone(update_registration.refusal_studio_item(repaired))
+
     def test_file_and_scan_repair_a_missing_receipt_on_the_same_studio_item(self) -> None:
         def refuse_receipt(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
             if path.suffix == ".saved":
@@ -401,20 +431,43 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(archived.readlink(), missing)
         file.assert_not_called()
 
-    def test_retry_refuses_an_unreadable_question_with_an_old_name(self) -> None:
-        self.call("move", "mv old archive", NOW - MINUTE)
-        self.file("move")
+    def test_file_skips_an_unreadable_refusal_with_a_legacy_name(self) -> None:
+        self.call("old", "mv old archive", NOW - MINUTE)
+        self.file("old")
         question, = self.questions()
         old = question.path.with_name(f"question-{UNIT.id}-refusal-aabbccddeeff4455aa11223344556677.md")
         missing = old.with_name("missing.md")
         question.path.unlink()
         old.symlink_to(missing)
-        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
-              redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(refused_actions.main(self.file_words("move")), 1)
-        self.assertIn("An older question could not be read. It may already cover this refusal.", errors.getvalue())
-        self.assertEqual(output.getvalue(), "")
-        self.assertEqual(list(question.path.parent.glob("*.md")), [old])
+        self.call("new", "mv new archive", NOW - 30)
+
+        with redirect_stderr(io.StringIO()) as errors:
+            self.file("new")
+
+        self.assertIn(f"cannot read a refusal question at {old}", errors.getvalue())
+        self.assertEqual(old.readlink(), missing)
+        path, = [path for path in old.parent.glob("*.md") if path != old]
+        new = update_registration.read_question_record(path, question.owner)
+        self.assertEqual(new.item.get("permission_refusals"), [self.identity("new")])
+        self.assertIsNotNone(update_registration.refusal_studio_item(new))
+
+    def test_review_can_open_a_refusal_when_its_folder_registry_is_damaged(self) -> None:
+        self.call("move", "mv old archive", NOW - MINUTE)
+        self.file("move")
+        saved, = self.questions()
+        registry = record_store.state_root() / "review-folders" / saved.owner / "question.json"
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        key = review_items.question_record_key(saved)
+        for contents in ("{", "[null]"):
+            with self.subTest(contents=contents):
+                _ = registry.write_text(contents, encoding="utf-8")
+
+                item = review_items.read_reply_target(self.root, key, self.members)
+
+                self.assertEqual(item.key, key)
+                self.assertIsInstance(item.source, review_items.QuestionSource)
+                assert isinstance(item.source, review_items.QuestionSource)
+                self.assertEqual(item.source.record, saved)
 
     def test_studio_withdrawal_records_history_for_an_unnumbered_question(self) -> None:
         self.call("move", "mv old archive", NOW - MINUTE)

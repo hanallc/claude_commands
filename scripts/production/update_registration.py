@@ -1608,7 +1608,6 @@ def _refusal_filename(asker: staff.StaffId, identity: str) -> str:
 
 def _saved_refusal_question(asker: staff.StaffId, identity: str) -> QuestionRecord | None:
     filename = _refusal_filename(asker, identity)
-    unknown = False
     for owner, paths in _refusal_paths_by_owner(asker):
         for path in paths:
             try:
@@ -1617,16 +1616,11 @@ def _saved_refusal_question(asker: staff.StaffId, identity: str) -> QuestionReco
                 print(f"refused-actions: cannot read a refusal question at {path}: {error}", file=sys.stderr)
                 if path.name == filename:
                     raise OSError("The saved question for this refusal could not be read.") from None
-                # Old names do not identify all the refusals in the file.
-                if not re.fullmatch(r"question-.+-refusal-[a-f0-9]{12}8[a-f0-9]{19}\.md", path.name):
-                    unknown = True
                 continue
             if _covers_refusal(record, asker, identity):
                 return record
             if path.name == filename:
                 raise OSError("The saved question has a different refusal ID.")
-    if unknown:
-        raise OSError("An older question could not be read. It may already cover this refusal.")
     return None
 
 
@@ -1675,13 +1669,17 @@ def studio_filing_reason(error: Exception, *, reading: bool = False) -> StudioFi
 
 def file_open_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
     """Finish filing an open refusal in Studio."""
+    from scripts.production import the_list
+
     if record.status != "open" or "permission_refusals" not in record.item:
         return
     reading = True
     try:
         saved = refusal_studio_item(record)
-        reading = False
         if saved is None:
+            # Check the pending exchange before filing can change the List.
+            _ = the_list.pending_exchanges(staff_question_source_key(record))
+            reading = False
             _file_list_exchange(record, members, required=True)
     except (OSError, ValueError, RegistrationFailure) as error:
         _save_refusal_studio_error(record, studio_filing_reason(error, reading=reading))
@@ -3012,11 +3010,17 @@ class MissingStaffQuestion(Enum):
     ABSENT = "no staff question with this source key"
 
 
-def read_filed_staff_question(owner: staff.StaffId, filename: str, members: staff.StaffSnapshot
+def read_filed_staff_question(owner: staff.StaffId, filename: str, members: staff.StaffSnapshot, *,
+                              use_default_on_folder_error: bool = False
                               ) -> QuestionRecord | MissingStaffQuestion:
     """Find the source question by its filing key."""
     document = record_store.local_document(members.by_id(owner))
-    folders = record_store.known_folders(record_store.RecordKind.QUESTION, owner, document=document, strict=True)
+    try:
+        folders = record_store.known_folders(record_store.RecordKind.QUESTION, owner, document=document, strict=True)
+    except (OSError, ValueError, TypeError):
+        if not use_default_on_folder_error:
+            raise
+        folders = (record_store.default_question_folder(owner),)
     candidates = dict.fromkeys(_matching_question_paths(folders, lambda name: name == filename))
     paths = [path for path in candidates if stat.S_ISREG(path.stat().st_mode)]
     records = selected_question_records(paths, (), None, owner=owner, strict=True)
