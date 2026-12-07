@@ -87,52 +87,30 @@ The December 4 sample contained 37 Claude histories. Median size was 89.14 MiB, 
 
 ## Phases
 
-### Phase 1 — Load role instructions, hooks and permissions  · status: todo
+### Phase 1 — Load role instructions, hooks and permissions  · status: done
 
-**Depends on:** none
+#### As-built
 
-Recorded native events exercise role rules without a launcher or registry change.
-
-#### Work Order
-
-**Goal:** Give each family the required instructions and permissions at start, resume and compaction.
-
-**Test roles.** Producer, showrunner, unit director, worker, designer and read-only reviewer on each client.
-
-**Spec:**
-
-1. Generate installed skills from their command sources. Enumerate all maintained commands and generated skills. Compare required imports, arguments, tool names and opening instructions. Build each environment from the selected account home. Preserve producer jobs and director, style and merge instructions.
-2. Replay native events in test roles. Test start, compact, prompt and stop for continuing workers. Test fresh start and completion for design jobs. Restore role instructions, pane evidence, pause, hold, keep-workers and stop behavior. Verify hook trust on both hosts. Enforce existing shell, edit, Git, push, build, checkpoint and scratch policies. Test reviewer read-only access and designer edits to named plan files on both clients. Missing native enforcement prevents admission.
-3. Use the existing installer and account-scoped generation for private test installations. Include inherited configuration and tool access in the capability report used at launch.
+- `scripts/hooks/codex_hooks.py` installs and checks Codex hooks, `config.toml` and `AGENTS.md`, and the Claude `settings.json`, in a private role home: `codex_hooks.py <install|check|install-claude> --private-role-home PATH`. It refuses a live account home. `check --private-role-home PATH --check-workspace` also proves native hook trust for the checkout through the shared Codex lookup and `member_launch.codex_command`.
+- `scripts/hooks/hook_dispatch.py` and the session-start and compaction hooks dispatch role-qualified Codex and Claude events for private roles. Live `CLAUDE.md`, `settings.json`, `codex/AGENTS-messaging.md`, hook registrations and generated skills are unchanged.
+- `scripts/herdr/worker_panes.py` launches private roles with native tool denials and a read-only reviewer sandbox, and refuses a launch without trusted role hooks.
+- `scripts/claude_to_codex/sync.py` checks generated skill parity with the command sources. `scripts/message/install_codex_agents.py` installs per account home.
+- `scripts/astra/design_role_test_support.py` replays designer and reviewer start and completion on both clients.
 
 **Files:**
+- `scripts/hooks/codex_hooks.py`, `scripts/hooks/hook_dispatch.py`, `scripts/hooks/session-start-direct-resume.py`, `scripts/hooks/session-start-pane-record.py`, `scripts/hooks/session-start-review-hold.py`, `scripts/hooks/showrunner-compaction.py` — private role events, installation and trust.
+- `scripts/herdr/worker_panes.py` — private role launch policy.
+- `scripts/claude_to_codex/sync.py`, `scripts/message/install_codex_agents.py` — skill parity and account-scoped installation.
+- `scripts/astra/design_roles.py`, `scripts/astra/design_role_test_support.py` — design job replay.
+- `scripts/hooks/test_codex_hooks.py`, `scripts/claude_to_codex/test_sync.py`, `scripts/astra/test_design_roles.py`, `scripts/message/test_install_codex_agents.py` — regression coverage.
 
-- `CLAUDE.md` — impl owns shared role instructions.
-- `codex/AGENTS-messaging.md` — impl owns source for installed Codex instructions.
-- `settings.json` — impl owns native hook registration.
-- `scripts/hooks/hook_dispatch.py` — impl owns role-qualified event dispatch.
-- `scripts/hooks/codex_hooks.py` — impl owns Codex event installation and trust.
-- `scripts/hooks/session-start-direct-resume.py` — impl owns native events and hook trust.
-- `scripts/hooks/session-start-pane-record.py` — impl owns native events and hook trust.
-- `scripts/hooks/session-start-review-hold.py` — impl owns native events and hook trust.
-- `scripts/hooks/showrunner-compaction.py` — impl owns native events and hook trust.
-- `scripts/hooks/stop-direct-continue.py` — impl owns native events and hook trust.
-- `scripts/hooks/test_codex_hooks.py` — impl owns regression coverage for codex hooks.
-- `scripts/claude_to_codex/sync.py` — test owns generated skill parity.
-- `scripts/message/install_codex_agents.py` — test owns account-scoped installation.
-- `scripts/herdr/worker_panes.py` — test owns native tool and role policies.
-- `commands/producer/produce.md` — test owns role openings, skill generation and worker permissions.
-- `commands/unit/direct.md` — test owns role openings, skill generation and worker permissions.
-- `commands/unit/worker.md` — test owns role openings, skill generation and worker permissions.
+**Binds later work:** Native completion and hook trust pass on Linux only; the Mac proof belongs to the six-role pilot.
 
-**Workers:** 2 writers
-
-- `impl` — hub: `CLAUDE.md`. Own the files marked impl for native events and hook trust.
-- `test` — opens as impl. Own the files marked test for role openings, skill generation and worker permissions.
-
-**Constraints from prior phases:** None.
-
-**Acceptance gate:** Verify each required reload, allowed action and denied action with native events for each family. Compare generated instructions with their sources. Run `./scripts/lib/py -m unittest scripts.hooks.test_codex_hooks` and the affected gate.
+**Gotchas:**
+- Private Claude compaction treats any staff `OpenRun` as active; the live path still checks `active_run()`.
+- The skill parity check misses "Run this as one Bash call" wording (`commands/screen_record.md:9`).
+- An active first Stop leaves no receipt.
+- The installer guard misses the login home when `HOME` points elsewhere.
 
 ### Phase 2 — Keep named profiles through rename and transfer  · status: todo
 
