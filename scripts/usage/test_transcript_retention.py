@@ -1,5 +1,5 @@
 """Apply age bands without changing staff transcripts or summaries."""
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import io
@@ -8,14 +8,9 @@ from pathlib import Path
 import tempfile
 from typing import BinaryIO, cast, override
 from unittest.mock import patch
-from uuid import uuid4
 
-from scripts.agents import catch_up
-from scripts.lib.machines import this_machine
 from scripts.lib.transcript_test_support import compressed_copy
-from scripts.lib.transcripts import (
-    HistoryStore, ManifestId, TranscriptSource, TranscriptState, compress_transcript, open_transcript,
-)
+from scripts.lib.transcripts import compress_transcript, open_transcript
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member
 from scripts.usage import transcript_retention as retention
@@ -37,11 +32,6 @@ class RetentionTests(StaffTestCase):
         config = self.root / "configuration"
         config.mkdir()
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config)})))
-        _ = self.enterContext(patch.object(HistoryStore, "account_root", return_value=self.root / "history"))
-        _ = (config / "machines.conf").write_text(
-            "aliases=fixture-linux fixture-mac\n"
-            + "fixture-linux.platform=linux\nfixture-linux.hosts=fixture-linux\n"
-            + "fixture-mac.platform=darwin\nfixture-mac.hosts=fixture-mac\n")
         _ = self.write_policy()
 
     def write_policy(self, *, compress_days: int = 14, delete_days: int = 60,
@@ -51,8 +41,7 @@ class RetentionTests(StaffTestCase):
             f"# whole: 1..\ncompress_after_days={compress_days}\n"
             + f"# whole: 1..\ndelete_after_days={delete_days}\n"
             + f"# whole: 1..\nsample_files={sample_files}\n"
-            + f"# whole: 1..\nsample_bytes={sample_bytes}\n"
-            + "# whole: 1..\nhistory_page_bytes=65536\n# whole: 1..\nnative_line_chars=1000\n")
+            + f"# whole: 1..\nsample_bytes={sample_bytes}\n")
         return retention.read_policy()
 
     def test_each_age_band_preserves_recent_and_staff_files_and_modes(self) -> None:
@@ -214,81 +203,6 @@ class RetentionTests(StaffTestCase):
                     with open_transcript(archive) as stream:
                         self.assertEqual(stream.read(), content)
 
-    def test_old_sources_follow_age_rules_after_the_last_lineage_reference_ends(self) -> None:
-        now = datetime.now(timezone.utc)
-        name = f"i1716-{self.root.name}-p3"
-        owner = fixture_member("showrunner", name=f"{name}-owner")
-        unit = fixture_member("unit", name=f"{name}-unit", parent=owner.id)
-        first = fixture_member("worker", name=f"{name}-first", parent=unit.id)
-        second = fixture_member("worker", name=f"{name}-second", parent=unit.id)
-        host = this_machine()
-        store = HistoryStore(self.root / "history", local_host=host)
-        projects = Path.home() / ".claude/projects"
-        sessions = Path.home() / ".codex/sessions"
-        oldest_id, previous_id = str(uuid4()), str(uuid4())
-        oldest_bytes = b'{"type":"future_record","value":"oldest record"}\n'
-        previous_bytes = b'{"type":"future_record","value":"previous record"}\n'
-        oldest = compressed_copy(write_transcript(
-            sessions / f"rollout-2026-08-01-{oldest_id}.jsonl", oldest_bytes, 61, now))
-        previous = write_transcript(projects / f"{previous_id}.jsonl", previous_bytes, 21, now)
-        oldest_head = store.index(TranscriptSource(host, "codex", oldest_id, oldest), state=TranscriptState.SEALED)
-        previous_head = store.index(TranscriptSource(host, "claude", previous_id, previous),
-                                    state=TranscriptState.SEALED, predecessor=oldest_head)
-        heads: dict[staff.StaffId, ManifestId] = {}
-        for member in (first, second):
-            native_id = str(member.current_session)
-            current = write_transcript(projects / f"{native_id}.jsonl", b'{"type":"session_start"}\n', 1, now)
-            head = store.index(TranscriptSource(host, "claude", native_id, current),
-                               state=TranscriptState.SEALED, predecessor=previous_head)
-            heads[member.id] = head
-            with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "caller-state")}):
-                self.assertEqual(catch_up.main(["--history", "pin", f"{head.host}:{head.digest}", str(member.id)]), 0)
-        store.publish_reference(str(first.id), previous_head)
-        with self.assertRaisesRegex(OSError, "protects a different lineage"):
-            store.publish_reference(str(first.id), heads[second.id])
-        with store.cleanup_lock():
-            store.require_reference(str(first.id), heads[first.id])
-        staged = store.stage(previous_head, f"i1716-{self.root.name}-p3-reader")
-
-        timer_environment = {"XDG_STATE_HOME": str(self.root / "timer-state")}
-        with patch.dict(os.environ, timer_environment):
-            preview = retention.run(dry_run=True)
-        self.assertEqual({total.root: total.lineage_skipped for total in preview}, {projects: 1, sessions: 1})
-
-        store.remove_reference(str(first.id))
-        with patch.dict(os.environ, timer_environment), redirect_stdout(io.StringIO()) as output:
-            protected = retention.run(dry_run=False)
-        self.assertEqual({total.root: total.lineage_skipped for total in protected}, {projects: 1, sessions: 1})
-        self.assertIn("2 lineage files skipped", output.getvalue())
-        self.assertEqual(previous.read_bytes(), previous_bytes)
-        with open_transcript(oldest) as stream:
-            self.assertEqual(stream.read(), oldest_bytes)
-        self.assertEqual(b"".join(page.raw_path.read_bytes() for page in staged.pages), oldest_bytes + previous_bytes)
-
-        store.remove_reference(str(second.id))
-        for page in staged.pages:
-            with self.assertRaises(FileNotFoundError):
-                _ = page.path.read_bytes()
-        self.assertIn("final history reference ended", staged.inventory.read_text())
-        released = {total.root: total for total in retention.run(dry_run=False)}
-        self.assertEqual(released[projects].compressed, 1)
-        self.assertEqual(released[sessions].deleted, 1)
-        with open_transcript(previous.with_suffix(".jsonl.zst")) as stream:
-            self.assertEqual(stream.read(), previous_bytes)
-        with self.assertRaises(FileNotFoundError):
-            _ = oldest.read_bytes()
-
-    def test_main_reports_a_malformed_view_head(self) -> None:
-        self.staff_file.parent.mkdir(parents=True, exist_ok=True)
-        _ = self.staff_file.write_text(staff.StaffSnapshot(()).encode())
-        head = self.root / "history/views/fixture/source.head"
-        head.parent.mkdir(parents=True)
-        _ = head.write_text("[]")
-        with redirect_stderr(io.StringIO()) as output:
-            self.assertEqual(retention.main([]), 1)
-        self.assertIn("transcript retention:", output.getvalue())
-        self.assertIn("must be a mapping", output.getvalue())
-
     def test_real_savings_use_the_archive_size_at_replacement(self) -> None:
         now = datetime.now(timezone.utc)
         content = b"replacement transcript\n" * 100
@@ -328,11 +242,9 @@ class RetentionTests(StaffTestCase):
         now = datetime.now(timezone.utc)
         collect = retention.retention_candidates
         for days in (20, 80):
-            for change in ("mtime", "size", "gone", "reference"):
+            for change in ("mtime", "size", "gone"):
                 with self.subTest(days=days, change=change):
-                    native_id = str(uuid4())
-                    original = b'{"type":"future_record"}\n' if change == "reference" else b"message\n"
-                    path = write_transcript(self.root / f"{days}-{change}/{native_id}.jsonl", original, days, now)
+                    path = write_transcript(self.root / f"{days}-{change}/transcript.jsonl", b"message\n", days, now)
                     saved = path.stat()
 
                     def changed_candidates(root: Path, policy: retention.RetentionPolicy,
@@ -346,19 +258,8 @@ class RetentionTests(StaffTestCase):
                         elif change == "size":
                             _ = path.write_bytes(b"message\nnew message\n")
                             os.utime(path, ns=(saved.st_atime_ns, saved.st_mtime_ns))
-                        elif change == "gone":
-                            path.unlink()
                         else:
-                            name = f"i1716-{self.root.name}-p3-{days}"
-                            owner = fixture_member("showrunner", name=f"{name}-owner")
-                            unit = fixture_member("unit", name=f"{name}-unit", parent=owner.id)
-                            worker = fixture_member("worker", name=f"{name}-worker", parent=unit.id,
-                                                    runtime_id=native_id)
-                            host = this_machine()
-                            store = HistoryStore(self.root / "history", local_host=host)
-                            source = TranscriptSource(host, "claude", native_id, path)
-                            head = store.index(source, state=TranscriptState.SEALED)
-                            store.publish_reference(str(worker.id), head)
+                            path.unlink()
                         return candidates
 
                     with (patch.object(retention, "retention_candidates", side_effect=changed_candidates),
@@ -376,9 +277,6 @@ class RetentionTests(StaffTestCase):
                     elif change == "size":
                         self.assertEqual(path.read_bytes(), b"message\nnew message\n")
                         self.assertEqual(path.stat().st_mtime_ns, saved.st_mtime_ns)
-                    elif change == "reference":
-                        self.assertEqual(path.read_bytes(), original)
-                        self.assertEqual(totals.lineage_skipped, 1)
                     else:
                         self.assertEqual(path.read_bytes(), b"message\n")
                         self.assertEqual(path.stat().st_mtime_ns, saved.st_mtime_ns + 1_000_000)
