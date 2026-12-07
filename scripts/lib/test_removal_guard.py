@@ -160,6 +160,7 @@ class RemovalGuardTests(unittest.TestCase):
         _ = self.checkout_with_origin(self.home / "rust/nixos", "nixos")
         _ = write_config_fixture(self.config, f"main_checkout.nixos={keyed}\n")
         self.assertEqual(build_folders.verified_main_checkouts(), {"cargo-liner": rust, "nixos": keyed})
+        self.staff_unit("unit", rust)
         guard = removal_guard.read(mount_reader=lambda: (Path("/"), self.root), build_top=self.root)
         output = self.root / "cargo-liner/unit/short"
         output.mkdir(parents=True)
