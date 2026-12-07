@@ -561,7 +561,7 @@ def _cli_filing_words(title: str, question: str, reason: str) -> CliFilingWords:
 
 
 @contextmanager
-def cli_filing(owner: staff.StaffId, title: str, question: str, reason: str
+def cli_filing(owner: staff.StaffId, title: str, question: str, reason: str, *, check_title: Callable[[str], None]
                ) -> Generator[tuple[Path, Investigation]]:
     """Resume an unfinished CLI filing with the same words."""
     reason = review_events.require_waiting_why(reason)
@@ -593,6 +593,7 @@ def cli_filing(owner: staff.StaffId, title: str, question: str, reason: str
             if _cli_filing_words(report.title, report.question, report.waiting_why) == requested:
                 break
         else:
+            check_title(requested.title)
             with file_for_list(InvestigationPurpose.LIST_INVESTIGATION):
                 report = file(owner, title, question, waiting_why=reason)
             path = _record_path(store, report.id)

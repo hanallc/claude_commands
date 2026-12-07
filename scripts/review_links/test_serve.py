@@ -4279,6 +4279,42 @@ addEventListener('DOMContentLoaded', async () => {
         assert isinstance(record.submission, new_item_dialog.ReviewSubmission)
         self.assertEqual(record.submission.notice, new_item_dialog.DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW)
 
+    def test_long_legacy_list_title_still_recovers_the_filing(self) -> None:
+        case = self.review_fixture()
+        owner = fixture_member("producer", name="item-producer")
+        keeper = self.map_list_recipient(owner.id)
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
+        _ = write_config_fixture(conf.path("the_list"), "max_chars.title=201\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        title = "Find the cause ".ljust(201, "x")
+        request = replace(case.submission_request(new_item_dialog.SubmissionKind.INVESTIGATION, owner.id),
+                          page="list", request_id="r2-" + uuid4().hex, words=title)
+        migrated = replace(request, request_id="r6-" + request.request_id[3:])
+
+        with (patch.object(self.server, "review_cache", cache),
+              patch.object(self.server, "delivery_status", case.status),
+              capture_sender("send_message") as send):
+            first = self.new_item_http(self.new_item_body(request), finished=True)
+            self.assertEqual(first.status, 200, first.body)
+            saved = cast(dict[str, object], json.loads(first.body))
+            row, = the_list.records(keeper.id)
+            _ = the_list.save_title(keeper.id, row.id, uuid4().hex, row.title, title)
+            _ = write_config_fixture(conf.path("the_list"), "max_chars.title=200\n")
+            for attempt, expected_status in ((request, 200), (migrated, 409)):
+                with self.subTest(draft=attempt.request_id):
+                    retry = self.new_item_http(self.new_item_body(attempt), finished=True)
+                    self.assertEqual(retry.status, expected_status, retry.body)
+                    fields = cast(dict[str, object], json.loads(retry.body))
+                    self.assertEqual({key: fields[key] for key in ("id", "key", "list_number")},
+                                     {key: saved[key] for key in ("id", "key", "list_number")})
+                    if expected_status == 409:
+                        self.assertEqual(fields["code"], "already_filed")
+        send.assert_called_once()
+        self.assertEqual([record.id for record in investigation.records(owner.id)], [saved["id"]])
+        current, = the_list.records(keeper.id)
+        self.assertEqual((current.number, current.title), (saved["list_number"], title))
+
     def test_restored_list_draft_on_producer_route_recovers_the_legacy_filing(self) -> None:
         case = self.review_fixture()
         producer = fixture_member("producer", name="item-producer")
@@ -5796,7 +5832,7 @@ addEventListener('DOMContentLoaded', async () => {
         images = tuple(new_item_dialog.PastedImage("image/png", base64.b64encode(byte * size).decode())
                        for byte, size in ((b"A", per_image), (b"B", per_image), (b"C", total - 2 * per_image)))
         request = replace(request, images=images, evidence=data, page_state=state,
-                          words="😀" * (settings.whole("new_item.max_words_chars") // 2))
+                          words="Preserve the image budget\n" + "😀" * (settings.whole("new_item.max_words_chars") // 2))
         payload = self.new_item_body(request)
         former_limit = total * 4 // 3 + 256 * 1024
         self.assertGreater(len(payload), former_limit)
