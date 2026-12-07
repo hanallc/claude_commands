@@ -1140,9 +1140,10 @@ class DirectGatePlacementTests(unittest.TestCase):
             shim.touch()
             arguments = ("--nightly", "--merge-branch", "main", "--unit", "fixture", "--repo", str(source))
             launcher = ("scripts/production/gate.py", *arguments)
-            old = self.admission(source, launcher)
+            with mock.patch.dict(os.environ, environment, clear=True):
+                old = self.admission(source, launcher)
+                new = self.admission(checkout, ("gate.py", *arguments))
             previous = admission_wire.read_assignment(old.assignment_file).assignment
-            new = self.admission(checkout, ("gate.py", *arguments))
             owned = new.grant
             assert isinstance(owned, first_step.OwnedGatePlacement)
             targets = caller_gate_targets(("mac-linux",))
@@ -1166,7 +1167,7 @@ class DirectGatePlacementTests(unittest.TestCase):
                       prepared: bool) -> subprocess.CompletedProcess[str]:
                 self.assertTrue(prepared)
                 self.assertEqual(repo, checkout)
-                self.assertEqual(command[-2:], ["--nightly-copy-commit", commit])
+                self.assertEqual(command[-4:], ["--repo", str(checkout), "--nightly-copy-commit", commit])
                 self.assertEqual(os.environ["BUILDLOG_PLACEMENT_FILE"], str(new.assignment_file))
                 startup.state = gate.NightlyChildState.OWNED
                 return subprocess.CompletedProcess(command, 0)

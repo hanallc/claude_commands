@@ -115,7 +115,7 @@ The report includes the time-limit details when the gate reaches its time limit.
 On success, the report includes the pass summary.
 The structured result determines the verdict, and its report can repeat streamed lines.
 The nightly gate uses the guest for type checks when it finds `basedpyright` and `uv` there.
-If the guest lacks either tool, the nightly gate uses the local type check when its lane is on.
+If the guest lacks either tool, the nightly gate queues a type check for the same checkout.
 For a targeted run, natedev selects the affected modules once, prints the `affected:` line, and sends that module list to the guest.
 The guest runs only the listed modules and does no selection. natedev refuses a guest result with a different module list.
 If natedev cannot select the modules (`GraphError`), it refuses the gate and the guest does not start.
@@ -899,7 +899,9 @@ A box with no `node` or `sh` installs nothing.
 The AWS result check accepts one type check job only when the request names `type_dirs`.
 If a remote runner returns no nightly type check, the gate queues a types-only run for the same checkout.
 The type check uses the registry defaults and keeps the completed test results.
-The nightly reports an unavailable type check as a run without a verdict.
+The nightly records completed test failures before it queues the type check.
+An interrupt during that wait reports the completed test failures when it has them.
+An unavailable type check gives no verdict when the nightly has no known test failures.
 The Mac Linux guest refuses the run when it cannot install the type checker, for example when `type_checker_heap_mib` is not usable.
 A green run sends `nightly.result`, with the tests shown as `not part of this check`.
 A red run uses the nightly red path: each author unit gets its type diagnostics, and the production owner gets the notice.
