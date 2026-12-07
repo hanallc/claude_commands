@@ -1404,8 +1404,13 @@ class GateResourcesTests(unittest.TestCase):
         role = by_action[str(['iam:PassRole'])]
         self.assertEqual(role['Resource'], {'Fn::GetAtt': ['GateRole', 'Arn']})
         self.assertEqual(role['Condition'], {'StringEquals': {'iam:PassedToService': 'ec2.amazonaws.com'}})
+        image_reads = by_action[str(['ec2:DescribeImages', 'ec2:DescribeSnapshots'])]
+        self.assertEqual(image_reads['Effect'], 'Allow')
+        self.assertEqual(image_reads['Resource'], '*')
+        self.assertEqual(image_reads['Condition'], {
+            'StringEquals': {'aws:RequestedRegion': {'Ref': 'GateImageReadRegions'}}})
         for row in statements:
-            if row['Resource'] == '*':
+            if row['Resource'] == '*' and row is not image_reads:
                 self.assertIn(row['Action'], (['ec2:DescribeInstances'], ['ce:GetCostAndUsage']))
         launches = [row for row in statements if row['Action'] == ['ec2:RunInstances']]
         self.assertEqual(len(launches), 6)
