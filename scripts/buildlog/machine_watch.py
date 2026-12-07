@@ -1,7 +1,7 @@
 """One watch for every build machine: one notice when a machine runs no work for too long.
 
-A machine that is not off on purpose sends one notice when, for longer than its notice time, it is unusable or
-steps wait for it and it runs none. Nate gets a phone push only when a natedev, Mac or mac-linux machine does not
+A machine whose switch enabled.<machine> is on sends one notice when, for longer than its notice time, it is
+unusable or steps wait for it and it runs none. Nate gets a phone push only when a natedev, Mac or mac-linux machine does not
 answer: only he can repair that. Every other notice is a session message to bob and the builds showrunner.
 `buildlog sample` runs `watch_once` each minute on natedev.
 """
@@ -520,12 +520,11 @@ def send_notice(machine: str, kind: NoticeKind, cause: Unusable | StepsWait | Un
 
 
 def nate_ordered(block: PendingMacBlock | ActiveMacBlock, machine: str) -> bool:
-    """A block that nate ordered names him in its reason, or enabled.mac=off turns the Mac off."""
+    """A block that nate ordered names him in its reason, or the machine switch is off."""
     from scripts.mac_test import mac_test
 
     return (re.search(r"\bnate\b", block.reason, re.IGNORECASE) is not None
-            or isinstance(mac_test.machine_off_on_purpose(machine, mac_test.AskingSession(block.holder)),
-                          mac_test.OffOnPurpose))
+            or mac_test.machine_switched_off(machine))
 
 
 def holder_showrunner(block: PendingMacBlock | ActiveMacBlock) -> Showrunner:
@@ -597,8 +596,9 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
             # A failed block check must not stop the outage notice below.
             print(f"Machine watch: {target.name} block check failed: {error}", file=sys.stderr)
     path = paths.state / f"{target.name}.json"
-    if isinstance(mac_test.machine_off_on_purpose(target.name), mac_test.OffOnPurpose):
-        # A machine that the user turned off ends a sent notice, so a new outage sends again when it is in use.
+    if mac_test.machine_switched_off(target.name):
+        # A switched-off machine ends a sent notice, so a new outage sends again when the switch is on.
+        # A block or a hold does not stop the notice: an outage with the switch on is an error (List 2531).
         path.unlink(missing_ok=True)
         return
     saved = read_notice(path)
@@ -657,11 +657,11 @@ def watch_once(paths: WatchPaths, now: float) -> None:
 
 
 def cleared(machine: str, since: float) -> bool:
-    """The clear check of a phone push: the machine is off on purpose, or the saved push outage ended."""
+    """The clear check of a phone push: the machine switch is off, or the saved push outage ended."""
     from scripts.mac_test import mac_test
     from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
-    if isinstance(mac_test.machine_off_on_purpose(machine), mac_test.OffOnPurpose):
+    if mac_test.machine_switched_off(machine):
         return True
     path = watch_paths().state / f"{machine}.json"
     if not path.exists():

@@ -12031,15 +12031,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertIn("SKIPPED: the Mac is off on purpose", output)
         sent.assert_not_called()
 
-    def test_mac_locked_push_waits_for_a_mac_in_use(self) -> None:
-        for name, enabled, blocked in (("block", "on", True), ("enabled", "off", False)):
-            state, _, build_targets_conf = self.mac_in_use()
-            _ = write_config_fixture(build_targets_conf, f"enabled.mac={enabled}\n")
-            if blocked:
-                self.write_mac_block(state, "nate")
-            with self.subTest(signal=name):
-                self.assert_mac_locked_not_sent()
-        _ = self.mac_in_use()
+    def test_mac_locked_push_waits_only_for_the_mac_switch(self) -> None:
+        _, _, build_targets_conf = self.mac_in_use()
+        _ = write_config_fixture(build_targets_conf, "enabled.mac=off\n")
+        self.assert_mac_locked_not_sent()
+        state, _, _ = self.mac_in_use()
+        self.assert_mac_locked_sent()
+        # A block stops work, not messages: the push still goes (List 2531).
+        self.write_mac_block(state, "nate")
         self.assert_mac_locked_sent()
 
     def test_mac_locked_push_goes_when_a_record_or_setting_is_unusable(self) -> None:
@@ -12104,12 +12103,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     self.assertIn("SKIPPED: the Mac is off on purpose (enabled.mac=off)", output)
                     sent.assert_not_called()
 
-    def test_mac_locked_block_holder_still_pushes_and_another_sender_does_not(self) -> None:
-        state, _, _ = self.mac_in_use()
-        self.write_mac_block(state, "hana")
-        self.assert_mac_locked_sent("hana")
-        self.assert_mac_locked_not_sent("nate")
-
     def test_mac_locked_forward_to_natedev_asks_only_on_the_delivering_host(self) -> None:
         _, _, build_targets_conf = self.mac_in_use()
         _ = write_config_fixture(build_targets_conf, "enabled.mac=off\n")
@@ -12141,8 +12134,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(code, 0)
         options = cast(send.Options, sent.call_args.args[0])
         scripts = Path(send.__file__).resolve().parents[1]
-        off_check = shlex.join([str(scripts / "lib/py"), str(scripts / "mac_test/mac_test.py"), "off-on-purpose",
-                                "--asking=hana"])
+        off_check = shlex.join([str(scripts / "lib/py"), str(scripts / "mac_test/mac_test.py"), "off-on-purpose"])
         self.assertEqual(options.clears_when, f"{off_check} || /bin/sh -c 'exit 1'")
         sent_at = datetime(2026, 11, 23, 15, 0, tzinfo=timezone.utc)
         with (mock.patch.object(send, "run", return_value=(0, "pushover: sent\n", "")),

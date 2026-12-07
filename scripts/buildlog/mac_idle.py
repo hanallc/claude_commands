@@ -472,17 +472,10 @@ def push_outage(saved: mac_idle_alert.SavedAlert, now: float) -> bool:
         options=("--repeat-minutes", f"{window:g}"))
 
 
-def mac_off_on_purpose() -> bool:
-    """Tell whether the user turned the Mac off: a Mac block or enabled.mac=off."""
-    from scripts.mac_test import mac_test
-
-    return isinstance(mac_test.machine_off_on_purpose("mac"), mac_test.OffOnPurpose)
-
-
 def push_retired(saved: mac_idle_alert.SavedAlert, off: bool) -> bool:
     """Tell whether a sent unreachable push is over. The clear check uses this rule.
 
-    The push is over when the user turned the Mac off, when the Mac is not unreachable, or when no step waits.
+    The push is over when the Mac switch is off, when the Mac is not unreachable, or when no step waits.
     """
     return off or saved["state"] != "unreachable" or saved["waiting"] == 0
 
@@ -654,7 +647,10 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
             cases[cause] = action
             write_record(case_file, cases)
 
+
 def main(args: list[str]) -> int:
+    from scripts.mac_test import mac_test
+
     paths = watch_paths()
     if args[:2] == ["cleared", "--since"] and len(args) == 3:
         try:
@@ -663,8 +659,8 @@ def main(args: list[str]) -> int:
             return 1
         if not math.isfinite(since):
             return 1
-        # With no fresh saved alert, only a Mac that the user turned off ends the push.
-        off = mac_off_on_purpose()
+        # With no fresh saved alert, only the Mac switch off ends the push.
+        off = mac_test.machine_switched_off("mac")
         saved = mac_idle_alert.read_alert(paths.state / "alert.json")
         try:
             freshness = mac_idle_alert.read_idle_config().stale_seconds

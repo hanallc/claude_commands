@@ -811,47 +811,41 @@ done
         saved = mac_idle.read_record(self.paths.state / "alert.json")
         self.assertEqual((saved["messaged"], self.pushed()), (True, True))
 
-    def test_mac_off_on_purpose_sends_no_push_and_a_mac_in_use_still_pushes(self) -> None:
-        def offload_off() -> None:
-            _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=off\n")
-
-        def offload_on() -> None:
-            _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=on\n")
-
-        def mac_disabled() -> None:
-            _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=off\n")
-
-        def mac_enabled() -> None:
-            _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=on\n")
-
-        def unblock() -> None:
-            (self.paths.mac_state / "block.json").unlink()
-
+    def test_mac_switched_off_sends_no_message_and_a_switched_on_mac_pushes(self) -> None:
         push_at = self.push_at()
-        for signal_name, turn_off, turn_on in (("block", self.block, unblock), ("offload", offload_off, offload_on),
-                                               ("enabled", mac_disabled, mac_enabled)):
-            self.forget_outage()
-            turn_off()
-            self.begin_outage()
-            with self.subTest(signal=signal_name), \
-                 mock.patch.object(mac_idle, "notify_outage", return_value=True) as notify, \
-                 mock.patch.object(subprocess, "run",
-                                   return_value=subprocess.CompletedProcess[str]([], 0, "SENT", "")) as run:
-                for now in (1180, push_at, push_at + 60):
-                    self.watch(now)
-                run.assert_not_called()
-                # The machine switch is the one switch: enabled.mac=off sends no message either (List 2531).
-                self.assertEqual(notify.call_count, 1 if signal_name == "block" else 0)
-                saved = mac_idle.read_record(self.paths.state / "alert.json")
-                self.assertEqual((saved["state"], self.pushed()), ("unreachable", False))
-                line = mac_idle_alert.alert_line(self.paths.state / "alert.json", push_at + 60, ZoneInfo("UTC"))
-                self.assertIn("MAC UNREACHABLE", line or "")
-                turn_on()
-                self.watch(push_at + 120)
-                run.assert_called_once()
-                command = cast(list[str], run.call_args.args[0])
-                self.assertEqual(command[command.index("--text-id") + 1], "mac_idle.unreachable")
-                self.assertTrue(self.pushed())
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=off\n")
+        self.begin_outage()
+        with mock.patch.object(mac_idle, "notify_outage", return_value=True) as notify, \
+             mock.patch.object(subprocess, "run",
+                               return_value=subprocess.CompletedProcess[str]([], 0, "SENT", "")) as run:
+            for now in (1180, push_at, push_at + 60):
+                self.watch(now)
+            run.assert_not_called()
+            # The machine switch is the one switch: enabled.mac=off sends no message (List 2531).
+            notify.assert_not_called()
+            saved = mac_idle.read_record(self.paths.state / "alert.json")
+            self.assertEqual((saved["state"], self.pushed()), ("unreachable", False))
+            line = mac_idle_alert.alert_line(self.paths.state / "alert.json", push_at + 60, ZoneInfo("UTC"))
+            self.assertIn("MAC UNREACHABLE", line or "")
+            _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=on\n")
+            self.watch(push_at + 120)
+            run.assert_called_once()
+            command = cast(list[str], run.call_args.args[0])
+            self.assertEqual(command[command.index("--text-id") + 1], "mac_idle.unreachable")
+            self.assertTrue(self.pushed())
+
+    def test_a_blocked_mac_that_does_not_answer_still_pushes(self) -> None:
+        # A block stops work, not messages: with the switch on, an outage is an error (List 2531).
+        self.block()
+        self.begin_outage()
+        with mock.patch.object(mac_idle, "notify_outage", return_value=True) as notify, \
+             mock.patch.object(subprocess, "run",
+                               return_value=subprocess.CompletedProcess[str]([], 0, "SENT", "")) as run:
+            for now in (1180, self.push_at()):
+                self.watch(now)
+            notify.assert_called_once()
+            run.assert_called_once()
+        self.assertTrue(self.pushed())
 
     def test_a_push_ended_by_turning_the_mac_off_goes_again_when_the_mac_is_in_use(self) -> None:
         self.begin_outage()
@@ -1422,8 +1416,9 @@ done
             self.assertEqual(mac_idle.main(["cleared", "--since", "1000"]), 0)
             _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=on\n")
             self.assertEqual(mac_idle.main(["cleared", "--since", "1000"]), 1)
+            # A block stops work, not messages: the push stays (List 2531).
             self.block()
-            self.assertEqual(mac_idle.main(["cleared", "--since", "1000"]), 0)
+            self.assertEqual(mac_idle.main(["cleared", "--since", "1000"]), 1)
 
 
     def test_alert_boundary_validates_fields_and_line_is_fast_without_subprocess(self) -> None:

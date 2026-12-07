@@ -379,7 +379,7 @@ class CliArguments(argparse.Namespace):
         self.attempt: str = ""
         self.identity: bool = False
         self.session: SubmittingSession | claim_state.CallingSession = claim_state.CALLING_SESSION
-        self.asking: AskingSession | NoAskingSession = NO_ASKING_SESSION
+        self.asking: str = ""
 
 
 def state_paths(target: str = "") -> StatePaths:
@@ -583,35 +583,6 @@ def read_claim_block(paths: StatePaths) -> MacBlockState:
     return read_block(paths.block)
 
 
-@dataclass(frozen=True)
-class OffOnPurpose:
-    """The user turned the machine off. No watcher sends an outage push for it."""
-
-    reason: str
-
-
-@dataclass(frozen=True)
-class MachineInUse:
-    """No block or setting turns the machine off, so an outage push goes to the user."""
-
-
-MACHINE_IN_USE = MachineInUse()
-
-
-@dataclass(frozen=True)
-class AskingSession:
-    """The session that asks. A Mac block that it holds does not turn the Mac off for it."""
-
-    name: str
-
-
-class NoAskingSession:
-    """No session asks, so every Mac block counts."""
-
-
-NO_ASKING_SESSION = NoAskingSession()
-
-
 def machine_switched_off(target: str) -> bool:
     """Tell whether the machine switch enabled.<target> is off. It is the one switch for a machine (List 2531).
 
@@ -625,46 +596,6 @@ def machine_switched_off(target: str) -> bool:
                                                     missing=conf.UseConfiguredValue.CURRENT, recover_missing=True)
     except ConfigError:
         return False
-
-
-def machine_off_on_purpose(target: str, asking_session: AskingSession | NoAskingSession = NO_ASKING_SESSION
-                           ) -> OffOnPurpose | MachineInUse:
-    """Suppress the notice when the switch, a hold, or a block stops new work."""
-    if machine_switched_off(target):
-        return OffOnPurpose(f"enabled.{target}=off")
-    try:
-        _ = target_config.configured_ssh_target(target)
-    except ConfigError:
-        try:
-            registered = target_config.read_registered_targets(selected=target, purpose=target_config.RegistryRead.PLACEMENT)
-        except ConfigError:
-            return MACHINE_IN_USE
-        if any(isinstance(found, target_config.LocalTarget) for found in registered):
-            return local_hold(target)
-        return MACHINE_IN_USE
-    try:
-        block = read_claim_block(StatePaths(target_config.ssh_target_state_directory(target), target))
-        if not isinstance(block, NoMacBlock) and asking_session != AskingSession(block.holder):
-            return OffOnPurpose(f"{block.holder} blocks it: {block.reason}")
-    except StateReadError:
-        pass
-    return MACHINE_IN_USE
-
-
-def local_hold(target: str) -> OffOnPurpose | MachineInUse:
-    """A /build:hold hold in force turns the local target off. An unreadable hold state counts as in use."""
-    from scripts.build_hold import build_hold
-
-    try:
-        if not any(isinstance(found, target_config.LocalTarget) for found in target_config.read_targets(
-                selected=target, purpose=target_config.RegistryRead.PLACEMENT)):
-            return MACHINE_IN_USE
-        holds = build_hold.home_holds(build_hold.holder_directory())
-    except (ConfigError, OSError, UnicodeError, ValueError):
-        return MACHINE_IN_USE
-    if not holds.in_force:
-        return MACHINE_IN_USE
-    return OffOnPurpose("; ".join(f"{holder.name} holds it: {holder.purpose}" for holder in holds.in_force))
 
 
 def blocking_claim_block(paths: StatePaths, session: SubmittingSession) -> MacBlockState:
@@ -3531,9 +3462,9 @@ def command_target_status(paths: StatePaths) -> int:
     return 0
 
 
-def command_off_on_purpose(asking: AskingSession | NoAskingSession) -> int:
-    """Exit 0 when the user turned the Mac off for the asking session, 1 when it is in use."""
-    return 0 if isinstance(machine_off_on_purpose("mac", asking), OffOnPurpose) else 1
+def command_off_on_purpose() -> int:
+    """Exit 0 when the Mac switch enabled.mac is off, 1 when it is on."""
+    return 0 if machine_switched_off("mac") else 1
 
 
 def watch_interval() -> float:
@@ -3626,16 +3557,14 @@ def parser() -> argparse.ArgumentParser:
     def parsed_session(value: str) -> SubmittingSession:
         return OwningSession(value) if value else NoOwningSession()
 
-    def parsed_asking(value: str) -> AskingSession | NoAskingSession:
-        return AskingSession(value) if value else NO_ASKING_SESSION
-
     for command in (claim, wait_claim, free):
         _ = command.add_argument("--session", type=parsed_session, default=claim_state.CALLING_SESSION)
     for command in commands.choices.values():
         _ = command.add_argument("--target", default=argparse.SUPPRESS)
     # This subcommand checks only the Mac, so it takes no --target.
-    off = commands.add_parser("off-on-purpose", help="exit 0 when the user turned the Mac off, 1 when it is in use")
-    _ = off.add_argument("--asking", type=parsed_asking, default=NO_ASKING_SESSION, metavar="SESSION")
+    off = commands.add_parser("off-on-purpose", help="exit 0 when the Mac switch enabled.mac is off, 1 when it is on")
+    # Clear checks stored before List 2531 pass --asking. The switch alone decides, so the value is not read.
+    _ = off.add_argument("--asking", default="", help=argparse.SUPPRESS)
     return root
 
 
@@ -3665,7 +3594,7 @@ def dispatch_command(args: CliArguments, paths: StatePaths) -> int:
     if args.command == "free-now":
         return command_free_now(args, paths)
     if args.command == "off-on-purpose":
-        return command_off_on_purpose(args.asking)
+        return command_off_on_purpose()
     if args.command == "status" and args.target:
         return command_target_status(paths)
     try:
