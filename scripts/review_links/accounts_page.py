@@ -17,14 +17,14 @@ import sys
 import time
 from typing import Literal, TypedDict, cast
 
-from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, refusals, role_activity, session_state
+from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, role_activity, session_state
 from scripts.hooks import context_usage
 from scripts.lib import atomic_file, autocompact, conf, file_lock, live_settings, models_registry, registry_rows, waiting_rows
 from scripts.production import staff
 from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link, setting_controls
 from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
 from scripts.review_links.quota_badge import QuotaLevel as QuotaLevel, quota_icon as quota_icon
-from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry, usage_store
+from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry
 from scripts.whoami.note_file import InvalidAccountLabel, NoResetKnown
 # The alias keeps the module apart from this page's quota_state() path function.
 from scripts.whoami import quota_state as worker_quota_state
@@ -307,46 +307,6 @@ def save_reset_move(group: str, target: str, reset: str, now: datetime | None = 
     return Saved()
 
 
-def _move_capacity_refusal(group: accounts.ClaudeGroup, target: str, weekly_empty: bool,
-                           empty_families: tuple[refusals.ModelFamily, ...],
-                           role_families: frozenset[refusals.ModelFamily | refusals.UnknownFamily],
-                           ) -> MoveCapacityRefused | None:
-    if weekly_empty:
-        return MoveCapacityRefused(f"{target} has 0% left this week. The {group} cannot move to it now.")
-    for family in empty_families:
-        if family in role_families:
-            model = family.name.title()
-            return MoveCapacityRefused(f"{target} has no {model} capacity left (0%). "
-                                       + f"The {group} run on {model} and cannot move to it now.")
-    return None
-
-
-def _stored_window_empty(window: usage_store.StoredWindow | None, now: datetime) -> bool:
-    if window is None or window["left"] != 0:
-        return False
-    if not window["resets"]:
-        return True
-    try:
-        reset = datetime.fromisoformat(window["resets"])
-    except ValueError:
-        return False
-    return reset.tzinfo is not None and reset > now
-
-
-def _stored_move_capacity_refusal(group: accounts.ClaudeGroup, target: str,
-                                  directory: Path) -> MoveCapacityRefused | None:
-    identity = accounts.account_identity(directory)
-    if not isinstance(identity, (agent_accounts.NumberedAccount, agent_accounts.UnnotedLogin)):
-        return None
-    usage = usage_store.load().get(usage_store.key("Claude", identity.login), {})
-    now = datetime.now(timezone.utc)
-    weekly_empty = _stored_window_empty(usage.get("weekly"), now)
-    empty_families = (refusals.FABLE_FAMILY,) if _stored_window_empty(usage.get("weekly_fable"), now) else ()
-    role_families: frozenset[refusals.ModelFamily | refusals.UnknownFamily] = (
-        accounts.group_model_families(group) if empty_families and not weekly_empty else frozenset())
-    return _move_capacity_refusal(group, target, weekly_empty, empty_families, role_families)
-
-
 def move_group_now(group: str, target: str) -> Saved | Refused | SaveFailed | MoveInProgress:
     """Start the accounts hand move outside the request."""
     from scripts.agents import stop_resume
@@ -361,8 +321,8 @@ def move_group_now(group: str, target: str) -> Saved | Refused | SaveFailed | Mo
     try:
         if any(move.active for move in moves.read_move_progress()):
             return MoveInProgress()
-        if refusal := _stored_move_capacity_refusal(move_group, target, directory):
-            return refusal
+        if refusal := accounts.stored_hand_move_capacity_refusal(move_group, target, directory):
+            return MoveCapacityRefused(refusal.reason)
         _ = next_moves.read_next_moves()
         _ = stop_resume.detach(["console-group-move", group, target], "move",
                                program=Path(accounts.__file__), initiator=moves.MoveInitiator.CONSOLE)
@@ -914,7 +874,7 @@ def _shown_weekly_left(row: accounts.StatusRow, current: run_out.Reading | run_o
 
 
 def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: accounts.AccountUsageRateInputs) -> int | float:
-    measured = round(measured_left)
+    measured = round(measured_left, 1) if 0 < measured_left < 1 else round(measured_left)
     observation = row.fable_observation_time
     if not isinstance(observation, accounts.FableObservationTime) or not isinstance(observation.reset, datetime):
         return measured
@@ -932,11 +892,12 @@ def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: acc
     return round(estimated, 1)
 
 
-def _left_spans(spans: list[accounts.BoardSpan], weekly_left: float | None) -> list[accounts.BoardSpan]:
+def _left_spans(spans: list[accounts.BoardSpan], weekly_left: float | None, positive_balance: bool) -> list[accounts.BoardSpan]:
     """Show the weekly percent left with one decimal place."""
     if weekly_left is None:
         return spans
-    first: accounts.BoardSpan = {**spans[0], "text": f"{weekly_left:.1f}%"}
+    text = f"{weekly_left:.1f}%"
+    first: accounts.BoardSpan = {**spans[0], "text": "<0.1%" if positive_balance and text == "0.0%" else text}
     return [first, *spans[1:]]
 
 
@@ -965,7 +926,9 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     pair_row = f' class="auto-pair"{_pair_tint(colors)}' if pair_text else ""
     targets: list[MoveTarget] = []
     move_refusals: dict[str, dict[accounts.ClaudeGroup, str]] = {}
-    role_families = {group: accounts.group_model_families(group) for group in accounts.CLAUDE_GROUPS}
+    role_families = {group: accounts.hand_move_model_families(group) for group in accounts.CLAUDE_GROUPS} if any(
+        row.tool == "claude" and row.fable_left_percent == 0 and row.weekly_left_percent != 0
+        for row in reading.rows) else {}
     for label, lines in rows_by_account.items():
         row, cells = facts[label], lines[0]["cells"]
         dot = "Current reading" if cells["dot"][0]["tone"] == "success" else "Reading unavailable or stale"
@@ -973,12 +936,14 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         fable = row.fable_left_percent if row.tool == "claude" and isinstance(row.fable_left_percent, (int, float)) else None
         shown_fable = _shown_fable_left(row, fable, rate_inputs) if fable is not None else None
         fable_left = f"{shown_fable}%" if shown_fable is not None else "—"
+        if shown_fable == 0 and fable is not None and fable > 0:
+            fable_left = "<0.1%"
         fable_text = "" if row.tool == "codex" else DASH
         if fable is not None:
             fable_tone = "success" if fable > 0 else "error" if fable == 0 else "default"
             dim = (isinstance(row.weekly_left_percent, (int, float)) and row.weekly_left_percent <= fable_dim_left)
             fable_text = (f'<span class="{fable_tone} fable-dim" title="{FABLE_DIM_TITLE.format(limit=fable_dim_left)}">'
-                          if dim else f'<span class="{fable_tone}">') + f'{fable_left}</span>'
+                          if dim else f'<span class="{fable_tone}">') + f'{html.escape(fable_left)}</span>'
         reset_count = row.limit_reset_count if isinstance(row.limit_reset_count, int) else None
         reset_count_text = DASH if reset_count is None else str(reset_count)
         current, reset = accounts.weekly_rate_reading(row)
@@ -1013,7 +978,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                 empty = run_out.weekly_run_out(forecast, reset, current, now)
         empty_text = _empty_cell(empty, reading.zone, now, tone=left_tone, title=empty_title)
         rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
-        left_spans = _left_spans(cells["left"], weekly_left)
+        weekly_positive = isinstance(row.weekly_left_percent, (int, float)) and row.weekly_left_percent > 0
+        left_spans = _left_spans(cells["left"], weekly_left, weekly_positive)
         left = _spans(left_spans)
         if alert := alerts.get(label):
             left = _quota_button(label, alert) + left
@@ -1047,11 +1013,10 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             "enabled": 1 if credit_use else None,
         }
         if row.tool == "claude":
-            empty_families = (refusals.FABLE_FAMILY,) if fable == 0 else ()
             denied: dict[accounts.ClaudeGroup, str] = {
                 group: refusal.reason for group in accounts.CLAUDE_GROUPS
-                if (refusal := _move_capacity_refusal(group, label, row.weekly_left_percent == 0,
-                                                      empty_families, role_families[group]))
+                if (refusal := accounts.hand_move_capacity_refusal(group, label, row.weekly_left_percent == 0,
+                                                                   fable == 0, role_families.get(group, frozenset())))
             }
             if denied:
                 move_refusals[label] = denied
@@ -3911,7 +3876,10 @@ async function submitMoveDialog(){
   const result=await response.json();
   busy=now && response.status===409 && result?.state==='move-in-progress';
   accepted=response.ok && result?.state==='saved';
-  if(!response.ok && typeof result?.reason==='string') reason=result.reason;
+  if(!response.ok && (!now || response.status===400) && typeof result?.reason==='string'){
+   reason=result.reason;
+   if(now) (moveRefusals[target] ??= {})[group]=reason;
+  }
  }catch{
   // Use the action's message for a failed request.
  }finally{

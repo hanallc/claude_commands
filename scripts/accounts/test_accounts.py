@@ -11192,6 +11192,31 @@ class PickerTests(unittest.TestCase):
         self.assertEqual(stored_group_labels(accounts.groups_file()), {"units": "claude1"})
         self.assertFalse(moved.called)
 
+    def test_console_group_move_rechecks_capacity_after_the_group_claim(self) -> None:
+        path = self.groups(units="claude1", showrunners="claude1")
+        before = path.read_bytes()
+        registry = conf.path("models")
+        _ = registry.write_text("[claude.families]\nfable=fable\n[roles]\nunit=claude:fable:high\n")
+        self.store_fable("claude3", 60)
+        claim_group = accounts.claim_group_selection
+
+        @contextmanager
+        def claim_then_empty(group: accounts.ClaudeGroup, *, wait: moves.HandMoveWait
+                             ) -> Generator[accounts.GroupSelectionClaim]:
+            with claim_group(group, wait=wait) as claim:
+                self.store_fable("claude3", 0)
+                yield claim
+
+        with (patch.object(accounts, "datetime", PickerTime),
+              patch.object(accounts, "claim_group_selection", new=claim_then_empty),
+              patch.object(accounts, "move_sessions") as move):
+            self.assertIsNone(accounts.stored_hand_move_capacity_refusal("units", "claude3", accounts.account_dir("claude3")))
+            result = accounts.move_group("units", "claude3", initiator=moves.MoveInitiator.CONSOLE)
+        self.assertEqual(result, accounts.MoveRefused(
+            "claude3 has no Fable capacity left (0%). The units run on Fable and cannot move to it now."))
+        self.assertEqual(path.read_bytes(), before)
+        move.assert_not_called()
+
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_status_starts_with_the_table_and_keeps_groups_in_role_cells(self) -> None:
         _ = self.groups()

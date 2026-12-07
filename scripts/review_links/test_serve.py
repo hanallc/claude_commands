@@ -19319,7 +19319,8 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                                           resets=(checked_at + timedelta(days=1)).isoformat())
         store_key = usage_store.key("Claude", "fixture-login")
         origin = f"http://127.0.0.1:{self.port}"
-        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
               patch.object(accounts, "claude_account_dir", return_value=directory),
               patch.object(accounts, "account_identity",
                            return_value=agent_accounts.NumberedAccount("claude2", directory, "fixture-login")),
@@ -19346,6 +19347,25 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             status, body = self.post(accounts_page.PAGE_PATH, "group=showrunners&move_now=claude2", origin=origin)
             self.assertEqual((status, json.loads(body)), (200, {"state": "saved"}))
             detach.assert_called_once()
+
+            _ = fixture_member("showrunner", name="active-runner")
+            _ = fixture_member("showrunner", name="retired-runner", doc=staff.WrappedDoc("natedev", self.root / "retired.md"))
+            for active_model, fallback, expected_status in (("opus", "fable", 200), ("wide", "opus", 400)):
+                with self.subTest(active_model=active_model):
+                    _ = registry.write_text(
+                        "[claude.families]\nfable=fable\nopus=opus\nwide=claude-fable-5-2\n"
+                        + f"[roles]\nshowrunner=claude:{fallback}:high\nshowrunner.retired-runner=claude:{fallback}:high\n"
+                        + f"showrunner.active-runner=claude:{active_model}:high\n")
+                    detach.reset_mock()
+                    status, body = self.post(accounts_page.PAGE_PATH, "group=showrunners&move_now=claude2", origin=origin)
+                    self.assertEqual(status, expected_status)
+                    if expected_status == 400:
+                        self.assertEqual(json.loads(body), {"reason":
+                            "claude2 has no Fable capacity left (0%). The showrunners run on Fable and cannot move to it now."})
+                        detach.assert_not_called()
+                    else:
+                        self.assertEqual(json.loads(body), {"state": "saved"})
+                        detach.assert_called_once()
 
     def test_accounts_reuses_gzip_for_the_same_final_page(self) -> None:
         body = b"<p>Cached Accounts page</p>"

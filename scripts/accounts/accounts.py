@@ -541,6 +541,7 @@ class CommandLine(argparse.Namespace):
     as_json: bool = False
     stored: bool = False
     change: str = ""
+    check_move_capacity: bool = False
     server: str = ""
     direction: McpDirection = "off"
     counts_lock: int = -1
@@ -3336,6 +3337,96 @@ def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily |
     return frozenset(families)
 
 
+def hand_move_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily | refusals.UnknownFamily]:
+    """Read the effective Claude model families for the group's active members."""
+    from scripts.production import staff
+
+    try:
+        sections = registry_rows.parse_registry(models_registry.registry_text())
+    except (OSError, ValueError):
+        return frozenset()
+    try:
+        membership = staff.local_snapshot()
+    except staff.StaffAbsent:
+        membership = staff.StaffSnapshot(())
+    except (OSError, ValueError):
+        return frozenset()
+    role = "unit" if group == "units" else "showrunner" if group == "showrunners" else "producer"
+    roles = sections.get("roles", {})
+    default = roles.get(role)
+    if default is None:
+        if role == "producer":
+            section, key = models_registry.PRODUCER_PROFILE_ROW
+            default = sections.get(section, {}).get(key, "")
+        else:
+            key = "director" if role == "unit" else "showrunner"
+            assignments = sections.get("assignments", {})
+            family = assignments.get(f"production.{key}", assignments.get("production", "claude"))
+            pair = sections.get(f"production.{family}", {}).get(key, "")
+            default = f"{family}:" + (pair if ":" in pair else pair + ":")
+
+    active = staff.active(membership, role)
+    names = Counter(member.name for member in active)
+    profiles: set[str] = set()
+    for member in active:
+        bare = registry_rows.RoleKey(role, (member.name,)).encoded()
+        profile = roles.get(bare, default) if names[member.name] == 1 else default
+        if role == "unit" and (parent := membership.parent_of(member)) is not None:
+            qualified = registry_rows.RoleKey(role, (parent.name, member.name)).encoded()
+            profile = roles.get(qualified, profile)
+        profiles.add(profile)
+
+    known = refusals.registry_families(sections)
+    aliases = sections.get("claude.families", {})
+    families: set[refusals.ModelFamily | refusals.UnknownFamily] = set()
+    for value in profiles or {default}:
+        try:
+            profile = models_registry.parse_role_profile(value)
+        except ValueError:
+            families.add(refusals.UNKNOWN_FAMILY)
+        else:
+            if profile.family == "claude":
+                model = aliases.get(profile.model, profile.model)
+                families.add(refusals.model_family(model, known))
+    return frozenset(families)
+
+
+def hand_move_capacity_refusal(group: ClaudeGroup, target: str, weekly_empty: bool, fable_empty: bool,
+                               role_families: frozenset[refusals.ModelFamily | refusals.UnknownFamily]
+                               ) -> MoveRefused | None:
+    if weekly_empty:
+        return MoveRefused(f"{target} has 0% left this week. The {group} cannot move to it now.")
+    if fable_empty and refusals.FABLE_FAMILY in role_families:
+        return MoveRefused(f"{target} has no Fable capacity left (0%). The {group} run on Fable and cannot move to it now.")
+    return None
+
+
+def _stored_window_empty(window: usage_store.StoredWindow | None, now: datetime) -> bool:
+    if window is None or window["left"] != 0:
+        return False
+    if not window["resets"]:
+        return True
+    try:
+        reset = datetime.fromisoformat(window["resets"])
+    except ValueError:
+        return False
+    return reset.tzinfo is not None and reset > now
+
+
+def stored_hand_move_capacity_refusal(group: ClaudeGroup, target: str, directory: Path) -> MoveRefused | None:
+    """Read the saved windows for the destination's current sign-in."""
+    identity = account_identity(directory)
+    if not isinstance(identity, (agent_accounts.NumberedAccount, agent_accounts.UnnotedLogin)):
+        return None
+    usage = usage_store.load().get(usage_store.key("Claude", identity.login), {})
+    now = datetime.now(timezone.utc)
+    weekly_empty = _stored_window_empty(usage.get("weekly"), now)
+    fable_empty = _stored_window_empty(usage.get("weekly_fable"), now)
+    families: frozenset[refusals.ModelFamily | refusals.UnknownFamily] = (
+        hand_move_model_families(group) if fable_empty and not weekly_empty else frozenset())
+    return hand_move_capacity_refusal(group, target, weekly_empty, fable_empty, families)
+
+
 def group_label(groups: GroupAccounts, group: ClaudeGroup) -> str | GroupNotConfigured:
     """Use the showrunners account until the producers group has a selection."""
     label = groups.get(role_map.effective_claude_group(groups, group), GROUP_NOT_CONFIGURED)
@@ -3532,13 +3623,20 @@ def _write_group_selection(change: RoleMapChange, hand_wait: moves.HandMoveWait 
     waiting = False
     while True:
         try:
-            if completion:
+            if (hand_wait is not None and hand_wait.initiator is moves.MoveInitiator.CONSOLE
+                    and not role_map.is_role_map_host()):
+                refusal = role_map.ssh_role_map(
+                    ("role-map-write", json.dumps(asdict(change)), "--check-move-capacity")).strip()
+                if refusal:
+                    raise GroupMoveTargetRefused(refusal)
+            elif completion:
                 write_role_map(change, completion=True)
             else:
                 write_role_map(change)
             return
-        except AccountsError as error:
-            remote_error = error.__cause__.__cause__ if error.__cause__ is not None else None
+        except (AccountsError, role_map.RemoteCommandRefused) as error:
+            remote_error = error if isinstance(error, role_map.RemoteCommandRefused) else (
+                error.__cause__.__cause__ if error.__cause__ is not None else None)
             reason = str(remote_error) if isinstance(remote_error, role_map.RemoteCommandRefused) else ""
             if reason == moves.USER_STOP_REASON or str(error) == moves.USER_STOP_REASON:
                 raise moves.GroupAdmissionClosed(moves.USER_STOP_REASON) from error
@@ -4459,6 +4557,10 @@ def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: s
 
     def prepare_target() -> None:
         nonlocal target_notices
+        if not dry_run and initiator is moves.MoveInitiator.CONSOLE and role_map.is_role_map_host():
+            refusal = stored_hand_move_capacity_refusal(group, target, claude_account_dir(target))
+            if refusal is not None:
+                raise GroupMoveTargetRefused(refusal.reason)
         checked = check_move_target(target, now, repair=not dry_run, account_config=account_config)
         if isinstance(checked, MoveRefused):
             raise GroupMoveTargetRefused(checked.reason)
@@ -8993,6 +9095,7 @@ def _parser() -> argparse.ArgumentParser:
     _ = counts_fetch.add_argument("--counts-lock", type=int, required=True)
     writer = commands.add_parser("role-map-write")
     _ = writer.add_argument("change")
+    _ = writer.add_argument("--check-move-capacity", action="store_true", help=argparse.SUPPRESS)
     _ = commands.add_parser("next-read")
     next_writer = commands.add_parser("next-write")
     _ = next_writer.add_argument("entries")
@@ -9468,6 +9571,12 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                     forwarded = moves.ForwardedHandMove(change.move_id) if change.cause == "by hand" else None
                     try:
                         with claim_group_selection(change.role, wait=forwarded):
+                            if options.check_move_capacity:
+                                refusal = stored_hand_move_capacity_refusal(
+                                    change.role, change.label, claude_account_dir(change.label))
+                                if refusal is not None:
+                                    print(refusal.reason)
+                                    return 0
                             write_role_map(change)
                     except moves.QuotaCheckHolds:
                         raise GroupHeldByQuotaCheck() from None

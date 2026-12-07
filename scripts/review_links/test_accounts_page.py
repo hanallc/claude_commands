@@ -5033,7 +5033,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     selected_roles=("producers", "showrunners", "units")),
             replace(status_row("claude2"), weekly_left_percent=0, fable_left_percent=0),
             replace(status_row("claude3"), fable_left_percent=0),
-            replace(status_row("claude4"), fable_left_percent=20),
+            replace(status_row("claude4"), weekly_left_percent=0.4, fable_left_percent=0.4),
         )
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT,
                                          first_next_moves=accounts.FirstNextMoveEntries())
@@ -5071,11 +5071,19 @@ window.fetch=(path,options)=>options?.method==='POST'
   timing('now').click();target('claude3').click();
   blocked('claude3 has no Fable capacity left (0%). The showrunners run on Fable and cannot move to it now.',
    'the showrunner profile selects Fable');
-  target('claude4').click();check(!save.disabled,'a target with capacity enables Save');
+  const positive=target('claude4');
+  positive.click();check(!save.disabled,'a target with capacity enables Save');
+  const meters=positive.closest('label');
+  check(meters.querySelector('.move-all').textContent==='0.4%' &&
+   meters.querySelector('.move-fable').textContent==='0.4%','both meters show positive balances below 1%');
   save.click();await new Promise(resolve=>setTimeout(resolve,0));
   check(posts.length===1 && field('[data-move-error]').textContent===
    'claude4 has 0% left this week. The showrunners cannot move to it now.',
    'a stale page shows the server refusal');
+  check(save.disabled,'the stale Move now stays disabled');
+  save.click();check(posts.length===1,'Save does not repeat the refused request');
+  timing('reset').click();check(!save.disabled,'the same target can still be scheduled');
+  timing('now').click();check(save.disabled,'the refusal applies when returning to Move now');
   field('[data-move-cancel]').click();start('producers');
   target('claude3').click();timing('now').click();
   blocked('claude3 has no Fable capacity left (0%). The producers run on Fable and cannot move to it now.',
