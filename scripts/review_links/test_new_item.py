@@ -199,17 +199,27 @@ class NewItemTests(ServerFixture):
             _ = self.run_main("chore", "bob", "Check the chart.")
 
     def test_new_item_command_checks_title_before_saving_a_draft(self) -> None:
-        title = "Show the next check ".ljust(200 - len("Enhancement: "), "x")
-        code, output, error = self.run_main("enhancement", "bob", title + "x")
+        title = "Show the next check ".ljust(200, "x")
+        code, output, error = self.run_main("task", "bob", title + "x")
         self.assertEqual((code, output), (new_item.Outcome.FAILED, ""))
         self.assertIn("201 characters. The limit is 200.", error)
-        self.assertIn("An Enhancement title states the new ability.", error)
+        self.assertIn("A title states the work to do.", error)
         self.assertEqual(self.server.posts, [])
         self.assertFalse((self.folder / "state").exists())
         status = "Check " + "the display and " * 40 + "the settings."
-        code, _, error = self.run_main("enhancement", "bob", title + "\n" + status)
+        code, _, error = self.run_main("task", "bob", title + "\n" + status)
         self.assertEqual((code, error), (new_item.Outcome.FILED, ""))
         self.assertEqual(len(self.server.posts), 1)
+
+    def test_new_item_command_sends_a_long_bug_or_enhancement_description(self) -> None:
+        # List 2493: nate's words for a Bug or an Enhancement are the description, not a title.
+        words = "Show the next check ".ljust(305, "x")
+        for count, kind in enumerate(("bug", "enhancement"), 1):
+            with self.subTest(kind=kind):
+                code, _, error = self.run_main(kind, "bob", words)
+                self.assertEqual((code, error), (new_item.Outcome.FILED, ""))
+                self.assertEqual(len(self.server.posts), count)
+                self.assertEqual(self.server.posts[-1]["words"], words)
 
     def test_scheduled_menu_and_custom_rules_save_the_named_owner_and_read_back(self) -> None:
         folder = self.config.parent
@@ -930,8 +940,7 @@ class NewItemServerTests(unittest.TestCase):
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
         cases: tuple[tuple[str, new_item_dialog.SubmissionKind | new_item_dialog.ListKind, str], ...] = (
-            ("list", new_item_dialog.SubmissionKind.BUG, ""),
-            ("review", "enhancement", "Enhancement: "),
+            ("list", "task", ""),
         )
         with (mock.patch.object(server.server, "review_cache", cache),
               mock.patch.object(server.server, "delivery_status", case.status),
@@ -980,6 +989,38 @@ class NewItemServerTests(unittest.TestCase):
                     self.assertEqual(replay.status, 200, replay.body)
                     self.assertEqual(json.loads(replay.body)["list_number"], number)
                     _ = write_config_fixture(conf.path("the_list"), "max_chars.title=200\n")
+
+    def test_new_item_send_files_a_long_bug_or_enhancement_description(self) -> None:
+        # List 2493: nate's words for a Bug or an Enhancement are the description, not a title.
+        server = test_serve.ReviewLinksServerTests()
+        self.addCleanup(server.doCleanups)
+        server.setUp()
+        case = server.review_fixture()
+        keeper = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
+        _ = write_config_fixture(conf.path("the_list"), "max_chars.title=200\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        first_line = "Show the next check ".ljust(305, "x")
+        cases: tuple[tuple[str, new_item_dialog.SubmissionKind | new_item_dialog.ListKind, str], ...] = (
+            ("list", new_item_dialog.SubmissionKind.BUG, ""),
+            ("review", "enhancement", "Enhancement: "),
+        )
+        with (mock.patch.object(server.server, "review_cache", cache),
+              mock.patch.object(server.server, "delivery_status", case.status),
+              mock.patch.object(change_page, "send_to_staff")):
+            for page, kind, prefix in cases:
+                with self.subTest(page=page, kind=kind):
+                    request = new_item_dialog.NewItemRequest(
+                        "r6-" + uuid4().hex, kind, keeper.id, first_line + "\nMore words.",
+                        new_item_dialog.NoEvidence(), page=page, page_recipient=new_item_dialog.PageRecipient.PRODUCER)
+                    response = server.new_item_http(server.new_item_body(request), finished=True)
+                    self.assertEqual(response.status, 200, response.body)
+                    number = cast(dict[str, object], json.loads(response.body))["list_number"]
+                    item = the_list.load(keeper.id, f"L{number}")
+                    self.assertEqual(item.title, (prefix + first_line)[:120])
+                    self.assertIn(first_line, item.latest_status)
 
     def test_scheduled_send_checks_instruction_title_before_filing(self) -> None:
         server = test_serve.ReviewLinksServerTests()
