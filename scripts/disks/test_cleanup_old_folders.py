@@ -70,8 +70,8 @@ class CleanupTests(unittest.TestCase):
         _ = self.configuration.write_text(
             f"[cleanup]\ncleanup.dead.natedev={dead}\ncleanup.dead.mac={dead}\n"
             + f"cleanup.list_only.natedev={self.build / 'sccache'}\n"
-            + "cleanup.list_only.mac=~/build/slot\ncleanup.list_only_reason.natedev=shared tool cache\n"
-            + "cleanup.list_only_reason.mac=bob's hand step\n")
+            + "cleanup.list_only.mac=~/build/kept\ncleanup.list_only_reason.natedev=shared tool cache\n"
+            + "cleanup.list_only_reason.mac=kept by hand\n")
         _ = (self.configuration.parent / "mac_test.conf").write_text("# range: 5e-324..\nfloor_sweep_timeout_s=17\n")
 
     def candidate(self, name: str = "old", *, home: Path | None = None) -> Path:
@@ -2572,7 +2572,7 @@ assert not loaded, sorted(loaded)
 
     def test_list_only_takes_priority_over_dead_config(self) -> None:
         cases = (
-            (cleanup_old_folders.Machine.MAC, self.home / "build/slot", "bob's hand step"),
+            (cleanup_old_folders.Machine.MAC, self.home / "build/kept", "kept by hand"),
             (cleanup_old_folders.Machine.NATEDEV, self.build / "sccache", "shared tool cache"),
         )
         for machine, path, reason in cases:
@@ -2592,6 +2592,17 @@ assert not loaded, sorted(loaded)
                     self.assertEqual((status, errors), (0, ""))
                     self.assertIn(f"{str(path)!r}\tunknown\tkept: {reason}, list only; ", output)
                     self.assertIn(removal_guard.RefusalReason.MOUNT.value, output)
+
+    def test_a_machine_without_list_only_keys_keeps_no_folder_by_setting(self) -> None:
+        path = self.candidate("kept", home=self.home / "build")
+        _ = self.configuration.write_text(f"[cleanup]\ncleanup.dead.natedev={path}\ncleanup.dead.mac={path}\n"
+                                          + f"cleanup.list_only.natedev={self.build / 'sccache'}\n"
+                                          + "cleanup.list_only_reason.natedev=shared tool cache\n")
+        with mock.patch.object(cleanup_old_folders, "local_machine", return_value=cleanup_old_folders.Machine.MAC):
+            status, output, errors = self.command()
+        self.assertEqual((status, errors), (0, ""))
+        self.assertIn(f"{str(path)!r}", output)
+        self.assertNotIn("list only", output)
 
     def test_list_only_cache_preserves_the_scan_error(self) -> None:
         cache = self.candidate("sccache", home=self.build)

@@ -1834,8 +1834,8 @@ class OperatingSystemReader:
         else:
             shape = memory_trace.GeneralTraceShape(host, record.repo_identity or record.worktree or record.repo,
                                                   record.step, argv)
-        worker.submit(memory_trace.TraceGrant(record.reservation_id, shape, reservation_row(record),
-                                              wall, self.clock.monotonic(), record.trace_sampling))
+        worker.start(memory_trace.TraceGrant(record.reservation_id, shape, reservation_row(record),
+                                             wall, self.clock.monotonic(), record.trace_sampling))
 
     def release_trace(self, record: ReservationRecord, ending: ReservationEnding,
                       wall: float) -> None:
@@ -1852,7 +1852,7 @@ class OperatingSystemReader:
                         and "reservation_id" in row and isinstance(entry.step.measured, records.MeasuredMemory)
                         and isinstance(entry.step.measured.peak_history, records.TestPhaseStarted)}
             if reserves:
-                self.traces.submit(reserves)
+                self.traces.record_reserves(reserves)
 
     def raise_failure(self) -> None:
         with self.lock:
@@ -5491,7 +5491,7 @@ class AdmissionServer:
                                  ) -> records.AwsGateLimitReached | records.NoAwsGateRefusal:
         configuration = self.configuration
         if isinstance(configuration, gate.UsableAdmissionConfiguration):
-            limit = configuration.cloud_gate_slots
+            limit = configuration.cloud_gate_lane_count
             if limit is not None and slots_used >= limit:
                 return records.AwsGateLimitReached(slots_used, limit)
         return records.NoAwsGateRefusal()
@@ -5522,7 +5522,7 @@ class AdmissionServer:
         if not waiting_cloud and not self.pending_cloud_groups:
             return False
         config = configuration.config
-        slots = configuration.cloud_gate_slots
+        slots = configuration.cloud_gate_lane_count
         groups = self._cloud_groups((waiting for _, waiting in waiting_cloud), configuration.cloud_gate_lane)
         disconnected = min((group_orders[key] for key in self.pending_cloud_groups if key not in groups), default=None)
         used = self._cloud_slots_used()
@@ -5562,7 +5562,7 @@ class AdmissionServer:
                        ) -> records.QueueRead | wire.CloudQueueRead:
         rows: list[wire.CloudRow] = []
         reservations = [record for record in self.reservations.values() if isinstance(record.place, wire.CloudPlace)]
-        slots = configuration.cloud_gate_slots
+        slots = configuration.cloud_gate_lane_count
         recorded_launch = False
         for record in reservations:
             place = record.place
@@ -7643,7 +7643,9 @@ done
         if (isinstance(retry, placement.RetryAt)
                 and (destination.provider == "scaler" or guest)
                 and isinstance(report, placement.TerminalAttemptReport)
-                and isinstance(report.outcome, placement.PrelaunchRefused)
+                and (isinstance(report.outcome, placement.PrelaunchRefused)
+                     or isinstance(report.outcome, placement.AttemptDeclined)
+                     and report.outcome == placement.AWS_GATE_MACHINE_FAILURE)
                 and not (guest and report.outcome == GUEST_SETTLED_WITHOUT_START)):
             # The decline wait closes the target first; after it, the target needs a reading taken after the decline.
             if retry.deadline > self.clock.now():
@@ -8652,7 +8654,7 @@ done
                     gpu_key = self.placement_host_keys.get((request.episode, destination))
                     evidence = (self.host_evidence(gpu_key) if gpu_key is not None else
                         placement.EvidenceNeeded(placement.TARGET_READING_UNAVAILABLE))
-                    slots = self.configuration.hana_gpu_slots if isinstance(
+                    slots = self.configuration.hana_gpu_lane_count if isinstance(
                         self.configuration, gate.UsableAdmissionConfiguration) else 0
                     try:
                         test_slots = (None if hana_cpu else target_config.lane_count(target_config.lane_limit(
@@ -9199,6 +9201,8 @@ done
                 return False
         refusal: placement.AttemptCancelled | placement.PrelaunchRefused | gate_dispatch.NoWorkerRefusal = (
             gate_dispatch.NoWorkerRefusal())
+        machine_failure = (isinstance(report, placement.TerminalAttemptReport)
+                           and report.outcome == placement.AWS_GATE_MACHINE_FAILURE)
         if (saved.aws_refusal != "none" and isinstance(report, placement.TerminalAttemptReport)
                 and isinstance(report.outcome, placement.AttemptCancelled)):
             refusal = report.outcome
@@ -9207,11 +9211,11 @@ done
             refusal = gate_dispatch.worker_refusal(record.folders[-1])
         key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
         if (isinstance(refusal, placement.AttemptCancelled) and saved.aws_refusal == "none"
-                or isinstance(refusal, placement.PrelaunchRefused)
+                or isinstance(refusal, placement.PrelaunchRefused) and not machine_failure
                 and (isinstance(report, placement.NoTerminalReport)
                      or isinstance(report.outcome, (placement.PrelaunchRefused, placement.AttemptDeclined))
                      and report.outcome != refusal)):
-            # The worker runs main code, so its final refusal takes precedence over an old caller's retryable decline.
+            # The worker's refusal takes precedence over a generic decline from an old caller.
             report = (replace(report, outcome=refusal) if isinstance(report, placement.TerminalAttemptReport)
                       else placement.TerminalAttemptReport(refusal,
                           placement.DispatchPathPending("launch settlement is pending"), self.clock.now()))
@@ -9237,6 +9241,7 @@ done
         path = placement.DispatchPathSettled()
         if (isinstance(report, placement.TerminalAttemptReport)
                 and (isinstance(refusal, placement.AttemptCancelled) or isinstance(report.outcome, placement.AttemptCompleted)
+                     or settlement == "launch ended" and report.outcome == placement.AWS_GATE_MACHINE_FAILURE
                      or settlement == "no launch" and isinstance(report.outcome, placement.PrelaunchRefused)
                      or settlement == "no launch" and isinstance(report.outcome, placement.AttemptCancelled)
                      and isinstance(report.path, placement.DispatchPathSettled))):

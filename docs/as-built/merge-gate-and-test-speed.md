@@ -342,7 +342,7 @@ The gate bucket blocks public access, requires HTTPS, encrypts objects, and remo
 | `machines` | Four CPU types | Read each type's kind and vCPUs. Use list order to break a price tie. |
 | `test_machines` | Two enabled GPU types and one off | List the trial types and their vCPUs. Add `off` as the fourth word to disable a type. |
 | `cap.trial` | `1.00` | Limit each test machine trial's Spot price in USD per hour. |
-| `slots` | `9` | Supply the later queue limit. |
+| `trial_module_limit` | `9` | Limit the module count of one paired trial. |
 | `lifetime_minutes` | `20` | Bound preparation, tests, and result delivery. |
 | `root_gib` | `40` | Hold the disposable system and checkout. |
 | `cap.claude-aws.claude_commands` (`build_targets.conf`) | `0.80` | Limit the Spot price and cost reservation. |
