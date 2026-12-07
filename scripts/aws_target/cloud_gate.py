@@ -1809,13 +1809,15 @@ class GateWorker:
                 limit = float(str(launch.get('gate_time_limit_s', 0)))
                 if not limit and request.get('task') != 'paired':
                     print(f'Gate time limit disabled: no passing history for {self.size_vcpus} vCPUs', flush=True)
-                began = 0.0
-                deadline = float('inf')
+                test_deadline = float('inf')
+                result_deadline = float('inf')
                 ec2_outage = _PollOutage()
                 s3_outage = _PollOutage()
                 bucket = ledger.text(deployment, 'bucket')
                 downloaded_log_etag = ''
-                instance_check_s = settings().whole('instance_check_s')
+                values = settings()
+                instance_check_s = values.whole('instance_check_s')
+                result_margin_s = values.number('result_margin_s')
                 next_instance_check = time.monotonic()
                 # The box pushes gate.log every log_push_s; no new log for unreachable_wait_s means it is unreachable.
                 # A paired trial pauses the pushes while it measures, so only the EC2 state shows that it lives.
@@ -1824,13 +1826,13 @@ class GateWorker:
                 last_answer = time.monotonic()
                 while self.clock() < ledger.instant(request, 'expires'):
                     now = time.monotonic()
-                    deadline_reached = now >= deadline
+                    result_deadline_reached = now >= result_deadline
                     stop_reason = ''
                     stop_code = ''
                     silent_s = 0.0
                     ec2_error: AwsUnavailable | None = None
                     transfer_error: AwsUnavailable | subprocess.TimeoutExpired | None = None
-                    if deadline_reached or now >= next_instance_check:
+                    if result_deadline_reached or now >= next_instance_check:
                         next_instance_check = now + instance_check_s
                         try:
                             regional_api = self.regional_api(self.box_region)
@@ -1906,9 +1908,11 @@ class GateWorker:
                                 # AWS ends the box in two minutes, so the next box starts now.
                                 stop_code = notice_code
                                 stop_reason = f'The box received the AWS Spot interruption notice ({notice_code})'
-                            if not began and 'Runner: ' in (folder / 'gate.log').read_text():
-                                began = time.monotonic()
-                                deadline = began + limit if limit else float('inf')
+                            if limit and test_deadline == float('inf') and 'Runner: ' in (folder / 'gate.log').read_text():
+                                test_deadline = time.monotonic() + limit
+                                # The guest needs time to stop its tests and upload the final log and result.
+                                result_deadline = test_deadline + result_margin_s
+                                next_instance_check = min(next_instance_check, test_deadline)
                         s3_outage.reset()
                     except subprocess.TimeoutExpired as error:
                         # Time when S3 cannot be read is not silence from the box.
@@ -1925,10 +1929,10 @@ class GateWorker:
                         if stop_code in SPOT_INTERRUPTION_CODES:
                             interruption_code = stop_code
                         raise GateMachineLost(stop_reason)
-                    if silent_s >= unreachable_wait_s:
+                    if now < test_deadline and silent_s >= unreachable_wait_s:
                         raise GateMachineLost(f'unreachable: the box sent no log for {silent_s:.0f} seconds '
                                          + f'({target_config.UNREACHABLE_WAIT_KEY}={unreachable_wait_s})')
-                    if deadline_reached:
+                    if result_deadline_reached:
                         if transfer_error is not None:
                             raise GateMachineLost('Artifact transfer failed at the gate deadline') from transfer_error
                         record_history_limit_stop(request, launch)

@@ -1014,6 +1014,8 @@ An open reservation or an unconfirmed launch keeps the assignment current until 
 A confirmed Spot interruption before a final result starts another cloud attempt.
 A lost box or a result with the wrong attempt, commit, or tree uses the same retry budget.
 A result transfer fault or a deadline without a complete result uses the same retry budget.
+After the guest test deadline, the controller allows `result_margin_s` for the final log and result.
+The box lifetime still limits result collection.
 A post-launch progress write fault uses the same retry budget.
 `spot_interruption_retries=2` permits two retries, which can reach another zone and then another region.
 The retry uses the next choice in the saved launch order.

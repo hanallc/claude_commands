@@ -33,6 +33,7 @@ from scripts.build_targets.gate_targets import TARGET_NOT_CONFIGURED
 from scripts.buildlog import treekey
 from scripts.copies import copies
 from scripts.lib import build_folders, process_stat
+from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.build_steps import (
     GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, gate_job_from_process,
 )
@@ -69,7 +70,7 @@ def write_gate(folder: Path, command: Sequence[str], status: int, diagnostic: st
         """))
 
 
-def run_gate_step(case: unittest.TestCase, argv: list[str]) -> subprocess.CompletedProcess[str]:
+def run_gate_step(case: unittest.TestCase, argv: list[str], *, starts: int = 1) -> subprocess.CompletedProcess[str]:
     with tempfile.TemporaryFile(mode="w+") as errors, redirect_stderr(errors):
         # Capture the gate child and the cleanup messages in the same stream.
         saved_stderr = os.dup(2)
@@ -81,7 +82,7 @@ def run_gate_step(case: unittest.TestCase, argv: list[str]) -> subprocess.Comple
             os.close(saved_stderr)
         _ = errors.seek(0)
         diagnostic = errors.read()
-    case.assertEqual(diagnostic.splitlines().count("gate fixture started"), 1, diagnostic)
+    case.assertEqual(diagnostic.splitlines().count("gate fixture started"), starts, diagnostic)
     return subprocess.CompletedProcess(argv, code, "", diagnostic)
 
 
@@ -168,12 +169,11 @@ class CheckpointGateTests(unittest.TestCase):
 
             write_gate(folder, GATE, 0, lease_fd=descriptor)
             # gate-step reads the caller's names from the environment it inherits (List 845).
-            with (mock.patch.object(first_step, "admitted_run") as place,
+            admitted = first_step.FirstStepAdmission(CopyQueuePosition("episode", 1), first_step.HandedOff(),
+                                                     folder / "assignment.json")
+            with (mock.patch.object(first_step, "admitted_run", return_value=nullcontext(admitted)) as place,
+                  mock.patch.object(admitted, "handoff") as handoff,
                   mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev,mac-linux"})):
-                handoff = mock.Mock()
-                admitted = mock.Mock(spec=first_step.FirstStepAdmission, handoff=handoff,
-                                     grant=first_step.HandedOff())
-                place.return_value = nullcontext(admitted)
                 result = run_gate_step(self, argv[2:])
                 self.assertEqual(result.returncode, 0, result.stderr)
                 place.assert_called_once_with(list(GATE), folder, targets=placement.GateTargets(
@@ -770,6 +770,45 @@ class CheckpointGatePlacementTests(unittest.TestCase):
             with self.subTest(merge_head=head):
                 self.check_exit_status(GATE_MACHINE_FAILURE_STATUS, retry_failed_steps=True, merge_head=head)
 
+    def test_prepared_checkpoint_uses_the_replacement_gate_verdict(self) -> None:
+        fixture = GatePlacementFixture(self)
+        aws = replace(fixture.guest, attempt="aws-attempt",
+                      destination=replace(fixture.guest.destination, provider="scaler", target="claude-aws"))
+        folder = fixture.step.folder
+        request = replace(fixture.request, constraints=replace(fixture.request.constraints,
+            candidates=(placement.PlacementCandidate(aws.destination), *fixture.request.constraints.candidates[1:])))
+        initial = admission_wire.Assignment(aws)
+        red = "lib/test_gate.py"
+        write_gate(folder, COMMAND, GATE_MACHINE_FAILURE_STATUS, "The AWS machine lost its verdict.\n")
+
+        def grant(placed: admission_wire.PlacementRequest) -> admission_wire.Assignment | admission_wire.LocalPlacementGranted:
+            self.assertEqual(placed, request)
+            if place.call_count == 1:
+                return initial
+            self.assertEqual(admission_wire.read_assignment(fixture.assignment_file), initial)
+            settlement.assert_called_once_with(admission_wire.SettlementRequest(aws))
+            write_gate(folder, COMMAND, 1, f"--- {red} exit=1 ---\n")
+            return fixture.local
+
+        def supervise(argv: list[str], checkout: Path, locks: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(checkout, folder)
+            self.assertEqual(locks, ())
+            return run_gate_step(self, argv[2:], starts=2)
+
+        with (PlacementFixture(), mock.patch.dict(os.environ),
+              mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(("claude-aws", "natedev"), ())),
+              mock.patch.object(first_step, "_gate_request", return_value=request),
+              mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(folder)),
+              mock.patch.object(admission_client, "request_settlement") as settlement,
+              mock.patch.object(first_step, "_placement_grant", side_effect=grant) as place,
+              mock.patch.object(admission_client, "cancel_placement", return_value=admission_wire.Ok()),
+              mock.patch.object(checkpoint_gate, "run_gate_step_command", side_effect=supervise)):
+            _ = os.environ.pop("BUILDLOG_PLACEMENT_FILE", None)
+            result = checkpoint_gate.run_test_command(COMMAND, folder)
+        self.assertEqual(place.call_args_list, [mock.call(request)] * 2)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(checkpoint_gate.red_names(COMMAND, result.stderr), frozenset({red}))
+
     def test_silent_guest_output_does_not_select_a_flaky_test(self) -> None:
         fixture = GatePlacementFixture(self)
         run = mock.Mock(side_effect=[fixture.refuse_guest(), subprocess.CompletedProcess(COMMAND, 0, "", "")])
@@ -824,15 +863,15 @@ class CheckpointGatePlacementTests(unittest.TestCase):
               mock.patch.object(build_folders, "tool_folder", side_effect=tool_folder),
               mock.patch.object(admission_client, "_connect", side_effect=FileNotFoundError("fixture socket is gone")),
               mock.patch.object(admission_client, "acquire_placement",
-                  return_value=admission_wire.Assignment(fixture.guest)) as acquire,
+                  side_effect=[admission_wire.Assignment(fixture.guest), admission_protocol.AdmissionUnavailable("no socket")]) as acquire,
               mock.patch.object(checkpoint_gate, "run_test_command", side_effect=run) as runner,
               redirect_stdout(io.StringIO())):
             _ = os.environ.pop("BUILDLOG_PLACEMENT_FILE", None)
             with self.assertRaises(checkpoint_gate.Stop) as stopped:
                 _ = checkpoint_gate.run_test_steps(fixture.production, [fixture.step], frozenset(), frozenset(), fixture.log)
         self.assertEqual(stopped.exception.state, "blocked")
-        fixture.report_failure.assert_not_called()
-        acquire.assert_called_once_with(fixture.request)
+        fixture.report_failure.assert_called_once_with(fixture.refusal)
+        self.assertEqual(acquire.call_args_list, [mock.call(fixture.request)] * 2)
         runner.assert_called_once_with(COMMAND, fixture.step.folder, merge_head="")
         output = fixture.log.read_text()
         self.assertIn("Gate cleanup failed. no socket", output)
@@ -866,7 +905,7 @@ class CheckpointGatePlacementTests(unittest.TestCase):
                                                    frozenset(), fixture.log)
         self.assertEqual(stopped.exception.state, "blocked")
         self.assertIn("launch settlement", stopped.exception.detail)
-        connect.assert_called_once()
+        self.assertEqual(connect.call_count, 2)
         runner.assert_called_once_with(COMMAND, fixture.step.folder, merge_head="")
         output = fixture.log.read_text()
         self.assertIn("guest end unproven", output)

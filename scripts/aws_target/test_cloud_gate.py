@@ -1248,7 +1248,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 stopped = attempt in ('spot-deadline', 'spot-list-timeout', 'spot-boot-log-timeout')
                 started = self.now
                 poll_s = {'spot-during-list': '13', 'ec2-recovered': '3'}.get(attempt, '15')
-                numeric_settings(config, {'result_poll_s': poll_s, 'observe_outage_s': '10'})
+                numeric_settings(config, {'result_poll_s': poll_s, 'observe_outage_s': '10', 'result_margin_s': '10'})
                 if attempt == 'ec2-recovered':
                     _ = config.write_text(re.sub(r'(?m)^instance_check_s=.*$', 'instance_check_s=3', config.read_text()))
 
@@ -1259,9 +1259,10 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                         fake.state_reason = {'Code': 'Server.SpotInstanceTermination'}
                         seconds -= 1
                     self.advance(seconds)
-                    if attempt in ('list-timeout', 'spot-list-timeout'):
+                    if attempt == 'spot-list-timeout' or (attempt in ('list-timeout', 'ec2-recovered')
+                                                          and self.now - started >= 24):
                         fake.read_timeouts = ['list-objects-v2']
-                    if attempt == 'result-timeout':
+                    if attempt == 'result-timeout' and self.now - started >= 24:
                         fake.has_result = True
                         fake.read_timeouts = ['get-object']
                     if attempt == 'spot-boot-log-timeout':
@@ -1295,7 +1296,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.assertTrue(fake.terminated)
                 self.assertFalse(fake.read_timeouts)
                 self.assertEqual(sum('list-objects-v2' in command for command in fake.commands),
-                                 {'spot-during-list': 3, 'ec2-recovered': 6}.get(attempt, 2))
+                                 9 if attempt == 'ec2-recovered' else 2 if stopped else 3)
                 if attempt == 'spot-boot-log-timeout':
                     stop.assert_not_called()
                     self.assertEqual(outcome, {'status': 'box-failed', 'reason': 'fixture boot failed'})
@@ -1342,6 +1343,41 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         launched, expired = (next(row for row in rows if row['result'] == result) for result in ('launched', 'expired'))
         self.assertEqual((expired['attempt'], expired['instance_type']), ('expires', launched['instance_type']))
         self.assertGreaterEqual(float(str(expired['time'])), ledger.instant(request, 'expires'))
+
+    def test_result_upload_can_finish_after_the_guest_time_limit(self) -> None:
+        attempt = 'late-result'
+        folder = self.root / attempt
+        folder.mkdir()
+        request = {**self.request, 'attempt': attempt, 'source_key': ''}
+        fake = FakeGateAws()
+        fake.has_result = False
+        fake.log = 'Runner: 1 module, whole machine, 32 CPUs\n'
+        fake.result = {**self.result(124), 'attempt': attempt, 'history_limit_stopped': True}
+        ledger.mapping(fake.result['record'])['id'] = 'gate-' + attempt
+        ledger.mapping(fake.result['gate'])['time_limit_report'] = 'time limit: fixture/test_ok.py'
+        guest_limit = 2
+        started = self.now
+        numeric_settings(self.root / 'cloud_gate.conf', {'result_poll_s': '3', 'result_margin_s': '10'})
+        _ = write_config_fixture(self.root / 'build_targets.conf', f'{target_config.UNREACHABLE_WAIT_KEY}=4\n')
+
+        def upload(seconds: float) -> None:
+            self.advance(seconds)
+            self.assertFalse(fake.terminated)
+            fake.has_result = self.now >= started + 9
+
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=fake),
+            self.book, self.settings, folder / 'reservation.cgroup', clock=lambda: self.now, pause=upload)
+        with (mock.patch.object(time, 'monotonic', side_effect=lambda: self.now),
+              mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(guest_limit, 2.0)),
+              mock.patch.object(limit_stops, 'record') as stop, redirect_stdout(StringIO())):
+            outcome = worker.execute(folder, request, self.deployment)
+        self.assertEqual(self.now - started, 9)
+        self.assertTrue(fake.terminated)
+        self.assertEqual(outcome['status'], 'complete')
+        result = cloud_gate.outcome_result(folder, outcome)
+        cloud_gate.validate_result(result, request)
+        self.assertEqual(gate_box.decode_run(result['gate']).jobs[0].returncode, 124)
+        stop.assert_called_once_with(limit_stops.ConfigLimit('gate', 'gate_time_limit_factor'), 2.0, 'gate commit')
 
     def test_finished_result_wins_when_polling_crosses_the_time_limit(self) -> None:
         import sqlite3
