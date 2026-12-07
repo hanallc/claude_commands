@@ -378,6 +378,7 @@ class ClaudeLauncherTests(unittest.TestCase):
         before = {path.name: path.read_bytes() for path in paths}
         environment = {**self.environment, "UNIT_RUN_DIR": str(parent),
             "PLAN_DELEGATE_BOARD_DIR": str(parent), "UNIT_RUN_ROOT": str(parent),
+            session_folder.ROOT_ENV: str(parent),
             "STAFF_FILE": str(paths[1]), "STAFF_ID": "parent-worker",
             "WORKER_STAFF_ID": "parent-worker", **build_fixture_sessions("parent-session"),
             "ROSTER_RUN_ROOT": str(parent),
