@@ -5976,6 +5976,30 @@ def switch_removal_list() -> int:
     return 0
 
 
+def _sweep_mac_unused_folders() -> None:
+    from scripts.build_queue import admission_records
+    from scripts.lib import waits
+
+    timeout = waits.read(waits.WaitSize.MAXIMUM).seconds
+    scripts = Path(__file__).resolve().parents[1]
+    # The queue checks the installed script path.
+    mac_queue_run = worktree_records.main_checkout_path("claude") / "scripts/mac_test/mac_queue_run.py"
+    caller, lifetime = os.pipe()
+    argv = [sys.executable, str(scripts / "lib/nix_env.py"), "exec", sys.executable, str(mac_queue_run),
+            "--kind", "run", "--what", "Sweep unused Mac build folders", "--package", "claude",
+            "--worktree", str(scripts.parent), "--caller-fd", str(caller), "--", "/bin/zsh", "-c",
+            '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lint/sweep.py" --unused-folders']
+    with (os.fdopen(caller, "rb"), os.fdopen(lifetime, "wb"), admission_records.default_owner("nightly"),
+          subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                           pass_fds=(caller,), start_new_session=True) as process):
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except BaseException:
+            process_group.stop_process_group(process)
+            raise
+        subprocess.CompletedProcess(argv, process.returncode, stdout, stderr).check_returncode()
+
+
 def sweep_unused_folders_all_machines() -> int:
     """Sweep unused build folders on natedev and the Mac."""
     status = 0
@@ -5985,30 +6009,21 @@ def sweep_unused_folders_all_machines() -> int:
                 if main(["--unused-folders"]):
                     raise RuntimeError("the build folder sweep failed")
             else:
-                scripts = Path(__file__).resolve().parents[1]
-                # The queue checks the installed script path.
-                mac_queue_run = worktree_records.main_checkout_path("claude") / "scripts/mac_test/mac_queue_run.py"
-                caller, lifetime = os.pipe()
-                with os.fdopen(caller, "rb"), os.fdopen(lifetime, "wb"):
-                    _ = subprocess.run([sys.executable, str(scripts / "lib/nix_env.py"), "exec",
-                                        sys.executable, str(mac_queue_run),
-                                        "--kind", "run", "--what", "Sweep unused Mac build folders", "--package", "claude",
-                                        # Give the queue the repository path so it can run from any directory.
-                                        "--worktree", str(scripts.parent), "--caller-fd", str(caller), "--", "/bin/zsh", "-c",
-                                        '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lint/sweep.py" --unused-folders'],
-                                       check=True, capture_output=True, text=True,
-                                       pass_fds=(caller,), start_new_session=True)
+                _sweep_mac_unused_folders()
         except (Exception, KeyboardInterrupt) as error:
             status = 1
             reason = "interrupted by SIGINT" if isinstance(error, KeyboardInterrupt) else " ".join(str(error).splitlines())
             detail = f"Nightly build folder sweep on {machine} failed: {reason}"
-            if isinstance(error, subprocess.CalledProcessError):
-                # The queue prints its refusal on stdout and the Mac queue prints its heading on stderr.
-                detail += " " + " ".join((cast(str, error.stderr or "") + cast(str, error.stdout or "")).splitlines())
+            if isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+                streams = (cast(str | bytes | None, error.stderr), cast(str | bytes | None, error.stdout))
+                output = "".join(stream.decode(errors="replace") if isinstance(stream, bytes) else stream or ""
+                                 for stream in streams)
+                if output:
+                    detail += " " + " ".join(output.splitlines())
             print(detail, flush=True)
             if switch.allowed(NIGHTLY_SWEEP_ALERT):
                 try:
-                    _ = subprocess.run(session_send.send_argv("--to", "builds", "--from", "nightly", "--text", detail),
+                    _ = subprocess.run(session_send.send_argv("--to", "builds", "--from", "nightly"), input=detail,
                                        check=True, capture_output=True, text=True, timeout=send_budget.seconds())
                 except (Exception, KeyboardInterrupt) as notice_error:
                     print(f"Nightly build folder sweep on {machine}: notice failed: "
