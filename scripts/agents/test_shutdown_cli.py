@@ -613,15 +613,17 @@ def session(session_id: str, name: str, pid: int) -> SessionRecord:
                          updatedAt=0, tmux="", formerNames=[])
 
 class NamedModelCommandTests(StaffTestCase):
-    def test_a_live_staff_role_refuses_a_named_model_edit(self) -> None:
+    def test_a_live_role_or_profile_refuses_a_named_model_edit(self) -> None:
         name = "fixture-i1716-model-5-producer"
         row = fixture_member("producer", name=name, runtime_id=fixture_runtime_id(name))
         registry = write_registry(self.root / "models.conf", {"producer_defaults": {"model": "claude:opus:high"}})
         before = registry.read_bytes()
         with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}):
-            for selector, flags in ((name, []), (str(row.id), ["--dry-run"])):
-                with self.subTest(selector=selector), redirect_stderr(io.StringIO()) as errors:
-                    status = shutdown.main(["set-model", "producers", "opus", "high", "--member", selector, *flags])
+            for role, selector, flags in (("producers", name, []), ("producers", str(row.id), ["--dry-run"]),
+                                          ("astra-designer", "fixture-i1716-design-5", []),
+                                          ("astra-reviewer", "fixture-i1716-review-5", ["--dry-run"])):
+                with self.subTest(role=role, selector=selector), redirect_stderr(io.StringIO()) as errors:
+                    status = shutdown.main(["set-model", role, "opus", "high", "--member", selector, *flags])
                     self.assertEqual(status, 2)
                     self.assertIn("--member requires a test role", errors.getvalue())
                     self.assertEqual(registry.read_bytes(), before)

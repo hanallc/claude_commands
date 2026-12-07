@@ -11,7 +11,7 @@ Use a model name from `models.conf`.
 `astra-reviewer` saves the review default and updates live review sessions.
 The command reports each session that it cannot update.
 
-Use `--member NAME` for a test role or a named design or review profile.
+Use `--member NAME` for a test role or a named test profile for design or review.
 Select a namesake test unit by staff ID or `SHOWRUNNER/UNIT`.
 Use `agents set-model units --member STAFF_ID --remove-override` to remove an override and show the inherited profile.
 

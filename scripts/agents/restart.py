@@ -1403,9 +1403,9 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 profile = models_registry.producer_launch_settings(name=row.name, configuration=configuration)
                 expectation = pane_record.producer_launch_request(
                     row, row.current_session, Path(folder), selected_home, profile, configuration)
-                environment = expectation.environment(environment)
             else:
                 expectation = pane_launch.ProducerLaunchRequest(row.id, row.current_session, kind, Path(folder), selected_home)
+            environment = expectation.environment(environment)
         prepared = herdr.prepare_session_environment(str(row.current_session), str(folder), environment, remove)
         if isinstance(prepared, nix_env.Refused):
             raise OSError(str(prepared))

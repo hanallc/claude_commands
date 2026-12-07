@@ -1953,7 +1953,7 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                   member: session_folder.Member | session_folder.FolderOwner = session_folder.FolderOwner.LOOK_UP_SESSION,
                   source: AgentLaunchIdentity | BackgroundClaudeWorker = AgentLaunchIdentity.RESOLVE_FROM_REQUEST,
                   ) -> int:
-    from scripts.production import staff
+    from scripts.production import development_roles, staff
 
     try:
         environment = environment.copy()
@@ -1994,7 +1994,8 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
             if not isinstance(row, member_launch.LaunchWithoutStaff):
                 from scripts.herdr import pane_launch
 
-                if (row.kind == "producer" and pane_launch.producer_launch_request_key(row.id) in environment
+                if (row.kind == "producer" and development_roles.is_test_role(row.name)
+                        and pane_launch.producer_launch_request_key(row.id) in environment
                         and environment.get(models_registry.OPERATION_ENVIRONMENT[0])):
                     configuration = models_registry.launch_snapshot(environment)
                     configured = member_launch.configured_launch(row.id, worker_family=tool, configuration=configuration)

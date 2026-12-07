@@ -846,7 +846,7 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = model_command.add_argument("role", metavar="ROLE")
     _ = model_command.add_argument("model", metavar="MODEL", nargs="?", default="")
     _ = model_command.add_argument("effort", metavar="EFFORT", nargs="?", default="")
-    _ = model_command.add_argument("--member", default="", help="Select a test role or a named design or review profile.")
+    _ = model_command.add_argument("--member", default="", help="Select a test role or a named test profile for design or review.")
     _ = model_command.add_argument("--remove-override", action="store_true", help="Remove the selected named override.")
     _ = model_command.add_argument("--account", help="Check the selected numbered account with --dry-run.")
     _ = model_command.add_argument("--request-id", default="", help="Identify the request.")

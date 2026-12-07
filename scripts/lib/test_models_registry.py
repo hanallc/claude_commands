@@ -172,18 +172,33 @@ def claude_catalog_environment(directory: Path, targets: Mapping[str, str]) -> d
 
 
 class RegistryPublicationTests(ScriptRepositoryTestCase):
-    def test_role_store_refuses_a_named_row_for_a_live_unit(self) -> None:
+    def test_role_store_refuses_a_named_row_for_a_live_role(self) -> None:
         path = write_registry(self.repo / "config/models.conf", {"roles": {"unit": "claude:opus:high"}})
         self.seed()
         before = path.read_bytes()
         environment = {**self.environment, "CONF_DIR": str(path.parent), "MODELS_CONFIG_PUBLISH": "0"}
-        for key in ("unit.fixture-i1716-unit", "unit.i1716-test-parent/fixture-i1716-unit"):
-            with self.subTest(key=key):
+        producer_id = staff.StaffId("i1716-registry-5-producer")
+        showrunner_id = staff.StaffId("i1716-registry-5-showrunner")
+        worker_id = staff.StaffId("i1716-registry-5-worker")
+        record = staff.StaffSnapshot((
+            staff.StaffRow(producer_id, "producer", "fixture-i1716-producer", staff.StaffRoot(),
+                           current_session=producer_id),
+            staff.StaffRow(showrunner_id, "showrunner", "fixture-i1716-showrunner", staff.StaffRoot(),
+                           current_session=showrunner_id),
+            staff.StaffRow(worker_id, "worker", "fixture-i1716-worker", staff.ReportsTo(showrunner_id),
+                           current_session=worker_id, role=staff.KnownWorkerRole("impl")),
+        ))
+        for key, role in (("unit.fixture-i1716-unit", "unit"),
+                          ("unit.i1716-test-parent/fixture-i1716-unit", "unit"),
+                          ("producer.fixture-i1716-producer", "producer"),
+                          ("showrunner.fixture-i1716-showrunner", "showrunner"),
+                          (f"worker.{worker_id}", "worker")):
+            with self.subTest(key=key), patch.object(staff, "initial_snapshot", return_value=record):
                 result = invoke_cli(models_registry, models_registry.main,
                                     ["role-store", "--task", key, "--value", "codex:gpt-test:high"],
                                     environment, self.repo)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn("named unit profiles require a test role", result.stderr)
+                self.assertIn(f"named {role} profiles require a test role", result.stderr)
                 self.assertEqual(path.read_bytes(), before)
 
     def test_role_store_saves_the_default_with_local_or_deferred_publication(self) -> None:

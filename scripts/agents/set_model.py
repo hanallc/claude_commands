@@ -800,7 +800,7 @@ def run(role_name: str, model: str, effort: str, *, member: str = "", account: s
     profile_role = "impl" if scope == "worker" and not member else scope
     record = staff.initial_snapshot() if member and not ad_hoc_role else staff.StaffSnapshot(())
     owner = models_registry.resolve_profile_owner(profile_role, member, record)
-    if isinstance(owner, models_registry.EnrolledProfileOwner) and not is_test_role(owner.name):
+    if isinstance(owner, (models_registry.EnrolledProfileOwner, models_registry.AdHocProfileOwner)) and not is_test_role(owner.name):
         raise ValueError(f"{owner.name}: --member requires a test role")
     actual = models_registry.resolve_owned_profile(owner, configuration)
     request = ModelRequest(scope, model, effort, account, request_id, remove_override)

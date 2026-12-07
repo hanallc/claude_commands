@@ -717,6 +717,26 @@ class StopResumeTests(unittest.TestCase):
             self.assertEqual(world.arguments, [])
             self.assertEqual(staff.initial_snapshot().rows, ())
 
+    def test_restart_gives_a_live_producer_the_launch_request(self) -> None:
+        with producer_first_fixture("claude") as world:
+            name = "fixture-i1716-restart-5-producer"
+            machine = remote.local_machine()
+            row = fixture_member("producer", name=name, runtime_id=world.identity,
+                                 doc=staff.LiveDoc(machine, world.folder),
+                                 worktree=staff.PresentWorktree(machine, world.folder))
+            with patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
+                    world.pane, herdr.PromptSubmissionNotRequired())) as launch:
+                pane = restart.start_row(row, staff.initial_snapshot(), world.case.client,
+                                         worker_scope=restart.WorkerRestartScope.SELECTED_ROWS)
+            self.assertEqual(pane, world.pane)
+            launch.assert_called_once()
+            child = cast(herdr.PreparedAgentEnvironment, launch.call_args.args[2])
+            request = cast(dict[str, str], json.loads(child.env[pane_launch.producer_launch_request_key(row.id)]))
+            self.assertEqual(request, {
+                "member": row.id, "session": row.current_session, "kind": "claude",
+                "folder": str(world.folder), "home": str(world.home),
+            })
+
     def test_producer_first_publication_uses_the_selected_launch_configuration(self) -> None:
         with producer_first_fixture("claude") as world:
             registry = world.case.root / "configuration/models.conf"
@@ -7728,6 +7748,8 @@ class StopResumeTests(unittest.TestCase):
                 self.process.side_effect = [sessions.LiveSessionProcess(456), sessions.SessionNotLive()]
                 if family == "codex":
                     set_producer_profile("codex:gpt-test:high")
+                    registry = self.root / "configuration/models.conf"
+                    _ = write_registry(registry, {"roles": {"producer.own-codex": "claude:opus:high"}}, update=True)
                     _ = fixture_member("producer", name="own-codex", runtime_id=identity,
                                        backend=staff.CodexBackend(self.root / f".{source}"))
                     entry = self.entry.copy()

@@ -605,7 +605,10 @@ def _owner_for_role_key(key: registry_rows.RoleKey) -> ProfileOwner:
         selector = key.components[0]
     else:
         raise ValueError(f"{encoded}: expected a default or named profile")
-    return resolve_profile_owner(key.role, selector, record)
+    owner = resolve_profile_owner(key.role, selector, record)
+    if isinstance(owner, EnrolledProfileOwner) and not is_test_role(owner.name):
+        raise ValueError(f"{encoded}: named {key.role} profiles require a test role")
+    return owner
 
 
 def _profile_preconditions(text: str, scope: ProfileEditScope) -> dict[tuple[str, str], str]:
