@@ -29,6 +29,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypedDict, cast, overload
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 if __name__ == "__main__":
@@ -48,7 +49,7 @@ from scripts.production.record_store import has_line_break, state_root
 from scripts.production.issues import Issue, frontmatter, issue_text_header
 from scripts.lib import urgency
 from scripts.lib.urgency import Urgency, UrgencyError
-from scripts.lib.atomic_file import existing_writer_lock, sync_folder, write_locked_atomic, write_text_atomic
+from scripts.lib.atomic_file import existing_writer_lock, write_locked_atomic, write_text_atomic
 from scripts.lib.git_exclude import require_untracked_ignored
 from scripts.lib.user_zone import user_zone
 
@@ -862,7 +863,6 @@ class ScheduledUpdates(NamedTuple):
 
 DEFAULT_MINUTES = 15
 STALL_WATCH_INTERVAL_MINUTES = 1
-REFUSAL_SCAN_INTERVAL_MINUTES = 1
 
 
 class UpdatesOnDemand(NamedTuple):
@@ -1502,21 +1502,7 @@ def write_question_record(record: QuestionRecord, *, assign_id: bool = False,
     _write_question_text(record, text)
 
 
-@dataclass(frozen=True)
-class RefusalQuestionRead:
-    closed_refusals: frozenset[str]
-    open_question: QuestionRecord | NoOpenRefusalQuestion
-
-
-class NoOpenRefusalQuestion(Enum):
-    ABSENT = "no open refusal question"
-
-
-class RefusalOwnerFromStaff(Enum):
-    CURRENT = "resolve the current Review owner under the staff lock"
-
-
-def _refusal_owner(asker: staff.StaffRow, members: staff.StaffSnapshot) -> staff.StaffRow:
+def refusal_review_owner(asker: staff.StaffRow, members: staff.StaffSnapshot) -> staff.StaffRow:
     row = asker
     while row.kind != "showrunner" and (parent := members.parent_of(row)) is not None:
         row = parent
@@ -1530,108 +1516,74 @@ def _refusal_owner(asker: staff.StaffRow, members: staff.StaffSnapshot) -> staff
     return owner
 
 
-def file_refusal_question(owner: staff.StaffRow | RefusalOwnerFromStaff, asker: staff.StaffRow, now: datetime,
-                          refusals: dict[str, str], *, ready: bool) -> RefusalQuestionRead:
-    """Resolve and save the unit's question under the staff and Review locks."""
-    if isinstance(owner, staff.StaffRow):
-        return _save_refusal_question(owner, asker, now, refusals, ready=ready, members=staff.snapshot())
+@dataclass(frozen=True)
+class RefusalQuestion:
+    identity: str
+    action: str
+    command: str
+    reason: str
+    why: str
+    answers: tuple[tuple[str, str], ...]
+
+
+def file_refusal_question(asker: staff.StaffRow, now: datetime, draft: RefusalQuestion) -> QuestionRecord:
+    """Save a new refusal card under the current Review owner."""
     with staff.slot_operation(asker.id, asker.name):
         members = staff.snapshot()
         current = members.by_id(asker.id)
         if current is None:
             raise ValueError(f"The staff row for {asker.name} is unavailable.")
-        return _save_refusal_question(_refusal_owner(current, members), current, now, refusals,
-                                      ready=ready, members=members)
+        owner = refusal_review_owner(current, members)
+        with wrap_question_locks(owner.id, wait=False):
+            return _save_refusal_question(owner, current, now, draft)
 
 
 def _save_refusal_question(owner: staff.StaffRow, asker: staff.StaffRow, now: datetime,
-                          refusals: dict[str, str], *, ready: bool, members: staff.StaffSnapshot) -> RefusalQuestionRead:
-    def ids(record: QuestionRecord) -> list[str]:
-        return [f"{asker.id}/{key}" if key.count("/") == 1 else key
-                for key in record.item.get("permission_refusals", [])]
+                          draft: RefusalQuestion) -> QuestionRecord:
+    title = f"{asker.name} is stopped: {draft.action}"
+    console_text.require(title, "list field")
+    body = "\n".join(("The permission check refused this command.", "",
+                       *(f"    {line}" for line in draft.command.splitlines()), "",
+                       draft.reason, "", "Why the unit ran the command", "", draft.why,
+                       "", "Answers", "",
+                       *(f"- **{answer}**. {effect}" for answer, effect in draft.answers)))
+    path = record_store.default_question_folder(owner.id) / f"question-{asker.id}-refusal-{uuid4().hex}.md"
+    item = OutstandingItem(since=now.strftime("%Y-%m-%dT%H:%M"), text=title, asked_by=asker.id,
+                           permission_refusals=[draft.identity], question=body)
+    record = QuestionRecord(path, owner.id, asker.id, item, "open")
+    _ = _publish_question(record, wait=False)
+    return record
 
-    def append(record: QuestionRecord, additions: dict[str, str], *, destination: staff.StaffId,
-               reopen: bool = False) -> QuestionRecord:
-        item = record.item.copy()
-        lines = item.get("question", "").splitlines()
-        if reopen:
-            lines.extend(("", "The work stopped again.", ""))
-            lines.extend(dict.fromkeys(additions.values()))
-            item["permission_refusal_reopened_by"] = min(additions)
-            item["permission_refusals_settled"] = ids(record)
-            _ = item.pop("after", None)
-            _ = item.pop("followup", None)
-            _ = item.pop("closed_by", None)
-            item["waiting_why"] = ""
-            if (withdrawal := item.pop("list_withdrawal", None)) is not None:
-                log = review_events.decode(item.get("review_log", ""))
-                event = review_events.ReviewLog(datetime.fromisoformat(withdrawal["closed_at"]), withdrawal["caller"],
-                                                "Withdrawn: " + withdrawal["words"])
-                item["review_log"] = review_events.encode(review_events.append(log, event))
-        else:
-            lines.extend(dict.fromkeys(line for line in additions.values() if line not in lines))
-        item["question"] = "\n".join(lines)
-        item["permission_refusals"] = [*ids(record), *additions]
-        updated = replace(record, status="open", item=item)
-        if destination == record.owner:
-            _ = _publish_question(updated, wait=False)
-            return updated
-        path = record_store.default_question_folder(destination) / record.path.name
-        if path.exists():
-            raise record_store.OccupiedRecordPath(str(path))
-        updated = replace(updated, path=path, owner=destination)
-        with question_numbers(wait=False) as numbers, record_store.keep_file_on_error(record.path):
-            text = _question_text(updated, new_record=True)
-            def move(new_path: Path, words: str) -> None:
-                write_text_atomic(new_path, words)
-                record.path.unlink()
-                sync_folder(record.path.parent)
 
-            _write_question_text(updated, text, numbers, write=move)
-        return updated
-
+def close_refusal_questions(asker: staff.StaffRow, now: datetime, identity: str | None = None) -> bool:
+    """Close matching refusal cards, including cards saved under former owners."""
     prefix = f"question-{asker.id}-refusal-"
-    prior_owners = (staff.StaffId(folder.parent.name)
-                    for folder in record_store.owner_state_paths(state_root(), "questions", strict=True)
-                    if any(path.name.startswith(prefix) for path in folder.iterdir()))
-    owners = tuple(dict.fromkeys((owner.id, *prior_owners)))
-    with wrap_question_locks(*owners, wait=False):
-        records = [read_question_record(path, identity) for identity in owners
-                   for path in record_store.stored_paths((record_store.default_question_folder(identity),), strict=True)
-                   if path.name.startswith(prefix)]
-        records = [record for record in records if record.asker == asker.id and "permission_refusals" in record.item]
-        closed = frozenset(key for record in records for key in
-                           (ids(record) if record.status == "closed" else record.item.get("permission_refusals_settled", [])))
-        remaining = {key: line for key, line in refusals.items() if key not in closed}
-        for record in records:
-            if record.status != "open":
-                continue
-            covered = ids(record)
-            additions = {key: line for key, line in remaining.items() if key not in covered}
-            available = members.by_id(record.owner)
-            destination = (record.owner if record.owner == owner.id or
-                           available is not None and available.kind == "showrunner" and record.owner not in members.pending_retire
-                           else owner.id)
-            updated = append(record, additions, destination=destination) if additions or destination != record.owner else record
-            return RefusalQuestionRead(closed, updated)
-        if not ready or not remaining:
-            return RefusalQuestionRead(closed, NoOpenRefusalQuestion.ABSENT)
-        daily = [record for record in records if record.item["since"][:10] == now.date().isoformat()]
-        sessions = {key.rsplit("/", 1)[0] for key in remaining}
-        for record in daily:
-            if sessions.intersection(key.rsplit("/", 1)[0] for key in ids(record)):
-                return RefusalQuestionRead(closed, append(record, remaining, destination=owner.id, reopen=True))
-        title = f"How should {asker.name} proceed?"
-        digest = hashlib.sha256(min(remaining).encode()).hexdigest()
-        folder = record_store.default_question_folder(owner.id)
-        path = folder / f"question-{asker.id}-refusal-{digest}.md"
-        body = "The permission check refused these actions. The session has no recorded resume."
-        item = OutstandingItem(since=now.strftime("%Y-%m-%dT%H:%M"), text=title, asked_by=asker.id,
-                               permission_refusals=list(remaining),
-                               question=title + "\n\n" + body + "\n\n" + "\n".join(dict.fromkeys(remaining.values())))
-        record = QuestionRecord(path, owner.id, asker.id, item, "open")
-        _ = _publish_question(record, wait=False)
-        return RefusalQuestionRead(closed, record)
+    folders = tuple(record_store.owner_state_paths(state_root(), "questions", strict=True))
+    found = False
+    for folder in folders:
+        paths = [path for path in folder.iterdir()
+                 if path.name.startswith(prefix) and path.suffix == ".md" and path.is_file()]
+        if not paths:
+            continue
+        owner = staff.StaffId(folder.parent.name)
+        with wrap_question_locks(owner, wait=False):
+            for path in paths:
+                record = read_question_record(path, owner)
+                if record.asker != asker.id or "permission_refusals" not in record.item:
+                    continue
+                ids = record.item["permission_refusals"]
+                if identity is not None and identity not in ids and identity.removeprefix(f"{asker.id}/") not in ids:
+                    continue
+                found = True
+                if record.status != "open":
+                    continue
+                item = record.item.copy()
+                events = review_events.decode(item.get("review_log", ""))
+                event = review_events.ReviewLog(now, asker.name, "work resumed")
+                item["review_log"] = review_events.encode(review_events.append(events, event))
+                item["closed_by"] = asker.name
+                _ = _publish_question(replace(record, item=item, status="closed"), wait=False)
+    return found
 
 
 @contextmanager
@@ -1800,7 +1752,7 @@ def move_reply_proof(path: Path, *, run: reply_proofs.ProofMoveRun, legacy_owner
 
 
 def question_review_event(item: OutstandingItem, now: datetime, who: str, words: str) -> review_events.ReviewLog:
-    """Identify the answer for the current opening of a refusal question."""
+    """Keep the answer identity on a refusal card that reopened under the old rules."""
     event = item.get("permission_refusal_reopened_by", "") if who == "nate" and words.startswith(
         ("answer: ", "feedback sent: ")) else ""
     return review_events.ReviewLog(now.astimezone(user_zone()), who, words, event)
