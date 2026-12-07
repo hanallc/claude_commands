@@ -6,7 +6,6 @@ import sys
 from collections.abc import Mapping
 from contextlib import redirect_stdout
 from dataclasses import dataclass
-from enum import Enum
 
 from scripts.lib import conf, tune
 from scripts.lib.waiting_rows import NAMED_ROWS
@@ -58,10 +57,6 @@ class UnknownMember:
         if self.matches:
             return f"{self.reference}: more than one match: {', '.join(self.matches)}. Use a path or a staff id."
         return f"{self.reference}: no active {' or '.join(kinds)} has this name or staff id."
-
-
-class MapRead(Enum):
-    CURRENT = "read the current producer map"
 
 
 @dataclass(frozen=True)

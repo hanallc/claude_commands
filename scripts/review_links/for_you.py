@@ -16,7 +16,7 @@ from http.client import HTTPConnection, HTTPException
 from ipaddress import IPv4Address
 from pathlib import Path
 from threading import Lock
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from scripts.for_you.action import (
     PRICE_READ_REQUESTER, ActionClearCheck, ActionListItem, ActionStore, ActionStoreError,
@@ -24,11 +24,14 @@ from scripts.for_you.action import (
 )
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, file_lock, tailscale
-from scripts.production import producer_map, record_store, staff, update_registration
+from scripts.production import record_store, staff, update_registration
 from scripts.rebuild import need
 from scripts.review_links import page_frame
 from scripts.statusline import rebuild_row
 from scripts.whoami import github_unlock
+
+if TYPE_CHECKING:
+    from scripts.production.producer_map import ProducerMapSnapshot
 
 
 @dataclass(frozen=True)
@@ -323,16 +326,17 @@ def action_row(record: UserAction, requester: str) -> ForYouRow:
 
 
 def requester_chain(requester: staff.StaffRow, members: staff.StaffSnapshot, *,
-                    producers: producer_map.ProducerMapSnapshot | producer_map.MapRead = producer_map.MapRead.CURRENT
-                    ) -> tuple[ActionRequesterName, ...]:
+                    producers: ProducerMapSnapshot | None = None) -> tuple[ActionRequesterName, ...]:
     """Find the requester and the staff above it for the action card."""
     chain = [requester]
     if requester.kind in ("unit", "showrunner"):
+        from scripts.production import producer_map
+
         showrunner = producer_map.showrunner_of(requester, members)
         if showrunner.id != requester.id:
             chain.append(showrunner)
         try:
-            snapshot = producer_map.read_rows() if producers is producer_map.MapRead.CURRENT else producers
+            snapshot = producer_map.read_rows() if producers is None else producers
             producer = snapshot.producer_for(requester.id, members)
         except conf.Unusable:
             pass

@@ -13,12 +13,13 @@ from urllib.parse import parse_qs, urlsplit
 from scripts.for_you.action import SERVICE_REQUESTER_KEYS, ActionListItem
 from scripts.lib import conf
 from scripts.production import producer_map, staff, the_list
-from scripts.review_links import change_page, for_you, item_links, page_frame, page_version, staff_names
+from scripts.review_links import change_browser, change_page, for_you, item_links, page_frame, page_version, staff_names
 
 PAGE_PATH = "/console/for-you.html"
 CLEAR_PATH = "/console/for-you-clear"
 READ_ERROR = "Some actions could not be read."
 PARTIAL_READ = "At least one record could not be read."
+REFUSAL_HEADING = re.compile(r"(?m)^(Why the unit ran the command|Answers)$")
 
 
 def requester_fields(row: for_you.ForYouRow, names: staff_names.StaffNames,
@@ -66,10 +67,24 @@ def question_link(row: for_you.ForYouRow) -> str:
     return '<p role="status">The Studio item is unavailable.</p>'
 
 
+def _refusal_body(text: str) -> str:
+    """Render the stored command with the shared question renderer and code block."""
+    lead, _, following = text.partition("\n\n")
+    command, _, context = following.partition("\n\n")
+    lines = command.splitlines()
+    content = ""
+    if lines and all(line.startswith("    ") for line in lines):
+        content = change_browser.question_paragraphs(lead)
+        content += page_frame.copy_code_block("\n".join(line[4:] for line in lines))
+        text = context
+    body = change_browser.question_paragraphs(REFUSAL_HEADING.sub(r"### \1", text))
+    return f'<div class="for-you-question">{content}{body}</div>'
+
+
 def card(row: for_you.ForYouRow, *,
          names: staff_names.StaffNames | staff_names.NameReading = staff_names.NameReading.CURRENT,
          targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
-         producers: producer_map.ProducerMapSnapshot | producer_map.MapRead = producer_map.MapRead.CURRENT) -> str:
+         producers: producer_map.ProducerMapSnapshot | None = None) -> str:
     """Show the action details and the command in two columns."""
     if (decision := row.decision) is not None:
         sentences = (("You approve:", decision.approves), ("After you say go:", decision.after_go),
@@ -77,6 +92,8 @@ def card(row: for_you.ForYouRow, *,
         lines = "".join(f'<p><strong>{label}</strong> {html.escape(sentence)}</p>'
                         for label, sentence in sentences)
         details = f'<div class="for-you-facts">{lines}</div>'
+    elif row.key.startswith("question/"):
+        details = _refusal_body(row.reason)
     else:
         reasons = dict.fromkeys(request.reason for request in row.requests if request.reason)
         reason = "\n".join(reasons) or row.reason
@@ -196,6 +213,10 @@ main{max-width:none}
 padding:20px 22px;border-radius:12px;border:1px solid var(--line);background:var(--card)}
 .for-you-card h2{font-size:18px;margin:0 0 6px}
 .for-you-card p{margin:0;color:var(--ink-2)}
+.for-you-question{display:grid;gap:8px;min-width:0}
+.for-you-question h3{font-size:inherit;margin:4px 0 0}
+.for-you-question ul{margin:0;padding-inline-start:24px;color:var(--ink-2)}
+.for-you-question strong{color:var(--ink)}
 .for-you-facts{display:grid;gap:5px}
 .for-you-facts strong{color:var(--ink)}
 .for-you-requesters{display:grid;grid-template-columns:90px minmax(0,1fr);gap:5px 16px;

@@ -144,6 +144,23 @@ class ForYouPageTests(unittest.TestCase):
                 self.assertNotIn("data-for-you-clear", markup)
                 self.assertNotIn("data-copy-code", markup)
 
+    def test_refusal_cards_render_the_question_body(self) -> None:
+        reason = ("The permission check refused this command.\n\n    mv draft.md archive/\n\n"
+                  "The move needs approval.\n\nWhy the unit ran the command\n\n"
+                  "The archive needs the draft.\n\nAnswers\n\n"
+                  "- **Approve the move**. The draft moves to the archive.\n"
+                  "- **Keep the draft**. The draft stays in its current folder.")
+        row = for_you.ForYouRow("question/fixture", "action", "Build validation is stopped", "", "", "",
+                               "fixture", reason, "", "", "open", "automatic", "")
+
+        markup = for_you_page.card(row)
+
+        self.assertIn('<pre><code>mv draft.md archive/</code></pre>', markup)
+        self.assertIn('<h3>Why the unit ran the command</h3>', markup)
+        self.assertIn('<h3>Answers</h3>', markup)
+        self.assertIn('<ul><li><strong>Approve the move</strong>. The draft moves to the archive.</li>'
+                      + '<li><strong>Keep the draft</strong>. The draft stays in its current folder.</li></ul>', markup)
+
     def test_each_kind_shows_its_close_line_next_to_clear(self) -> None:
         row = for_you.ForYouRow("action/fixture", "action", "Restore GitHub access", "github-warmup", "mac", "",
                                "fixture", "GitHub access expired on the Mac.", "", "", "open", "manual", "")
