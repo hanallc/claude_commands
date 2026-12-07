@@ -7653,6 +7653,42 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(name, row.name)
         self.assertIn("only review and astra-reviewer can run here", reason)
 
+    def test_restore_refuses_a_stopped_showrunner_impl_before_closing_its_pane(self) -> None:
+        owner, paths = self.enrolled_showrunner()
+        row = self.fixture.worker("impl")
+        row = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
+        self.fixture.world.add(row, "w2:p1", workspace="w2", tab="w2:t0", live=False)
+        report = worker.RestoreReport()
+        with (patch.object(worker_panes, "resolve_production_paths", return_value=paths),
+              patch.object(worker_panes, "close", wraps=worker_panes.close) as close):
+            self.assertIsInstance(self.fixture.observation(row), worker_panes.StoppedWorker)
+            self.assertEqual(worker_panes.worker_pass(row, self.run_dir), {})
+            code = worker.restore(owner.id, report=report)
+            close.assert_not_called()
+            self.assertIsInstance(self.fixture.observation(row), worker_panes.StoppedWorker)
+        self.assertEqual(code, worker.ExitCode.UNCERTAIN)
+        self.assertIn("only review and astra-reviewer can run here", report.failures[row.id][1])
+
+    def test_restore_checks_a_closed_showrunner_worker_after_reap(self) -> None:
+        owner, paths = self.enrolled_showrunner()
+        row = self.fixture.worker("impl")
+        row = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
+        self.assertIsInstance(self.fixture.observation(row), worker_panes.ClosedWorker)
+        self.assertEqual(worker_panes.worker_pass(row, self.run_dir), {})
+
+        def reap(_directory: str) -> list[str]:
+            request = worker._parked_restore_request.get()
+            assert isinstance(request, worker.ParkedRestoreRequest)
+            request.started_panes[row.id] = "w2:p1"
+            return ["orphan"]
+
+        report = worker.RestoreReport()
+        runs = {str(owner.current_session): [str(self.run_dir)]}
+        with (patch.object(worker_panes, "resolve_production_paths", return_value=paths),
+              patch.object(detached_runs, "reap_orphans", side_effect=reap)):
+            self.assertEqual(worker.restore(owner.id, runs=runs, report=report), worker.ExitCode.UNCERTAIN)
+        self.assertIn("only review and astra-reviewer can run here", report.failures[row.id][1])
+
     def test_enrolled_showrunner_receives_both_design_verdicts(self) -> None:
         owner, paths = self.enrolled_showrunner()
         main, integration = paths.main, paths.integration
