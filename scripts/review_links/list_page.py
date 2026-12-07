@@ -808,8 +808,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
             answer_entry = answer_entries.get(identity)
             answered = (answer_entry.time if answer_entry is not None
                         else datetime.fromisoformat(answer.answered_at).astimezone(UTC))
-            source = (the_list.source_without_clock(answer_entry.source) if answer_entry is not None
-                      else question.recipient_id(record.keeper))
+            source = question_answerer(record, question)
             rows.append((answered, log_row(f"{identity}-answered", answered,
                                            item_text_html(answer.text, paragraphs=True), today,
                                            question="Answer", answerer=source_label_html(source, names))))
@@ -1482,9 +1481,19 @@ def nate_question_heading(stamp: str, today: datetime) -> str:
     return f'<h3>Question from nate · {question_time_html(stamp, today)}</h3>'
 
 
-def panel_questions(item: the_list.ListItem, today: datetime, unread_answers: frozenset[the_list.UnreadAnswerId],
+def question_answerer(record: ListRecord, question: question_record.Question) -> staff.StaffId:
+    """List 2495: the source of the newest answer entry, or the question recipient."""
+    entries = [change for change in record.item.log if isinstance(change.what, the_list.QuestionAnswered)
+               and change.what.question_id == question.question_id]
+    return (staff.StaffId(the_list.source_without_clock(entries[-1].source)) if entries
+            else question.recipient_id(record.keeper))
+
+
+def panel_questions(record: ListRecord, today: datetime, unread_answers: frozenset[the_list.UnreadAnswerId],
+                    names: staff_names.StaffNames,
                     failed: frozenset[str] = NO_FAILED_QUESTIONS, *, answer_links: AnswerLinks | None = None,
                     unread_only: bool = False, show_unread: bool = True, show_pending: bool = True) -> str:
+    item = record.item
     sections: list[str] = []
     for question in item.questions:
         answer = question.answer
@@ -1508,7 +1517,7 @@ def panel_questions(item: the_list.ListItem, today: datetime, unread_answers: fr
         body = f'<section class="page-question" data-question="{identity}">' + heading + f'<p>{words}</p>'
         if answer is not None:
             marker = ' <span class="question-unread">Unread</span>' if unread else ''
-            body += (f'<h3>Answer{marker}</h3>'
+            body += (f'<h3>Answer from {source_label_html(question_answerer(record, question), names)}{marker}</h3>'
                      + question_time_html(answer.answered_at, today) + answer_html(answer.text, answer_links))
         sections.append(body + '</section>')
     return ''.join(sections)
@@ -2715,7 +2724,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     item_links = item_links_html(entry, log, progress.next_step, pictures)
     exchanges = ''.join(card.markup for card in shown_cards if not card.unread)
     if replies:
-        exchanges += unread_reply_block(entry, replies, shown_cards, today, answer_links)
+        exchanges += unread_reply_block(entry, replies, shown_cards, today, answer_links, names)
     if to_nate and isinstance(schedule, the_list.NoSchedule) and item.state is not the_list.ItemState.CLOSED:
         exchanges += pending_followup_cards(item, today, failed_questions, answer_links)
     lead = (exchanges + status) if question_is_newest or question else (status + exchanges)
@@ -2993,9 +3002,9 @@ def filter_line(owners: list[record_table.Chip], owner_selected: str, tags: tupl
 
 
 def unread_reply_block(entry: ListRecord, replies: UnreadItemReplies, cards: list[QuestionCard],
-                       today: datetime, answer_links: AnswerLinks) -> str:
+                       today: datetime, answer_links: AnswerLinks, names: staff_names.StaffNames) -> str:
     """Show the replies that the Mark read form identifies."""
-    list_replies = (panel_questions(entry.item, today, replies.list_ids, answer_links=answer_links, unread_only=True)
+    list_replies = (panel_questions(entry, today, replies.list_ids, names, answer_links=answer_links, unread_only=True)
                     + ''.join(card.markup for card in cards if card.unread))
     sections: dict[str, tuple[str, list[str]]] = {}
     for reply in replies.linked:
@@ -3025,7 +3034,7 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
     waiting = isinstance(visibility, the_list.WaitingForAnswer) and not awaits_check(item)
     sections = review_links(item, reviews, today, change_keys=change_keys) + waiting_note(entry, names, hidden=not waiting)
     failed = visibility.failed if isinstance(visibility, the_list.QuestionAttention) else NO_FAILED_QUESTIONS
-    questions = (panel_questions(item, today, replies.list_ids, failed, answer_links=AnswerLinks(entry.keeper, links),
+    questions = (panel_questions(entry, today, replies.list_ids, names, failed, answer_links=AnswerLinks(entry.keeper, links),
                                  show_unread=False, show_pending=item.question_kind is not the_list.QuestionItemKind.TO_NATE)
                  if isinstance(schedule, the_list.NoSchedule) else '')
     if waiting:
@@ -3057,7 +3066,7 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
     links = ListLinks.loaded(entry.keeper) if links is None else links
     sections = _report_review_details(item, reviews) + closed_note(item, names, today.tzinfo)
     if replies:
-        sections += panel_questions(item, today, replies.list_ids, answer_links=AnswerLinks(entry.keeper, links),
+        sections += panel_questions(entry, today, replies.list_ids, names, answer_links=AnswerLinks(entry.keeper, links),
                                     show_unread=False)
         sections += waiting_feedback_form(entry, secret, "", names.members, unread=True,
                                           mark=TopPriorityMark.HIDDEN, change_read=replies.read_data())
