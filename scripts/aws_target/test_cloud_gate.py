@@ -3383,6 +3383,32 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertFalse(cloud_gate.cleanup_attempts((attempt,), worker))
         self.assertEqual(errors.getvalue(), 'paired cleanup: describe-instances: UnauthorizedOperation\n')
 
+    def test_worker_confirms_termination_after_the_request_times_out(self) -> None:
+        region = 'us-east-1'
+        self.record_running_gate('fixture', 'm7a.8xlarge', region)
+        owner = ledger.GateWorkerOwner(os.getpid(), 'fixture-start', str(self.folder))
+        self.book.gate_owner('fixture', owner)
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            reply = self.fake(arguments, **options)
+            if 'terminate-instances' in arguments:
+                timeout = cast(float, options['timeout'])
+                self.advance(timeout)
+                raise subprocess.TimeoutExpired(arguments, timeout)
+            return reply
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', region, 1, execute=transport),
+            self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
+        with redirect_stderr(StringIO()):
+            worker.terminate('fixture', 'i-fixture', owner)
+        self.assertEqual([command[command.index('ec2') + 1:command.index('--output')]
+                          for command in self.fake.commands], [
+            ['terminate-instances', '--instance-ids', 'i-fixture'],
+            ['describe-instances', '--instance-ids', 'i-fixture'],
+        ])
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertEqual(booking.state, ledger.GateTerminated(int(self.now), 'i-fixture'))
+
     def test_worker_termination_stops_with_less_than_one_poll_left(self) -> None:
         override_fixture_settings(self.root / 'cloud_gate.conf', 'termination_timeout_s=10\nresult_poll_s=2')
         region, instance = 'fixture-region', 'i-private'

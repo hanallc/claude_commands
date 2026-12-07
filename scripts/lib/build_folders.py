@@ -706,11 +706,16 @@ def active_test_run_folder() -> Path | None:
     return Path(inherited) if inherited else None
 
 
+def started_test_run_folder() -> Path | None:
+    """The test run folder that this process got at its start; a test that clears its environment keeps it."""
+    return Path(_publication_inherited_run) if _publication_inherited_run else None
+
+
 def _private_test_folders(root: Path) -> list[Path]:
-    """The folders in the root that only this test run uses: its run folder and its gate module folder."""
+    """The folders in the root that only this test run uses: its run folders and its gate module folder."""
     run = active_test_run_folder()
     module = os.environ.get(GATE_MODULE_TEMP_DIR)
-    folders = [run, Path(module) if module else None]
+    folders = [run, Path(module) if module else None, started_test_run_folder()]
     return [folder for folder in folders if folder is not None and folder != root and folder.is_relative_to(root)]
 
 

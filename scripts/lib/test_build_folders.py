@@ -2730,7 +2730,9 @@ raise SystemExit(status)
         evidence = self.root / "pin-cleaned"
         env = {**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"],
                "XDG_CACHE_HOME": str(cache), "VERIFY_PIN_RESULT": str(evidence), "TMPDIR": str(self.root)}
-        _ = env.pop("CLAUDE_PYTHON", None)
+        # A caller's unit run folder would move the pin parent out of this fixture.
+        for name in ("CLAUDE_PYTHON", "UNIT_RUN_DIR", "UNIT_SESSION_DIR"):
+            _ = env.pop(name, None)
         result = subprocess.run(["bash", str(verify)], env=env, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(evidence.is_file(), result.stderr)

@@ -28,7 +28,7 @@ from unittest import mock
 
 
 from scripts.aws_target import admin_secrets, aws_cli, aws_target, aws_trial, box, config as aws_config, deploy, gate_box, gate_probe, gpu_size_trial, hana_image, ledger, plan_identity, plan_run, quota_requests, remote
-from scripts.aws_target import cloud_gate, gate_retirement, teardown
+from scripts.aws_target import aws_page, cloud_gate, gate_retirement, teardown
 from scripts.aws_target.controller_lock import account_stack_lock
 from scripts.aws_target import machines
 from scripts.aws_target.test_machines import machine_entries
@@ -1524,6 +1524,39 @@ sys.exit(7)
         self.assertFalse(notify('fixture-key', object(), 1.0))
         self.assertIn('cloud-gate: Spot prices and quotas read', output.getvalue())
 
+    def test_official_gate_inventory_uses_the_snapshot_cost_lock(self) -> None:
+        subject, _commands = self.gate_fixture()
+        book = ledger.CostLedger(self.state)
+        hana = ledger.PricedResource(teardown.hana_snapshot_cost_name('us-east-2', 'nixos-hana-new'), Decimal('0.20'))
+        lock_path = self.state / teardown.IMAGE_SNAPSHOT_COST_LOCK
+        record_inventory = ledger.CostLedger.record_inventory
+        def advance(seconds: float) -> None:
+            self.set_clock(self.now + math.ceil(seconds))
+
+        subject.pause = advance
+
+        @contextmanager
+        def snapshot_lock(path: Path) -> Generator[file_lock.LockResult]:
+            self.assertEqual(path, lock_path)
+            with file_lock.exclusive(path) as lock:
+                previous = book.read_snapshot().inventories[-1]
+                if hana not in previous.resources:
+                    book.record_inventory(ledger.ResourceInventory(self.now, (*previous.resources, hana),
+                        'Fixture Hana registration', builder_removed=previous.builder_removed))
+                yield lock
+
+        def check_write(current: ledger.CostLedger, inventory: ledger.ResourceInventory) -> None:
+            if inventory.source == 'gate deployment':
+                self.assertIs(file_lock.probe_existing_exclusive(lock_path), file_lock.LockAvailability.HELD)
+                self.assertIn(hana, inventory.resources)
+            record_inventory(current, inventory)
+
+        with (mock.patch.object(teardown, 'exclusive', new=snapshot_lock),
+              mock.patch.object(ledger.CostLedger, 'record_inventory', new=check_write),
+              redirect_stdout(StringIO())):
+            self.assertTrue(subject.gate_up(approve_resources=True))
+        self.assertIn(hana, book.read_snapshot().inventories[-1].resources)
+
     def cpu_gate_artifact(self) -> tuple[Path, str, dict[str, object]]:
         text_setting(self.root / 'cloud_gate.conf', 'packages', 'git  \tpython3')
         tools: dict[str, object] = {
@@ -1790,6 +1823,37 @@ sys.exit(7)
             self.assertLess(deleted.index(f'ami-old-{suffix}'), deleted.index(f'snap-old-{suffix}'))
         self.assertEqual(set(deleted), {'ami-failed', 'snap-failed', 'ami-old-east', 'snap-old-east', 'ami-old-west', 'snap-old-west'})
         self.assertFalse(planned.keys() & costs().keys())
+
+        configuration = conf.read(self.settings)
+
+        def scaler_read(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            region, operation = arguments[4], arguments[6]
+            suffix = 'east' if region == east else 'west'
+            self.assertEqual(tuple(arguments[1:4]), ('--profile', configuration.text('credentials_profile'), '--region'))
+            self.assertIn(region, (east, west))
+            reply: dict[str, object]
+            if operation == 'describe-images':
+                if arguments[10].startswith('Name=tag:'):
+                    reply = {'Images': []}
+                else:
+                    self.assertEqual(arguments[10], f'Name=image-id,Values=ami-cpu-{suffix}')
+                    reply = {'Images': [{'ImageId': f'ami-cpu-{suffix}', 'Name': name, 'State': 'available',
+                                        'CreationDate': '2026-01-01T10:00:00Z',
+                                        'BlockDeviceMappings': [{'Ebs': {'SnapshotId': f'snap-cpu-{suffix}'}}]}]}
+            else:
+                self.assertEqual(operation, 'describe-snapshots')
+                self.assertEqual(arguments[10], f'snap-cpu-{suffix}')
+                reply = {'Snapshots': [{'SnapshotId': f'snap-cpu-{suffix}', 'State': 'completed',
+                                        'StorageTier': 'standard', 'FullSnapshotSizeInBytes': 10 * 2**30}]}
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
+
+        scaler = aws_target.AwsCli(configuration.text('credentials_profile'), east, 1, scaler_read)
+        storage = aws_page.image_storage(self.state, self.now, (east, west), configuration, scaler)
+        self.assertEqual(storage['errors'], [])
+        self.assertEqual([(row['region'], row['name'], row['replaced']) for row in storage['rows']],
+                         [(east, 'claude_commands', False), (west, 'claude_commands', False)])
+        self.assertTrue(all(row['costs']['month'] is not None for row in storage['rows']))
+
         with (self.subTest(action='remove-images then up'), mock.patch.object(subject, '_api', return_value=api),
               redirect_stdout(StringIO())):
             self.set_clock(self.now + 1)
