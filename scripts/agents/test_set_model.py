@@ -573,38 +573,46 @@ class SetModelTests(unittest.TestCase):
 
     def test_unit_move_passes_the_new_default_to_the_native_resume(self) -> None:
         registry = REGISTRY.replace("director=opus:medium", "director=fable:medium")
-        _ = self.registry.write_text(registry)
-        with ExitStack() as scope:
-            case = test_stop_resume.StopResumeTests()
-            _ = scope.enter_context(patch.object(moves, "store_file", return_value=case.root / "moves.jsonl"))
-            _ = set_up_fixture(scope.callback, case)
-            config = Path(os.environ["CONF_DIR"])
-            _ = (config / "set_model.conf").write_bytes((self.registry.parent / "set_model.conf").read_bytes())
-            identity = case.entry["session_id"]
-            machine = remote.local_machine()
-            parent = fixture_member("showrunner", name=MOVE_FIXTURE + "parent",
-                                    doc=staff.LiveDoc(machine, case.root / "production.md"))
-            row = fixture_member("unit", name=MOVE_FIXTURE + "restart", parent=parent.id, runtime_id=identity,
-                                 worktree=staff.PresentWorktree(machine, case.root))
-            _ = staff.set_home(row.id, staff.SessionHome(case.root / ".claude3"))
-            self.assert_panes(self.invoke("units", "opus", "high"), 0, "100 percent\n")
+        for save_first, model, effort in ((True, "opus", "high"), (False, "fable", "medium")):
+            with self.subTest(save_first=save_first), ExitStack() as scope:
+                _ = self.registry.write_text(registry)
+                case = test_stop_resume.StopResumeTests()
+                _ = scope.enter_context(patch.object(moves, "store_file", return_value=case.root / "moves.jsonl"))
+                _ = set_up_fixture(scope.callback, case)
+                config = Path(os.environ["CONF_DIR"])
+                _ = (config / "set_model.conf").write_bytes((self.registry.parent / "set_model.conf").read_bytes())
+                identity = case.entry["session_id"]
+                machine = remote.local_machine()
+                parent = fixture_member("showrunner", name=MOVE_FIXTURE + "parent",
+                                        doc=staff.LiveDoc(machine, case.root / "production.md"))
+                row = fixture_member("unit", name=MOVE_FIXTURE + "restart", parent=parent.id, runtime_id=identity,
+                                     worktree=staff.PresentWorktree(machine, case.root))
+                row = staff.set_home(row.id, staff.SessionHome(case.root / ".claude3"))
+                if save_first:
+                    self.assert_panes(self.invoke("units", "opus", "high"), 0, "100 percent\n")
 
-            def start(*pane_command: str) -> str:
-                command = shlex.split(pane_command[3])
-                account_index = command.index("exec") + 1
-                _ = accounts.exec_prepared_agent("claude", str(self.root / "claude"),
-                                                 command[account_index + 1:], dict(os.environ))
-                return ""
+                def start(*pane_command: str) -> str:
+                    command = shlex.split(pane_command[3])
+                    account_index = command.index("exec") + 1
+                    _ = accounts.exec_prepared_agent("claude", str(self.root / "claude"),
+                                                     command[account_index + 1:], dict(os.environ))
+                    return ""
 
-            case.start.side_effect = start
-            with patch.object(os, "execvpe") as native:
-                moved = stop_resume.move(identity, "claude4", why="fixture move")
-            self.assertEqual(moved, stop_resume.ClaudeUp(identity, "w1:p2", "claude4"))
-            native.assert_called_once()
-            arguments = cast(list[str], native.call_args.args[1])
-            self.assertEqual(arguments[arguments.index("--model") + 1], "opus")
-            self.assertEqual(arguments[arguments.index("--effort") + 1], "high")
-            self.assertEqual(arguments[arguments.index("--resume") + 1], identity)
+                def launch(program: str, arguments: list[str], environment: dict[str, str]) -> None:
+                    del program, arguments, environment
+                    if not save_first:
+                        self.assert_panes(self.invoke("units", "opus", "high", absent=(row,)),
+                                          1, f"{row.name}: an account move of this unit runs\n")
+
+                case.start.side_effect = start
+                with patch.object(os, "execvpe", side_effect=launch) as native:
+                    moved = stop_resume.move(identity, "claude4", why="fixture move")
+                self.assertEqual(moved, stop_resume.ClaudeUp(identity, "w1:p2", "claude4"))
+                native.assert_called_once()
+                arguments = cast(list[str], native.call_args.args[1])
+                self.assertEqual(arguments[arguments.index("--model") + 1], model)
+                self.assertEqual(arguments[arguments.index("--effort") + 1], effort)
+                self.assertEqual(arguments[arguments.index("--resume") + 1], identity)
 
     def test_other_harness_is_named_and_receives_no_input(self) -> None:
         pane = self.row("brain", FakePane("codex", "Fixture history"))
@@ -978,6 +986,9 @@ class SetModelTests(unittest.TestCase):
         for label, before, during, expected in (
             ("already moving", running, running, move_reason),
             ("starts during update", queued, running, move_reason),
+            ("starts after save", queued, running,
+             "the account move uses the new model and effort if it restarts this unit"),
+            ("peer starts after save", queued, running, move_reason),
             ("queued", queued, queued, unresolved),
             ("ended", ended, ended, unresolved),
             ("expired peer", expired, expired, unresolved),
@@ -987,7 +998,12 @@ class SetModelTests(unittest.TestCase):
                 moves.write_move_progress(before)
 
                 def read_process(pane: str, kind: str, timeout: float) -> herdr.NativeAgentProcess:
+                    nonlocal during
                     del pane, kind, timeout
+                    if label in ("starts after save", "peer starts after save"):
+                        during = self.move_record(row)
+                        if label == "peer starts after save":
+                            during = replace(during, remote_expires=during.updated + timedelta(minutes=1))
                     moves.write_move_progress(during)
                     raise herdr.NativeRegistryChanging(process_error)
 

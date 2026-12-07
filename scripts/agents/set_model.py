@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
@@ -302,9 +303,8 @@ class SessionResult:
 
 
 def _moving_sessions(rows: list[staff.StaffRow]) -> dict[staff.StaffId, SessionResult]:
-    states = moves.read_staff_member_moves([row.id for row in rows])
     return {identity: SessionResult(SessionState.MOVING, "an account move of this unit runs")
-            for identity, state in states.items() if isinstance(state, moves.MemberMoving)}
+            for identity in moves.read_moving_staff_ids([row.id for row in rows])}
 
 
 def _observe_with_moves(rows: list[staff.StaffRow]) -> dict[staff.StaffId, unit_lookup.LabeledSession | SessionResult]:
@@ -570,13 +570,22 @@ def _apply_default(role_name: str, role: Role, model: str, target: models_regist
             return 1
     else:
         registry_ok = _save(configuration, changes, f"Set {role_name} to {model} {target.effort}")
+    saved_at = datetime.now(timezone.utc)
     results = _update_sessions(rows, target, _checks(conf.read("set_model")))
+    moves_after_save: set[staff.StaffId] = set()
+    if registry_ok and role.kind == "unit" and target.kind == "claude" and configuration.path == models_registry.registry_path():
+        # The move records the member start before it stops or resumes the prior session.
+        moves_after_save = moves.read_moving_staff_ids(
+            [identity for identity, result in results.items() if result.state is SessionState.MOVING],
+            scope=moves.LocalMovesStartedAfter(saved_at))
     failed = False
     for row in rows:
         result = results[row.id]
         if result.state not in (SessionState.CONFIRMED, SessionState.ABSENT):
             failed = True
-            print(f"{row.name}: {result.reason}")
+            reason = ("the account move uses the new model and effort if it restarts this unit"
+                      if row.id in moves_after_save else result.reason)
+            print(f"{row.name}: {reason}")
     if failed or not registry_ok:
         return 1
     print("100 percent")
