@@ -2589,6 +2589,7 @@ def publish_first_counter(sidecar: Path, request: dict[str, object]) -> None:
 
 def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float, *,
                     selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
+                    gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
                     type_dirs: Sequence[str] = ()) -> dict[str, object]:
     head = gate.checked_git(repo, 'rev-parse', 'HEAD')
     tree, dirty = working_tree(repo)
@@ -2612,12 +2613,15 @@ def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float
         # The box installs natedev's type checker and runs the check; natedev runs it when the result has none.
         request['type_dirs'] = list(type_dirs)
         request['type_checker'] = checker
-    if mode is gate.SuiteMode.GATE and isinstance(selected, gate.AllModules) and modules:
+    if isinstance(gate_job, StepJob):
+        request['gate_job'] = snapshot_codec.snapshot_value(gate_job)
+    if mode is gate.SuiteMode.GATE and isinstance(selected, gate.AllModules) and modules and not dirty:
         if gate.used_reads_due():
-            request['daily_audit'] = True
-            request['record_used_reads'] = True
-            print('used reads: this run records them (no green merge gate run yet today)', flush=True)
-        elif not dirty and isinstance(gate.full_required(), gate.NoFullRunRequired):
+            if isinstance(gate_job, StepJob) and gate_job.step == 'integrate':
+                request['daily_audit'] = True
+                request['record_used_reads'] = True
+                print('used reads: this run records them (no green merge gate run yet today)', flush=True)
+        elif isinstance(gate.full_required(), gate.NoFullRunRequired):
             proof = gate.recorded_module_passes(modules, store.CLOUD_GATE_PLACE, refresh=False)
             if proof:
                 request['module_passes'] = [entry.row() for entry in proof]
@@ -2825,7 +2829,7 @@ def prepare(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float, *,
             gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
             source: gate_source.CurrentFilesSource | gate_source.PublicCloneSource = gate_source.PUBLIC_CLONE_SOURCE,
             type_dirs: Sequence[str] = ()) -> dict[str, object]:
-    request = prepare_request(repo, folder, mode, limit, selected=selected, type_dirs=type_dirs)
+    request = prepare_request(repo, folder, mode, limit, selected=selected, gate_job=gate_job, type_dirs=type_dirs)
     commit, base = (ledger.text(request, key) for key in ('commit', 'origin_main'))
     if isinstance(source, gate_source.CurrentFilesSource):
         request['source_form'] = gate_source.SOURCE_FORM
@@ -2835,8 +2839,6 @@ def prepare(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float, *,
         create_source_bundle(repo, bundle, (commit,), exclude=base)
         digest = sha256(bundle.read_bytes()).hexdigest()
         request['source_key'] = 'source/' + digest + '.bundle'
-    if isinstance(gate_job, StepJob):
-        request['gate_job'] = snapshot_codec.snapshot_value(gate_job)
     save(folder / 'request.json', request)
     return request
 
@@ -3345,7 +3347,8 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
     try:
         validate_result(row, request)
         head = ledger.text(request, 'head')
-        selection = gate_box.completion_selection(ledger.text(request, 'mode'), split=request.get('split') is True)
+        mode = ledger.text(request, 'mode')
+        selection = gate_box.completion_selection(mode, split=request.get('split') is True)
         run = gate_box.decode_run(row['gate'])
         run, box_record = join_kept_passes(request, run, result_record(row, run))
         completed = CloudCompleted(run)
@@ -3365,13 +3368,16 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
             return CloudDeclined('The verdict names a different AWS claim')
         dispatch.outcome = completed
     record = {**box_record, 'selection': selection}
-    if (request.get('daily_audit') is True and selection == 'full' and run.passed
-            and not (run.tests_reused or kept_passes(request))):
+    if (request.get('daily_audit') is True and mode == gate.SuiteMode.GATE.value and selection == 'full'
+            and isinstance(job := _saved_gate_job(request), StepJob) and job.step == 'integrate'
+            and request['commit'] == head and not request.get('dirty_paths')
+            and run.passed and not (run.tests_reused or request.get(LOST_BOXES))
+            and all(execution.outcome is ModuleOutcome.PASSED for execution in run.executions)):
         record['reason'] = gate_record.DAILY_AUDIT_REASON
     import_record(folder, {**row, 'record': record, 'gate': gate_box.encode_run(completed.run)})
     log = (folder / 'gate.log').read_text()
     print(log, end='', flush=True)
-    if ledger.text(request, 'mode') == gate.SuiteMode.GATE.value and not request.get('split'):
+    if mode == gate.SuiteMode.GATE.value and not request.get('split'):
         for job in kept_jobs(request):
             print(f'Gate module: {job.name} run', flush=True)
     if not run.passed or any(job.returncode for job in run.executions):

@@ -7260,30 +7260,36 @@ print('200', end='')
         self.assertEqual(unread.keys(), plain.keys())
 
     def test_only_a_gate_records_used_reads_and_only_before_the_first_green_one_of_the_day(self) -> None:
+        merge = StepJob('integrate')
         with (mock.patch.object(gate, 'used_reads_due', return_value=True) as audit_due,
               mock.patch.object(gate, 'recorded_module_passes') as previous,
               redirect_stdout(StringIO()) as output):
-            due = cloud_gate.prepare_request(self.repo, self.root / 'due', gate.SuiteMode.GATE, 1800)
-            targeted = cloud_gate.prepare_request(self.repo, self.root / 'targeted', gate.SuiteMode.TARGETED, 1800)
+            due = cloud_gate.prepare_request(self.repo, self.root / 'due', gate.SuiteMode.GATE, 1800, gate_job=merge)
+            targeted = cloud_gate.prepare_request(self.repo, self.root / 'targeted', gate.SuiteMode.TARGETED, 1800,
+                                                  gate_job=merge)
             path = self.modules[0][1].relative_to(self.repo).as_posix()
             partial = cloud_gate.prepare_request(self.repo, self.root / 'subset', gate.SuiteMode.GATE, 1800,
-                                                 selected=gate.TreeSelection((path,), ledger.text(due, 'tree')))
-            audit_due.assert_called_once_with()
+                                                 selected=gate.TreeSelection((path,), ledger.text(due, 'tree')),
+                                                 gate_job=merge)
+            tests_only = cloud_gate.prepare_request(self.repo, self.root / 'tests-only', gate.SuiteMode.GATE, 1800,
+                                                    gate_job=StepJob('test-all'))
+            self.assertEqual(audit_due.call_args_list, [mock.call(), mock.call()])
             previous.assert_not_called()
         with mock.patch.object(gate, 'used_reads_due', return_value=False):
-            done = cloud_gate.prepare_request(self.repo, self.root / 'done', gate.SuiteMode.GATE, 1800)
+            done = cloud_gate.prepare_request(self.repo, self.root / 'done', gate.SuiteMode.GATE, 1800, gate_job=merge)
 
         self.assertIs(due['record_used_reads'], True)
         self.assertIs(due['daily_audit'], True)
         self.assertNotIn('module_passes', due)
         self.assertEqual(output.getvalue(), 'used reads: this run records them (no green merge gate run yet today)\n')
-        for request in (targeted, partial, done):
+        for request in (targeted, partial, tests_only, done):
             self.assertNotIn('daily_audit', request)
             self.assertNotIn('record_used_reads', request)
 
-    def import_audit_result(self, request: dict[str, object], jobs: tuple[gate.GateJobResult, ...], started: float) -> None:
+    def import_audit_result(self, request: dict[str, object], jobs: tuple[gate.GateJobResult, ...], started: float, *,
+                            executions: tuple[gate.GateJobResult, ...] = ()) -> None:
         attempt, commit, tree = (ledger.text(request, key) for key in ('attempt', 'commit', 'tree'))
-        run = gate.GateRun(jobs, 1, 1, executions=jobs)
+        run = gate.GateRun(jobs, 1, 1, executions=executions or jobs)
         record = gate_box.completion_record(run, attempt, commit, tree, 'fixture-guest', started, started + 1, 'gate')
         row: dict[str, object] = {'attempt': attempt, 'commit': commit, 'tree': tree, 'host': 'fixture-guest',
                                  'verdict': 'pass' if run.passed else 'fail', 'gate': gate_box.encode_run(run), 'record': record}
@@ -7307,7 +7313,9 @@ print('200', end='')
         store.append_line(store.host_file(store.CLOUD_GATE_PLACE, started - 20), gate_box.completion_record(
             prior, 'earlier', 'commit', 'tree', 'fixture-guest', started - 20, started - 19, 'gate'))
         with mock.patch.object(gate, 'datetime', now=mock.Mock(return_value=day_start)):
-            request = cloud_gate.prepare_request(self.repo, self.root / 'red-audit', gate.SuiteMode.GATE, 1800)
+            merge = StepJob('integrate')
+            request = cloud_gate.prepare_request(self.repo, self.root / 'red-audit', gate.SuiteMode.GATE, 1800,
+                                                 gate_job=merge)
             previous = gate.recorded_module_passes(paths, store.CLOUD_GATE_PLACE, refresh=False)
             self.assertEqual(tuple(entry.module.path for entry in previous), tuple(paths))
             self.assertIs(request['daily_audit'], True)
@@ -7316,7 +7324,8 @@ print('200', end='')
             red = replace(jobs[0], returncode=1, output='fixture failure')
             self.import_audit_result(request, (red, jobs[1]), started)
 
-            next_request = cloud_gate.prepare_request(self.repo, self.root / 'next', gate.SuiteMode.GATE, 1800)
+            next_request = cloud_gate.prepare_request(self.repo, self.root / 'next', gate.SuiteMode.GATE, 1800,
+                                                      gate_job=merge)
             self.assertIs(next_request['daily_audit'], True)
         with closing(index.read_only()) as database:
             key = previous[0].module.input_key
@@ -7334,21 +7343,46 @@ print('200', end='')
             'errors': 0, 'skipped': 0, 'tests': [], 'used_reads': [module], 'config_reads': []}
         first = gate.GateJobResult(suite, path.name, 0, 1, '', times=times)
         second = gate.GateJobResult(other_suite, other_path.name, 0, 1, '', times={**times, 'used_reads': [other_module]})
+        jobs = (first, second)
+        merge = StepJob('integrate')
         clock = mock.Mock(return_value=day_start)
         with mock.patch.object(gate, 'datetime', now=clock):
-            split = cloud_gate.prepare_request(self.repo, self.root / 'split', gate.SuiteMode.GATE, 1800)
+            split = cloud_gate.prepare_request(self.repo, self.root / 'split', gate.SuiteMode.GATE, 1800, gate_job=merge)
             split.update(split=True, modules=[module])
             self.import_audit_result(split, (first,), started)
             self.assertTrue(gate.used_reads_due())
 
-            spot = cloud_gate.prepare_request(self.repo, self.root / 'spot', gate.SuiteMode.GATE, 1800)
+            spot = cloud_gate.prepare_request(self.repo, self.root / 'spot', gate.SuiteMode.GATE, 1800, gate_job=merge)
             cloud_gate.keep_lost_passes(spot, [{'attempt': 'lost', 'kept': [{'module': module, 'seconds': 1}]}])
             self.assertEqual(spot['modules'], [other_module])
             self.import_audit_result(spot, (second,), started)
             self.assertTrue(gate.used_reads_due())
 
-            complete = cloud_gate.prepare_request(self.repo, self.root / 'complete', gate.SuiteMode.GATE, 1800)
-            self.import_audit_result(complete, (first, second), started)
+            recovered = cloud_gate.prepare_request(self.repo, self.root / 'recovered', gate.SuiteMode.GATE, 1800,
+                                                   gate_job=merge)
+            self.assertIs(recovered['daily_audit'], True)
+            failed = replace(first, returncode=1, output='fixture failure')
+            self.import_audit_result(recovered, jobs, started, executions=(failed, second, first))
+            self.assertTrue(gate.used_reads_due(), 'A rerun alone completed the audit.')
+
+            tests_only = cloud_gate.prepare_request(self.repo, self.root / 'tests-only', gate.SuiteMode.GATE, 1800,
+                                                    gate_job=StepJob('test-all'))
+            self.assertNotIn('daily_audit', tests_only)
+            self.import_audit_result({**tests_only, 'daily_audit': True}, jobs, started)
+            self.assertTrue(gate.used_reads_due(), 'A tests-only run completed the audit.')
+
+            original = path.read_bytes()
+            _ = path.write_bytes(original + b'\n# Fixture change.\n')
+            dirty = cloud_gate.prepare_request(self.repo, self.root / 'dirty', gate.SuiteMode.GATE, 1800, gate_job=merge)
+            self.assertTrue(dirty['dirty_paths'])
+            self.assertNotIn('daily_audit', dirty)
+            self.import_audit_result({**dirty, 'daily_audit': True}, jobs, started)
+            self.assertTrue(gate.used_reads_due(), 'A dirty merge gate completed the audit.')
+            _ = path.write_bytes(original)
+
+            complete = cloud_gate.prepare(self.repo, self.root / 'complete', gate.SuiteMode.GATE, 1800, gate_job=merge)
+            self.assertIs(complete['daily_audit'], True)
+            self.import_audit_result(complete, jobs, started)
             self.assertFalse(gate.used_reads_due())
             clock.return_value = day_start.replace(day=8)
             self.assertTrue(gate.used_reads_due())
