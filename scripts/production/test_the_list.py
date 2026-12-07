@@ -6844,8 +6844,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                       OWNER.id if option == "--owner" else before.owner))
                     self.assertIs(the_list.unread_update(saved), the_list.NoUnreadUpdate.ABSENT)
 
-        _ = path.write_text(working)
-        _ = the_list.mark_read(row.keeper, identity, source=the_list.PAGE_SOURCE)
+        # Start each legacy case from a Working record that nate has read.
+        _ = path.write_text(re.sub(r'^unread_since: .*$', 'unread_since: ""', working, count=1, flags=re.MULTILINE))
+        self.assertIs(the_list.load(row.keeper, identity).unread_since, the_list.NoTimestamp.UNSET)
         status = "The gate passed."
         updated = the_list.update(row.keeper, identity, {"latest_status": status}, source="nate")
         before_update = path.read_text().rpartition("\n- ")[0]
