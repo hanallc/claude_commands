@@ -820,7 +820,7 @@ class AnswerSourceTests(unittest.TestCase):
         _ = change_page.console_folder(self.review)
         snapshot = review_page.build_snapshot(self.review)
         self.assertEqual(snapshot.filed_item_url(self.review, key),
-                         review_page.report_url(investigation.ListDestination(KEEPER.id, 1)))
+                         review_page.report_url(investigation.ListDestination(KEEPER.id, 1)) + "&reveal=1")
 
     def test_filed_proposal_answer_keeps_the_pending_verdict(self) -> None:
         log = (ReviewLog(SECOND_ASK, "nate", "question: What changed?"),
