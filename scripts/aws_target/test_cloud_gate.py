@@ -5959,12 +5959,13 @@ class CloudRouteTests(CloudGateHangGuard, CostFixture):
         install_cost_settings(self.repo / 'config/aws_target.conf')
         runner = self.repo / 'scripts/test_times/module_run.py'
         attempt = self.root / 'fixture-rerun'
-        _ = runner.write_text(
-            'from pathlib import Path\n'
-            + f'attempt = Path({str(attempt)!r})\n'
-            + 'if not attempt.exists():\n'
-            + '    attempt.touch()\n'
-            + '    raise SystemExit(1)\n')
+        source, entry, _ = runner.read_text().rpartition('if __name__ == "__main__":\n')
+        self.assertTrue(entry)
+        _ = runner.write_text(source + entry
+            + f'    attempt = Path({str(attempt)!r})\n'
+            + '    if not attempt.exists():\n'
+            + '        attempt.touch()\n'
+            + '        raise SystemExit(1)\n')
         origin_main = gate.checked_git(self.repo, 'rev-parse', 'refs/remotes/origin/main')
         commit = commit_repository(self.repo, 'Set the candidate rerun limit')
         tree = gate.checked_git(self.repo, 'rev-parse', 'HEAD^{tree}')

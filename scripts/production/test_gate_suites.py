@@ -1314,9 +1314,9 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
     def test_modules_run_the_checkout_runner_and_import_from_the_checkout(self) -> None:
         runner = install_test_runner(self.checkout)
         marker = self.state / "checkout-runner"
-        # The runner's last main block runs after its imports, so the marker can use Path.
-        head, entry, tail = runner.read_text().rpartition('if __name__ == "__main__":')
-        self.write(runner, head + f'Path({str(marker)!r}).write_text(str(Path(__file__).resolve()))\n\n' + entry + tail)
+        head, entry, tail = runner.read_text().rpartition('if __name__ == "__main__":\n')
+        self.assertTrue(entry)
+        self.write(runner, head + entry + f'    Path({str(marker)!r}).write_text(str(Path(__file__).resolve()))\n' + tail)
         self.write(self.checkout / "checkout_identity.py", 'VALUE = "tested checkout"\n')
         self.write(self.checkout / "scripts/hooks/test_first.py", SUITE_MODULE + '''
     def test_imports_use_the_checkout(self):

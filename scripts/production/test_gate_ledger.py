@@ -34,11 +34,12 @@ from pathlib import Path
 import sys
 import unittest
 
-directory, filename = sys.argv[1:]
-sys.path.insert(0, str(Path.cwd()))
-case = runpy.run_path(str(Path(directory) / filename))["FixtureTest"]
-suite = unittest.defaultTestLoader.loadTestsFromTestCase(case)
-raise SystemExit(not unittest.TextTestRunner().run(suite).wasSuccessful())
+if __name__ == "__main__":
+    directory, filename = sys.argv[1:]
+    sys.path.insert(0, str(Path.cwd()))
+    case = runpy.run_path(str(Path(directory) / filename))["FixtureTest"]
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(case)
+    raise SystemExit(not unittest.TextTestRunner().run(suite).wasSuccessful())
 """
 
 LEDGER_TYPE_CHECKER = r"""import json

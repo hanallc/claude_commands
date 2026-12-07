@@ -628,7 +628,7 @@ REPORT_MODULE_RUNNER = '''import os
 from pathlib import Path
 import sys
 
-if sys.argv[-1] == 'test_first.py':
+if __name__ == '__main__' and sys.argv[-1] == 'test_first.py':
     case = os.environ['FIXTURE_GUEST_RESULT'] + '-' + os.environ.get('FIXTURE_REPORT_FAULT', '')
     first = Path('target/report-module-' + case)
     if not first.exists():
@@ -6965,11 +6965,12 @@ with (patch.object(conf, 'read', read_config),
         runner.parent.mkdir()
         _ = runner.write_text(
             'from pathlib import Path\n'
-            + 'attempt = Path("target/fixture-rerun")\n'
-            + 'if not attempt.exists():\n'
-            + '    attempt.touch()\n'
-            + '    print("fixture first failure")\n'
-            + '    raise SystemExit(1)\n')
+            + 'if __name__ == "__main__":\n'
+            + '    attempt = Path("target/fixture-rerun")\n'
+            + '    if not attempt.exists():\n'
+            + '        attempt.touch()\n'
+            + '        print("fixture first failure")\n'
+            + '        raise SystemExit(1)\n')
         _ = self.git('add', '.')
         _ = self.git('commit', '-qm', 'Set the candidate rerun limit')
         tree = self.git('rev-parse', 'HEAD^{tree}')
