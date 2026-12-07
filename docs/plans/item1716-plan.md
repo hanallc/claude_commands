@@ -220,37 +220,20 @@ Native transcript formats and retention locks already exist.
 
 ### Phase 4 — Use one Accounts move form  · status: done
 
-**Depends on:** none
+#### As-built
 
-The fixed request contract in Delegation Context and a fixture adapter allow an independent start.
-
-#### Work Order
-
-**Goal:** Use the same Accounts form to preview and submit account moves and profile moves.
-
-**Test roles.** Producer, unit director and worker displayed in a private Accounts form. Include a fixture designer, reviewer and ordinary review worker.
-
-**Spec:**
-
-1. Use the existing move entry and member selection on desktop and mobile. Accept an account, a profile or both. Submit `remove_override` with the selected member. Preserve same-family destinations and accumulated move results.
-2. Use one preview path and one submit action. Send scope, target and request ID through the shared contract. Keep one operation ID per member across retries. Clear the pending mark only after native proof matches the published target.
-3. Use a fixture adapter until Phase 5 connects the existing HTTP route. Preserve account submission through the same form. Use List 2400’s baseline and revised mockup. See `~/rust/hanadocs/dwight/open-for-nate.md:5508–5515`.
+- `scripts/review_links/accounts_page.py` has one Accounts move form for account moves, profile moves, combined moves and `remove_override`. It uses one preview path and one Move action on desktop and mobile.
+- The form talks to an injected private adapter. The live Accounts card and move dialog show no new controls.
+- A long scrollable preview shows actual and desired values, counts, destinations, eligibility and reasons. A member stays pending until native proof matches the published target. Removal shows the inherited source.
+- The Roles table labels the job rows `designer` and `reviewer` and counts ordinary workers separately.
 
 **Files:**
+- `scripts/review_links/accounts_page.py` — shared form, preview, member rows and pending state.
+- `scripts/review_links/test_accounts_page.py` — rendering, request fixtures and browser checks.
 
-- `scripts/review_links/accounts_page.py` — impl owns shared form, preview and pending state.
-- `scripts/review_links/test_accounts_page.py` — test owns regression coverage for accounts page.
+**Binds later work:** The form seeds move receipts once at render and orders integer revisions. It reads the job rows from the legacy `assignments` and `design_roles` sections. It shows document job counts only when a caller supplies `DocumentJobSessions`.
 
-**Workers:** 2 writers
-
-- `impl` — hub: `scripts/review_links/accounts_page.py`. Own the files marked impl for shared form, preview and member rows.
-- `test` — opens as impl. Own the files marked test for rendering and request fixtures.
-
-**Constraints from prior phases:** None. Use the common request contract with fixture data.
-
-**Acceptance gate:** Exercise both move types through the same form and submit control. Test selected, stale, pending, failed and proved members. Verify a removal changes the source to the inherited row. Change the fixture default and verify the next preview follows it. Check request IDs on retry. Run `./scripts/lib/py -m unittest scripts.review_links.test_accounts_page` and the affected gate.
-
-Check desktop and mobile against the approved mockup. In a long, scrollable preview, verify actual and desired values, counts, destinations, eligibility and reasons. Check Add, Change and Remove through the same preview. Require the inherited source and effective profile after removal. Keep continuing members marked and counted as pending until native proof. Test saved settings, stale peers and stopped roles. Show the next-job settings for document roles. Check Models, Tokens, Moves, Faults and quota badges. Label the two job rows `designer` and `reviewer`. Exclude “held” from both labels. Show local counts for each job and a separate ordinary worker. Add a distinct peer-only job. Require identical displayed rows, counts and names with that peer available or unavailable.
+**Ruled out:** A fourth design repair round; the seven open form defects belong to the endpoint work.
 
 ### Phase 5 — Connect the Accounts move endpoint  · status: todo
 
@@ -268,10 +251,13 @@ gomez phase 2 supplies the shared controller. Phase 4 supplies the form, its req
 **Spec:**
 
 1. Wire preview and submit to the gomez phase 2 controller in `serve.py:4246,4296`. Accept account, profile, combined and explicit `remove_override` actions through the Phase 4 form. Preserve current account scheduling and clear-next-move fields.
+   Serve the member, account and profile data through the normal Accounts GET in place of the private fixture adapter (`accounts_page.py:2800`; `serve.py:1899` serves cached HTML). Refresh the data after each submit. Add a selector for a named ad hoc profile such as `reviewer.layout`; the form renders only `designer` and `reviewer` now (`accounts_page.py:2156`).
 2. Validate the action before mutation. For a continuing member, require its ID, preview ID and original request ID. For a named ad hoc profile, use its exact role key and the same request IDs. Allow an idle ad hoc profile to resolve without a staff row. Reject profile or account fields on removal. Return the inherited source, desired and actual values, revision and operation ID.
-3. Use native proof to clear a continuing member’s pending move. A saved ad hoc profile applies to the next fresh job. Test a stale preview, delayed proof and retry through HTTP. Test the two-host integration in isolated deployments. Use a private copy of the published schema for the HTTP proof.
+   The registry revision is an opaque digest (`ConfigurationSources.revision` is SHA-256), but the form orders integer revisions (`accounts_page.py:3256`). Give the published revision its own type and compare it for equality only. A newer server snapshot supersedes a saved receipt.
+3. Use native proof to clear a continuing member’s pending move. A saved ad hoc profile applies to the next fresh job. Test a stale preview, delayed proof and retry through HTTP.
+   Give the form three submit outcomes: a stale preview that the server did not admit (refuse and clear the preview; `accounts_page.py:3441` now keeps the draft), an admitted request whose reply was lost (retry with the same preview ID and request ID), and a saved result. After a reload, restore pending and earlier results from the authoritative record; `accounts_page.py:2813` seeds receipts once now. Test the two-host integration in isolated deployments. Use a private copy of the published schema for the HTTP proof.
 4. Remove an override through HTTP. Restart the reader and verify the row is absent. Change the role default and verify the next launch inherits it. Confirm an account schedule and another member’s override survive.
-5. Fix the seven form defects moved from Phase 4 before other form work: Add override label 7 px (9 px floor); the mobile Change and Remove group 6 px right of its row; "The peer is stale" names no unit and no reason; "MOVE TO" in all caps; "Override for" without its colon; the Cancel outline at 1.38:1 (3:1 floor); a proved receipt calls the original account "Current" (use "Before move"; keep "Current" in the preview). First write one table row per control and state (Change, the open member picker and the combined move included). Check each row against every design rule at 1400 × 900 and 390 × 844 and record the measurement or exact words.
+5. Fix the seven form defects moved from Phase 4 before other form work: Add override label 7 px (9 px floor); the mobile Change and Remove group 6 px right of its row; "The peer is stale" names no unit and no reason; "MOVE TO" in all caps; "Override for" without its colon; the Cancel outline at 1.38:1 (3:1 floor); a proved receipt calls the original account "Current" (use "Before move"; keep "Current" in the preview). First write one table row per control and state (Change, the open member picker and the combined move included). Check each row against every design rule at 1400 × 900 and 390 × 844 and record the measurement or exact words. Remove the process history that Phase 4 left: the adapter comment at `accounts_page.py:2799` and the finding-id prefixes in the `test_accounts_page.py` check messages.
 
 **Files:**
 
@@ -284,11 +270,12 @@ gomez phase 2 supplies the shared controller. Phase 4 supplies the form, its req
 **Workers:** 2 writers
 
 - `impl` — hub: `scripts/review_links/serve.py`. Own endpoint and console integration.
-- `test` — opens as impl. Own the form and HTTP regression suites.
+- `test` — opens as impl. Own the browser checks, control table, and HTTP regression tests.
 
 **Constraints from prior phases:** Use the controller from gomez phase 2 and the shared form from Phase 4. Their request and proof fields form the integration boundary. These are on `familyplan-worktree` before this phase starts: gomez phase 2.
+Phase 4 renders the job rows from the legacy `assignments` and `design_roles` sections (`accounts_page.py:2159`); Phase 8 removes that read. `test_accounts_page.py` imports `assert_shared_switches` from `scripts/review_links/setting_controls_test_support.py`.
 
-**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.review_links.test_serve scripts.review_links.test_accounts_page` and the affected gate. Exercise every target and the existing account-only submission through HTTP. Recheck the full control table on one revision through the private HTTP deployments, with evidence for every row; shots 07 and 08 stay the baseline for existing account controls.
+**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.review_links.test_serve scripts.review_links.test_accounts_page` and the affected gate. Exercise every target and the existing account-only submission through HTTP. Test the normal Accounts GET with and without the move controls. Test failed, unconfirmed and proved rows after a reload, including proof for the wrong account, profile or revision. Test an intervening registry edit after a next-job save and after override removal. Test an idle named profile through Accounts and the CLI, and verify that a running job keeps its original profile. Recheck the full control table on one revision through the private HTTP deployments, with evidence for every row. Before any form change, shoot the live Accounts card and move dialog on the phase start revision as the baseline for existing account controls. Name the location of the control table and shots in the checkpoint notice; Phase 6 uses that table.
 
 ### Phase 6 — Run the six-role acceptance pilot  · status: todo
 
@@ -309,20 +296,22 @@ gomez phase 3 restores reservations. pugsley phase 4 supplies fresh jobs, recove
    Before either publisher emits new role keys, install wednesday phase 5’s compatible decoder on natedev and the Mac. Keep both publishers in legacy mode. Feed each installed decoder isolated old and extended documents through its normal fetch path. Verify fresh cache replacement and both job roles on each host. Record the host, executable revision and tested formats. Enable extended publication only with both matching receipts. Keep legacy publication if either proof is missing. Before downgrading a decoder, restore legacy output on both hosts and refresh both caches with that format. Verify one fresh extended exchange in each direction separately from the form.
 2. Stage the accepted adapters in pilot launch paths on both hosts. Verify them against the installed registry revision. Restrict moves to the four continuing test roles. Give each ad hoc job a new test identity and an authorized caller. Use only new pilot staff rows and test work. Verify available capacity before any start. Keep group changes inside the private pilot configuration. Check each unit through console, roster and parent delivery. Check any existing bridge requirement for other pilot roles.
 3. Run steps 1–9 of Pilot acceptance in Delegation Context. Record every matched pair, receipt, missing trial and failure. Require the median, p95 and every long-history trial to meet their matched controls.
-4. Verify full transcript access, owner, native permissions and receipt count for each continuing role. Through the CLI and Accounts, change each ad hoc role’s next-job profile. Start distinct jobs on both families. Record each job ID, document inputs, effective profile, allowed outputs and reply. Verify that the other job’s history never enters the new session.
+4. Verify full transcript access, owner, native permissions and receipt count for each continuing role. Verify the first, middle and final page reads from the destination session. `catch_up.py verify` accepts only `Read` and `read_file` records (`catch_up.py:479`); a Codex reader reads pages through shell commands, so prove its reads from its session log. Count a trial without that evidence as unproved. Verify that a history gap (`catch_up.py` exit 1) and deleted history (exit 4) block the takeover, release no work, and show the blocked takeover in the CLI and Accounts results. Through the CLI and Accounts, change each ad hoc role’s next-job profile. Start distinct jobs on both families. Record each job ID, document inputs, effective profile, allowed outputs and reply. Verify that the other job’s history never enters the new session.
 5. Have the test parents schedule matched work for each of the two observation windows. Start the first window after functional acceptance and schedule readiness on both hosts. Reserve distinct request IDs for each window. Record the host, role, caller, input digest, expected output, profile and scheduled time for each pair. Use equivalent private inputs and separate output paths.
-6. In each window, assign one task per continuing role on each host. Assign one fresh job per document role on each host. Run the first window under the control profiles and the second under the comparison profiles. Match task, host, acceptance rule and time within the window. Each parent records the dispatch or job ID and supplies the acceptance receipt ID to the observer. Include the native usage reference for continuing roles and the usage receipt keyed by job ID for each fresh job. Keep earlier functional receipts separate.
-7. Measure local baselines on both hosts. Start a private designer, reviewer and ordinary `worker.review` on each host with opposite family assignments. Keep them active for the local view checks. Release the document jobs separately and keep the ordinary worker active. Record each observation with the job ID.
+6. Measure local baselines on both hosts. Start a private designer, reviewer and ordinary `worker.review` on each host with opposite family assignments. Keep them active for the local view checks. Release the document jobs separately and keep the ordinary worker active. Record each observation with the job ID.
+7. The installed Accounts form shows document job counts only when a caller supplies the `DocumentJobSessions` projection. Make the form read the wednesday verified local job counts. Keep the fixture regression.
+8. Close the phase after functional acceptance, schedule verification and the receipt handoff. Phase 7 runs and observes the two windows.
 
 **Files:**
 
 - `scripts/production/test_role_family_pilot.py` — impl owns the new cross-role regression suite.
+- `scripts/review_links/accounts_page.py` — impl owns the installed document job counts.
 - `docs/as-built/agent-registry.md` — test owns the observed identity, reach and receipt evidence.
 
 **Workers:** 2 writers
 
-- `impl` — hub: `scripts/production/test_role_family_pilot.py`. Own the executable regression suite.
-- `test` — opens as impl. Own the documented pilot evidence and verify the live observations.
+- `impl` — hub: `scripts/production/test_role_family_pilot.py`. Own the isolated regression suite and the Accounts job counts.
+- `test` — opens as impl. Own decoder activation, the installed trials and the documented pilot evidence. Name the private history store configuration and the host receipt locations in the evidence.
 
 **Constraints from prior phases:** Use the proved unit, recovery, ad hoc job, quota, console and HTTP contracts. Phase 5 integration alone cannot prove real transfers.
 
@@ -345,6 +334,7 @@ Phase 6 supplies functional acceptance, the two private work schedules and the r
 **Spec:**
 
 1. Observe two consecutive 24-hour windows after functional acceptance. Record their exact boundaries and the two schedules. The observer reads the receipts and usage on natedev and the Mac. Only the test parents start the scheduled work.
+   In each window, the test parents assign one task per continuing role on each host and one fresh job per document role on each host. Run the first window under the control profiles and the second under the comparison profiles. Match task, host, acceptance rule and time within the window. Each parent records the dispatch or job ID and supplies the acceptance receipt ID to the observer. Include the native usage reference for continuing roles and the usage receipt keyed by job ID for each fresh job. Keep earlier functional receipts separate.
 2. Match each request to its caller, host and acceptance receipt. Verify the continuing staff ID or the fresh document job ID. Count only work started and accepted in its assigned window. Count each accepted request once. Record retries, extra work, failures, missing receipts and shared resource use separately. After job cleanup, join each job ID to its usage receipt and each continuing session to its dated role. Compare provider categories with the local and Mac ledger totals for all six roles. Deduplicate shared turns across sources.
 3. Require at least one matched accepted pair for each of six roles on each host. This requires 12 accepted results per window, including four fresh document jobs. Require different job IDs across windows. Match the accepted outputs before comparing resource use. An incomplete pair makes rollout eligibility inconclusive. Report the shortfall and retain the pilot limit.
 
@@ -468,6 +458,8 @@ wednesday phase 3 supplies both installed publication receipts. Phase 7 finishes
 - `scripts/lib/test_waiting_rows.py` — convert the test setup or assertion.
 - `scripts/lib/waiting_rows.py` — remove migration-only recovery after both hosts close their receipts.
 - `scripts/maintenance/test_herdr_upkeep.py` — convert the test setup or assertion.
+- `scripts/review_links/accounts_page.py` — remove the legacy `assignments` and `design_roles` read for the job rows.
+- `scripts/review_links/test_accounts_page.py` — convert the legacy source assertion; exercise Accounts through the strict reader.
 - `scripts/notify/review.py` — remove the old role lookup or edit.
 - `scripts/production/add_showrunner.py` — remove the old role lookup or edit.
 - `scripts/production/add_unit.py` — remove the old role lookup or edit.
