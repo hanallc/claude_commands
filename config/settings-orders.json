@@ -17,8 +17,6 @@
   },
   "build_admission": {
     "agent_swap_share_percent": 74,
-    "cloud_gate_slots": 49,
-    "gpu_test_slots": 75,
     "head_stall_alert_minutes": 9,
     "max_runs.natedev.claude_commands": 52,
     "max_runs.natedev.hana": 51

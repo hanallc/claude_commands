@@ -5491,7 +5491,7 @@ class AdmissionServer:
                                  ) -> records.AwsGateLimitReached | records.NoAwsGateRefusal:
         configuration = self.configuration
         if isinstance(configuration, gate.UsableAdmissionConfiguration):
-            limit = configuration.cloud_gate_slots
+            limit = configuration.cloud_gate_lane_count
             if limit is not None and slots_used >= limit:
                 return records.AwsGateLimitReached(slots_used, limit)
         return records.NoAwsGateRefusal()
@@ -5522,7 +5522,7 @@ class AdmissionServer:
         if not waiting_cloud and not self.pending_cloud_groups:
             return False
         config = configuration.config
-        slots = configuration.cloud_gate_slots
+        slots = configuration.cloud_gate_lane_count
         groups = self._cloud_groups((waiting for _, waiting in waiting_cloud), configuration.cloud_gate_lane)
         disconnected = min((group_orders[key] for key in self.pending_cloud_groups if key not in groups), default=None)
         used = self._cloud_slots_used()
@@ -5562,7 +5562,7 @@ class AdmissionServer:
                        ) -> records.QueueRead | wire.CloudQueueRead:
         rows: list[wire.CloudRow] = []
         reservations = [record for record in self.reservations.values() if isinstance(record.place, wire.CloudPlace)]
-        slots = configuration.cloud_gate_slots
+        slots = configuration.cloud_gate_lane_count
         recorded_launch = False
         for record in reservations:
             place = record.place
@@ -8737,7 +8737,7 @@ done
                     gpu_key = self.placement_host_keys.get((request.episode, destination))
                     evidence = (self.host_evidence(gpu_key) if gpu_key is not None else
                         placement.EvidenceNeeded(placement.TARGET_READING_UNAVAILABLE))
-                    slots = self.configuration.hana_gpu_slots if isinstance(
+                    slots = self.configuration.hana_gpu_lane_count if isinstance(
                         self.configuration, gate.UsableAdmissionConfiguration) else 0
                     try:
                         test_slots = (None if hana_cpu else target_config.lane_count(target_config.lane_limit(
