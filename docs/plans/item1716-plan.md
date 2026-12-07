@@ -181,7 +181,7 @@ wednesday phase 1 supplies the encoded row writer and public CLI. pugsley phase 
 
 **Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.agents.test_shutdown_cli scripts.production.test_transfer_unit scripts.production.test_demote_showrunner` and the affected gate. Require each saved triple under its expected key after each retry. Verify both retained children after demotion and restoration. Check zero stale rows, unchanged neighbors and one transfer notice. Test named and inherited units, worker ID keys and a refused producer rename. A failed rename must preserve the original profile.
 
-### Phase 3 — Read and retain full cross-family history  · status: todo
+### Phase 3 — Read and retain full cross-family history  · status: done
 
 **Depends on:** none
 
