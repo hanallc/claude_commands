@@ -106,7 +106,7 @@ def snapshot_monthly_rate(api: AwsCli, region: str) -> Decimal:
     return rates[0]
 
 
-def check_cpu_gate_copy_cost(api: AwsCli, snapshot: str, regions: Sequence[str]) -> None:
+def check_cpu_gate_copy_cost(api: AwsCli, snapshot: str, regions: Sequence[str]) -> dict[str, Decimal]:
     """Check every region before deployment copies an image."""
     rows = ledger.rows(api.call('describe-snapshots', '--snapshot-ids', snapshot), 'Snapshots')
     if (len(rows) != 1 or rows[0].get('SnapshotId') != snapshot or rows[0].get('State') != 'completed'
@@ -117,14 +117,15 @@ def check_cpu_gate_copy_cost(api: AwsCli, snapshot: str, regions: Sequence[str])
         raise DeploymentRefused('AWS reported an empty CPU gate snapshot')
     gib = Decimal(stored_bytes) / 2**30
     print(f'CPU gate snapshot {snapshot}: {stored_bytes:,} stored bytes ({gib:.3f} GiB)', flush=True)
-    over_budget: list[str] = []
+    prices: dict[str, Decimal] = {}
     for region in regions:
         monthly = gib * snapshot_monthly_rate(api, region)
         print(f'CPU gate image {region}: {monthly:.6f} USD per month for one copy', flush=True)
-        if monthly > CPU_GATE_IMAGE_MONTHLY_LIMIT:
-            over_budget.append(region)
+        prices[region] = monthly
+    over_budget = [region for region, price in prices.items() if price > CPU_GATE_IMAGE_MONTHLY_LIMIT]
     if over_budget:
         raise DeploymentRefused('CPU gate image exceeds 0.50 USD per copy per month in ' + ', '.join(over_budget))
+    return prices
 
 
 def cpu_gate_snapshot(image: dict[str, object], root: str) -> str:
@@ -1759,7 +1760,7 @@ class Deployment:
 
     def cpu_gate_image(self, result: Path, *, approve_resources: bool = False) -> bool:
         """Register the built CPU gate image in Ohio."""
-        from scripts.aws_target import aws_trial
+        from scripts.aws_target import aws_trial, cloud_gate
 
         settings = read_deployment_settings(self.settings_path)
         if settings.region != CPU_GATE_IMAGE_REGION:
@@ -1767,7 +1768,7 @@ class Deployment:
         built = hana_image.read_built(result / 'disk')
         tools = remote.read_record(result / 'tools.json')
         current_tools = {'revision': aws_trial.host_nixpkgs_revision(),
-                         'packages': list(conf.read_or_repository('cloud_gate').words('packages'))}
+                         'packages': list(cloud_gate.settings().words('packages'))}
         if tools != current_tools:
             raise DeploymentRefused('Build the CPU gate image with the current revision and gate packages')
         name = CPU_GATE_IMAGE_PREFIX + built.name.removeprefix('nixos-hana-')
@@ -1782,7 +1783,15 @@ class Deployment:
             account = ledger.text(api.call('get-caller-identity', service='sts'), 'Account')
             images = ledger.rows(api.call('describe-images', '--owners', 'self',
                 '--filters', 'Name=name,Values=' + name), 'Images')
-            if not images:
+            if images and (len(images) != 1 or images[0].get('Description') != description):
+                raise DeploymentRefused('EC2 did not return one matching CPU gate image')
+            if images and images[0].get('State') in ('failed', 'error', 'invalid', 'deregistered'):
+                teardown.deregister_saved_image(api, ledger.text(images[0], 'ImageId'))
+                images = ()
+            if images:
+                image = ledger.text(images[0], 'ImageId')
+                snapshot = cpu_gate_snapshot(images[0], settings.root_device_name)
+            else:
                 _ = self._guard()
                 snapshot = self._cpu_gate_upload(api, built, name, ledger.text(tools, 'revision'), timeout)
                 image = ledger.text(api.call('register-image', '--name', name, '--description', description,
@@ -1791,24 +1800,33 @@ class Deployment:
                     '--root-device-name', settings.root_device_name, '--block-device-mappings',
                     f'DeviceName={settings.root_device_name},Ebs={{SnapshotId={snapshot},VolumeType=gp3,DeleteOnTermination=true}}'),
                     'ImageId')
-            elif len(images) == 1 and images[0].get('Description') == description:
-                image = ledger.text(images[0], 'ImageId')
-            else:
-                raise DeploymentRefused('EC2 did not return one matching CPU gate image')
+            self._record_cpu_gate_image(settings.region, image, image, name, (snapshot,))
             _ = api.call('wait', 'image-available', '--image-ids', image, timeout_s=timeout)
-            source = self._cpu_gate_source(api, settings, account, image, name, tools)
-            self._record_cpu_gate_image(settings.region, image, image, cpu_gate_snapshot(source, settings.root_device_name))
+            _ = self._cpu_gate_source(api, settings, account, image, name, tools)
             write_text_atomic(self.directory / CPU_GATE_IMAGE_STATE,
                               json.dumps({'image': image, 'name': name, 'tools': tools}) + '\n')
         print(f'CPU gate image registered in {settings.region}: {image}')
         return True
 
     def _cpu_gate_upload(self, api: AwsCli, built: hana_image.BuiltImage, name: str, revision: str, timeout: int) -> str:
-        snapshots = ledger.rows(api.call('describe-snapshots', '--owner-ids', 'self',
-            '--filters', 'Name=description,Values=' + name), 'Snapshots')
+        path = self.directory / 'regional-images.json'
+        records = remote.read_record(path) if path.exists() else {}
+        identity = f'{api.region}:upload:{name}'
+        row = ledger.mapping(records.get(identity, {'region': api.region, 'cpu_gate': True, 'upload': name}))
+        records[identity] = row
+        write_text_atomic(path, json.dumps(records, sort_keys=True) + '\n')
+        snapshots: list[dict[str, object]] = []
+        for candidate in teardown.cpu_upload_snapshots(api, name):
+            snapshot = ledger.text(candidate, 'SnapshotId')
+            if candidate.get('State') == 'completed' or (candidate.get('State') == 'pending' and row.get('submitted') == snapshot):
+                snapshots.append(candidate)
+            elif candidate.get('State') in ('pending', 'error'):
+                teardown.delete_saved_snapshot(api, snapshot)
+            else:
+                raise DeploymentRefused('EC2 returned an unexpected CPU gate snapshot state')
         if snapshots:
-            if len(snapshots) != 1 or snapshots[0].get('State') not in ('completed', 'pending'):
-                raise DeploymentRefused('EC2 did not return one pending or completed CPU gate snapshot')
+            if len(snapshots) != 1:
+                raise DeploymentRefused('EC2 returned more than one submitted CPU gate snapshot')
             snapshot = ledger.text(snapshots[0], 'SnapshotId')
         else:
             pin = 'github:NixOS/nixpkgs/' + revision
@@ -1827,6 +1845,8 @@ class Deployment:
                 if upload.returncode or not re.fullmatch(r'snap-[0-9a-f]+', upload.stdout.strip()):
                     raise DeploymentRefused('The CPU gate snapshot upload failed: ' + upload.stderr.strip())
                 snapshot = upload.stdout.strip()
+                row['submitted'] = snapshot
+                write_text_atomic(path, json.dumps(records, sort_keys=True) + '\n')
         _ = api.call('wait', 'snapshot-completed', '--snapshot-ids', snapshot, timeout_s=timeout)
         return snapshot
 
@@ -1842,15 +1862,25 @@ class Deployment:
             raise DeploymentRefused('EC2 did not confirm the registered CPU gate image')
         return rows[0]
 
-    def _record_cpu_gate_image(self, region: str, source: str, image: str, snapshot: str = '') -> None:
+    def _record_cpu_gate_image(self, region: str, source: str, image: str, release: str,
+                               snapshots: tuple[str, ...]) -> None:
         path = self.directory / 'regional-images.json'
         saved = remote.read_record(path) if path.exists() else {}
         identity = region + ':' + source
-        if identity in saved and ledger.mapping(saved[identity]).get('image') == image:
-            return
-        row: dict[str, object] = {'region': region, 'image': image, 'cpu_gate': True}
-        if snapshot:
-            row['snapshots'] = [snapshot]
+        row: dict[str, object] = {'region': region, 'image': image, 'cpu_gate': True, 'release': release}
+        if identity in saved:
+            previous = ledger.mapping(saved[identity])
+            if previous.get('image') and previous['image'] != image:
+                saved[f"{identity}:{ledger.text(previous, 'image')}"] = previous
+        for key, value in list(saved.items()):
+            alias = ledger.mapping(value)
+            if alias.get('region') == region and alias.get('image') == image:
+                del saved[key]
+                snapshots = tuple(dict.fromkeys((*snapshots, *cast(list[str], alias.get('snapshots', [])))))
+        if snapshots:
+            row['snapshots'] = list(snapshots)
+        if region == CPU_GATE_IMAGE_REGION:
+            _ = saved.pop(f'{region}:upload:{release}', None)
         saved[identity] = row
         write_text_atomic(path, json.dumps(saved, sort_keys=True) + '\n')
 
@@ -2658,7 +2688,9 @@ class Deployment:
             statements = [row for row in ledger.rows(image_policy, 'Statement') if row.get('Sid') != 'GateImageTransition']
             template = self.output / 'gate-image-template.json'
             self.output.mkdir(parents=True, exist_ok=True)
-            if home.get('image') != settings.ami_id:
+            home_cpu = str(home.get('cpu_image', ''))
+            switch_home = home.get('image') != settings.ami_id
+            if switch_home:
                 # Keep the old image launchable until gate-deployment.json names the official image.
                 image_policy['Statement'] = [*statements, {
                     'Sid': 'GateImageTransition', 'Effect': 'Allow', 'Action': ['ec2:RunInstances'],
@@ -2675,29 +2707,49 @@ class Deployment:
                           hint='can take several minutes'):
                     self._gate_change(api, stack_id, template, changes)
                 home.update(image=settings.ami_id, version=self._stack(settings)['GateLaunchVersion'])
+            if home_cpu or switch_home:
+                _ = home.pop('cpu_image', None)
                 write_text_atomic(self.directory / 'gate-deployment.json', json.dumps(deployment, sort_keys=True) + '\n')
-            if image_policy.get('Statement') != statements:
+            image_path = self.directory / 'regional-images.json'
+            records = remote.read_record(image_path) if image_path.exists() else {}
+            home_images = {ledger.text(row, 'image') for value in records.values()
+                           if (row := ledger.mapping(value)).get('cpu_gate') is True
+                           and row.get('region') == settings.region and row.get('image')}
+            if home_cpu:
+                home_images.add(home_cpu)
+            if image_policy.get('Statement') != statements or home_images:
                 image_policy['Statement'] = statements
                 write_text_atomic(template, json.dumps(template_body))
                 stack = ledger.rows(api.call('describe-stacks', '--stack-name', stack_id,
                                             service='cloudformation'), 'Stacks')[0]
-                changes = [{'ParameterKey': ledger.text(row, 'ParameterKey'), 'UsePreviousValue': True}
-                           for row in ledger.rows(stack, 'Parameters')]
+                changes = []
+                for row in ledger.rows(stack, 'Parameters'):
+                    key = ledger.text(row, 'ParameterKey')
+                    if home_images and key == 'GateRegionImages':
+                        arns = str(row.get('ParameterValue', '')).split(',')
+                        changes.append({'ParameterKey': key, 'ParameterValue': ','.join(
+                            arn for arn in arns if not any(
+                                arn.endswith(f':ec2:{settings.region}::image/{image}') for image in home_images))})
+                    else:
+                        changes.append({'ParameterKey': key, 'UsePreviousValue': True})
                 with step('remove-images', 'removing the old image permission', self.settings_path,
                           hint='can take several minutes'):
                     self._gate_change(api, stack_id, template, changes)
             try:
                 with step('remove-images', 'deleting the gate image and its snapshot', self.settings_path):
+                    (self.directory / CPU_GATE_IMAGE_STATE).unlink(missing_ok=True)
+                    removed_cpu = teardown.remove_regional_images(api, self.directory, teardown.HomeCpuImages())
                     removed = teardown.remove_gate_images(api, self.directory, self.clock)
                     if isinstance(removed, teardown.GateImageRemovalRefused):
                         raise DeploymentRefused(removed.reason)
+                    removed = removed or removed_cpu
             except DeploymentRefused as error:
                 print('remove-images: refused: ' + self.admin.redact(str(error)))
                 return False
             with step('remove-images', 'deleting the former builder image and its snapshot', self.settings_path):
                 removed = teardown.remove_builder_image(api, self.directory) or removed
-        print('remove-images: done; gates boot from the official image and no saved image remains' if removed
-              else 'remove-images: nothing to remove; gates boot from the official image')
+        print('remove-images: done; gates boot from the official image in the home region; no saved image remains there'
+              if removed else 'remove-images: nothing to remove; gates boot from the official image in the home region')
         return True
 
     def _gate_change(self, api: AwsCli, stack_id: str, template: Path, changes: list[dict[str, object]]) -> None:
@@ -2757,13 +2809,14 @@ class Deployment:
             if isinstance(self.mode, plan_run.PlanRun) and not sources:
                 raise DeploymentRefused('EC2 did not return the configured home gate image.')
             source = sources[0]
+        name = ledger.text(source, 'Name')
+        cpu_gate = name.startswith(CPU_GATE_IMAGE_PREFIX)
         images = ledger.rows(target.call('describe-images', '--owners', ledger.text(source, 'OwnerId'),
-            '--filters', 'Name=name,Values=' + ledger.text(source, 'Name'), 'Name=state,Values=available'), 'Images')
-        cpu_gate = ledger.text(source, 'Name').startswith(CPU_GATE_IMAGE_PREFIX)
+            '--filters', 'Name=name,Values=' + name, 'Name=state,Values=available'), 'Images')
         if images:
             image = ledger.text(images[0], 'ImageId')
             if cpu_gate and not isinstance(self.mode, plan_run.PlanRun):
-                self._record_cpu_gate_image(region, settings.ami_id, image)
+                self._record_cpu_gate_image(region, settings.ami_id, image, name, teardown.image_snapshots(images[:1]))
             return image
         path = self.directory / 'regional-images.json'
         saved = remote.read_record(path) if path.exists() else {}
@@ -2776,15 +2829,34 @@ class Deployment:
             if len(matches) != 1 or matches[0].get('ImageId') != image or matches[0].get('State') != 'available':
                 raise plan_run.unsupported('the saved regional gate image is unavailable')
             return image
-        if identity not in saved:
-            copied = target.call('copy-image', '--source-region', settings.region, '--source-image-id', settings.ami_id,
-                '--name', ledger.text(source, 'Name'), '--client-token', sha256(identity.encode()).hexdigest())
-            row: dict[str, object] = {'region': region, 'image': ledger.text(copied, 'ImageId')}
+        row: dict[str, object] = ledger.mapping(saved.get(identity, {'region': region}))
+        if cpu_gate and 'image' in row:
+            if not row.get('copy_failed'):
+                matches = ledger.rows(target.call('describe-images', '--image-ids', ledger.text(row, 'image')), 'Images')
+                if matches and matches[0].get('State') in ('failed', 'error', 'invalid', 'deregistered'):
+                    row['copy_failed'] = True
+                    write_text_atomic(path, json.dumps(saved, sort_keys=True) + '\n')
+            if row.get('copy_failed'):
+                _ = teardown.remove_saved_image(target, path, saved, identity, teardown.AllSavedImages())
+                row = {'region': region}
+        if 'image' not in row:
+            tag: tuple[str, ...] = ()
+            token = sha256(identity.encode()).hexdigest()
             if cpu_gate:
-                row['cpu_gate'] = True
+                _ = self._guard()
+                token = str(row.setdefault('copy_token', uuid4().hex))
+                row.update(cpu_gate=True, release=name)
+                saved[identity] = row
+                write_text_atomic(path, json.dumps(saved, sort_keys=True) + '\n')
+                tag = ('--tag-specifications', *(
+                    f'ResourceType={kind},Tags=[{{Key={teardown.CPU_GATE_COPY_TAG},Value={token}}}]'
+                    for kind in ('image', 'snapshot')))
+            copied = target.call('copy-image', '--source-region', settings.region, '--source-image-id', settings.ami_id,
+                '--name', name, '--client-token', token, *tag)
+            row['image'] = ledger.text(copied, 'ImageId')
             saved[identity] = row
             write_text_atomic(path, json.dumps(saved, sort_keys=True) + '\n')
-        image = ledger.text(ledger.mapping(saved[identity]), 'image')
+        image = ledger.text(row, 'image')
         _ = target.call('wait', 'image-available', '--image-ids', image,
                        timeout_s=conf.read(self.settings_path).whole('stack_wait_timeout_s'))
         return image
@@ -2809,7 +2881,13 @@ class Deployment:
                                                   'VolumeSize')
             if root_gib > values.whole('root_gib'):
                 raise DeploymentRefused('The CPU gate image disk exceeds the gate root disk size')
-            check_cpu_gate_copy_cost(api, snapshot, regions)
+            monthly = check_cpu_gate_copy_cost(api, snapshot, regions)
+            name = ledger.text(source, 'Name')
+            self._record_cpu_gate_image(settings.region, image, image, name, (snapshot,))
+            teardown.record_cpu_snapshot_costs(self.directory, int(self.clock()), {
+                'gate-shared': money(str(values.number('shared_usd_per_month'))),
+                **{teardown.cpu_snapshot_cost_name(region, name): price for region, price in monthly.items()},
+            })
         cpu_settings = replace(settings, ami_id=image)
         return {settings.region: image, **{
             region: self.regional_image(api, cpu_settings, region, home_image=source) for region in regions[1:]}}
@@ -3287,6 +3365,9 @@ class Deployment:
             account = ledger.text(api.call('get-caller-identity', service='sts'), 'Account')
             partition = stack_id.split(':')[1]
             values = cloud_gate.settings()
+            manifest_path = self.directory / 'gate-deployment.json'
+            previous = remote.read_record(manifest_path) if manifest_path.exists() else {}
+            previous_regions = ledger.rows(previous, 'regions') if 'regions' in previous else ()
             cpu_images = self._cpu_gate_images(api, settings, regions, account, revision, values)
             # The home scaler policies cover every gate region, so the scaler user's policy count stays fixed.
             timings = GateRegionTimings.read(self.directory)
@@ -3304,15 +3385,26 @@ class Deployment:
             deployment_id = ledger.text(saved, 'deployment_id')
             parameters = gate_parameters(settings, values, partition, account, deployment_id, networks, gpu_types)
             allow_cpu_gate_images(parameters, partition, cpu_images)
-            book = ledger.CostLedger(self.directory)
-            inventory = book.read_snapshot().inventories
-            resources = tuple(resource for resource in inventory[-1].resources if resource.name != 'gate-shared') if inventory else ()
-            book.record_inventory(ledger.ResourceInventory(int(self.clock()), resources + (
-                ledger.PricedResource('gate-shared', money(str(values.number('shared_usd_per_month')))),), 'gate deployment',
-                builder_removed=bool(inventory and inventory[-1].builder_removed)))
+            cpu_rollout = bool(cpu_images) or any(row.get('cpu_image') for row in previous_regions)
+            transition = parameters.copy()
+            if cpu_rollout:
+                official = {settings.region: settings.ami_id, **{row.region: row.image for row in networks}}
+                for row in previous_regions:
+                    region = ledger.text(row, 'region')
+                    if row.get('cpu_image') and row['cpu_image'] != cpu_images.get(region):
+                        allow_cpu_gate_images(transition, partition, {region: ledger.text(row, 'cpu_image')})
+                    if row.get('image') and row['image'] != official.get(region):
+                        allow_cpu_gate_images(transition, partition, {region: ledger.text(row, 'image')})
+            if not cpu_images:
+                book = ledger.CostLedger(self.directory)
+                inventory = book.read_snapshot().inventories
+                resources = tuple(resource for resource in inventory[-1].resources if resource.name != 'gate-shared') if inventory else ()
+                book.record_inventory(ledger.ResourceInventory(int(self.clock()), resources + (
+                    ledger.PricedResource('gate-shared', money(str(values.number('shared_usd_per_month')))),), 'gate deployment',
+                    builder_removed=bool(inventory and inventory[-1].builder_removed)))
             home_template = TEMPLATE.read_bytes()
             known = ledger.mapping(ledger.mapping(cast(object, json.loads(home_template)))['Parameters'])
-            changes = gate_update_values(stack, parameters, known)
+            changes = gate_update_values(stack, transition, known)
             with tempfile.TemporaryDirectory(prefix='gate-home-') as folder:
                 template = Path(folder) / 'template.json'
                 _ = template.write_bytes(home_template)
@@ -3329,7 +3421,9 @@ class Deployment:
                 'bucket': outputs['GateBucket'], 'artifact_prefix': 'artifacts/' + outputs['GateRoleId'] + ':',
                 'regions': [home],
             }
-            cloud_gate.save(self.directory / 'gate-deployment.json', manifest)
+            publish_progress = not cpu_rollout
+            if publish_progress:
+                cloud_gate.save(manifest_path, manifest)
             regional = list(ledger.rows(manifest, 'regions'))
             timings.announce(GateRegionOperation.STACK, additional)
             digests = RegionalStackDigests.read(self.directory)
@@ -3337,14 +3431,27 @@ class Deployment:
                 with timings.measure(GateRegionOperation.STACK, network.region, position, len(networks), self.settings_path):
                     regional.append(self.regional_gate_stack(api, settings, outputs, parameters, network, digests))
                     manifest['regions'] = regional
-                    cloud_gate.save(self.directory / 'gate-deployment.json', manifest)
+                    if publish_progress:
+                        cloud_gate.save(manifest_path, manifest)
             if cpu_images:
                 for row in regional:
                     row['cpu_image'] = cpu_images[ledger.text(row, 'region')]
                 manifest['cpu_gate_packages'] = list(values.words('packages'))
-                cloud_gate.save(self.directory / 'gate-deployment.json', manifest)
-                if teardown.remove_regional_images(api, self.directory, keep_cpu_images=frozenset(cpu_images.items())):
+            if not publish_progress:
+                cloud_gate.save(manifest_path, manifest)
+            if transition != parameters:
+                with tempfile.TemporaryDirectory(prefix='gate-home-') as folder:
+                    template = Path(folder) / 'template.json'
+                    _ = template.write_bytes(home_template)
+                    stack = ledger.rows(api.call('describe-stacks', '--stack-name', stack_id,
+                                               service='cloudformation'), 'Stacks')[0]
+                    with step('up', 'removing superseded image permissions', self.settings_path):
+                        self._gate_change(api, stack_id, template, gate_update_values(stack, parameters, known))
+            if cpu_images:
+                if teardown.remove_regional_images(api, self.directory,
+                        teardown.SupersededCpuImages(frozenset(cpu_images.items()))):
                     print('CPU gate images: removed the old images and snapshots', flush=True)
+                teardown.record_cpu_snapshot_costs(self.directory, int(self.clock()), {})
             print('cloud-gate: deployed')
             self._fill_prices()
             scaler_arn = f"arn:{partition}:iam::{account}:user/{outputs['ScalerUserName']}"

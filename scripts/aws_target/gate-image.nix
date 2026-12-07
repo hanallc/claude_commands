@@ -1,12 +1,10 @@
-{ revision }:
+{ revision, packagesJson }:
 let
   source = builtins.getFlake "github:NixOS/nixpkgs/${revision}";
   inherit (source) lib;
   system = "x86_64-linux";
   pkgs = source.legacyPackages.${system};
-  packageLine = lib.findFirst (lib.hasPrefix "packages=") (throw "Missing gate packages")
-    (lib.splitString "\n" (builtins.readFile ../../config/cloud_gate.conf));
-  packages = lib.splitString " " (lib.removePrefix "packages=" packageLine);
+  packages = builtins.fromJSON packagesJson;
   tools = lib.concatMap (package:
     lib.sort (left: right: toString left < toString right)
       (map (output: package.${output}) (package.meta.outputsToInstall or package.outputs))

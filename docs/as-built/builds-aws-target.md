@@ -1801,7 +1801,8 @@ The plan identity policy grants both read actions in `ReadSetupInputs`.
 `down` searches configured regions and regions in the saved manifest and stack records.
 It terminates boxes before it deletes their regional stacks.
 Then it deletes copied images, the Ohio CPU gate image, and their snapshots.
-`remove-images` changes the home image and keeps regional stacks and copied images.
+`remove-images` switches the home gates to the official image and deletes the Ohio CPU image and snapshot.
+It keeps regional stacks and copied images.
 Copied image records permit cleanup after an interrupted deployment.
 
 ### Deploy the CPU gate image
@@ -1812,7 +1813,9 @@ The image adds the CPU gate profile and fonts to the headless NixOS Amazon image
 
 ```sh
 revision=$(scripts/lib/py -c 'from scripts.aws_target.aws_trial import host_nixpkgs_revision; print(host_nixpkgs_revision())')
-nix --extra-experimental-features 'nix-command flakes' build --impure --file scripts/aws_target/gate-image.nix --argstr revision "$revision" image --out-link result-cpu-gate
+packages=$(scripts/lib/py -c 'import json; from scripts.aws_target import cloud_gate; print(json.dumps(cloud_gate.settings().words("packages")))')
+nix --extra-experimental-features 'nix-command flakes' build --impure --file scripts/aws_target/gate-image.nix \
+  --argstr revision "$revision" --argstr packagesJson "$packages" image --out-link result-cpu-gate
 scripts/lib/py scripts/aws_target/deploy.py gate-image --image result-cpu-gate --approve-resources
 scripts/lib/py scripts/aws_target/deploy.py up --workload gates --approve-resources
 ```
@@ -1821,13 +1824,15 @@ scripts/lib/py scripts/aws_target/deploy.py up --workload gates --approve-resour
 Approved `up` reads the source snapshot's full stored bytes and the current Standard snapshot rate for each configured region.
 It prints the monthly cost of one full copy in each region before it requests a copy.
 It stops if a copy costs more than USD 0.50 per month or the required size or price is unavailable.
+It adds the estimated snapshot costs to the fixed inventory before it checks the account spending guard.
 This estimate covers Standard snapshot storage.
 The source snapshot size comes from `FullSnapshotSizeInBytes`.
 The AWS Price List provides each regional rate.
 
 Approved `up` uses the existing regional image copy path for each configured region outside Ohio.
-It adds the CPU AMIs to the existing scaler policy and publishes them after the regional stacks are ready.
-It then deregisters superseded CPU AMIs and deletes their snapshots from the saved image records.
+The scaler policy permits both sets of AMIs until the regional stacks are ready and the launch record names the new AMIs.
+Then the command removes the old permissions, deregisters superseded CPU AMIs, and deletes their snapshots.
+The command keeps the cost of the previous snapshots in the fixed inventory until cleanup.
 Run the same approved `up` command again if a copy or deletion stops before completion.
 Running instances retain their own root volumes during this cleanup.
 The launch templates keep the official image for paired trials, GPU trials, and CPU gates without a recorded copy.

@@ -1,9 +1,10 @@
 """Remove the target while retaining its spending evidence and encrypted credentials."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
+from decimal import Decimal
 from io import StringIO
 import json
 import shutil
@@ -36,9 +37,9 @@ down would remove deployment.json, gate-deployment.json, up.json, setup proofs, 
 down keeps the spend ledger, charge history, disabled routing.json, admin.gpg, and the box image.
 Run deploy.py down --approve-destroy to remove the target.'''
 
-IMAGES_DRY_RUN = '''remove-images would switch the gate stack to the official NixOS image.
+IMAGES_DRY_RUN = '''remove-images would switch the home gates to the official NixOS image.
 remove-images would keep the old image launchable until gate-deployment.json names the official image.
-remove-images would delete the saved gate image, its snapshot, and its cost row.
+remove-images would delete the saved home gate images, their snapshots, and their cost rows.
 remove-images would delete the former builder image, its snapshot, and image.json.
 Run deploy.py remove-images --approve-destroy to stop the snapshot charges.'''
 
@@ -581,48 +582,158 @@ def remove_regional_gates(api: AwsCli, directory: Path, *, include_home: bool = 
     if manifest and len(ledger.rows(manifest, 'regions')) > 1:
         manifest['regions'] = ledger.rows(manifest, 'regions')[:1]
         write_text_atomic(manifest_path, json.dumps(manifest, sort_keys=True) + '\n')
-    removed = remove_regional_images(api, directory)
+    removed = remove_regional_images(api, directory, AllSavedImages())
     (directory / 'cpu-gate-image.json').unlink(missing_ok=True)
     return changed or removed
 
 
-def remove_regional_images(api: AwsCli, directory: Path, *,
-                           keep_cpu_images: frozenset[tuple[str, str]] | None = None) -> bool:
-    """Remove recorded images and snapshots. When given a keep set, remove only superseded CPU images."""
+@dataclass(frozen=True)
+class AllSavedImages:
+    """Remove every recorded image and upload."""
+
+
+@dataclass(frozen=True)
+class SupersededCpuImages:
+    keep: frozenset[tuple[str, str]]
+
+
+@dataclass(frozen=True)
+class HomeCpuImages:
+    """Remove only CPU images and uploads in the home region."""
+
+
+def remove_regional_images(api: AwsCli, directory: Path,
+                           scope: AllSavedImages | SupersededCpuImages | HomeCpuImages) -> bool:
+    """Remove the images and snapshots in the selected scope."""
     image_path = directory / 'regional-images.json'
     images = remote.read_record(image_path) if image_path.exists() else {}
     changed = False
-    for identity, value in list(images.items()):
-        row = ledger.mapping(value)
-        region = ledger.text(row, 'region')
-        image = ledger.text(row, 'image')
-        if keep_cpu_images is not None and (row.get('cpu_gate') is not True or (region, image) in keep_cpu_images):
+    for identity in tuple(images):
+        if identity not in images:
             continue
-        target = api.in_region(region)
-        if 'snapshots' not in row:
-            reply = target.call('describe-images', '--image-ids', image)
-            row['snapshots'] = [ledger.text(ledger.mapping(mapping['Ebs']), 'SnapshotId')
-                for item in ledger.rows(reply, 'Images') for mapping in ledger.rows(item, 'BlockDeviceMappings') if mapping.get('Ebs')]
-            images[identity] = row
-            write_text_atomic(image_path, json.dumps(images) + '\n')
-        if not row.get('deregistered'):
+        row = ledger.mapping(images[identity])
+        region = ledger.text(row, 'region')
+        if isinstance(scope, HomeCpuImages) and (row.get('cpu_gate') is not True or region != api.region):
+            continue
+        if isinstance(scope, SupersededCpuImages) and (
+                row.get('cpu_gate') is not True or (region, str(row.get('image', ''))) in scope.keep):
+            continue
+        changed = remove_saved_image(api.in_region(region), image_path, images, identity, scope) or changed
+    return changed
+
+
+CPU_GATE_COPY_TAG = 'CpuGateCopyToken'
+
+
+def cpu_upload_snapshots(api: AwsCli, name: str) -> tuple[dict[str, object], ...]:
+    return ledger.rows(api.call('describe-snapshots', '--owner-ids', 'self',
+                                '--filters', 'Name=description,Values=' + name), 'Snapshots')
+
+
+def deregister_saved_image(api: AwsCli, image: str) -> None:
+    try:
+        _ = api.call('deregister-image', '--image-id', image)
+    except AwsUnavailable as error:
+        if 'InvalidAMIID.NotFound' not in str(error):
+            raise
+
+
+def delete_saved_snapshot(api: AwsCli, snapshot: str) -> None:
+    try:
+        _ = api.call('delete-snapshot', '--snapshot-id', snapshot)
+    except AwsUnavailable as error:
+        if 'InvalidSnapshot.NotFound' not in str(error):
+            raise
+
+
+def image_snapshots(images: tuple[dict[str, object], ...]) -> tuple[str, ...]:
+    return tuple(ledger.text(ledger.mapping(mapping['Ebs']), 'SnapshotId')
+                 for image in images if 'BlockDeviceMappings' in image
+                 for mapping in ledger.rows(image, 'BlockDeviceMappings') if mapping.get('Ebs'))
+
+
+def remove_saved_image(target: AwsCli, path: Path, images: dict[str, object], identity: str,
+                       scope: AllSavedImages | SupersededCpuImages | HomeCpuImages) -> bool:
+    row = ledger.mapping(images[identity])
+    image = str(row.get('image', ''))
+    if 'snapshots' not in row:
+        matches: tuple[dict[str, object], ...] = ()
+        snapshots: tuple[str, ...] = ()
+        if 'upload' in row:
+            name = ledger.text(row, 'upload')
+            matches = ledger.rows(target.call('describe-images', '--owners', 'self',
+                                              '--filters', 'Name=name,Values=' + name), 'Images')
+            snapshots = tuple(ledger.text(item, 'SnapshotId') for item in cpu_upload_snapshots(target, name))
+            if 'submitted' in row:
+                snapshots += (ledger.text(row, 'submitted'),)
+        elif 'copy_token' in row:
+            tagged = f'Name=tag:{CPU_GATE_COPY_TAG},Values=' + ledger.text(row, 'copy_token')
+            if not image:
+                matches = ledger.rows(target.call('describe-images', '--owners', 'self', '--filters', tagged), 'Images')
+            snapshots = tuple(ledger.text(item, 'SnapshotId') for item in ledger.rows(
+                target.call('describe-snapshots', '--owner-ids', 'self', '--filters', tagged), 'Snapshots'))
+        if matches:
+            if len(matches) != 1:
+                raise ValueError('EC2 returned more than one image for a saved request')
+            image = ledger.text(matches[0], 'ImageId')
+            row['image'] = image
+        if image and not matches:
             try:
-                _ = target.call('deregister-image', '--image-id', image)
+                reply = target.call('describe-images', '--image-ids', image)
             except AwsUnavailable as error:
                 if 'InvalidAMIID.NotFound' not in str(error):
                     raise
-            row['deregistered'] = True
-            write_text_atomic(image_path, json.dumps(images) + '\n')
-        for snapshot in cast(list[str], row['snapshots']):
-            try:
-                _ = target.call('delete-snapshot', '--snapshot-id', snapshot)
-            except AwsUnavailable as error:
-                if 'InvalidSnapshot.NotFound' not in str(error):
-                    raise
-        del images[identity]
-        write_text_atomic(image_path, json.dumps(images) + '\n')
-        changed = True
-    return changed
+            else:
+                matches = ledger.rows(reply, 'Images')
+        row['snapshots'] = list(dict.fromkeys((*snapshots, *image_snapshots(matches))))
+        write_text_atomic(path, json.dumps(images) + '\n')
+    if isinstance(scope, SupersededCpuImages) and (target.region, image) in scope.keep:
+        return False
+    aliases = [key for key, other in images.items() if key == identity or image
+               and ledger.mapping(other).get('image') == image and ledger.mapping(other).get('region') == target.region]
+    snapshots_to_remove = dict.fromkeys(snapshot for key in aliases
+        for snapshot in cast(list[str], ledger.mapping(images[key]).get('snapshots', [])))
+    retained_snapshots = {snapshot for key, other in images.items() if key not in aliases
+        and ledger.mapping(other).get('region') == target.region
+        for snapshot in cast(list[str], ledger.mapping(other).get('snapshots', []))}
+    if image and not row.get('deregistered'):
+        deregister_saved_image(target, image)
+        row['deregistered'] = True
+        write_text_atomic(path, json.dumps(images) + '\n')
+    for snapshot in snapshots_to_remove:
+        if snapshot not in retained_snapshots:
+            delete_saved_snapshot(target, snapshot)
+    for key in aliases:
+        del images[key]
+    write_text_atomic(path, json.dumps(images) + '\n')
+    return True
+
+
+def cpu_snapshot_cost_name(region: str, release: str) -> str:
+    return f'cpu-gate-snapshot:{region}:{release}'
+
+
+def record_cpu_snapshot_costs(directory: Path, at: int, planned: Mapping[str, Decimal], *,
+                              legacy_image_removed: bool = False) -> None:
+    """Keep the cost of each recorded or planned CPU snapshot in the fixed inventory."""
+    path = directory / 'regional-images.json'
+    saved = remote.read_record(path) if path.exists() else {}
+    retained = {cpu_snapshot_cost_name(ledger.text(row, 'region'), ledger.text(row, 'release'))
+                for value in saved.values() if 'release' in (row := ledger.mapping(value))}
+    book = ledger.CostLedger(directory)
+    inventories = book.read_snapshot().inventories if book.path.exists() else []
+    if not inventories:
+        return
+    previous = inventories[-1]
+    resources = {item.name: item.usd_per_month for item in previous.resources
+                 if (not item.name.startswith('cpu-gate-snapshot:') or item.name in retained)
+                 and not (legacy_image_removed and item.name == 'gate-image')}
+    resources.update(planned)
+    if resources != {item.name: item.usd_per_month for item in previous.resources}:
+        book.record_inventory(ledger.ResourceInventory(at,
+            tuple(ledger.PricedResource(name, price) for name, price in resources.items()),
+            'gate image removed' if legacy_image_removed else 'gate deployment',
+            builder_removed=previous.builder_removed))
 
 
 def _gate_image_folder_identity(folder: Path) -> tuple[int, int]:
@@ -647,19 +758,14 @@ def remove_gate_images(api: AwsCli, directory: Path, clock: Callable[[], float])
     try:
         original = _gate_image_folder_identity(folder)
     except FileNotFoundError:
+        record_cpu_snapshot_costs(directory, int(clock()), {})
         return False
     except (OSError, RuntimeError, ValueError) as error:
         print(f'kept for a manual removal list: {folder} (teardown, {error})')
         return GateImageRemovalRefused(str(error))
     from scripts.aws_target.gate_box import GATE_IMAGE_OWNER_TAG
     _ = box.cleanup_images(api, {}, GATE_IMAGE_OWNER_TAG)
-    book = ledger.CostLedger(directory)
-    inventories = book.read_snapshot().inventories
-    if inventories and any(item.name == 'gate-image' for item in inventories[-1].resources):
-        previous = inventories[-1]
-        book.record_inventory(ledger.ResourceInventory(int(clock()),
-            tuple(item for item in previous.resources if item.name != 'gate-image'), 'gate image removed',
-            builder_removed=previous.builder_removed))
+    record_cpu_snapshot_costs(directory, int(clock()), {}, legacy_image_removed=True)
     try:
         if _gate_image_folder_identity(folder) != original:
             raise ValueError('the gate-image directory changed during teardown')
