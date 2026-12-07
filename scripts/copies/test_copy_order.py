@@ -1786,7 +1786,7 @@ placement_once
                         self.assertIsInstance(saved, wire.Assignment)
                         self.assertEqual(saved.assignment.source_key, execution_identity.SourceKeyKnown(executed_key))
 
-    def test_hana_checkout_refuses_a_source_record_in_the_admitted_tree(self) -> None:
+    def test_remote_checkout_refuses_a_source_record_in_the_admitted_tree(self) -> None:
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         (self.root / ".claude").symlink_to(tools.home / ".claude", target_is_directory=True)
@@ -1794,10 +1794,8 @@ placement_once
         config = Path(environment["CONF_DIR"])
         registry = config / "build_targets.conf"
         _ = registry.write_text(registry.read_text().replace("targets=mac,natedev", "targets=mac,hana,natedev")
-            + "kind.hana=ssh\nplatform.hana=linux\nsettings.hana=hana_aws.conf\nenabled.hana=on\nlanes.hana.hana=1\n")
-        _ = write_config_fixture(config / "hana_aws.conf",
-            "execution_transport=hana-control\nhost=fake-hana\n"
-            + "repository_identity=https://example.com/team/hana\nkinds=check\n")
+            + "kind.hana=ssh\nplatform.hana=macos\nsettings.hana=peer.conf\nenabled.hana=on\nlanes.hana.hana=1\n")
+        _ = write_config_fixture(config / "peer.conf", "host=fake-peer\n", template="mac_test")
 
         admitted = self.root / "admitted-source"
         invoked = self.root / "hana-runner-invoked"

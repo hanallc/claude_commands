@@ -1,7 +1,7 @@
 """List 950: AWS is off by default, so each AWS call of the scaler code must be in a scaler policy.
 
 A new call fails this test until it is in SCALER_CALLS and a stack template allows it.
-deploy.py, teardown.py, retained.py, box.py, spot_end.py and hana_replacement.py run with the administrator
+deploy.py, teardown.py and box.py run with the administrator
 profile, and plan_run.py runs with the plan identity; this test does not cover them.
 """
 from __future__ import annotations
