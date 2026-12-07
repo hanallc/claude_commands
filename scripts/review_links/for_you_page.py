@@ -75,16 +75,29 @@ def question_link(row: for_you.ForYouRow) -> str:
 
 def _refusal_body(text: str) -> str:
     """Render the stored command with the shared question renderer and code block."""
+    # Studio imports this page through the console.
+    from scripts.review_links.list_page import NEXT_STEP_FENCE
+
+    def prose(part: str) -> str:
+        return change_browser.question_paragraphs(REFUSAL_HEADING.sub(r"### \1", part))
+
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     lead, _, following = text.partition("\n\n")
     command, _, context = following.partition("\n\n")
     lines = command.splitlines()
-    content = ""
+    content: list[str] = []
     if lines and all(line.startswith("    ") for line in lines):
-        content = change_browser.question_paragraphs(lead)
-        content += page_frame.copy_code_block("\n".join(line[4:] for line in lines))
+        content.append(change_browser.question_paragraphs(lead))
+        content.append(page_frame.copy_code_block("\n".join(line[4:] for line in lines)))
         text = context
-    body = change_browser.question_paragraphs(REFUSAL_HEADING.sub(r"### \1", text))
-    return f'<div class="for-you-question">{content}{body}</div>'
+    start = 0
+    for fence in NEXT_STEP_FENCE.finditer(text):
+        if fence["char"] == "`" and (body := fence["body"]) is not None:
+            content.append(prose(text[start:fence.start()]))
+            content.append(page_frame.copy_code_block(body.removesuffix("\n")))
+            start = fence.end()
+    content.append(prose(text[start:]))
+    return '<div class="for-you-question">' + "".join(content) + '</div>'
 
 
 def card(row: for_you.ForYouRow, *,

@@ -162,6 +162,24 @@ class ForYouPageTests(unittest.TestCase):
         self.assertIn('<ul><li><strong>Approve the move</strong>. The draft moves to the archive.</li>'
                       + '<li><strong>Keep the draft</strong>. The draft stays in its current folder.</li></ul>', markup)
 
+    def test_refusal_cards_copy_a_command_in_a_long_fence(self) -> None:
+        command = "cat > example.md <<'END'\n```\nAnswers\n<example> & text\n```\nEND"
+        for length in (4, 6):
+            with self.subTest(length=length):
+                fence = "`" * length
+                reason = (f"The permission check refused this command.\n\n{fence}sh\n{command}\n{fence}\n\n"
+                          + "Why the unit ran the command\n\nThe example needs an update.\n\nAnswers\n\n"
+                          + "- **Approve**. Write the example.\n- **Keep**. Leave the example as it is.")
+                row = for_you.ForYouRow("question/fixture", "action", "Update the example", "", "", "",
+                                       "fixture", reason, "", "", "open", "automatic", "")
+
+                markup = for_you_page.card(row)
+
+                self.assertIn(page_frame.copy_code_block(command), markup)
+                self.assertEqual(markup.count("data-copy-code"), 1)
+                self.assertEqual(markup.count("<h3>Answers</h3>"), 1)
+                self.assertIn("<h3>Why the unit ran the command</h3>", markup)
+
     def test_each_kind_shows_its_close_line_next_to_clear(self) -> None:
         row = for_you.ForYouRow("action/fixture", "action", "Restore GitHub access", "github-warmup", "mac", "",
                                "fixture", "GitHub access expired on the Mac.", "", "", "open", "manual", "")
