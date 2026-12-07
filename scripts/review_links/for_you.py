@@ -18,11 +18,12 @@ from threading import Lock
 from typing import Literal, cast
 
 from scripts.for_you.action import (
-    PRICE_READ_REQUESTER, ActionClearCheck, ActionStore, ActionStoreError, UserAction, WordDecision, action_id,
+    PRICE_READ_REQUESTER, ActionClearCheck, ActionListItem, ActionStore, ActionStoreError,
+    NoActionListItem, UserAction, WordDecision, action_id,
 )
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, file_lock, tailscale
-from scripts.production import staff
+from scripts.production import producer_map, staff
 from scripts.rebuild import need
 from scripts.statusline import rebuild_row
 from scripts.whoami import github_unlock
@@ -65,6 +66,15 @@ def machine_location(machine: str) -> str:
 
 
 @dataclass(frozen=True)
+class ActionRequesterName:
+    """Keep the staff name and role shown on the action card."""
+
+    id: staff.StaffId
+    kind: staff.Kind
+    name: str
+
+
+@dataclass(frozen=True)
 class ForYouRow:
     """One action card or one machine card with its open rebuild requests."""
 
@@ -89,6 +99,8 @@ class ForYouRow:
     occurrence: str = ""
     decision: WordDecision | None = None
     tab: str = ""
+    item: ActionListItem | NoActionListItem = NoActionListItem.ABSENT
+    requester_chain: tuple[ActionRequesterName, ...] = ()
 
     @property
     def clear_id(self) -> str:
@@ -297,7 +309,25 @@ def action_row(record: UserAction, requester: str) -> ForYouRow:
                      record.evidence or record.withdraw_reason, updated_at=record.updated_at,
                      requester_reference=record.requested_by, card_kind=kind,
                      occurrence=f"{record.key}/{record.clear_revision()}",
-                     decision=None if service else record.decision, tab="" if service else record.tab)
+                     decision=None if service else record.decision, tab="" if service else record.tab,
+                     item=record.item)
+
+
+def requester_chain(requester: staff.StaffRow, members: staff.StaffSnapshot) -> tuple[ActionRequesterName, ...]:
+    """Find the requester and the staff above it for the Review card."""
+    chain = [requester]
+    if requester.kind in ("unit", "showrunner"):
+        showrunner = producer_map.showrunner_of(requester, members)
+        if showrunner.id != requester.id:
+            chain.append(showrunner)
+        try:
+            producer = producer_map.producer_for(showrunner.id, members)
+        except conf.Unusable:
+            pass
+        else:
+            if isinstance(producer, producer_map.MappedProducer):
+                chain.append(producer.producer)
+    return tuple(ActionRequesterName(member.id, member.kind, member.name) for member in chain)
 
 
 def action_card_kind(record: UserAction) -> CardKind:
