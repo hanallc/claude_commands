@@ -873,6 +873,7 @@ def _live_proc_table(proc: str) -> bool:
 
 def process_paths(proc: str, prefix: str | tuple[str, ...], *,
                   require_readable_user_processes: bool = False,
+                  user_processes_only: bool = False,
                   ignored_self_fds: frozenset[int] = NO_IGNORED_FDS,
                   worker_fds: WorkerRemovalDescriptors | NoWorkerDescriptors = NoWorkerDescriptors.NONE,
                   stop_after_first_use: bool = False,
@@ -884,6 +885,8 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
     Read the leader before comparing its threads or reading their status.
     Ignore processes that end during the scan.
     Stop at the first confirmed use per process when the caller checks one folder.
+    With user_processes_only, skip other users' processes as strict mode does, but keep the
+    non-strict reads.
     """
     try:
         _ = os.stat(proc, follow_symlinks=False)
@@ -898,13 +901,18 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
         return ProcessUsesIncomplete()
     live_proc = _live_proc_table(proc)
     strict = require_readable_user_processes
-    caller_capabilities = 0
-    if strict:
+    owned_only = strict or user_processes_only
+
+    @cache
+    def caller_capabilities() -> int | None:
         try:
             with open(os.path.join(proc, "self", "status"), encoding="ascii", errors="replace") as handle:
-                caller_capabilities = _permitted_capabilities(handle.read().splitlines())
+                return _permitted_capabilities(handle.read().splitlines())
         except (OSError, ValueError):
-            return ProcessUsesIncomplete()
+            return None
+
+    if strict and caller_capabilities() is None:
+        return ProcessUsesIncomplete()
     found: list[tuple[str, int, str]] = []
     path_prefix = tuple(map(os.fsencode, (prefix,) if isinstance(prefix, str) else prefix))
     stop_after_first_use = stop_after_first_use and strict and len(path_prefix) == 1
@@ -923,7 +931,7 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
         leader = _user_task(entry.path, user)
         if leader is UserProcessStatus.UNREADABLE:
             incomplete.add(pid)
-        if not isinstance(leader, UserTask) or (strict and not leader.owned_by_user):
+        if not isinstance(leader, UserTask) or (owned_only and not leader.owned_by_user):
             continue
         if read_runner_uses is not None and not leader.exited:
             read_runner_uses(leader.path, pid)
@@ -942,7 +950,7 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
                 task = _user_task(task.path, user)
             if task is UserProcessStatus.UNREADABLE:
                 incomplete.add(pid)
-            if not isinstance(task, UserTask) or task.exited or (strict and not task.owned_by_user):
+            if not isinstance(task, UserTask) or task.exited or (owned_only and not task.owned_by_user):
                 continue
             start_ticks = -1
             if strict and not threaded and not stop_after_first_use:
@@ -971,8 +979,9 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
                     read_errors.difference_update(missing)
             if read_errors:
                 # A thread can hold a capability that its leader lacks, so the kernel can hide one thread alone.
-                access = (_kernel_hidden_process(task.path, pid, task.status, user, caller_capabilities)
-                          if strict and read_errors == {EACCES} else UserProcessStatus.UNREADABLE)
+                capabilities = caller_capabilities() if owned_only and read_errors == {EACCES} else None
+                access = (_kernel_hidden_process(task.path, pid, task.status, user, capabilities)
+                          if capabilities is not None else UserProcessStatus.UNREADABLE)
                 if isinstance(access, KernelHiddenProcess):
                     _ = kernel_hidden.setdefault(pid, access)
                 elif access is UserProcessStatus.UNREADABLE:
@@ -1023,7 +1032,7 @@ def removal_process_paths(prefix: str, *, ignored_self_fds: frozenset[int] = NO_
     """
     if sys.platform == "darwin":
         return lsof_paths(prefix, require_complete=True, ignored_self_fds=ignored_self_fds)
-    return process_paths(PROC_DIR, prefix, require_readable_user_processes=True, ignored_self_fds=ignored_self_fds,
+    return process_paths(PROC_DIR, prefix, user_processes_only=True, ignored_self_fds=ignored_self_fds,
                          classify_fd_access=False, read_runner_uses=read_runner_uses)
 
 
