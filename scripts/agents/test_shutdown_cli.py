@@ -50,6 +50,7 @@ from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.git_test_support import fixture_git_environment as shared_fixture_git_environment
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_models_registry import write_registry
 from scripts.lib.unit_runs_test_support import bind_private_run_roots
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import roster, session_records, sessions, session_send
@@ -4994,6 +4995,182 @@ class WorkerRenameTests(StaffTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(staff.by_id(row.id), replace(row, name="TEST-renamed"))
         self.assertEqual(result.stderr.splitlines(), ["anomaly: worker display: pane unavailable"])
+
+
+@final
+class NamedProfileRenameTests(StaffTestCase):
+    prefix = "i1716-rename-2-"
+    registry: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        PaneWorld().setup(self)
+        self.registry = Path(os.environ["CONF_DIR"]) / "models.conf"
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(self.registry),
+                                                                      "MODELS_CONFIG_TIER_ONLY": "1"})))
+        _ = self.enterContext(mock.patch.object(shutdown, "rename_send_notice"))
+
+    def invoke_rename(self, old: str, new: str) -> subprocess.CompletedProcess[str]:
+        arguments = ["rename", old, new]
+        return invoke_cli(shutdown, lambda: shutdown.main(arguments), arguments, dict(os.environ), CHECKOUT)
+
+    def resolve_profiles(self, *members: staff.StaffRow) -> object:
+        command = """
+import json, sys
+from scripts.lib import models_registry
+from scripts.production import staff
+
+record = staff.snapshot()
+configuration = models_registry.preview_snapshot()
+profiles = []
+for kind, identity in zip(sys.argv[1::2], sys.argv[2::2], strict=True):
+    owner = models_registry.resolve_profile_owner(kind, identity, record)
+    profile = models_registry.resolve_owned_profile(owner, configuration)
+    profiles.append([profile.key, profile.triple.value(), profile.settings.service_tier])
+print(json.dumps(profiles))
+"""
+        result = subprocess.run([sys.executable, "-c", command,
+                                 *(value for member in members for value in (member.kind, member.id))],
+                                cwd=CHECKOUT, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return cast(object, json.loads(result.stdout))
+
+    def test_showrunner_rename_keeps_encoded_profiles_and_namesakes(self) -> None:
+        old, new, literal = (self.prefix + suffix for suffix in ("ops#1=on", "ops=2#on", "ops%231%3Don"))
+        owner = fixture_member("showrunner", name=old)
+        other = fixture_member("showrunner", name=literal)
+        control = fixture_member("showrunner", name="control-old")
+        unit_name, inherited_name = self.prefix + "duplicate", self.prefix + "inherited"
+        child = fixture_member("unit", name=unit_name, parent=owner.id)
+        inherited = fixture_member("unit", name=inherited_name, parent=owner.id)
+        namesake = fixture_member("unit", name=unit_name, parent=other.id)
+        old_key, new_key, literal_key = (self.prefix + suffix for suffix in
+                                         ("ops%231%3Don", "ops%3D2%23on", "ops%25231%253Don"))
+        source, destination = f"showrunner.{old_key}", f"showrunner.{new_key}"
+        child_source, child_destination = f"unit.{old_key}/{unit_name}", f"unit.{new_key}/{unit_name}"
+        neighbor = f"unit.{literal_key}/{unit_name}"
+        _ = write_registry(self.registry, {"roles": {
+            source: "claude:opus:high", f"showrunner.{literal_key}": "claude:haiku:low",
+            child_source: "codex:gpt-test:xhigh", neighbor: "claude:sonnet:medium",
+            "unit": "claude:sonnet:low", "showrunner.control-old": "claude:sonnet:high",
+        }, "role_service_tiers": {child_source: "fast"}})
+
+        for previous, target in ((old, new), (control.name, "control-new")):
+            result = self.invoke_rename(previous, target)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        saved = self.registry.read_text(encoding="utf-8").splitlines()
+        self.assertFalse(any(line.startswith((source + "=", child_source + "=")) for line in saved))
+        self.assertIn("showrunner.control-old=claude:sonnet:high", saved)
+        self.assertFalse(any(line.startswith("showrunner.control-new=") for line in saved))
+        self.assertEqual(staff.by_id(control.id), replace(control, name="control-new"))
+        self.assertEqual(self.resolve_profiles(owner, child, inherited, other, namesake), [
+            [destination, "claude:opus:high", ""], [child_destination, "codex:gpt-test:xhigh", "fast"],
+            ["unit", "claude:sonnet:low", ""], [f"showrunner.{literal_key}", "claude:haiku:low", ""],
+            [neighbor, "claude:sonnet:medium", ""],
+        ])
+
+    def test_unit_and_worker_rename_keep_their_profiles(self) -> None:
+        owner = fixture_member("showrunner", name=self.prefix + "owner")
+        unit = fixture_member("unit", name=self.prefix + "unit", parent=owner.id)
+        worker = fixture_worker(self.prefix + "worker", unit.id)
+        worker = staff.set_worker_role(worker.id, staff.KnownWorkerRole("review"))
+        control = fixture_member("unit", name="control-old", parent=owner.id)
+        unit_key, worker_key = f"unit.{unit.name}", f"worker.{worker.id}"
+        new_unit = self.prefix + "renamed-unit-member"
+        _ = write_registry(self.registry, {"roles": {
+            unit_key: "claude:opus:high", worker_key: "codex:gpt-test:medium", "unit.control-old": "claude:haiku:low",
+        }})
+        for row, target in ((unit, new_unit), (worker, self.prefix + "renamed-worker"), (control, "control-new")):
+            result = self.invoke_rename(row.id, target)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        saved = self.registry.read_text(encoding="utf-8").splitlines()
+        self.assertFalse(any(line.startswith(unit_key + "=") for line in saved))
+        self.assertIn("unit.control-old=claude:haiku:low", saved)
+        self.assertEqual(staff.by_id(control.id), replace(control, name="control-new", former_names=(control.name,)))
+        self.assertEqual(self.resolve_profiles(unit, worker), [
+            [f"unit.{new_unit}", "claude:opus:high", ""], [worker_key, "codex:gpt-test:medium", ""],
+        ])
+
+    def test_rename_collision_keeps_the_original_profiles(self) -> None:
+        old, new = self.prefix + "collision-source", self.prefix + "collision-target"
+        owner = fixture_member("showrunner", name=old)
+        control = fixture_member("showrunner", name="control-old")
+        first_name, second_name = self.prefix + "first", self.prefix + "second"
+        first = fixture_member("unit", name=first_name, parent=owner.id)
+        second = fixture_member("unit", name=second_name, parent=owner.id)
+        first_key, second_key = f"unit.{old}/{first_name}", f"unit.{old}/{second_name}"
+        _ = write_registry(self.registry, {"roles": {
+            f"showrunner.{old}": "claude:opus:high", first_key: "claude:sonnet:high",
+            second_key: "claude:opus:low", f"unit.{new}/{second_name}": "claude:opus:low",
+            "showrunner.control-old": "claude:sonnet:high", "showrunner.control-new": "claude:haiku:low",
+        }})
+        before = self.registry.read_bytes()
+        result = self.invoke_rename(old, new)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(f"unit.{new}/{second_name}", result.stderr)
+        self.assertEqual(staff.by_id(owner.id), owner)
+        self.assertEqual(self.resolve_profiles(owner, first, second), [
+            [f"showrunner.{old}", "claude:opus:high", ""], [first_key, "claude:sonnet:high", ""],
+            [second_key, "claude:opus:low", ""],
+        ])
+        result = self.invoke_rename(control.name, "control-new")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(staff.by_id(control.id), replace(control, name="control-new"))
+        self.assertEqual(self.registry.read_bytes(), before)
+
+    def test_showrunner_rename_recovers_the_profile_and_log_after_a_staff_write_failure(self) -> None:
+        checkout = self.root / "checkout"
+        checkout.mkdir()
+        _ = subprocess.run(["git", "init", "-q"], cwd=checkout, check=True, timeout=TEST_HANG_GUARD_SECS)
+        document, log = checkout / "plan.md", checkout / "existing.log"
+        write_text_atomic(document, "# Test plan\n")
+        write_text_atomic(log, "Keep the log entry.\n")
+        old, new = self.prefix + "log-source", self.prefix + "log-target"
+        owner = fixture_member("showrunner", name=old, doc=staff.LiveDoc("natedev", document),
+                               showrunner_log=staff.ShowrunnerLog(Path(log.name)))
+        control = fixture_member("showrunner", name="control-old")
+        _ = write_registry(self.registry, {"roles": {
+            f"showrunner.{old}": "claude:opus:high", "showrunner.control-old": "claude:haiku:low",
+        }})
+        real_write = atomic_file.write_text_atomic
+
+        def fail_staff_write(path: Path, contents: str, **options: object) -> None:
+            if path == self.staff_file:
+                raise OSError("interrupted the staff publication")
+            cast(Callable[..., None], real_write)(path, contents, **options)
+
+        with mock.patch.object(atomic_file, "write_text_atomic", side_effect=fail_staff_write):
+            result = self.invoke_rename(old, new)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("interrupted the staff publication", result.stderr)
+        self.assertEqual(staff.by_id(owner.id), owner)
+        self.assertIn(f"showrunner.{new}=claude:opus:high", self.registry.read_text(encoding="utf-8"))
+        for previous, target in ((old, new), (control.name, "control-new")):
+            result = self.invoke_rename(previous, target)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(log.exists())
+        self.assertEqual((checkout / f"{new}-log.log").read_text(encoding="utf-8"), "Keep the log entry.\n")
+        self.assertEqual(staff.by_id(control.id), replace(control, name="control-new"))
+        self.assertIn("showrunner.control-old=claude:haiku:low", self.registry.read_text(encoding="utf-8"))
+        self.assertEqual(self.resolve_profiles(owner), [[f"showrunner.{new}", "claude:opus:high", ""]])
+
+    def test_refused_producer_rename_keeps_the_original_profile(self) -> None:
+        producer = fixture_member("producer", name=self.prefix + "producer")
+        taken = fixture_member("showrunner", name=self.prefix + "taken")
+        control = fixture_member("producer", name="morty")
+        key = f"producer.{producer.name}"
+        _ = write_registry(self.registry, {"roles": {key: "claude:opus:high", "producer.morty": "claude:opus:low"}})
+        before = self.registry.read_bytes()
+        for row, target, reason in ((producer, taken.name, "another staff row"),
+                                    (control, "control-new", "keep the List producer")):
+            with self.subTest(owner=row.name):
+                result = self.invoke_rename(row.name, target)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(staff.by_id(row.id), row)
+                self.assertEqual(self.registry.read_bytes(), before)
 
 
 @final

@@ -93,6 +93,7 @@ from scripts.production.production_doc import (
     live_paths_lock_file, optional_field, read_new_production, read_production, remember_document_rename,
 )
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
+from scripts.production.development_roles import is_test_role
 from scripts.production.session_staff import production_merge_git
 from scripts.production.unit_move import RenameRefused, read_json, write_json
 from scripts.lib import finished_output, merged_branch, origin_deletion, scratch, time_limit
@@ -1134,11 +1135,15 @@ def main(argv: list[str] | None = None) -> int:
                                         options.who, options.account or "")
             return int(isinstance(result, remote_control.Failed))
         if options.command == "rename":
-            if (producer_lifecycle.pending_rename(options.old)
-                    or producer_lifecycle.pending_admission(options.old)
-                    or producer_lifecycle.lookup(options.old, staff.initial_snapshot()) is not None):
+            pending = staff.pending_profile_rename(options.old, options.new) if is_test_role(options.new) else None
+            producer = pending.kind == "producer" if pending is not None else (
+                producer_lifecycle.pending_rename(options.old) or producer_lifecycle.pending_admission(options.old)
+                or producer_lifecycle.lookup(options.old, staff.initial_snapshot()) is not None)
+            if producer:
                 if options.to_doc or options.to_branch:
                     raise ValueError("producer rename keeps the document folder and has no branch option")
+                if pending is not None:
+                    _ = staff.recover_profile_rename(options.old, options.new)
                 return producer_lifecycle.rename(options.old, options.new, rename_repair_displays)
             return rename_named_member(options.old, options.new, to_doc=options.to_doc or "",
                                        to_branch=options.to_branch or "")
@@ -4270,7 +4275,9 @@ def rename_showrunner_log(row: staff.StaffRow, name: str, document: Path) -> sta
             if saved is not None:
                 if saved.showrunner_log == binding:
                     source.unlink(missing_ok=True)
-                elif linked and saved.showrunner_log == row.showrunner_log:
+                elif (linked and saved.showrunner_log == row.showrunner_log
+                      and not (is_test_role(row.name) and is_test_role(name)
+                               and staff.pending_profile_rename(row.id, name) is not None)):
                     target.unlink()
             raise
         if source.exists():
@@ -4351,9 +4358,59 @@ def rename_repair_displays(row: staff.StaffRow) -> bool:
     return changed
 
 
+def _finish_renamed_log(previous: staff.StaffRow, current: staff.StaffRow) -> None:
+    """Remove the old log link after the staff row points to the new link."""
+    if (isinstance(previous.doc, staff.DocUnfilled) or previous.doc != current.doc
+            or not isinstance(previous.showrunner_log, staff.ShowrunnerLog)
+            or not isinstance(current.showrunner_log, staff.ShowrunnerLog)
+            or previous.showrunner_log == current.showrunner_log):
+        return
+    document = previous.doc.path
+    folder = session_staff.showrunner_folder(document)
+    source = folder / previous.showrunner_log.path
+    target = folder / current.showrunner_log.path
+    with exclusive(live_paths_lock_file(folder)):
+        if not source.is_file() or not target.is_file() or source.is_symlink() or target.is_symlink():
+            return
+        if (session_staff.showrunner_log(document, previous.showrunner_log, folder) != source
+                or session_staff.showrunner_log(document, current.showrunner_log, folder) != target):
+            return
+        with production_log.log_lock(source):
+            if source.samefile(target):
+                source.unlink()
+                sync_folder(source.parent)
+
+
+def _recover_named_profile_rename(old: str, new: str) -> staff.StaffRow | None:
+    """Recover a profile rename before selecting the member by name."""
+    if not is_test_role(new) or (previous := staff.pending_profile_rename(old, new)) is None:
+        return None
+    if previous.kind != "showrunner":
+        with staff.row_operation(previous.id):
+            return staff.recover_profile_rename(old, new)
+    if not isinstance(previous.doc, staff.DocUnfilled) and previous.doc.machine != remote.local_machine():
+        raise RenameRefused(f"{previous.name}: run rename on {previous.doc.machine}")
+
+    from scripts.production import change_review
+
+    def recover() -> staff.StaffRow | None:
+        recovered = staff.recover_profile_rename(old, new)
+        current = staff.by_id(previous.id)
+        if current is not None and current.name == new:
+            _finish_renamed_log(previous, current)
+        return recovered
+
+    with staff.operation():
+        try:
+            return change_review.rename_list(previous.name, new, recover)
+        except change_review.ChangeReviewError as error:
+            raise RenameRefused(str(error)) from error
+
+
 def rename_apply(old: str, new: str, *, to_doc: str = "", to_branch: str = "") -> RenamePlan:
     """Rename worker panes before the owner, then repair the other displays."""
-    request = rename_plan(old, new, to_doc=to_doc, to_branch=to_branch)
+    recovered = _recover_named_profile_rename(old, new)
+    request = rename_plan(recovered.id if recovered is not None else old, new, to_doc=to_doc, to_branch=to_branch)
     if request.member.kind == "unit":
         return rename_apply_unit(request)
     with staff.operation():
@@ -4369,7 +4426,7 @@ def rename_apply(old: str, new: str, *, to_doc: str = "", to_branch: str = "") -
             raise RenameRefused(f"{request.member.name} is now named {row.name}. Run the rename again.")
         if isinstance(move, DocBranchMove) or to_doc:
             production_admission.require_document_receipt(row.id)
-        changed = row.name != request.name
+        changed = row.name != request.name or recovered is not None
         if not changed:
             changed = rename_qualified_workers(row)
         if row.name != request.name:

@@ -2,16 +2,21 @@
 from __future__ import annotations
 
 import unittest
+import json
+import os
+import subprocess
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from pathlib import Path
-from typing import override
+from typing import cast, override
 from unittest import mock
 
+from scripts.lib import models_registry, registry_rows
 from scripts.message import send
 from scripts.production import staff, staff_move, unit_config
 from scripts.production import stall_watch
 from scripts.production.production_names import LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
-from scripts.production.staff_test_support import unit_membership
+from scripts.production.staff_test_support import fixture_member, unit_membership
 from scripts.production.transfer_unit_test_support import UnitTransferFixture
 
 
@@ -124,6 +129,92 @@ class UnitTransferTests(UnitTransferFixture):
         self.assert_ok(self.transfer("apply"))
         self.assertEqual({path: path.read_bytes() for path in before}, settled)
         self.assertEqual(self.messages(), expected)
+
+    def test_transfer_recovers_the_profile_before_notice_or_placement(self) -> None:
+        prefix = f"i1716-{self.root.parent.name}-2"
+        models = self.root / "profiles.conf"
+        self.env.update(MODELS_CONFIG_FILE=str(models), MODELS_CONFIG_TIER_ONLY="1")
+        _ = self.enterContext(cast(AbstractContextManager[object],
+                                  mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models)})))
+        source = Path(__file__).resolve().parents[2]
+        defaults = (source / "config/models.conf").read_text()
+        for stop_at in ("registry", "staff", "collision", "inherited", "peer"):
+            with self.subTest(stop_at=stop_at):
+                giving, receiving, foreign = (f"{prefix}-{stop_at}-{side}" for side in ("east", "west", "north"))
+                name = f"{prefix}-{stop_at}-comet"
+                east_doc = self.giving / f"{giving}.md"
+                west_doc = self.receiving / f"{receiving}.md"
+                self.write(east_doc, self.production_doc("demo", self.giving))
+                self.write(west_doc, self.production_doc("other", self.receiving))
+                east = fixture_member("showrunner", name=giving, doc=staff.LiveDoc("natedev", east_doc))
+                west = fixture_member("showrunner", name=receiving, doc=staff.LiveDoc("natedev", west_doc))
+                north = fixture_member("showrunner", name=foreign)
+                row = fixture_member("unit", name=name, parent=east.id,
+                                     worktree=staff.PresentWorktree("natedev", self.root / name))
+                neighbor = fixture_member("unit", name=name, parent=north.id)
+                old, new, other = (f"unit.{parent}/{name}" for parent in (giving, receiving, foreign))
+                fallback, value, neighbor_value = "claude:opus:high", "claude:sonnet:medium", "claude:opus:low"
+                saved = f"{defaults}\n[roles]\nunit={fallback}\n{other}={neighbor_value}\n"
+                if stop_at != "inherited":
+                    saved += f"{old}={value}\n"
+                if stop_at == "collision":
+                    saved += f"{new}={value}\n"
+                self.write(models, saved)
+                notice_count = len(self.messages())
+                args = [giving, name, receiving]
+                if stop_at == "collision":
+                    result = self.invoke(["apply", *args])
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(row.id, result.stderr)
+                    self.assertEqual(staff.by_id(row.id), row)
+                    self.assertEqual(models.read_text(), saved)
+                    self.assertEqual(len(self.messages()), notice_count)
+                    continue
+                if stop_at in ("registry", "staff"):
+                    stage = staff.ProfileOperationStage.PUBLISHED if stop_at == "registry" else staff.ProfileOperationStage.COMPLETE
+                    publish_stage = staff.record_profile_stage
+
+                    def interrupt(operation: str, next_stage: staff.ProfileOperationStage, revision: str = "") -> None:
+                        if next_stage == stage:
+                            raise OSError(f"interrupt after {stop_at}")
+                        publish_stage(operation, next_stage, revision)
+
+                    with mock.patch.object(staff, "record_profile_stage", side_effect=interrupt):
+                        failed = self.invoke(["apply", *args])
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertIn(f"interrupt after {stop_at}", failed.stderr)
+                    with self.assertRaisesRegex(models_registry.ProfileChangePending, str(row.id)):
+                        _ = models_registry.resolve_profile_owner("unit", row.id, staff.snapshot())
+                    self.assertNotIn(("roles", old), registry_rows.values(models.read_text()))
+                    self.assertEqual(len(self.messages()), notice_count)
+                if stop_at == "peer":
+                    with self.machine("mac"):
+                        moved = staff.move(row.id, staff.ReportsTo(west.id))
+                    self.assertEqual(moved, replace(row, parent=staff.ReportsTo(west.id)))
+                    self.assertEqual(len(self.messages()), notice_count)
+                recovery = "verify" if stop_at == "staff" else "apply"
+                self.assert_ok(self.invoke([recovery, *args]))
+                self.assert_ok(self.invoke(["verify", *args]))
+                self.assertEqual(staff.by_id(row.id), replace(row, parent=staff.ReportsTo(west.id)))
+                self.assertEqual(staff.by_id(neighbor.id), neighbor)
+                current = registry_rows.values(models.read_text())
+                self.assertNotIn(("roles", old), current)
+                self.assertEqual(current.get(("roles", new)), None if stop_at == "inherited" else value)
+                self.assertEqual(current[("roles", other)], neighbor_value)
+                notices = self.messages()[notice_count:]
+                self.assertEqual(len(notices), 1)
+                self.assertEqual(notices[0][notices[0].index("--key") + 1], f"transfer:{row.id}:{west.id}")
+                result = subprocess.run(
+                    [str(source / "scripts/lib/py"), "-c",
+                     "import json, sys; from scripts.lib import models_registry as m; from scripts.production import staff; "
+                     + "owner = m.resolve_profile_owner('unit', sys.argv[1], staff.snapshot()); "
+                     + "profile = m.resolve_owned_profile(owner, m.launch_snapshot()); "
+                     + "print(json.dumps([profile.key, profile.triple.value()]))", row.id],
+                    cwd=source, env=self.env, capture_output=True, text=True, check=True, timeout=15)
+                self.assertEqual(json.loads(result.stdout), ["unit", fallback] if stop_at == "inherited" else [new, value])
+        before = models.read_bytes()
+        self.assert_ok(self.transfer("apply"))
+        self.assertEqual(models.read_bytes(), before)
 
     def test_tab_move_failure_keeps_one_notice_after_the_parent_changes(self) -> None:
         row = unit_membership("demo", "alpha")

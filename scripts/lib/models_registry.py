@@ -31,6 +31,7 @@ from scripts.lib.operation_environment import UncapturedCliConfiguration as Unca
 from scripts.lib.operation_environment import agent_environment as agent_environment
 from scripts.lib.operation_environment import decode_model_configuration
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.production.development_roles import is_test_role
 
 if TYPE_CHECKING:
     from scripts.lib import waiting_rows
@@ -395,6 +396,26 @@ def _unit_address(record: staff.StaffSnapshot, row: staff.StaffRow) -> str:
     return f"{parent.name}/{row.name}"
 
 
+class ProfileChangePending(ValueError):
+    """An owner operation still holds the profile."""
+
+
+def _test_profile_key(key: str) -> bool:
+    return all(is_test_role(part) for part in key.partition(".")[2].split("/"))
+
+
+def _require_available_profile(keys: Sequence[str], staff_id: str = "", *, test_member: bool = False,
+                               selector: str = "", operation: str = "") -> None:
+    from scripts.production import staff
+
+    test_keys = tuple(key for key in keys if _test_profile_key(key))
+    if not (test_keys or test_member or any(is_test_role(part) for part in selector.split("/"))):
+        return
+    pending = staff.pending_profile_owner(test_keys, staff.StaffId(staff_id), selector, operation=operation)
+    if pending:
+        raise ProfileChangePending(f"profile change pending for {', '.join(pending)}")
+
+
 def resolve_profile_owner(role: str, selector: str,
                           record: staff.StaffSnapshot) -> RoleDefaultOwner | AdHocProfileOwner | EnrolledProfileOwner:
     """Resolve a selector to a verified member or an exact ad hoc profile."""
@@ -409,6 +430,11 @@ def resolve_profile_owner(role: str, selector: str,
     if kind not in ("producer", "showrunner", "unit", "worker"):
         raise ValueError(f"unknown profile role {role!r}")
     members = staff.active(record, kind)
+    selected = record.by_id(staff.StaffId(selector))
+    test_member = selected is not None and is_test_role(selected.name)
+    _require_available_profile((), selector if test_member else "", test_member=test_member, selector=selector)
+    if test_member and selected is not None and selected.kind == kind and selected not in members:
+        members = (*members, selected)
     owner = next((row for row in members if row.id == selector), None)
     if owner is None:
         matches = [row for row in members if row.name == selector
@@ -422,7 +448,8 @@ def resolve_profile_owner(role: str, selector: str,
         owner = matches[0]
     parent = record.parent_of(owner)
     parent_name = parent.name if parent is not None else ""
-    namesakes = [row for row in members if row.name == owner.name]
+    namesakes = [row for row in (record.rows if is_test_role(owner.name) and kind == "unit" else members)
+                 if row.kind == kind and row.name == owner.name]
     unique_name = len(namesakes) == 1
     if kind == "unit":
         _ = _unit_address(record, owner)
@@ -480,7 +507,9 @@ def _owner_profile_keys(role: str, task: str, owner: ProfileOwner) -> tuple[str,
 def resolve_owned_profile(owner: ProfileOwner, snapshot: LaunchModelConfiguration | RegistryEditBase) -> ResolvedProfile:
     """Resolve a profile with the owner's verified addresses and worker pass."""
     role = registry_rows.parse_role_key(owner.key).role
-    return _resolve_profile_keys(role, _owner_profile_keys(role, "", owner), snapshot)
+    keys = _owner_profile_keys(role, "", owner)
+    _require_available_profile(keys, owner.staff_id if isinstance(owner, EnrolledProfileOwner) else "")
+    return _resolve_profile_keys(role, keys, snapshot)
 
 
 def resolve_profile(role: str, name: str, parent: str, staff_id: str, task: str,
@@ -488,6 +517,7 @@ def resolve_profile(role: str, name: str, parent: str, staff_id: str, task: str,
     """Resolve the selected row, or its legacy equivalent, against one snapshot."""
     role, task = _role_task(role, task)
     keys = _profile_keys(role, name, parent, staff_id, task, False)
+    _require_available_profile(keys, staff_id, test_member=is_test_role(name))
     return _resolve_profile_keys(role, keys, snapshot)
 
 
@@ -567,12 +597,56 @@ def _edit_profiles(text: str, changes: tuple[registry_rows.RowChange, ...]) -> s
     return registry_rows.replay(text, list(changes), False)
 
 
+def matches_profile_ownership(path: Path, transitions: Sequence[staff.ProfileRowTransition], *, after: bool) -> bool:
+    values = registry_rows.values(conf_reads.read_text(path))
+    return all(values.get((row.section, row.key)) == (row.after if after else row.before) for row in transitions)
+
+
+def publish_profile_ownership(path: Path, transitions: tuple[staff.ProfileRowTransition, ...],
+                              operation: str, members: Sequence[str],
+                              already_published: Callable[[], bool]) -> str:
+    """Publish one conditional edit and return the revision of the saved registry."""
+    text = conf_reads.read_text(path)
+    changes = tuple(registry_rows.RowChange(row.section, row.key,
+                                          "" if row.after is None else f"{row.key}={row.after}")
+                    for row in transitions if row.before != row.after)
+    if not changes:
+        if not matches_profile_ownership(path, transitions, after=False):
+            raise ValueError(f"profile rows changed for {', '.join(members)}")
+        return _revision(text)
+    addresses = tuple((row.section, row.key) for row in transitions)
+    before = tuple(row.before for row in transitions)
+    after = tuple(row.after for row in transitions)
+
+    def edit_latest(latest: str) -> str:
+        if already_published():
+            return latest
+        values = registry_rows.values(latest)
+        found = tuple(values.get(address) for address in addresses)
+        if found == after:
+            return latest
+        if found != before:
+            raise ValueError(f"profile rows changed for {', '.join(members)}")
+        return _edit_profiles(latest, changes)
+
+    saved = save_registry(path, text, _edit_profiles(text, changes), f"move role profiles {operation}",
+                          edit_latest=edit_latest, publish_conditionally=True, profile_operation=operation)
+    if saved.publication in (RegistryPublication.DEFERRED, RegistryPublication.UNCONFIRMED):
+        raise OSError(f"profile publication pending for {', '.join(members)}: {saved.detail}")
+    if saved.publication == RegistryPublication.SHARED:
+        repository = _publish_repository(path)
+        if isinstance(repository, SharedRegistry):
+            return _git(repository.repository, "rev-parse", "HEAD")
+    return _revision(saved.text)
+
+
 def prepare_profile_edit(role: str, owner: ProfileOwner, task: str,
                          snapshot: LaunchModelConfiguration | RegistryEditBase,
                          replacement: ProducerProfile) -> ConditionalProfileEdit:
     """Prepare a row edit with its registry and ownership preconditions."""
     role, task = _role_task(role, task)
     keys = _owner_profile_keys(role, task, owner)
+    _require_available_profile(keys, owner.staff_id if isinstance(owner, EnrolledProfileOwner) else "")
     launch_task = ROLE_LAUNCH_TASKS[keys[-1]]
     rows = registry_rows.values(snapshot.text)
     key = next((key for key in keys[:-1] if ("roles", key) in rows), owner.key)
@@ -1216,11 +1290,27 @@ def store_registry(registry: Path, before: str, after: str, description: str, *,
 
 def save_registry(registry: Path, before: str, after: str, description: str, *,
                   additive_catalog: bool = False, edit_latest: Callable[[str], str] | None = None,
-                  read_after_failed_publish: bool = False, publish_conditionally: bool = False) -> SavedRegistry:
+                  read_after_failed_publish: bool = False, publish_conditionally: bool = False,
+                  profile_operation: str = "") -> SavedRegistry:
     """Return the local save and the outcome of publication."""
     path = registry.resolve()
     changes = [row for row in registry_rows.changes(before, after)
                if not additive_catalog or row.section in ("codex.agents", "codex.families")]
+    profile_keys = tuple(row.key for row in changes if row.section in ("roles", "role_service_tiers")
+                         and _test_profile_key(row.key))
+    if profile_keys:
+        from scripts.production import staff
+
+        _require_available_profile(profile_keys, operation=profile_operation)
+        if staff.is_owner():
+            validate = edit_latest
+
+            def check_fence(latest: str) -> str:
+                _require_available_profile(profile_keys, operation=profile_operation)
+                return (validate(latest) if validate is not None else
+                        registry_rows.replay(latest, changes, additive_catalog))
+
+            edit_latest = check_fence
     replay = registry_rows.replay_pending
     target = _publish_repository(path)
     lock_path = _publish_lock_path(target, path)

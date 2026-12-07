@@ -39,7 +39,9 @@ def build(from_name: str, given: str, to_name: str) -> UnitTransfer:
 
 
 def apply(from_name: str, unit: str, to_name: str) -> UnitTransfer:
-    request = build(from_name, unit, to_name)
+    saved = staff.recover_profile_transfer(from_name, unit, to_name)
+    request = (UnitTransfer(saved.member, saved.parent, read_production(saved.parent), saved.member.name)
+               if saved is not None else build(from_name, unit, to_name))
     with staff.row_operation(str(request.member.id)):
         changed = request.member.parent != staff.ReportsTo(request.parent.id)
         if changed:
@@ -47,13 +49,23 @@ def apply(from_name: str, unit: str, to_name: str) -> UnitTransfer:
             add_unit.require_serving_merge_unit(request.receiving, request.member.unit_type.value,
                                                  add_unit.document_paths(request.receiving))
             _ = staff.move(request.member.id, staff.ReportsTo(request.parent.id))
+        if changed or saved is not None:
+            saved = staff.recover_profile_transfer(from_name, unit, to_name)
+        notify = changed if saved is None else not saved.notified
+        notified = saved is not None and saved.notified
+        if notify:
             notice = showrunners.send_to_address(
                 str(request.member.id), f"transfer:{request.member.id}:{request.parent.id}",
                 f"Your unit now belongs to production {request.receiving.name}.", recipient=request.unit)
             for line in notice.lines:
                 print(line)
+            if saved is not None and not notice.failed:
+                staff.record_profile_transfer_delivery(saved.operation)
+                notified = True
         place_unit(from_name, request)
-        print("done" if changed else "unchanged")
+        if saved is not None and notified:
+            staff.record_profile_transfer_delivery(saved.operation, placed=True)
+        print("done" if changed or notify else "unchanged")
         return request
 
 
