@@ -1160,6 +1160,22 @@ class BroadcastTests(unittest.TestCase):
                     self.assertIn(str(self.root / "send.py"), command)
         self.assertEqual(len(self.ssh_calls()), 2)
 
+    def test_legacy_broadcast_uses_the_base_peer_command_without_a_delivery_id(self) -> None:
+        self.peer_rows = [replace(entry("peer-runner", "session:peer-runner", role="showrunner"), machine="mac")]
+        result, output, errors = self.run_main("--showrunners", "Finish this work", here=False)
+        self.assertEqual((result, errors), (0, ""), output)
+        call, = self.ssh_calls()
+        self.assertEqual(call[:3], ["-o", "BatchMode=yes", "mac"])
+        self.assertEqual(shlex.split(call[-1]), [
+            "env", "-u", "CODEX_THREAD_ID", "-u", "CLAUDE_CODE_SESSION_ID",
+            f"BROADCAST_SEND={self.root / 'send.py'}", "BROADCAST_CLOSING_MACHINES=fixture and mac",
+            "$HOME/.claude/scripts/lib/py", "$HOME/.claude/scripts/production/broadcast.py",
+            "--here", "--from", "natedev", "--showrunners", "Finish this work",
+        ])
+        sent, = self.peer_sends()
+        self.assertEqual(sent[:2], ["--to", "session:peer-runner"])
+        self.assertNotIn("--delivery-id", sent)
+
     def test_each_machine_names_its_own_empty_groups(self) -> None:
         self.rows = []
         self.peer_rows = []

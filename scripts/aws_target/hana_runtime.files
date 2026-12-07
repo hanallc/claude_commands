@@ -90,6 +90,7 @@ scripts/direct/turn_wait.py
 scripts/direct/worker_state.py
 scripts/herdr/herdr.py
 scripts/herdr/herdr_types.py
+scripts/herdr/launch_records.py
 scripts/herdr/message_proof.py
 scripts/herdr/pane_launch.py
 scripts/herdr/place.py

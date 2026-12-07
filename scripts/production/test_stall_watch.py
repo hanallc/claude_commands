@@ -471,6 +471,21 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
             watch = stall_watch.watched_staff_unit("receiver", "renamed", moved)
             self.assertEqual((watch.stretch_path, watch.prompt_path, watch.prompt_key), before)
 
+    def test_legacy_unit_with_a_codex_pane_is_skipped_before_staff_row_lookup(self) -> None:
+        pane = session_staff.LabeledSession(
+            "unit-one", session_staff.ClaudeNotRunning(), herdr.HerdrPlace("agents", "w1:p3"),
+            process=session_staff.ProvedCodexPaneProcess(456, "codex"),
+            identity=session_staff.LiveSession(unit_session("unit-one")),
+        )
+        observed = session_staff.LabeledProductions({"showrunner": {pane.unit: pane}})
+        self.assertEqual(observed.checked_unit("showrunner", pane.unit), session_staff.ProvedLiveUnit(pane))
+        with (mock.patch.object(session_staff, "group_labeled_sessions", return_value=observed),
+              mock.patch.object(unit_lookup, "unit_row", wraps=unit_lookup.unit_row) as lookup):
+            result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lookup.assert_not_called()
+        self.assertEqual(self.sent(), [])
+
     def test_a_new_owner_starts_an_idle_stretch_without_the_old_owner_marks(self) -> None:
         _ = copy_config_file_fixture(SCRIPT.parents[2] / "config/machines.conf", self.root / "machines.conf")
         prefix = f"i1716-{uuid4().hex[:8]}-1"

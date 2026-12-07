@@ -650,6 +650,16 @@ class FixedStaffLookup:
     kind: staff.Kind
     owner: staff.StaffOwner | UnqualifiedStaffLookup = UnqualifiedStaffLookup.LEGACY
 
+    @classmethod
+    def for_member(cls, row: staff.StaffRow, membership: staff.StaffSnapshot) -> FixedStaffLookup:
+        if is_test_role(row.name):
+            owner = staff.resolve_owner(membership, row.id)
+            if isinstance(owner, (staff.OwnerFenced, staff.OwnerStopped)):
+                owner = owner.owner
+            if isinstance(owner, staff.StaffOwner):
+                return cls(row.id, row.kind, owner)
+        return cls(row.id, row.kind)
+
     def member(self, membership: staff.StaffSnapshot) -> staff.StaffRow | RecipientLookupFailed:
         if isinstance(self.owner, staff.StaffOwner):
             try:
@@ -5849,12 +5859,14 @@ def _deliver_codex_pane(message: Message, recipient: CodexPaneRecipient, text: s
                                   logical_recipient=logical_recipient, aliases=aliases)
 
 
-def _release_codex_pane_claim(key: str, recipient: StableRecipient, started: datetime, error: Exception) -> Result:
+def _release_codex_pane_claim(key: str, recipient: StableRecipient, started: datetime, error: Exception, *,
+                             acceptance: SendAcceptance = ORDINARY_SEND_ACCEPTANCE) -> Result:
     try:
         _forget_delivery(key, recipient.value, started)
     except OSError as release_error:
         return Result("failed", f"{error}. Cannot release the Codex pane claim: {release_error}")
-    return RecipientNotReached("failed", str(error))
+    failure = RecipientNotReached if isinstance(acceptance, StaffTransportAcceptance) else Result
+    return failure("failed", str(error))
 
 
 def _submit_codex_batch_pane(key: str, recipient: CodexPaneRecipient, text: str, timeout: float,
@@ -5908,7 +5920,7 @@ def _submit_codex_pane(message: Message, recipient: CodexPaneRecipient, text: st
                             codex_pane_attempt=attempt)
     except (OSError, ValueError) as error:
         if key is not None and isinstance(error, AtomicDurabilityUnconfirmed):
-            return _release_codex_pane_claim(key, identity, started, error)
+            return _release_codex_pane_claim(key, identity, started, error, acceptance=message.acceptance)
         return Result("pending", f"Cannot verify the Codex pane delivery record: {error}")
     if isinstance(reservation, RepeatAccepted):
         return Result("skipped", reservation.reason)
@@ -5931,7 +5943,7 @@ def _submit_codex_pane(message: Message, recipient: CodexPaneRecipient, text: st
         if key is None:
             return Result("failed", str(error))
         if isinstance(error, herdr.HerdrCommandNotStarted):
-            return _release_codex_pane_claim(key, identity, started, error)
+            return _release_codex_pane_claim(key, identity, started, error, acceptance=message.acceptance)
         confirmation_error = str(error) or CODEX_PANE_UNCONFIRMED
     else:
         _save_transport_proof(message.acceptance, "accepted")
@@ -7170,12 +7182,10 @@ def send_once(options: Options, key: str) -> Result:
 def _once_uses_staff_receipt(options: Options) -> bool:
     if options.director_release or options.to == USER:
         return False
-    if options.owner_generation:
-        return True
-    with suppress(staff.StaffAbsent, staff.StaffUnreadable):
-        route = _staff_delivery_owner(options, staff.local_snapshot())
-        return isinstance(route, (staff.StaffOwner, staff.OwnerFenced, staff.OwnerStopped))
-    return False
+    return (bool(options.owner_generation or options.delivery_id)
+            or options.to.startswith(STAFF_PREFIX)
+            or (isinstance(options.selection, FixedStaffLookup)
+                and isinstance(options.selection.owner, staff.StaffOwner)))
 
 
 def _send_once_attempt(options: Options, key: str) -> Result:
@@ -7882,12 +7892,13 @@ def release_producer_batch(key: review_hold.BatchRecipientKey, *,
                                       report_limit_stdout=report_limit_stdout)
     identity = staff.StaffId(key.value)
     with review_hold.pause_lock(identity):
-        row = staff.authority_snapshot().by_id(identity)
+        membership = staff.authority_snapshot()
+        row = membership.by_id(identity)
         if (row is None or isinstance(review_hold.batch_wait(row.kind), review_hold.NoBatchWait)
                 or isinstance(row.exited, staff.Exited) or isinstance(row.retirement, staff.RetiredProducer)):
             return Result("failed", f"staff ID {key.value} has no current producer or showrunner")
         _ = review_hold.import_legacy_review(key, str(row.current_session), release_now=row.kind != "producer")
-        return release_saved_batch(key, FixedStaffLookup(identity, row.kind),
+        return release_saved_batch(key, FixedStaffLookup.for_member(row, membership),
                                    review_hold.director_pause(row, directory=STATE), urgent_id=urgent_id)
 
 
@@ -8318,7 +8329,7 @@ def release_legacy_review(session: str, membership: staff.StaffSnapshot) -> Resu
         return Result("skipped", "no old review messages are due")
     identity = staff.StaffId(key.value)
     with review_hold.pause_lock(identity):
-        selection = RosterLookup(f"session:{session}") if row is None else FixedStaffLookup(identity, row.kind)
+        selection = RosterLookup(f"session:{session}") if row is None else FixedStaffLookup.for_member(row, membership)
         current = staff.authority_snapshot().by_id(identity) if row is not None else None
         hold = review_hold.NoDirectorPause() if current is None else review_hold.director_pause(current, directory=STATE)
         return release_saved_batch(key, selection, hold, legacy=True)

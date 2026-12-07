@@ -47,7 +47,9 @@ from scripts.agents.staff_record import (
     declares_merge_checkout as declares_merge_checkout,
     retain_local_staff_read as retain_local_staff_read,
 )
+from scripts.herdr import launch_records
 from scripts.lib import git_files, ssh_text
+from scripts.production.development_roles import is_test_role
 
 # The status line imports this module on each refresh. Defer imports for other paths.
 if TYPE_CHECKING:
@@ -675,7 +677,6 @@ NO_DESIGN_WORKER_CLAIM = NoDesignWorkerClaim()
 
 
 type NativeFamily = Literal["claude", "codex"]
-type DocumentJobRole = Literal["designer", "reviewer"]
 
 
 @dataclass(frozen=True)
@@ -736,32 +737,6 @@ class OwnerReceipt:
         if started_at.utcoffset() is None:
             raise StaffUnreadable("invalid owner receipt date")
         return cls(StaffId(identity), StaffId(session), family, host, started_at)
-
-
-@dataclass(frozen=True)
-class DocumentJobBinding:
-    job_id: str
-    role: DocumentJobRole
-    generation: int
-
-    def to_json(self) -> dict[str, object]:
-        return {"job_id": self.job_id, "role": self.role, "owner_generation": self.generation}
-
-    @classmethod
-    def from_json(cls, value: object) -> DocumentJobBinding:
-        if not isinstance(value, dict):
-            raise StaffUnreadable("invalid document job binding")
-        fields = cast(dict[str, object], value)
-        job_id, role, generation = (fields.get(key) for key in ("job_id", "role", "owner_generation"))
-        if (not isinstance(job_id, str) or not job_id.strip() or not isinstance(role, str)
-                or role not in ("designer", "reviewer") or type(generation) is not int or generation < 1):
-            raise StaffUnreadable("invalid document job binding")
-        return cls(job_id, role, generation)
-
-
-@dataclass(frozen=True)
-class NoDocumentJob:
-    """The worker has no document job binding."""
 
 
 @dataclass(frozen=True)
@@ -889,7 +864,6 @@ class StaffRow:
     former_names: tuple[str, ...] = field(default=(), kw_only=True)
     ownership: RecordedOwnership | LegacyOwnership = field(default_factory=LegacyOwnership, kw_only=True)
     owner_receipts: tuple[OwnerReceipt, ...] = field(default=(), kw_only=True)
-    job_binding: DocumentJobBinding | NoDocumentJob = field(default_factory=NoDocumentJob, kw_only=True)
     delivery_receipts: Mapping[str, datetime | UndatedDeliveryReceipt] = field(
         default_factory=lambda: dict[str, datetime | UndatedDeliveryReceipt](), kw_only=True, hash=False)
     pending_deliveries: Mapping[str, PendingDelivery] = field(
@@ -963,8 +937,6 @@ class StaffRow:
             value.update(self.ownership.to_json())
         if self.owner_receipts:
             value["owner_receipts"] = [receipt.to_json() for receipt in self.owner_receipts]
-        if isinstance(self.job_binding, DocumentJobBinding):
-            value["job_binding"] = self.job_binding.to_json()
         if self.delivery_receipts:
             value["delivery_ids"] = [
                 delivery_id if isinstance(date, UndatedDeliveryReceipt)
@@ -1031,21 +1003,26 @@ class StaffRow:
         if kind == "session":
             launch_folder = SessionLaunchFolder.from_json(fields.get("launch_folder"))
             known_fields.add("launch_folder")
-        ownership = _read_ownership(fields)
-        if isinstance(ownership, RecordedOwnership):
-            known_fields.update(OWNERSHIP_FIELDS)
-        known_fields.update(("owner_receipts", "job_binding", "delivery_ids", "pending_deliveries"))
-        try:
-            receipts = tuple(OwnerReceipt.from_json(item) for item in cast(list[object], fields.get("owner_receipts", [])))
-            binding = DocumentJobBinding.from_json(fields["job_binding"]) if "job_binding" in fields else NoDocumentJob()
-            deliveries = _read_delivery_receipts(fields.get("delivery_ids", []))
-            pending = fields.get("pending_deliveries", {})
-            if not isinstance(pending, dict):
-                raise StaffUnreadable(f"{staff_id}: invalid pending deliveries")
-            pending_deliveries = {key: PendingDelivery.from_json(attempt)
-                                  for key, attempt in cast(dict[str, object], pending).items()}
-        except (TypeError, ValueError, KeyError) as error:
-            raise StaffUnreadable(f"{staff_id}: invalid owner evidence") from error
+        ownership: RecordedOwnership | LegacyOwnership = LegacyOwnership()
+        receipts: tuple[OwnerReceipt, ...] = ()
+        deliveries: dict[str, datetime | UndatedDeliveryReceipt] = {}
+        pending_deliveries: dict[str, PendingDelivery] = {}
+        if is_test_role(name):
+            ownership = _read_ownership(fields)
+            if isinstance(ownership, RecordedOwnership):
+                known_fields.update(OWNERSHIP_FIELDS)
+            known_fields.update(("owner_receipts", "delivery_ids", "pending_deliveries"))
+            try:
+                raw_receipts = cast(list[object], fields.get("owner_receipts", []))
+                receipts = tuple(OwnerReceipt.from_json(item) for item in raw_receipts)
+                deliveries = _read_delivery_receipts(fields.get("delivery_ids", []))
+                pending = fields.get("pending_deliveries", {})
+                if not isinstance(pending, dict):
+                    raise StaffUnreadable(f"{staff_id}: invalid pending deliveries")
+                pending_deliveries = {key: PendingDelivery.from_json(attempt)
+                                      for key, attempt in cast(dict[str, object], pending).items()}
+            except (TypeError, ValueError, KeyError) as error:
+                raise StaffUnreadable(f"{staff_id}: invalid owner evidence") from error
         return cls(StaffId(staff_id), kind, name,
                    ReportsTo(StaffId(parent)) if isinstance(parent, str) else StaffRoot(), worktree, doc, current_session=StaffId(current),
                    role=parsed_role, home=parsed_home, launch_folder=launch_folder, unit_type=unit_type,
@@ -1055,7 +1032,7 @@ class StaffRow:
                    resume_pending=ResumePending.from_json(fields["resume_pending"])
                    if "resume_pending" in fields else NoPendingResume(),
                    clone_of=clone_of, design_claim=design_claim, showrunner_log=showrunner_log, code_mode=code_mode,
-                   ownership=ownership, owner_receipts=receipts, job_binding=binding, delivery_receipts=deliveries,
+                   ownership=ownership, owner_receipts=receipts, delivery_receipts=deliveries,
                    pending_deliveries=pending_deliveries,
                    former_names=tuple(checked.get("former_names", ())), unknown_fields=_unknown_fields(fields, known_fields))
 
@@ -1113,6 +1090,8 @@ type OwnerResolution = StaffOwner | LegacyOwner | OwnerFenced | OwnerStopped | O
 def _resolve_owner(row: StaffRow | None, reference: str) -> OwnerResolution:
     if row is None or row.awaits_legacy_removal:
         return OwnerUnproved(f"{reference}: no current staff owner")
+    if not is_test_role(row.name):
+        return LegacyOwner(row)
     proof = row.ownership
     if isinstance(proof, LegacyOwnership):
         if any(key in row.unknown_fields for key in OWNERSHIP_FIELDS):
@@ -1134,26 +1113,6 @@ def resolve_owner(record: StaffSnapshot, staff_id: StaffId) -> OwnerResolution:
 def resolve_native_owner(record: StaffSnapshot, native_session: str) -> OwnerResolution:
     """Read ownership only while it names this native session."""
     return _resolve_owner(record.by_current_session(native_session), native_session)
-
-
-@dataclass(frozen=True)
-class ActiveDocumentJob:
-    binding: DocumentJobBinding
-    owner: StaffOwner
-
-
-def resolve_document_job(record: StaffSnapshot, native_session: str) -> ActiveDocumentJob | NoDocumentJob | OwnerUnproved:
-    """Read the job only for its recorded native owner generation."""
-    row = record.by_current_session(native_session)
-    if row is None:
-        return OwnerUnproved(f"{native_session}: no current staff owner")
-    binding = row.job_binding
-    if isinstance(binding, NoDocumentJob):
-        return binding
-    owner = _resolve_owner(row, native_session)
-    if not isinstance(owner, StaffOwner) or owner.generation != binding.generation:
-        return OwnerUnproved(f"{native_session}: document job ownership changed")
-    return ActiveDocumentJob(binding, owner)
 
 
 def unit_command(unit: StaffRow | UnitType) -> str:
@@ -3509,8 +3468,6 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
                 expected_owner: StaffRow | None = None,
                 owner_start: NativeOwnerStart | UnprovedNativeStart = UNPROVED_NATIVE_START,
                 recover_committed: bool = False) -> StaffRow:
-    from scripts.production.development_roles import is_test_role
-
     if unit_type is not None and (kind != "unit" or unit_type not in UNIT_TYPES):
         raise StaffRefused(f"{kind}: invalid unit_type")
     if kind not in ("unit", "producer") and not isinstance(worktree, WorktreeUnfilled):
@@ -3584,8 +3541,6 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
            producer_start: NativeOwnerStart | UnprovedNativeStart | Literal["probe"] = "probe",
            expected_owner: StaffRow | None = None, recover_committed: bool = False) -> StaffRow:
     """Admit the identity and its location in the same owner transaction."""
-    from scripts.production.development_roles import is_test_role
-
     if kind == "session":
         raise StaffRefused("use create-session to admit a session")
     test_role = is_test_role(name)
@@ -3612,7 +3567,8 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
     def remote_write(command: list[str]) -> StaffRow:
         proof = start.encode() if isinstance(start, NativeOwnerStart) else ""
         return _remote_handoff([*command, *([f"--producer-start={proof}"] if test_producer else []),
-                                *(["--recover-committed"] if recover_committed else [])], expected_owner)
+                                *(["--recover-committed"] if recover_committed and expected_owner is not None else [])],
+                               expected_owner)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         return _ensure_row(rows, kind, name, parent, worktree=worktree, doc=doc, runtime_id=runtime_id,
@@ -3701,8 +3657,6 @@ def remote_producer_clone(name: str, identity: str, clone_of: ProducerClone, fol
 def admit_producer_clone(name: str, identity: str, clone_of: ProducerClone, folder: PresentWorktree,
                          home: SessionHome) -> StaffRow:
     """Admit a producer clone in one staff write."""
-    from scripts.production.development_roles import is_test_role
-
     start = _clone_start.get()
     if not is_test_role(name):
         start = UNPROVED_NATIVE_START
@@ -3944,8 +3898,6 @@ def reserve_delivery(owner: StaffOwner, delivery_id: str) -> DeliveryReservation
         return DeliveryPending(reservation) if reservation.attempt.phase == DeliveryPhase.STARTED else reservation
 
     def edit(rows: list[StaffRow]) -> DeliveryReservation | DeliveryPending | DeliveryRecorded:
-        from scripts.production.development_roles import is_test_role
-
         row = _required(rows, owner.staff_id)
         if not is_test_role(row.name):
             raise StaffRefused(f"{row.id}: no active owner proof")
@@ -4074,8 +4026,6 @@ def release_delivery(reservation: DeliveryReservation) -> bool:
 
 
 def _with_owner_receipt(row: StaffRow, family: NativeFamily, host: str, started_at: datetime) -> StaffRow:
-    from scripts.production.development_roles import is_test_role
-
     if not is_test_role(row.name):
         return row
     receipt = OwnerReceipt(row.id, row.current_session, family, host, started_at)
@@ -4088,10 +4038,9 @@ def _producer_start(session: str, *,
                     process: SessionProcessGeneration | None = None) -> NativeOwnerStart | UnprovedNativeStart:
     """Read the family and time from a local native launch or its caller."""
     from scripts.agents import remote
-    from scripts.herdr import pane_launch
 
     try:
-        launch = pane_launch.newest_publication(pane_launch.record_directory(), (session,))
+        launch = launch_records.newest_pane_publication(launch_records.pane_record_directory(), (session,))
         if (launch is not None and launch.entry.get("session_id") == session and (process is None
                 or (launch.entry.get("pid"), launch.entry.get("proc_start")) == (process.pid, process.start))):
             kind = launch.entry.get("kind")
@@ -4125,6 +4074,8 @@ def _changed_native_session(row: StaffRow, native_session: StaffId,
 def publish_owner(expected: StaffRow, native_session: StaffId, family: NativeFamily, host: str, *,
                   started_at: datetime) -> StaffRow:
     """Publish the proved native owner only if the expected version still holds."""
+    if not is_test_role(expected.name):
+        return expected
     _ = native_id(native_session)
     if not host or host != host.strip() or started_at.utcoffset() is None:
         raise StaffRefused(f"{expected.id}: incomplete native owner proof")
@@ -4134,6 +4085,8 @@ def publish_owner(expected: StaffRow, native_session: StaffId, family: NativeFam
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, expected.id)
+        if not is_test_role(row.name):
+            return row
         _check_owner_version(row, expected)
         current = _resolve_owner(row, row.id)
         if isinstance(current, OwnerUnproved):
@@ -4175,7 +4128,8 @@ def update_current_session(old_session: StaffId, new_session: StaffId, *,
         return _remote_handoff(["update-current-session", old_session, new_session,
                                 *([f"--producer-start={proof}"] if proof else []),
                                 *(["--home", str(home.path)] if isinstance(home, SessionHome) else []),
-                                *(["--recover-committed"] if recover_committed else [])], expected_owner)
+                                *(["--recover-committed"] if recover_committed and expected_owner is not None else [])],
+                               expected_owner)
     def edit(rows: list[StaffRow]) -> StaffRow:
         old = (_row_by_id(rows, expected_owner.id) if expected_owner is not None else
                next((row for row in rows if row.current_session == old_session), None))
@@ -4257,8 +4211,6 @@ def transfer_producer(identity: StaffId, session: StaffId, home: SessionHome, fo
                       producer_start: NativeOwnerStart | UnprovedNativeStart | Literal["probe"] = "probe",
                       expected_owner: StaffRow | None = None) -> StaffRow:
     """Give a producer row to a proved conversation: its session, account home and launch folder."""
-    from scripts.production.development_roles import is_test_role
-
     _ = native_id(session)
     current = initial_snapshot().by_member_reference(identity)
     previous = current.worktree if current is not None else WORKTREE_UNFILLED
@@ -4474,11 +4426,9 @@ def rename(staff_id: StaffId, new_name: str, *,
                 require_available_name(new_name, others)
             renamed = replace(row, name=new_name, former_names=former_names, showrunner_log=showrunner_log
                               if isinstance(showrunner_log, ShowrunnerLog) else row.showrunner_log)
-            if row.pending_deliveries:
-                from scripts.production.development_roles import is_test_role
-
-                if not is_test_role(new_name):
-                    renamed = replace(renamed, pending_deliveries={})
+            if is_test_role(row.name) and not is_test_role(new_name):
+                renamed = replace(renamed, ownership=LegacyOwnership(), owner_receipts=(),
+                                  delivery_receipts={}, pending_deliveries={})
             rows[rows.index(row)] = renamed
             return renamed
 
@@ -4717,7 +4667,6 @@ def record_start(proof: ProvedSessionStart) -> None:
                 return
 
             from scripts.agents import remote
-            from scripts.production.development_roles import is_test_role
 
             row = local_snapshot().by_id(proof.staff_id)
             producer_start = UNPROVED_NATIVE_START

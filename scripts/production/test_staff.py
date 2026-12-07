@@ -1809,7 +1809,7 @@ class StaffTests(StaffCommandTestCase):
         self.assertFalse(staff.snapshot().production)
 
     def test_gate_module_writes_keep_the_inherited_staff_and_launch_folders_unchanged(self) -> None:
-        from scripts.herdr import pane_launch
+        from scripts.herdr import launch_records, pane_launch
         from scripts.production import gate
 
         inherited_state = self.root / "inherited-state"
@@ -1837,11 +1837,11 @@ class StaffTests(StaffCommandTestCase):
         with mock.patch.dict(os.environ, environment):
             owner = fixture_member("showrunner", name="gate-private")
             launch = pane_launch.launch("w1:p1", owner.id, str(module_root), {}, ["claude"])
-            path = pane_launch.record_directory() / "agents.json"
+            path = launch_records.pane_record_directory() / "agents.json"
             pane_launch.write(path, launch)
             self.assertEqual(staff.snapshot().by_id(owner.id), replace(owner,
                 home=staff.SessionHome(Path.home() / ".claude")))
-            self.assertEqual(pane_launch.read_strict(path)["w1:p1"].get("staff_id"), owner.id)
+            self.assertEqual(launch_records.read_pane_launches_strict(path)["w1:p1"].get("staff_id"), owner.id)
         self.assertTrue((module_root / "staff.json").is_file())
         self.assertEqual((folder_bytes(inherited_staff), folder_bytes(inherited_launches)), before)
 
@@ -2070,6 +2070,38 @@ class StaffTests(StaffCommandTestCase):
             self.assertEqual(staff.by_id(unit.id), unit)
             self.assertFalse(self.mac_file.exists())
         self.assertEqual(staff.by_id(unit.id), unit)
+
+    def test_legacy_producer_recovery_uses_the_base_peer_admission_command(self) -> None:
+        row = fixture_member("producer", name="legacy-recovery")
+        successor = fixture_runtime_id("legacy-peer-recovery-successor")
+        location = staff.PresentWorktree("mac", self.root / "producer-checkout")
+        document = staff.LiveDoc("mac", self.root / "producer.md")
+        with self.machine("mac"):
+            admitted = staff.ensure("producer", name=row.name, worktree=location, doc=document,
+                                    runtime_id=successor, recover_committed=True)
+        self.assertEqual(admitted, replace(row, current_session=staff.native_id(successor),
+                                          worktree=location, doc=document))
+        self.assertEqual(self.ssh_commands(), [
+            ["ensure", "producer", f"--name={row.name}", f"--runtime-id={successor}",
+             "--worktree", "mac", str(location.path), "present", "--doc", "mac", str(document.path), "live", "--json"],
+        ])
+
+    def test_peer_admission_sends_the_recovery_flag_only_with_the_source_owner(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        name = f"{prefix}-producer"
+        runtime = fixture_runtime_id(f"{prefix}-native")
+        with self.machine("mac"):
+            row = staff.ensure("producer", name=name, runtime_id=runtime,
+                               producer_start=staff.UNPROVED_NATIVE_START, recover_committed=True)
+            admitted = staff.ensure("producer", name=name, runtime_id=runtime,
+                                    producer_start=staff.UNPROVED_NATIVE_START,
+                                    expected_owner=row, recover_committed=True)
+        self.assertEqual(admitted, row)
+        first, recovered = self.ssh_commands()
+        self.assertNotIn("--recover-committed", first)
+        self.assertNotIn("--expected-owner-stdin", first)
+        self.assertIn("--recover-committed", recovered)
+        self.assertIn("--expected-owner-stdin", recovered)
 
     def test_active_filters_removed_and_wrapped_rows_but_raw_identity_keeps_every_state(self) -> None:
         runners = [fixture_member("showrunner", name=name, doc=doc) for name, doc in (
@@ -3512,13 +3544,13 @@ class StaffTests(StaffCommandTestCase):
             {"schema": 1, "rows": [valid, {**valid, "id": "s11111111111"}]},
             {"schema": 1, "rows": [unit.to_json(), worker.to_json()]},
         ]
-        job: dict[str, object] = {"job_id": "fixture-job", "role": "designer", "owner_generation": 1}
-        for field, value in (("job_id", ""), ("role", "other"), ("owner_generation", 0), ("owner_generation", True)):
-            malformed.append({"schema": 2, "rows": [{**valid, "job_binding": {**job, field: value}}]})
         receipt = staff.OwnerReceipt(showrunner.id, showrunner.current_session, "codex", "mac",
                                      datetime(2026, 12, 6, tzinfo=timezone.utc)).to_json()
+        test_name = f"i1716-{uuid4().hex[:8]}-1-showrunner"
         for field, value in (("family", "other"), ("host", 8), ("started_at", "yesterday")):
-            malformed.append({"schema": 2, "rows": [{**valid, "owner_receipts": [{**receipt, field: value}]}]})
+            malformed.append({"schema": 2, "rows": [
+                {**valid, "name": test_name, "owner_receipts": [{**receipt, field: value}]},
+            ]})
         operations: tuple[Callable[[], object], ...] = (
             lambda: staff.by_id(showrunner.id), lambda: staff.by_path("sdlc"), staff.find,
             lambda: fixture_member("showrunner", name="new"),

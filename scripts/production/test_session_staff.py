@@ -22,7 +22,7 @@ from scripts.message import process_table, sessions
 from scripts.production import session_staff as labels, staff, staff_sources
 from scripts.production.production_doc import Refusal
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, fixture_session, unit_membership
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import herdr, launch_records, pane_launch
 from scripts.herdr.test_herdr import codex_foreground_cases
 
 
@@ -36,11 +36,16 @@ class StatusDiscoveryTests(StaffTestCase):
         assert isinstance(owner, staff.StaffOwner)
         reservation = staff.reserve_delivery(owner, f"{prefix}-delivery")
         assert isinstance(reservation, staff.DeliveryReservation)
+        before = staff.snapshot().by_id(producer.id)
+        assert before is not None
+        self.assertEqual(before.pending_deliveries, {reservation.delivery_id: reservation.attempt})
 
         renamed = staff.rename(producer.id, f"legacy-{prefix}")
 
-        self.assertEqual(renamed, replace(owner.row, name=f"legacy-{prefix}"))
-        self.assertEqual(staff.snapshot().by_id(producer.id), renamed)
+        self.assertEqual(renamed, replace(producer, name=f"legacy-{prefix}"))
+        record = staff.snapshot()
+        self.assertEqual(record.by_id(producer.id), renamed)
+        self.assertEqual(staff.resolve_owner(record, producer.id), staff.LegacyOwner(renamed))
         self.assertFalse(staff.start_delivery(reservation))
 
     def test_retry_expires_accepted_receipts_and_unproved_starts(self) -> None:
@@ -209,44 +214,42 @@ class StatusDiscoveryTests(StaffTestCase):
         self.assertEqual(restarted.current_session, producer.current_session)
         self.assertIsInstance(staff.resolve_owner(staff.snapshot(), producer.id), staff.StaffOwner)
 
-        legacy = fixture_member("producer", name=f"legacy-{prefix}")
-        self.assertEqual(staff.resolve_owner(staff.snapshot(), legacy.id), staff.LegacyOwner(legacy))
-        recorded = staff.publish_owner(legacy, legacy.current_session, "codex", "natedev", started_at=started)
-        live_owner = staff.resolve_owner(staff.snapshot(), legacy.id)
-        assert isinstance(live_owner, staff.StaffOwner)
-        before = self.staff_file.read_bytes()
-        with self.assertRaisesRegex(staff.StaffRefused, "no active owner proof"):
-            _ = staff.reserve_delivery(live_owner, f"{prefix}-live-notice")
-        self.assertEqual(self.staff_file.read_bytes(), before)
-        self.assertNotIn("pending_deliveries", recorded.to_json())
+    def test_legacy_producer_uses_the_base_route_with_saved_owner_fields(self) -> None:
+        producer = fixture_member("producer", name="legacy-owner-fields")
+        successor = staff.native_id(fixture_runtime_id("legacy-owner-fields-successor"))
+        started = datetime.now(timezone.utc)
+        for proof in ({}, {"owner_generation": 4, "family": "codex", "host": "mac", "owner_fence": True},
+                      {"owner_generation": 4}):
+            with self.subTest(proof=proof):
+                _ = self.write_document({"schema": 2, "rows": [{**producer.to_json(), **proof}]})
+                before = self.staff_state()
+                record = staff.snapshot()
+                saved = record.by_id(producer.id)
+                assert saved is not None
+                self.assertEqual(staff.resolve_owner(record, producer.id), staff.LegacyOwner(saved))
+                self.assertEqual(staff.resolve_native_owner(record, producer.current_session), staff.LegacyOwner(saved))
+                self.assertEqual(staff.publish_owner(saved, saved.current_session, "codex", "natedev",
+                                                     started_at=started), saved)
+                self.assertEqual(self.staff_state(), before)
+                moved = staff.update_current_session(producer.current_session, successor)
+                self.assertEqual(moved, replace(saved, current_session=successor))
+                self.assertEqual(staff.resolve_native_owner(staff.snapshot(), successor), staff.LegacyOwner(moved))
 
-    def test_document_job_binding_requires_the_current_worker_generation(self) -> None:
+    def test_worker_row_with_old_document_job_fields_is_readable(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
         runner = fixture_member("showrunner", name=f"{prefix}-showrunner")
         unit = fixture_member("unit", name=f"{prefix}-unit", parent=runner.id)
-        cases: tuple[tuple[staff.DocumentJobRole, staff.NativeFamily, str], ...] = (
-            ("designer", "codex", "mac"), ("reviewer", "claude", "natedev"),
-        )
-        for role, family, host in cases:
-            with self.subTest(role=role):
-                worker = fixture_worker(f"{prefix}-{role}", unit.id)
-                original = staff.snapshot()
-                self.assertIsInstance(staff.resolve_document_job(original, worker.current_session), staff.NoDocumentJob)
-                started = datetime.now(timezone.utc)
-                _ = staff.publish_owner(worker, worker.current_session, family, host, started_at=started)
-                owner = staff.resolve_owner(staff.snapshot(), worker.id)
-                assert isinstance(owner, staff.StaffOwner)
-                binding = staff.DocumentJobBinding(f"{prefix}-{role}", role, owner.generation)
-                bound = replace(owner.row, job_binding=binding)
-                expected = staff.ActiveDocumentJob(binding, replace(owner, row=bound))
-                rows = [bound if row.id == worker.id else row for row in staff.snapshot().rows]
-                _ = self.write_document({"schema": 2, "rows": [row.to_json() for row in rows]})
-                self.assertEqual(staff.resolve_document_job(staff.snapshot(), worker.current_session), expected)
-                self.assertEqual(expected.owner.parent, staff.ReportsTo(unit.id))
-                replacement = staff.native_id(fixture_runtime_id(f"{prefix}-{role}-successor"))
-                _ = staff.update_current_session(worker.current_session, replacement, expected_owner=bound,
-                                                 owner_start=staff.NativeOwnerStart(family, host, started))
-                self.assertIsInstance(staff.resolve_document_job(staff.snapshot(), replacement), staff.OwnerUnproved)
+        worker = fixture_worker(f"{prefix}-designer", unit.id)
+        old_job = {"job_id": f"{prefix}-job", "role": "designer", "owner_generation": 1}
+        for job in (old_job, {**old_job, "owner_generation": 0}):
+            with self.subTest(job=job):
+                rows = [runner.to_json(), unit.to_json(), {**worker.to_json(), "job_binding": job}]
+                _ = self.write_document({"schema": 2, "rows": rows})
+                record = staff.snapshot()
+                saved = record.by_id(worker.id)
+                assert saved is not None
+                self.assertEqual(staff.resolve_native_owner(record, worker.current_session), staff.LegacyOwner(saved))
+                self.assertEqual(saved.parent, staff.ReportsTo(unit.id))
 
     def test_native_hooks_record_starts_for_active_producers(self) -> None:
         from scripts.message import session_records
@@ -415,7 +418,7 @@ class StatusDiscoveryTests(StaffTestCase):
         entry["pid"], entry["proc_start"] = 123, "start"
         path = self.root / "panes.json"
         pane_launch.write(path, entry)
-        saved = pane_launch.read_strict(path)["w1:p1"]
+        saved = launch_records.read_pane_launches_strict(path)["w1:p1"]
         self.assertEqual(saved, {**{field: value for field, value in entry.items()
             if field not in {"session_id", "name", "cwd", "kind", "config_dir"}}, "staff_id": fixture.unit.id})
         self.assertEqual(entry["session_id"], fixture.unit.current_session)

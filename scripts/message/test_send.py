@@ -6931,6 +6931,21 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(send.send(options).outcome, "sent")
         self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
 
+    def test_accepted_legacy_once_key_skips_without_reading_staff(self) -> None:
+        self.session("recipient", "Recipient")
+        key = "legacy-continuation"
+        message = ["--key", key, "--once-per-key", "--text", "Continue where you stopped."]
+        native = local_options(["--to", "session:recipient", *message])
+        fixed = local_options(["--to", "recipient", "--recipient-kind", "unit", *message])
+        self.assertEqual(send.send(native).outcome, "sent")
+        self.assertTrue(send.once_accepted(key))
+        with (mock.patch.object(staff, "local_snapshot", side_effect=AssertionError("unexpected staff read")),
+              mock.patch.object(staff, "snapshot", side_effect=AssertionError("unexpected staff read")),
+              mock.patch.object(staff, "authority_snapshot", side_effect=AssertionError("unexpected staff read"))):
+            for options in (native, fixed):
+                with self.subTest(target=options.to):
+                    self.assertEqual(send.send_once(options, key), send.Result("skipped", send.ONCE_ACCEPTED))
+
     def test_once_send_reclaims_a_dead_owner_before_the_relay(self) -> None:
         self.session("recipient", "Recipient")
         key = "interrupted-before-relay"

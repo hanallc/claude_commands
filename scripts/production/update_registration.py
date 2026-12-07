@@ -924,12 +924,13 @@ def register(production: Production) -> None:
 
     owner = production.owner
     test_role = is_test_role(owner.name)
-    codex_id = os.environ.get("CODEX_THREAD_ID", "")
     claude_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    codex_id = os.environ.get("CODEX_THREAD_ID", "") if test_role else ""
     codex = bool(codex_id and (codex_id == owner.current_session or not claude_id))
     session_id = codex_id if codex else claude_id
     if not session_id:
-        raise RegistrationFailure("register", "the native session ID is required")
+        required = "the native session ID" if test_role else "CLAUDE_CODE_SESSION_ID"
+        raise RegistrationFailure("register", f"{required} is required")
     if codex and (staff.runtime_id() != session_id or owner.current_session != session_id):
         raise RegistrationFailure("register", "the Codex thread does not own this production")
     require_admission(production)
@@ -947,7 +948,7 @@ def register(production: Production) -> None:
         dirty = command("register", ["git", "status", "--porcelain", "--", str(relative)], cwd=production.checkout)
         if dirty:
             raise RegistrationFailure("register", "the production doc has uncommitted edits; commit or discard them first")
-    if codex and test_role:
+    if codex:
         reach = staff.resolve_native_owner(staff.StaffSnapshot((owner,)), session_id)
         host = local_machine()
         if isinstance(reach, staff.LegacyOwner):

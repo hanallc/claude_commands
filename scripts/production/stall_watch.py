@@ -1574,6 +1574,9 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
                         case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(
                                 identity=session_staff.LiveSession(id=thread),
                                 process=session_staff.ProvedCodexPaneProcess(pid=pid)) as unit):
+                            codex_row = record.by_current_session(thread)
+                            if not is_test_role(codex_row.name if codex_row is not None else name):
+                                continue
                             agent = LiveCodexInspection(name, thread, pid)
                         case unit_lookup.ProvedAbsentUnit(pane=unit_lookup.LabeledSession(
                                 claude=unit_lookup.ClaudeNotRunning() as agent,
