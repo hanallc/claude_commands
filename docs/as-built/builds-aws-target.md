@@ -1012,6 +1012,7 @@ The queue syncs the ledger directory before it records closure.
 If AWS might have accepted a launch, the worker keeps its first token until it confirms the result.
 An open reservation or an unconfirmed launch keeps the assignment current until local records confirm its end.
 A confirmed Spot interruption before a final result starts another cloud attempt.
+A lost box or a result with the wrong attempt, commit, or tree uses the same retry budget.
 `spot_interruption_retries=2` permits two retries, which can reach another zone and then another region.
 The retry uses the next choice in the saved launch order.
 The route keeps its cloud slot across retries.
@@ -1019,15 +1020,21 @@ The route saves the interruption count and the next choice in the claim state be
 Resume restores both values under the same claim.
 A repeat with a new claim can reset the retry budget until the recovery fix lands.
 Each retry gets a new attempt ID and passes the existing spend and attempt checks.
-The worker confirms cleanup of the interrupted box and reservation before the retry.
+The worker confirms cleanup of the previous box and reservation before the retry.
+Only a Spot log tied to the run's launch and source can supply passed modules to the next box.
+The next box discards passes from a mismatched result.
 The final fallback row includes the interruption count when retries or capacity choices end.
 An assigned gate exits 79 when the journal confirms no launch.
-It exits 80 if a launch remains possible and no test verdict is available.
+It exits 75 when a known machine fault prevents a verdict and the run cannot retry.
+It exits 80 when the route cannot classify the launch or the missing verdict. The route sends bob one alert per claim.
 A complete gate failure keeps its failed result and gets no retry.
 An uncertain launch or termination keeps its cost reservation until reconciliation confirms the end.
 The route reports pending settlement to the queue while the launch remains uncertain.
 A SIGTERM or SIGINT during permission or execution triggers settlement for the exact claim and holder.
 The route keeps a validated verdict for that claim before it imports the record or prints the log.
+The worker saves the verdict before it requests termination.
+After a termination timeout, the worker checks the instance state and repeats the stop within the cleanup deadline.
+If termination remains unconfirmed, the worker keeps the verdict and sends bob one alert for that attempt.
 If import or log output fails, the route prints the error and keeps the verdict.
 The route omits the fallback launch row when it has a validated verdict.
 The gate defers stop signals from the start of settlement through the report.
