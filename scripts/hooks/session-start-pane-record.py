@@ -29,6 +29,7 @@ class HookInput(TypedDict, total=False):
     session_id: str
     cwd: str
     source: str
+    native_family: str
 
 
 def _check_pane_owner(session: str, pane: str) -> herdr.ProvedClaudeForeground:
@@ -59,6 +60,44 @@ def _caller_arguments(owner: herdr.ProvedClaudeForeground) -> list[str]:
     raise herdr_types.HerdrFailure("the hook is outside the proved Claude launch")
 
 
+def _record_codex(payload: HookInput, pane: str, environment: Mapping[str, str]) -> None:
+    session_id = payload.get("session_id", "")
+    if not session_id:
+        return
+    session = environment.get("HERDR_SESSION") or "default"
+    client = herdr.Herdr(session)
+    info = client.result("pane", "process-info", "--pane", pane).get("process_info")
+    owner = herdr.foreground_pane_owner(herdr.json_object(info, "Codex hook process info"))
+    if not isinstance(owner, herdr.ProvedCodexForeground):
+        return
+    pid = os.getppid()
+    for _ in range(pane_record.ANCESTOR_LIMIT):
+        if pid <= 1:
+            return
+        if pid == owner.pid:
+            break
+        pid = pane_record.process_parent(pid)
+    else:
+        return
+    pane_row = client.pane_row(pane)
+    if isinstance(pane_row, herdr.NoPane):
+        return
+    try:
+        native = herdr.read_foreground_pane_owner(owner, pane_row)
+    except herdr.CodexPaneStarting:
+        if payload.get("source") != "startup":
+            return
+        # The proved fresh process called SessionStart before Herdr reported its identity.
+        native = herdr.native_process(owner.pid, "codex", staff.native_id(session_id))
+    if native.current_identity != session_id:
+        return
+    launch = pane_record.launch(pane, session_id, payload.get("cwd") or os.getcwd(),
+                                {**environment, **native.environment}, owner.arguments, kind="codex")
+    launch["pid"] = owner.pid
+    launch["proc_start"] = native.started
+    pane_record.write(session, session_staff.record_membership(launch))
+
+
 def main() -> None:
     environment = dict(os.environ)
     raw = cast(object, json.load(sys.stdin))
@@ -66,11 +105,19 @@ def main() -> None:
         return
     fields = cast(dict[str, object], raw)
     session_id = fields.get("session_id")
-    if isinstance(session_id, str) and session_id:
+    codex = fields.get("native_family") == "codex"
+    if not codex and isinstance(session_id, str) and session_id:
         staff_start.record_hook_start(session_id, "claude")
     payload = cast(HookInput, cast(object, fields))
     pane_id = environment.get("HERDR_PANE_ID", "")
     if environment.get("HERDR_ENV") != "1" or not pane_id:
+        return
+    if codex:
+        try:
+            _record_codex(payload, pane_id, environment)
+        except (herdr_types.HerdrFailure, OSError, ValueError, IndexError, staff.StaffRefused,
+                subprocess.SubprocessError) as error:
+            print(f"session launch observation: {error}", file=sys.stderr)
         return
     session = environment.get("HERDR_SESSION") or "default"
     try:

@@ -7,7 +7,8 @@ Session sources include startup, resume, clear and compact; they are not tool
 names. PreCompact records the start of manual and automatic compaction.
 UserPromptSubmit clears compaction and adds director hold or producer goal context.
 PostCompact also clears the session's compaction marker.
-Stop sends worker turn completion to the shared handler.
+Stop sends worker completion to the shared handler.
+An explicit private account install adds role hooks.
 Listing and trust use the event, matcher, command and timeout together,
 so two events can share one script without sharing a trust identity.
 """
@@ -127,6 +128,34 @@ HOOKS: tuple[CodexHook, ...] = (
     CodexHook("turn-end", PythonHookScript("../herdr/turn_end.py"), "Stop", matcher="*"),
 )
 
+PRIVATE_ROLE_HOOKS: tuple[CodexHook, ...] = (
+    CodexHook("shell-checks", PythonHookScript("hook_dispatch.py", ("codex_pre_tool_use",)),
+              "PreToolUse", 3060, "Bash"),
+    CodexHook("role-tool", PythonHookScript("codex_hooks.py", ("role-tool", "codex")),
+              "PreToolUse", matcher="*"),
+    CodexHook("role-start", PythonHookScript("hook_dispatch.py", ("codex_role_start",)), "SessionStart", 50, "*"),
+    CodexHook("role-prompt", PythonHookScript("hook_dispatch.py", ("codex_role_prompt",)),
+              "UserPromptSubmit", 30, "*"),
+    CodexHook("role-stop", PythonHookScript("hook_dispatch.py", ("codex_stop",)), "Stop", 30, "*"),
+)
+
+PRIVATE_CLAUDE_HOOKS = (
+    ("PreToolUse", "*", PythonHookScript("codex_hooks.py", ("role-tool", "claude"))),
+    ("SessionStart", "startup|resume|clear|compact",
+     PythonHookScript("session-start-direct-resume.py", ("--restore-role",))),
+    ("SessionStart", "compact|resume", PythonHookScript("showrunner-compaction.py", ("--restore-role",))),
+)
+
+PRIVATE_ROLE_INSTRUCTIONS = """\
+## Staff assignments
+
+Use the instructions for the staff role and the current assignment.
+After resume or compaction, read the command and run files named by the session hook.
+For a design job, read the assigned brief and document. Edit only the named plan files.
+For a review job, inspect the assigned work and return the requested findings. Use read-only access.
+Follow the completion instructions in the assignment.
+"""
+
 
 class HookError(Exception):
     """A local file or app-server failure that prevents a trusted hook."""
@@ -182,9 +211,10 @@ def known_codex_homes() -> list[Path]:
     return list(dict.fromkeys((home / ".codex", *numbered, Path(_codex_home()))))
 
 
-def _command_binary() -> str:
-    configured = os.environ.get("CODEX_BIN")
-    return resolve_program("codex", override=os.path.abspath(configured) if configured else "")
+def _command_binary(*, prepared_path: bool = False) -> str:
+    configured = "" if prepared_path else os.environ.get("CODEX_BIN", "")
+    return resolve_program(tool="codex", override=os.path.abspath(configured) if configured else "",
+                           include_home_installation=not prepared_path)
 
 
 def _managed_handlers(group: object, hook: CodexHook) -> list[dict[str, object]]:
@@ -307,7 +337,7 @@ def _write_installed_registry(destination: Path, registry: str) -> None:
             os.unlink(temporary)
 
 
-def _install_file(path: str, binary: str, destination: Path, marker: Path, *, pending: bool = False) -> None:
+def _install_file(path: str, binary: str, destination: Path, marker: Path, selected: Sequence[CodexHook]) -> None:
     try:
         original = _read_regular_bytes(destination)
     except FileNotFoundError:
@@ -330,19 +360,19 @@ def _install_file(path: str, binary: str, destination: Path, marker: Path, *, pe
             "configs": {home: config for config, group in homes.items() for home in group["homes"]},
         }
         _publish_registry_journal(marker, normalized)
-        _finish_timeout_normalization(destination, marker, original, normalized, binary)
+        _finish_timeout_normalization(destination, marker, original, normalized, binary, selected=selected)
         return
-    _complete_install(destination, marker, path, original, document, homes, binary, pending=pending)
+    _complete_install(destination, marker, path, original, document, homes, binary, pending=False, selected=selected)
 
 
 def _complete_install(
     destination: Path, marker: Path, path: str, original: bytes, document: dict[str, object],
-    homes: dict[str, RegistryTrustGroup], binary: str, *, pending: bool,
+    homes: dict[str, RegistryTrustGroup], binary: str, *, pending: bool, selected: Sequence[CodexHook],
 ) -> None:
     hooks = _object(document.get("hooks"), f"{path} hooks")
     repairs = _remove_retired_handlers(hooks, path)
     changed = repairs.changed
-    for hook in HOOKS:
+    for hook in selected:
         groups_value = hooks.setdefault(hook.event, [])
         if not isinstance(groups_value, list):
             raise HookError(f"{path}: invalid {hook.event} groups")
@@ -367,13 +397,13 @@ class AppServer:
 
     __slots__: tuple[str, ...] = ("process", "deadline", "buffer", "next_id", "selector")
 
-    def __init__(self, binary: str, codex_home: str) -> None:
+    def __init__(self, binary: str, codex_home: str, *, arguments: Sequence[str] = ()) -> None:
         self.deadline: float = time.monotonic() + 30
         self.buffer: bytes = b""
         self.next_id: int = 0
         environment = {**os.environ, "CODEX_HOME": codex_home}
         self.process: subprocess.Popen[bytes] = subprocess.Popen(
-            [binary, "app-server"], cwd=_home(), env=environment,
+            [binary, *arguments, "app-server"], cwd=_home(), env=environment,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         if self.process.stdin is None or self.process.stdout is None:
@@ -648,8 +678,8 @@ def _trust_slot(key: str) -> tuple[str, str]:
 
 
 @contextlib.contextmanager
-def _hook_server(binary: str, home: str) -> Generator[AppServer]:
-    server = AppServer(binary, home)
+def _hook_server(binary: str, home: str, *, arguments: Sequence[str] = ()) -> Generator[AppServer]:
+    server = AppServer(binary, home, arguments=arguments)
     try:
         _initialize(server)
         yield server
@@ -981,6 +1011,7 @@ def _finish_registry_change(
 
 def _finish_timeout_normalization(
     path: Path, marker: Path, original: bytes, journal: TimeoutNormalizationJournal, binary: str,
+    *, selected: Sequence[CodexHook] = HOOKS,
 ) -> None:
     alias = Path(journal["path"])
     if alias.resolve() != path or str(alias.parent) not in journal["configs"]:
@@ -993,7 +1024,7 @@ def _finish_timeout_normalization(
     if normalized != registry.encode("utf-8"):
         raise HookError(f"{path}: registry changed after timeout normalization")
     document = _object(cast(object, json.loads(normalized)), str(path))
-    _complete_install(path, marker, str(alias), normalized, document, homes, binary, pending=True)
+    _complete_install(path, marker, str(alias), normalized, document, homes, binary, pending=True, selected=selected)
 
 
 def _legacy_ownership(
@@ -1204,7 +1235,7 @@ def _refuse_legacy_recovery(
     raise HookError(f"{marker}: legacy journal lacks complete before and after values. Manual repair is required.")
 
 
-def _resume_registry_change(path: Path, marker: Path, binary: str) -> bool:
+def _resume_registry_change(path: Path, marker: Path, binary: str, *, selected: Sequence[CodexHook]) -> bool:
     try:
         record = _object(cast(object, json.loads(_read_regular_bytes(marker))), str(marker))
     except FileNotFoundError:
@@ -1222,7 +1253,7 @@ def _resume_registry_change(path: Path, marker: Path, binary: str) -> bool:
             "registry": _journal_text(record, "registry", marker),
             "path": _journal_text(record, "path", marker), "homes": homes, "configs": configs,
         }
-        _finish_timeout_normalization(path, marker, original, normalized, binary)
+        _finish_timeout_normalization(path, marker, original, normalized, binary, selected=selected)
         return True
     version = record.get("version")
     if version in (1, 2, 4, 5):
@@ -1240,19 +1271,19 @@ def _resume_registry_change(path: Path, marker: Path, binary: str) -> bool:
     return True
 
 
-def _run_hooks(action: str, codex_home: str, binary: str, path: str) -> int:
+def _run_hooks(action: str, codex_home: str, binary: str, path: str, selected: Sequence[CodexHook]) -> int:
     with _hook_server(binary, codex_home) as server:
         listed = _listed_hook_entries(server, path)
-        entries = _select_hooks(listed)
+        entries = _select_hooks(listed, selected)
         if action == "install":
-            for hook in HOOKS:
+            for hook in selected:
                 entry = entries[hook]
                 if isinstance(entry, LocatedHook) and entry.trust_status in {"untrusted", "modified"}:
                     _trust_handlers(server, {entry.key: {"trusted_hash": entry.current_hash}})
                     listed = _listed_hook_entries(server, path)
-                    entries = _select_hooks(listed)
+                    entries = _select_hooks(listed, selected)
     success = all(_active_hook(entry) for entry in entries.values())
-    for hook in HOOKS:
+    for hook in selected:
         entry = entries[hook]
         if action == "install" and success and isinstance(entry, LocatedHook):
             print(f"{hook.name} codex hook: trusted {entry.key}")
@@ -1263,22 +1294,141 @@ def _run_hooks(action: str, codex_home: str, binary: str, path: str) -> int:
     return 0 if success else 1
 
 
-def _run(action: str) -> int:
-    codex_home = _codex_home()
-    binary = _command_binary()
+def _check_private_workspace(binary: str, codex_home: str, path: str, cwd: Path) -> None:
+    from scripts.agents import member_launch
+
+    hook = next(hook for hook in PRIVATE_ROLE_HOOKS if hook.name == "role-tool")
+    command = member_launch.codex_command(program=binary, trust_folder=cwd)
+    with _hook_server(command.program, codex_home, arguments=command.arguments) as server:
+        result = server.call("hooks/list", {"cwds": [str(cwd)]})
+    workspaces = result.get("data")
+    if isinstance(workspaces, list) and len(cast(list[object], workspaces)) == 1:
+        workspace = _object(cast(list[object], workspaces)[0], "Codex hook workspace")
+        entries = workspace.get("hooks")
+        if not workspace.get("errors") and isinstance(entries, list):
+            for entry in cast(list[object], entries):
+                fields = _object(entry, "Codex hook entry")
+                if (fields.get("sourcePath") == path and fields.get("eventName") == hook.listed_event()
+                        and fields.get("matcher") == hook.matcher and fields.get("command") == hook.command
+                        and fields.get("enabled") is True and fields.get("trustStatus") == "trusted"):
+                    return
+    raise HookError(f"{cwd}: the checkout has no trusted native role hook")
+
+
+def _install_claude_private(home: Path) -> None:
+    from scripts.lib.atomic_file import write_text_atomic
+
+    path = home / "settings.json"
+    baseline = Path(__file__).resolve().parents[2] / "settings.json"
+    source = path if path.exists() else baseline
+    document = _object(cast(object, json.loads(source.read_text(encoding="utf-8"))), str(source))
+    hooks = _object(document.setdefault("hooks", {}), f"{source} hooks")
+    replaced = tuple(PythonHookScript(name).command() for name in
+                     ("session-start-direct-resume.py", "showrunner-compaction.py"))
+    start = hooks.get("SessionStart", [])
+    if not isinstance(start, list):
+        raise HookError(f"{source}: invalid SessionStart groups")
+    retained: list[object] = []
+    for group in cast(list[object], start):
+        fields = _object(group, f"{source} SessionStart group")
+        handlers = fields.get("hooks")
+        if isinstance(handlers, list):
+            remaining = [handler for handler in cast(list[object], handlers)
+                         if _object(handler, f"{source} SessionStart handler").get("command") not in replaced]
+            if remaining or not handlers:
+                retained.append({**fields, "hooks": remaining})
+        else:
+            retained.append(group)
+    hooks["SessionStart"] = retained
+    for event, matcher, script in PRIVATE_CLAUDE_HOOKS:
+        groups = hooks.setdefault(event, [])
+        if not isinstance(groups, list):
+            raise HookError(f"{source}: invalid {event} groups")
+        groups = cast(list[object], groups)
+        group = {"matcher": matcher, "hooks": [{"type": "command", "command": script.command()}]}
+        if group not in groups:
+            groups.append(group)
+    write_text_atomic(path, json.dumps(document, indent=2) + "\n")
+
+
+def _install_private_agents(path: Path) -> None:
+    from scripts.lib.atomic_file import write_text_atomic
+
+    try:
+        current = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        current = ""
+    if PRIVATE_ROLE_INSTRUCTIONS not in current:
+        prefix = current.rstrip() + "\n\n" if current.strip() else ""
+        write_text_atomic(path, prefix + PRIVATE_ROLE_INSTRUCTIONS)
+
+
+def _refuse_live_role_home(destination: Path) -> None:
+    home = Path(_home()).resolve()
+    resolved = destination.resolve()
+    fixture_root = os.environ.get("HELD_DESIGN_TEST_ROOT")
+    root = Path(fixture_root).resolve() if fixture_root else home
+    fixture = root in home.parents and resolved.is_relative_to(root)
+
+    live_homes = {home / ".claude", home / ".codex"}
+    if not fixture:
+        live_homes.update(path for path in (*home.glob(".claude[0-9]*"), *home.glob(".codex[0-9]*"))
+                          if re.fullmatch(r"\.(claude|codex)[0-9]+", path.name))
+        for candidate in (destination, resolved):
+            if candidate.parent.resolve() == home and re.fullmatch(r"\.(claude|codex)[0-9]+", candidate.name):
+                live_homes.add(candidate)
+    for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+        if value := os.environ.get(name):
+            path = Path(value).absolute()
+            if not (fixture and path.parent.resolve() == home
+                    and re.fullmatch(r"\.(claude|codex)[0-9]+", path.name)
+                    and path.resolve().is_relative_to(root)):
+                live_homes.add(path)
+    if any(resolved.is_relative_to(path.resolve()) for path in live_homes):
+        raise HookError(f"{destination}: private role settings cannot use a live account home")
+
+
+def _run(action: str, private_home: Path | None = None, *, check_workspace: bool = False) -> int:
+    if private_home is not None:
+        _refuse_live_role_home(private_home)
+        paths = ("settings.json",) if action == "install-claude" else ("hooks.json", "config.toml", "AGENTS.md")
+        for name in paths:
+            path = private_home / name
+            if path.is_symlink() or (path.exists() and path.stat().st_nlink != 1):
+                raise HookError(f"{path}: private role settings require a private file")
+        if action == "install-claude":
+            _install_claude_private(private_home)
+            return 0
+    codex_home = str(private_home) if private_home is not None else _codex_home()
+    selected = HOOKS if private_home is None else HOOKS + PRIVATE_ROLE_HOOKS
+    binary = _command_binary(prepared_path=check_workspace)
     path = Path(codex_home) / "hooks.json"
     if action == "check":
-        return _run_hooks(action, codex_home, binary, str(path))
+        result = _run_hooks(action, codex_home, binary, str(path), selected)
+        if result == 0 and check_workspace:
+            _check_private_workspace(binary, codex_home, str(path), Path.cwd())
+        return result
     destination = path.resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
     with _registry_lock(destination):
         install_marker = destination.with_name(".codex-hooks-install.json")
-        _ = _resume_registry_change(destination, install_marker, binary)
-        _install_file(str(path), binary, destination, install_marker)
-        return _run_hooks(action, codex_home, binary, str(path))
+        _ = _resume_registry_change(destination, install_marker, binary, selected=selected)
+        _install_file(str(path), binary, destination, install_marker, selected)
+        result = _run_hooks(action, codex_home, binary, str(path), selected)
+        if result == 0 and private_home is not None:
+            _install_private_agents(private_home / "AGENTS.md")
+        return result
 
 
 def main() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] == "role-tool":
+        family = sys.argv[2]
+        if family in ("claude", "codex"):
+            if "HELD_DESIGN_ROLE" not in os.environ:
+                return 0
+            from scripts.hooks.hook_dispatch import role_tool
+
+            role_tool(family)
     if sys.argv[1:] == ["session-start"]:
         from scripts.hooks import staff_start
 
@@ -1288,11 +1438,19 @@ def main() -> int:
             if fields.get("hook_event_name") == "SessionStart" and isinstance(session := fields.get("session_id"), str):
                 staff_start.record_hook_start(session, "codex")
         return 0
-    if len(sys.argv) != 2 or sys.argv[1] not in {"install", "check"}:
+    args = sys.argv[1:]
+    private_home = None
+    check_workspace = len(args) == 4 and args[0] == "check" and args[3] == "--check-workspace"
+    if ((len(args) == 3 or check_workspace) and args[0] in {"install", "check", "install-claude"}
+            and args[1] == "--private-role-home"):
+        private_home = Path(args[2]).absolute()
+    elif len(args) != 1 or args[0] not in {"install", "check"}:
         print("usage: codex_hooks.py <install|check>", file=sys.stderr)
+        print("       codex_hooks.py <install|check|install-claude> --private-role-home PATH", file=sys.stderr)
+        print("       codex_hooks.py check --private-role-home PATH --check-workspace", file=sys.stderr)
         return 1
     try:
-        return _run(sys.argv[1])
+        return _run(args[0], private_home, check_workspace=check_workspace)
     except (HookError, OSError, RuntimeError, ValueError) as error:
         reason = " ".join(str(error).splitlines())
         print(f"codex hooks: {sys.argv[1]}: {reason}", file=sys.stderr)
