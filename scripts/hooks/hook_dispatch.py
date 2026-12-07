@@ -38,7 +38,6 @@ except FileNotFoundError:
     pass
 
 import gc
-import hashlib
 import importlib.util
 import io
 import json
@@ -46,7 +45,6 @@ import math
 import os
 import re
 import selectors
-import shlex
 import signal
 import socket
 import sys
@@ -578,6 +576,8 @@ def role_tool(family: Literal["claude", "codex"]) -> NoReturn:
 
 
 def codex_shell_payload(fields: dict[str, object]) -> str:
+    import shlex
+
     inputs = _mapping(fields.get("tool_input"))
     command = inputs.get("command")
     if isinstance(command, list):
@@ -602,7 +602,7 @@ def runs_git_stash(command: str) -> bool:
     try:
         segments = shell_commands(command)
     except ValueError:
-        return False
+        return re.search(r"\bgit\s+stash\b", command) is not None
     for segment in segments:
         words = without_redirections(segment.words)
         index = program_position(words)
@@ -665,6 +665,8 @@ def codex_role_prompt(fields: dict[str, object]) -> None:
 
 
 def duplicate_codex_stop(session: str, turn: str, *, active: bool) -> bool:
+    import hashlib
+
     from scripts.hooks.hook_budget import pause_state_root
 
     key = hashlib.sha256(json.dumps([session, turn]).encode()).hexdigest()

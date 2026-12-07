@@ -25,6 +25,32 @@ class SyncRerunTests(ScriptRepositoryTestCase):
                 self.assertIn("Read the brief.", skill.read_text())
                 self.assertFalse(inherited.exists())
 
+    def test_private_conversion_refuses_live_homes(self) -> None:
+        _ = self.write(self.home / ".claude/commands/example.md", "# Example\n\nRead the brief.\n")
+        login = self.root / "login"
+        driver = """
+import pwd, runpy, sys
+from types import SimpleNamespace
+
+login_home = sys.argv.pop(1)
+script = sys.argv.pop(1)
+pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir=login_home)
+runpy.run_path(script, run_name="__main__")
+"""
+        login.mkdir()
+        actual = self.root / "numbered-account"
+        actual.mkdir()
+        alias = login / ".codex42"
+        alias.symlink_to(actual, target_is_directory=True)
+        for account in (self.home / ".codex", login / ".codex", alias):
+            with self.subTest(account=account):
+                skill = self.write(account / "skills/generated-from-claude/example/SKILL.md", "Existing format\n")
+                result = self.run_in_repo(sys.executable, "-c", driver, str(login), str(Path(sync.__file__)),
+                                          "--codex-home", str(account), "--force")
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("cannot use a live account home", result.stderr)
+                self.assertEqual(skill.read_text(), "Existing format\n")
+
     def test_private_check_compares_source_imports_arguments_opening_and_tools(self) -> None:
         source = self.home / ".claude/commands/example.md"
         references = (

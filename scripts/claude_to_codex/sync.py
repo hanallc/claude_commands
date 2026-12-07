@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
+
 import argparse
 import json
 import os
@@ -353,7 +358,16 @@ def main() -> int:
     account: str | None = args.codex_home  # pyright: ignore[reportAny]
     private = account is not None
     source_root = expand_path(source)
-    home = expand_path(account if account is not None else "~/.codex")
+    home = pathlib.Path(account if account is not None else "~/.codex").expanduser()
+    if private:
+        from scripts.hooks.codex_hooks import HookError, refuse_live_role_home
+
+        try:
+            refuse_live_role_home(home)
+        except (HookError, OSError, RuntimeError, ValueError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
+    home = home.resolve()
     dest_root = (expand_path(dest) if dest is not None else
                  (home / "skills/generated-from-claude").resolve() if private else
                  expand_path("~/.codex/skills/generated-from-claude"))
