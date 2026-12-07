@@ -3591,10 +3591,13 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         modules = ['scripts/fixture/test_a.py', 'scripts/fixture/test_b.py', 'scripts/fixture/test_c.py']
         _ = (self.folder / 'gate.log').write_text(text)
         cloud_gate.save(self.folder / 'launch.json', {})
-        cloud_gate.save(self.folder / 'request.json', {'modules': modules})
+        request: dict[str, object] = {'modules': modules, 'commit': 'commit', 'tree': 'tree'}
+        cloud_gate.save(self.folder / 'request.json', request)
         invalidated: list[tuple[str, str]] = []
-        with mock.patch.object(gate_record, 'write_pass_invalidations', side_effect=invalidated.extend):
-            lost = cloud_gate.lost_box(self.folder, aws_ended=True)
+        with (mock.patch.object(gate_record, 'write_pass_invalidations', side_effect=invalidated.extend),
+              mock.patch.object(cloud_gate, 'spot_pass_source', return_value=request)):
+            lost = cloud_gate.lost_box(self.root, self.folder, aws_ended=True, head='commit', tree='tree')
+        self.assertEqual((lost['commit'], lost['tree']), ('commit', 'tree'))
         self.assertEqual(lost['kept'], [{'module': 'scripts/fixture/test_a.py', 'seconds': 1.5}])
         self.assertEqual(invalidated, [('fixture', 'test_b.py')])
 
@@ -4740,7 +4743,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         cloud_gate.save(self.folder / 'launch.json', {})
         cloud_gate.save(self.folder / 'request.json', request)
         _ = (self.folder / 'gate.log').write_text('fixture/test_ok.py exit=1 seconds=1.00\n')
-        request[cloud_gate.LOST_BOXES] = [cloud_gate.lost_box(self.folder, aws_ended=True)]
+        request[cloud_gate.LOST_BOXES] = [
+            cloud_gate.lost_box(self.root, self.folder, aws_ended=False, head='commit', tree='tree')]
         record = gate_box.completion_record(run, 'attempt', 'commit', 'tree', 'fixture-guest',
                                             self.now, self.now + 1, 'gate')
         run, record = cloud_gate.join_kept_passes(request, run, record)
