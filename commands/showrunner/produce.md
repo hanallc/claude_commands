@@ -657,6 +657,10 @@ notice to the unit director before any merge command runs:
    A `merge director:` line names red tests or modules that are red on the
    base without the checkpoint. It goes to the merge director, who repairs
    the base red and then runs the held checkpoints again.
+   A named flaky test fails only sometimes. When one holds a merge, the merge director reports
+   the test name and its repair item to the showrunner. The repair item is an assigned Bug or work in progress.
+   The showrunner asks nate if the merge can go. Without his yes, the merge stays held.
+   With no repair item, assign one first and do not ask nate (nate, 2026-12-06 16:48).
 
 <ChangeReviewFeatureLog>
 Run after `merge_checkpoint.py` accepts a merge for the `hana` or `claude` project.
