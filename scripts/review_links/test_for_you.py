@@ -93,7 +93,7 @@ class ForYouTests(unittest.TestCase):
             "The archive needs the file.", (("Move it", "The archive gets the file."), ("Keep it", "The file stays here.")))
         return update_registration.file_refusal_question(unit, now, draft)
 
-    def test_refusal_question_supplies_the_link_until_it_closes(self) -> None:
+    def refusal_members(self) -> tuple[staff.StaffSnapshot, staff.StaffRow]:
         owner = staff.StaffRow(staff.StaffId(fixture_runtime_id("owner")), "showrunner", "release", staff.StaffRoot(),
                                current_session=staff.StaffId(fixture_runtime_id("owner-session")))
         unit = staff.StaffRow(staff.StaffId(fixture_runtime_id("unit")), "unit", "report", staff.ReportsTo(owner.id),
@@ -105,6 +105,10 @@ class ForYouTests(unittest.TestCase):
         _ = write_config_fixture(self.root / "console.conf", f"page.list.owner={keeper.id}\n")
         staff_file = self.root / "staff.json"
         _ = staff_file.write_text(json.dumps({"schema": 1, "rows": [member.to_json() for member in members.rows]}))
+        return members, unit
+
+    def test_refusal_question_supplies_the_link_until_it_closes(self) -> None:
+        members, unit = self.refusal_members()
         now = datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles"))
         with (patch.object(staff, "snapshot", return_value=members),
               patch.object(answer_sources, "file_saved_question")):
@@ -137,6 +141,27 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(for_you.read(self.config, members=members, include_running_revision=False).open_rows, ())
         item = the_list.load(route.destination.keeper, f"L{route.destination.number}")
         self.assertIs(item.state, the_list.ItemState.CLOSED)
+
+    def test_parked_refusal_returns_to_for_you_at_its_deadline(self) -> None:
+        members, unit = self.refusal_members()
+        now = datetime(2026, 12, 5, 12, tzinfo=ZoneInfo("America/New_York"))
+        until = now + timedelta(hours=1)
+        with patch.object(staff, "snapshot", return_value=members):
+            question = self.file_refusal(unit, now)
+            route = the_list.exchange_reservation(update_registration.staff_question_source_key(question))
+            assert isinstance(route, the_list.ExchangeDestination)
+            destination = route.destination
+            with patch.object(the_list, "now", return_value=now):
+                _ = the_list.park(destination.keeper, f"L{destination.number}", until, source=the_list.PAGE_SOURCE)
+                parked = for_you.read(self.config, members=members, include_running_revision=False)
+            self.assertEqual(parked.open_rows, ())
+            self.assertEqual(parked.open_count, for_you.KnownOpenCount(0))
+            self.assertEqual(update_registration.read_question_record(question.path, question.owner), question)
+            with patch.object(the_list, "now", return_value=until):
+                due = for_you.read(self.config, members=members, include_running_revision=False)
+            row, = due.open_rows
+            self.assertEqual(row.key, update_registration.staff_question_source_key(question))
+            self.assertEqual(due.open_count, for_you.KnownOpenCount(1))
 
     def test_unreadable_refusal_source_marks_the_badge_partial(self) -> None:
         owner = staff.StaffRow(staff.StaffId(fixture_runtime_id("review-owner")), "showrunner", "release",
