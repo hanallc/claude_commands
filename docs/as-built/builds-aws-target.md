@@ -1863,7 +1863,10 @@ The AWS Price List provides each regional rate.
 
 Approved `up` uses the existing regional image copy path for each configured region outside Ohio.
 The scaler policy permits both sets of AMIs until the regional stacks are ready and the launch record names the new AMIs.
-Then the command removes the old permissions, deregisters superseded CPU AMIs, and deletes their snapshots.
+Then the command removes the old permissions.
+It deregisters recorded superseded CPU AMIs only in regions where the manifest names a replacement.
+The replacement is the CPU AMI if the manifest names one in that region. Otherwise, it is the official AMI.
+After home image removal, approved `up` keeps any remaining Ohio CPU image records.
 The command keeps the cost of the previous snapshots in the fixed inventory until cleanup.
 Run the same approved `up` command again if a copy or deletion stops before completion.
 Running instances retain their own root volumes during this cleanup.
@@ -2214,10 +2217,32 @@ The next invocation uses a new token after either task failure state.
 
 Setup completes when EC2 reports the registered image and the same data attachment.
 It requests a stop, closes the reservation, saves the image and guest digest, and removes the hold.
+Approved setup then removes old Hana AMIs and their unshared snapshots in the Hana region.
+It uses the creation records for this deployment, account, and region.
+The `hana-image` command records the snapshot after upload and the AMI after registration.
+It does not record creation for resources that it finds by name.
+It keeps AMIs in use by an EC2 instance, the saved setup image, and the saved registration.
+It also keeps snapshots that a retained image or a pending registration uses.
+If a deletion fails, approved setup uses the creation record to retry cleanup.
+Automatic cleanup keeps legacy resources without a creation record.
 If the box already uses the registered image, approved setup records its verified digest without replacing the root volume.
 The controller completes the stop if EC2 still reports a running box.
 If replacement execution exits early, setup requests a stop and leaves the reservation open.
 If preflight refuses a rerun, only the controller can request a stop.
+
+To remove unused Hana images already in the Hana region, review the plan and approve the same command.
+
+```sh
+scripts/lib/py scripts/aws_target/deploy.py remove-images --workload hana
+scripts/lib/py scripts/aws_target/deploy.py remove-images --workload hana --approve-destroy
+```
+
+The first command uses AWS credentials to list candidates in the Hana region.
+It lists the AMI ID, name, creation date, and snapshot IDs for each candidate.
+It selects unused images in the account with the configured cost tag and a `nixos-hana-` name.
+The list can include images from other deployments that use the same cost tag. Review the list before approval.
+The approved command checks the candidates again and removes them and their unshared snapshots.
+Both commands keep images in use, the saved setup image, and the saved registration.
 
 ## Hana source transport
 
