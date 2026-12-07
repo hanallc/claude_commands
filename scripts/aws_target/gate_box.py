@@ -1,19 +1,22 @@
 """Run the common trial and production guest on a disposable gate instance."""
 from __future__ import annotations
 
+from base64 import b64encode
 from collections.abc import Callable, Mapping
 from datetime import datetime
+from gzip import compress
 import inspect
 import json
 import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 from enum import StrEnum
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 import math
 import re
 import subprocess
 
+from scripts.lib.process_group import process_group_signal_source
 from scripts.lib.python_startup import sitecustomize as python_startup
 from scripts.production.gate_routes import GateJobKind, GateJobResult, GateRun, SuiteMode
 
@@ -238,6 +241,7 @@ class GuestTransferFailed(RuntimeError):
 
 GUEST_TRANSFERS = f'''import json, os, subprocess, tempfile, time
 from collections.abc import Mapping
+from contextlib import contextmanager
 {inspect.getsource(signed_urls)}
 {inspect.getsource(GuestTransferFailed)}
 gate_record_filter = {GATE_RECORD_FILTER!r}
@@ -261,27 +265,38 @@ def stage(name):
             output.write(time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()) + ' stage=' + name + '\n')
     except OSError:
         pass
+@contextmanager
+def timed(record, name):
+    record[name + '_started_at'] = time.time()
+    try:
+        yield
+    finally:
+        record[name + '_finished_at'] = time.time()
+@contextmanager
+def transfer_command(name, arguments):
+    with tempfile.NamedTemporaryFile(mode='w', dir=root, encoding='utf-8') as config:
+        config.write('url = ' + json.dumps(links[name]) + '\n')
+        config.flush()
+        yield ['curl', '--disable', '--config', config.name, '--fail', '--silent',
+               '--write-out', '%{http_code}', *transfer_retries, *arguments]
+def check_transfer(stage, name, returncode, status):
+    if returncode:
+        http = status.decode() if len(status) == 3 and status.isdigit() else '000'
+        raise GuestTransferFailed(f'{stage} {name} failed (curl exit {returncode}, HTTP {http})')
 def transfer(stage, name, arguments, *, content=None):
     try:
-        with tempfile.NamedTemporaryFile(mode='w', dir=root, encoding='utf-8') as config:
-            config.write('url = ' + json.dumps(links[name]) + '\n')
-            config.flush()
-            answer = subprocess.run(['curl', '--disable', '--config', config.name, '--fail', '--silent',
-                                     '--write-out', '%{http_code}', *transfer_retries, *arguments],
-                                    input=content, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        with transfer_command(name, arguments) as command:
+            answer = subprocess.run(command, input=content, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
         raise GuestTransferFailed(f'{stage} {name} failed (curl could not run)') from None
-    if answer.returncode:
-        status = answer.stdout
-        http = status.decode() if len(status) == 3 and status.isdigit() else '000'
-        raise GuestTransferFailed(f'{stage} {name} failed (curl exit {answer.returncode}, HTTP {http})')
+    check_transfer(stage, name, answer.returncode, answer.stdout)
+def get_arguments(destination):
+    return ['--max-time', '60', '-o', str(destination)]
 def get(name, destination):
-    transfer('GET', name, ['--max-time', '60', '-o', str(destination)])
+    transfer('GET', name, get_arguments(destination))
 def put(name, content):
     transfer('PUT', name, ['--max-time', '30', '-X', 'PUT', '--data-binary', '@-', '-o', '/dev/null'],
              content=safe_gate_record(content))
-def publish(name):
-    put(name, json.dumps(result).encode())
 '''
 
 
@@ -378,17 +393,18 @@ try:
                           host=os.uname().nodename, gate=encode_run(gate))
         result['gate_finished_at'] = time.time()
         cpu_finished = busy_cpu_seconds()
-    result['verdict'] = 'pass' if gate.passed else 'fail'
-    result['modules'] = []
-    for job in gate.jobs:
-        measured = job.times if isinstance(job.times, dict) else {}
-        result['tests'] += measured.get('tests_run', 0)
-        result['skips'] += measured.get('skipped', 0)
-        name = job.suite + '/' + job.module
-        result['modules'].append({'module': name, 'status': job.returncode, 'tests': measured.get('tests_run', 0),
-                                  'skips': measured.get('skipped', 0), 'seconds': job.seconds, 'stopped': bool(job.killed_for)})
-        if job.returncode:
-            result['failed_modules'].append(name)
+    with timed(result, 'result_summary'):
+        result['verdict'] = 'pass' if gate.passed else 'fail'
+        result['modules'] = []
+        for job in gate.jobs:
+            measured = job.times if isinstance(job.times, dict) else {}
+            result['tests'] += measured.get('tests_run', 0)
+            result['skips'] += measured.get('skipped', 0)
+            name = job.suite + '/' + job.module
+            result['modules'].append({'module': name, 'status': job.returncode, 'tests': measured.get('tests_run', 0),
+                                      'skips': measured.get('skipped', 0), 'seconds': job.seconds, 'stopped': bool(job.killed_for)})
+            if job.returncode:
+                result['failed_modules'].append(name)
 except BaseException:
     if 'gate_started_at' in result:
         result['gate_finished_at'] = time.time()
@@ -512,8 +528,144 @@ CURRENT_FILES_GUEST_SOURCE = (
     + inspect.getsource(restore_current_files))
 
 
+_SOURCE_COPY_SUPERVISOR = process_group_signal_source() + r'''
+from contextlib import ExitStack, suppress
+import ctypes, os, pathlib, selectors, signal, subprocess, sys, tempfile
+from signal import signal as set_supervisor_handler
+
+PR_SET_CHILD_SUBREAPER = 36
+
+def stop_group(process):
+    with suppress(ProcessLookupError):
+        send_process_group(process.pid, signal.SIGKILL)
+    status = process.wait()
+    with suppress(ChildProcessError):
+        while True:
+            os.waitpid(-process.pid, 0)
+    return status
+
+def boot_with_source(bootstrap):
+    # Reap any descendants that the copy leaves when its process group stops.
+    if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    root = pathlib.Path(os.environ['box_dir'])
+    path = os.environ['PATH']
+    # Use the same order as the links that populate the tool profile.
+    pinned = [folder for folder in path.split(os.pathsep) if folder.startswith('/nix/store/')]
+    source_path = os.pathsep.join([*pinned, path])
+    with ExitStack() as stack:
+        watch = stack.enter_context(selectors.DefaultSelector())
+        ready, joined = os.pipe()
+        cancel, cancel_copy = os.pipe()
+        signal_read, signal_write = os.pipe2(os.O_NONBLOCK)
+        for fd in (ready, joined, cancel, cancel_copy, signal_read, signal_write):
+            stack.callback(os.close, fd)
+        stack.callback(signal.set_wakeup_fd, signal.set_wakeup_fd(signal_write))
+        previous_handler = set_supervisor_handler(signal.SIGTERM, lambda *_: None)
+        stack.callback(set_supervisor_handler, signal.SIGTERM, previous_handler)
+        state = stack.enter_context(tempfile.TemporaryFile(dir=root))
+        script = stack.enter_context(tempfile.TemporaryFile(dir=root))
+        script.write(bootstrap)
+        script.seek(0)
+        copy = boot = None
+        try:
+            copy = subprocess.Popen(['runuser', '-u', 'gate-trial', '--', 'env', 'HOME=/home/gate-trial',
+                                     'PATH=' + source_path, sys.executable, '-', '--copy-source'],
+                                    stdin=script, stdout=state, start_new_session=True)
+            descriptors = (ready, state.fileno(), cancel_copy)
+            env = dict(os.environ, GATE_SOURCE_COPY=' '.join(map(str, descriptors)))
+            boot = subprocess.Popen(sys.argv[1:], env=env, pass_fds=descriptors, start_new_session=True)
+            # Wait for a child, a guest cancellation byte, or SIGTERM.
+            copy_fd = os.pidfd_open(copy.pid)
+            stack.callback(os.close, copy_fd)
+            boot_fd = os.pidfd_open(boot.pid)
+            stack.callback(os.close, boot_fd)
+            watch.register(copy_fd, selectors.EVENT_READ, 'copy')
+            watch.register(boot_fd, selectors.EVENT_READ, 'boot')
+            watch.register(cancel, selectors.EVENT_READ, 'cancel')
+            watch.register(signal_read, selectors.EVENT_READ, 'signal')
+            while True:
+                events = watch.select()
+                if any(key.data == 'signal' for key, _ in events):
+                    return 128 + signal.SIGTERM
+                for key, _ in events:
+                    if key.data == 'boot':
+                        status = stop_group(boot)
+                        return status if status >= 0 else 128 - status
+                    if copy.returncode is None:
+                        status = stop_group(copy)
+                        state.seek(0)
+                        os.write(joined, str(status).encode() + b'\n')
+                        # The guest may continue only after the copy group has stopped.
+                        watch.unregister(copy_fd)
+                        watch.unregister(cancel)
+        finally:
+            if copy is not None and copy.returncode is None:
+                stop_group(copy)
+            if boot is not None and boot.returncode is None:
+                stop_group(boot)
+
+'''
+
+
+_SOURCE_COPY_GUEST = r'''def copy_source(record):
+    repo = root / 'repo'
+    with timed(record, 'source_clone'):
+        subprocess.run(['git', 'clone', gate_request['clone_url'], str(repo)], check=True)
+    if links.get('source'):
+        with timed(record, 'source_bundle_get'):
+            get('source', root / 'source.bundle')
+        with timed(record, 'source_bundle_fetch'):
+            subprocess.run(['git', '-C', str(repo), 'fetch', str(root / 'source.bundle'), links['commit']], check=True)
+
+class GuestSourceCopyFailed(RuntimeError):
+    pass
+
+def source_copy_reply(*, cancel=False):
+    descriptors = os.environ.pop('GATE_SOURCE_COPY', '')
+    if not descriptors:
+        return None
+    read_fd, state_fd, cancel_fd = map(int, descriptors.split())
+    with os.fdopen(read_fd, 'rb') as ready, os.fdopen(state_fd, 'rb') as state, os.fdopen(cancel_fd, 'wb') as request:
+        if cancel:
+            request.write(b'cancel')
+            request.flush()
+        status = int(ready.readline())
+        if cancel:
+            return None
+        if status:
+            raise GuestSourceCopyFailed(f'The source copy exited with status {status}')
+        try:
+            return json.load(state)
+        except json.JSONDecodeError:
+            raise GuestSourceCopyFailed(f'The source copy exited with status {status} without its record') from None
+
+def join_source_copy():
+    source = source_copy_reply()
+    if source is None:
+        copy_source(result)
+        return
+    result.update(source['timestamps'])
+    if source['error']:
+        raise GuestSourceCopyFailed(source['error'])
+
+if sys.argv[1:] == ['--copy-source']:
+    with os.fdopen(os.dup(1), 'w') as state:
+        os.dup2(2, 1)
+        copied = {}
+        error = ''
+        try:
+            copy_source(copied)
+        except Exception:
+            error = safe_gate_record(traceback.format_exc().encode()).decode()
+        json.dump({'timestamps': copied, 'error': error}, state)
+    sys.exit(0)
+'''
+
+
 # The live bootstrap verifies the tree before it calls the candidate entry point.
-GUEST = (r'''import concurrent.futures, datetime, importlib, json, os, pathlib, sqlite3, subprocess, sys, time, traceback
+GUEST = (_SOURCE_COPY_SUPERVISOR + r'''import concurrent.futures, datetime, importlib, json, os, pathlib, sqlite3, subprocess, sys, time, traceback
 root = pathlib.Path(os.environ.pop('GATE_BOX_DIR', '/var/lib/gate-trial'))
 os.environ.pop('box_dir', None)
 links = json.loads((root / 'links.json').read_text())
@@ -537,10 +689,19 @@ for metadata_path in ('/etc/ec2-metadata/instance-identity-document', '/run/clou
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         continue
     break
-''' + GUEST_TRANSFERS + CURRENT_FILES_GUEST_SOURCE + r'''links['boot'] = 'warm' if (root / 'prepared').exists() else 'cold'
+''' + GUEST_TRANSFERS + CURRENT_FILES_GUEST_SOURCE + '\n' + _SOURCE_COPY_GUEST + r'''links['boot'] = 'warm' if (root / 'prepared').exists() else 'cold'
 result = {**timestamps, 'verdict': 'ready', 'tests': 0, 'skips': 0, 'failed_modules': [], 'memory_peak_bytes': None}
 log = root / 'gate.log'
 boot_rejection = False
+timing_transfer = ExitStack()
+timing_get = None
+timing_path = root / '.module-seconds-prefetch'
+
+def finish_timing_process(process):
+    if process.returncode is None:
+        with suppress(ProcessLookupError):
+            process.kill()
+        process.wait()
 try:
     if not (links.get('production') and gate_request.get('task') == 'paired'):
         result['tools'] = {}
@@ -572,20 +733,27 @@ try:
             repo = root / 'changed'
         else:
             if links.get('production'):
-                subprocess.run(['git', 'clone', gate_request['clone_url'], str(repo)], check=True)
-                if links.get('source'):
-                    get('source', root / 'source.bundle')
-                    subprocess.run(['git', '-C', str(repo), 'fetch', str(root / 'source.bundle'), links['commit']], check=True)
+                if 'module_seconds' in links and 'GATE_SOURCE_COPY' in os.environ:
+                    try:
+                        timing_command = timing_transfer.enter_context(
+                            transfer_command('module_seconds', get_arguments(timing_path)))
+                        timing_get = subprocess.Popen(timing_command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        timing_transfer.callback(finish_timing_process, timing_get)
+                    except OSError:
+                        # The candidate uses its normal download if the prefetch cannot start.
+                        timing_transfer.close()
+                join_source_copy()
                 subprocess.run(['git', '-C', str(repo), 'update-ref', 'refs/remotes/origin/main', gate_request['origin_main']], check=True)
             else:
                 get('source', root / 'source.bundle')
                 subprocess.run(['git', 'clone', str(root / 'source.bundle'), str(repo)], check=True)
-            subprocess.run(['git', '-C', str(repo), 'checkout', '--detach', links['commit']], check=True)
+            with timed(result, 'source_checkout'):
+                subprocess.run(['git', '-C', str(repo), 'checkout', '--detach', links['commit']], check=True)
             if links.get('production'):
-                from subprocess import check_output
-                tree = check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD^{tree}'], text=True).strip()
-                if tree != links['tree']:
-                    raise ValueError('The source tree differs from the request')
+                with timed(result, 'source_tree_check'):
+                    tree = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD^{tree}'], text=True).strip()
+                    if tree != links['tree']:
+                        raise ValueError('The source tree differs from the request')
                 subprocess.run(['git', '-C', str(repo), 'remote', 'set-url', 'origin', links['origin']], check=True)
         stage('source ready')
         home = pathlib.Path.home() / '.claude'
@@ -607,12 +775,20 @@ try:
         entry = getattr(candidate, 'run_guest', None)
         if not callable(entry):
             raise RuntimeError('candidate predates guest entry point')
+        if timing_get is not None and timing_get.wait() == 0:
+            # Keep the candidate's existing timing read and JSON check.
+            links['module_seconds'] = timing_path.as_uri()
         entry(root, links, result)
 except Exception as error:
+    source_copy_reply(cancel=True)
+    timing_transfer.close()
     result['verdict'] = 'error'
     rejected = isinstance(error, GuestSourceRejected) or str(error) == 'candidate predates guest entry point'
     boot_rejection = rejected and 'boot_error' in links
-    result['error'] = str(error) if rejected else safe_gate_record(traceback.format_exc().encode()).decode()
+    if rejected or isinstance(error, GuestSourceCopyFailed):
+        result['error'] = str(error)
+    else:
+        result['error'] = safe_gate_record(traceback.format_exc().encode()).decode()
     with log.open('a') as output:
         output.write(result['error'] + '\n')
     if boot_rejection:
@@ -620,27 +796,36 @@ except Exception as error:
         (root / 'boot-error.json').write_bytes(record)
         put('boot_error', record)
 finally:
+    timing_transfer.close()
     if not (links.get('production') and gate_request.get('task') == 'paired'):
         try:
-            if links.get('production'):
-                with log.open('a') as output:
-                    output.write('Cloud gate: uploading\n')
-            content = b''.join(path.read_bytes() for path in (root / 'boot.log', log, root / 'timeline.log') if path.exists())
-            try:
-                snapshot = subprocess.run(['ps', '--ppid', '2', '-p', '2', '--deselect', '-o', 'etimes,pcpu,rss,args', '--sort=-etimes'],
-                                          capture_output=True, text=True)
-                rows = safe_gate_record(snapshot.stdout.encode()).decode().splitlines()
-                lines = [line[:200] for line in rows if 'curl' not in line][:60]
-                content += ('\n' + '\n'.join(lines) + '\n').encode()
-            except (OSError, subprocess.SubprocessError):
-                pass
-            content += time.strftime('\nUTC: %Y-%m-%dT%H:%M:%SZ\n', time.gmtime()).encode()
-            put('log', content)
+            with timed(result, 'log_collection'):
+                if links.get('production'):
+                    with log.open('a') as output:
+                        output.write('Cloud gate: uploading\n')
+                content = b''.join(path.read_bytes() for path in (root / 'boot.log', log, root / 'timeline.log') if path.exists())
+                try:
+                    snapshot = subprocess.run(['ps', '--ppid', '2', '-p', '2', '--deselect', '-o', 'etimes,pcpu,rss,args', '--sort=-etimes'],
+                                              capture_output=True, text=True)
+                    rows = safe_gate_record(snapshot.stdout.encode()).decode().splitlines()
+                    lines = [line[:200] for line in rows if 'curl' not in line][:60]
+                    content += ('\n' + '\n'.join(lines) + '\n').encode()
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                content += time.strftime('\nUTC: %Y-%m-%dT%H:%M:%SZ\n', time.gmtime()).encode()
+            with timed(result, 'log_put'):
+                put('log', content)
         except Exception as error:
             result['log_error'] = str(error)
     if not boot_rejection:
         stage('result upload')
-        publish('result' if links['step'] == 'size' else 'ready-' + links['boot'])
+        # Encode and filter the result before it gets the upload start time.
+        payload = safe_gate_record(json.dumps(result).encode()).rstrip()
+        started = time.time()
+        payload = payload[:-1] + f', "result_put_started_at": {started}}}'.encode()
+        name = 'result' if links['step'] == 'size' else 'ready-' + links['boot']
+        transfer('PUT', name, ['--max-time', '30', '-X', 'PUT', '--data-binary', '@-', '-o', '/dev/null'],
+                 content=payload)
         if links['step'] == 'start' and result['verdict'] == 'ready':
             (root / 'prepared').touch()
 '''.replace('__GATE_STARTUP_SOURCE__', repr(inspect.getsource(python_startup)))
@@ -804,11 +989,14 @@ fi
     if 'request' in links:
         downloads += download('request', 'request.json')
     production = bool(links.get('production'))
+    overlap_source = (production and links['step'] == 'size' and 'request' in links
+                      and 'source_sha256' not in links and 'paired' not in links)
     # The boot script's 077 protects its files; tests expect the normal umask.
     session = '''set +x +v
 umask 022
 ''' + SHELL_CURL + '''printf '%s stage=tools ready\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-''' + downloads + f'''ln -sf "$(command -v bash)" /bin/bash
+''' + downloads
+    profile = f'''ln -sf "$(command -v bash)" /bin/bash
 ln -sf "$(command -v zsh)" /bin/zsh
 mkdir -p "$box_dir/tool-profile"
 cp -a /run/current-system/sw/bin/. "$box_dir/tool-profile/"
@@ -856,7 +1044,7 @@ exec python3 "$box_dir/guest.py"'
 '''
     deadline = (f'systemd-run --unit=cloud-gate-expiry --on-calendar=@{int(links["expires"])} /run/current-system/sw/bin/shutdown -h now'
                 if production else f'shutdown -h +{lifetime_minutes}')
-    return f'''#!/bin/sh
+    boot = f'''#!/bin/sh
 set +x +v
 GATE_USER_DATA_STARTED_AT=$(date -u +%s)
 export GATE_USER_DATA_STARTED_AT
@@ -901,8 +1089,47 @@ id -u gate-trial >/dev/null 2>&1 || useradd -m -g users gate-trial
 loginctl enable-linger gate-trial
 export PYTHONUNBUFFERED=1
 printf '%s stage=tool preparation\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-{prepare_tools}nix --extra-experimental-features 'nix-command flakes' shell "$@" --command bash -ec {shlex.quote(session)} gate-tools "$@"
+{prepare_tools}nix --extra-experimental-features 'nix-command flakes' shell "$@" --command bash -ec '''
+    suffix = ' gate-tools "$@"\n'
+    serial = boot + shlex.quote(session + profile) + suffix
+    if not overlap_source:
+        return serial
+
+    # Check all guest code before the copy can run during root setup.
+    guest_program = GUEST.encode()
+    launch = f'''import hashlib, os, sys
+with open(os.environ['box_dir'] + '/guest.py', 'rb') as guest:
+    bootstrap = guest.read({len(guest_program) + 1})
+if hashlib.sha256(bootstrap).hexdigest() == {sha256(guest_program).hexdigest()!r}:
+    exec(bootstrap[:{len(_SOURCE_COPY_SUPERVISOR.encode())}])
+    sys.exit(boot_with_source(bootstrap))
+os.execvp(sys.argv[1], sys.argv[1:])
 '''
+    # Set the owner before the copy starts. Do not change owners in the active checkout.
+    owner = 'chown -R gate-trial:users "$box_dir"'
+    private_profile = profile.replace(owner, 'chown -R gate-trial:users "$box_dir/tool-profile"')
+    parallel_session = session + f'''{owner}
+gate_profile() {{
+export -nf gate_profile
+{private_profile}}}
+export -f gate_profile
+exec python3 -I -c {shlex.quote(launch)} bash -ec 'gate_profile "$@"' gate-profile "$@"
+'''
+    parallel = boot + shlex.quote(parallel_session) + suffix
+    if len(parallel.encode()) <= 16384:
+        return parallel
+    # Repeated package references and signing fields compress to fit EC2 user data.
+    packed = b64encode(compress(parallel.encode(), mtime=0)).decode()
+    script = f'''#!/bin/sh
+set +x +v
+export PATH=$PATH:/run/current-system/sw/bin
+exec bash -o pipefail -c 'base64 -d | gzip -dc | sh' <<'GATE_BOOT'
+{packed}
+GATE_BOOT
+'''
+    if len(script.encode()) > 16384:
+        raise ValueError('The gate boot script exceeds the EC2 user data limit')
+    return script
 
 
 
