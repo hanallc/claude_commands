@@ -4721,6 +4721,8 @@ class AdmissionServer:
             row["job"] = identity.job
         if identity.gate_targets is not None:
             row["gate_targets"] = identity.gate_targets
+        if isinstance(identity.merge_test, records.MergeLineTest):
+            row["merge_test"] = identity.merge_test
         if isinstance(request, ServiceEstimatedAdmission):
             row["ci_runner"] = request.runner
             if isinstance(request.job_start, records.JobStart):

@@ -13200,6 +13200,26 @@ class ServiceTests(unittest.TestCase):
             same_run_time = records.stored_waiter({**moved, "order_since": younger.since})
             self.assertLess(gate.waiter_order(same_run_time), gate.waiter_order(rows[younger.owner.pid]))
 
+    def test_a_merge_test_takes_the_next_lane_before_unit_runs_and_stops_no_running_step(self) -> None:
+        with AdmissionFixture() as fixture:
+            running = fixture.request(owner=fixture.fixture_owner(700001, "4000"), episode="running")
+            _ = only_admitted(fixture.server.handle_request(running))
+            fixture.hold_starts()
+            joined = fixture.clock.now() - 600
+            unit = fixture.request(since=joined, owner=fixture.fixture_owner(700002, "4000"), episode="unit")
+            merge = fixture.request(since=joined + 5, owner=fixture.fixture_owner(700003, "4000"), episode="merge")
+            merge = replace(merge, identity=replace(merge.identity, merge_test=records.MergeLineTest("main")))
+            for request in (unit, merge):
+                _ = fixture.server.handle_request(request)
+            inputs = fixture.server.last_inputs
+            assert isinstance(inputs, records.QueueInputs)
+            self.assertEqual([row["pid"] for _, row in inputs.ordered], [merge.owner.pid, unit.owner.pid])
+            self.assertIn(running.episode, fixture.server.reservations)
+            rows = {row["pid"]: row for _, row in inputs.ordered}
+            self.assertEqual(rows[merge.owner.pid].get("merge_test"), records.MergeLineTest("main"))
+            priority = gate.rank_waiter(rows[unit.owner.pid], records.PriorityUnit("natemerge"))
+            self.assertLess(gate.waiter_order(rows[merge.owner.pid]), gate.waiter_order(priority))
+
     def test_two_episodes_of_one_step_reuse_its_first_place(self) -> None:
         with AdmissionFixture() as fixture:
             first = fixture.request(since=fixture.clock.now() - 200)

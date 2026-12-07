@@ -17,8 +17,8 @@ from typing import TYPE_CHECKING, Literal, TypeVar, cast
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue.execution_identity import RunIdentity as RunIdentity
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.build_queue.admission_jobs import (GATE_JOB_NOT_RECORDED, GateJobNotRecorded, NotVerifyCall,
-    StepJob, VerifyStep)
+from scripts.build_queue.admission_jobs import (GATE_JOB_NOT_RECORDED, NOT_MERGE_LINE_TEST, GateJobNotRecorded,
+    MergeTest, NotVerifyCall, StepJob, VerifyStep)
 from scripts.build_targets import target_config
 
 if TYPE_CHECKING:
@@ -201,6 +201,8 @@ class Identity:
     gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
     # The waiting runs of the unit that this new run replaces; it takes the earliest of their places (List 590).
     replaces: tuple[RunIdentity, ...] = field(default=(), kw_only=True)
+    # A merge test takes the next free lane before the waiting unit runs (List 2532).
+    merge_test: MergeTest = field(default=NOT_MERGE_LINE_TEST, kw_only=True)
 
 
 @dataclass(frozen=True, kw_only=True)

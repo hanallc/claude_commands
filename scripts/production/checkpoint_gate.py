@@ -19,6 +19,7 @@ from threading import Thread
 from typing import Literal, NamedTuple, TypedDict, cast
 
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
+from scripts.build_queue.admission_jobs import MERGE_LINE_TEST_ENV
 from scripts.copies import copies
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import (
@@ -212,6 +213,23 @@ def gate_step_command(command: list[str], folder: Path, locks: tuple[int, ...]) 
             "--repo", str(folder.absolute()),
             *(word for fd in locks for word in ("--lease-fd", str(fd))),
             *command[:start], "--", *command[start:]]
+
+
+@contextmanager
+def merge_line_tests(production: ProductionDocument) -> Generator[None]:
+    """Mark each test that the merge runs as a merge test of the production merge branch (List 2532).
+
+    The queue gives a marked step the next free lane before the waiting unit runs.
+    """
+    previous = os.environ.get(MERGE_LINE_TEST_ENV)
+    os.environ[MERGE_LINE_TEST_ENV] = production.merge_branch
+    try:
+        yield
+    finally:
+        if previous is None:
+            _ = os.environ.pop(MERGE_LINE_TEST_ENV, None)
+        else:
+            os.environ[MERGE_LINE_TEST_ENV] = previous
 
 
 class GateStepLaunch(NamedTuple):

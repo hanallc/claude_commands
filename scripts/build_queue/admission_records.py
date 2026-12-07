@@ -24,8 +24,8 @@ from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import placement
 from scripts.build_queue import remote_use as remote
 from scripts.build_queue.admission_jobs import (GATE_JOB_NOT_RECORDED, HAND_MADE, VERIFY_VERBS as VERIFY_VERBS,
-    GateJobNotRecorded, NotVerifyCall as NotVerifyCall, StepJob, VerifyCall as VerifyCall,
-    VerifyStep as VerifyStep, VerifyVerb as VerifyVerb)
+    GateJobNotRecorded, MergeLineTest as MergeLineTest, NotVerifyCall as NotVerifyCall, StepJob,
+    VerifyCall as VerifyCall, VerifyStep as VerifyStep, VerifyVerb as VerifyVerb)
 from scripts.build_queue.snapshot_codec import parse_snapshot_value, row_what, select_queue_name, snapshot_value, wait_line_name
 from scripts.build_queue.scope_activity import (EmptyBuildScope, IdleService, LiveBuildRun, NoLiveBuildRun,
     NotServiceSlice, RunningServiceJob, ScopeProcesses, ServiceJobState)
@@ -818,6 +818,8 @@ class Waiter(TypedDict):
     gate_targets: NotRequired[placement.GateTargets]
     # The caller's own text for the work, such as the mac_queue_run --what text.
     what: NotRequired[str]
+    # A merge test takes the next free lane before the waiting unit runs (List 2532).
+    merge_test: NotRequired[MergeLineTest]
 
 
 @dataclass(frozen=True)

@@ -1550,8 +1550,13 @@ def priority_rank(order: PriorityUnit | NormalOrder) -> int:
     return order.position if isinstance(order, PriorityUnit) else sys.maxsize
 
 
+# A merge test ranks before every priority entry and every unit run (List 2532).
+MERGE_TEST_RANK = -1
+
+
 def waiter_order(row: Waiter) -> tuple[int, float, float, int]:
-    return priority_rank(records.waiter_priority(row)), row.get("order_since", row["since"]), row["since"], row["pid"]
+    rank = MERGE_TEST_RANK if "merge_test" in row else priority_rank(records.waiter_priority(row))
+    return rank, row.get("order_since", row["since"]), row["since"], row["pid"]
 
 
 @dataclass(frozen=True)

@@ -594,6 +594,12 @@ An absent wait retains its run identity so it can use the run place while it exi
 Each step retains its own `since` for reconnects, waiting age, token reacquisition, and AWS eligibility.
 Each step also retains its own owner, episode, and reservation.
 Queue priority remains the first ordering field.
+A merge test ranks before every priority entry and every unit run (List 2532).
+`merge_checkpoint.py` sets `BUILDLOG_MERGE_LINE_TEST` to the production merge branch for each test that a merge runs, in any repository.
+The client sends it as `Identity.merge_test` (`MergeLineTest`), and the waiter row keeps it as `merge_test`.
+`waiter_order` gives such a row `MERGE_TEST_RANK`, so it takes the next free lane on each machine that the queue orders.
+The rank stops no running step. A test module of the gate does not inherit the mark.
+AWS cloud slots keep their own order.
 A CI step uses the same `order_since` field for its job start; see "CI cargo admission".
 
 The service retains the run's process watch between steps.

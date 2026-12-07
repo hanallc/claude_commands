@@ -124,7 +124,7 @@ from scripts.build_queue import progress_profile
 from scripts.build_queue.admission_client import (  # noqa: E402
     AdmissionHoldCheck, OuterReservation, cpu_pool_path, outer_reservation, step_identity,
 )
-from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
+from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, MERGE_LINE_TEST_ENV, GateJobNotRecorded, StepJob
 from scripts.build_queue.queue_place import (  # noqa: E402
     HeldReservation, QueuePlace, QueuePlaceRefused, no_hold_wait, queue_place, release_place, suite_scope_prefix,
 )
@@ -1561,7 +1561,7 @@ def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
 
 GATE_MODULE_OWNER = "gate module"
 _MODULE_CALLER_VARIABLES = frozenset({
-    *copies.CALLER_ROUTE_VARIABLES,
+    *copies.CALLER_ROUTE_VARIABLES, MERGE_LINE_TEST_ENV,
     CODE_MODE_ENV, BERTH_SESSION_ENV, session_folder.FOLDER_ENV,
     "BASH_ENV", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_NAME", "CLAUDE_ENV_FILE",
     "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID",

@@ -4235,7 +4235,7 @@ def main() -> int:
                 requests = batch_requests(batch, cast(str, args.production), cast(str, args.daily_limit_words))
                 production = requests[0].production
                 owners = [f"{item.unit.name} {item.phase}" for item in requests]
-                with (merge_lock(production.checkout, production.name),
+                with (merge_lock(production.checkout, production.name), checkpoint_gate.merge_line_tests(production),
                       land_runs.landing([item.commit for item in requests], owners)):
                     return run_batch(requests)
         except (Refusal, staff.StaffRefused, OSError, ValueError, checkpoint_gate.Stop) as error:
@@ -4259,7 +4259,8 @@ def main() -> int:
                     cast(str | None, args.excluded), cast(str | None, args.scratch))):
                 raise Refusal("--from-child is separate from unit checkpoint arguments")
             handoff = child_request(args)
-            with checkpoint_stop_signal(), merge_lock(handoff.production.checkout, handoff.production.name):
+            with (checkpoint_stop_signal(), merge_lock(handoff.production.checkout, handoff.production.name),
+                  checkpoint_gate.merge_line_tests(handoff.production)):
                 return run_handoff(handoff)
         except BatchStopped:
             checkpoint_gate.report("merge", "stopped", "the hand-off run was stopped")
@@ -4282,7 +4283,7 @@ def main() -> int:
         request = request_from(args)
         owners = [f"{request.unit.name} {request.phase}"]
         with (checkpoint_stop_signal(), merge_lock(request.production.checkout, request.production.name),
-              land_runs.landing([request.commit], owners)):
+              checkpoint_gate.merge_line_tests(request.production), land_runs.landing([request.commit], owners)):
             return run_single(request)
     except staff.StaffUnreadable as error:
         checkpoint_gate.report("change review", "failed", f"{error}: the staff record is read before the push")

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity, first_step, placement, queue_place
-from scripts.build_queue.admission_jobs import StepJob
+from scripts.build_queue.admission_jobs import MERGE_LINE_TEST_ENV, StepJob
 from scripts.build_targets.gate_targets import caller_gate_targets
 
 from scripts.agents import remote
@@ -709,6 +709,11 @@ class GateModuleOwnerTests(unittest.TestCase):
                 environment = gate.test_module_environment(Path(temporary), {"PATH": os.defpath, **inherited})
                 self.assertEqual({name: environment[name] for name in admission_records.OWNER_VARIABLES
                                   if environment.get(name)}, owner)
+
+    def test_a_module_does_not_inherit_the_merge_test_mark(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            environment = gate.test_module_environment(Path(temporary), {"PATH": os.defpath, MERGE_LINE_TEST_ENV: "main"})
+            self.assertNotIn(MERGE_LINE_TEST_ENV, environment)
 
     def test_a_module_gets_private_roots_over_inherited_live_roots(self) -> None:
         live = {"SHOWRUNNER_STATE_DIR": str(Path.home() / ".local/state/showrunner"),

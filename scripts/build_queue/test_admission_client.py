@@ -46,6 +46,7 @@ from scripts.build_hold.owning_session import NoOwningSession
 from scripts.mac_test import mac_test, claim_state
 from scripts.lib import process_start as process_identity
 from scripts.build_queue import admission_records as records, admission_service as service, step_estimator
+from scripts.build_queue.admission_jobs import MERGE_LINE_TEST_ENV, NOT_MERGE_LINE_TEST
 from scripts.build_queue.admission_test_support import admitted_reply, wait_reply
 from scripts.build_queue.admission_test_support import (
     AdmissionFixture, Exchange, FakeClock, GIB, InjectedCrash, ScriptedSelector, ScriptedTransport, ScriptSocket, TimedChunk, only_admitted, reply_bytes,
@@ -1582,6 +1583,18 @@ print("placement image", flush=True)
                 mock.patch.object(records, "folder_owner", return_value="verify"):
             identity = client.step_identity("nextest", "/work/queue-fixture")
         self.assertEqual(identity.name, "verify")
+
+    def test_a_merge_test_names_its_merge_branch_on_the_wire(self) -> None:
+        with AdmissionFixture() as fixture:
+            for value, expected in (("main", records.MergeLineTest("main")), ("", NOT_MERGE_LINE_TEST)):
+                with self.subTest(value=value), mock.patch.dict(os.environ, {MERGE_LINE_TEST_ENV: value}):
+                    request = fixture.request()
+                    request = replace(request, identity=replace(request.identity, merge_test=client.merge_test()))
+                    line = wire.encode_request(request)
+                    self.assertEqual("merge_test" in line, bool(value))
+                    parsed = wire.parse_request(line)
+                    assert isinstance(parsed, wire.AdmitRequest)
+                    self.assertEqual(parsed.identity.merge_test, expected)
 
     def test_step_identity_names_each_caller_kind(self) -> None:
         with AdmissionFixture() as fixture, isolated_staff_file(fixture.root / "staff.json", {}):

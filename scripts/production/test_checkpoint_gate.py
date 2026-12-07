@@ -24,7 +24,7 @@ from scripts.build_queue import (
     admission_client, admission_protocol, admission_records, admission_service, admission_wire, execution_identity,
     first_step, placement,
 )
-from scripts.build_queue.admission_jobs import StepJob
+from scripts.build_queue.admission_jobs import MERGE_LINE_TEST_ENV, StepJob
 from scripts.build_queue.admission_test_support import only_admitted
 from scripts.build_queue.queue_fixture import write_process
 from scripts.build_queue.queue_place import queue_place
@@ -88,6 +88,17 @@ def run_gate_step(case: unittest.TestCase, argv: list[str], *, starts: int = 1) 
 
 
 class CheckpointGateTests(unittest.TestCase):
+    def test_a_merge_test_step_sees_the_merge_branch_until_the_merge_ends(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict(os.environ):
+            folder = Path(temporary).resolve()
+            production = ProductionDocument(folder / "production.md", "fixture", "merge", folder,
+                                            folder / "production.log", ZoneInfo("UTC"))
+            _ = os.environ.pop(MERGE_LINE_TEST_ENV, None)
+            with checkpoint_gate.merge_line_tests(production):
+                result = checkpoint_gate.run_test_command(["printenv", MERGE_LINE_TEST_ENV], folder)
+            self.assertEqual((result.returncode, result.stdout), (0, "merge\n"))
+            self.assertNotIn(MERGE_LINE_TEST_ENV, os.environ)
+
     def test_gate_module_argument_to_another_script_uses_the_nextest_parser(self) -> None:
         command = ["python3", "other.py", "-m", "scripts.production.gate"]
         output = "    FAIL [  0.1s] (1/1) bin checks::failed\n--- lib/test_gate.py exit=1 ---\n"

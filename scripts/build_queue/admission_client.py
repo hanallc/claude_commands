@@ -58,6 +58,7 @@ except FileNotFoundError:
 
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_code, placement, snapshot_codec
+from scripts.build_queue.admission_jobs import MERGE_LINE_TEST_ENV, NOT_MERGE_LINE_TEST, MergeLineTest, MergeTest
 from scripts.build_queue import admission_wire as status_wire
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON, WITHDRAWN_REASON
 from scripts.build_queue.admission_wire import assignment_what
@@ -2165,7 +2166,13 @@ def owned_identity(step: str, worktree: str, owner: records.QueueCaller | record
 
     identity = records.waiter_identity(step, worktree, owner)
     return wire.Identity(identity["session_id"], identity["session_name"], identity["step"],
-                         identity["folder"], identity.get("unit", ""))
+                         identity["folder"], identity.get("unit", ""), merge_test=merge_test())
+
+
+def merge_test() -> MergeTest:
+    """Read the merge branch that merge_checkpoint.py sets for each test it runs (List 2532)."""
+    branch = os.environ.get(MERGE_LINE_TEST_ENV, "")
+    return MergeLineTest(branch) if branch else NOT_MERGE_LINE_TEST
 
 
 

@@ -46,3 +46,21 @@ class NotVerifyCall:
 
 
 VerifyStep = VerifyCall | NotVerifyCall
+
+# merge_checkpoint.py sets the production merge branch here for each test it runs (List 2532).
+MERGE_LINE_TEST_ENV = "BUILDLOG_MERGE_LINE_TEST"
+
+
+@dataclass(frozen=True)
+class MergeLineTest:
+    """The step tests a checkpoint merge into the merge branch of a production, in any repository."""
+    branch: str
+
+
+@dataclass(frozen=True)
+class NotMergeLineTest:
+    """The step is not a merge test."""
+
+
+NOT_MERGE_LINE_TEST = NotMergeLineTest()
+MergeTest = MergeLineTest | NotMergeLineTest
