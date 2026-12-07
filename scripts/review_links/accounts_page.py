@@ -17,7 +17,7 @@ import sys
 import time
 from typing import Literal, TypedDict, cast
 
-from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, role_activity
+from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, role_activity, session_state
 from scripts.hooks import context_usage
 from scripts.lib import atomic_file, autocompact, conf, file_lock, live_settings, models_registry, registry_rows, waiting_rows
 from scripts.production import staff
@@ -1377,18 +1377,15 @@ def _document_role_row(row: accounts.StatusRow, sessions: DocumentJobSessions) -
               for index in range(len(roles))]
     folder = Path(row.folder).expanduser()
     observed = sessions.observed
-    jobs: dict[str, list[tuple[accounts.NamedSession, accounts.SessionModel]]] = {}
-    for identity, state in observed.counts.get((folder, "workers"), {}).items():
-        member = sessions.membership.by_current_session(identity)
-        if member is None or member.kind != "worker" or not isinstance(member.role, staff.KnownWorkerRole):
-            continue
-        role = member.role.value.removeprefix("astra-")
-        if role not in DOCUMENT_ROLES:
-            continue
-        key = (folder, identity)
-        name = observed.model_session_names.get(key, member.name)
-        model = observed.models.get(key)
-        jobs.setdefault(role, []).append((accounts.NamedSession(name, state), model or accounts.SessionModelUnknown()))
+    ordinary = observed.counts.get((folder, "workers"), {}).copy()
+    separated: dict[str, dict[str, session_state.SessionState]] = {}
+    for identity, member in sessions.membership.rows_by_current_session.items():
+        if member.kind == "worker" and isinstance(member.role, staff.KnownWorkerRole):
+            role = member.role.value.removeprefix("astra-")
+            if role in DOCUMENT_ROLES and identity in ordinary:
+                separated.setdefault(role, {})[identity] = ordinary.pop(identity)
+    if separated and "workers" in roles:
+        separated["workers"] = ordinary
     for role in DOCUMENT_ROLES:
         legacy = f"astra-{role}"
         if legacy in roles and role not in roles:
@@ -1396,61 +1393,42 @@ def _document_role_row(row: accounts.StatusRow, sessions: DocumentJobSessions) -
             names[role] = names.pop(legacy, ())
             models[role] = models.pop(legacy, Counter())
             model_names[role] = model_names.pop(legacy, {})
-        if role in roles or "workers" not in roles:
+        if role in separated:
+            separated[role] = (observed.counts.get((folder, legacy), {})
+                               | observed.counts.get((folder, role), {}) | separated[role])
+    for role in (*DOCUMENT_ROLES, "workers"):
+        if role not in separated:
             continue
-        index = roles.index("workers")
-        count = counts[index]
-        if not isinstance(count, accounts.RoleSessionCounts):
-            continue
-        role_jobs = jobs.get(role, [])
-        if not role_jobs:
-            continue
-        named = tuple(member for member, _ in role_jobs)
-        states = Counter(member.state for member in named)
+        members = separated[role]
+        states = Counter(members.values())
         busy, paused, exited = (states[state] for state in ("busy", "paused", "exited"))
-        idle = len(named) - busy - paused - exited
-        if busy > count.busy or idle > count.idle or paused > count.paused or exited > count.exited:
-            continue
-        roles.append(role)
-        counts.append(accounts.RoleSessionCounts(busy, idle, paused, exited))
-        counts[index] = accounts.RoleSessionCounts(count.busy - busy, count.idle - idle,
-                                                   count.paused - paused, count.exited - exited)
-        names[role] = named
-        ordinary = list(names.get("workers", ()))
-        for member in named:
-            if member in ordinary:
-                ordinary.remove(member)
-        names["workers"] = tuple(ordinary)
-        _split_document_models(role, role_jobs, models, model_names)
-    if tuple(roles) == row.roles:
+        count = accounts.RoleSessionCounts(busy, len(members) - busy - paused - exited, paused, exited)
+        if role in roles:
+            counts[roles.index(role)] = count
+        else:
+            roles.append(role)
+            counts.append(count)
+        named: list[accounts.NamedSession] = []
+        models[role] = Counter()
+        model_names[role] = {}
+        for identity, state in members.items():
+            key = (folder, identity)
+            model: accounts.SessionModel = observed.models.get(key) or accounts.SessionModelUnknown()
+            if isinstance(model, accounts.ObservedSessionModel):
+                models[role][model] += 1
+            name = observed.model_session_names.get(key)
+            if not name and role in DOCUMENT_ROLES:
+                member = sessions.membership.by_current_session(identity)
+                if member is not None:
+                    name = member.name
+            if name:
+                named.append(accounts.NamedSession(name, state))
+                model_names[role].setdefault(model, accounts.ModelSessionNames()).names.append(name)
+        names[role] = tuple(named)
+    if not separated and tuple(roles) == row.roles:
         return row
     return replace(row, roles=tuple(roles), role_counts=tuple(counts), named_sessions_by_role=names,
                    models_by_role=models, model_names_by_role=model_names)
-
-
-def _split_document_models(role: str, jobs: Sequence[tuple[accounts.NamedSession, accounts.SessionModel]],
-                           models: dict[str, Counter[accounts.ObservedSessionModel]],
-                           model_names: dict[str, dict[accounts.SessionModel, accounts.ModelSessionNames]]) -> None:
-    worker_models = models.get("workers", Counter()).copy()
-    job_models: Counter[accounts.ObservedSessionModel] = Counter()
-    worker_names = model_names.get("workers", {}).copy()
-    job_model_names: dict[accounts.SessionModel, accounts.ModelSessionNames] = {}
-    for member, model in jobs:
-        job_model_names.setdefault(model, accounts.ModelSessionNames()).names.append(member.name)
-        if isinstance(model, accounts.ObservedSessionModel):
-            job_models[model] += 1
-            worker_models[model] -= 1
-    for model, named in job_model_names.items():
-        ordinary = list(worker_names.get(model, accounts.ModelSessionNames()).names)
-        for name in named.names:
-            if name in ordinary:
-                ordinary.remove(name)
-        if ordinary:
-            worker_names[model] = accounts.ModelSessionNames(ordinary)
-        else:
-            _ = worker_names.pop(model, None)
-    models.update({"workers": +worker_models, role: job_models})
-    model_names.update({"workers": worker_names, role: job_model_names})
 
 
 def _board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | None,
@@ -2183,6 +2161,7 @@ def page(*, document_jobs: DocumentJobSessions | DocumentJobDisplay = DocumentJo
         raise ValueError(f"Cannot read max context from the model registry. {error}") from error
     with snapshot.share():
         reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
+    private_move = isinstance(document_jobs, DocumentJobSessions) or isinstance(profile_revision, int)
     if isinstance(document_jobs, DocumentJobSessions):
         reading = replace(reading, rows=tuple(_document_role_row(row, document_jobs) for row in reading.rows))
     try:
@@ -2193,11 +2172,14 @@ def page(*, document_jobs: DocumentJobSessions | DocumentJobDisplay = DocumentJo
         alerts = {}
     history = moves.read_move_progress()
     retryable = _retryable_members(history, reading)
+    profiles = _role_profiles(snapshot.text, profile_revision) if private_move else ""
+    move_dialog = MOVE_DIALOG.format(override_fields=MOVE_OVERRIDE_FIELDS if private_move else "",
+                                     preview=MOVE_PREVIEW if private_move else "")
     body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable)
             + logins_board(reading)
             + github_unlock_board(reading, notice_days=accounts.github_unlock_notice_days())
             + _board(reading, alerts, accounts.read_role_arrivals(history, reading.checked_at), context)
-            + _role_profiles(snapshot.text, profile_revision) + models_board(reading) + tokens_board(reading))
+            + profiles + models_board(reading) + tokens_board(reading))
     settings = conf.read("review_links")
     refresh_seconds = settings.number("page_refresh_seconds")
     move_refresh_seconds = settings.number(MOVE_REFRESH_KEY)
@@ -2212,7 +2194,7 @@ def page(*, document_jobs: DocumentJobSessions | DocumentJobDisplay = DocumentJo
             + f' data-request-timeout-seconds="{request_timeout}" data-stop-timeout-seconds="{stop_timeout}"'
             + f' data-retry-failure="{retry_failure}" data-retry-refusals="{retry_refusals}">'
             + page_frame.title("Accounts", "accounts", SCRIPT_VERSION)
-            + f'<div data-accounts>{body}</div></main>' + POPUP + MOVE_DIALOG + QUOTA_PANEL
+            + f'<div data-accounts>{body}</div></main>' + POPUP + move_dialog + QUOTA_PANEL
             + moves_dialog(history, reading.zone, retryable=retryable) + active_faults(reading)
             + '<div class="model-tooltip" hidden aria-hidden="true"></div>'
             + f"<script>{SCRIPT}</script></body></html>").encode()
@@ -2539,6 +2521,21 @@ maxlength="7" spellcheck="false" autocomplete="off" required>
 <button type="button" data-color-save>Save</button>
 <button type="button" data-color-cancel>Cancel</button></div></dialog>'''
 
+MOVE_OVERRIDE_FIELDS = """<button type="button" data-move-add-override hidden>Add override</button>
+<fieldset class="move-group move-form-fields" data-move-fields hidden disabled><legend>Role profile</legend>
+<label>Override for<span class="move-member-picker"><select data-move-member></select>
+<span data-move-member-text aria-hidden="true"></span></span></label>
+<label data-move-profile-label>Choose profile<select data-move-profile></select></label>
+<div data-move-remove-row hidden><label data-move-remove-label><input type="checkbox" data-move-remove>Remove override</label>
+<span data-move-inherited hidden>Use inherited profile</span></div>
+</fieldset>"""
+
+MOVE_PREVIEW = """<section data-move-preview hidden aria-label="Move preview">
+<p class="move-preview-status"><span data-move-preview-count role="status"></span>
+<span data-move-scroll-cue hidden aria-hidden="true">Scroll for more members</span></p>
+<ul class="move-preview-rows" data-move-preview-rows tabindex="0" aria-label="Members in the move"></ul>
+</section>"""
+
 MOVE_DIALOG = """<dialog class="move-dialog" aria-labelledby="move-title" data-move-dialog>
 <form novalidate>
 <div id="move-title" class="move-title"></div>
@@ -2547,14 +2544,7 @@ MOVE_DIALOG = """<dialog class="move-dialog" aria-labelledby="move-title" data-m
 <fieldset class="move-group" data-move-accounts><legend class="sr-only">Move to</legend>
 <div class="move-head" aria-hidden="true"><span>Move to</span><span class="move-all">all models</span><span class="move-fable">Fable</span></div>
 <div data-move-choices></div></fieldset>
-<button type="button" data-move-add-override hidden>Add override</button>
-<fieldset class="move-group move-form-fields" data-move-fields hidden disabled><legend>Role profile</legend>
-<label>Override for<span class="move-member-picker"><select data-move-member></select>
-<span data-move-member-text aria-hidden="true"></span></span></label>
-<label data-move-profile-label>Choose profile<select data-move-profile></select></label>
-<div data-move-remove-row hidden><label data-move-remove-label><input type="checkbox" data-move-remove>Remove override</label>
-<span data-move-inherited hidden>Use inherited profile</span></div>
-</fieldset>
+{override_fields}
 <fieldset class="move-group" data-move-when><legend>When</legend>
 <label class="move-choice"><input type="radio" name="when" value="now">now</label>
 <label class="move-choice"><input type="radio" name="when" value="reset" data-move-reset>
@@ -2570,11 +2560,7 @@ MOVE_DIALOG = """<dialog class="move-dialog" aria-labelledby="move-title" data-m
 </div></div>
 </fieldset>
 <p class="move-hint" data-move-instructions><span data-move-hint></span></p>
-<section data-move-preview hidden aria-label="Move preview">
-<p class="move-preview-status"><span data-move-preview-count role="status"></span>
-<span data-move-scroll-cue hidden aria-hidden="true">Scroll for more members</span></p>
-<ul class="move-preview-rows" data-move-preview-rows tabindex="0" aria-label="Members in the move"></ul>
-</section>
+{preview}
 <p class="move-error" role="alert" hidden data-move-error></p>
 <div class="move-actions">
 <button type="button" data-move-cancel>Cancel</button>
@@ -2796,15 +2782,14 @@ const moveError=moveForm.querySelector('[data-move-error]'), moveReset=moveForm.
 const moveHint=moveForm.querySelector('[data-move-hint]');
 const moveSubmit=moveForm.querySelector('[data-move-submit]'), moveCancel=moveForm.querySelector('[data-move-cancel]');
 const movePercent=moveForm.elements.namedItem('percent');
-// Private Accounts pages provide the move adapter. Phase 5 supplies the HTTP adapter.
-const moveAdapter=window.accountsMoveAdapter;
 const moveAddOverride=moveForm.querySelector('[data-move-add-override]');
 const moveFields=moveForm.querySelector('[data-move-fields]');
-const moveMember=moveFields.querySelector('[data-move-member]');
-const moveProfile=moveFields.querySelector('[data-move-profile]');
-const moveRemove=moveFields.querySelector('[data-move-remove]');
+const moveAdapter=moveFields ? window.accountsMoveAdapter : undefined;
+const moveMember=moveFields?.querySelector('[data-move-member]');
+const moveProfile=moveFields?.querySelector('[data-move-profile]');
+const moveRemove=moveFields?.querySelector('[data-move-remove]');
 const movePreview=moveForm.querySelector('[data-move-preview]');
-const movePreviewRows=movePreview.querySelector('[data-move-preview-rows]');
+const movePreviewRows=movePreview?.querySelector('[data-move-preview-rows]');
 function updateMoveScrollCue(){
  movePreview.querySelector('[data-move-scroll-cue]').hidden=movePreviewRows.scrollHeight<=movePreviewRows.clientHeight;
 }
@@ -3318,7 +3303,9 @@ function effectiveMoveMember(member){
  return {...member,profile:proved.desired_profile,source:proved.source,override:!proved.target.remove_override};
 }
 function configureMoveFields(button,group){
- const members=moveAdapter?.members.filter(member=>member.group===group && !member.profile_key) ?? [];
+ moveSubmit.textContent='Save';
+ if(!moveAdapter) return;
+ const members=moveAdapter.members.filter(member=>member.group===group && !member.profile_key);
  const {moveProfileEntry:entry,moveProfileKey:key,moveSelectedMember:member}=button.dataset;
  const enabled=Boolean(entry || members.length);
  moveDialog.toggleAttribute('data-shared-move',enabled);
@@ -3330,9 +3317,9 @@ function configureMoveFields(button,group){
  moveMember.closest('label').hidden=Boolean(key);
  moveMember.value=member ?? '';
  moveProfile.replaceChildren(moveOption('Keep current profile',''),
-  ...(moveAdapter?.profiles ?? []).map(profile=>moveOption(profile,profile)));
+  ...(moveAdapter.profiles ?? []).map(profile=>moveOption(profile,profile)));
  moveRemove.checked=entry==='remove';
- movePreview.hidden=true;moveSubmit.textContent='Save';
+ movePreview.hidden=true;
  moveDraft=null;movePreviewRequest++;moveAccountChosen=false;
 }
 function updateMoveAccounts(){
@@ -3557,7 +3544,7 @@ async function readMoveReceipts(){
 }
 function positionMoveDialog(){
  if(!moveDialog.open) return;
- if(!movePreview.hidden){
+ if(movePreview?.hidden===false){
   moveDialog.style.left='';moveDialog.style.top='';
   return;
  }
@@ -3750,11 +3737,11 @@ moveChoices.addEventListener('change',()=>{
  updateMoveWhen();
  if(moveDialog.hasAttribute('data-shared-move')) void previewMove();
 });
-moveAddOverride.addEventListener('click',()=>{
+moveAddOverride?.addEventListener('click',()=>{
  moveAddOverride.hidden=true;moveFields.hidden=false;moveFields.disabled=false;
  refreshMoveSelection();moveMember.focus({preventScroll:true});
 });
-moveFields.addEventListener('change',refreshMoveSelection);
+moveFields?.addEventListener('change',refreshMoveSelection);
 for(const kind of ['input','change','click']){
  moveWhen.addEventListener(kind,event=>{
   if(event.target.closest('[data-move-percent-body]')) moveWhenChoice('percent').checked=true;
@@ -3788,10 +3775,11 @@ async function submitSharedMove(){
  moveError.hidden=true;moveSaving=true;moveForm.setAttribute('aria-busy','true');
  const controls=[...moveForm.querySelectorAll('fieldset:not(:disabled),button:not(:disabled)')];
  for(const control of controls) control.disabled=true;
- let accepted=false;
+ let accepted=false, reason='';
  try{
   const result=await moveAdapter.apply_move({preview_id,request_id});
-  const receipts=result.members.filter(member=>member.operation_id).map(member=>{
+  const members=result.members ?? [];
+  const receipts=members.filter(member=>member.operation_id).map(member=>{
    const previous=moveReceipts.get(member.operation_id);
    const receipt=previous ? moveReceiptUpdate(previous,member)
     : {...member,request_id,scope,target,profile_key:moveButton.dataset.moveProfileKey};
@@ -3800,16 +3788,16 @@ async function submitSharedMove(){
   });
   renderMoveReceipts();
   renderMemberProfiles();
-  const failed=result.members.find(member=>member.state==='failed');
+  const failed=members.find(member=>member.state==='failed');
   if(failed || !receipts.length){
-   throw new Error(failed?.reason || result.reason || 'The move could not be submitted.');
+   reason=failed?.reason || result.reason || '';
+   return;
   }
   draft.accepted=true;
   if(!receipts.some(outstandingReceipt)) moveRequests.delete(key);
   accepted=true;
  }catch(error){
-  moveError.textContent=error.message || 'The move could not be submitted. Try again.';
-  moveError.hidden=false;
+  reason=error?.reason ?? '';
  }finally{
   for(const control of controls) control.disabled=false;
   moveSaving=false;moveForm.removeAttribute('aria-busy');
@@ -3817,7 +3805,10 @@ async function submitSharedMove(){
    closeMoveDialog();
    void readMoveReceipts();void updates.refresh(true);
   }
-  else{positionMoveDialog();moveSubmit.focus({preventScroll:true});}
+  else{
+   moveError.textContent=reason;moveError.hidden=!reason;
+   positionMoveDialog();moveSubmit.focus({preventScroll:true});
+  }
  }
 }
 async function submitMoveDialog(){
@@ -3923,7 +3914,7 @@ if(moveReceipts.size){renderMoveReceipts();void readMoveReceipts();}
 for(const name of ['resize','scroll']) addEventListener(name,()=>closeQuota(false),{passive:true});
 for(const name of ['resize','scroll']) addEventListener(name,positionMoveDialog,{passive:true});
 })();"""
-VERSION_PARTS = (POPUP, MOVE_DIALOG, QUOTA_PANEL, STYLE, SCRIPT)
+VERSION_PARTS = (POPUP, MOVE_DIALOG, MOVE_OVERRIDE_FIELDS, MOVE_PREVIEW, QUOTA_PANEL, STYLE, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
 
 

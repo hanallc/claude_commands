@@ -5013,6 +5013,16 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     settings = {"units": [configured_percent, "all-models", *saved]}
                     self.assertIn(html.escape(json.dumps(settings), quote=True), page)
 
+    def test_default_accounts_render_omits_private_move_markup(self) -> None:
+        with (patch.object(accounts, "read_status", return_value=sort_reading()),
+              staff.supplied_snapshot(staff.StaffSnapshot(()))):
+            markup = re.sub(r"<script\b[^>]*>.*?</script>", "", accounts_page.page().decode(), flags=re.S)
+        self.assertIn('<dialog class="move-dialog"', markup)
+        self.assertIsNone(re.search(r'<[^>]+\bclass="[^"]*\brole-profiles\b', markup))
+        for attribute in ("data-move-results", "data-move-add-override", "data-move-fields"):
+            with self.subTest(attribute=attribute):
+                self.assertIsNone(re.search(rf'<[a-z][^>]*\s{attribute}\b', markup))
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_dialog_edits_each_role_and_contains_the_keyboard_focus(self) -> None:
         rows = (replace(status_row("claude1"), selected_roles=("units",)),
@@ -5085,6 +5095,7 @@ const designer={
 };
 const previews=[], applies=[], receiptReads=[], receipts=new Map();
 let previewRows=[], resultRows=[];
+let applyReason='', applyError=null;
 const row=(member,profile,account,source,revision)=>({
  member_id:member.id,name:member.name,actual_profile:member.profile,desired_profile:profile,
  actual_account:member.account,desired_account:account,eligible:true,reason:'',source,revision
@@ -5101,7 +5112,8 @@ window.accountsMoveAdapter={
  },
  async apply_move(request){
   applies.push(request);
-  return {members:resultRows};
+  if(applyError) throw applyError;
+  return resultRows ? {members:resultRows,reason:applyReason} : {reason:applyReason};
  },
  async read_move(operation_id){
   receiptReads.push(operation_id);
@@ -5255,6 +5267,8 @@ window.accountsMoveAdapter={
   check(dialog.open && receipt(unitMembers[0],'pending') &&
    receipt(unitMembers[3],'failed')?.textContent.includes(failedResult.reason),
    'a failed member keeps the form open and shows both results');
+  const alert=field('[data-move-error]');
+  check(!alert.hidden && alert.textContent===failedResult.reason,'the alert shows the member failure reason');
   const counts=()=>document.querySelector('[data-move-counts]').innerText;
   const resultRowsFor=state=>[...document.querySelectorAll('[data-move-result-rows] > li')]
    .filter(row=>row.querySelector('strong + span').innerText.trim()==='· '+state && visible(row));
@@ -5468,6 +5482,21 @@ window.accountsMoveAdapter={
   history?.querySelector('summary').click();
   check(visible(earlierMove) && earlierMove.textContent.includes(pending.operation_id),
    'F015: the earlier result keeps its original operation ID');
+
+  openUnits();when('now').click();await flush();
+  resultRows=null;
+  for(const [responseReason,rejection,expected] of [
+   ['The target has no capacity.',null,'The target has no capacity.'],
+   ['',null,''],
+   ['',new Error('The connection closed.'),''],
+   ['',{reason:'The preview expired.'},'The preview expired.']
+  ]){
+   applyReason=responseReason;applyError=rejection;
+   submit.click();await flush();
+   check(dialog.open && !submit.disabled && alert.textContent===expected && alert.hidden===!expected,
+    'the submit alert shows only the supplied reason for '+(responseReason || rejection?.message || rejection?.reason || 'an empty reply'));
+  }
+  cancel();
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
@@ -5566,6 +5595,27 @@ window.accountsMoveAdapter={
             live_table, = cast(list[str], table.findall(live))
             self.assertNotIn(">designer<", live_table)
             self.assertNotIn(">reviewer<", live_table)
+
+        incomplete_counts = (
+            ("missing worker count", replace(fixture, role_counts=(accounts.NoRoleCount(),))),
+            ("stale worker count", replace(fixture, role_counts=(accounts.RoleSessionCounts(1, 0, 0, 0),))),
+            ("existing designer row", replace(fixture, roles=("workers", "designer"),
+                role_counts=(*fixture.role_counts, accounts.RoleSessionCounts(0, 0, 0, 0)))),
+        )
+        for label, row in incomplete_counts:
+            with self.subTest(worker_reading=label):
+                partial = render(replace(without_peer, rows=(row, without_peer.rows[1])), membership, capacity=True)
+                for heading in ("Roles", "Models"):
+                    table = re.compile(rf'<table\b[^>]* aria-label="{heading}">.*?</table>', re.S)
+                    self.assertEqual(table.findall(partial), table.findall(unavailable))
+
+        no_worker_role = replace(fixture, roles=(), role_counts=(), selected_roles=())
+        partial = render(replace(without_peer, rows=(no_worker_role, without_peer.rows[1])), membership, capacity=True)
+        for role, member in (("designer", designer), ("reviewer", reviewer)):
+            with self.subTest(missing_worker_role=role):
+                cell = (f'id="model-count-{astra.model}-{astra.effort}-{role}" tabindex="0"'
+                        f' aria-label="1: {member.name}" data-model-sessions="{member.name}"')
+                self.assertTrue(cell in partial, f"The Models table omits {member.name} from {role}.")
 
         models = re.search(r'<table aria-label="Models">.*?</table>', available, re.S)
         assert models is not None
