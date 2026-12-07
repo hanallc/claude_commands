@@ -471,6 +471,46 @@ class AccountChargeReadTests(unittest.TestCase):
         self.assertEqual((str(raised.exception), raised.exception.query_usd), ('Cost Explorer requires USD', Decimal('0.01')))
 
 
+class AccountRefreshServiceTests(AwsSettingsFixture):
+    def tick_times(self, *, enabled: bool, enable_after: int | None = None) -> list[float]:
+        self.configure_targets(f'enabled.claude-aws={"on" if enabled else "off"}\nenabled.hana-gpu=off')
+        elapsed = 0.0
+        ticks: list[float] = []
+
+        def pause(seconds: float) -> None:
+            nonlocal elapsed
+            before = elapsed
+            elapsed += seconds
+            if enable_after is not None and before < enable_after <= elapsed:
+                self.configure_targets('enabled.claude-aws=off\nenabled.hana-gpu=on')
+
+        def run(arguments: list[str], *, timeout: float, check: bool, text: bool) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(arguments[2], 'tick')
+            self.assertEqual(timeout, 45)
+            self.assertFalse(check)
+            self.assertTrue(text)
+            ticks.append(elapsed)
+            return subprocess.CompletedProcess(arguments, 0, '', '')
+
+        status = aws_target.serve(self.settings, self.state, run=run, pause=pause,
+                                  keep_running=lambda: len(ticks) < 2, code_version=lambda: 'fixture')
+        self.assertEqual(status, 0)
+        return ticks
+
+    def test_service_starts_the_first_tick_at_once(self) -> None:
+        self.assertEqual(self.tick_times(enabled=True)[0], 0)
+
+    def test_service_ends_the_pause_when_aws_turns_on(self) -> None:
+        for second in (1, 4):
+            with self.subTest(second=second):
+                self.assertEqual(self.tick_times(enabled=False, enable_after=second), [0, second])
+
+    def test_service_waits_the_full_interval_when_the_switch_stays_the_same(self) -> None:
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                self.assertEqual(self.tick_times(enabled=enabled), [0, 60])
+
+
 class TurnOnPriceReadTests(CostFixture):
     """L959: the hourly read skips while AWS is off, so the tick reads Spot quotas once when none is current."""
     now: int = 1768478400

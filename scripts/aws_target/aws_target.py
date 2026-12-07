@@ -796,12 +796,19 @@ def serve(settings_path: Path, directory: Path, *,
             print('aws_target: the installed code changed; exiting so systemd restarts the service', file=sys.stderr)
             return 1
         settings = conf.read(settings_path)
+        was_on = isinstance(aws_switch("claude-aws", "hana-gpu"), AwsOn)
         try:
             _ = run([sys.executable, str(Path(__file__).resolve()), 'tick', '--settings', str(settings_path),
-                '--directory', str(directory)], timeout=settings.number('refresh_timeout_s'), check=False, text=True)
+                '--directory', str(directory)], timeout=settings.whole('account_refresh_timeout_seconds'),
+                check=False, text=True)
         except (OSError, subprocess.SubprocessError) as error:
             print(f'aws_target: bounded tick failed: {type(error).__name__}', file=sys.stderr)
-        pause(settings.number('refresh_interval_s'))
+        for _second in range(settings.whole('account_refresh_interval_seconds')):
+            pause(1)
+            is_on = isinstance(aws_switch("claude-aws", "hana-gpu"), AwsOn)
+            if is_on and not was_on:
+                break
+            was_on = is_on
     return 0
 
 
