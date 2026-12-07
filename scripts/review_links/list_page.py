@@ -3539,18 +3539,22 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     return saved
 
 
-def _shown_read_cutoff(keeper: staff.StaffId, identity: str,
-                       update: the_list.UnreadUpdate | the_list.NoUnreadUpdate) -> the_list.Timestamp:
+def _shown_item(keeper: staff.StaffId, identity: str,
+                update: the_list.UnreadUpdate | the_list.NoUnreadUpdate) -> the_list.ListItem | None:
+    """Load the item when the page showed its current unread update."""
     try:
-        return the_list.shown_read_cutoff(the_list.load(keeper, identity), update)
+        item = the_list.load(keeper, identity)
     except (OSError, ValueError, the_list.ListError):
-        return the_list.NoTimestamp.UNSET
+        return None
+    return item if isinstance(update, the_list.UnreadUpdate) and the_list.unread_update(item) == update else None
 
 
 def _mark_read_after_action(keeper: staff.StaffId, identity: str,
-                            cutoff: the_list.Timestamp) -> the_list.ListItem | None:
+                            shown: the_list.ListItem | None) -> the_list.ListItem | None:
+    if shown is None:
+        return None
     try:
-        return the_list.mark_read_after_action(keeper, identity, cutoff)
+        return the_list.mark_read_after_action(keeper, identity, shown)
     except (OSError, ValueError, the_list.ListError):
         return None
 
@@ -3913,8 +3917,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
             raise question_record.AnswerRefused("use the form on this page")
         submitted = SchedulePageAction(the_list.ScheduleScope.UNSPECIFIED, 0, "", KeepRepeat.UNCHANGED)
     # Each page action except Mark read marks what nate saw as read. Mark read reads with its own checks.
-    read_cutoff = (_shown_read_cutoff(keeper, identity, prefix.seen_update) if action != "read"
-                   else the_list.NoTimestamp.UNSET)
+    shown = _shown_item(keeper, identity, prefix.seen_update) if action != "read" else None
     delivery: ListActionSubmission
     if action == "delete-picture":
         delete_picture_from_sources(root, words, (f"{keeper}/{identity}", *fields.get(PICTURE_DELETE_SOURCE, ())))
@@ -3984,7 +3987,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
                                       _notice_delivery(keeper, read_edit.item, request, status or change_page.DeliveryStatus(root)), words)
     else:
         delivery = _submit_action(root, keeper, identity, request, prefix, action, words, until, status, submitted)
-    changed_item = _mark_read_after_action(keeper, identity, read_cutoff) or changed_item
+    changed_item = _mark_read_after_action(keeper, identity, shown) or changed_item
     if not include_detail or action == "delete-picture":
         return delivery, None
     try:

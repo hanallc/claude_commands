@@ -9286,27 +9286,26 @@ def feedback_recipient(item: ListItem) -> staff.StaffId:
     return item.producer
 
 
-def shown_read_cutoff(item: ListItem, update: UnreadUpdate | NoUnreadUpdate) -> Timestamp:
-    """Give the time of the last change that nate saw, or UNSET when the page showed another update."""
-    if not isinstance(update, UnreadUpdate) or unread_update(item) != update:
-        return NoTimestamp.UNSET
-    return max((change.time for change in item.log), default=NoTimestamp.UNSET)
+def mark_read_after_action(keeper: staff.StaffId, identity: str, shown: ListItem) -> ListItem | None:
+    """Mark the answers and changes that the page showed as read after an action of nate.
 
-
-def mark_read_after_action(keeper: staff.StaffId, identity: str, cutoff: Timestamp) -> ListItem | None:
-    """Mark the answers and changes that nate saw as read after a page action.
-
-    The question state does not move. A newer answer or change keeps the item unread.
+    `shown` is the item as the page showed it. The question state does not move.
+    An answer or change that the page did not show keeps the item unread.
     """
     current = load(keeper, identity)
-    if not isinstance(cutoff, datetime) or not (isinstance(current.unread_at, datetime) or unread_reply_times(current)
-                                                or ItemMark.NEW_ANSWER in current.marks):
+    if not (isinstance(current.unread_at, datetime) or unread_reply_times(current)
+            or ItemMark.NEW_ANSWER in current.marks):
         return None
+    seen = max((change.time for change in shown.log), default=NoTimestamp.UNSET)
+    cutoff: Timestamp = NoTimestamp.UNSET
 
     def edit(item: ListItem, _moment: datetime) -> ListItem:
-        newer = (any(time > cutoff for time in unread_reply_times(item).values())
-                 or any(change.time > cutoff and not is_page_source(change.source) for change in _unread_changes(item)))
-        return item if newer else _with_marks(_clear_unread(item), item.marks - {ItemMark.NEW_ANSWER})
+        nonlocal cutoff
+        if set(unread_reply_times(item)) - set(unread_reply_times(shown)) or any(
+                change not in shown.log and not is_page_source(change.source) for change in _unread_changes(item)):
+            return item
+        cutoff = seen
+        return _with_marks(_clear_unread(item), item.marks - {ItemMark.NEW_ANSWER})
 
     return _change(keeper, identity, edit, MarkedRead(), PAGE_SOURCE, unread=False, reply_cutoff=lambda: cutoff).item
 

@@ -8591,9 +8591,9 @@ window.fetch=(url,options)=>{
                 [notice] = the_list.feedback_requests(saved).values()
                 self.assertEqual(notice.state, "sent")
                 self.assertEqual((saved.eta, saved.marks), (the_list.EtaStatus.NO_ETA_YET, set()))
-                self.assertEqual(saved.unread_since, paused.unread_since)
-                self.assertFalse(any(isinstance(entry.what, the_list.MarkedRead)
-                                     for entry in saved.log[len(paused.log):]))
+                self.assertNotIsInstance(saved.unread_since, datetime)
+                self.assertEqual(sum(isinstance(entry.what, the_list.MarkedRead) for entry in saved.log)
+                                 - sum(isinstance(entry.what, the_list.MarkedRead) for entry in paused.log), int(unread))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_unpause_sends_the_box_words_to_the_producer(self) -> None:

@@ -15155,6 +15155,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                             source="nate", changes={})
         newer = the_list.add(morty.id, "New priority", owner=the_list.UnassignedOwner.NATE,
                              source="nate", changes={})
+        item = the_list.mark_read(morty.id, item.id, source="nate")
         named = staff.set_producer_top_item(morty.id, staff.TopItem(item.number))
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             fields = self.studio_clear_form(morty.id, item) | {"words": "Leave these words in the form."}
@@ -17232,7 +17233,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertTrue(saved.log[-1].source.startswith(the_list.PAGE_SOURCE + " tag removal "))
             remove.assert_called_once_with(morty.id, item.id, tag, source=saved.log[-1].source)
             self.assertEqual(saved.tags, ())
-            self.assertEqual([entry.what for entry in saved.log[-2:]],
+            self.assertEqual([entry.what for entry in saved.log if isinstance(entry.what, the_list.TagsChanged)][-2:],
                              [the_list.TagsChanged((tag,)), the_list.TagsChanged(())])
             code, response = self.post(studio_page.PAGE_PATH, removal)
             unchanged = cast(dict[str, object], json.loads(response))
