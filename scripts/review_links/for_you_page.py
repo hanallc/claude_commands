@@ -52,7 +52,10 @@ def _item_targets(rows: tuple[for_you.ForYouRow, ...],
 
 def question_link(row: for_you.ForYouRow) -> str:
     if not row.question_href and row.key.startswith("question/"):
-        return '<p role="status">The Studio question is not ready.</p>'
+        status = "Studio has not added this question yet."
+        if reason := row.studio_filing_error:
+            status = "Studio could not add this question. " + reason
+        return f'<p role="status">{html.escape(status)} The next refusal scan tries again.</p>'
     address = urlsplit(row.question_href)
     if not (address.netloc or address.scheme) and address.path in ("/console/list.html", page_frame.STUDIO_PAGE_PATH):
         item = parse_qs(address.fragment).get("item", [""])[0]
@@ -217,6 +220,7 @@ main{max-width:none}
 padding:20px 22px;border-radius:12px;border:1px solid var(--line);background:var(--card)}
 .for-you-card h2{font-size:18px;margin:0 0 6px}
 .for-you-card p{margin:0;color:var(--ink-2)}
+.for-you-card p[role="status"]{overflow-wrap:anywhere}
 .for-you-question{display:grid;gap:8px;min-width:0}
 .for-you-question h3{font-size:inherit;margin:4px 0 0}
 .for-you-question ul{margin:0;padding-inline-start:24px;color:var(--ink-2)}

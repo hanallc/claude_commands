@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import unittest
 from dataclasses import replace
+from errno import EACCES, EAGAIN
 from pathlib import Path
 from unittest.mock import patch
 from typing import cast
@@ -17,7 +18,7 @@ from scripts.agents.remote import local_machine
 from scripts.for_you.action import ActionListItem, ActionStore, WordDecision
 from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import producer_map, staff, update_registration
+from scripts.production import producer_map, staff, the_list, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import change_page, for_you, for_you_page, item_links, page_frame, review_submissions
 from scripts.review_links.list_page_test_support import ListPageFixture, NOW, OWNER
@@ -279,8 +280,7 @@ window.setInterval=(fn,delay)=>delay===1000 ? (tick=fn,0) : realInterval(fn,dela
 
 
 class ForYouStudioTests(ListPageFixture):
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")
-    def test_escape_returns_from_the_studio_item_to_for_you(self) -> None:
+    def refusal_draft(self) -> tuple[staff.StaffRow, update_registration.RefusalQuestion]:
         production = self.root / "production.md"
         _ = subprocess.run(["git", "init", "-q", "--initial-branch=main", str(self.root)], check=True)
         _ = production.write_text("# Build validation\n\n## Production Context\n- **Merge branch:** main\n")
@@ -290,10 +290,59 @@ class ForYouStudioTests(ListPageFixture):
                               unit_type=staff.UnitDetails("direct"))
         members = staff.StaffSnapshot(tuple(owner if row.id == owner.id else row for row in staff.snapshot().rows) + (unit,))
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [row.to_json() for row in members.rows]}))
-        draft = update_registration.RefusalQuestion(
+        return unit, update_registration.RefusalQuestion(
             f"{unit.id}/{unit.current_session}/refusal", "it cannot move the file", "mv old new",
             "The permission check refused the command.", "The archive needs the file.",
             (("Move it", "The archive gets the file."), ("Keep it", "The file stays here.")))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio fault test.")
+    def test_studio_filing_fault_shows_the_latest_reason_until_retry(self) -> None:
+        unit, draft = self.refusal_draft()
+        path = self.root / "private-list.md"
+        locked = BlockingIOError(EAGAIN, "Another writer holds the lock", str(path))
+        permission = PermissionError(EACCES, "Permission denied", str(path))
+        unreadable = the_list.IncompleteListScan(str(permission))
+        unreadable.__cause__ = permission
+        for error, reason in ((locked, "The List file is locked by another writer."),
+                              (unreadable, "The List file could not be read.")):
+            with (patch.object(the_list, "scan_list_records", side_effect=error),
+                  self.assertRaises(OSError) as raised):
+                _ = update_registration.file_refusal_question(unit, NOW, draft)
+            self.assertIs(raised.exception, error)
+            saved, = update_registration.question_records_for_owner(OWNER.id, strict=True)
+            self.assertEqual(saved.item.get("studio_filing_error"), reason)
+        with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
+                                      "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              patch.object(review_submissions, "move_reply_proofs"),
+              self.studio_review_server() as origin):
+            browser = self.firefox()
+            url = origin + for_you_page.PAGE_PATH
+            probe = r"""
+const card=document.querySelector('[data-action^="question/"]');
+return {
+ fault:card.querySelector('[role="status"]')?.textContent ?? '',
+ links:[...card.querySelectorAll('a')].map(link=>[link.textContent,new URL(link.href).pathname]),
+};
+"""
+            with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
+                browser.wait_for_load(url)
+                self.assertEqual(browser.script(probe, []), {
+                    "fault": ("Studio could not add this question. The List file could not be read. "
+                              "The next refusal scan tries again."),
+                    "links": [],
+                })
+                question = update_registration.file_refusal_question(unit, NOW, draft)
+                self.assertNotIn("studio_filing_error", question.item)
+                _ = browser.command("WebDriver:Navigate", {"url": url})
+                browser.wait_for_load(url)
+                self.assertEqual(browser.script(probe, []), {
+                    "fault": "", "links": [["Open question", page_frame.STUDIO_PAGE_PATH]],
+                })
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")
+    def test_escape_returns_from_the_studio_item_to_for_you(self) -> None:
+        unit, draft = self.refusal_draft()
         question = update_registration.file_refusal_question(unit, NOW, draft)
         snapshot = for_you.read(self.root / "config/statusline.conf", include_running_revision=False)
         row, = [row for row in snapshot.open_rows if row.is_question_card]
