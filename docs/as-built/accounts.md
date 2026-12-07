@@ -297,6 +297,7 @@ Run it after both machines update and restart the processes that read the accoun
 Until the command publishes the new path, the old document and lock remain active.
 The command creates an empty document when the old file is absent.
 After publication, the command removes the old lock.
+`.gitignore` lists `/config/accounts.json` and `/config/accounts.lock`, so an old copy never enters the repository.
 The authority locks the selection and history together.
 A failed transaction restores the prior selection and history length.
 A failed peer write never creates an independent local choice.
