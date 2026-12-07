@@ -316,12 +316,15 @@ def parse_outstanding_entries(entries: object, path: Path) -> list[Outstanding]:
                             "due", "marked", "follows", "asked_by", "followup", "followups", "review_id", "review_log", "waiting_why",
                             "review_submission", "reply_log_positions", "answered_at", "request_key", "list_withdrawal",
                             "closed_by", "permission_refusals", "permission_refusals_settled", "permission_refusal_reopened_by",
+                            "permission_refusal_withdrawn",
                             "studio_filing_error"}, where)
         refusals = fields.get("permission_refusals", [])
         if not isinstance(refusals, list) or any(not isinstance(key, str) for key in cast(list[object], refusals)):
             raise InputError(f"{where}.permission_refusals: expected a list of refusal IDs")
         if "permission_refusal_reopened_by" in fields and fields["permission_refusal_reopened_by"] not in refusals:
             raise InputError(f"{where}.permission_refusal_reopened_by: expected a covered refusal ID")
+        if "permission_refusal_withdrawn" in fields and (not refusals or fields["permission_refusal_withdrawn"] is not True):
+            raise InputError(f"{where}.permission_refusal_withdrawn: expected true on a refusal question")
         if "studio_filing_error" in fields and (not refusals or not isinstance(fields["studio_filing_error"], str)):
             raise InputError(f"{where}.studio_filing_error: expected an error for a refusal question")
         settled = fields.get("permission_refusals_settled", [])
@@ -461,6 +464,7 @@ class OutstandingItem(TypedDict):
     permission_refusals: NotRequired[list[str]]
     permission_refusals_settled: NotRequired[list[str]]
     permission_refusal_reopened_by: NotRequired[str]
+    permission_refusal_withdrawn: NotRequired[Literal[True]]
     studio_filing_error: NotRequired[str]
     waiting_why: NotRequired[str]
     review_id: NotRequired[str]
@@ -1540,8 +1544,8 @@ class RefusalQuestion:
     omitted: int = 0
 
 
-class OpenRefusalQuestion(ValueError):
-    """The refusal already has an open question."""
+class RefusalQuestionAlreadyFiled(ValueError):
+    """The saved question prevents a new filing."""
 
 
 def file_refusal_question(asker: staff.StaffRow, now: datetime, draft: RefusalQuestion, *,
@@ -1556,7 +1560,8 @@ def file_refusal_question(asker: staff.StaffRow, now: datetime, draft: RefusalQu
         if record is not None:
             if refuse_open:
                 identity = _numbered_question_id(record) or record.path.stem
-                raise OpenRefusalQuestion(f"Question {identity} is open for this refusal. Withdraw it, then file again.")
+                raise RefusalQuestionAlreadyFiled(
+                    f"Question {identity} is open for this refusal. Withdraw it, then file again.")
         else:
             owner = refusal_review_owner(current, members)
             path = record_store.default_question_folder(owner.id) / filename
@@ -1622,6 +1627,7 @@ def _saved_refusal_question(asker: staff.StaffId, identity: str) -> tuple[Questi
     stem = _refusal_file_stem(asker, identity)
     names = re.compile(rf"{re.escape(stem)}([a-f0-9]{{32}})?\.md")
     next_number = 0
+    closed = ""
     for owner, paths in _refusal_paths_by_owner(asker):
         for path in paths:
             match = names.fullmatch(path.name)
@@ -1633,16 +1639,37 @@ def _saved_refusal_question(asker: staff.StaffId, identity: str) -> tuple[Questi
                     raise OSError("The saved question for this refusal could not be read.") from None
                 continue
             covers = _covers_refusal(record, asker, identity)
-            if covers and record.status == "open":
-                return record, path.name
+            if covers:
+                if record.status == "open":
+                    return record, path.name
+                closed = closed or _closed_refusal_filing_error(record, identity)
             if match is None:
                 continue
             if not covers:
                 raise OSError("The saved question has a different refusal ID.")
             next_number = max(next_number, int(match[1] or "0", 16) + 1)
-    # Use the existing 64-digit name format for cards filed after a close.
+    if closed:
+        raise RefusalQuestionAlreadyFiled(closed)
+    # Use the 64-digit name format for cards filed after a withdrawal.
     suffix = f"{next_number:032x}" if next_number else ""
     return None, f"{stem}{suffix}.md"
+
+
+def _closed_refusal_filing_error(record: QuestionRecord, identity: str) -> str:
+    item = record.item
+    number = _numbered_question_id(record) or record.path.stem
+    events = review_events.decode(item.get("review_log", ""))
+    episode = item.get("permission_refusal_reopened_by", "")
+    answered = any(event.who == "nate" and event.feedback_request_id == episode
+                   and event.words.startswith(("answer: ", "feedback sent: ")) for event in events)
+    if not answered and ("list_withdrawal" in item or "permission_refusal_withdrawn" in item):
+        return ""
+    if answered or "answered_at" in item:
+        return f"Question {number} for this refusal has an answer. Act on it, then run resumed {identity}."
+    # A legacy withdrawal named its closer. Bulk closure omitted the closer.
+    if "closed_by" in item and not (events and events[-1].words == "work resumed"):
+        return ""
+    return f"Question {number} for this refusal is closed. Run resumed {identity}."
 
 
 def refusal_studio_item(record: QuestionRecord, *, sources: list[Path] | None = None, require_receipt: bool = True
@@ -3007,10 +3034,15 @@ def withdraw(production: QuestionScope, words: str | ByQuestionKey, *, identitie
 
 def _withdraw_selected_item(selected: OpenItemRecord, zone: ZoneInfo,
                             record_asker: Callable[[OutstandingItem], None], *, closed_by: str) -> None:
+    def withdraw_item(item: OutstandingItem, _now: datetime) -> None:
+        record_asker(item)
+        if "permission_refusals" in item:
+            item["permission_refusal_withdrawn"] = True
+
     def history(path: Path, item: OutstandingItem, now: datetime) -> None:
         record_question_history(path, [item], now, withdrawn=True)
 
-    _ = _write_selected_item(selected, zone, "withdraw", lambda item, now: record_asker(item),
+    _ = _write_selected_item(selected, zone, "withdraw", withdraw_item,
                              close=True, history=history, closed_by=closed_by, protect_followup=True)
 
 

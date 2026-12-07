@@ -18,13 +18,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import BinaryIO, cast, final, override
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from scripts.lib import file_lock, transcripts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import rca
 from scripts.production import investigation, record_store, refused_actions, staff, stall_watch, the_list, update_registration
+from scripts.production.production_doc import Production
 from scripts.production.staff_test_support import fixture_runtime_id
-from scripts.review_links import answer_sources, for_you_page, review_events, review_items
+from scripts.review_links import answer_sources, change_browser, for_you_page, review_events, review_items
 
 NOW = datetime(2026, 12, 5, 14, tzinfo=timezone.utc).timestamp()
 MINUTE = 60
@@ -378,6 +380,62 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(migrated[identity], {"at": NOW - MINUTE, "tool": "", "text": text, "omitted": 2500,
                                               "reason": "Refused.", "notified": [UNIT.id, OWNER.id]})
         self.assertEqual(migrated[short]["omitted"], 0)
+
+    def test_file_refuses_an_answered_card(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.file("move")
+        question, = self.questions()
+        key = review_items.question_record_key(question)
+        doc = self.root / "production.md"
+        production = Production(doc, OWNER.name, "main", self.root, self.root / "production.log", ZoneInfo("UTC"), OWNER)
+        waiting = change_browser.WaitingQuestion(key, OWNER.name, question, doc, OWNER.id, UNIT.id)
+        change_browser.save_question_record(production, waiting, "answer", "Keep both files.",
+                                            change_browser.SelectedQuestionSave(), before_write=lambda: None)
+        answered, = self.questions()
+        self.assertEqual(answered.status, "closed")
+        self.assertNotIn("answered_at", answered.item)
+        answered_text = answered.path.read_bytes()
+        saved_item = update_registration.refusal_studio_item(answered)
+        self.assertIsNotNone(saved_item)
+
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as error):
+            self.assertEqual(refused_actions.main(self.file_words("move")), 1)
+
+        self.assertIn("review_id", answered.item)
+        assert "review_id" in answered.item
+        number = answered.item["review_id"]
+        identity = self.identity("move")
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(error.getvalue(),
+                         f"Question {number} for this refusal has an answer. Act on it, then run resumed {identity}.\n")
+        self.assertEqual(answered.path.read_bytes(), answered_text)
+        self.assertEqual(self.questions(), [answered])
+        self.assertEqual(update_registration.refusal_studio_item(answered), saved_item)
+        self.run_command("resumed", identity)
+        self.assertEqual(self.pending(), "")
+
+    def test_file_accepts_a_command_line_withdrawal_without_a_closer(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.file("move")
+        question, = self.questions()
+        doc = self.root / "production.md"
+        _ = doc.write_text("# Release\n", encoding="utf-8")
+        production = Production(doc, OWNER.name, "main", self.root, self.root / "production.log", ZoneInfo("UTC"), OWNER)
+        selector = update_registration.ByQuestionKey(update_registration.open_item_key(question))
+        with (staff.supplied_snapshot(self.members), patch.object(the_list, "_notify_question_asker"),
+              redirect_stdout(io.StringIO())):
+            _ = update_registration.act_on_question(production, selector, "withdraw", update_registration.QuestionStaff.read(),
+                                                     only_open=True, closer_name="")
+        withdrawn, = self.questions()
+        self.assertEqual(withdrawn.status, "closed")
+        self.assertNotIn("closed_by", withdrawn.item)
+
+        self.file("move")
+
+        replacement, = [record for record in self.questions() if record.status == "open"]
+        self.assertNotEqual(replacement.path, withdrawn.path)
+        self.assertCountEqual(self.questions(), [withdrawn, replacement])
 
     def test_reread_refreshes_pending_and_file_requires_withdrawal_of_the_open_card(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)

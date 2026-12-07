@@ -659,7 +659,7 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     raise _unknown_refusal(discovery)
         return 0
-    except update_registration.OpenRefusalQuestion as error:
+    except update_registration.RefusalQuestionAlreadyFiled as error:
         print(error, file=sys.stderr)
         return 1
     except (OSError, ValueError, staff.StaffRefused, update_registration.RegistrationFailure, subprocess.SubprocessError) as error:
