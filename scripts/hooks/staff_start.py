@@ -12,10 +12,10 @@ from scripts.production import staff
 
 
 def record_hook_start(session: str, family: Literal["claude", "codex"]) -> None:
-    """Read a native hook's process only when its staff row has an exit."""
+    """Read the native process for a producer or a staff row with an exit."""
     try:
         row = staff.local_snapshot().by_current_session(session)
-        if row is None or not isinstance(row.exited, staff.Exited):
+        if row is None or (row.kind != "producer" and not isinstance(row.exited, staff.Exited)):
             return
 
         from scripts.agents import pane_record
@@ -28,7 +28,8 @@ def record_hook_start(session: str, family: Literal["claude", "codex"]) -> None:
             if is_agent(pane_record.process_arguments(pid)):
                 if family != "claude" or staff.runtime_id(pid) == session:
                     generation = staff.SessionProcessGeneration(pid, started)
-                    staff.record_start(staff.ProvedSessionStart(row.id, staff.native_id(session), generation))
+                    staff.record_start(staff.ProvedSessionStart(
+                        row.id, staff.native_id(session), generation, family if row.kind == "producer" else "unproved"))
                 return
             pid = pane_record.process_parent(pid)
     except (staff.StaffAbsent, staff.StaffSlotBusy, ProcessLookupError):

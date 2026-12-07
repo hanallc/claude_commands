@@ -17,7 +17,9 @@ from pathlib import Path
 from typing import cast, override
 from unittest import mock
 from zoneinfo import ZoneInfo
+from uuid import uuid4
 
+from scripts.agents import remote
 from scripts.production import staff
 from scripts.production.production_doc import read_production
 from scripts.production.update_registration import scheduled_prompt
@@ -98,13 +100,13 @@ class NotifierTests(unittest.TestCase):
         self.live_socket.bind(str(self.socket_path))
         self.record("sid-1")
 
-    def scheduled_owner(self) -> tuple[staff.StaffRow, Path]:
+    def scheduled_owner(self, name: str = "demo") -> tuple[staff.StaffRow, Path]:
         _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
         doc = self.root / "production.md"
-        _ = doc.write_text(f"# Production — demo\n\n## Production Context\n\n"
+        _ = doc.write_text(f"# Production — {name}\n\n## Production Context\n\n"
                            + "- **Merge branch:** main\n"
                            + "- **Updates:** every 2 minutes\n")
-        owner = recorded_showrunner("demo", doc)
+        owner = recorded_showrunner(name, doc)
         self.record(owner.current_session)
         return owner, doc
 
@@ -172,6 +174,109 @@ class NotifierTests(unittest.TestCase):
         retained = staff.by_id(owner.id)
         assert retained is not None
         self.assertEqual(retained.current_session, current)
+
+    def test_scheduled_timer_without_a_socket_reuses_its_delivery_id_after_a_move(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        name = f"{prefix}-showrunner"
+        row, _document = self.scheduled_owner(name)
+        config_dir = Path(os.environ["CONF_DIR"])
+        for config in ("machines", "send"):
+            _ = write_config_fixture(config_dir / f"{config}.conf")
+        _ = write_config_fixture(config_dir / "staff.conf", "# range: 1..\ndelivery_receipt_days=7\n")
+        _ = write_config_fixture(config_dir / "send_repeat_guard.conf", "# whole: 3..\nrepeat_count=10\n")
+        sender = self.root / "scheduled-send.py"
+        _ = sender.write_text("""import json, os, sys
+from pathlib import Path
+from unittest.mock import patch
+from scripts.message import codex_daemon, roster, send
+from scripts.production import staff
+
+args = sys.argv[1:]
+if "--to" not in args:
+    raise SystemExit(0)
+Path(os.environ["FAKE_SEND_ARGS"]).write_text("\\n".join(args))
+host = os.environ["NOTICE_MACHINE"]
+identity = args[args.index("--to") + 1].removeprefix("staff:")
+owner = staff.resolve_owner(staff.snapshot(), staff.StaffId(identity))
+assert isinstance(owner, staff.StaffOwner)
+root = Path(os.environ["XDG_STATE_HOME"])
+thread = owner.native_session
+entry = roster.RosterEntry(
+    machine=host, kind="codex", role="showrunner", name=owner.row.name, status="idle",
+    reach=roster.Messageable(f"codex:{thread}"), cwd=str(root), showrunner=roster.RunsProduction(owner.row.name),
+    director=roster.NoDirector(), assignment=roster.NotAWorker(), thread=roster.CodexThread(thread),
+    daemon=codex_daemon.CodexDaemon(root, root / "codex.sock"),
+)
+
+def queue(daemon, thread, text, **options):
+    assert daemon.socket == root / "codex.sock"
+    options["before_request"]()
+    with (root / "deliveries.jsonl").open("a") as output:
+        output.write(json.dumps([thread, text]) + "\\n")
+    if os.environ.get("NOTICE_QUEUE_UNCONFIRMED"):
+        return codex_daemon.QueueUnconfirmed("fixture lost the queue reply")
+    return codex_daemon.Queued()
+
+with (patch.object(send, "machine", return_value=host),
+      patch.object(roster, "roster", return_value=roster.Roster([entry], [])),
+      patch.object(codex_daemon, "queue", side_effect=queue)):
+    result = send.send(send.parse(args))
+print(result.outcome.upper() + ": " + result.detail)
+raise SystemExit(int(os.environ["FAKE_SEND_RC"]) or send.EXIT[result.outcome])
+""")
+        py = SCRIPT.parents[1] / "lib/py"
+        _ = self.fake_send.write_text("#!/bin/sh\nexec "
+                                     + shlex.join([str(py), str(sender)]) + ' "$@"\n')
+        state = self.root / "private-state"
+        state.mkdir()
+        _ = cast(object, self.enterContext(mock.patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(state), "NOTICE_MACHINE": "natedev"})))
+        _ = self.successful("new", name, "--to", f"session:{row.id}", "--every", "2", "--prompt", "scheduled")
+        (self.sessions_dir / "live.json").unlink()
+        started = datetime.fromtimestamp(NOW, ZoneInfo("UTC"))
+        row = staff.publish_owner(row, row.current_session, "codex", "natedev", started_at=started)
+        owner = staff.resolve_owner(staff.snapshot(), row.id)
+        assert isinstance(owner, staff.StaffOwner)
+        _ = self.successful("tick", now=MINUTE + 120, send_rc=3)
+        first = self.send_args.read_text().splitlines()
+        self.assertEqual(first[first.index("--to") + 1], f"staff:{row.id}")
+        self.assertIn(f"--production {name}", "\n".join(first))
+        receipt = first[first.index("--delivery-id") + 1]
+        self.assertTrue(staff.delivery_recorded(row.id, receipt))
+        with mock.patch.object(remote, "local_machine", return_value="natedev"):
+            fenced = staff.fence_owner(owner)
+        successor = staff.publish_owner(fenced, staff.native_id(fixture_runtime_id(f"{prefix}-successor")),
+                                        "codex", "mac", started_at=started)
+        with mock.patch.dict(os.environ, {"NOTICE_MACHINE": "mac"}):
+            _ = self.successful("tick", now=MINUTE + 240)
+            retry = self.send_args.read_text().splitlines()
+            self.assertEqual(retry, first)
+            _ = self.successful("tick", now=MINUTE + 360)
+        following = self.send_args.read_text().splitlines()
+        self.assertEqual(following[following.index("--to") + 1], f"staff:{row.id}")
+        self.assertNotEqual(following[following.index("--delivery-id") + 1], receipt)
+        deliveries = [cast(tuple[str, str], json.loads(line))
+                      for line in (state / "deliveries.jsonl").read_text().splitlines()]
+        self.assertEqual([thread for thread, _text in deliveries], [row.current_session, successor.current_session])
+
+        with mock.patch.dict(os.environ, {"NOTICE_MACHINE": "mac"}):
+            with mock.patch.dict(os.environ, {"NOTICE_QUEUE_UNCONFIRMED": "1"}):
+                _ = self.successful("tick", now=MINUTE + 480)
+            uncertain = self.send_args.read_text().splitlines()
+            uncertain_id = uncertain[uncertain.index("--delivery-id") + 1]
+            _ = self.successful("tick", now=MINUTE + 600)
+        following = self.send_args.read_text().splitlines()
+        following_id = following[following.index("--delivery-id") + 1]
+        self.assertNotEqual(following_id, uncertain_id)
+        self.assertFalse(staff.delivery_recorded(row.id, uncertain_id))
+        fire_log = (self.state_dir / name / "fire.log").read_text()
+        self.assertTrue(staff.delivery_recorded(row.id, following_id), fire_log)
+        self.assertEqual(fire_log.count(f"delivery {uncertain_id!r} is uncertain"), 1)
+        delivered = [cast(tuple[str, str], json.loads(line))
+                     for line in (state / "deliveries.jsonl").read_text().splitlines()]
+        self.assertEqual([thread for thread, _text in delivered],
+                         [row.current_session, successor.current_session, successor.current_session,
+                          successor.current_session])
 
     def test_tick_drains_repeat_notices_only_from_the_configured_local_state(self) -> None:
         pending = self.root / "repeat-outbox"

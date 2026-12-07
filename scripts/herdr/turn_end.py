@@ -7,9 +7,11 @@ try:
 except FileNotFoundError:
     pass
 
+import fcntl
 import hashlib
 import io
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -256,7 +258,10 @@ def _latest_turn_notice(run: Path, parent: staff.StaffRow, identity: staff.Staff
 
 
 def _native_sender(row: staff.StaffRow) -> str:
-    prefix = "session:" if isinstance(staff.backend(row), staff.ClaudeBackend) else "codex:"
+    family = row.ownership
+    claude = (family.family == "claude" if isinstance(family, staff.RecordedOwnership)
+              else isinstance(staff.backend(row), staff.ClaudeBackend))
+    prefix = "session:" if claude else "codex:"
     return prefix + str(row.current_session)
 
 
@@ -1525,6 +1530,91 @@ def _stale_done_detail(reply: str, expected: str) -> str:
     return f"no DONE for pass {expected}; the reply ends with DONE {marker} from another pass"
 
 
+@dataclass(frozen=True)
+class DocumentJobNotice:
+    caller: str
+    caller_kind: Literal["producer", "showrunner", "unit"]
+    sender: str
+    sender_address: str
+    reply: str
+
+    @classmethod
+    def read(cls, path: Path) -> DocumentJobNotice:
+        data = worker_lifecycle.read_json_object(path)
+        kind = data.get("caller_kind")
+        caller, sender, address, reply = (data.get(field) for field in ("caller", "sender", "sender_address", "reply"))
+        if (kind not in ("producer", "showrunner", "unit") or not isinstance(caller, str)
+                or not isinstance(sender, str) or not isinstance(address, str) or not isinstance(reply, str)):
+            raise ValueError("invalid document job notice")
+        return cls(caller, kind, sender, address, reply)
+
+
+def _document_notice_directory() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "message/document-jobs"
+
+
+def _deliver_document_notice(path: Path) -> TurnOutcome:
+    try:
+        notice = DocumentJobNotice.read(path)
+    except FileNotFoundError:
+        return TurnOutcome.DONE
+    try:
+        key = f"document-job:{path.stem}"
+        recipient = send.staff_queue_key(staff.StaffId(notice.caller))
+        options = send.parse([
+            "--to", notice.caller, "--recipient-kind", notice.caller_kind, "--from", notice.sender,
+            "--key", key, "--recipient-key", recipient, "--once-per-key", "--text", notice.reply,
+        ])
+        result = send.send(options._replace(
+            sender_origin=send.ForwardedSender(send.read_sender_stamp(notice.sender_address)),
+            shown_sender=send.ShownSender(notice.sender)))
+        if result.outcome in ("sent", "queued", "kept") or (
+                result.outcome == "skipped" and send.is_once_accepted_skip(result.detail)):
+            path.unlink(missing_ok=True)
+            return TurnOutcome.DONE
+        print(f"turn_end: document job {path.stem}: {result.detail}", file=sys.stderr)
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        print(f"turn_end: document job {path.stem}: {error}", file=sys.stderr)
+    return TurnOutcome.RETRY_EVIDENCE
+
+
+def retry_document_notices() -> int:
+    failures = False
+    for path in sorted(_document_notice_directory().glob("*.json")):
+        try:
+            failures |= _deliver_document_notice(path) == TurnOutcome.RETRY_EVIDENCE
+        except (OSError, ValueError, staff.StaffRefused) as error:
+            print(f"turn_end: document job {path.stem}: {error}", file=sys.stderr)
+            failures = True
+    return int(failures)
+
+
+def _document_job_completion(event: WorkerEvent, job: staff.ActiveDocumentJob,
+                             record: staff.StaffSnapshot) -> TurnDecision | TurnOutcome:
+    actor = job.owner
+    job_id = job.binding.job_id
+    if _done_marker(event.reply) != job_id:
+        return _ignored(event, "the reply has no DONE for the document job", actor.row.name)
+    if staff.worktree_host(actor.host) != staff.worktree_host(remote.local_machine()):
+        return _ignored(event, "the document job belongs to another host", actor.row.name)
+    caller = record.parent_of(actor.row)
+    if caller is None or caller.kind not in ("producer", "showrunner", "unit"):
+        return _ignored(event, "the document job has no verified caller", actor.row.name)
+    path = _document_notice_directory() / f"{job_id}.json"
+    notice = DocumentJobNotice(caller.id, caller.kind, actor.row.name, actor.native_address, event.reply)
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (path.parent / ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not path.is_file():
+                staff.require_current_owner(actor)
+                atomic_file.write_text_atomic(path, json.dumps(asdict(notice)), new_file_mode=0o600)
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        _log_hook_event(event, str(error), actor.row.name)
+        return TurnOutcome.RETRY_EVIDENCE
+    return TurnDecision(TurnOutcome.DONE, lambda: _deliver_document_notice(path))
+
+
 def _handle_locked(event: WorkerEvent,
                    owner: staff.StaffId | WorkerByThread = WorkerByThread.LOOKUP, *, result_pass: str = "",
                    retry_run: Path | worker_panes.HolderRun = worker_panes.HolderRun.CURRENT,
@@ -1542,6 +1632,13 @@ def _handle_locked(event: WorkerEvent,
         return _ignored(event, "no staff row for the current thread")
     if row.kind != "worker":
         return _ignored(event, "the staff row is not a worker", row.name)
+    if (event.kind == EventKind.TURN_END and isinstance(owner, WorkerByThread)
+            and isinstance(row.job_binding, staff.DocumentJobBinding)):
+        job = staff.resolve_document_job(record, event.thread_id)
+        if isinstance(job, staff.ActiveDocumentJob):
+            return _document_job_completion(event, job, record)
+        if isinstance(job, staff.OwnerUnproved):
+            return _ignored(event, job.reason, row.name)
     parent = record.parent_of(row)
     if parent is None:
         return _ignored(event, "the worker has no parent", row.name)
@@ -1973,6 +2070,8 @@ def retry_pending_done(run: Path, worker_name: str = "") -> None:
 def main(arguments: list[str] | None = None) -> int:
     args = sys.argv[1:] if arguments is None else arguments
     try:
+        if args == ["retry-document-notices"]:
+            return retry_document_notices()
         if len(args) == 2 and args[0] == "stage-ready":
             record = staff.snapshot()
             parent = worker_admission.parent(record, staff_id=staff.runtime_id())

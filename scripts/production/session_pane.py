@@ -13,12 +13,14 @@ from scripts.herdr import herdr  # noqa: E402
 from scripts.herdr.herdr import AgentBlocked, Herdr  # noqa: E402
 from scripts.herdr.herdr_types import HerdrFailure as HerdrFailure  # noqa: E402
 from scripts.message.sessions import SessionRecord, live_session, read_registry  # noqa: E402
+from scripts.agents import remote  # noqa: E402
+from scripts.production import session_staff, staff, unit_lookup  # noqa: E402
 from scripts.production.unit_lookup import (  # noqa: E402
     LabeledSession, LiveSession, Place, ProvedAbsentUnit, ProvedLiveUnit, UnknownUnit, checked_unit,
 )
 from scripts.lib.script_envelope import script_prompt  # noqa: E402
 
-USAGE = ("usage: session_pane.py <read|type|keys|where> <unit <production_name> <unit>|session <id>> "
+USAGE = ("usage: session_pane.py <read|type|keys|where> <unit <production_name> <unit>|session <id>|staff <id>> "
          "[--lines N --joined --ansi | <text> | <key>...]")
 
 
@@ -83,6 +85,24 @@ def record_place(record: SessionRecord) -> Place:
     return place
 
 
+def owner_place(owner: staff.StaffOwner) -> Place:
+    """Resolve the pane for this owner generation on its recorded host."""
+    if staff.worktree_host(owner.host) != staff.worktree_host(remote.local_machine()):
+        raise HerdrFailure(f"owner reach must be checked on {owner.host}")
+    if owner.family == "claude":
+        place = session_place(owner.native_session)
+    else:
+        observed = unit_lookup.observed_session_labels(probe_address=False)
+        panes = [pane.place for pane in observed.labels
+                 if pane.identity == LiveSession(owner.native_session)
+                 and isinstance(pane.process, session_staff.ProvedCodexPaneProcess)]
+        if len(panes) != 1:
+            raise HerdrFailure(f"{owner.native_address}: no unique proved pane owner")
+        place = panes[0]
+    staff.require_current_owner(owner)
+    return place
+
+
 def main(arguments: list[str]) -> int:
     target = ""
     try:
@@ -92,9 +112,9 @@ def main(arguments: list[str]) -> int:
         if kind == "unit" and len(arguments) >= 4:
             production_name, name = arguments[2:4]
             target, rest = f"unit {production_name} {name}", arguments[4:]
-        elif kind == "session":
+        elif kind in ("session", "staff"):
             name = arguments[2]
-            target, rest = f"session {name}", arguments[3:]
+            target, rest = f"{kind} {name}", arguments[3:]
             production_name = ""
         else:
             raise ValueError(USAGE)
@@ -125,6 +145,17 @@ def main(arguments: list[str]) -> int:
                     raise HerdrFailure(reason)
                 case ProvedLiveUnit():
                     raise HerdrFailure("no proved pane owner")
+        elif kind == "staff":
+            owner = staff.resolve_owner(staff.authority_snapshot(), staff.StaffId(name))
+            match owner:
+                case staff.StaffOwner():
+                    place, session_id = owner_place(owner), owner.native_session
+                case staff.LegacyOwner(row=row):
+                    place, session_id = session_place(row.current_session), row.current_session
+                case staff.OwnerStopped():
+                    raise NoSuchTarget(target)
+                case staff.OwnerFenced(reason=reason) | staff.OwnerUnproved(reason=reason):
+                    raise HerdrFailure(reason)
         else:
             place = session_place(name)
             session_id = name
@@ -145,7 +176,7 @@ def main(arguments: list[str]) -> int:
     except AgentBlocked:
         print(f"{target}: blocked at a prompt; nothing typed", file=sys.stderr)
         return 4
-    except (OSError, HerdrFailure) as error:
+    except (OSError, HerdrFailure, staff.StaffRefused) as error:
         print(f"{target}: {error}", file=sys.stderr)
         return 3
     return 0

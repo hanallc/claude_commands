@@ -75,6 +75,7 @@ write_state() {
     print -r -- "LAST_RESTART=${state[LAST_RESTART]}"
     print -r -- "LAST_TARGET=${state[LAST_TARGET]}"
     if [[ ${state[PAUSED]:-0} == 1 ]]; then print -r -- "PAUSED=1"; fi
+    if [[ -n ${state[NOTICE_ID]:-} ]]; then print -r -- "NOTICE_ID=${state[NOTICE_ID]}"; fi
   } > "$tmp" || return 1
   mv -f -- "$tmp" "$dir/state" || { rm -f -- "$tmp"; return 1; }
 }
@@ -223,6 +224,7 @@ cmd_state() {
 # claim the same scheduled slot twice.
 instance_tick() {
   local name=$1 forced=$2 show_next=$3 dir lock_fd fired result rc socket prompt sender
+  local target marker scheduled_route='' notice_id='' previous_notice='' owner
   local check_pid watchdog_pid timeout_marker
   local -a check_words run_words send_args
   typeset -A conf state
@@ -235,6 +237,7 @@ instance_tick() {
     zsystem flock -u "$lock_fd"
     return 0
   fi
+  previous_notice=${state[NOTICE_ID]:-}
   schedule
   (( show_next )) && next_line
   zsystem flock -u "$lock_fd"
@@ -299,17 +302,36 @@ instance_tick() {
     fi
   fi
 
-  socket=$(NOTIFIER_SESSIONS_DIR="$SESSIONS_DIR" "$PY" "$SESSIONS" member-socket "${conf[TARGET]}" 2>/dev/null)
-  rc=$?
-  if [[ -z $socket ]]; then
-    # Exit 1 is no such live session. Any other failure is the lookup itself failing.
-    if (( rc == 0 || rc == 1 )); then log_skip 'session not running'; else log_skip "session lookup exit $rc"; fi
-    return 0
+  if [[ ${conf[PROMPT]:-} == scheduled ]]; then
+    scheduled_route=$("$PY" "$SEND" scheduled-target "${conf[TARGET]}" 2>&1)
+    if (( $? != 0 )); then
+      log_skip "scheduled staff lookup failed: ${(j: :)${(f)scheduled_route}}"
+      return 0
+    fi
+  fi
+  if [[ -n $scheduled_route ]]; then
+    target=${scheduled_route%% *}
+    marker=$scheduled_route
+  else
+    socket=$(NOTIFIER_SESSIONS_DIR="$SESSIONS_DIR" "$PY" "$SESSIONS" member-socket "${conf[TARGET]}" 2>/dev/null)
+    rc=$?
+    if [[ -z $socket ]]; then
+      # Exit 1 means there is no live session.
+      if (( rc == 0 || rc == 1 )); then log_skip 'session not running'; else log_skip "session lookup exit $rc"; fi
+      return 0
+    fi
+    target="uds:$socket"
+    marker=$socket
   fi
 
-  if (( ! forced )) && [[ ${conf[HOLD]:-0} == 1 ]] && (( ${state[LAST_SENT]:-0} > ${state[LAST_RESTART]:-0} )); then
-    if [[ $socket != ${state[LAST_TARGET]:-} ]]; then
-      print -r -- "$fired | hold released: socket changed" >> "$dir/fire.log"
+  if (( ! forced )) && [[ -z $scheduled_route || -z $previous_notice ]] &&
+      [[ ${conf[HOLD]:-0} == 1 ]] && (( ${state[LAST_SENT]:-0} > ${state[LAST_RESTART]:-0} )); then
+    if [[ $marker != ${state[LAST_TARGET]:-} ]]; then
+      if [[ -n $scheduled_route ]]; then
+        print -r -- "$fired | hold released: owner changed" >> "$dir/fire.log"
+      else
+        print -r -- "$fired | hold released: socket changed" >> "$dir/fire.log"
+      fi
     elif (( NOW - ${state[LAST_SENT]:-0} >= 2 * conf[EVERY] * 60 )); then
       print -r -- "$fired | hold released: two intervals" >> "$dir/fire.log"
     else
@@ -319,7 +341,9 @@ instance_tick() {
   fi
 
   if [[ ${conf[PROMPT]:-} == scheduled ]]; then
-    prompt=$("$PY" "${SCRIPT:h:h}/production/update_registration.py" delivery --owner "${conf[TARGET]#session:}" 2>&1)
+    owner=${conf[TARGET]#session:}
+    [[ -n $scheduled_route ]] && owner=${target#staff:}
+    prompt=$("$PY" "${SCRIPT:h:h}/production/update_registration.py" delivery --owner "$owner" 2>&1)
     rc=$?
     if (( rc != 0 )); then
       print -u2 -r -- "notifier.sh: scheduled prompt failed for $name: ${(j: :)${(f)prompt}}"
@@ -338,11 +362,19 @@ instance_tick() {
   zsystem flock -f lock_fd "$dir/lock" || { log_error "lock failed: $name"; return 1; }
   read_state
   state[LAST_SENT]=$NOW
-  state[LAST_TARGET]=$socket
-  write_state
+  state[LAST_TARGET]=$marker
+  if [[ -n $scheduled_route ]]; then
+    notice_id=${state[NOTICE_ID]:-"notifier-$name-$EPOCHREALTIME-$$-$RANDOM"}
+    state[NOTICE_ID]=$notice_id
+  fi
+  if ! write_state && [[ -n $notice_id ]]; then
+    zsystem flock -u "$lock_fd"
+    return 1
+  fi
   zsystem flock -u "$lock_fd"
 
-  send_args=(--to "uds:$socket" --from "$sender" --key "notifier-$name" --summary 'scheduled update' --timeout "${conf[TIMEOUT]}")
+  send_args=(--to "$target" --from "$sender" --key "${notice_id:-notifier-$name}" --summary 'scheduled update' --timeout "${conf[TIMEOUT]}")
+  [[ -n $notice_id ]] && send_args+=(--delivery-id "$notice_id")
   if [[ -n ${conf[COMMAND]:-} ]]; then
     send_args+=(--text "${conf[COMMAND]}")
   else
@@ -354,7 +386,34 @@ instance_tick() {
     result=$("$PY" "$SEND" "${send_args[@]}" 2>&1)
   fi
   rc=$?
-  print -r -- "$fired | exit $rc | to ${conf[TARGET]} uds:$socket | ${(j: :)${(f)result}}" >> "$dir/fire.log"
+  local finished=0 uncertain=0 line
+  if [[ -n $notice_id ]]; then
+    for line in "${(@f)result}"; do
+      if (( rc == 0 )); then
+        case $line in
+          SENT:*|KEPT:*|'SKIPPED: the earlier copy has durable acceptance') finished=1 ;;
+        esac
+      elif (( rc == 1 )) && [[ $line == QUEUED:* ]]; then
+        finished=1
+      elif [[ $line == "PENDING: delivery '$notice_id' is uncertain"* ]]; then
+        finished=1
+        uncertain=1
+      fi
+    done
+  fi
+  if (( finished )); then
+    zsystem flock -f lock_fd "$dir/lock" || { log_error "lock failed: $name"; return 1; }
+    read_state
+    if [[ ${state[NOTICE_ID]:-} == "$notice_id" ]]; then
+      unset 'state[NOTICE_ID]'
+      write_state || { zsystem flock -u "$lock_fd"; return 1; }
+    elif (( uncertain )); then
+      zsystem flock -u "$lock_fd"
+      return 0
+    fi
+    zsystem flock -u "$lock_fd"
+  fi
+  print -r -- "$fired | exit $rc | to ${conf[TARGET]} $target | ${(j: :)${(f)result}}" >> "$dir/fire.log"
   return 0
 }
 
@@ -570,6 +629,11 @@ cmd_tick() {
   done
   if [[ -z ${NOTIFIER_STATE_DIR:-} ]]; then
     launch_job "unit-run-end-recovery" "$PY" "${SCRIPT:h:h}/direct/progress_history.py" recover-run-ends
+    local -a document_notices=("${XDG_STATE_HOME:-$HOME/.local/state}"/message/document-jobs/*.json(N))
+    if (( ${#document_notices} )); then
+      launch_job "document-job-notices" /usr/bin/env "XDG_STATE_HOME=${XDG_STATE_HOME:-$HOME/.local/state}" \
+        "$PY" "${SCRIPT:h:h}/herdr/turn_end.py" retry-document-notices
+    fi
   fi
   # After the unlock, so a slow check never holds the scheduled messages back.
   local repeat_state=${NOTIFIER_REPEAT_STATE:-}
