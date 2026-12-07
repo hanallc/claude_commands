@@ -19,6 +19,7 @@ import time
 import unittest
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextvars import Context
 from dataclasses import replace
 from datetime import datetime, timezone
 from functools import cached_property
@@ -731,6 +732,17 @@ class RetireUnitTests(ShutdownRepositoryFixture):
     @cached_property
     def pane_world(self) -> PaneWorld:
         return PaneWorld()
+
+    def test_retirement_retains_the_checkout_and_row_when_publication_is_held(self) -> None:
+        before = self.staff.staff_file.read_bytes()
+        with mock.patch.object(build_folders, "hold_checkout_publication",
+                               side_effect=BlockingIOError("publication name is held")) as hold:
+            code, output = self.retire()
+        hold.assert_called_once_with(self.worktree)
+        self.assertEqual(code, 0, output)
+        self.assertIn("publication name is held", output)
+        self.assertTrue(self.worktree.is_dir())
+        self.assertEqual(self.staff.staff_file.read_bytes(), before)
 
     def test_showrunner_retirement_names_the_directors_that_block_it(self) -> None:
         unit = staff.by_id(self.unit_staff_id)
@@ -2490,6 +2502,9 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         self.staff.setUp()
         self.addCleanup(self.staff.doCleanups)
         self.restore_repository()
+        from scripts.production.staff_test_support import private_publication_peer
+
+        _ = self.enterContext(private_publication_peer(self.root))
         config = shutdown_fixture_configuration(self.root)
         _ = self.limits()
         environment = retirement_copies_environment(self.root)
@@ -6377,7 +6392,10 @@ class UnitRenameTests(UnitRenameFixture):
     def test_idle_rename_moves_the_worktree_and_existing_output(self) -> None:
         self.assert_managed_unit_rename(hold_numbered_copy=False)
 
-    def assert_managed_unit_rename(self, *, hold_numbered_copy: bool) -> None:
+    def test_rename_keeps_the_row_and_checkout_when_the_destination_prefix_is_held(self) -> None:
+        self.assert_managed_unit_rename(hold_numbered_copy=False, hold_destination=True)
+
+    def assert_managed_unit_rename(self, *, hold_numbered_copy: bool, hold_destination: bool = False) -> None:
         row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
         source_root, build_root = self.home / "worktrees", self.root / "build"
         self.write(Path(self.env["CONF_DIR"]) / "build_folders.conf",
@@ -6421,6 +6439,26 @@ class UnitRenameTests(UnitRenameFixture):
         row = staff.set_worktree(row.id, staff.PresentWorktree("natedev", source), expected=row.worktree)
         destination = source_root / "origin/gamma/director"
         new_output = build_root / "origin/gamma"
+        if hold_destination:
+            before = staff.by_id(row.id)
+            journal = unit_move.rename_move_path(row.id)
+            notice = shutdown.rename_notice_path(row.id)
+            with mock.patch.dict(os.environ, self.env, clear=True):
+                names = build_folders.publication_names((destination.parent,))
+                with build_folders.hold_publication_names(names), RenameDisplays(row).installed():
+                    blocked = Context().run(self.invoke, ["rename", "alpha", "gamma"])
+            self.assertNotEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
+            self.assertIn("publication name is held", blocked.stderr)
+            self.assertEqual(staff.by_id(row.id), before)
+            self.assertFalse(journal.exists())
+            self.assertFalse(notice.exists())
+            self.assertTrue(source.is_dir())
+            self.assertFalse(destination.exists())
+            self.assertEqual((source / "target").readlink(), output / "director")
+            self.assertEqual((other / "target").readlink(), output / "review")
+            self.assertEqual(internal.readlink(), source)
+            self.assertEqual(alias.readlink(), internal)
+            return
         finish_rename = unit_move.finish_rename
 
         def finish_with_lock(current: staff.StaffRow, pending: unit_move.PendingRename) -> bool:

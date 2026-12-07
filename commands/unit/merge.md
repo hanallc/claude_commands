@@ -204,6 +204,7 @@ Preserve each completed push receipt when a later promotion step fails.
 
 Report which rows landed and which row the batch dropped. Verify promotion separately.
 Read every `send <unit>:` line, including on exit 0. Send each line through the authorized production route.
+When one named flaky test holds a merge, send its name and repair item to the order's showrunner under <MergeCheckpoint/>.
 </MergeResults>
 
 ## Recovery

@@ -106,13 +106,6 @@ def _text(content: object, kinds: tuple[str, ...], *, clean_prompt_parts: bool =
     return "\n".join(parts)
 
 
-def _is_codex_compaction(kind: object, payload: dict[str, object]) -> bool:
-    return kind == "compacted" or (bool(payload) and (
-        payload.get("type") in ("compacted", "contextCompaction")
-        or _fields(payload.get("item")).get("type") == "contextCompaction"
-    ))
-
-
 def _codex_blocks(at: str, payload: dict[str, object], *, user_prompts: bool) -> Iterator[Block]:
     item = payload.get("type")
     role = payload.get("role")
@@ -164,11 +157,10 @@ def record_blocks(line: bytes, *, user_prompts: bool = False) -> Iterator[Block]
     at = record.get("timestamp")
     at = at if isinstance(at, str) else ""
     kind = record.get("type")
-    payload = _fields(record.get("payload"))
-    if _is_codex_compaction(kind, payload):
+    if kind == "compacted":
         yield Block(at, "compaction", "The Codex summary is encrypted.", one_line=True)
     elif kind == "response_item":
-        yield from _codex_blocks(at, payload, user_prompts=user_prompts)
+        yield from _codex_blocks(at, _fields(record.get("payload")), user_prompts=user_prompts)
     elif kind in ("user", "assistant"):
         if user_prompts:
             content = _fields(record.get("message")).get("content")
@@ -207,13 +199,11 @@ def last_blocks(path: Path, count: int, window: int) -> list[Block]:
 
 
 def _is_compaction_line(line: bytes) -> bool:
-    # A JSON Unicode escape can hide a marker.
-    if not (b'"compacted"' in line or b'"contextCompaction"' in line or b'"compact_boundary"' in line
-            or b'"isCompactSummary"' in line or b"\\u00" in line):
+    if not (b'"compacted"' in line or b'"compact_boundary"' in line or b'"isCompactSummary"' in line):
         return False
     record = _read_record(line)
     kind = record.get("type")
-    if _is_codex_compaction(kind, _fields(record.get("payload"))):
+    if kind == "compacted":
         return True
     if record.get("isSidechain"):
         return False

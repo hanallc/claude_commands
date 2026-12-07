@@ -429,6 +429,10 @@ class CleanupBounds:
     def is_gate_child(self, path: Path) -> bool:
         return path.parent == self.gate
 
+    def change_names(self, *paths: Path) -> tuple[build_folders.PublicationName, ...]:
+        gate = self.gate if isinstance(self.gate, Path) else None
+        return build_folders.path_change_names(paths, build=self.build, gate=gate)
+
     def forbids_walk(self, path: Path) -> bool:
         if path.is_relative_to(self.home / "rust/hanadocs"):
             return True
@@ -1642,8 +1646,15 @@ def gate_places(bounds: CleanupBounds) -> dict[Path, CleanupPlace]:
 
 def collect(machine: Machine, settings: conf.ConfigRead, bounds: CleanupBounds) -> tuple[Candidate, ...]:
     """Expand the configured places and skip missing or protected paths."""
+    def places_for(key: str, *, default: tuple[Path, ...] | conf.UseConfiguredValue) -> tuple[Path, ...]:
+        return settings.value(f"cleanup.{key}.{machine.value}", lambda value: patterns(value, bounds.home), default=default,
+                              recover_invalid=False, host_override=conf.HostOverride.IGNORED)
+
+    # A machine with no list-only folder has neither list-only key.
+    list_only = places_for("list_only", default=())
     reason = settings.value(f"cleanup.list_only_reason.{machine.value}", str,
-                            recover_invalid=False, host_override=conf.HostOverride.IGNORED)
+                            recover_invalid=False, host_override=conf.HostOverride.IGNORED) if list_only else ""
+    dead = places_for("dead", default=conf.UseConfiguredValue.CURRENT)
     assignments: dict[Path, Candidate] = {}
     expansions: dict[Path, tuple[Path, ...]] = {}
     try:
@@ -1662,11 +1673,9 @@ def collect(machine: Machine, settings: conf.ConfigRead, bounds: CleanupBounds) 
             expansions[pattern] = tuple(expand_places(pattern, bounds))
         return expansions[pattern]
 
-    for key, decision in (("dead", RemovalAssessment.PENDING),
-                          ("list_only", removal_guard.Kept(f"kept: {reason}, list only"))):
-        configured = settings.value(f"cleanup.{key}.{machine.value}", lambda value: patterns(value, bounds.home),
-                                    recover_invalid=False, host_override=conf.HostOverride.IGNORED)
-        for pattern in configured:
+    for places, decision in ((dead, RemovalAssessment.PENDING),
+                             (list_only, removal_guard.Kept(f"kept: {reason}, list only"))):
+        for pattern in places:
             if bounds.protects(pattern):
                 continue
             if bounds.is_gate_child(pattern):
@@ -2978,7 +2987,8 @@ def remove_git(checked: CheckedCleanup, tree: CleanupTree, reviewed: GitCleanupR
     recheck_git_config()
     try:
         with isolated_git_config():
-            saved = git_rescue.rescue(path, "cleanup", retain_local_refs=True, pass_fds=fds)
+            with build_folders.child_publication_descriptors((), fds) as descriptors:
+                saved = git_rescue.rescue(path, "cleanup", retain_local_refs=True, pass_fds=descriptors)
     except git_rescue.RescueError as error:
         raise removal_guard.ChangedEntry(f"Git save failed: {error}") from error
     published: dict[str, str] = {}
@@ -3032,7 +3042,8 @@ def remove_git(checked: CheckedCleanup, tree: CleanupTree, reviewed: GitCleanupR
 
 
 def remove_worktree_link(path: Path, guard: CleanupGuard, approval: WouldRemove) -> None:
-    with guard.check(path, link=True) as checked:
+    with (build_folders.hold_publication_names(guard.bounds.change_names(path), extend=True),
+          guard.check(path, link=True) as checked):
         outcome = check_worktree_link(checked, process_uses((), check_links=True), worktree_staff())
         if isinstance(outcome, removal_guard.Kept):
             raise removal_guard.ChangedEntry(outcome.reason)
@@ -3051,57 +3062,83 @@ def remove_configured_folder(path: Path, guard: CleanupGuard, machine: Machine, 
     pid_check = (LeasePidCheck.MATCH_START_IF_PRESENT if gate
                  else LeasePidCheck.ANY_LIVE_PID if related else LeasePidCheck.MATCH_START)
     with guard.check(path) as checked:
-        fds = [checked.parent]
-        with build_folders.folder_removal_lease(path, children=True, wait=False, probe_fds=fds,
-                                                root=Path("/"),
-                                                create=not related and os.path.lexists(
-                                                    build_folders.lease_path(path))) as lease:
-            if isinstance(lease, build_folders.RefusedRemovalLease):
-                raise removal_guard.ChangedEntry("a folder lock is held or unreadable")
-            sidecars = inspect_sidecars(checked.parent, guard, related)
-            require_no_process_use(path, fds, sidecars=related, gate_root=gate_root)
-            entries: dict[Path, CleanupEntry] = {}
-            tree = inspect_cleanup_tree(checked, entries)
-            if guard.bounds.gate is GateRootNotSelected.UNAVAILABLE and is_gate_recovery(gate_kind(path), tree):
-                raise removal_guard.ChangedEntry(GATE_RECOVERY)
-            require_saved_cargo_output(checked, entries)
-            require_no_live_leases(path, tree, pid_check)
+        registration = cleanup_registration(checked)
+        names = guard.bounds.change_names(path, *related, *((registration,) if registration is not None else ()))
+        with build_folders.hold_publication_names(names, extend=True):
+            checked.recheck()
+            remove_held_configured_folder(checked, guard, approval, related, pid_check, gate_root, registration)
 
-            def recheck_leases(current: CheckedCleanup, fresh: CleanupGuard, latest: CleanupTree) -> None:
-                require_no_live_leases(path, latest, pid_check)
-                if related:
-                    confirm_sidecars(current, fresh, related, lease, sidecars)
 
+def cleanup_registration(checked: CheckedCleanup) -> Path | None:
+    try:
+        marker = (checked.path / ".git").lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(marker.st_mode):
+        return None
+    checkout = checked_git_files(checked.path, checked.bounds)
+    return checkout.git_dir if is_worktree_registration(checkout) else None
+
+
+def remove_held_configured_folder(checked: CheckedCleanup, guard: CleanupGuard, approval: WouldRemove,
+                                 related: tuple[Path, ...], pid_check: LeasePidCheck,
+                                 gate_root: Path | GateRootNotSelected, registration: Path | None) -> None:
+    path = checked.path
+    gate = guard.bounds.is_gate_child(path)
+    fds = [checked.parent]
+    with build_folders.folder_removal_lease(path, children=True, wait=False, probe_fds=fds,
+                                            root=Path("/"),
+                                            create=not related and os.path.lexists(
+                                                build_folders.lease_path(path))) as lease:
+        if isinstance(lease, build_folders.RefusedRemovalLease):
+            raise removal_guard.ChangedEntry("a folder lock is held or unreadable")
+        sidecars = inspect_sidecars(checked.parent, guard, related)
+        require_no_process_use(path, fds, sidecars=related, gate_root=gate_root)
+        entries: dict[Path, CleanupEntry] = {}
+        tree = inspect_cleanup_tree(checked, entries)
+        if guard.bounds.gate is GateRootNotSelected.UNAVAILABLE and is_gate_recovery(gate_kind(path), tree):
+            raise removal_guard.ChangedEntry(GATE_RECOVERY)
+        require_saved_cargo_output(checked, entries)
+        require_no_live_leases(path, tree, pid_check)
+
+        def recheck_leases(current: CheckedCleanup, fresh: CleanupGuard, latest: CleanupTree) -> None:
+            require_no_live_leases(path, latest, pid_check)
             if related:
-                confirm_sidecars(checked, guard, related, lease, sidecars)
-            if gate and (reason := gate_tree_refusal(gate_kind(path), tree)):
-                raise removal_guard.ChangedEntry(reason)
-            if tree.git is CleanupGit.CHECKOUT:
-                reviewed = review_cleanup_git(checked, tree, guard)
-                if sidecars.bind(reviewed.fingerprint(tree)) != approval.fingerprint:
-                    raise removal_guard.ChangedEntry("Git state or contents changed since the list was checked")
-                remove_git(checked, tree, reviewed, fds, guard, sidecars=related, recheck_leases=recheck_leases)
-            elif tree.git is CleanupGit.PROTECTED:
-                raise removal_guard.ChangedEntry(GIT_KEEP_REASON)
-            else:
-                if sidecars.bind(tree.fingerprint) != approval.fingerprint:
-                    raise removal_guard.ChangedEntry("identity or contents changed since the list was checked")
+                confirm_sidecars(current, fresh, related, lease, sidecars)
 
-                def before_delete() -> None:
-                    require_no_process_use(path, fds, sidecars=related, gate_root=gate_root)
-                    if gate:
-                        recheck_leases(checked, guard, tree)
+        if related:
+            confirm_sidecars(checked, guard, related, lease, sidecars)
+        if gate and (reason := gate_tree_refusal(gate_kind(path), tree)):
+            raise removal_guard.ChangedEntry(reason)
+        if tree.git is CleanupGit.CHECKOUT:
+            reviewed = review_cleanup_git(checked, tree, guard)
+            if isinstance(reviewed.kind, LinkedWorktree) and reviewed.checkout.git_dir != registration:
+                raise removal_guard.ChangedEntry("Git worktree registration changed during hold acquisition")
+            if sidecars.bind(reviewed.fingerprint(tree)) != approval.fingerprint:
+                raise removal_guard.ChangedEntry("Git state or contents changed since the list was checked")
+            remove_git(checked, tree, reviewed, fds, guard, sidecars=related, recheck_leases=recheck_leases)
+        elif tree.git is CleanupGit.PROTECTED:
+            raise removal_guard.ChangedEntry(GIT_KEEP_REASON)
+        else:
+            if sidecars.bind(tree.fingerprint) != approval.fingerprint:
+                raise removal_guard.ChangedEntry("identity or contents changed since the list was checked")
 
-                remove_reviewed_entries(checked, removal_guard.ApprovedCleanup(
-                    entries, removal_guard.CleanupRemoval.PLAIN), before_delete=before_delete)
-            if sidecars.stamps and isinstance(lease, build_folders.HeldFolderRemovalLease):
-                finish_sidecars(path, guard, lease, sidecars)
+            def before_delete() -> None:
+                require_no_process_use(path, fds, sidecars=related, gate_root=gate_root)
+                if gate:
+                    recheck_leases(checked, guard, tree)
+
+            remove_reviewed_entries(checked, removal_guard.ApprovedCleanup(
+                entries, removal_guard.CleanupRemoval.PLAIN), before_delete=before_delete)
+        if sidecars.stamps and isinstance(lease, build_folders.HeldFolderRemovalLease):
+            finish_sidecars(path, guard, lease, sidecars)
 
 
 def copy_gate_tree(source: int, destination: int) -> None:
-    result = subprocess.run(("cp", "-a", "--reflink=auto", "--one-file-system", "-T", "--",
-                             f"/proc/self/fd/{source}/.", f"/proc/self/fd/{destination}/."),
-                            pass_fds=(source, destination), capture_output=True, text=True, check=False)
+    with build_folders.child_publication_descriptors((), (source, destination)) as descriptors:
+        result = subprocess.run(("cp", "-a", "--reflink=auto", "--one-file-system", "-T", "--",
+                                 f"/proc/self/fd/{source}/.", f"/proc/self/fd/{destination}/."),
+                                pass_fds=descriptors, capture_output=True, text=True, check=False)
     if result.returncode:
         raise removal_guard.ChangedEntry(f"cannot copy the gate folder: {result.stderr.strip()}")
 
@@ -3307,7 +3344,12 @@ def move_gate_folder(move: GateMoveAttempt, guard: CleanupGuard, approval: Would
     if not guard.bounds.is_gate_child(path) or target != gate_move_target(path, guard.bounds):
         raise removal_guard.ChangedEntry("the approved move path changed")
     related = related_sidecars(path, Machine.NATEDEV, guard.bounds)
+    stage_name = ".gate-move-" + secrets.token_hex(16)
+    stage_path = target.with_name(stage_name)
+    target_sidecars = tuple(target.with_name(name) for name in worktree_sidecar_names(target))
+    names = guard.bounds.change_names(path, target, stage_path, *related, *target_sidecars)
     with ExitStack() as stack:
+        _ = stack.enter_context(build_folders.hold_publication_names(names, extend=True))
         checked = stack.enter_context(guard.check(path))
         if checked.info.st_uid != os.geteuid():
             raise removal_guard.ChangedEntry(GATE_OTHER_OWNER)
@@ -3350,7 +3392,6 @@ def move_gate_folder(move: GateMoveAttempt, guard: CleanupGuard, approval: Would
                 raise removal_guard.ChangedEntry("source folder changed before the copy")
             require_vacant_move_target(target, target_parent)
             mount = session_move.mount_identity(target_parent)
-            stage_name = ".gate-move-" + secrets.token_hex(16)
             os.mkdir(stage_name, mode=0o700, dir_fd=target_parent)
             with (session_move.child_directory(target_parent, stage_name, mount=mount) as stage,
                   session_move.child_directory(stage, target.name, create=True, mount=mount) as destination):
@@ -3359,7 +3400,7 @@ def move_gate_folder(move: GateMoveAttempt, guard: CleanupGuard, approval: Would
                     copy_gate_sidecar(checked.parent, stage, name, expected)
                 sync_gate_copy(destination, stage)
                 staged = verify_gate_copy(checked, source, destination, stage, entries, sidecars,
-                                          target_path=target.parent / stage_name / target.name,
+                                          target_path=stage_path / target.name,
                                           checked_git_files=checked_git_files)
                 published = publish_gate_copy(move, target_parent, stage_name, stage, sidecars)
 
@@ -3387,7 +3428,7 @@ def move_gate_folder(move: GateMoveAttempt, guard: CleanupGuard, approval: Would
                         check_protected_masks()
                         require_gate_move_parent_owner(target_parent)
                         session_move.require_parent_path(target.parent, target_parent)
-                        session_move.require_parent_path(target.parent / stage_name, stage)
+                        session_move.require_parent_path(stage_path, stage)
                         require_copy_unchanged_since_staging(target, target_parent, destination, staged)
                         return_gate_copy(target_parent, stage, published)
                     except ProtectedMaskChanged:
@@ -3397,7 +3438,7 @@ def move_gate_folder(move: GateMoveAttempt, guard: CleanupGuard, approval: Would
                             f"{removal_guard.single_line(error)}. Copy kept: {removal_guard.single_line(rollback)}"
                         ) from error
                     raise
-                session_move.require_parent_path(target.parent / stage_name, stage)
+                session_move.require_parent_path(stage_path, stage)
                 os.rmdir(stage_name, dir_fd=target_parent)
         if sidecars.stamps:
             finish_sidecars(path, guard, lease, locked_sidecars, ignored_fds=fds)

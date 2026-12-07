@@ -20,6 +20,7 @@ from uuid import uuid4
 from scripts.accounts import accounts
 from scripts.herdr import herdr_types
 from scripts.herdr import herdr, pane_launch
+from scripts.lib import build_folders
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import add_unit, production_lifecycle, promote_showrunner, showrunners, staff, transfer_unit, unit_config, unit_lookup, update_registration
 from scripts.production.production_doc import DEMOTED, EnrolledPaths, Production, Refusal, read_production
@@ -220,7 +221,15 @@ def restore(path: Path) -> int:
     assert isinstance(source.parent, staff.ReportsTo) and isinstance(source.doc, staff.LiveDoc)
     children = tuple(staff.StaffId(identity) for identity in cast(list[str], fields["directors"]))
     profile_operation = cast(str, fields.get("profile_operation", ""))
-    with staff.operation():
+    current = staff.initial_snapshot().by_id(source.id)
+    recorded = fields.get("worktree")
+    previous = (current.worktree if current is not None and isinstance(current.worktree, staff.PresentWorktree)
+                else staff.PresentWorktree(remote.local_machine(), Path(recorded))
+                if isinstance(recorded, str) and Path(recorded).is_absolute() else staff.WORKTREE_UNFILLED)
+    paths = (previous.path,) if isinstance(previous, staff.PresentWorktree) else ()
+    with build_folders.hold_checkout_publication(*paths), staff.operation():
+        if staff.initial_snapshot().by_id(source.id) != current:
+            raise ValueError(f"{source.name}: the director changed before restore")
         from scripts.production.development_roles import is_test_role
 
         test_group = bool(profile_operation) or is_test_role(source.name) and staff.test_director_group(
@@ -240,7 +249,7 @@ def restore(path: Path) -> int:
             session = staff.restore_profile_directors(profile_operation, source, children).current_session
         else:
             _ = staff.change_director(source.id, staff.ShowrunnerRole(source.name, source.parent.id, source.doc,
-                                                                     source.showrunner_log))
+                                                                     source.showrunner_log), previous=previous)
             for identity in children:
                 _ = staff.move(identity, staff.ReportsTo(source.id))
         entry = pane_record.resume_launch(cast(pane_launch.PaneLaunch, fields["launch"]))
@@ -283,6 +292,11 @@ def finish_demotion(child: Production, parent: Production, plan: Path) -> None:
 
 
 def apply(request: Demotion, path: Path, fields: dict[str, object], record: staff.StaffSnapshot) -> int:
+    with build_folders.hold_checkout_publication(request.worktree):
+        return _apply_demotion(request, path, fields, record)
+
+
+def _apply_demotion(request: Demotion, path: Path, fields: dict[str, object], record: staff.StaffSnapshot) -> int:
     completed = saved_step(fields)
     if completed < Step.DETACHED:
         if showrunners.main(["detach", request.child.name]) != 0:
@@ -312,14 +326,12 @@ def apply(request: Demotion, path: Path, fields: dict[str, object], record: staf
             profile_operation = uuid4().hex
             fields["profile_operation"] = profile_operation
             save(path, fields, Step.STOPPED)
-        _ = add_unit.git(replace(request.child, checkout=request.worktree), "switch", request.branch)
         role = staff.UnitRole(request.child.name, request.parent.owner.id,
                               staff.PresentWorktree(remote.local_machine(), request.worktree), request.unit_type)
-        if profile_operation:
-            _ = staff.change_director(request.child.owner.id, role, profile_operation=profile_operation,
-                                      profile_children=children)
-        else:
-            _ = staff.change_director(request.child.owner.id, role)
+        _ = staff.change_director(request.child.owner.id, role,
+                                  prepare=lambda: add_unit.git(replace(request.child, checkout=request.worktree),
+                                                               "switch", request.branch),
+                                  profile_operation=profile_operation, profile_children=children)
         save(path, fields, Step.CONVERTED)
     if completed < Step.STARTED:
         try:

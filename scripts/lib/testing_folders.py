@@ -4,12 +4,15 @@ from __future__ import annotations
 import atexit
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
+import contextvars
 import os
 from pathlib import Path
 import tempfile
+from types import TracebackType
 from typing import NewType
 
 from scripts.lib import build_folders
+from scripts.lib.session_folder import FORMER_ROOT_ENV as SESSION_FORMER_ROOT_ENV
 from scripts.lib.session_folder import ROOT_ENV as SESSION_ROOT_ENV
 from scripts.lib.showrunner_state import STATE_ROOT_ENV
 
@@ -32,7 +35,8 @@ def prepare_test_runs_parent(checkout: Path) -> PreparedTestRunsParent:
     """Prepare the selected checkout's parent for private test folders."""
     parent = build_folders.test_runs_parent(checkout)
     build_folders.make_test_runs_parent(parent)
-    build_folders.sweep_temporary_build_folders(parent, wait=False)
+    with build_folders.test_run_publications(parent, build_folders.active_test_run_folder()):
+        build_folders.sweep_temporary_build_folders(parent, wait=False)
     return PreparedTestRunsParent(parent)
 
 
@@ -53,9 +57,23 @@ def private_roots(folder: Path) -> dict[str, str]:
         RUN_FOLDER_ENV: str(folder.resolve()),
         build_folders.TEST_LIVE_BUILD_ROOT_ENV: str(build_folders.live_build_root()),
         SESSION_ROOT_ENV: str(folder / "session"),
+        SESSION_FORMER_ROOT_ENV: str(folder / "former-session"),
         STATE_ROOT_ENV: str(folder / "showrunner-state"),
         "XDG_STATE_HOME": str(folder / "state"),
     }
+
+
+def run_environment() -> dict[str, str]:
+    """Give a child with a new environment the run marker and private roots of this test run."""
+    names = (RUN_FOLDER_ENV, build_folders.GATE_MODULE_TEMP_DIR, build_folders.TEST_LIVE_BUILD_ROOT_ENV,
+             SESSION_ROOT_ENV, SESSION_FORMER_ROOT_ENV, STATE_ROOT_ENV)
+    kept = {name: os.environ[name] for name in names if name in os.environ}
+    # A test that cleared its environment still runs in this process's run folder.
+    run = build_folders.active_test_run_folder() or build_folders.started_test_run_folder()
+    if run is not None:
+        derived = private_roots(run)
+        kept.update({name: derived[name] for name in names if name in derived and name not in kept})
+    return kept
 
 
 @contextmanager
@@ -74,7 +92,29 @@ def _test_run_folder(parent: PreparedTestRunsParent) -> Generator[Path]:
     """Set the private roots and restore the caller's environment at exit."""
     old_tempdir = tempfile.tempdir
     request = build_folders.TestRunFolder(parent=build_folders.ExplicitBuildParent(parent))
-    with ExitStack() as marker, build_folders.temporary_build_folder(request) as path:
+    allocation = build_folders.temporary_build_folder(request)
+    # The run mark stays during removal, so read the outer run before the mark.
+    outer = build_folders.active_test_run_folder()
+
+    # The allocation's hold stays out of the tests' context, so a test starts with no outer hold.
+    lifetime = contextvars.copy_context()
+
+    def enter() -> Path:
+        with build_folders.test_run_publications(parent, outer):
+            return allocation.__enter__()
+
+    def exit_allocation(kind: type[BaseException] | None, error: BaseException | None,
+                        trace: TracebackType | None) -> bool:
+        with build_folders.test_run_publications(parent, outer):
+            return bool(allocation.__exit__(kind, error, trace))
+
+    def leave(kind: type[BaseException] | None, error: BaseException | None, trace: TracebackType | None) -> bool:
+        return lifetime.run(exit_allocation, kind, error, trace)
+
+    with ExitStack() as marker, ExitStack() as folder:
+        # Create and remove the run folder in the host namespace. The run keeps its own namespace.
+        path = lifetime.run(enter)
+        _ = folder.push(leave)
         # Keep the mark until the folder's removal scan finishes.
         marker.enter_context(build_folders.mark_test_run_folder(path))
         roots = private_roots(path)

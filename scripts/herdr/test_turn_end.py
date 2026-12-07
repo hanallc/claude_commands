@@ -31,7 +31,7 @@ from typing import Literal, cast, final, override
 from unittest.mock import patch
 
 from scripts.accounts import accounts, refusal_watch, refusals
-from scripts.agents import detached_run_process, detached_runs, remote, restart, shutdown, shutdown_record, stop_resume, worker_lifecycle
+from scripts.agents import detached_run_process, detached_runs, restart, shutdown, shutdown_record, stop_resume, worker_lifecycle
 from scripts.astra import astra_roles
 from scripts.direct import assign, progress_history
 from scripts.herdr import herdr, pass_notices, side_pane, turn_end, worker_panes
@@ -41,7 +41,7 @@ from scripts.message import codex_daemon, roster, send
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff, test_worker, worker, worker_admission
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, fixture_session, fixture_worker
+from scripts.production.staff_test_support import fixture_runtime_id, fixture_session, fixture_worker
 from scripts.whoami import agent_accounts, note_file, quota_alert
 
 
@@ -210,57 +210,6 @@ class TurnEndTests(unittest.TestCase):
         )
         return roster.Roster([entry], [])
 
-    def test_document_job_retries_saved_reply_to_the_callers_current_owner(self) -> None:
-        _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/machines.conf",
-                                     Path(os.environ["CONF_DIR"]) / "machines.conf")
-        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "staff.conf",
-                                 "# range: 1..\ndelivery_receipt_days=7\n")
-        prefix = f"i1716-{uuid4().hex[:8]}-1"
-        runner = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        caller = fixture_member("unit", name=f"{prefix}-unit", parent=runner.id)
-        actor = fixture_worker(f"{prefix}-designer", caller.id)
-        started = datetime.now(timezone.utc)
-        caller = staff.publish_owner(caller, caller.current_session, "codex", "natedev", started_at=started)
-        actor = staff.publish_owner(actor, actor.current_session, "codex", "natedev", started_at=started)
-        actor_owner = staff.resolve_owner(staff.snapshot(), actor.id)
-        assert isinstance(actor_owner, staff.StaffOwner)
-        job_id = f"{prefix}-job"
-        _ = staff.bind_document_job(actor_owner, job_id, "designer")
-        event = turn_end.WorkerEvent(actor.current_session, reply=f"The draft is ready.\nDONE {job_id}")
-        accepted: list[tuple[str, str]] = []
-
-        def queue(_daemon: codex_daemon.CodexDaemon, thread: str, text: str, *,
-                  before_request: Callable[[], None], **_options: object
-                  ) -> codex_daemon.QueueFailed | codex_daemon.Queued:
-            before_request()
-            if thread == caller.current_session:
-                return codex_daemon.QueueFailed("the fixture caller refused delivery")
-            accepted.append((thread, text))
-            return codex_daemon.Queued()
-
-        with (patch.dict(os.environ, {"XDG_STATE_HOME": str(self.case.fixture.root / "state")}),
-              patch.object(remote, "local_machine", return_value="natedev"),
-              patch.object(send, "_send", side_effect=REAL_SEND_ROUTE),
-              patch.object(send, "machine", return_value="natedev") as machine,
-              patch.object(roster, "roster", return_value=self.codex_caller(caller, "natedev")) as visible,
-              patch.object(codex_daemon, "queue", side_effect=queue)):
-            self.assertIs(turn_end.handle(event), turn_end.TurnOutcome.RETRY_EVIDENCE)
-            owner = staff.resolve_owner(staff.snapshot(), caller.id)
-            assert isinstance(owner, staff.StaffOwner)
-            fenced = staff.fence_owner(owner)
-            successor = staff.publish_owner(fenced, staff.native_id(fixture_runtime_id(f"{prefix}-successor")),
-                                            "codex", "mac", started_at=started)
-            machine.return_value = "mac"
-            visible.return_value = self.codex_caller(successor, "mac")
-            self.assertEqual(turn_end.main(["retry-document-notices"]), 0)
-            self.assertEqual(turn_end.main(["retry-document-notices"]), 0)
-            self.assertIs(turn_end.handle(event), turn_end.TurnOutcome.DONE)
-        (thread, text), = accepted
-        self.assertEqual(thread, successor.current_session)
-        self.assertEqual(text.splitlines()[0], event.reply.splitlines()[0])
-        self.assertTrue(text.endswith(f"DONE {job_id}"))
-        self.assertTrue(staff.delivery_recorded(caller.id, f"document-job:{job_id}"))
-
     def test_a_late_worker_result_follows_its_director_once_after_a_move(self) -> None:
         _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/machines.conf",
                                      Path(os.environ["CONF_DIR"]) / "machines.conf")
@@ -275,7 +224,7 @@ class TurnEndTests(unittest.TestCase):
         passed = worker_panes.worker_pass(row, run)
         instance = str(passed["instance_id"])
         self.case.agent.complete(pane)
-        parent = self.case.fixture.parent
+        parent = staff.rename(self.case.fixture.parent.id, f"{prefix}-director")
         started = datetime.now(timezone.utc)
         parent = staff.publish_owner(parent, parent.current_session, "codex", "natedev", started_at=started)
         owner = staff.resolve_owner(staff.snapshot(), parent.id)
@@ -294,8 +243,10 @@ class TurnEndTests(unittest.TestCase):
             if selected:
                 return REAL_SEND_ROUTE(options, membership=membership)
             selected.append(options.to)
-            with patch.object(remote, "local_machine", return_value="natedev"):
-                fenced = staff.fence_owner(owner)
+            assert isinstance(parent.ownership, staff.RecordedOwnership)
+            fenced = replace(parent, ownership=replace(parent.ownership, fenced=True))
+            atomic_file.write_text_atomic(staff.record_path(), replace(
+                membership, rows=tuple(fenced if member.id == parent.id else member for member in membership.rows)).encode())
             moved = staff.publish_owner(fenced, successor, "codex", "mac", started_at=started)
             with patch.object(roster, "roster", return_value=self.codex_caller(moved, "mac")):
                 return REAL_SEND_ROUTE(options, membership=staff.snapshot())

@@ -3297,7 +3297,7 @@ def gpu_box_extra_cost(gate_settings: conf.ConfigRead, account: conf.ConfigRead,
     if region in regional_gp3:
         gp3_price = regional_gp3[region]
     else:
-        gp3_price = conf.decimal(conf.read_or_repository('hana_aws').text('gp3_usd_per_gib_month'))
+        gp3_price = conf.decimal(gate_settings.text('gpu_size_trial_gp3_usd_per_gib_month'))
     disk_cost = root_gib * gp3_price * booked_hours / (30 * 24)
     ipv4_cost = conf.decimal(account.text('ipv4_usd_per_month')) * booked_hours / 730
     return list_cost + disk_cost + ipv4_cost

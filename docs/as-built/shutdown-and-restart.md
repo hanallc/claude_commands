@@ -649,6 +649,7 @@ The reader finds transcripts through `scripts/lib/transcripts.py` and reads from
 `scripts/agents/catch_up.py NATIVE_ID --since-compaction` prints the last compaction and all later blocks in transcript order.
 The compaction block shows the Claude summary or the Codex compaction time.
 If the block count is below `blocks` in `config/catch_up.conf`, the reader adds earlier blocks up to that total.
+The `--blocks` option has no effect with `--since-compaction`.
 Earlier blocks print before the compaction in transcript order.
 The reader skips blocks with empty text.
 If the transcript has no compaction, the reader prints from the start.

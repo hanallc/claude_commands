@@ -47,7 +47,7 @@ from scripts.lib.test_models_registry import write_registry
 from scripts.herdr import herdr_types
 from scripts.herdr.place import HerdrPlace
 from scripts.lib.signal_test_support import install_signal_pid_guard
-from scripts.lib import atomic_file, file_lock
+from scripts.lib import atomic_file, file_lock, session_folder
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.hooks import conversation_pause
@@ -77,7 +77,7 @@ from scripts.notify import silence
 from scripts.message.test_postmaster import MOD_FIXTURE_VERSION, FakeClock, fake_receipt
 from scripts.message.test_review_hold import FakeProducerTimers, TimerCallback, use_local_timer, write_legacy_hold
 from scripts.message import codex_daemon
-from scripts.message.codex_test_support import FakeDaemon, daemon_session_row, receive_frame, reply, write_codex_account
+from scripts.message.codex_test_support import FakeDaemon, daemon_session_row, receive_frame, reply, send_frame, write_codex_account
 from scripts.message import roster
 from scripts.message import sessions, session_records
 from scripts.accounts import accounts, role_map
@@ -223,6 +223,13 @@ def relay_mismatches(state: Path) -> list[dict[str, object]]:
 
 
 class RelayAccountTests(unittest.TestCase):
+    session_environment: dict[str, str] = {}
+
+    @override
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.session_environment = {session_folder.ROOT_ENV: str(root / "session")}
+
     def test_guard_sets_the_approved_input_on_the_first_send_message_call(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             expected = Path(directory) / "expected.json"
@@ -906,7 +913,8 @@ send._bound_relay(message, 2, [], {}, attempt)
                     _ = token_file.write_text("fixture ciphertext")
                 with (
                     self.subTest(label=label),
-                    mock.patch.dict(os.environ, {"HOME": str(home), "PATH": f"{gpg.parent}{os.pathsep}{os.environ['PATH']}",
+                    mock.patch.dict(os.environ, {**self.session_environment,
+                                                 "HOME": str(home), "PATH": f"{gpg.parent}{os.pathsep}{os.environ['PATH']}",
                                                  "USER_ZONE": "America/New_York"}, clear=True),
                     mock.patch.object(send, "now", return_value=at),
                     scratch_accounts_config() as config,
@@ -963,7 +971,8 @@ send._bound_relay(message, 2, [], {}, attempt)
             _ = write_registry(home / ".claude/config/models.conf")
             _ = (home / ".claude.json").write_text(json.dumps({
                 "oauthAccount": {"emailAddress": "legacy@example.invalid"}}))
-            with (mock.patch.dict(os.environ, {"HOME": str(home), "CLAUDE_CODE_SESSION_ID": "caller",
+            with (mock.patch.dict(os.environ, {**self.session_environment,
+                                              "HOME": str(home), "CLAUDE_CODE_SESSION_ID": "caller",
                                               "PATH": os.environ["PATH"],
                                               "CLAUDE_CODE_REMOTE_MEMORY_DIR": "inherited-memory"}, clear=True),
                   scratch_accounts_config() as config,
@@ -6931,6 +6940,22 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(send.send(options).outcome, "sent")
         self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
 
+    def test_accepted_legacy_once_key_skips_without_reading_staff(self) -> None:
+        self.session("recipient", "Recipient")
+        key = "legacy-continuation"
+        message = ["--key", key, "--once-per-key", "--text", "Continue where you stopped."]
+        native = local_options(["--to", "session:recipient", *message])
+        fixed = local_options(["--to", "recipient", "--recipient-kind", "unit", *message])
+        live_staff = local_options(["--to", "staff:7c0e5a3e-2f4b-4c1d-9a8e-3b6f1d2c4e5a", *message])
+        self.assertEqual(send.send(native).outcome, "sent")
+        self.assertTrue(send.once_accepted(key))
+        with (mock.patch.object(staff, "local_snapshot", side_effect=AssertionError("unexpected staff read")),
+              mock.patch.object(staff, "snapshot", side_effect=AssertionError("unexpected staff read")),
+              mock.patch.object(staff, "authority_snapshot", side_effect=AssertionError("unexpected staff read"))):
+            for options in (native, fixed, live_staff):
+                with self.subTest(target=options.to):
+                    self.assertEqual(send.send_once(options, key), send.Result("skipped", send.ONCE_ACCEPTED))
+
     def test_once_send_reclaims_a_dead_owner_before_the_relay(self) -> None:
         self.session("recipient", "Recipient")
         key = "interrupted-before-relay"
@@ -11606,9 +11631,119 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 code = send.main(["--here",
                     "--to", "codex:thread-one", "--from", "test", "--text", "hello",
                 ])
+                acceptance = send.MovePromptAcceptance()
+                options = local_options(["--to", "codex:thread-one", "--from", "shutdown", "--text", "Resume."])
+                result = send.send(options._replace(acceptance=acceptance))
+                self.assertEqual(type(result), send.Result)
+                self.assertTrue(acceptance.may_have_started)
             self.assertEqual(code, 3)
             self.assertEqual(output.getvalue(), f"FAILED: {detail}\n")
         self.assertEqual(send.pending("codex:thread-one"), "")
+
+    def test_account_move_does_not_queue_a_second_copy_after_codex_rejects_the_request(self) -> None:
+        from scripts.agents import stop_resume
+
+        for test_role in (False, True):
+            with self.subTest(test_role=test_role):
+                daemon_owner = self.daemon_owner()
+                daemon_owner = replace(daemon_owner, socket=self.root / f"move-{test_role}.sock")
+                prefix = f"i1716-{uuid4().hex[:8]}-1"
+                name = f"{prefix}-director" if test_role else f"legacy-{prefix}"
+                thread = staff.native_id(fixture_runtime_id(name))
+                self.staff_member(thread, name)
+                entry = daemon_session_row(daemon_owner, thread, name)
+                if test_role:
+                    row = self.staff_rows[thread]
+                    self.staff_rows[thread] = replace(row, ownership=staff.RecordedOwnership(1, "codex", send.machine()))
+                requests: list[str] = []
+
+                def reject(connection: socket.socket) -> None:
+                    reply(connection, receive_frame(connection), {})
+                    self.assertEqual(receive_frame(connection)["method"], "initialized")
+                    request = receive_frame(connection)
+                    self.assertEqual(request["method"], "thread/queue/add")
+                    fields = cast(dict[str, object], request["params"])
+                    requests.append(cast(str, fields["threadId"]))
+                    send_frame(connection, {"id": request["id"], "error": {"message": "fixture queue rejection"}})
+
+                error = io.StringIO()
+                with (FakeDaemon(daemon_owner.socket, reject),
+                      mock.patch.object(roster, "roster", return_value=roster.Roster([entry], [])), redirect_stderr(error)):
+                    stop_resume._deliver_move_prompt(thread, "Resume the interrupted work.")  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(requests, [thread])
+                self.assertIn("resume message relay failed: thread/queue/add: fixture queue rejection", error.getvalue())
+                self.assertEqual([row for path in (self.root / "queue").glob("*.jsonl") for row in send.read_queue(path)], [])
+
+    def test_staff_once_key_retries_expired_receipts_and_keeps_the_legacy_skip(self) -> None:
+        _ = write_config_fixture(self.root / "config/staff.conf", "# range: 1..\ndelivery_receipt_days=7\n")
+        staff_path = self.root / "staff.json"
+        at = datetime.now(timezone.utc)
+        with (isolated_staff_file(staff_path, {"NOTIFIER_SESSIONS_DIR": str(self.root / "sessions")}),
+              mock.patch.object(staff, "snapshot", staff.mirror_authority_snapshot),
+              mock.patch.object(staff, "local_snapshot", staff.mirror_authority_snapshot),
+              mock.patch.object(staff, "authority_snapshot", staff.mirror_authority_snapshot)):
+            for receipt_kind in ("dated", "undated", "legacy"):
+                with self.subTest(receipt_kind=receipt_kind):
+                    daemon_owner = self.daemon_owner()
+                    daemon_owner = replace(daemon_owner, socket=self.root / f"{receipt_kind}.sock")
+                    prefix = f"i1716-{uuid4().hex[:8]}-1"
+                    test_role = receipt_kind != "legacy"
+                    name = f"{prefix}-showrunner" if test_role else f"legacy-{prefix}"
+                    thread = staff.native_id(fixture_runtime_id(f"{prefix}-thread"))
+                    identity = staff.StaffId(fixture_runtime_id(f"{prefix}-staff"))
+                    row = staff.StaffRow(identity, "showrunner", name, staff.StaffRoot(), current_session=thread)
+                    write_text_atomic(staff_path, json.dumps({"schema": 2, "rows": [row.to_json()]}))
+                    if test_role:
+                        _ = staff.publish_owner(row, thread, "codex", send.machine(), started_at=at)
+                    entry = daemon_session_row(daemon_owner, thread, name)
+                    key = f"{prefix}-notice"
+                    target = f"staff:{identity}" if test_role else f"codex:{thread}"
+                    # A test-role sender names its staff delivery; a live target decides without a staff read.
+                    delivery = ["--delivery-id", key] if test_role else []
+                    options = local_options(["--to", target, "--from", "fixture", "--text", "Deliver this notice.",
+                                             "--key", key, "--once-per-key", *delivery])
+                    requests: list[str] = []
+
+                    def accept(connection: socket.socket) -> None:
+                        reply(connection, receive_frame(connection), {})
+                        self.assertEqual(receive_frame(connection)["method"], "initialized")
+                        request = receive_frame(connection)
+                        self.assertEqual(request["method"], "thread/queue/add")
+                        fields = cast(dict[str, object], request["params"])
+                        requests.append(cast(str, fields["clientUserMessageId"]))
+                        reply(connection, request, {})
+
+                    with (FakeDaemon(daemon_owner.socket, accept, repeat=True),
+                          mock.patch.object(roster, "roster", return_value=roster.Roster([entry], []))):
+                        first = send.send(options)
+                        self.assertEqual(first.outcome, "sent", first.detail)
+                        if test_role:
+                            saved = staff.snapshot().by_id(identity)
+                            assert saved is not None
+                            previous = at - timedelta(days=8) if receipt_kind == "dated" else staff.UndatedDeliveryReceipt()
+                            expired = replace(saved, delivery_receipts={key: previous})
+                            write_text_atomic(staff_path, json.dumps({"schema": 2, "rows": [expired.to_json()]}))
+                            retry = send.send(options)
+                            self.assertEqual(retry.outcome, "sent", retry.detail)
+                            self.assertTrue(staff.delivery_recorded(identity, key))
+                        self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
+                    self.assertEqual(len(requests), 2 if test_role else 1)
+                    self.assertEqual(len(set(requests)), len(requests))
+
+    def test_forwarded_completion_uses_the_native_session_without_a_director_row(self) -> None:
+        thread = "native-completion"
+        entry = self.daemon_row(thread)
+        self.staff_rows.clear()
+        identity = fixture_runtime_id("absent-director")
+        options = local_options([
+            "--to", f"codex:{thread}", "--from", "fixture", "--key", "worker-completion:fixture:done",
+            "--recipient-key", f"staff:{identity}", "--text", "The result is ready.",
+        ])._replace(sender_origin=send.ForwardedSender(send.CodexSender("fixture-worker")))
+        with (mock.patch.object(roster, "roster", return_value=roster.Roster([entry], [])),
+              mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue):
+            result = send.send(options)
+        self.assertEqual(result.outcome, "sent", result.detail)
+        self.assertEqual(queue.call_args.args[:2], (self.daemon_owner(), thread))
 
     def test_keyed_review_can_retry_when_the_deadline_precedes_the_queue_write(self) -> None:
         written: list[dict[str, object]] = []
@@ -13850,6 +13985,7 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **interpreter_cache_environment(self.root / "cache"),
             "HOME": str(self.root), "PATH": str(binaries), "AGENT_NOTES_DIR": str(notes),
+            session_folder.ROOT_ENV: str(self.root / "session"),
             "CONF_DIR": str(self.root / "config"),
             "PROCESS_TABLE_PS": shlex.quote(str(ps)), "XDG_STATE_HOME": str(self.root / "state"),
             "NOTIFIER_SESSIONS_DIR": str(self.root / "claude-sessions"),

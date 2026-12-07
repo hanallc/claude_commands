@@ -19,6 +19,7 @@ from contextlib import AbstractContextManager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from typing import cast, override
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -49,6 +50,9 @@ deadline = time.monotonic() + TEST_HANG_GUARD_SECS
 while len(list(root.glob("started-*"))) < int(os.environ["TOGETHER"]) and time.monotonic() < deadline:
     time.sleep(0.01)
 (root / ("send-" + uuid.uuid4().hex + ".json")).write_text(json.dumps(args))
+if to == os.environ.get("FAILED_FOR"):
+    print("FAILED: fixture unavailable")
+    raise SystemExit(3)
 if to == os.environ.get("REFUSED") or len(list(root.glob("started-*"))) < int(os.environ["TOGETHER"]):
     print("QUEUED: relay timed out after 40 s")
     raise SystemExit(1)
@@ -715,21 +719,34 @@ class BroadcastTests(unittest.TestCase):
         for config in ("machines", "send"):
             _ = write_config_fixture(config_dir / f"{config}.conf")
         _ = write_config_fixture(config_dir / "staff.conf", "# range: 1..\ndelivery_receipt_days=7\n")
+        _ = write_config_fixture(config_dir / "send_repeat_guard.conf", "# whole: 3..\nrepeat_count=10\n")
         row = fixture_member("showrunner", name=f"{prefix}-showrunner")
         row = staff.publish_owner(row, row.current_session, "codex", "natedev", started_at=datetime.now(timezone.utc))
+        ready = fixture_member("showrunner", name=f"{prefix}-ready")
+        ready = staff.publish_owner(ready, ready.current_session, "codex", "natedev", started_at=datetime.now(timezone.utc))
         address = f"staff:{row.id}"
+        ready_address = f"staff:{ready.id}"
         daemon = codex_daemon.CodexDaemon(self.root / "daemon", self.root / "codex.sock")
-        self.rows = [replace(entry(row.name, f"codex:{row.current_session}", role="showrunner", kind="codex",
-                                   thread=roster.CodexThread(row.current_session)), staff_address=address, daemon=daemon)]
-        attempts: list[str] = []
+        legacy = entry("legacy-showrunner", "session:legacy-showrunner", role="showrunner")
+        self.rows = [replace(entry(owner.name, f"codex:{owner.current_session}", role="showrunner", kind="codex",
+                                   thread=roster.CodexThread(owner.current_session)),
+                             staff_address=f"staff:{owner.id}", daemon=daemon) for owner in (row, ready)]
+        self.rows.append(legacy)
+        attempts: dict[str, list[str]] = {address: [], ready_address: []}
         delivered: list[str] = []
+        legacy_attempts: list[str] = []
+        refuse = True
+        refuse_legacy = False
+        delivery_lock = Lock()
         run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
 
         def queue(_daemon: codex_daemon.CodexDaemon, thread: str, text: str, *,
-                  before_request: Callable[[], None], **_options: object) -> codex_daemon.Queued:
+                  before_request: Callable[[], None], **_options: object) -> codex_daemon.Queued | codex_daemon.QueueFailed:
             before_request()
-            self.assertEqual(thread, row.current_session)
+            self.assertIn(thread, (row.current_session, ready.current_session))
             self.assertIn("Finish this work", text)
+            if refuse and thread == row.current_session:
+                return codex_daemon.QueueFailed("fixture stopped accepting messages")
             delivered.append(thread)
             return codex_daemon.Queued()
 
@@ -737,10 +754,14 @@ class BroadcastTests(unittest.TestCase):
             if str(broadcast.SEND) not in command:
                 return run(command, **kwargs)
             options = send.parse(command[command.index(str(broadcast.SEND)) + 1:])
-            self.assertEqual(options.to, address)
-            attempts.append(options.delivery_id)
-            with (patch.object(roster, "roster", return_value=roster.Roster(self.rows, [])),
+            if options.to == "session:legacy-showrunner":
+                legacy_attempts.append(options.delivery_id)
+                if refuse_legacy:
+                    return subprocess.CompletedProcess(command, 3, "FAILED: fixture unavailable\n", "")
+                return subprocess.CompletedProcess(command, 0, "SENT: fixture accepted\n", "")
+            with (delivery_lock, patch.object(roster, "roster", return_value=roster.Roster(self.rows, [])),
                   patch.object(send, "sender_stamp", return_value=send.UnavailableSender())):
+                attempts[options.to].append(options.delivery_id)
                 result = send.send(options)
             return subprocess.CompletedProcess(command, send.EXIT[result.outcome],
                                                f"{result.outcome.upper()}: {result.detail}\n", "")
@@ -750,28 +771,64 @@ class BroadcastTests(unittest.TestCase):
               patch.object(send, "machine", return_value="natedev"),
               patch.object(codex_daemon, "queue", side_effect=queue)):
             args = ("--showrunners", "Finish this work")
-            result, output, errors = self.run_main(*args, here=False, SSH_FAIL="1")
+            result, output, errors = self.run_main(*args)
             self.assertEqual((result, errors), (1, ""), output)
-            self.assertEqual(delivered, [row.current_session])
+            self.assertEqual(delivered, [ready.current_session])
+            ready_id, = attempts[ready_address]
+            self.assertTrue(staff.delivery_recorded(ready.id, ready_id))
+            self.assertEqual(legacy_attempts, [""])
             retry_line, = [line for line in output.splitlines() if line.startswith(broadcast.RETRY_LINE)]
             command = shlex.split(retry_line.removeprefix(broadcast.RETRY_LINE))
             self.assertEqual(command[2:6], [str(session_send.PYTHON_LAUNCHER),
-                                            str(Path(broadcast.__file__).resolve()), "--from", "natedev"])
+                                            str(Path(broadcast.__file__).resolve()), "--here", "--from"])
+            self.assertEqual(command[6], "natedev")
             retry_key, _, retry_id = command[1].partition("=")
             self.assertEqual((command[0], retry_key), ("env", "BROADCAST_DELIVERY_ID"))
-            result, output, errors = self.run_main(*command[6:], here=False, BROADCAST_DELIVERY_ID=retry_id)
+            refuse = False
+            result, output, errors = self.run_main(*command[7:], BROADCAST_DELIVERY_ID=retry_id)
             self.assertEqual((result, errors), (0, ""), output)
-            self.assertEqual(delivered, [row.current_session])
+            self.assertEqual(delivered, [ready.current_session, row.current_session])
+            self.assertEqual(legacy_attempts, [""])
             for count in (2, 3):
                 with self.subTest(independent_deliveries=count):
-                    result, output, errors = self.run_main(*args, here=False)
+                    result, output, errors = self.run_main(*args)
                     self.assertEqual((result, errors), (0, ""), output)
-                    self.assertEqual(delivered, [row.current_session] * count)
-        first, retry, second, third = attempts
-        self.assertEqual(first, retry)
-        self.assertEqual(len({first, second, third}), 3)
-        for delivery_id in (first, second, third):
-            self.assertTrue(staff.delivery_recorded(row.id, delivery_id))
+                    self.assertCountEqual(delivered, [row.current_session, ready.current_session] * count)
+            refuse_legacy = True
+            result, output, errors = self.run_main(*args)
+            self.assertEqual((result, errors), (1, ""), output)
+            self.assertIn("fixture unavailable", output)
+            self.assertNotIn(broadcast.RETRY_LINE, output)
+        self.assertEqual(legacy_attempts, ["", "", "", ""])
+        for owner in (row, ready):
+            first, retry, second, third, mixed = attempts[f"staff:{owner.id}"]
+            self.assertEqual(first, retry)
+            self.assertEqual(len({first, second, third, mixed}), 4)
+            for delivery_id in (first, second, third, mixed):
+                self.assertTrue(staff.delivery_recorded(owner.id, delivery_id))
+
+    def test_peer_partial_broadcast_prints_the_retry_command(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        accepted, refused = (f"staff:{uuid4()}", f"staff:{uuid4()}")
+        self.rows = []
+        self.peer_rows = [replace(entry(f"{prefix}-{role}", f"session:{uuid4()}", role="showrunner"),
+                                  machine="mac", staff_address=address)
+                          for role, address in (("ready", accepted), ("unreached", refused))]
+        result, output, errors = self.run_main("--showrunners", "Finish this work", here=False, FAILED_FOR=refused)
+        self.assertEqual((result, errors), (1, ""), output)
+        self.assertIn(" - sent", output)
+        self.assertIn(" - NOT sent", output)
+        retry_line, = [line for line in output.splitlines() if line.startswith(broadcast.RETRY_LINE)]
+        command = shlex.split(retry_line.removeprefix(broadcast.RETRY_LINE))
+        self.assertEqual(command[2:], [str(session_send.PYTHON_LAUNCHER), str(Path(broadcast.__file__).resolve()),
+                                       "--from", "natedev", "--showrunners", "Finish this work"])
+        key, separator, delivery_id = command[1].partition("=")
+        self.assertEqual((command[0], key, separator), ("env", "BROADCAST_DELIVERY_ID", "="))
+        self.assertTrue(delivery_id)
+        sends = self.peer_sends()
+        self.assertCountEqual([args[1] for args in sends], [accepted, refused])
+        for args in sends:
+            self.assertEqual(args[args.index("--delivery-id") + 1], f"broadcast:{delivery_id}:{args[1]}")
 
     def test_socketless_directors_workers_are_selected_by_session_identity(self) -> None:
         self.rows = [replace(row, reach=roster.CannotReceiveMessages("no messaging socket"))
@@ -1085,6 +1142,7 @@ class BroadcastTests(unittest.TestCase):
                                                        XDG_STATE_HOME=str(unavailable_state))
                 self.assertEqual(result, 1, errors)
                 self.assertEqual(len(self.sends()), 5)
+                self.assertNotIn(broadcast.RETRY_LINE, output)
                 self.assertEqual(len([line for line in output.splitlines() if "mac:" in line and "NOT sent" in line]), 1)
                 self.assertEqual([line for line in output.splitlines() if line.startswith(broadcast.NOT_REACHED_SUMMARY)],
                                  summary)
@@ -1101,6 +1159,22 @@ class BroadcastTests(unittest.TestCase):
                 if selected:
                     self.assertIn(str(self.root / "send.py"), command)
         self.assertEqual(len(self.ssh_calls()), 2)
+
+    def test_legacy_broadcast_uses_the_base_peer_command_without_a_delivery_id(self) -> None:
+        self.peer_rows = [replace(entry("peer-runner", "session:peer-runner", role="showrunner"), machine="mac")]
+        result, output, errors = self.run_main("--showrunners", "Finish this work", here=False)
+        self.assertEqual((result, errors), (0, ""), output)
+        call, = self.ssh_calls()
+        self.assertEqual(call[:3], ["-o", "BatchMode=yes", "mac"])
+        self.assertEqual(shlex.split(call[-1]), [
+            "env", "-u", "CODEX_THREAD_ID", "-u", "CLAUDE_CODE_SESSION_ID",
+            f"BROADCAST_SEND={self.root / 'send.py'}", "BROADCAST_CLOSING_MACHINES=fixture and mac",
+            "$HOME/.claude/scripts/lib/py", "$HOME/.claude/scripts/production/broadcast.py",
+            "--here", "--from", "natedev", "--showrunners", "Finish this work",
+        ])
+        sent, = self.peer_sends()
+        self.assertEqual(sent[:2], ["--to", "session:peer-runner"])
+        self.assertNotIn("--delivery-id", sent)
 
     def test_each_machine_names_its_own_empty_groups(self) -> None:
         self.rows = []
