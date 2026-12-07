@@ -11,6 +11,7 @@ from scripts.agents import member_account, pane_record, remote, restart, shutdow
 from scripts.herdr import herdr, pane_launch
 from scripts.lib import models_registry
 from scripts.production import staff
+from scripts.production.development_roles import is_test_role
 
 
 def _producer(record: staff.StaffSnapshot, name: str) -> staff.StaffRow:
@@ -20,10 +21,7 @@ def _producer(record: staff.StaffSnapshot, name: str) -> staff.StaffRow:
     return owners[0]
 
 
-def _take(name: str, caller: str, pane: str, client: herdr.Herdr) -> staff.StaffRow:
-    """Run the transfer steps under the row lock. Each step is safe to run again."""
-    record = staff.initial_snapshot()
-    row = _producer(record, name)
+def _require_take(record: staff.StaffSnapshot, row: staff.StaffRow, caller: str) -> None:
     # The row id can be the caller's own id: the first conversation of a producer takes its role back.
     member = next((other for other in record.rows
                    if other.id != row.id and caller in (other.id, other.current_session)), None)
@@ -31,27 +29,31 @@ def _take(name: str, caller: str, pane: str, client: herdr.Herdr) -> staff.Staff
         raise ValueError(f"this conversation is the {member.kind} {member.name}; a staff member cannot take a producer role")
     machine, _folder = shutdown_record.row_folder(row, record)
     if machine != remote.local_machine():
-        raise ValueError(f"{name} runs on {machine}; run the transfer there")
-    entry = stop_resume.producer_adoption_launch(caller, pane, client)
+        raise ValueError(f"{row.name} runs on {machine}; run the transfer there")
+
+def _take(name: str, caller: str, client: herdr.Herdr, expected: staff.StaffRow,
+          entry: pane_launch.CurrentLaunch, native: staff.StaffId, home: staff.SessionHome,
+          folder: staff.PresentWorktree) -> staff.StaffRow:
+    """Run the transfer steps under the row lock. Each step is safe to run again."""
+    record = staff.initial_snapshot()
+    row = _producer(record, name)
+    if (row.id, row.current_session, row.worktree) != (expected.id, expected.current_session, expected.worktree):
+        raise ValueError(f"{name}: the producer changed during transfer lock acquisition")
+    _require_take(record, row, caller)
     if not entry["pane_id"]:
         raise ValueError("this conversation has no herdr pane")
-    native = staff.native_id(entry["session_id"])
     kind = pane_launch.saved_kind(entry)
-    home = pane_launch.config_home(entry, record=staff.StaffSnapshot(()))
-    if not isinstance(home, staff.SessionHome):
-        raise ValueError("the account of this conversation is unavailable")
     account = member_account.resume_account(kind, row)
     if isinstance(account, accounts.NamedAccount) and account.dir.resolve() != home.path.resolve():
         raise ValueError(f"{name} runs on {account.label}; first run: agents move {native} {account.label}")
-    folder = Path(entry["cwd"])
     settings = models_registry.producer_launch_settings()
     if settings.kind != kind:
         raise ValueError(f"producers use {settings.kind}; this conversation uses {kind}")
     expected_owner = None
     producer_start: staff.NativeOwnerStart | Literal["probe"] = "probe"
-    if isinstance(row.ownership, staff.RecordedOwnership):
+    if is_test_role(row.name) and isinstance(row.ownership, staff.RecordedOwnership):
         expected_owner = row
-        producer_start = staff.NativeOwnerStart(kind, machine, datetime.fromisoformat(entry["written_at"]))
+        producer_start = staff.NativeOwnerStart(kind, folder.machine, datetime.fromisoformat(entry["written_at"]))
     if row.current_session != caller:
         old_panes = [old for _row, old in restart.row_panes([row], client)]
         if not restart.stop_row(row, client):
@@ -61,11 +63,11 @@ def _take(name: str, caller: str, pane: str, client: herdr.Herdr) -> staff.Staff
         for old in old_panes:
             if not client.close_retained_pane(old):
                 raise ValueError(f"{name}: the old pane {old} did not close")
-    row = staff.transfer_producer(row.id, native, home, staff.PresentWorktree(machine, folder),
+    row = staff.transfer_producer(row.id, native, home, folder,
                                   producer_start=producer_start, expected_owner=expected_owner)
     entry["name"] = name
     # The pane record is a producer publication after the staff write: the row names this conversation.
-    with pane_launch.producer_launch_request(pane_launch.ProducerLaunchRequest(row.id, native, kind, folder, home.path)):
+    with pane_launch.producer_launch_request(pane_launch.ProducerLaunchRequest(row.id, native, kind, folder.path, home.path)):
         pane_record.write(client.session, entry)
         row = pane_launch.staff_admitted(row)
     binding = pane_record.read(client.session).get(entry["pane_id"])
@@ -74,7 +76,7 @@ def _take(name: str, caller: str, pane: str, client: herdr.Herdr) -> staff.Staff
     # The tab takes the producer name and the saved position of the producer's old tab.
     _ = client.retitle_row(str(row.id))
     client.remember_row_tab(str(row.id), entry["pane_id"])
-    print(f"{name}: session {native} holds the role; {kind}:{settings.model}:{settings.effort}, folder {folder}")
+    print(f"{name}: session {native} holds the role; {kind}:{settings.model}:{settings.effort}, folder {folder.path}")
     return row
 
 
@@ -84,12 +86,20 @@ def transfer(name: str) -> int:
     caller, pane = staff.runtime_id(), os.environ.get("HERDR_PANE_ID", "")
     if not caller or not pane:
         raise ValueError("run the transfer in the conversation that takes the role, in its herdr pane")
-    with staff.slot_operation("producer-first-" + name, name):
-        row = _producer(staff.initial_snapshot(), name)
+    record = staff.initial_snapshot()
+    row = _producer(record, name)
+    _require_take(record, row, caller)
+    client = herdr.Herdr(herdr.shared_session())
+    entry = stop_resume.producer_adoption_launch(caller, pane, client)
+    native = staff.native_id(entry["session_id"])
+    home = pane_launch.config_home(entry, record=staff.StaffSnapshot(()))
+    if not isinstance(home, staff.SessionHome):
+        raise ValueError("the account of this conversation is unavailable")
+    folder = staff.PresentWorktree(remote.local_machine(), Path(entry["cwd"]))
+    with (staff.hold_producer_transfer(row, native, home, folder),
+          staff.slot_operation("producer-first-" + name, name), staff.row_operation(str(row.id))):
         if stop_resume.producer_admission_record(row.name).exists():
             raise ValueError(f"{name}: producer admission is pending. Run agents resume {name} first.")
-        client = herdr.Herdr(herdr.shared_session())
-        with staff.row_operation(str(row.id)):
-            row = _take(name, caller, pane, client)
+        row = _take(name, caller, client, row, entry, native, home, folder)
     # The restart takes the row lock in a process outside this conversation.
     return restart.restart(stop_all=True, only=(str(row.id),), why=f"agents transfer {name} ran")

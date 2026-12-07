@@ -45,7 +45,7 @@ from scripts.whoami import account, agent_accounts, quota_state, usage_store
 from scripts.whoami.account_test_support import write_codex_auth
 from scripts.agents import (code_mode, member_account, member_launch, producer_creation, producer_transfer, restart,
                             restart_support, shutdown_record, stop_resume, stop_results)
-from scripts.lib import (agent_program, atomic_file, autocompact, conf, limit_stops, lock_holder, models_registry, operation_deadline,
+from scripts.lib import (agent_program, atomic_file, autocompact, build_folders, conf, limit_stops, lock_holder, models_registry, operation_deadline,
                          process_start, process_stop, unit_runs)
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.transcript_test_support import compressed_copy
@@ -404,6 +404,9 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(stop.call_args.args, ("review/x",))
 
     def test_remote_producer_exit_stops_on_mac_and_saves_the_hold(self) -> None:
+        from scripts.production.staff_test_support import private_publication_peer
+
+        _ = self.enterContext(private_publication_peer(self.root))
         row = fixture_member("producer", name="alpha", worktree=staff.PresentWorktree("mac", self.root))
         mac_state = self.root / "mac-shutdown"
 
@@ -651,6 +654,19 @@ class StopResumeTests(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(ValueError, "no unique native foreground process"):
                             _ = stop_resume.producer_adoption_launch(world.identity, world.pane, client)
+
+    def test_producer_admission_refuses_a_held_checkout_before_launch(self) -> None:
+        with producer_first_fixture("claude") as world:
+            before = staff.initial_snapshot().rows
+            with patch.object(build_folders, "hold_checkout_publication",
+                              side_effect=BlockingIOError("publication name is held")) as hold:
+                result = resume_dwight()
+            self.assertIsInstance(result, stop_resume.ResumeFailed)
+            assert isinstance(result, stop_resume.ResumeFailed)
+            self.assertIn("publication name is held", result.reason)
+            hold.assert_called_once_with(world.folder)
+            self.assertEqual(world.case.client.opened, [])
+            self.assertEqual(staff.initial_snapshot().rows, before)
 
     def test_producer_admission_refuses_an_incomplete_registry_before_reserving_a_pane(self) -> None:
         for missing in ("session registry", "creation record"):

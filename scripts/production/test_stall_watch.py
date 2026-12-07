@@ -2566,6 +2566,15 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual(self.tick(START + 601).returncode, 0)
         self.assertEqual({item["key"].rsplit(":", 1)[-1] for item in self.sent()}, {"bump", "tell"})
 
+    def test_a_unit_with_a_pause_record_gets_no_bump_and_no_tell(self) -> None:
+        row = next(row for row in staff.find(kind="unit") if row.current_session == unit_session("unit-one"))
+        _ = staff.pause(str(row.id), "fixture pause")
+        self.assertEqual(self.tick(START).returncode, 0)
+        result = self.tick(START + 3600)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("inspected showrunner/unit-one: paused", result.stdout)
+        self.assertEqual(self.sent(), [])
+
     def test_a_paused_turn_end_in_the_transcript_also_prevents_bumps(self) -> None:
         self.compacted(self.said({"type": "text", "text": "holding: paused until the showrunner says resume"}))
         self.assertEqual(self.tick(START).returncode, 0)

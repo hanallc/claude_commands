@@ -197,12 +197,16 @@ def read_cleanup_tips(run: git_merge_tree.GitRunner, branch: str, heads: Adverti
     return CleanupTips(origin, branches, push_url, push_tip)
 
 
+class NotReached(ValueError):
+    """A branch tip that the target branch does not contain."""
+
+
 def require_ancestors(run: git_merge_tree.GitRunner, tips: CleanupTips, target: str, label: str) -> None:
     unmerged = [(source, tip) for source, tip in tips.commits() if not is_ancestor(run, tip, target)]
     if unmerged:
         sides = ", ".join(source for source, _ in unmerged)
         commits = ", ".join(dict.fromkeys(tip for _, tip in unmerged))
-        raise ValueError(f"work has not reached {label} ({sides}): {commits}")
+        raise NotReached(f"work has not reached {label} ({sides}): {commits}")
 
 
 def require_on_main(run: git_merge_tree.GitRunner, tips: CleanupTips, *, publication: str = "",

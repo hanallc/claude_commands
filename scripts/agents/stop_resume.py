@@ -43,7 +43,7 @@ from scripts.accounts import accounts, moves, role_map
 from scripts.production.staff import STAFF_ROOT
 from scripts.whoami import account as account_reader
 from scripts.whoami import agent_accounts, note_file
-from scripts.lib import agent_program, conf, file_lock, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, session_folder
+from scripts.lib import agent_program, build_folders, conf, file_lock, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, session_folder
 from scripts.lib.probe_session import PROBE_ENV
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
@@ -538,23 +538,24 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
             raise ValueError("producer account is unavailable")
         folder = Path(entry["cwd"])
         kind = pane_launch.agent_kind(entry)
-        entry["name"] = request.name
-        if entry["pane_id"]:
-            pane_record.write(client.session, entry)
-        row = staff.ensure("producer", name=request.name, runtime_id=native,
-            worktree=staff.PresentWorktree(remote.local_machine(), folder),
-            doc=staff.LiveDoc(remote.local_machine(), request.folder),
-            expected_owner=source_owner, recover_committed=recover_committed)
-        if entry["pane_id"]:
-            expectation = pane_launch.ProducerLaunchRequest(row.id, native, kind, folder, home.path)
-            with pane_launch.producer_launch_request(expectation):
-                row = pane_launch.staff_admitted(row)
-            client.remember_row_tab(str(row.id), entry["pane_id"])
-        else:
-            row = staff.set_home(row.id, home)
-        _producer_admission_path(request.name).unlink(missing_ok=True)
-        label = accounts.claude_config_label(home.path) if kind == "claude" else agent_accounts.codex_home_role_label(home.path)
-        return ClaudeUp(str(row.current_session), entry["pane_id"], label, start_state=ClaudeStartState.ALREADY_RUNNING)
+        with build_folders.hold_checkout_publication(folder):
+            entry["name"] = request.name
+            if entry["pane_id"]:
+                pane_record.write(client.session, entry)
+            row = staff.ensure("producer", name=request.name, runtime_id=native,
+                worktree=staff.PresentWorktree(remote.local_machine(), folder),
+                doc=staff.LiveDoc(remote.local_machine(), request.folder),
+                expected_owner=source_owner, recover_committed=recover_committed)
+            if entry["pane_id"]:
+                expectation = pane_launch.ProducerLaunchRequest(row.id, native, kind, folder, home.path)
+                with pane_launch.producer_launch_request(expectation):
+                    row = pane_launch.staff_admitted(row)
+                client.remember_row_tab(str(row.id), entry["pane_id"])
+            else:
+                row = staff.set_home(row.id, home)
+            _producer_admission_path(request.name).unlink(missing_ok=True)
+            label = accounts.claude_config_label(home.path) if kind == "claude" else agent_accounts.codex_home_role_label(home.path)
+            return ClaudeUp(str(row.current_session), entry["pane_id"], label, start_state=ClaudeStartState.ALREADY_RUNNING)
     except (OSError, ValueError, herdr_types.HerdrFailure) as error:
         raise ValueError(f"session {identity}, pane {pane}: producer adoption is unproved: {error}") from error
 
@@ -584,12 +585,12 @@ def _locked_first_producer_resume(request: ProducerFirstStart, *, to: str, why: 
         if row is None:
             return _first_producer_resume(request, to=to, client=client,
                                           opening=opening, marker=marker, resend_opening=resend_opening)
-        with staff.row_operation(str(row.id)):
-            if not path.exists() and isinstance(opening, herdr.NoOpeningPrompt) and (not isinstance(request, ProducerFamilyChange)
-                                      or row.current_session != request.session):
+        if not path.exists() and isinstance(opening, herdr.NoOpeningPrompt) and (not isinstance(request, ProducerFamilyChange)
+                                  or row.current_session != request.session):
+            with staff.row_operation(str(row.id)):
                 return _resume(str(row.id), to=to, why=why, requester=requester, client=client)
-            return _first_producer_resume(request, to=to, client=client, member=row,
-                                          opening=opening, marker=marker, resend_opening=resend_opening)
+        return _first_producer_resume(request, to=to, client=client, member=row,
+                                      opening=opening, marker=marker, resend_opening=resend_opening)
 
 
 @final
@@ -709,7 +710,10 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                            client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW,
                            member: StaffRow | SessionWithoutStaffRow = SESSION_WITHOUT_STAFF_ROW) -> ResumeResult:
     """Retain the pane before launch and admit only its proved native identity."""
+    from scripts.production.development_roles import is_test_role
+
     began = monotonic()
+    admission = ExitStack()
     try:
         if not (request.folder / "README.md").is_file():
             if marker is not None:
@@ -729,12 +733,29 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
         client = herdr.Herdr(herdr.shared_session()) if isinstance(client, herdr.LaunchClientSource) else client
         path = _producer_admission_path(request.name)
         recovering_admission = path.exists()
-        observed = request.source_owner if isinstance(request, ProducerFamilyChange) else member
-        source_owner = observed if isinstance(observed, staff.StaffRow) and isinstance(
-            observed.ownership, staff.RecordedOwnership) else None
-        if isinstance(request, ProducerFamilyChange) and not recovering_admission:
+        changing_family = isinstance(request, ProducerFamilyChange)
+        observed_owner = request.source_owner if changing_family else member
+        source_owner = observed_owner if (is_test_role(request.name) and isinstance(observed_owner, staff.StaffRow)
+                                          and isinstance(observed_owner.ownership, staff.RecordedOwnership)) else None
+        conflicts = [] if changing_family else producer_conflicts(request.name, client)
+        checkouts = [request.folder]
+        if isinstance(member, staff.StaffRow) and isinstance(member.worktree, staff.PresentWorktree):
+            checkouts.append(member.worktree.path)
+        if len(conflicts) == 1:
+            identity, pane = conflicts[0]
+            observed = producer_adoption_launch(identity, pane, client)
+            checkouts.append(Path(observed["cwd"]))
+        _ = admission.enter_context(build_folders.hold_checkout_publication(*checkouts))
+        if isinstance(member, staff.StaffRow):
+            _ = admission.enter_context(staff.row_operation(member.id))
+            current = staff.authority_snapshot().by_id(member.id)
+            if (current is None or current.kind != member.kind or current.name != member.name
+                    or current.worktree != member.worktree or current.current_session != member.current_session):
+                raise ValueError("the producer changed before admission")
+        if changing_family and not recovering_admission:
             _stop_producer_for_family_change(request)
-        conflicts = producer_conflicts(request.name, client)
+        if changing_family:
+            conflicts = producer_conflicts(request.name, client)
         if len(conflicts) > 1:
             raise ValueError("producer sessions conflict: " + "; ".join(
                 f"session {identity}, pane {pane}" for identity, pane in conflicts))
@@ -898,6 +919,8 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                         elapsed_seconds=monotonic() - began, start_state=ClaudeStartState.STARTED)
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
         return ResumeFailed(request.name, str(error))
+    finally:
+        admission.close()
 
 
 def _stop_producer_for_family_change(change: ProducerFamilyChange) -> None:

@@ -55,6 +55,7 @@ from scripts.build_queue.queue_place import RepositoryProgramRow
 from scripts.buildlog import repository
 from scripts.build_targets import build_targets, target_config
 from scripts.lib import atomic_file, conf, process_start
+from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.file_lock import LockResult, exclusive, exclusive_within
 from scripts.lib.process_group import fixture_process_lifeline
 from scripts.lib.shell_test_support import shell_functions
@@ -228,9 +229,7 @@ elif name == 'cargo':
             'status': 0, 'wall_s': 1, 'largest_process_peak_rss_kib': 1024}))
 '''
         for name in ('cargo', 'vulkaninfo', 'curl'):
-            executable = tools / name
-            _ = executable.write_text('#!' + sys.executable + '\n' + fake)
-            executable.chmod(0o700)
+            write_stdlib_tool(tools / name, fake)
         guest = folder / 'guest.py'
         _ = guest.write_text(trial.guest_program().replace(
             "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1))
@@ -534,21 +533,20 @@ while time.monotonic() < deadline:
         sys.exit(100)
 """
         for name in ('cargo', 'vulkaninfo', 'curl'):
-            executable = tools / name
-            _ = executable.write_text('#!' + sys.executable + '\n' + fake)
-            executable.chmod(0o700)
+            write_stdlib_tool(tools / name, fake)
         guest = folder / 'guest.py'
         meminfo = folder / 'meminfo'
         _ = meminfo.write_text('MemTotal: 8388608 kB\nMemAvailable: 1048576 kB\n')
         generated = trial.guest_program().replace(
             "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1)
-        generated = generated.replace("if sys.argv[1:] == ['--measure-output-sizes']:\n",
+        generated = generated.replace("Path('/proc/meminfo')", f'Path({str(meminfo)!r})', 1)
+        generated = generated.replace("progress_seconds = int(str(links['progress_seconds']))",
+                                      "progress_seconds = float(str(links['progress_seconds']))", 1)
+        _ = guest.write_text(generated.replace("if sys.argv[1:] == ['--measure-output-sizes']:\n",
             "if sys.argv[1:] == ['--measure-output-sizes']:\n"
             + "    if os.environ['FIXTURE_PROGRESS_MODE'] == 'slow sizes':\n"
             + "        assert Path(os.environ['FIXTURE_FINISHED']).exists()\n"
-            + "        time.sleep(30)\n", 1)
-        generated = generated.replace("Path('/proc/meminfo')", f'Path({str(meminfo)!r})', 1)
-        _ = guest.write_text(generated)
+            + "        time.sleep(30)\n", 1))
         compile_line = 'Compiling fixture v0.1.0'
         test_line = 'Running the fixture test'
         counted = 'PASS [   0.500s] (770/1395) fixture::shader_variants draws'
@@ -600,7 +598,9 @@ while time.monotonic() < deadline:
                 trial.write_json(folder / 'manifest.json', manifest)
                 short_run = progress_mode in ('short test', 'invalid JUnit time', 'lingering stderr')
                 interval = 30 if short_run else 1
-                if progress_mode == 'final count':
+                if progress_mode in ('record', 'split start', 'test count', 'retry count'):
+                    interval = 0.2
+                elif progress_mode == 'final count':
                     interval = TEST_HANG_GUARD_SECS + 1
                 trial.write_json(folder / 'links.json', {**links, 'progress_seconds': str(interval)})
                 count_lines = (retry_pass, retry_fail) if progress_mode == 'retry count' else (counted,)
@@ -807,10 +807,7 @@ while time.monotonic() < deadline:
             step=trial.ArchiveRunStep(stored),
             test_environment=(('FIXTURE_TEST_SETTING', 'enabled'), ('CARGO_BUILD_JOBS', '3'))).fields()}
         trial.write_json(folder / 'manifest.json', run_manifest)
-        archive_guest = trial.guest_program().replace(
-            "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1)
-        archive_guest = archive_guest.replace("Path('/proc/meminfo')", f'Path({str(meminfo)!r})', 1)
-        archive_guest = archive_guest.replace(
+        archive_guest = generated.replace(
             f'ARCHIVE_RUN_RESULT_PREPARE_SECONDS = {trial.ARCHIVE_RUN_RESULT_PREPARE_SECONDS}\n',
             'ARCHIVE_RUN_RESULT_PREPARE_SECONDS = 1\n', 1).replace(
             f'ARCHIVE_RUN_SIGNAL_GRACE_SECONDS = {trial.ARCHIVE_RUN_SIGNAL_GRACE_SECONDS}\n',
@@ -855,6 +852,7 @@ hashlib.file_digest = slow_archive_checksum
                 deadline_case = mode.endswith(' deadline')
                 stop_at = int(time.time()) + (4 if deadline_case else TEST_HANG_GUARD_SECS)
                 trial.write_json(folder / 'links.json', {**links, 'archive_get': str(upload),
+                    'progress_seconds': '0.2' if mode == 'test counts' else links['progress_seconds'],
                     'archive_stop_at': str(stop_at), 'archive_storage_cost_usd': '0.0042'})
                 slow_checksum = ({'PYTHONPATH': str(tools), 'FIXTURE_ARCHIVE_PATH': str(archive_path)}
                                  if mode == 'checksum deadline' else {})

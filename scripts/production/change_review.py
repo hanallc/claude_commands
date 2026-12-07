@@ -53,7 +53,7 @@ from importlib import import_module
 from itertools import combinations
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, TypeVar, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, Protocol, TypedDict, TypeVar, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -575,29 +575,49 @@ def _line_value(doc: Path, *, sources: list[Path] | None = None,
     return None
 
 
+class ResolvedPublicationList(NamedTuple):
+    path: Path
+
+
+class NoPublicationList(NamedTuple):
+    pass
+
+
 def list_path(doc: Path, *,
               record: staff.StaffSnapshot | None = None, sources: list[Path] | None = None) -> Path | None:
-    """Return the root showrunner's list, or the document's path when its owner cannot be resolved.
+    """Read the document and resolve its review list."""
+    try:
+        lines = doc.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        if sources is not None:
+            sources.append(doc)
+        raise
+    result = list_path_from_lines(doc, lines, record=record, sources=sources)
+    return result.path if isinstance(result, ResolvedPublicationList) else None
 
-    Return None when the document has no Change review line.
-    Report a different path in that line.
+
+def list_path_from_lines(doc: Path, lines: list[str], *,
+                         record: staff.StaffSnapshot | None = None,
+                         sources: list[Path] | None = None) -> ResolvedPublicationList | NoPublicationList:
+    """Resolve the root showrunner's review list from the document lines.
+
+    Use the path in the Change review field if the lookup fails.
+    Warn if the field and the resolved list name different paths.
     """
-    value = _line_value(doc, sources=sources)
+    value = _line_value(doc, sources=sources, lines=lines)
     if value is None:
-        return None
+        return NoPublicationList()
     named = Path(value).expanduser() if value else None
     try:
         derived = list_file(showrunner_of(doc, record=record), sources=sources)
-    except OSError:
-        if sources is not None:
+    except (OSError, ChangeReviewError) as error:
+        if isinstance(error, OSError) and sources is not None:
             raise
-        return named
-    except ChangeReviewError:
-        return named
+        return ResolvedPublicationList(named) if named is not None else NoPublicationList()
     if named is not None and named.absolute() != derived.absolute():
         print(f"change review: {doc} names {named} in its Change review line; the list is {derived}",
               file=sys.stderr)
-    return derived
+    return ResolvedPublicationList(derived)
 
 
 def next_number(text: str) -> int:
@@ -5725,9 +5745,9 @@ def _visible(options: CommandLine, key: review.QuestionKey) -> Visible:
         console_text.require(f"## {item.change}\n\n{item.check}\n\nYou see: {item.see}", "change",
                              identity=key, title=item.change, refusal=ChangeReviewError)
     except ChangeReviewError as error:
-        if not key.refusal_scope:
+        if not options.request_id:
             raise
-        raise ChangeReviewError(f"{error}\nRepeat the add with --request-id {key.refusal_scope}.") from error
+        raise ChangeReviewError(f"{error}\nRepeat the add with --request-id {options.request_id}.") from error
     return item
 
 
@@ -6144,7 +6164,8 @@ def _run(options: CommandLine) -> int:
             if merged:
                 _require_main(repo, merged)
             path = _list(options)
-            key = replace(console_text.key_for_identity("change", f"{path.resolve()}/add"), refusal_scope=request_id)
+            refusal_scope = options.request_id or f"caller:{staff.caller_identity()}"
+            key = replace(console_text.key_for_identity("change", f"{path.resolve()}/add"), refusal_scope=refusal_scope)
             item, rank = _visible(options, key), _rank_option(options, path)
             record = staff.snapshot()
             production = production_doc(options.production, record=record)

@@ -42,7 +42,6 @@ from typing import TYPE_CHECKING, Literal, TextIO, TypedDict, cast, final, overr
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from scripts.aws_target import gate_box, ledger
 from scripts.build_queue import admission_records, execution_identity
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.build_targets import target_config
@@ -1289,6 +1288,13 @@ def guest_group_signal_command() -> str:
 
 def run_shell(settings: GuestSettings, source: CheckoutSource, bootstrap_bytes: int, armed: ArmedGuestAttempt) -> str:
     object_format = 'sha256' if len(source.commit) == 64 else 'sha1'
+    # Call both functions so an older runner cannot skip the placement check.
+    guest_entry = '''from pathlib import Path
+import sys
+from scripts.build_targets.mac_linux import check_guest_placement, run_guest
+
+request = Path(sys.argv[1])
+raise SystemExit(check_guest_placement(request) or run_guest(request))'''
     checkout = f'''set -euo pipefail
 if [ ! -f .git/mac-linux-owned ]; then
     if [ -n "$(find . -mindepth 1 -maxdepth 1 ! -name .git -print -quit)" ] ||
@@ -1380,8 +1386,7 @@ git reset --hard -q "$origin_main"
 check_guest_git_config
 git archive {shlex.quote(source.runner_commit)} scripts config | tar -xf - -C "$bootstrap"
 umask 022
-"$bootstrap/scripts/lib/py" "$bootstrap/{RUNNER_PATH}" "$bootstrap/request.json" --check-placement
-"$bootstrap/scripts/lib/py" "$bootstrap/{RUNNER_PATH}" "$bootstrap/request.json"'''
+VERIFY_PY_ENTRY="$bootstrap/{RUNNER_PATH}" "$bootstrap/scripts/lib/py" -c {shlex.quote(guest_entry)} "$bootstrap/request.json"'''
     lock = guest_attempt_command('lock', armed, RUN_LOCK_FD)
     start = guest_attempt_command('start', armed, RUN_LOCK_FD)
     locked_run = f'''set -euo pipefail
@@ -1988,6 +1993,8 @@ def guest_permission_consumed(assignment: PlacementAssignment, claim: ProviderCl
 def guest_start_execution(armed: ArmedGuestAttempt, attempt: str, folder_payload: bytes
                           ) -> execution_identity.CloudExecution | execution_identity.GuestExecution:
     if folder_payload:
+        from scripts.aws_target import ledger
+
         fields = ledger.mapping(cast(object, json.loads(folder_payload)))
         folder, home = fields.get('folder'), fields.get('home')
         if not isinstance(folder, str) or not isinstance(home, str):
@@ -2151,6 +2158,7 @@ def _release_guest_launch(launch: GuestLaunchRecovery) -> None:
 def _read_guest_end(episode: str, attempt: int, *, for_alert: bool = False, require_holder_ended: bool = False,
                     claim_id: str = ''
                     ) -> EndProofSaved | Pending | GuestEndRecovery | GuestLaunchRecovery | GuestLaunchUnrecorded:
+    from scripts.aws_target import ledger
     from scripts.build_queue.execution_identity import attempt_key
     from scripts.build_queue.placement import Pending
 
@@ -3410,6 +3418,8 @@ def completed_run(reply: GuestReply, request: GuestRequest, source: CandidateSou
 
 
 def reply_run(reply: GuestReply, request: GuestRequest, source: CandidateSource) -> MacLinuxGateRun:
+    from scripts.aws_target import gate_box, ledger
+
     row = ledger.mapping(cast(object, json.loads(reply.result)))
     for key in ('attempt', 'commit', 'tree', 'origin_main'):
         if row.get(key) != request[key]:
@@ -3437,6 +3447,8 @@ def record_guest_gate(repo: Path, source: CandidateSource, request: GuestRequest
                       samples: GuestGateSamples, record: RecordSelection) -> None:
     """Write the guest verdict and module times to the controller's Buildlog."""
     try:
+        from scripts.aws_target import gate_box, ledger
+
         at = samples.start.at
         row = gate_box.completion_record(run, request['attempt'], source.commit, source.tree, TARGET, at,
                                          samples.end.at, request['mode'])
@@ -4393,6 +4405,8 @@ def run_copy(request_path: Path, reply: int) -> None:
                                  selected=ALL_MODULES if selection == 'all' else SelectedModules(tuple(selection)),
                                  module_time_limit_s=request['module_time_limit_s'],
                                  time_limit=GateTimeLimit(request['run_time_limit_seconds']))
+            from scripts.aws_target import gate_box
+
             with report.lock:
                 print(json.dumps({'attempt': request['attempt'], 'commit': commit, 'tree': tree, 'origin_main': origin_main,
                                   'verdict': 'pass' if run.passed else 'fail', 'gate': gate_box.encode_run(run)}),
