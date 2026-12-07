@@ -335,21 +335,40 @@ class CheckpointGateTests(unittest.TestCase):
             run.assert_called_once_with(command, cwd=fixture.root, capture_output=True, text=True, check=False,
                                         pass_fds=())
 
-    def test_claude_gate_without_enabled_targets_refuses_before_start(self) -> None:
+    def test_claude_gate_queues_when_all_targets_are_off(self) -> None:
         with PlacementFixture() as fixture:
-            _ = write_config_fixture(fixture.root / "build_targets.conf",
+            registry = fixture.root / "build_targets.conf"
+            _ = write_config_fixture(registry,
                 "targets=mac-linux,natedev\nenabled.mac-linux=off\nenabled.natedev=off\n")
-            _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
+            write_gate(fixture.root, GATE, 0)
+
+            def reopen_target(request: admission_wire.PlacementRequest) -> admission_wire.LocalPlacementGranted:
+                self.assertEqual(tuple(candidate.destination.target for candidate in request.constraints.candidates),
+                                 ("mac-linux", "natedev"))
+                waiting, = fixture.server.handle_request(request)
+                assert isinstance(waiting, admission_wire.PlacementWait), waiting
+                self.assertEqual(waiting.position, 1)
+
+                _ = write_config_fixture(registry, "enabled.natedev=on\n")
+                granted, = fixture.server.handle_request(request)
+                assert isinstance(granted, admission_wire.LocalPlacementGranted), granted
+                self.assertEqual(granted.assignment.destination, local_candidate(fixture).destination)
+                self.assertEqual(granted.assignment.since, waiting.since)
+                return granted
+
+            def run_step(command: list[str], _folder: Path, _locks: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
+                return run_gate_step(self, command[2:])
+
             with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
                   mock.patch.object(build_folders, "repo_word", return_value="claude"),
-                  mock.patch.object(subprocess, "run",
-                      return_value=subprocess.CompletedProcess(GATE, 0, "", "")) as run):
-                with self.assertRaises(checkpoint_gate.Stop) as refused:
-                    _ = checkpoint_gate.run_test_command(list(GATE), fixture.root)
-            run.assert_not_called()
-            self.assertEqual(refused.exception.state, "blocked")
-            self.assertEqual(refused.exception.detail,
-                             "No enabled build target can run this Claude gate. Check enabled.* in build_targets.conf.")
+                  mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
+                  mock.patch.object(treekey, "tree_key", return_value="fixture-source"),
+                  mock.patch.object(first_step, "_placement_grant", side_effect=reopen_target) as place,
+                  mock.patch.object(admission_client, "cancel_placement", return_value=admission_wire.Ok()),
+                  mock.patch.object(checkpoint_gate, "run_gate_step_command", side_effect=run_step)):
+                result = checkpoint_gate.run_test_command(list(GATE), fixture.root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            place.assert_called_once()
 
 
 @final

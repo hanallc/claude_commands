@@ -50,13 +50,13 @@ class BumpGateTests(unittest.TestCase):
                     self.assertEqual(test_steps.call_args.args[2], (tuple(GATE),))
                     complete.assert_called_once()
 
-    def test_bump_gate_with_all_targets_off_records_and_sends_blocked(self) -> None:
+    def test_bump_gate_with_an_invalid_registry_records_and_sends_blocked(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             record_path = root / "bump-gate.json"
             checkpoint_gate.save_record(record_path, bump_record(root))
             _ = write_config_fixture(root / "build_targets.conf",
-                "targets=mac-linux,natedev\nenabled.mac-linux=off\nenabled.natedev=off\n")
+                "targets=mac-linux,natedev\nkind.natedev=invalid\n")
             members = {
                 "owner": SimpleNamespace(name="showrunner", current_session="owner-session"),
                 "unit": SimpleNamespace(name="unit", current_session="unit-session"),
@@ -73,10 +73,12 @@ class BumpGateTests(unittest.TestCase):
             tests.assert_not_called()
             record = checkpoint_gate.read_record(record_path)
             self.assertEqual(record["result"], "blocked")
+            self.assertIn("kind.natedev", record["detail"])
             self.assertEqual(record["delivered_to"], ["unit", "showrunner"])
             notices = [cast(list[str], call.args[0]) for call in send.call_args_list]
             self.assertEqual([argv[argv.index("--to") + 1] for argv in notices],
                              ["session:unit-session", "session:owner-session"])
             for argv in notices:
-                self.assertIn("Bump gate blocked: unit; tip tip; test: No enabled build target can run this Claude gate.",
-                              argv[argv.index("--text") + 1])
+                notice = argv[argv.index("--text") + 1]
+                self.assertIn("Bump gate blocked: unit; tip tip; test:", notice)
+                self.assertIn("kind.natedev", notice)
