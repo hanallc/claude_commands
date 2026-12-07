@@ -215,7 +215,7 @@ __PAGE_TITLE__
   <table>
     <thead><tr><th>Account</th><th>Used by</th><th>Can do</th></tr></thead>
     <tbody>
-      <tr><td><code>build-scaler</code></td><td>The gate and the hourly jobs on natedev and the Mac</td><td>Start and stop gate boxes. Read prices, quotas and box state. Read and write gate files. Only the listed types in the listed regions. <span class="later">not in AWS yet</span></td></tr>
+      <tr><td><code>build-scaler</code></td><td>The gate and the hourly jobs on natedev and the Mac</td><td>Start and stop gate boxes. Read prices, quotas, box state and image storage. Read and write gate files. Only the listed types in the listed regions. <span class="later">not in AWS yet</span></td></tr>
       <tr><td><code>build-cost-reader</code> <span class="later">not in AWS yet</span></td><td>The hourly bill refresh</td><td>Read the AWS bill, at most 24 times a day. Nothing else.</td></tr>
       <tr><td><code>build-admin</code></td><td>nate, by hand, with his passphrase</td><td>Make, change and remove the AWS setup. Ask AWS for a quota change.</td></tr>
       <tr><td><code>aws-build-plan</code></td><td>The preview of a setup change</td><td>Show what a setup change will do. It changes nothing.</td></tr>
@@ -880,17 +880,10 @@ function drawScope() {
 
 function hoursTable(rows) {
   const headers = ["type", "region", "AWS billed", "our records", "difference"];
-  const hasReserved = rows.some(row => row.cells[5] !== "—");
-  if (hasReserved) headers.push("Hana reserved");
-  const table = tableElement([{
+  return tableElement([{
     headers, right: headers.map((_header, index) => index).slice(2),
     rows: rows.map(row => row.cells), region_axis: "type-region-rows",
   }], false);
-  if (hasReserved) {
-    table.querySelector("thead th:last-child").title =
-      "The check adds these hours reserved for Hana in this region to our recorded hours when it checks for a higher bill.";
-  }
-  return table;
 }
 
 function hoursAnswer(compared, higherBills, limitPercent) {
@@ -910,7 +903,7 @@ function hoursAnswer(compared, higherBills, limitPercent) {
     ? `No. AWS billed ${difference(lowerBills)} less than our records, in ${rowCount(lowerBills)}.`
     : `No. AWS billed ${billed} hours and our records show ${recorded} hours.`;
   if (Number(billed) > Number(recorded)) {
-    return answer + ` No row is more than ${limitPercent} above the sum of its recorded hours and the hours reserved for Hana.`;
+    return answer + ` No row is more than ${limitPercent} above its recorded hours.`;
   }
   return answer;
 }

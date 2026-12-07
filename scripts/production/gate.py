@@ -89,7 +89,8 @@ from scripts.lib import process_group
 from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import copies
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
-from scripts.lib import build_folders, cancellation, conf, git_files, land_main, unit_runs, waiting_rows
+from scripts.herdr.pane_launch import BERTH_SESSION_ENV, CODE_MODE_ENV
+from scripts.lib import build_folders, cancellation, conf, git_files, land_main, session_folder, unit_runs, waiting_rows
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, gate_job_for_command, gate_job_from_process, gate_natedev_only_flag,
@@ -1560,6 +1561,14 @@ def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
 
 
 GATE_MODULE_OWNER = "gate module"
+_MODULE_CALLER_VARIABLES = frozenset({
+    *copies.CALLER_ROUTE_VARIABLES,
+    CODE_MODE_ENV, BERTH_SESSION_ENV, session_folder.FOLDER_ENV,
+    "BASH_ENV", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_NAME", "CLAUDE_ENV_FILE",
+    "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID",
+    "HERDR_AGENT_PANE", "HERDR_ENV", "HERDR_PANE_ID", "HERDR_SESSION", "HERDR_SOCKET_PATH",
+    "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "TMUX", "TMUX_PANE", "TMP", "TEMP",
+})
 # One process imports each test module, so its bytecode file gives no gain.
 _TEST_MODULE_PATH = re.compile(r"(^|/)test_[^/]*[.]py$")
 # Flags 3 mark a bytecode file that checks the hash of its source at each import.
@@ -1620,7 +1629,10 @@ def compile_bytecode(repo: Path) -> None:
 
 
 def test_module_environment(root: Path, environment: dict[str, str]) -> dict[str, str]:
-    """Give a module a private build log, private roots, and tripwires for tools and live memory."""
+    """Use private roots and remove the caller's launch variables.
+
+    Set tripwires for build tools and live memory.
+    """
     root = root.absolute()
     buildlog = root / "buildlog"
     buildlog.mkdir()
@@ -1639,10 +1651,9 @@ raise SystemExit(99)
         _ = executable.write_text(script)
         executable.chmod(0o755)
     cargo = str(root / "target")
-    # A module that a gate box or a timer runs inherits no owner; its queue requests still name one.
-    owner = admission_records.named_owner(environment, GATE_MODULE_OWNER)
-    # A module can run gate code, so it gets none of the caller's gate targets or placement.
-    inherited = {name: value for name, value in environment.items() if name not in copies.CALLER_ROUTE_VARIABLES}
+    inherited = {name: value for name, value in environment.items() if name not in _MODULE_CALLER_VARIABLES}
+    # Keep an explicit queue owner. Otherwise, name the module as the owner of its requests.
+    owner = admission_records.named_owner(inherited, GATE_MODULE_OWNER)
     roots = private_roots(root)
     return {**inherited, **owner, "PYTHONDONTWRITEBYTECODE": "1",
             build_folders.GATE_MODULE_FOLDER_ENV: str(root),
@@ -2490,7 +2501,17 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     plan = admission_client.caller_step_plan()
     if isinstance(plan, admission_records.NoStepPlan):
         plan = admission_records.StepPlan(1, 1)
-    with ((gate_recovery(repo) if shared else private_gate_recovery(repo, gate_parent)) as recovery, record_suite(),
+    box_gate = isinstance(suite_location, GateBoxParent)
+    # A custom box root can differ from its memory mount. Pass its checked boundary to the modules.
+    gate_info = gate_parent.stat() if box_gate and build_folders.gate_module_mount(gate_parent) != gate_parent else None
+    with ((build_folders.use_gate_publication_root(gate_parent) if box_gate else nullcontext()),
+          # The box account owns the box's host record, so a nested test box keeps its own record.
+          (build_folders.use_box_publication_home(Path.home()) if box_gate else nullcontext()),
+          (build_folders.use_guest_publication_home(suite_location.account_home)
+           if isinstance(suite_location, MacLinuxGuestGateParent) else nullcontext()),
+          (build_folders.verified_guest_removal_root(gate_parent, (gate_info.st_dev, gate_info.st_ino))
+           if gate_info is not None else nullcontext()),
+          (gate_recovery(repo) if shared else private_gate_recovery(repo, gate_parent)) as recovery, record_suite(),
           gate_temporary(recovery, folder_tool, gate_parent) as temporary,
           ExitStack() as module_folders,
           admission_client.declared_step(plan),

@@ -27,6 +27,7 @@ from unittest.mock import patch
 
 
 from scripts.direct.wait_for_test_state import wait_until
+from scripts.lib import build_folders, conf_fixture
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.process_group import send_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -691,6 +692,86 @@ runpy.run_path(sys.argv.pop(1), run_name="__main__")
 
 
 class ModuleRunnerFolderTests(unittest.TestCase):
+    def test_gate_root_hold_excludes_module_creation_and_cleanup(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        gate = root / "gate"
+        parent = gate / "suite"
+        parent.mkdir(parents=True)
+        folder = parent / "case"
+        stage = parent / ".removing-1-0123456789abcdef"
+        environment = direct_test_fixture_environment(root)
+        home = root / "home"
+        home.mkdir()
+        environment["HOME"] = str(home)
+        owner = module_run.GateModuleLease(parent)
+        hold = build_folders.hold_publication_names
+
+        with (patch.dict(os.environ, environment, clear=True),
+              conf_fixture.host_account_home(home),
+              patch.object(build_folders, "gate_module_mount", return_value=gate),
+              patch.object(build_folders, "removal_stage_path", return_value=stage),
+              build_folders.independent_publications()):
+            with build_folders.host_publications(), hold((build_folders.PublicationName(gate, folder),)):
+                with (build_folders.independent_publications(),
+                      self.assertRaises(build_folders.PublicationNameHeld), module_run.runner_folder(owner, folder.name)):
+                    self.fail("the module created its folder under a competing hold")
+            self.assertFalse(folder.exists())
+            with module_run.runner_folder(owner, folder.name):
+                for name in (folder, stage):
+                    with (build_folders.host_publications(), self.assertRaises(build_folders.PublicationNameHeld),
+                          hold((build_folders.PublicationName(gate, name),))):
+                        self.fail(f"{name} was free during module use")
+            self.assertFalse(folder.exists())
+
+    def test_gate_runner_holds_the_folder_and_stage_during_setup_and_cleanup(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))).resolve()
+        parent = root / "build" / "module"
+        parent.mkdir(parents=True)
+        folder = parent / "case"
+        stage = parent / ".removing-1-0123456789abcdef"
+        environment = direct_test_fixture_environment(root)
+        home = root / "home"
+        home.mkdir()
+        environment.update(HOME=str(home), GATE_MODULE_TEMP_DIR=str(root), CONF_READ_LOG=str(folder / "reads"))
+        remove = build_folders.remove_build_folder
+        mkdir = os.mkdir
+        observed: list[str] = []
+
+        def require_holds(event: str) -> None:
+            names = build_folders.path_change_names((folder, stage))
+            self.assertEqual(len(names), 2)
+            for name in names:
+                with self.assertRaises(build_folders.PublicationNameHeld), build_folders.hold_publication_names(
+                        (name,), borrow=False):
+                    self.fail(f"{name.path} was available")
+            observed.append(event)
+
+        def checked_mkdir(path: str | Path, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+            if path == folder.name and dir_fd is not None:
+                require_holds("mkdir")
+            mkdir(path, mode, dir_fd=dir_fd)
+
+        def checked_remove(path: Path, **kwargs: object) -> bool:
+            self.assertEqual(kwargs["reserved_stage"], stage)
+            require_holds("cleanup")
+            parent_proof = cast(build_folders.AuthorizedRemovalParent, kwargs["parent"])
+            expected = cast(os.stat_result, kwargs["expected"])
+            return remove(path, parent=parent_proof, expected=expected, repair_access=True, reserved_stage=stage)
+
+        with (patch.dict(os.environ, environment, clear=True),
+              patch.object(os, "mkdir", checked_mkdir),
+              patch.object(build_folders, "removal_stage_path", return_value=stage),
+              patch.object(build_folders, "remove_build_folder", side_effect=checked_remove) as cleanup):
+            with module_run.runner_folder(module_run.GateModuleLease(parent), folder.name) as allocated:
+                self.assertEqual(allocated, folder)
+                self.assertTrue(allocated.is_dir())
+                unrelated = build_folders.path_change_names((parent / "other-case",))
+                with build_folders.hold_publication_names(unrelated):
+                    self.assertTrue(unrelated)
+            cleanup.assert_called_once()
+        self.assertEqual(observed, ["mkdir", "cleanup"])
+        self.assertFalse(folder.exists())
+
     def test_runner_recovers_an_ended_owners_folder_and_keeps_a_held_folder(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         checkout = root / "worktrees/claude/verify/work"

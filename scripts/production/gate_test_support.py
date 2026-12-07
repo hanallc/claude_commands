@@ -10,7 +10,7 @@ from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.build_queue import admission_records
 
 from scripts.agents import remote
-from scripts.copies.copies_test_support import CALLER_RUN_VARIABLES, copies_environment
+from scripts.copies.copies_test_support import CALLER_RUN_VARIABLES, copies_environment, copy_fixture_snapshot
 
 from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass
@@ -472,11 +472,10 @@ def restore_seed(snapshot: Path, root: Path) -> None:
     holds fixture tools that tests rewrite. A linked file has no write bits
     (seal_runtime), so a write to it fails and cannot change the seed.
     """
-    seed = os.fspath(snapshot)
-    _ = shutil.copytree(snapshot, root, ignore=lambda folder, _names: ["tools"] if folder == seed else [])
+    copy_fixture_snapshot(snapshot, root, symlinks=False, omit_root=("tools",))
     _ = subprocess.run([CP, "-al", "--", str(snapshot / "tools"), str(root / "tools")], check=True)
     remove_tree(root / "tools" / "bin")
-    _ = shutil.copytree(snapshot / "tools" / "bin", root / "tools" / "bin")
+    copy_fixture_snapshot(snapshot / "tools" / "bin", root / "tools" / "bin", symlinks=False)
 
 
 def remove_tree(path: Path) -> None:
@@ -788,7 +787,7 @@ class MergeGateFixture(unittest.TestCase):
         _ = install_test_runner(self.checkout)
 
     def save_fixture_seed(self, snapshot: Path) -> None:
-        _ = shutil.copytree(self.fixture_root, snapshot)
+        copy_fixture_snapshot(self.fixture_root, snapshot, symlinks=False)
         seal_runtime(snapshot)
 
     def install_tool_runtime(self) -> None:

@@ -28,7 +28,8 @@ from unittest import mock
 
 from scripts.direct import phase_reservation, plan_history  # noqa: E402
 from scripts.agents import worker_lifecycle
-from scripts.lib import atomic_file
+from scripts.copies.copies_test_support import copy_fixture_snapshot
+from scripts.lib import atomic_file, build_folders, conf_fixture
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
@@ -90,6 +91,8 @@ def make_fixture_worktree(source: Path, unit: str, short_name: str) -> Path:
     main = worktree_records.main_checkout(source)
     _ = subprocess.run(["git", "-C", str(main), "config", "remote.origin.url", str(main.with_suffix(".git"))],
                        check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+    config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
+    _ = write_config_fixture(config, conf_fixture.main_checkout_setting(main.name, main))
     return worktrees.make(main.name, unit, short_name,
                           worktrees.FrozenWorktreeSource(source, phase_reservation.commit_id(source, "HEAD")))
 
@@ -112,7 +115,7 @@ class WorktreeAttributionTests(unittest.TestCase):
         cls.template = folder / "template"
         cls.case.mkdir()
         main = cls.case / "rust" / "fixture"
-        with fixture_git_patch(cls.case), mock.patch.dict(
+        with build_folders.independent_publications(), fixture_git_patch(cls.case), mock.patch.dict(
                 os.environ, model_worktree_environment(cls.case, cls.case / "config")):
             main.mkdir(parents=True)
             for command in (
@@ -131,8 +134,9 @@ class WorktreeAttributionTests(unittest.TestCase):
     def setUp(self) -> None:
         root = self.case
         # Git records absolute paths, so the copy goes back to the path where the template was made.
-        _ = shutil.copytree(self.template, root, symlinks=True)
+        copy_fixture_snapshot(self.template, root)
         self.addCleanup(shutil.rmtree, root)
+        _ = self.enterContext(build_folders.independent_publications())
         isolate_fixture_git(self, root)
         self.session = root / "run"
         self.main = root / "rust" / "fixture"
@@ -444,10 +448,13 @@ class WorktreeAttributionTests(unittest.TestCase):
 
     def test_claim_uses_the_unit_word_from_completed_records(self) -> None:
         main = self.session.parent / ".claude"
+        config = self.case / "config/build_folders.conf"
+        _ = config.write_text("\n".join(line for line in config.read_text().splitlines()
+                                        if not line.startswith("repo_word.claude_commands=")) + "\n")
         _ = subprocess.run(["git", "clone", "-q", str(self.first), str(main)], check=True, capture_output=True,
                            timeout=TEST_HANG_GUARD_SECS)
         _ = subprocess.run(["git", "-C", str(main), "remote", "set-url", "origin",
-                            str(main.parent / "claude_commands.git")], check=True, capture_output=True,
+                            str(main.parent / "claude.git")], check=True, capture_output=True,
                            timeout=TEST_HANG_GUARD_SECS)
         source = worktrees.FrozenWorktreeSource(main, phase_reservation.commit_id(main, "HEAD"))
         _ = (worktree_records.state_folder() / "invalid.json").write_text("{")
@@ -1442,7 +1449,7 @@ class PhaseRepairTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = self.case
         # Git records absolute paths, so the copy goes back to the path where the template was made.
-        _ = shutil.copytree(self.template, self.root, symlinks=True)
+        copy_fixture_snapshot(self.template, self.root)
         self.addCleanup(shutil.rmtree, self.root)
         isolate_fixture_git(self, self.root)
         model = model_worktree_variables(self.root, self.root / "config")

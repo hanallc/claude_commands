@@ -1,7 +1,8 @@
 """Apply the shared configuration fixture rules."""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from decimal import Decimal, DecimalException
 from functools import lru_cache
 import math
@@ -25,6 +26,30 @@ class FixtureSetting(Protocol):
 
 type SettingsReader = Callable[[str], Mapping[str, FixtureSetting]]
 type NumberReader = Callable[[str], Decimal]
+
+
+def main_checkout_setting(word: str, checkout: Path) -> str:
+    """Set the main checkout for a fixture repo."""
+    return f"main_checkout.{word}={checkout}\n"
+
+
+@contextmanager
+def host_account_home(home: Path) -> Generator[None]:
+    """Set the home in the fixture host account record."""
+    import os
+    import pwd
+    from unittest.mock import patch
+
+    get_account = pwd.getpwuid
+
+    def account(uid: int) -> pwd.struct_passwd:
+        original = get_account(uid)
+        if uid != os.getuid():
+            return original
+        return pwd.struct_passwd((*original[:5], str(home), original.pw_shell))
+
+    with patch.object(pwd, "getpwuid", account):
+        yield
 
 
 APPROVED_MODEL_PROFILES = """
@@ -267,7 +292,7 @@ TEST_CONFIG_DEFAULTS = {
         "about.build-step=Runs a build step\n"
     ),
     "build_targets.conf": (
-        "targets=hana-aws,mac,mac-linux,natedev\n"
+        "targets=mac,mac-linux,natedev\n"
         "# what: The repositories we build or test ourselves. The Build limits table shows one row for each.\n"
         "repositories=claude_commands hana bevy bevy_brp cargo-liner nateroids obsidian_knife studio\n"
         "pinned_targets=hana-gpu\n"
@@ -285,7 +310,6 @@ TEST_CONFIG_DEFAULTS = {
         "enabled.natedev=on\n"
         "enabled.mac=on\n"
         "enabled.claude-aws=on\n"
-        "enabled.hana-aws=on\n"
         "enabled.hana-gpu=on\n"
         "lanes.natedev.claude_commands=unlimited\n"
         "lanes.natedev.hana=unlimited\n"
@@ -297,7 +321,6 @@ TEST_CONFIG_DEFAULTS = {
         "# range: 0.01..10\n"
         "cap.claude-aws.claude_commands=0.80\n"
         "needs.claude-aws.claude_commands=cpu\n"
-        "lanes.hana-aws.hana=1\n"
         "lanes.hana-gpu.hana=1\n"
         "# range: 0.01..10\n"
         "cap.hana-gpu.hana=0.25\n"
@@ -316,9 +339,6 @@ TEST_CONFIG_DEFAULTS = {
         "lanes.mac-linux.claude_commands=1\n"
         "lanes.exempt_unit=natemerge\n"
         "enabled.mac-linux=on\n"
-        "kind.hana-aws=ssh\n"
-        "platform.hana-aws=linux\n"
-        "settings.hana-aws=hana_aws.conf\n"
         "notices.mac=on\n"
         "hold_sender_timeout_seconds=30\n"
         "sync.connect_timeout_s=10\n"
@@ -334,7 +354,6 @@ TEST_CONFIG_DEFAULTS = {
         "sync.hosts.aws=aws-build\n"
         "sync.hosts.mac=Mac,Nates-MacBook-Pro-2023,mac,macbook\n"
         "sync.hosts.natedev=natedev\n"
-        "vault.question_production=natedev\n"
     ),
     "buildlog.conf": "index_read_wait_seconds=1\n",
     "change_review.conf": (
@@ -514,42 +533,6 @@ TEST_CONFIG_DEFAULTS = {
         "type_checker_heap_mib=6144\n"
         "scan_roots=build_queue/test_queue_evidence.py:scripts/build_queue build_queue/test_queue_evidence.py:scripts/lint build_queue/test_queue_evidence.py:config build_queue/test_queue_place.py:scripts/build_queue build_queue/test_queue_place.py:scripts/lint build_queue/test_queue_place.py:config exclude/test_exclude.py:scripts/exclude feature_log/test_feature_log.py:scripts/feature_log feature_log/test_inventory.py:scripts/feature_log hooks/test_push_gate.py:scripts/hooks hooks/test_push_gate.py:scripts/notify issue_score/test_experiment.py:scripts/issue_score issue_score/test_score_issues.py:scripts/issue_score maintenance/test_vault_commit.py:scripts/maintenance message/test_install_codex_agents.py:scripts/message message/test_install_codex_agents.py:codex new_rust_project/test_rust_generate.py:scripts/new_rust_project new_rust_project/test_rust_generate.py:templates review_links/test_review_link.py:scripts/review_links review_links/test_review_link.py:config usage/test_collect_mac.py:scripts/usage aws_target/test_admin_secrets.py:scripts/aws_target aws_target/test_admin_secrets.py:config aws_target/test_box.py:scripts/aws_target aws_target/test_box.py:config build_hold/test_hold_enforcer.py:scripts/build_hold build_hold/test_hold_enforcer.py:scripts/agents build_hold/test_hold_enforcer.py:scripts/direct build_hold/test_hold_enforcer.py:scripts/production build_hold/test_target_hold.py:scripts/build_hold build_hold/test_target_hold.py:scripts/mac_test build_hold/test_target_hold.py:scripts/build_targets build_hold/test_target_hold.py:config mac_test/test_target_state.py:scripts/mac_test mac_test/test_target_state.py:scripts/build_targets mac_test/test_target_state.py:config message/test_postmaster.py:scripts/message message/test_postmaster.py:config aws_target/test_cloud_gate.py:scripts/aws_target aws_target/test_cloud_gate.py:config notify/test_push_texts.py:scripts/notify notify/test_push_texts.py:scripts/message production/test_merge_checkpoint_batch.py:scripts/production production/test_merge_checkpoint_batch.py:scripts/style issue_score/test_experiment.py:config/issue_score.conf issue_score/test_score_issues.py:config/issue_score.conf maintenance/test_vault_commit.py:config/agent_notes.conf review_links/test_review_link.py:scripts/lib/py usage/test_collect_mac.py:scripts/lib/py\n"
         "live_state_checks=scripts.build_queue.admission_service\n"
-    ),
-    "hana_aws.conf": (
-        "host=aws-hana\n"
-        "execution_transport=hana-control\n"
-        "kinds=check,lint\n"
-        "guard_grace_seconds=30\n"
-        "mount_timeout_seconds=15\n"
-        "stop_poll_seconds=10\n"
-        "control_poll_seconds=1\n"
-        "start_timeout_seconds=30\n"
-        "controller_tick_timeout_s=30\n"
-        "aws_timeout_s=10\n"
-        "stop_wait_timeout_s=30\n"
-        "setup_idle_wait_timeout_s=30\n"
-        "intent_lookup_timeout_s=30\n"
-        "image_upload_timeout_s=60\n"
-        "image_wait_interval_s=10\n"
-        "source_download_timeout_s=30\n"
-        "source_upload_timeout_s=30\n"
-        "result_transfer_timeout_s=30\n"
-        "source_git_timeout_s=30\n"
-        "ami_id=\n"
-        "ami_owner_id=\n"
-        "availability_zone=us-east-2c\n"
-        "execution_shell=ci\n"
-        "fallback_instance_types=c7a.4xlarge,m7i.4xlarge,m6a.4xlarge\n"
-        "image_upload_tool=/etc/nixos#nixosConfigurations.aws-hana.pkgs.coldsnap\n"
-        "instance_type=m7a.4xlarge\n"
-        "region=us-east-2\n"
-        "repository_identity=https://github.com/hanallc/hana\n"
-        "source_allowed_environment=RUSTFLAGS RUSTDOCFLAGS CARGO_INCREMENTAL RUST_BACKTRACE\n"
-        "source_allowed_ignored=target/ .direnv/ __pycache__/ **/__pycache__/ .claude/settings.local.json .unit.toml\n"
-        "source_forbidden_paths=.claude/settings.local.json .direnv/ .aws/ .env .env.* **/.env **/.env.* *.pem **/*.pem *.key **/*.key\n"
-        "stack_name=hana-build\n"
-        "subnet_id=\n"
-        "vpc_id=\n"
     ),
     "hana_instances.conf": "stop_grace_seconds=5\n",
     "hana_instances.conf": (

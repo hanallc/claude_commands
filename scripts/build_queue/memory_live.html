@@ -242,9 +242,6 @@ __PAGE_FRAME_STYLE__
 .tip dt, .tip dd { white-space: normal; }
 .tip dt { max-width: min(13rem, 51vw); }
 .tip dd { min-width: 0; }
-/* The user, 11-30 (List 875): a tooltip with machine run times keeps each line on one line. */
-#tip > .tip:has(dd.machine-run) { max-width: min(40rem, var(--tip-width, 40rem)); }
-.tip:has(dd.machine-run) :is(dt, dd) { max-width: none; white-space: nowrap; overflow-wrap: normal; }
 #tip[data-running] > .tip:not(.call-tip) {
   grid-template-columns: max-content minmax(min-content, 1fr) max-content; max-width: min(36rem, var(--tip-width, 36rem));
 }
@@ -255,6 +252,11 @@ __PAGE_FRAME_STYLE__
 }
 #tip[data-running] > .tip:not(.call-tip) > dd.title { grid-column: 3; white-space: nowrap; }
 #tip[data-running] > .tip:not(.call-tip) > :is(.caption, .long, .program-memory) { grid-column: 1 / -1; }
+/* nate, 12-06 (List 2472): the run tooltip is narrow and stays inside the window.
+   A long value (Work, Bump, Folder, Testing, Machine 1) wraps onto more lines, and a word never breaks.
+   This replaces List 875 (each machine run on one line) and, here only, the List 1086 width of the longest line. */
+#tip[data-running] > .tip:not(.call-tip, :has(.program-memory)) { max-width: min(24rem, var(--tip-width, 24rem)); }
+#tip[data-running] > .tip:not(.call-tip, :has(.program-memory)) > dd:not(.title) { white-space: normal; overflow-wrap: break-word; }
 /* Targets show the Machine column icons, with a gap that leaves room for each badge. */
 .tip dt.target-icons { align-self: center; }
 .tip dd.target-icons { display: flex; justify-content: flex-end; align-items: center; gap: 12px; }
@@ -302,10 +304,10 @@ __PAGE_FRAME_STYLE__
 /* The user, 11-30 (List 893): memory bars of runs not on natedev are dim and see-through, so text under them stays clear. */
 .seg-remote { background: color-mix(in srgb, var(--remote-memory) 35%, transparent); }
 /* The machine color map ignores case, so "AWS" matches "aws".
-   mac-linux is the Linux guest on the Mac, so it takes the mac color. claude-aws, hana-aws and hana-gpu are AWS boxes, so they take the aws color. */
+   mac-linux is the Linux guest on the Mac, so it takes the mac color. claude-aws and hana-gpu are AWS boxes, so they take the aws color. */
 .machine[data-machine="natedev" i] { color: var(--machine-natedev); }
 .machine:is([data-machine="mac" i], [data-machine="mac-linux" i]) { color: var(--machine-mac); }
-.machine:is([data-machine="aws" i], [data-machine="claude-aws" i], [data-machine="hana-aws" i], [data-machine="aws-hana" i], [data-machine="hana-gpu" i]) { color: var(--machine-aws); }
+.machine:is([data-machine="aws" i], [data-machine="claude-aws" i], [data-machine="hana-gpu" i]) { color: var(--machine-aws); }
 #tip .machine:not(.machine-icon) { color: inherit; }
 /* The icon fits the 20 px text line. */
 .machine-icon { position: relative; display: inline-flex; align-items: center; justify-content: center; width: var(--machine-icon-width); height: 24px;
@@ -1032,11 +1034,10 @@ const HANA_MACHINE_BADGES = new Map([["cpu", "🌸"], ["gpu", "⚡"]]);
 const MACHINE_ICONS = new Map([["natedev", {symbol: "linux"}], ["mac", {symbol: "apple"}],
   ["mac-linux", {symbol: "apple", badgeSymbol: "linux"}], ["aws", {symbol: "cloud"}],
   ["claude-aws", {symbol: "cloud", badgeSymbol: "linux"}],
-  ["hana-aws", {symbol: "cloud", defaultHanaKind: "cpu"}],
   ["hana-gpu", {symbol: "cloud", defaultHanaKind: "gpu"}]]);
 function machineIconStyle(name, kind) {
   const target = name?.toLowerCase();
-  const icon = MACHINE_ICONS.get(target === "aws-hana" ? "hana-aws" : target);
+  const icon = MACHINE_ICONS.get(target);
   if (!icon?.defaultHanaKind || kind === "unresolved") return icon;
   return {...icon, badge:HANA_MACHINE_BADGES.get(kind) ?? HANA_MACHINE_BADGES.get(icon.defaultHanaKind)};
 }

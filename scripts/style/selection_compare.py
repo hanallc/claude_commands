@@ -46,6 +46,7 @@ from scripts.style.unit_plans import unit_plan_path
 
 COMPARE_LOG = "selection_compare.log"
 DIFFERENCES_LOG = "selection_compare_differences.log"
+STAFF_COPY = "staff.json"
 SELECTION_EXIT_CODES = frozenset({0, 3, 4, 5, 6})
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT)
 type TrialScope = Callable[[list[str], dict[str, str], Path], subprocess.CompletedProcess[str]]
@@ -99,6 +100,7 @@ class SelectionSnapshot:
     tip: str
     ledger_relative: Path
     staff_file: Path
+    staff_copy: Path
     binary: Path
     capture: copies.LiveWorktreeCapture
     checkouts: copies.CapturedWorktrees
@@ -251,7 +253,7 @@ def snapshot(capture: copies.LiveWorktreeCapture, repo: Path, unit: str,
     if git(repo, "rev-parse", "HEAD").decode().strip() != tip:
         raise style_ledger.LedgerError(f"{repo}: HEAD changed while copying the selection inputs")
     return SelectionSnapshot(repo, plan, row.unit, row.staff_id, row.worktree.resolve(), tip, location,
-                             staff_file, style_reader.reader_binary().resolve(), capture, checkouts, mounts,
+                             staff_file, root / STAFF_COPY, style_reader.reader_binary().resolve(), capture, checkouts, mounts,
                              tuple(configuration), configuration_directory, "CONF_DIR" not in os.environ,
                              configuration_commits, effects)
 
@@ -281,6 +283,19 @@ class LiveStaffRecord:
             raise style_ledger.LedgerError(f"inconclusive: cannot read the live staff record {self.path}: {error}") from error
 
 
+def save_staff_copy(record: LiveStaffRecord, target: Path) -> bool:
+    """Copy the live staff record for the trials. Return whether it changed after the capture began."""
+    try:
+        with record.path.open("rb") as source:
+            identity = StaffRecordIdentity.read(source)
+            _ = source.seek(0)
+            with target.open("xb") as copy:
+                shutil.copyfileobj(source, copy)
+    except OSError as error:
+        raise style_ledger.LedgerError(f"inconclusive: cannot copy the live staff record {record.path}: {error}") from error
+    return identity != record.initial
+
+
 @contextmanager
 def live_staff_record() -> Generator[LiveStaffRecord]:
     if not staff.is_owner():
@@ -300,7 +315,8 @@ def live_staff_record() -> Generator[LiveStaffRecord]:
 
 @contextmanager
 def private_snapshot(repo: Path, unit: str) -> Generator[
-        tuple[style_ledger.LedgerLocation, SelectionSnapshot, LiveStaffRecord]]:
+        tuple[style_ledger.LedgerLocation, SelectionSnapshot, bool]]:
+    """Capture the selection inputs and a private staff copy. The flag reports a staff change during the capture."""
     with live_staff_record() as record, copies.live_worktree_capture() as capture:
         with conf_reads.record_reads(capture.root / "snapshot-config-reads"):
             shift_log = str(capture.root / "snapshot-config-shifts") if conf_reads.shift_reads_enabled() else ""
@@ -310,7 +326,7 @@ def private_snapshot(repo: Path, unit: str) -> Generator[
                 saved = snapshot(capture, live.repo, unit, live, record.path)
             finally:
                 _ = conf_reads.set_shift_read_log(previous)
-        yield live, saved, record
+        yield live, saved, save_staff_copy(record, saved.staff_copy)
 
 
 class SelectionInterrupted(BaseException):
@@ -413,7 +429,8 @@ def selection_view(saved: SelectionSnapshot, folder: Path, private: Path,
     for mount in saved.configuration:
         arguments.extend(mount.bind(folder, read_only=True))
     arguments.extend(("--tmpfs", str(locks)))
-    arguments.extend(("--ro-bind", str(saved.staff_file.resolve(strict=True)), str(saved.staff_file)))
+    # Each trial reads the staff copy from the capture, so a live staff change cannot reach it.
+    arguments.extend(("--ro-bind", str(saved.staff_copy), str(saved.staff_file)))
     # Redirect config traces inside the namespace, where the trial can write them.
     for name in (conf_reads.CONF_READ_LOG, conf_reads.CONF_SHIFT_READ_LOG):
         if os.environ.get(name):
@@ -534,7 +551,7 @@ COMPARISON_PATHS: tuple[tuple[ComparisonPath, CaptureStart], ...] = (
 def compare_trials(repo: Path, unit: str, start: CaptureStart, run: SelectionRunner, *,
                    reject_queued_sync: bool = False) -> tuple[str, ComparisonResult]:
     bwrap = _bubblewrap()
-    with private_snapshot(repo, unit) as (live, saved, record):
+    with private_snapshot(repo, unit) as (live, saved, staff_changed):
         folder = saved.capture.root
         if start is CaptureStart.NEW_WORK:
             prepare_new_work(saved, folder)
@@ -547,7 +564,6 @@ def compare_trials(repo: Path, unit: str, start: CaptureStart, run: SelectionRun
                     trial.effects.output.rstrip().endswith("queued main sync") for trial in (python, rust)):
                 raise style_ledger.LedgerError("new-work capture: queued main sync blocked selection")
             changes = tuple(differences(python.effects, rust.effects))
-            staff_changed = record.changed()
             status = ("staff changed" if staff_changed else "differ") if changes else "same"
     stamp = datetime.now(user_zone()).isoformat(timespec="seconds")
     label = f"{stamp} tip {saved.tip}"

@@ -9,10 +9,11 @@ import argparse
 import re
 import sys
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, TypedDict, cast, get_args
 
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.notify import review
 
 Kind = Literal["question", "reply", "change", "proposal", "investigation answer",
@@ -145,19 +146,28 @@ def key_for_identity(kind: Kind, identity: str) -> review.QuestionKey:
     return review.QuestionKey(f"{kind}/{identity}", "")
 
 
+def draft_field_key(draft: review.QuestionKey, field: str) -> review.QuestionKey:
+    """Keep each field refusal under the same draft."""
+    key = draft_key(draft.name, draft.text, field)
+    return replace(key, refusal_scope=draft.text)
+
+
 def _refusal_path(key: review.QuestionKey) -> Path:
-    if key.refusal_scope:
-        identity = review.question_part_digest((key.name, key.text, key.refusal_scope))
-    elif key.request_key == key.text and re.fullmatch(r"[0-9a-f]{64}", key.text):
+    folder = review.state_path() / "console-refusals"
+    if key.request_key == key.text and re.fullmatch(r"[0-9a-f]{64}", key.text):
+        if key.refusal_scope:
+            return folder / "draft-fields" / key.refusal_scope / key.text
         # Keep the file name from draft_key.
         identity = key.text
+    elif key.refusal_scope:
+        identity = review.question_part_digest((key.name, key.text, key.refusal_scope))
     elif key.request_key:
         identity = review.question_part_digest((key.name, key.request_key))
     elif isinstance(key.title_change, review.QuestionTitleChange):
         identity = replace(key, text=key.title_change.former_title).digest
     else:
         identity = key.digest
-    return review.state_path() / "console-refusals" / identity
+    return folder / identity
 
 
 def clear_refusal(key: review.QuestionKey) -> None:
@@ -170,6 +180,15 @@ def clear_refusal(key: review.QuestionKey) -> None:
             review.save_question_review(former, review.QuestionAccepted(""))
     except OSError as error:
         print(f"Could not clear the text review refusal. {error}", file=sys.stderr)
+
+
+def clear_draft_field_refusals(draft: review.QuestionKey) -> None:
+    """Clear refusals for fields the caller omitted on the successful save."""
+    folder = _refusal_path(draft).parent / "draft-fields" / draft.text
+    for marker in folder.glob("*"):
+        digest = marker.name
+        if re.fullmatch(r"[0-9a-f]{64}", digest):
+            clear_refusal(review.QuestionKey(draft.name, digest, request_key=digest, refusal_scope=draft.text))
 
 
 def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None, title: str = "",
@@ -232,6 +251,72 @@ def require(text: str | Sequence[str], kind: Kind, *, identity: str | review.Que
             reasons.append(reason)
     if reasons:
         raise refusal(" ".join(reasons))
+
+
+@dataclass(frozen=True)
+class Settled:
+    """The words to save, and the reason when the reader was unavailable."""
+    words: str
+    unavailable: str | None = None
+
+
+def _saved_form_path(text: str, key: review.QuestionKey) -> Path:
+    identity = review.question_part_digest((key.name, key.text, key.request_key, text.strip()))
+    return review.state_path() / "console-saved-forms" / identity
+
+
+def saved_form(text: str, key: review.QuestionKey) -> str:
+    """Return the words that an earlier settle saved for this text, else the text (List 2495).
+
+    Every answer path maps its words through this before it looks for a repeat.
+    So a repeat with the same original words is a success with no second save.
+    """
+    try:
+        return _saved_form_path(text, key).read_text(encoding="utf-8") or text
+    except (FileNotFoundError, NotADirectoryError):
+        return text
+    except OSError as error:
+        print(f"Could not read the saved form of an answer. {error}", file=sys.stderr)
+        return text
+
+
+def settle(text: str, kind: Kind, *, key: review.QuestionKey) -> Settled:
+    """Return the words to save at the first call. Never refuse them (List 2495).
+
+    A failed draft saves the reader's rewrite when the rewrite passes the same check.
+    With no such rewrite, the words save as given.
+    """
+    earlier = saved_form(text, key)
+    if earlier != text:
+        return Settled(earlier)
+    result = check(text, kind, key=key)
+    if isinstance(result, review.QuestionReviewUnavailable):
+        return Settled(text, result.reason)
+    reason = refusal_reason(result, kind)
+    if not reason:
+        return Settled(text)
+    rewrite = simple_form(text, kind, key, reason)
+    if not rewrite:
+        return Settled(text)
+    try:
+        path = _saved_form_path(text, key)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_text_atomic(path, rewrite, new_file_mode=0o600)
+    except OSError as error:
+        print(f"Could not save the rewritten answer form. {error}", file=sys.stderr)
+    return Settled(rewrite)
+
+
+def simple_form(text: str, kind: Kind, key: review.QuestionKey, reason: str) -> str:
+    """Return the reader's rewrite of a failed draft when it passes the check once, else ""."""
+    try:
+        rewrite = review.rewrite_question(review.QuestionKey(key.name + "/simple-form", key.text), text, kind,
+                                          failures=reason).strip()
+    except (OSError, ValueError):
+        return ""
+    if not rewrite or rewrite == text.strip():
+        return ""
+    return "" if refusal_reason(check(rewrite, kind), kind) else rewrite
 
 
 def refusal_reason(result: review.QuestionOutcome, kind: Kind) -> str:

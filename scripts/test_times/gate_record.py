@@ -260,6 +260,20 @@ def module_read_record(configs: object, folders: object, contents: object) -> Mo
     return ModuleReadRecord(config_record, folder_record, content_record)
 
 
+def used_read_record(configs: object, paths: list[str]) -> ModuleReadRecord:
+    """Convert a used-read list to the records the folder matcher reads."""
+    folders: list[str] = []
+    files: list[str] = []
+    for path in paths:
+        if path.endswith("/**"):
+            folders.append(path[:-2])
+        elif path.endswith("/"):
+            folders.append(path[:-1] or ".")
+        else:
+            files.append(path)
+    return module_read_record(configs, folders, files)
+
+
 def folder_scan_strings(scans: RecordedFolderScans) -> list[str]:
     """Encode the named folder states in the existing JSON format."""
     return sorted(folder.path if isinstance(folder, ListedDirectory)
@@ -344,11 +358,14 @@ def kept_read_set_text(host_folder: Path, field: ReadSetField, digest: object) -
     if not isinstance(digest, str) or not READ_SET_DIGEST.fullmatch(digest):
         return None
     try:
-        text = read_set_path(host_folder, digest).read_text(encoding="utf-8")
+        data = read_set_path(host_folder, digest).read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            return None
+        text = data.decode("utf-8")
         canonical = read_set_text(field, cast(object, json.loads(text)))
-    except (OSError, UnicodeDecodeError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
-    return text if canonical == text and read_set_digest(text) == digest else None
+    return text if canonical == text else None
 
 
 @dataclass(frozen=True)

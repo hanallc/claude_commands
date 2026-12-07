@@ -444,13 +444,14 @@ class DetachedRunsTests(unittest.TestCase):
 
     def test_verify_supervisor_reports_the_copy_when_cleanup_cannot_lock(self) -> None:
         original = self.root / "installed"
-        pin = self.root / "verify-scripts.fixture"
-        pin.mkdir()
-        self.stamp_pin(pin, original)
         record = self.record(["bash", str(original / "scripts/direct/verify.sh"), "check"])
         real_flock = fcntl.flock
 
         for interrupted in (False, True):
+            pin = self.root / f"verify-scripts.fixture-{interrupted}"
+            pin.mkdir()
+            self.stamp_pin(pin, original)
+
             def refuse_cleanup(lock: IO[str], operation: int) -> None:
                 if Path(lock.name).name != ".sweep-lock":
                     real_flock(lock, operation)

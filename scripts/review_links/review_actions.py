@@ -860,8 +860,10 @@ def _add_submission_list_row(saved: review_submissions.SavedSubmission, route: r
     evidence = REVIEW_PATH + "?show=all#" + urlencode({"show": "open", "jump": key})
     words = saved.words
     keeper = route["keeper"]
-    title = review_submissions.submission_title(words)
-    # An Enhancement saves as a bug whose words start "Enhancement:".
+    # An Enhancement saves with words that start "Enhancement:".
+    word_cut = (saved.kind == new_item_dialog.SubmissionKind.BUG
+                or the_list.title_type(words.lstrip()) == the_list.ItemType.ENHANCEMENT)
+    title = review_submissions.submission_title(words, word_cut=word_cut)
     named = the_list.title_type(title)
     return the_list.file_review_item(keeper, title,
                                      owner=route["owner"], producer=route["producer"],

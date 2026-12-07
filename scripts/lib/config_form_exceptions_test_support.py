@@ -88,11 +88,6 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
         "Read config/design_roles/designer.md as data.", ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
-        "scripts/aws_target/hana_render.py", ("build_folders.conf", "build_targets.conf", "copies.conf", "hana_aws.conf"),
-        "Read build_folders.conf, build_targets.conf, copies.conf and hana_aws.conf to render settings for a guest host.",
-        ExceptionLifetime.PERMANENT,
-    ),
-    ReaderException(
         "scripts/direct/pass_record.py", ("direct.conf",),
         "Hash the exact bytes of config/direct.conf.",
         ExceptionLifetime.PERMANENT,
@@ -165,18 +160,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/aws_target/gpu_size_trial.py", "GPU_CLOSURE_COPY_PART_BYTES",
         "The regional copy uses 1 GiB parts, raised to stay within the 10,000-part S3 limit.",
-    ),
-    InternalLiteral(
-        "scripts/aws_target/hana_protocol.py", "CONTROL_MAX_BYTES",
-        "The Hana control message format has a fixed size limit.",
-    ),
-    InternalLiteral(
-        "scripts/aws_target/hana_protocol.py", "COMMAND_ENVELOPE_RESERVE_BYTES",
-        "Reserve space for the Hana control envelope.",
-    ),
-    InternalLiteral(
-        "scripts/aws_target/hana_result.py", "RESULT_MAX_BYTES",
-        "The Hana result sender and receiver share this message size limit.",
     ),
     InternalLiteral(
         "scripts/aws_target/ledger.py", "_GATE_JOURNAL_TAIL_BYTES",

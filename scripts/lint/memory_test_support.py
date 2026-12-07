@@ -17,6 +17,20 @@ from scripts.lib.atomic_file import atomic_sample
 from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
 
+def require_prefix_before_legacy(*paths: Path) -> None:
+    """Prove the prefix is held when the caller takes a legacy lock."""
+    for path in paths:
+        names = build_folders.path_change_names((path,))
+        if not names:
+            raise AssertionError(f"{path}: the fixture has no managed prefix")
+        with build_folders.independent_publications():
+            try:
+                with build_folders.hold_publication_names(names):
+                    pass
+            except build_folders.PublicationNameHeld:
+                continue
+        raise AssertionError(f"{path}: the prefix must precede the legacy lock")
+
 if TYPE_CHECKING:
     from scripts.build_queue.admission_records import AdmissionPolicy, MemoryConfig
 
@@ -86,6 +100,11 @@ def write_config_fixture(path: Path, overrides: str = "", *, template: str | Non
     # A fixture service can read the file at any time, so a reader sees the old file or the new one.
     atomic_sample(path, text)
     return len(text)
+
+
+def write_main_checkout_fixture(directory: Path, word: str, checkout: Path) -> None:
+    """Add a main checkout to a private configuration folder."""
+    _ = write_config_fixture(directory / "build_folders.conf", conf_fixture.main_checkout_setting(word, checkout))
 
 
 def copy_config_file_fixture(source: Path, destination: Path) -> Path:
