@@ -35,7 +35,7 @@ from scripts.build_queue.admission_test_support import AdmissionFixture, private
 from scripts.build_targets import target_config
 from scripts.copies import copies
 from scripts.copies.copies_test_support import (
-    CALLER_RUN_VARIABLES, AdmissionWaitReached, copies_environment, stop_before_copy,
+    CALLER_RUN_VARIABLES, AdmissionWaitReached, copies_environment, copy_folders, stop_before_copy,
 )
 from scripts.build_queue import step_estimator
 from scripts.mac_test import eligibility, offload
@@ -540,8 +540,7 @@ class CopyOrderTests(unittest.TestCase):
         def observe(reply: wire.Wait, *, since: float | None = None) -> None:
             self.assertIsNotNone(since)
             self.assertGreater(reply.snapshot.peak.bytes, 0)
-            self.assertFalse(self.copy_root.exists(), f"the waiting caller created a copy: {self.copy_root}")
-            self.assertEqual(list(self.copy_root.glob("*.lease.json")), [])
+            self.assertEqual(copy_folders(self.copy_root), [], "the waiting caller created a copy")
             raise AdmissionWaitReached("the private admission wait has no copy")
 
         with (mock.patch.dict(os.environ, {**environment, "MERGE_CHECKPOINT_VERIFY": str(CHECKOUT / "scripts/direct/verify.sh")}),
@@ -656,11 +655,11 @@ placement_once
             assert isinstance(reply, wire.ViewReply)
             waiting, = reply.reading.view.waiting
             self.assertEqual(waiting.job, StepJob("test-all"))
-        self.assertFalse(self.copy_root.exists())
+        self.assertEqual(copy_folders(self.copy_root), [])
         self.assertEqual(list(build_folders.held_folder_leases()), [])
         process.kill()
         _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-        self.assertFalse(self.copy_root.exists())
+        self.assertEqual(copy_folders(self.copy_root), [])
         self.assertFalse(list(self.copy_root.glob("*/*/*.lease.json")))
 
     def test_term_ends_a_waiting_run_and_it_leaves_the_queue(self) -> None:
@@ -676,7 +675,7 @@ placement_once
         _ = self.queue.run_pass()
         with self.queue.loop_turn():
             self.assertEqual(self.queue.server.waiters, {})
-        self.assertFalse(self.copy_root.exists())
+        self.assertEqual(copy_folders(self.copy_root), [])
         self.assertEqual(list(build_folders.held_folder_leases()), [])
 
     def test_term_stops_the_command_child_before_the_run_frees_its_copy(self) -> None:
@@ -726,7 +725,7 @@ placement_once
             process = self.start((sys.executable, str(self.source / "gate.py"), "--tests-only"),
                 "--apply-uncommitted", str(self.source))
         self.assertTrue(self.waiting.wait(TEST_HANG_GUARD_SECS))
-        self.assertFalse(self.copy_root.exists())
+        self.assertEqual(copy_folders(self.copy_root), [])
         with self.queue.loop_turn():
             write_pressure_reading(self.queue.readings.pressure_path)
             self.queue.server.wake_loop()
@@ -793,7 +792,7 @@ placement_once
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         errors = notice.decode(errors="replace") + errors
         self.assertEqual(process.returncode, 75, output + errors)
-        self.assertFalse(self.copy_root.exists())
+        self.assertEqual(copy_folders(self.copy_root), [])
         self.assertFalse(list(self.copy_root.glob("*/*/*.lease.json")))
         with self.queue.loop_turn():
             # The launcher itself waited in the queue. Read the disconnect its exit left first:
@@ -1029,14 +1028,14 @@ placement_once
         self.assertEqual((snapshot / "src/lib.rs").read_text(), "pub fn unstaged() {}\n")
         self.assertEqual((snapshot / "src/new.rs").read_text(), "pub fn new() {}\n")
         self.assertFalse((snapshot / "src/main.rs").exists())
-        self.assertFalse(self.copy_root.exists())
+        self.assertEqual(copy_folders(self.copy_root), [])
         leave.touch()
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 75, output + errors)
         self.assertEqual(copies.git(tools.root, "count-objects", "-v"), before)
         self.assertEqual((tools.root / ".git/index").read_bytes(), index)
         self.assertFalse(snapshot.parent.exists())
-        self.assertFalse(self.copy_root.exists())
+        self.assertEqual(copy_folders(self.copy_root), [])
         self.assertNotIn("GIT_OBJECT_DIRECTORY", os.environ)
 
     def test_next_allocation_removes_a_stopped_verify_waiters_source_copy(self) -> None:
@@ -1059,7 +1058,7 @@ placement_once
         self.assertFalse(leftover.exists())
         self.assertFalse(leftover.with_name(leftover.name + ".lease.json").exists())
         self.assertFalse(leftover.with_name(leftover.name + ".lock").exists())
-        self.assertFalse(self.copy_root.exists())
+        self.assertEqual(copy_folders(self.copy_root), [])
 
     def test_verify_waiter_leaves_without_a_copy_lease_or_folder(self) -> None:
         tools = self.verify_source()
@@ -1070,7 +1069,7 @@ placement_once
             process = self.start(("bash", str(CHECKOUT / "scripts/direct/verify.sh"), "check", "sample"))
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 75, output + errors)
-        self.assertFalse(self.copy_root.exists())
+        self.assertEqual(copy_folders(self.copy_root), [])
         self.assertFalse(list(self.copy_root.glob("*/*/*.lease.json")))
         self.assertFalse(list((self.root / "session").rglob("Cargo.toml")))
         with self.queue.loop_turn():
@@ -1397,7 +1396,7 @@ placement_once
         snapshot = Path(request.constraints.repository)
         self.assertEqual(snapshot.name, "source")
         self.assertEqual(build_folders.build_folder_state(snapshot.parent), "held")
-        self.assertFalse(self.copy_root.exists())
+        self.assertEqual(copy_folders(self.copy_root), [])
 
         write_pressure_reading(self.queue.readings.pressure_path)
         self.queue.server.wake_loop()
@@ -1611,7 +1610,7 @@ placement_once
                 self.assertEqual((checkout / "src/lib.rs").read_text(), "pub fn changed() {}\n")
                 self.assertEqual((checkout / "src/merged.rs").read_text(), "pub fn merged() {}\n")
                 self.assertEqual(treekey.tree_key(str(checkout)), treekey.committed_tree_key(tree.encode("ascii")))
-            self.assertFalse(self.copy_root.exists())
+            self.assertEqual(copy_folders(self.copy_root), [])
 
     def test_remote_grant_source_key_matches_the_prepared_copy(self) -> None:
         tools = self.verify_source()
@@ -1769,7 +1768,7 @@ placement_once
                         self.assertTrue(any(row.get("kind") == "step" and row.get("tree_key") == local_key
                                             for row in records), records)
                     else:
-                        self.assertFalse(self.copy_root.exists())
+                        self.assertEqual(copy_folders(self.copy_root), [])
                     cwd, supplied_root, executed_key, library, merged, binary = cast(
                         list[str], json.loads(observed.read_text()))
                     self.assertEqual(cwd, supplied_root)
