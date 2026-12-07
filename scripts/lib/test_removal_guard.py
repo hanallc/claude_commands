@@ -19,7 +19,7 @@ from unittest import mock
 
 from scripts.build_targets.target_config import SshTarget
 from scripts.disks import cleanup_old_folders
-from scripts.lib import build_folders, cargo_output, conf, conf_fixture, removal_guard, scratch, session_move
+from scripts.lib import build_folders, build_folders_test_support, cargo_output, conf, removal_guard, scratch, session_move
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test import eligibility, offload
@@ -46,7 +46,7 @@ class RemovalGuardTests(unittest.TestCase):
         self.target.mkdir(parents=True)
         self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.home), "CONF_DIR": str(self.fixture),
                                                      "XDG_CONFIG_HOME": str(self.home / ".config")}))
-        _ = self.config.write_text(conf_fixture.worktree_build_root_settings(self.root)
+        _ = self.config.write_text(build_folders_test_support.worktree_build_root_settings(self.root)
                                    + f"roots.workspace={self.home / 'worktrees'}\n"
                                    + "# range: 0.001..60\nlocks.probe_wait_seconds=0.25\n"
                                    + "# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n")

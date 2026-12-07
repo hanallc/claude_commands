@@ -33,7 +33,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 
-from scripts.lib import conf_fixture, ssh_text
+from scripts.lib import build_folders_test_support, conf_fixture, ssh_text
 from scripts.copies.copies_test_support import copy_fixture_snapshot
 from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers
 
@@ -898,7 +898,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
         main = source if source is not None else self.home / "rust/origin"
         _ = write_config_fixture(config / "build_folders.conf",
             f"roots.workspace={self.trees}\nroots.build={build}\nmain_checkout.origin={main}\n"
-            + conf_fixture.worktree_build_root_settings(build)
+            + build_folders_test_support.worktree_build_root_settings(build)
             + f"roots.gate={self.root / 'gate'}\n"
             + f"roots.scratch={scratch_root}\nroots.scratch.{host_key}={scratch_root}\n"
             + f"roots.session={session_root}\nroots.session.{host_key}={session_root}\n"
@@ -929,7 +929,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
     def make_output_fixture(self, build: Path | None = None) -> Path:
         build = self.root / "build" if build is None else build
         config = Path(self.environment["CONF_DIR"]) / "build_folders.conf"
-        _ = write_config_fixture(config, conf_fixture.worktree_build_root_settings(build))
+        _ = write_config_fixture(config, build_folders_test_support.worktree_build_root_settings(build))
         return build
 
     def next_flat_fixture(self) -> None:
