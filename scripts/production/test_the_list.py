@@ -2720,6 +2720,26 @@ the_list.fire_scheduled(timedelta(minutes=2))
         saved = the_list.load(MORTY.id, item.id)
         self.assertEqual((saved.latest_status, saved.next_step), (revised[1], revised[3]))
 
+    def test_automatic_list_add_refusals_use_distinct_draft_ids(self) -> None:
+        command = ("add", "--item-type", "Task", "--source", "nate", "--owner", RUNNER.id)
+        ids: list[str] = []
+        refused = review.QuestionReviewFailed("", ("Name the panel.",))
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=refused) as reader):
+            for title in ("Keep the icons visible", "Show the current image"):
+                code, _, errors = self.command(*command, "--title", title)
+                self.assertEqual(code, 1)
+                match = re.search(r"--draft-id ([0-9a-f]{32})", errors)
+                assert match is not None, errors
+                ids.append(match[1])
+            self.assertNotEqual(ids[0], ids[1])
+            self.assertEqual(the_list.records(MORTY.id), [])
+            title = "Keep the settings icons visible"
+            code, output, errors = self.command(*command, "--title", title, "--draft-id", ids[0])
+            self.assertEqual((code, errors), (0, ""))
+            self.assertEqual(reader.call_count, 2)
+        self.assertEqual(the_list.load(MORTY.id, output.strip()).title, title)
+
     def test_done_when_saves_every_result_on_add_and_update(self) -> None:
         done = ("The operator can open the List, find the correct item, and see who owns the next step. "
                 "The producer can update that step and confirm that the List shows the new text after a reload.")

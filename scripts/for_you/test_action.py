@@ -460,24 +460,29 @@ class ActionTests(unittest.TestCase):
                         "verdict": "rewrite" if failed else "send", "title": "", "action": None,
                         "body": "The release needs your approval." if failed else text, "questions": [],
                         "failed_rules": [{"rule": "console-standard-5", "quote": text}] if failed else [],
-                    }, failure="missing" if unavailable else "none")
+                    }, failure="timeout" if unavailable else "none")
                     return response(argv, timeout=timeout, env=env)
 
                 verdict_store = root / "notify" / ("unavailable" if unavailable else "available")
                 with (self.subTest(unavailable=unavailable),
                       patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(verdict_store)}),
+                      patch.object(action, "card_url", return_value="http://fixture/review"),
                       redirect_stderr(io.StringIO()) as errors):
-                    self.assertEqual(self.cli_add("staff-a", command="go", runner=runner, tab="fusion"), (2, ""))
+                    code, output = self.cli_add("staff-a", command="go", runner=runner, tab="fusion")
                     self.assertEqual(reviewed, [APPROVES, AFTER_GO, IF_NOTHING])
                     if unavailable:
-                        for option in ("--you-approve", "--after-go", "--if-nothing"):
-                            self.assertIn(f"{option}: text check unavailable:", errors.getvalue())
-                        self.assertIn("claude unavailable", errors.getvalue())
+                        self.assertEqual((code, errors.getvalue()), (0, ""))
+                        self.assertIn("http://fixture/review", output)
+                        saved, = self.store.list()
+                        self.assertEqual(saved.decision, DECISION)
+                        records = (verdict_store / "review.jsonl").read_text().splitlines()
+                        self.assertEqual([json.loads(line)["verdict"] for line in records], ["unreviewed: timeout"] * 3)
                     else:
+                        self.assertEqual((code, output), (2, ""))
                         self.assertIn(f"--you-approve: console-standard-5: {APPROVES}", errors.getvalue())
                         self.assertIn(f"--if-nothing: console-standard-5: {IF_NOTHING}", errors.getvalue())
                         self.assertNotIn("--after-go:", errors.getvalue())
-                    self.assertEqual(self.store.list(), ())
+                        self.assertEqual(self.store.list(), ())
 
     def test_cli_add_accepts_an_edit_after_one_model_refusal(self) -> None:
         revised = "You approve access for the release."

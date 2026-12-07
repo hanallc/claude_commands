@@ -578,8 +578,9 @@ def file_review_proposal(folder: Path, recipient: staff.StaffId, title: str, wor
     key = console_text.key_for_identity("proposal", f"{recipient}/{details.request_id}")
     from_command = isinstance(details.notice, new_item_dialog.SubmissionNotice) and details.notice.from_command
     if not from_command:
-        console_text.require(f"## {title}\n\n{words}", "proposal", identity=key,
-                             title=title, refusal=Refusal)
+        first_line = words.lstrip().partition("\n")[0].strip()
+        review_title = first_line if first_line.startswith(title) else title
+        console_text.require(words.strip(), "proposal", identity=key, title=review_title, refusal=Refusal)
     slug = " ".join(re.sub(r"[^\w ]", " ", title.lower()).split())[:50].rstrip() or "proposal"
     today = datetime.now(user_zone()).date()
     why = review_events.require_waiting_why(waiting_why)

@@ -10999,7 +10999,8 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evi
     return changes
 
 
-def _review_cli_fields(identity: tuple[str, ...], changes: ItemChanges, add_evidence: str = "") -> list[review.QuestionKey]:
+def _review_cli_fields(identity: tuple[str, ...], changes: ItemChanges, add_evidence: str = "", *,
+                       draft_id: str = "") -> list[review.QuestionKey]:
     """Check the fields before filing and retain the refused fields for retry."""
     fields = [
         ("title", changes.get("title", "")), ("next_step", changes.get("next_step", "")),
@@ -11025,6 +11026,8 @@ def _review_cli_fields(identity: tuple[str, ...], changes: ItemChanges, add_evid
         if reason := console_text.refusal_reason(outcome, "list field"):
             reasons.append(f"{name}: {reason}")
     if reasons:
+        if draft_id:
+            reasons.append(f"Repeat the add with --draft-id {draft_id}.")
         raise ListError("\n".join(reasons))
     return keys
 
@@ -11444,7 +11447,9 @@ def _parser(prog: str) -> argparse.ArgumentParser:
         if name == "update":
             _ = command.add_argument("--description", help="the description shown in Studio")
         if name == "add":
-            _ = command.add_argument("--number", type=int)
+            draft = command.add_mutually_exclusive_group()
+            _ = draft.add_argument("--number", type=int)
+            _ = draft.add_argument("--draft-id", default="", help="Reuse the draft ID from the text review feedback.")
         elif name == "park":
             _ = command.add_argument("--until", required=True, help="a date, a time with a UTC offset, or delivered")
         elif name == "close":
@@ -11868,8 +11873,15 @@ def main(argv: list[str] | None = None) -> int:
             owner = changes.get("owner")
             if owner is None:
                 raise ListError(OWNER_REFUSAL)
-            draft_identity = (keeper, f"L{number}") if isinstance(number, int) else (keeper, "new", caller.id, owner)
-            review_keys = _review_cli_fields(draft_identity, changes, add_evidence or "")
+            draft_id = ""
+            if isinstance(number, int):
+                draft_identity = (keeper, f"L{number}")
+            else:
+                draft_id = cast(str, args.draft_id) or secrets.token_hex(16)
+                if not re.fullmatch(r"[0-9a-f]{32}", draft_id):
+                    raise ListError("--draft-id must contain 32 lowercase hexadecimal digits")
+                draft_identity = (keeper, "new", caller.id, draft_id)
+            review_keys = _review_cli_fields(draft_identity, changes, add_evidence or "", draft_id=draft_id)
             if add_evidence is not None:
                 changes["evidence"] = _append_evidence(changes.get("evidence", ""), add_evidence)
             schedule_edits = _cli_schedule_edits(args)

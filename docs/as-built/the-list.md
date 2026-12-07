@@ -27,7 +27,8 @@ Only nate can change a Description that he saved in Studio.
 Before the first save, Description shows the report words or the words that filed the item.
 The model can refuse each CLI List field once. The next save of that field can use revised text.
 The List keeps its character limits and fixed text checks.
-The `/new_item` command can receive one model refusal per draft. A session can have one refused draft per type and assignee.
+The `/new_item` and automatic List `add` commands return a draft ID with model feedback. Pass it with `--draft-id` to file an edit.
+Change `add` uses `--request-id` to identify the draft across edits.
 The model sees the first line as a title once. The saved item keeps nate's words.
 The shared Console text check allows one model refusal per draft. Use the feedback to edit the draft.
 The fixed text rules and length limits apply on each call. A successful save clears the refusal.

@@ -146,7 +146,9 @@ def key_for_identity(kind: Kind, identity: str) -> review.QuestionKey:
 
 
 def _refusal_path(key: review.QuestionKey) -> Path:
-    if key.request_key == key.text and re.fullmatch(r"[0-9a-f]{64}", key.text):
+    if key.refusal_scope:
+        identity = review.question_part_digest((key.name, key.text, key.refusal_scope))
+    elif key.request_key == key.text and re.fullmatch(r"[0-9a-f]{64}", key.text):
         # Keep the file name from draft_key.
         identity = key.text
     elif key.request_key:

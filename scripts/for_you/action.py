@@ -397,10 +397,8 @@ def _check_word_card(args: Arguments, requester: ActionRequester, folder: Path,
         keys.append(key)
         result = console_text.check(sentence, "reply", key=key, runner=runner)
         match result:
-            case review.QuestionAccepted():
+            case review.QuestionAccepted() | review.QuestionReviewUnavailable():
                 continue
-            case review.QuestionReviewUnavailable(reason=reason):
-                errors.append(f"{option}: text check unavailable: {reason}")
             case (review.QuestionReviewFailed(details=details, failures=failures)
                   | review.QuestionAwaitingFacts(questions=details, failures=failures)):
                 errors.extend(f"{option}: {detail}" for detail in details)
