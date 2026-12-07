@@ -551,6 +551,24 @@ class NightlyPushTests(unittest.TestCase):
                 sent.assert_called_once()
         self.assertEqual(len(keys), len(cases))
 
+    def test_check_sends_incomplete_for_a_legacy_type_only_runner_failure(self) -> None:
+        finished = datetime(2026, 11, 11, 8, 0, tzinfo=UTC)
+        saved = gate.NightlyRedResult("legacy-runner", "main", self.tree, finished.isoformat(),
+            ("runner/suite-run", "fixture runner failure"), "did not run", "not part of this check")
+        with gate.nightly_red_lock() as directory:
+            gate.save_nightly_red(directory, saved)
+
+        with (self.execution(gate.GateRun((), 0, 0)) as sent,
+              mock.patch.object(gate, "datetime", NightlyClock), redirect_stdout(io.StringIO())):
+            NightlyClock.current = finished + timedelta(minutes=1)
+            self.assertEqual(gate.main(["nightly-check"]), 0)
+            sent.assert_called_once()
+            key = self.assert_incomplete_push(cast(list[str], sent.call_args.args[0]), "did not run")
+            self.assertEqual(key, "nightly-result:legacy-runner")
+            NightlyClock.current = finished + timedelta(minutes=30)
+            self.assertEqual(gate.main(["nightly-check"]), 0)
+            sent.assert_called_once()
+
     def test_assignment_saves_the_unit_without_sending_a_push(self) -> None:
         run = gate.GateRun((gate.GateJobResult("production", "test_staff.py", 1, 0,
                                  "FAIL: saved branch differs"),), 0, 0)
@@ -641,6 +659,25 @@ class NightlyPushTests(unittest.TestCase):
         updated = gate.read_nightly_red(record_path)
         self.assertEqual(updated.received, saved.received)
         self.assertEqual(updated.assignment, saved.assignment)
+
+    def test_showrunner_lookup_error_does_not_stop_the_phone_push(self) -> None:
+        run = gate.GateRun((gate.GateJobResult("production", "test_staff.py", 1, 0, ""),), 0, 0)
+        finished = datetime(2026, 11, 11, 8, 0, tzinfo=UTC)
+        with (self.execution(run) as sent, mock.patch.object(gate, "datetime", NightlyClock),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            path = self.red_nightly(finished)
+            NightlyClock.current = finished + timedelta(minutes=30)
+            with mock.patch.object(gate, "nightly_owner_name", side_effect=OSError("lookup failed")):
+                self.assertEqual(gate.main(["nightly-check"]), 1)
+            self.assertIn("lookup failed", errors.getvalue())
+            sent.assert_called_once()
+            result = gate.read_nightly_red(path)
+            self.assertIsInstance(result.delivery, gate.NightlyPushAccepted)
+            self.assertIsInstance(result.alerted, gate.NightlyAlertUnsent)
+
+            self.assertEqual(gate.main(["nightly-check"]), 0)
+            self.assertEqual(gate.read_nightly_red(path).alerted, gate.NightlyAlertSent(NightlyClock.current.isoformat()))
+            sent.assert_called_once()
 
     def test_an_unassigned_push_survives_a_receipt_save_failure_without_a_second_delivery(self) -> None:
         from scripts.message import send, send_result
@@ -824,6 +861,32 @@ class NightlyPushTests(unittest.TestCase):
                 self.assertIn("tests=failed in " + ", ".join(f"test/test_{i}.py" for i in range(limit))
                               + f" and {4 - limit} more", command)
             finished += timedelta(hours=1)
+
+    def test_phone_push_fits_complete_module_names_and_the_omitted_count(self) -> None:
+        from scripts.notify import push_texts
+        from scripts.notify.phone_footer import MESSAGE_MAX, phone_footer, sender_name
+
+        _ = write_config_fixture(self.root / "config/gate.conf", "nightly_result_modules=32\n")
+        names = [f"test_long_module_name_for_the_nightly_assignment_notification_{i:02}.py" for i in range(33)]
+        jobs = tuple(gate.GateJobResult("production", name, 1, 0, "") for name in names)
+        finished = datetime(2026, 11, 11, 8, 0, tzinfo=UTC)
+        with (self.execution(gate.GateRun(jobs, 0, 0)) as sent,
+              mock.patch.object(gate, "datetime", NightlyClock), redirect_stdout(io.StringIO())):
+            _ = self.red_nightly(finished)
+            NightlyClock.current = finished + timedelta(minutes=30)
+            self.assertEqual(gate.main(["nightly-check"]), 0)
+            sent.assert_called_once()
+            command = cast(list[str], sent.call_args.args[0])
+            self.assertEqual(command[command.index("--text-id") + 1], "nightly.unassigned")
+            values = dict(command[i + 1].split("=", 1) for i, word in enumerate(command) if word == "--value")
+            rendered = push_texts.render("nightly.unassigned", **values)
+            footer = phone_footer(sender_name(rendered.sender), rendered.id)
+            self.assertLessEqual(len(rendered.phone_message + footer), MESSAGE_MAX)
+            shown, _, omitted = values["tests"].rpartition(" and ")
+            modules = shown.removeprefix("failed in ").split(", ")
+            self.assertEqual(modules, [f"production/{name}" for name in names[:len(modules)]])
+            self.assertLess(len(modules), 32)
+            self.assertEqual(omitted, f"{len(names) - len(modules)} more")
 
     def test_a_failed_incomplete_push_preserves_the_red_exit_and_marker(self) -> None:
         for error in (subprocess.CompletedProcess([], 3, "", "unavailable\nmore detail"),

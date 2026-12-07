@@ -20,12 +20,11 @@ WholeMachine reruns failures for named or selected modules, or when the caller e
 Merge and tests-only runs omit type checks.
 The daily --nightly run checks all scripts, including hooks.
 A nightly type failure reports the checker output without requiring full test runs.
-A green nightly sends a result push unless gate.conf disables it.
 A red nightly records its result and notifies sdlc.
 The nightly run sends type diagnostics to the units that changed the code.
-The user receives a push after the nightly run or after sdlc assigns the fix.
-A failure before the checks start sends the reason and the next run time.
-Silence keeps the newest result.
+The gate sends an incomplete result at once or an unassigned red result at its assignment deadline.
+A failure with no result sends the reason and the next run time.
+Silence keeps each red result and the newest not-run push.
 A unit checkpoint commit without its Change-Review line is refused before the merge. After the
 push, each visible change becomes a row in the change-review list that --change-review names, or
 the production's top-level showrunner keeps (`change_review.list_path`), with the doc stamped into
@@ -3645,8 +3644,12 @@ def read_nightly_red(path: Path) -> NightlyRedResult:
     failures = record.lines(saved, "failures")
     identity = record.identity(saved)
     received, delivery = (record.table(saved.get(key)) for key in ("received", "delivery"))
+    tests = record.text(saved, "tests")
+    # A legacy type-only runner failure records the runner name before its output.
+    if tests == "not part of this check" and failures[:1] == ("runner/suite-run",):
+        tests = _NIGHTLY_TESTS_INCOMPLETE
     return NightlyRedResult(identity, record.text(saved, "branch"), record.text(saved, "tree"),
-        record.at(saved, "finished"), failures, record.text(saved, "types"), record.text(saved, "tests"),
+        record.at(saved, "finished"), failures, record.text(saved, "types"), tests,
         NightlyNoticeReceived(record.at(received, "at")) if received else NightlyNoticeUnreceived(),
         record.assignment(saved),
         NightlyPushAccepted(record.at(delivery, "at")) if delivery else NightlyPushPending(),
@@ -3660,14 +3663,15 @@ def send_nightly_red(directory: Path, result: NightlyRedResult, *, assignment_mi
     if isinstance(result.delivery, NightlyPushAccepted):
         return False
     if result.tests == _NIGHTLY_TESTS_INCOMPLETE:
-        text_id = "nightly.incomplete"
-        values = {"types": result.types}
+        sent = nightly_run.send_push(result.branch, "nightly.incomplete", lambda: {"types": result.types},
+                                     result_id=result.id)
     elif assignment_minutes is not None and isinstance(result.assignment, NightlyFixUnassigned):
-        text_id = "nightly.unassigned"
-        values = {"types": result.types, "tests": result.tests, "minutes": str(assignment_minutes)}
+        minutes = assignment_minutes
+        sent = nightly_run.send_push(result.branch, "nightly.unassigned",
+            lambda: nightly_run.unassigned_values(result.types, result.tests, minutes), result_id=result.id)
     else:
         return False
-    if not nightly_run.send_push(result.branch, text_id, lambda: values, result_id=result.id):
+    if not sent:
         return False
     save_nightly_red(directory, replace(result, delivery=NightlyPushAccepted(datetime.now(UTC).isoformat())))
     return True
@@ -3738,11 +3742,15 @@ def check_nightly_assignments() -> int:
                         now = datetime.now(UTC)
                         if now - datetime.fromisoformat(result.finished) >= window:
                             assignment_minutes = minutes
-                            alerted = alert_nightly_unassigned(result, now, window)
-                            if alerted is not result:
-                                save_nightly_red(directory, alerted)
-                                changed = True
-                                result = alerted
+                            try:
+                                alerted = alert_nightly_unassigned(result, now, window)
+                                if alerted is not result:
+                                    save_nightly_red(directory, alerted)
+                                    changed = True
+                                    result = alerted
+                            except (GateRefused, ImportError, OSError, ValueError, subprocess.SubprocessError) as error:
+                                print(f"Nightly assignment alert: {error}", file=sys.stderr)
+                                failed = True
                     changed = send_nightly_red(directory, result, assignment_minutes=assignment_minutes) or changed
                 except (GateRefused, ImportError, OSError, ValueError, subprocess.SubprocessError) as error:
                     print(f"Nightly result check: {error}", file=sys.stderr)

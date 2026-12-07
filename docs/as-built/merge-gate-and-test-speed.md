@@ -843,6 +843,7 @@ The gate reads `nightly_result_push` and `nightly_result_modules` from `config/g
 Only runs of `main` can send these pushes, for `--nightly` and for the daily type check.
 The production owner gets notices for other branches.
 `nightly_result_modules=8` limits the failed test modules named before `and N more`.
+The phone push can name fewer modules so complete names and the omitted count fit.
 A push failure does not change the gate result, marker or showrunner notice.
 The timer script handles notifications for failures before `gate.py` starts.
 The checkout retains its ignored build files and holds the copies busy lock during the run.
@@ -916,7 +917,7 @@ At the deadline, the check sends `nightly.unassigned` once for a finished red re
 The push gives the assignment window, the type result, and the tests result.
 An incomplete result uses only the `nightly.incomplete` push.
 The alert uses the key `gate-nightly-unassigned:<id>` and names the `nightly-assigned` command.
-A failed alert stays due, and the next check sends it again.
+A failed alert stays due for the next check. The phone push can still proceed.
 The existing `scripts/maintenance/herdr_upkeep.py` job runs this check every 120 seconds.
 It checks results before it restores terminal sessions.
 Assignment and the check use the same file lock.
@@ -926,7 +927,7 @@ Each red result uses the key `nightly-result:<id>`.
 The sender suppresses a second accepted push for the complete `datetime` range.
 This also prevents another push when the gate cannot save its acceptance state.
 Silence retains each red result separately.
-Green and not-run pushes keep the existing `nightly-result` key.
+The not-run push uses the `nightly-result` key.
 The type-failure notice includes the first 20 diagnostic lines, the count of omitted lines, and the checker summary.
 Without a calling session, the gate finds the registered production for the merge branch to select its standing checkout.
 `--production <showrunner name>` can name the production explicitly.
