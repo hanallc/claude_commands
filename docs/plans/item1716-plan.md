@@ -137,8 +137,6 @@ wednesday phase 1 supplies the encoded row writer and public CLI. pugsley phase 
 8. Run `agents rename 'ops#1=on' 'ops=2#on'`. Verify the old encoded showrunner and child keys disappear on disk. Resolve the new keys in a fresh process. Keep a literal percent-escape namesake separate.
 9. Interrupt `transfer_unit.py apply GIVING UNIT RECEIVING` after registry publication and after the parent write. Retry through `apply` and `verify`. Require the new parent key, original triple, one live unit and one notice. Prove the next launch follows the destination row. Test a destination collision, a foreign namesake and the existing parent-only case.
 10. Demote a showrunner with no override and two eligible retired units with different qualified triples. Use the normal demotion command. In the restore case, fail the unit restart and run the printed restore command. In each direction, interrupt after registry publication and after the staff write, before receipt completion. Check pending reads before recovery. Retry twice. From a fresh process, resolve both children by staff ID. Require the expected parents, original triples and no stale keys. Preserve a foreign namesake and the workers’ parents. Reject a collision on the second child before moving either child.
-11. When a member retires, release its transcript lineage reference through `scripts/usage/transcript_retention.py` under the cleanup lock. Test that the retired member's predecessors become eligible for retention after release and that a continuing member's references stay.
-12. Limit an unreadable lineage reference to its own lineage: retention keeps that lineage and continues for every other lineage. Test one unreadable reference beside a readable one.
 
 **Files:**
 
@@ -150,8 +148,6 @@ wednesday phase 1 supplies the encoded row writer and public CLI. pugsley phase 
 - `scripts/production/transfer_unit.py` — test owns transfer retry, notice and tab reconciliation.
 - `scripts/production/test_transfer_unit.py` — test owns interrupted transfer and next-launch regressions.
 - `scripts/production/demote_showrunner.py` — test owns conversion and restoration through the saved group receipt.
-- `scripts/usage/transcript_retention.py` — test owns the retirement release and the per-lineage limit.
-- `scripts/usage/test_transcript_retention.py` — test owns their regressions.
 - `scripts/production/test_demote_showrunner.py` — test owns interrupted demotion and restoration with retained children.
 
 **Workers:** 2 writers
@@ -256,12 +252,13 @@ gomez phase 3 restores reservations. pugsley phase 4 supplies fresh jobs, recove
    Before either publisher emits new role keys, install wednesday phase 7’s compatible decoder on natedev and the Mac. Keep both publishers in legacy mode. Feed each installed decoder isolated old and extended documents through its normal fetch path. Verify fresh cache replacement and both job roles on each host. Record the host, executable revision and tested formats. Enable extended publication only with both matching receipts. Keep legacy publication if either proof is missing. Before downgrading a decoder, restore legacy output on both hosts and refresh both caches with that format. Verify one fresh extended exchange in each direction separately from the form.
 2. Stage the accepted adapters in pilot launch paths on both hosts. Verify them against the installed registry revision. Restrict moves to the four continuing test roles. Give each ad hoc job a new test identity and an authorized caller. Use only new pilot staff rows and test work. Verify available capacity before any start. Keep group changes inside the private pilot configuration. Check each unit through console, roster and parent delivery. Check any existing bridge requirement for other pilot roles. Prove native completion and hook trust on the Mac for each role; the private role install passes on Linux only.
 3. Run steps 1–9 of Pilot acceptance in Delegation Context. Record every matched pair, receipt, missing trial and failure. Require the median, p95 and every long-history trial to meet their matched controls.
-4. Verify full transcript access, owner, native permissions and receipt count for each continuing role. Verify the first, middle and final page reads from the destination session. `catch_up.py verify` accepts only `Read` and `read_file` records (`catch_up.py:479`); a Codex reader reads pages through shell commands, so prove its reads from its session log. Count a trial without that evidence as unproved. Verify that a history gap (`catch_up.py` exit 1) and deleted history (exit 4) block the takeover, release no work, and show the blocked takeover in the CLI and Accounts results. Through the CLI and Accounts, change each ad hoc role’s next-job profile. Start distinct jobs on both families. Record each job ID, document inputs, effective profile, allowed outputs and reply. Verify that the other job’s history never enters the new session.
+4. For each continuing role, verify that the destination session receives the summary and the turns since the last compaction through the restart catch-up, and verify the owner, native permissions and receipt count. Through the CLI and Accounts, change each ad hoc role’s next-job profile. Start distinct jobs on both families. Record each job ID, document inputs, effective profile, allowed outputs and reply. Verify that the other job’s history never enters the new session.
 5. Have the test parents schedule matched work for each of the two observation windows. Start the first window after functional acceptance and schedule readiness on both hosts. Reserve distinct request IDs for each window. Record the host, role, caller, input digest, expected output, profile and scheduled time for each pair. Use equivalent private inputs and separate output paths.
 6. Measure local baselines on both hosts. Start a private designer, reviewer and ordinary `worker.review` on each host with opposite family assignments. Keep them active for the local view checks. Release the document jobs separately and keep the ordinary worker active. Record each observation with the job ID.
 7. The installed Accounts form shows document job counts only when a caller supplies the `DocumentJobSessions` projection. Make the form read the wednesday verified local job counts. Keep the fixture regression.
 8. Close the phase after functional acceptance, schedule verification and the receipt handoff. Phase 7 runs and observes the two windows.
 9. Before step 2 stages the adapters, repair the Phase 1 hook minors. Remove `codex-stops/` receipts (`hook_dispatch.py:671`) when their session ends, so the folder does not grow. Write a receipt for an active first Stop (F023). Make private Claude compaction treat a stale staff run as inactive (F025). Make the hook stdin JSON read (`hook_dispatch.py:717`) report bad input on stderr and keep main's exit code. Add a test for each.
+10. Install the role-tool hook only in design homes, not in the homes of the four continuing pilot roles. Test that a continuing role in a private home keeps its tools.
 
 **Files:**
 
@@ -270,11 +267,12 @@ gomez phase 3 restores reservations. pugsley phase 4 supplies fresh jobs, recove
 - `docs/as-built/agent-registry.md` — test owns the observed identity, reach and receipt evidence.
 - `scripts/hooks/hook_dispatch.py` and `scripts/hooks/test_hook_dispatch.py` — impl owns the receipt removal, the first Stop receipt and the stdin read.
 - `scripts/hooks/session-start-pane-record.py` and `scripts/hooks/test_session_start_pane_record.py` — impl owns the stale staff run check.
+- `scripts/hooks/codex_hooks.py` and `scripts/hooks/test_codex_hooks.py` — impl owns the design-home role-tool install.
 
 **Workers:** 2 writers
 
 - `impl` — hub: `scripts/production/test_role_family_pilot.py`. Own the isolated regression suite and the Accounts job counts.
-- `test` — opens as impl. Own decoder activation, the installed trials and the documented pilot evidence. Name the private history store configuration and the host receipt locations in the evidence.
+- `test` — opens as impl. Own decoder activation, the installed trials and the documented pilot evidence. Name the host receipt locations in the evidence.
 
 **Constraints from prior phases:** Use the proved unit, recovery, ad hoc job, quota, console and HTTP contracts. Phase 5 integration alone cannot prove real transfers.
 
@@ -473,7 +471,7 @@ The table supplies the proposed List titles and predecessor items. Use 1716 as t
 | 3 | pugsley 1 | Route results and notices by staff identity | — | 0.5R + 0.5T | 3.74 | 3.79 | 0 | 0.00–3.79 |
 | 4 | wednesday 2 | Resolve native starts, clones and pane publication | 1, 2, 3 | 0.5R + 0.5T + 1.5F + 0.5G | 5.47 | 6.30 | 0 | 6.31–12.61 |
 | 5 | morticia 2 | Keep named profiles through rename and transfer | 1, 3 | F + 2G | 3.93 | 5.19 | 0 | 6.31–11.51 |
-| 7 | morticia 3 | Read and retain full cross-family history | — | D | 1.06 | 1.11 | 0 | 0.00–1.11 |
+| 7 | morticia 3 | Read since the last compaction | — | D | 1.06 | 1.11 | 0 | 0.00–1.11 |
 | 8 | gomez 1 | Fence account moves and retain family pins | — | L | 8.94 | 31.70 | 0 | 0.00–31.70 |
 | 9 | wednesday 3 | Publish the approved role configuration | 4, 5 | 4G + 4H | 9.00 | 11.24 | 0 | 12.61–23.85 |
 | 10 | wednesday 4 | Prove the first live Codex unit | 9 | T + 2.5F | 2.47 | 3.72 | 0 | 23.85–27.57 |
