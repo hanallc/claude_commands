@@ -380,6 +380,23 @@ class ReviewPageTests(unittest.TestCase):
         body, _ = self.refusal_studio_body(snapshot, key)
         self.assertEqual(body.count(b'value="answer"'), 1)
 
+    def test_unfiled_refusal_stays_a_native_question_in_review(self) -> None:
+        members = staff.snapshot()
+        owner = next(row for row in members.rows if row.name == 'page-owner')
+        unit = self.fixture.unit
+        with patch.object(answer_sources, 'file_saved_question', return_value=None):
+            saved = update_registration.file_refusal_question(owner, unit, datetime.now(user_zone()),
+                {f'{unit.id}/{unit.current_session}/refusal': '- The permission check refused the tool.'}, ready=True)
+        question = saved.open_question
+        assert isinstance(question, update_registration.QuestionRecord)
+        key = review_items.question_record_key(question)
+        row, = [row for row in for_you.read(members=members).open_rows if row.key == key]
+        self.assertEqual(row.question_href, '')
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIsInstance(snapshot.records[key].source, review_items.QuestionSource)
+        self.assertEqual(sum(entry['key'] == key for entry in snapshot.entries), 1)
+        self.assertTrue(any('The question has no Studio reservation.' in notice for notice in snapshot.action_notices))
+
     def test_refusal_question_answer_reaches_a_standalone_unit(self) -> None:
         producer = fixture_member('producer', name='standalone-producer')
         unit = replace(self.fixture.unit, parent=staff.ReportsTo(producer.id))
@@ -412,6 +429,9 @@ class ReviewPageTests(unittest.TestCase):
             owner, unit, moments, {f'{unit.id}/{unit.current_session}/first': '- The first tool failed.'},
             ready=True).open_question
         assert isinstance(first, update_registration.QuestionRecord)
+        filing_key = review_items.question_record_key(first)
+        original_route = the_list.exchange_reservation(filing_key)
+        assert isinstance(original_route, the_list.ExchangeDestination)
 
         def answer(question: update_registration.QuestionRecord) -> None:
             key = review_items.question_record_key(question)
@@ -446,9 +466,13 @@ class ReviewPageTests(unittest.TestCase):
             self.assertFalse(first.path.exists())
             rows = for_you.read(members=current).open_rows
             refusal, = [row for row in rows if row.key.startswith('question/')]
-            self.assertEqual(refusal.key, f'question/{runner.id}/{reopened.path.name}')
+            self.assertEqual(refusal.key, f'question/{first.owner}/{reopened.path.name}')
+            self.assertEqual(the_list.exchange_reservation(refusal.key), original_route)
+            self.assertEqual(the_list.exchange_reservation(f'question/{runner.id}/{reopened.path.name}'),
+                             the_list.NextNumber.AVAILABLE)
             _body, href = self.refusal_studio_body(review_page.build_snapshot(self.root), refusal.key)
             self.assertEqual(refusal.question_href, href)
+            self.assertEqual(review_items.read_reply_target(self.root, filing_key, current).owner, runner.id)
             answer(reopened)
             update_registration.record_review_log(reopened.path, 'answer: ' + words, owner=reopened.owner)
 
@@ -456,6 +480,101 @@ class ReviewPageTests(unittest.TestCase):
         events = review_events.decode(saved.item.get('review_log', ''))
         answers = [event for event in events if event.words == 'answer: ' + words]
         self.assertEqual([event.feedback_request_id for event in answers], ['', second_id])
+        rows = [row for row in the_list.scan_list_records() if row.item.native_question ==
+                the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, filing_key)]
+        self.assertEqual([row.destination for row in rows], [original_route.destination])
+        self.assertEqual([exchange.answer.text for exchange in rows[0].item.filed_exchanges
+                          if isinstance(exchange.answer, list_exchange.ExchangeAnswer)], [words, words])
+
+    def test_reopen_recovers_a_saved_refusal_answer_after_filing_fails(self) -> None:
+        unit = self.fixture.unit
+        owner = update_registration.RefusalOwnerFromStaff.CURRENT
+        moment = datetime.now(user_zone())
+        first = update_registration.file_refusal_question(owner, unit, moment,
+            {f'{unit.id}/{unit.current_session}/first': '- The first tool failed.'}, ready=True).open_question
+        assert isinstance(first, update_registration.QuestionRecord)
+        key = review_items.question_record_key(first)
+        words = 'Keep the draft.'
+        event = update_registration.question_review_event(first.item, moment, 'nate', 'answer: ' + words)
+        answered = replace(first, status='closed', item={**first.item, 'review_log': review_events.encode((event,))})
+        update_registration.write_question_record(answered)
+        self.assertEqual(update_registration.read_question_record(first.path, first.owner).status, 'closed')
+        previous, = the_list.exchange_history(key)
+        self.assertIs(previous.answer, list_exchange.QuestionWithoutAnswer.OPEN)
+
+        reopened = update_registration.file_refusal_question(owner, unit, moment,
+            {f'{unit.id}/{unit.current_session}/second': '- The second tool failed.'}, ready=True).open_question
+        assert isinstance(reopened, update_registration.QuestionRecord)
+        initial, current = the_list.exchange_history(key)
+        assert isinstance(initial.answer, list_exchange.ExchangeAnswer)
+        self.assertEqual(initial.answer.text, words)
+        self.assertEqual(initial.question, previous.question)
+        self.assertIs(current.answer, list_exchange.QuestionWithoutAnswer.OPEN)
+
+    def test_list_withdrawal_closes_the_reopened_refusal_and_keeps_the_first_answer(self) -> None:
+        unit = self.fixture.unit
+        owner = update_registration.RefusalOwnerFromStaff.CURRENT
+        moment = datetime.now(user_zone())
+        first = update_registration.file_refusal_question(owner, unit, moment,
+            {f'{unit.id}/{unit.current_session}/first': '- The first tool failed.'}, ready=True).open_question
+        assert isinstance(first, update_registration.QuestionRecord)
+        key = review_items.question_record_key(first)
+        snapshot = review_page.build_snapshot(self.root)
+        _ = review_page.submit(self.root, self.refusal_answer(snapshot, key, 'Keep the draft.'),
+                               self.status, snapshot=snapshot)
+        reopened = update_registration.file_refusal_question(owner, unit, moment,
+            {f'{unit.id}/{unit.current_session}/second': '- The second tool failed.'}, ready=True).open_question
+        assert isinstance(reopened, update_registration.QuestionRecord)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        words = 'The unit no longer needs an answer.'
+        with patch.object(the_list, 'now', return_value=moment + timedelta(minutes=1)):
+            closed = the_list.close(destination.keeper, f'L{destination.number}', words, source=unit.name,
+                                    assigned_to=the_list.ListCloseCaller(unit, False))
+            retried = the_list.close(destination.keeper, closed.id, words, source=unit.name,
+                                     assigned_to=the_list.ListCloseCaller(unit, False))
+        source = update_registration.read_question_record(reopened.path, reopened.owner)
+        self.assertEqual(source.status, 'closed')
+        withdrawal = update_registration.list_question_withdrawal(source)
+        assert isinstance(withdrawal, update_registration.ListQuestionWithdrawal)
+        self.assertEqual(withdrawal.words, words)
+        self.assertEqual(closed.state, the_list.ItemState.CLOSED)
+        self.assertEqual(retried, closed)
+        initial, current = the_list.question_item_exchanges(closed)
+        assert isinstance(initial.answer, list_exchange.ExchangeAnswer)
+        self.assertEqual(initial.answer.text, 'Keep the draft.')
+        self.assertIs(current.answer, list_exchange.QuestionWithoutAnswer.CLOSED)
+        self.assertEqual(the_list.confirmed_exchanges(key, destination, (current,)), frozenset({current}))
+
+    def test_refiling_an_open_refusal_keeps_a_working_followup(self) -> None:
+        unit = self.fixture.unit
+        owner = update_registration.RefusalOwnerFromStaff.CURRENT
+        moment = datetime.now(user_zone())
+        first = update_registration.file_refusal_question(owner, unit, moment,
+            {f'{unit.id}/{unit.current_session}/first': '- The first tool failed.'}, ready=True).open_question
+        assert isinstance(first, update_registration.QuestionRecord)
+        key = review_items.question_record_key(first)
+        snapshot = review_page.build_snapshot(self.root)
+        _ = review_page.submit(self.root, self.refusal_answer(snapshot, key, 'Keep the draft.'),
+                               self.status, snapshot=snapshot)
+        reasons = {f'{unit.id}/{unit.current_session}/second': '- The second tool failed.'}
+        reopened = update_registration.file_refusal_question(owner, unit, moment, reasons, ready=True).open_question
+        assert isinstance(reopened, update_registration.QuestionRecord)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        snapshot = review_page.build_snapshot(self.root)
+        body = self.refusal_answer(snapshot, key, 'Which file failed?').replace('outcome=answer', 'outcome=question')
+        _ = review_page.submit(self.root, body, self.status, snapshot=snapshot)
+        pending = update_registration.read_question_record(reopened.path, reopened.owner)
+        self.assertEqual(pending.item.get('followup', {}).get('text'), 'Which file failed?')
+        answer_sources.file_saved_question(pending, staff.snapshot())
+        waiting = the_list.load(destination.keeper, f'L{destination.number}')
+        self.assertIs(waiting.state, the_list.ItemState.WORKING)
+        self.assertTrue(the_list.has_open_followup(waiting))
+        _ = update_registration.file_refusal_question(owner, unit, moment, reasons, ready=True)
+        self.assertEqual(the_list.load(destination.keeper, waiting.id), waiting)
 
     def test_refusal_answers_in_the_question_queue_keep_the_reopening_id(self) -> None:
         unit = self.fixture.unit

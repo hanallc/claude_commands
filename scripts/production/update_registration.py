@@ -313,7 +313,8 @@ def parse_outstanding_entries(entries: object, path: Path) -> list[Outstanding]:
         check_keys(fields, {"since", "text", "after", "question", "parts", "reviewed", "review_unavailable", "urgency",
                             "due", "marked", "follows", "asked_by", "followup", "followups", "review_id", "review_log", "waiting_why",
                             "review_submission", "reply_log_positions", "answered_at", "request_key", "list_withdrawal",
-                            "closed_by", "permission_refusals", "permission_refusals_settled", "permission_refusal_reopened_by"}, where)
+                            "closed_by", "permission_refusals", "permission_refusals_settled", "permission_refusal_reopened_by",
+                            "refusal_filing_owner"}, where)
         refusals = fields.get("permission_refusals", [])
         if not isinstance(refusals, list) or any(not isinstance(key, str) for key in cast(list[object], refusals)):
             raise InputError(f"{where}.permission_refusals: expected a list of refusal IDs")
@@ -322,6 +323,11 @@ def parse_outstanding_entries(entries: object, path: Path) -> list[Outstanding]:
         settled = fields.get("permission_refusals_settled", [])
         if not isinstance(settled, list) or any(key not in refusals for key in cast(list[object], settled)):
             raise InputError(f"{where}.permission_refusals_settled: expected covered refusal IDs")
+        if "refusal_filing_owner" in fields:
+            original = fields["refusal_filing_owner"]
+            if ("permission_refusals" not in fields or not isinstance(original, str)
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", original)):
+                raise InputError(f"{where}.refusal_filing_owner: expected the original refusal owner")
         details: new_item_dialog.SubmissionOrigin = new_item_dialog.NoReviewSubmission()
         if "review_submission" in fields:
             try:
@@ -456,6 +462,7 @@ class OutstandingItem(TypedDict):
     permission_refusals: NotRequired[list[str]]
     permission_refusals_settled: NotRequired[list[str]]
     permission_refusal_reopened_by: NotRequired[str]
+    refusal_filing_owner: NotRequired[str]
     waiting_why: NotRequired[str]
     review_id: NotRequired[str]
     review_log: NotRequired[str]
@@ -1160,6 +1167,12 @@ class QuestionRecord:
         return self.read_snapshot
 
 
+def staff_question_source_key(record: QuestionRecord) -> str:
+    """Keep the original filing key when a refusal question moves owners."""
+    owner = record.item.get("refusal_filing_owner", record.owner)
+    return f"question/{owner}/{record.path.name}"
+
+
 def question_records(production: QuestionScope, identities: QuestionStaff, *, strict: bool = False) -> list[QuestionRecord]:
     return question_records_for_document(question_source(production), identities, strict=strict)
 
@@ -1585,6 +1598,7 @@ def _save_refusal_question(owner: staff.StaffRow, asker: staff.StaffRow, now: da
         path = record_store.default_question_folder(destination) / record.path.name
         if path.exists():
             raise record_store.OccupiedRecordPath(str(path))
+        _ = item.setdefault("refusal_filing_owner", record.owner)
         updated = replace(updated, path=path, owner=destination)
         with question_numbers(wait=False) as numbers, record_store.keep_file_on_error(record.path):
             text = _question_text(updated, new_record=True)
@@ -1633,7 +1647,7 @@ def _save_refusal_question(owner: staff.StaffRow, asker: staff.StaffRow, now: da
         path = folder / f"question-{asker.id}-refusal-{digest}.md"
         body = "The permission check refused these actions. The session has no recorded resume."
         item = OutstandingItem(since=now.strftime("%Y-%m-%dT%H:%M"), text=title, asked_by=asker.id,
-                               permission_refusals=list(remaining),
+                               permission_refusals=list(remaining), refusal_filing_owner=owner.id,
                                question=title + "\n\n" + body + "\n\n" + "\n".join(dict.fromkeys(remaining.values())))
         record = QuestionRecord(path, owner.id, asker.id, item, "open")
         _ = _publish_question(record, wait=False)
@@ -2842,15 +2856,50 @@ class MissingStaffQuestion(Enum):
 
 def read_filed_staff_question(owner: staff.StaffId, filename: str, members: staff.StaffSnapshot
                               ) -> QuestionRecord | MissingStaffQuestion:
-    """Find the source question while the caller holds the owner's lock."""
+    """Find the source question by its original filing key."""
     document = record_store.local_document(members.by_id(owner))
     paths = [path for path in _known_question_paths(owner, document=document, strict=True) if path.name == filename]
     records = selected_question_records(paths, (), None, owner=owner, strict=True)
     if len(records) > 1:
         raise ValueError(f"Cannot find one source question for {owner}/{filename}.")
-    if not records or "review_submission" in records[0].item:
+    if records:
+        record = records[0]
+        return record if "review_submission" not in record.item else MissingStaffQuestion.ABSENT
+    if not is_refusal_question_file(filename):
         return MissingStaffQuestion.ABSENT
-    return records[0]
+    moved: list[QuestionRecord] = []
+    for folder in record_store.owner_state_paths(state_root(), "questions", strict=True):
+        current = staff.StaffId(folder.parent.name)
+        if current == owner:
+            continue
+        paths = [path for path in record_store.stored_paths((folder,), strict=True) if path.name == filename]
+        for record in selected_question_records(paths, (), None, owner=current, strict=True):
+            if record.item.get("refusal_filing_owner") == owner:
+                moved.append(record)
+    if len(moved) > 1:
+        raise ValueError(f"Cannot find one source question for {owner}/{filename}.")
+    return moved[0] if moved else MissingStaffQuestion.ABSENT
+
+
+def is_refusal_question_file(filename: str) -> bool:
+    return re.fullmatch(r"question-[A-Za-z0-9][A-Za-z0-9_.-]*-refusal-[a-f0-9]{64}\.md", filename) is not None
+
+
+@contextmanager
+def filed_staff_question_lock(owner: staff.StaffId, filename: str) -> Generator[None]:
+    """Lock the current owner before changing a filed question."""
+    if not is_refusal_question_file(filename):
+        with outstanding_lock(outstanding_path_for_owner(owner)):
+            yield
+        return
+    members = staff.snapshot()
+    saved = read_filed_staff_question(owner, filename, members)
+    current_owner = saved.owner if isinstance(saved, QuestionRecord) else owner
+    with wrap_question_locks(owner, current_owner):
+        locked = read_filed_staff_question(owner, filename, members)
+        if locked != saved:
+            raise RegistrationFailure("questions", "The source question changed. Try again.")
+        yield
 
 
 def list_question_withdrawal(record: QuestionRecord) -> ListQuestionWithdrawal | NoListQuestionWithdrawal:

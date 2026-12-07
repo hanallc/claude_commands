@@ -32,8 +32,11 @@ from scripts.review_links.review_events import ReviewLog, is_staff_reply as _ans
 
 
 def _staff_question_exchange_id(fields: update_registration.OutstandingItem) -> str:
-    episode = fields.get("permission_refusal_reopened_by", "")
-    return "refusal:" + hashlib.sha256(episode.encode()).hexdigest() if episode else "initial"
+    return _staff_question_episode_id(fields.get("permission_refusal_reopened_by", ""))
+
+
+def _staff_question_episode_id(refusal_id: str) -> str:
+    return "refusal:" + hashlib.sha256(refusal_id.encode()).hexdigest() if refusal_id else "initial"
 
 
 @dataclass(frozen=True)
@@ -835,11 +838,13 @@ class ExchangeVerifier:
         if source is Source.STAFF_QUESTION:
             episode = fields.get("permission_refusal_reopened_by", "")
             identity = _staff_question_exchange_id(fields)
-            answered = next((event for event in reversed(log)
-                             if event.who == Nate.USER and event.words.startswith("answer: ")
-                             and ("permission_refusals" not in fields or event.feedback_request_id == episode)), None)
-            answer = (ExchangeAnswer(answered.words.removeprefix("answer: "), answered.time, AnswerRead.NOT_TRACKED)
-                      if answered is not None else QuestionWithoutAnswer.CLOSED if closed else QuestionWithoutAnswer.OPEN)
+            refusal = "permission_refusals" in fields
+            answers = {
+                _staff_question_episode_id(event.feedback_request_id) if refusal else "initial":
+                    ExchangeAnswer(event.words.removeprefix("answer: "), event.time, AnswerRead.NOT_TRACKED)
+                for event in log if event.who == Nate.USER and event.words.startswith("answer: ")
+            }
+            answer = answers.get(identity, QuestionWithoutAnswer.CLOSED if closed else QuestionWithoutAnswer.OPEN)
             self.verified_handoff_ids.add(identity)
             yield Exchange(source, key, identity, Direction.QUESTION_TO_NATE, initial, filed, record.asker,
                            Nate.USER, answer, links, binding=ExchangeBinding(QuestionRecord(identity),
@@ -847,10 +852,16 @@ class ExchangeVerifier:
             if episode:
                 for saved in self.filed.values():
                     if (saved.exchange_id != identity and saved.direction is Direction.QUESTION_TO_NATE
-                            and saved.answer is QuestionWithoutAnswer.OPEN):
+                            and isinstance(saved.answer, QuestionWithoutAnswer)):
+                        previous = answers.get(saved.exchange_id, QuestionWithoutAnswer.CLOSED)
+                        if previous is saved.answer:
+                            continue
+                        self.verified_handoff_ids.add(saved.exchange_id)
                         yield Exchange(saved.source, key, saved.exchange_id, saved.direction, saved.question,
-                                       saved.asked_at, saved.asker, saved.answerer, QuestionWithoutAnswer.CLOSED,
-                                       links, binding=saved.binding)
+                                       saved.asked_at, saved.asker, saved.answerer, previous, links,
+                                       binding=ExchangeBinding(QuestionRecord(saved.exchange_id),
+                                           ReplyWithoutEvent.NATIVE_RECORD if isinstance(previous, ExchangeAnswer)
+                                           else ReplyWithoutEvent.NO_ANSWER))
         replies = fields.get("followups", [])
         positions = self._native_positions()
         derived = (self._staff_log_reply()

@@ -19,7 +19,8 @@ from threading import Lock
 from typing import Literal, cast
 
 from scripts.for_you.action import (
-    PRICE_READ_REQUESTER, ActionClearCheck, ActionStore, ActionStoreError, UserAction, WordDecision, action_id,
+    PRICE_READ_REQUESTER, ActionClearCheck, ActionListItem, ActionStore, ActionStoreError,
+    NoActionListItem, UserAction, WordDecision, action_id,
 )
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, file_lock, tailscale
@@ -67,6 +68,15 @@ def machine_location(machine: str) -> str:
 
 
 @dataclass(frozen=True)
+class ActionRequesterName:
+    """Keep the staff name and role shown on the action card."""
+
+    id: staff.StaffId
+    kind: staff.Kind
+    name: str
+
+
+@dataclass(frozen=True)
 class ForYouRow:
     """One action card or one machine card with its open rebuild requests."""
 
@@ -91,7 +101,14 @@ class ForYouRow:
     occurrence: str = ""
     decision: WordDecision | None = None
     tab: str = ""
+    item: ActionListItem | NoActionListItem = NoActionListItem.ABSENT
+    requester_chain: tuple[ActionRequesterName, ...] = ()
     question_href: str = ""
+
+    @property
+    def is_question_card(self) -> bool:
+        return bool(self.question_href) or self.key.startswith(("question/", "list-go/"))
+
 
     @property
     def clear_id(self) -> str:
@@ -301,7 +318,27 @@ def action_row(record: UserAction, requester: str) -> ForYouRow:
                      record.evidence or record.withdraw_reason, updated_at=record.updated_at,
                      requester_reference=record.requested_by, card_kind=kind,
                      occurrence=f"{record.key}/{record.clear_revision()}",
-                     decision=None if service else record.decision, tab="" if service else record.tab)
+                     decision=None if service else record.decision, tab="" if service else record.tab,
+                     item=record.item)
+
+
+def requester_chain(requester: staff.StaffRow, members: staff.StaffSnapshot) -> tuple[ActionRequesterName, ...]:
+    """Find the requester and the staff above it for the action card."""
+    chain = [requester]
+    if requester.kind in ("unit", "showrunner"):
+        from scripts.production import producer_map
+
+        showrunner = producer_map.showrunner_of(requester, members)
+        if showrunner.id != requester.id:
+            chain.append(showrunner)
+        try:
+            producer = producer_map.producer_for(requester.id, members)
+        except conf.Unusable:
+            pass
+        else:
+            if isinstance(producer, producer_map.MappedProducer):
+                chain.append(producer.producer)
+    return tuple(ActionRequesterName(member.id, member.kind, member.name) for member in chain)
 
 
 def action_card_kind(record: UserAction) -> CardKind:
@@ -413,7 +450,7 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
             continue
         if question.status != "open" or "permission_refusals" not in question.item:
             continue
-        key = f"question/{question.owner}/{path.name}"
+        key = update_registration.staff_question_source_key(question)
         href = ""
         try:
             route = the_list.exchange_reservation(key)
@@ -421,6 +458,9 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
                 destination = route.destination
                 href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(
                     destination.keeper, destination.number, only_item=True)
+            else:
+                unavailable.append(UnavailableSource(
+                    f"Studio destination for {path.name}", "The question has no Studio reservation.", partial=True))
         except (OSError, ValueError) as error:
             unavailable.append(UnavailableSource(f"Studio destination for {path.name}", str(error), partial=True))
         rows.append(ForYouRow(key, "action", question.item["text"], "", "", "",

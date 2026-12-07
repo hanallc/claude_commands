@@ -3377,12 +3377,17 @@ def _publish_item(store: record_store.NumberedRecords, item: ListItem, text: rec
 
 def records(keeper: staff.StaffId, *, include_closed: bool = False,
             sources: list[Path] | None = None,
-            on_read_error: Callable[[Path, Exception], None] | None = None) -> list[ListItem]:
+            on_read_error: Callable[[Path, Exception], None] | None = None,
+            only_items: frozenset[str] | AllItems = AllItems.INCLUDED) -> list[ListItem]:
     """Read the available rows for display."""
+    if only_items is not AllItems.INCLUDED and not only_items:
+        return []
     store = _store(keeper)
     zone = _kept_zone()
 
     def read(identity: str) -> ListItem | None:
+        if only_items is not AllItems.INCLUDED and identity not in only_items:
+            return None
         try:
             return _load(store, identity, zone)
         except (OSError, ListError) as error:
@@ -3421,8 +3426,11 @@ class ScannedListRow:
 
 def display_list_records(*, include_closed: bool, sources: list[Path] | None = None,
                          aliases: dict[Path, list[staff.StaffId]] | None = None,
-                         on_read_error: Callable[[Path, Exception], None] | None = None) -> list[ScannedListRow]:
+                         on_read_error: Callable[[Path, Exception], None] | None = None,
+                         only_items: frozenset[str] | AllItems = AllItems.INCLUDED) -> list[ScannedListRow]:
     """Read each available List folder once for display."""
+    if only_items is not AllItems.INCLUDED and not only_items:
+        return []
     found: list[ScannedListRow] = []
     seen: set[Path] = set()
     root = record_store.state_root()
@@ -3455,7 +3463,8 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
                 aliases.setdefault(physical, []).append(keeper)
             if physical in seen:
                 continue
-            items = records(keeper, include_closed=include_closed, sources=sources, on_read_error=on_read_error)
+            items = records(keeper, include_closed=include_closed, sources=sources,
+                            on_read_error=on_read_error, only_items=only_items)
         except (OSError, ValueError) as error:
             print(f"List folder {path}: {error}", file=sys.stderr)
             if on_read_error is not None:
@@ -4558,13 +4567,15 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
         return changed
     if origin.kind is QuestionItemKind.TO_NATE:
         prompt = _native_prompt(native)
-        if is_refusal_reopening(prompt) and prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN:
+        if (is_refusal_reopening(prompt) and prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN
+                and not any(previous.exchange_id == prompt.exchange_id for previous in question_item_exchanges(item))):
             moment = now()
             move = QuestionMove.REOPEN if changed.state is ItemState.CLOSED else QuestionMove.FILE
             changed = _move_question(changed, move, ItemState.NEW, moment, PAGE_SOURCE)
             return _record_marks(changed, changed.marks | {ItemMark.NEEDS_ME}, moment, PAGE_SOURCE)
         if _waits_for_question_followup(changed):
-            if changed.state is ItemState.ANSWERED:
+            if (changed.state is ItemState.ANSWERED
+                    or changed.state is ItemState.NEW and is_refusal_reopening(prompt)):
                 return _move_question(changed, QuestionMove.FOLLOW_UP, ItemState.WORKING, now(), PAGE_SOURCE)
             return changed
         if (received_native_reply or returns) and item.state is ItemState.WORKING:
@@ -4934,7 +4945,7 @@ def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.
                                          closing_source=closing_source)
     if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
         _start_followers(destination.keeper, item)
-        initial = _closed_initial_question(item)
+        initial = _closed_staff_prompt(item)
         if initial and confirmed_exchanges(key, destination, initial):
             _notify_question_asker(item, reservation, withdrawal, initial[0].asker, members)
     return destination
@@ -4984,7 +4995,8 @@ def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.
     if staged != pending:
         closing = (isinstance(row, ExistingExchangeRow) and isinstance(changed, ExistingExchangeRow)
                    and row.item.state is not ItemState.CLOSED and changed.item.state is ItemState.CLOSED)
-        closed_prompts = tuple(exchange for exchange in candidate if _is_closed_initial_question(exchange))
+        prompt = _native_prompt(candidate)
+        closed_prompts = (prompt,) if _is_closed_staff_prompt(prompt) else ()
         if (candidate != safe_history or closing
                 or (closed_prompts and not confirmed_exchanges(key, destination, closed_prompts))):
             write_bytes_atomic(pending_path, list_exchange.encode(staged).encode(), mode=0o600)
@@ -8518,9 +8530,9 @@ def _lock_question_for_conversion(keeper: staff.StaffId, identity: str
     if item.question_kind is not QuestionItemKind.TO_NATE or not isinstance(origin, NativeQuestionItem):
         yield ConversionSourceLock.NOT_REQUIRED
         return
-    _, owner, _ = origin.source_key.split("/", 2)
-    path = update_registration.outstanding_path_for_owner(staff_id(owner, "question owner"))
-    with update_registration.outstanding_lock(path), lock_exchange_source(origin.source_key) as source:
+    _, owner, filename = origin.source_key.split("/", 2)
+    with (update_registration.filed_staff_question_lock(staff_id(owner, "question owner"), filename),
+          lock_exchange_source(origin.source_key) as source):
         yield source
 
 
@@ -8532,7 +8544,7 @@ def _require_filed_close_before_conversion(keeper: staff.StaffId, item: ListItem
     if not isinstance(source, LockedExchangeSource) or source.key != origin.source_key:
         raise ListError("The source question changed. Try the edit again.")
     destination = investigation.ListDestination(keeper, item.number)
-    closed_initial = _closed_initial_question(item)
+    closed_initial = _closed_staff_prompt(item)
     refusal = "Finish the saved question close before you change the question type."
     if closed_initial and not confirmed_exchanges(source.key, destination, closed_initial):
         raise ListError(refusal)
@@ -8725,8 +8737,7 @@ def _apply_withdrawn_question_close(keeper: staff.StaffId, item: ListItem,
     prompt = _native_prompt(exchanges)
     if (not same_destination(withdrawal.destination, investigation.ListDestination(keeper, item.number))
             or item.native_question != NativeQuestionItem(QuestionItemKind.TO_NATE, prompt.source_key)
-            or prompt.exchange_id != "initial" or native_question_kind(prompt) is not QuestionItemKind.TO_NATE
-            or prompt.answer is not list_exchange.QuestionWithoutAnswer.CLOSED):
+            or not _is_closed_staff_prompt(prompt)):
         raise ListError("The List withdrawal does not match the filed question.")
     if item.state is ItemState.CLOSED and item.closing_words == withdrawal.words:
         return item
@@ -8745,17 +8756,19 @@ def _apply_withdrawn_question_close(keeper: staff.StaffId, item: ListItem,
                    unread_since=item.unread_since if unread_answer_ids(item) else NoTimestamp.UNSET)
 
 
-def _is_closed_initial_question(exchange: list_exchange.FiledExchange) -> bool:
-    return (exchange.exchange_id == "initial" and native_question_kind(exchange) is QuestionItemKind.TO_NATE
+def _is_closed_staff_prompt(exchange: list_exchange.FiledExchange) -> bool:
+    return ((exchange.exchange_id == "initial" or is_refusal_reopening(exchange))
+            and native_question_kind(exchange) is QuestionItemKind.TO_NATE
             and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
             and exchange.answer is list_exchange.QuestionWithoutAnswer.CLOSED)
 
 
-def _closed_initial_question(item: ListItem) -> tuple[list_exchange.FiledExchange, ...]:
-    if item.state is not ItemState.CLOSED:
+def _closed_staff_prompt(item: ListItem) -> tuple[list_exchange.FiledExchange, ...]:
+    native = question_item_exchanges(item)
+    if item.state is not ItemState.CLOSED or not native:
         return ()
-    return tuple(exchange for exchange in question_item_exchanges(item)
-                 if _is_closed_initial_question(exchange))
+    prompt = _native_prompt(native)
+    return (prompt,) if _is_closed_staff_prompt(prompt) else ()
 
 
 def _withdrawal_allows_producer_retry(item: ListItem, withdrawal: update_registration.ListQuestionWithdrawal,
@@ -8824,7 +8837,7 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
     _, owner_text, filename = key.split("/", 2)
     owner = staff_id(owner_text, "question owner")
     store = _store(keeper)
-    with update_registration.outstanding_lock(update_registration.outstanding_path_for_owner(owner)), lock_exchange_source(key) as locked:
+    with update_registration.filed_staff_question_lock(owner, filename), lock_exchange_source(key) as locked:
         with store.locked():
             members = staff.snapshot()
             member = members.by_current_session(caller.member.current_session)
@@ -8875,16 +8888,17 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             saved_close = item.state is ItemState.CLOSED and item.closing_words == words
             legacy_withdrawn = (answer is list_exchange.QuestionWithoutAnswer.CLOSED
                                 and withdrawal is update_registration.NoListQuestionWithdrawal.ABSENT and not saved_close)
-            closed_initial = _closed_initial_question(item)
+            closed_initial = _closed_staff_prompt(item)
             close_filed = bool(closed_initial and confirmed_exchanges(key, destination, closed_initial))
             receipt_complete = close_filed and not any(
-                _is_closed_initial_question(exchange) for exchange in _read_pending_exchanges(locked.reservation))
+                exchange.exchange_id == cached.exchange_id and _is_closed_staff_prompt(exchange)
+                for exchange in _read_pending_exchanges(locked.reservation))
             ordinary_close = (bool(closed_initial) and answer is list_exchange.QuestionWithoutAnswer.CLOSED
                               and withdrawal is update_registration.NoListQuestionWithdrawal.ABSENT)
             producer_may_close = isinstance(answer, list_exchange.QuestionWithoutAnswer) and (
                 item.state is not ItemState.CLOSED or (saved_close and close_filed) or (ordinary_close and not receipt_complete)
                 or (isinstance(withdrawal, update_registration.ListQuestionWithdrawal)
-                    and initial.exchange_id == "initial" and same_destination(withdrawal.destination, destination)
+                    and same_destination(withdrawal.destination, destination)
                     and _withdrawal_allows_producer_retry(item, withdrawal, item.producer, members)))
             _require_question_closer(item, initial, caller, members, producer_may_close=producer_may_close)
             if isinstance(answer, list_exchange.ExchangeAnswer):
@@ -8938,7 +8952,7 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             return save_close(SkipScheduledQuestionRun(key))
         if isinstance(answer, list_exchange.ExchangeAnswer):
             return save_close(CloseWithoutRunSkip.ORDINARY)
-        if changed.closing_words != words or not confirmed_exchanges(key, destination, _closed_initial_question(changed)):
+        if changed.closing_words != words or not confirmed_exchanges(key, destination, _closed_staff_prompt(changed)):
             raise ListError("Cannot confirm the source question withdrawal. Repeat the close.")
         _start_followers(keeper, changed)
         reservation = locked.reservation
