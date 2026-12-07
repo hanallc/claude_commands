@@ -5178,7 +5178,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         item = self.add()
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
         before = path.read_bytes()
-        for identity, text, error in (("Q2", "The check passed.", "Unknown question id."),
+        for identity, text, error in (("Q2", "The check passed.", "Unknown question id Q2. This item has no open question."),
                                       ("Q1", " \t ", "Enter an answer first.")):
             with self.subTest(identity=identity, text=text):
                 self.assertEqual(self.command("answer", item.id, "--question", identity, "--text", text),
@@ -5354,7 +5354,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     self.assertEqual(closed.log[-2].what, archived)
                     self.assertEqual(the_list.close(MORTY.id, item.id, closed.closing_words, source="nate"), closed)
                 self.assertEqual(self.command("answer", item.id, "--question", "Q2", "--text", "The report."),
-                                 (1, "", "the_list: Unknown question id.\n"))
+                                 (1, "", "the_list: Unknown question id Q2. This item has no open question.\n"))
                 self.assertIsInstance(the_list.ask_question(MORTY.id, item.id, pending, status),
                                       change_page.NoMessageDelivery)
                 with self.assertRaisesRegex(question_record.AnswerRefused, "This item is Closed"):
