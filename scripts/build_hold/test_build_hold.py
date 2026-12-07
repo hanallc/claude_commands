@@ -32,7 +32,7 @@ from scripts.production.staff_test_support import fixture_member, fixture_runtim
 
 from scripts.build_hold.build_hold_test_support import (
     IsolatedBuildHoldTest as IsolatedBuildHoldTest,
-    HoldEventRecord, SCRIPT, invoke_hold, recorded_hold_events, write_holder,
+    FUTURE_RELEASE_ETA, HoldEventRecord, SCRIPT, invoke_hold, recorded_hold_events, write_holder,
 )
 from scripts.direct import step_record
 from scripts.build_queue import admission_protocol, admission_service
@@ -507,7 +507,7 @@ class CommandTests(PrivateReleaseBroadcastTest):
 
     def run_cli(self, folder: Path, *args: str) -> subprocess.CompletedProcess[str]:
         audit_args = ["--proc-root", str(self.scratch / "proc")] if args[0] in {"clear", "drain", "status", "audit"} else []
-        eta_args = (["--release-eta", "23:59", "--zone", "Etc/GMT+12"]
+        eta_args = ([*FUTURE_RELEASE_ETA]
                     if args[0] in {"clear", "drain"} and "--release-eta" not in args else [])
         return invoke_hold([*args, *eta_args, *audit_args], {**os.environ, "BUILD_HOLD_DIR": str(folder)})
 
@@ -867,7 +867,7 @@ class CommandTests(PrivateReleaseBroadcastTest):
                 fields = cast(dict[str, object], json.loads(path.read_text()))
                 self.assertEqual(fields["holder"], "slot one")
                 self.assertEqual(fields["for"], "the focused test")
-                self.assertTrue(cast(str, fields["release_eta"]).endswith("T23:59:00-12:00"))
+                self.assertTrue(cast(str, fields["release_eta"]).== "2099-12-31T23:59:00+00:00")
                 self.assertIsNotNone(datetime.fromisoformat(cast(str, fields["since"])).tzinfo)
                 if action == "drain":
                     self.assertEqual(result.stdout.splitlines()[-1], "drained; natedev stays held until release")
@@ -1470,7 +1470,7 @@ class HoldRecordingTests(PrivateReleaseBroadcastTest):
             try:
                 result = subprocess.run(
                     ["python3", str(SCRIPT), "clear", "--holder", "alice", "--for", "render checks",
-                     "--release-eta", "23:59", "--zone", "Etc/GMT+12", "--proc-root", str(self.scratch / "proc")],
+                     *FUTURE_RELEASE_ETA, "--proc-root", str(self.scratch / "proc")],
                     env=dict(os.environ), capture_output=True, text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("natedev is held for render checks.", result.stdout)
@@ -3078,10 +3078,10 @@ class BuildAuditTests(IsolatedBuildHoldTest):
         with redirect_stdout(output):
             for pid in (10, 20):
                 self.assertEqual(build_hold.main(["clear", "--holder", "holder", "--for", "app test",
-                                                 "--release-eta", "23:59", "--zone", "Etc/GMT+12",
+                                                 *FUTURE_RELEASE_ETA,
                                                  "--proc-root", str(self.proc), "--keep", str(pid)]), 0)
             self.assertEqual(build_hold.main(["clear", "--holder", "holder", "--for", "app test",
-                                             "--release-eta", "23:59", "--zone", "Etc/GMT+12",
+                                             *FUTURE_RELEASE_ETA,
                                              "--proc-root", str(self.proc), "--keep", "999"]), 1)
         holder, = build_hold.home_holds(self.holders).in_force
         self.assertEqual(holder.keep, (build_hold.ProcessIdentity(10, "100"), build_hold.ProcessIdentity(20, "200")))
@@ -3097,7 +3097,7 @@ class BuildAuditTests(IsolatedBuildHoldTest):
             args = [action, "--proc-root", str(self.proc)]
             if action == "clear":
                 args.extend(["--holder", "holder", "--for", "app test",
-                             "--release-eta", "23:59", "--zone", "Etc/GMT+12"])
+                             *FUTURE_RELEASE_ETA])
             output = io.StringIO()
             if entry == "__main__":
                 program = """import runpy, sys
@@ -3131,7 +3131,7 @@ with mock.patch("sys.exit", side_effect=exit_code):
     def test_audit_read_failure_does_not_fail_hold_or_status(self) -> None:
         missing_proc = self.scratch / "missing-proc"
         for args in (["clear", "--holder", "holder", "--for", "app test",
-                      "--release-eta", "23:59", "--zone", "Etc/GMT+12"], ["status"]):
+                      *FUTURE_RELEASE_ETA], ["status"]):
             output = io.StringIO()
             with redirect_stdout(output):
                 self.assertEqual(build_hold.main([*args, "--proc-root", str(missing_proc)]), 0)
