@@ -14,6 +14,7 @@ if __name__ == "__main__":
     raise SystemExit(staff_cli.main())
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -30,7 +31,7 @@ from functools import cached_property
 from importlib import import_module
 from itertools import chain
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, IO, Literal, NewType, Protocol, Required, Self, TypedDict, TypeVar, cast, override
+from typing import TYPE_CHECKING, ClassVar, IO, Literal, NamedTuple, NewType, Protocol, Required, Self, TypedDict, TypeVar, cast, override
 from uuid import UUID, uuid4
 
 from scripts.agents import staff_record
@@ -3029,7 +3030,9 @@ def _staff_transaction(
         seal_design_start: DesignWorkerClaim | NoDesignWorkerClaim = NO_DESIGN_WORKER_CLAIM,
         publication: StaffPublication | OrdinaryStaffWrite = ORDINARY_STAFF_WRITE,
         publication_outcome: PublicationOutcome = PublicationOutcome.COMMITTED,
-        before_replace: Callable[[], None] | None = None, report_unchanged: bool = True) -> _Result:
+        before_replace: Callable[[], None] | None = None, report_unchanged: bool = True,
+        profile_operation: str = "", check_profile_fence: Callable[[], bool] | None = None,
+        publication_ready: Callable[[_Result], bool] | None = None) -> _Result:
     from scripts.lib import atomic_file
     from scripts.agents import worker_lifecycle
 
@@ -3052,9 +3055,14 @@ def _staff_transaction(
                 if prior_publication != receipt:
                     raise StaffRefused(f"{publication.operation}: staff publication was {prior_publication.outcome}")
             result = edit(proposed, pending, cleanup, proofs)
-            if (isinstance(publication, StaffPublication) and publication.operation in original.publication_receipts
-                    and proposed != list(original.all_rows)):
-                raise StaffRefused(f"{publication.operation}: a replay cannot change the staff record")
+            if isinstance(publication, StaffPublication):
+                if publication.operation in original.publication_receipts:
+                    if proposed != list(original.all_rows):
+                        raise StaffRefused(f"{publication.operation}: a replay cannot change the staff record")
+                elif publication_ready is not None and not publication_ready(result):
+                    del receipts[publication.operation]
+            if proposed != list(original.all_rows) and (check_profile_fence is None or check_profile_fence()):
+                _require_unfenced_staff(original.all_rows, proposed, profile_operation)
             _require_unclaimed_worktrees(proposed, original, cleanup)
             _require_unreserved_identities(proposed, cleanup)
             updated = _seal_design_start(original, seal_design_start)
@@ -3311,12 +3319,16 @@ def _publish_staff_location(command: list[str], destination: PresentWorktree | R
                             prepare: Callable[[], object] | None = None,
                             recover: Callable[[StaffSnapshot], StaffRow | None] | None = None,
                             lock_row: StaffId | None = None, wait: bool = True,
-                            remote_write: Callable[[list[str]], StaffRow] = _remote_row) -> StaffRow:
+                            remote_write: Callable[[list[str]], StaffRow] = _remote_row,
+                            local_write: Callable[[StaffPublication | OrdinaryStaffWrite], StaffRow] | None = None
+                            ) -> StaffRow:
     """Fence a location change before the owner takes the record lock."""
     from scripts.agents import remote
 
     def write(publication: StaffPublication | OrdinaryStaffWrite = ORDINARY_STAFF_WRITE) -> StaffRow:
         with row_operation(lock_row) if lock_row is not None else nullcontext():
+            if local_write is not None:
+                return local_write(publication)
             return _transaction(edit, publication=publication)
 
     purpose = _publication_purpose(command)
@@ -4298,9 +4310,835 @@ class UnitRole:
     unit_type: UnitType = "direct"
 
 
+@dataclass(frozen=True)
+class ProfileMove:
+    parent: ReportsTo | StaffRoot
+
+
+@dataclass(frozen=True)
+class ProfileRename:
+    name: str
+
+
+@dataclass(frozen=True)
+class ProfileConversion:
+    role: ShowrunnerRole | UnitRole
+
+
+def _profile_conversion(row: StaffRow) -> ProfileConversion:
+    if isinstance(row.parent, ReportsTo):
+        if isinstance(row.doc, LiveDoc) and row.kind == "showrunner":
+            return ProfileConversion(ShowrunnerRole(row.name, row.parent.id, row.doc, row.showrunner_log))
+        if isinstance(row.worktree, PresentWorktree) and isinstance(row.unit_type, UnitDetails):
+            return ProfileConversion(UnitRole(row.name, row.parent.id, row.worktree, row.unit_type.value))
+    raise ValueError("invalid profile conversion destination")
+
+
+@dataclass(frozen=True)
+class ProfileRestore:
+    demotion: str
+
+
+ProfileDestination = ProfileMove | ProfileRename | ProfileConversion | ProfileRestore
+
+
+@dataclass(frozen=True)
+class ProfilePrepared:
+    pass
+
+
+@dataclass(frozen=True)
+class ProfilePublished:
+    revision: str
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", self.revision):
+            raise ValueError("a published profile operation requires a confirmed revision")
+
+
+@dataclass(frozen=True)
+class ProfileComplete:
+    publication: ProfilePublished
+
+
+@dataclass(frozen=True)
+class ProfileRejected:
+    detail: str
+
+
+class ProfileRowsChanged(ValueError):
+    """A conditional profile operation found different rows."""
+
+
+ProfileStage = ProfilePrepared | ProfilePublished | ProfileComplete | ProfileRejected
+
+
+class ProfileNoticeState(StrEnum):
+    UNSENT = "unsent"
+    ACCEPTED = "accepted"
+    PLACED = "placed"
+
+
+@dataclass(frozen=True)
+class ProfileRowAbsent:
+    pass
+
+
+@dataclass(frozen=True)
+class ProfileRowPresent:
+    value: str
+
+
+type ProfileRowPresence = ProfileRowAbsent | ProfileRowPresent
+
+
+def profile_row_presence(value: str | None) -> ProfileRowPresence:
+    return ProfileRowAbsent() if value is None else ProfileRowPresent(value)
+
+
+class ProfileRowTransition(NamedTuple):
+    section: str
+    key: str
+    before: ProfileRowPresence
+    after: ProfileRowPresence
+
+    def reverse(self) -> ProfileRowTransition:
+        return self._replace(before=self.after, after=self.before)
+
+    def encode(self) -> tuple[str, str, str | None, str | None]:
+        return (self.section, self.key, self.before.value if isinstance(self.before, ProfileRowPresent) else None,
+                self.after.value if isinstance(self.after, ProfileRowPresent) else None)
+
+
+class _ProfileRegistry(Protocol):
+    def registry_path(self) -> Path: ...
+    def registry_text(self, registry: Path | None = None) -> str: ...
+    def member_profile_keys(self, record: StaffSnapshot, row: StaffRow) -> tuple[str, ...]: ...
+    def matches_profile_ownership(self, path: Path, transitions: Sequence[ProfileRowTransition], *, after: bool) -> bool: ...
+    def publish_profile_ownership(self, path: Path, transitions: tuple[ProfileRowTransition, ...],
+                                  operation: str, members: Sequence[str],
+                                  already_published: Callable[[], bool]) -> str: ...
+
+
+def _profile_registry() -> _ProfileRegistry:
+    return cast(_ProfileRegistry, cast(object, import_module("scripts.lib.models_registry")))
+
+
+@dataclass(frozen=True)
+class ProfileMemberChange:
+    before: StaffRow
+    after: StaffRow
+    old_keys: tuple[str, ...]
+    new_keys: tuple[str, ...]
+
+    def reverse(self) -> ProfileMemberChange:
+        return ProfileMemberChange(self.after, self.before, self.new_keys, self.old_keys)
+
+
+@dataclass(frozen=True)
+class ProfileOperationReceipt:
+    identity: str
+    destination: ProfileDestination
+    members: tuple[ProfileMemberChange, ...]
+    parents: tuple[StaffRow, ...]
+    staff_revision: str
+    registry: Path
+    registry_revision: str
+    profiles: tuple[ProfileRowTransition, ...]
+    stage: ProfileStage = ProfilePrepared()
+    notice: ProfileNoticeState = ProfileNoticeState.UNSENT
+
+    @property
+    def pending(self) -> bool:
+        return isinstance(self.stage, (ProfilePrepared, ProfilePublished))
+
+    @property
+    def member_ids(self) -> tuple[StaffId, ...]:
+        return tuple(member.before.id for member in self.members)
+
+    @property
+    def keys(self) -> frozenset[str]:
+        return frozenset(key for member in self.members for key in (*member.old_keys, *member.new_keys))
+
+    def encode(self) -> str:
+        match self.destination:
+            case ProfileMove(parent):
+                kind, destination = "move", parent.id if isinstance(parent, ReportsTo) else ""
+            case ProfileRename(name):
+                kind, destination = "rename", name
+            case ProfileConversion(role):
+                kind, destination = "convert", f"{role.parent}/{role.name}/{isinstance(role, ShowrunnerRole)}"
+            case ProfileRestore(demotion):
+                kind, destination = "restore", demotion
+        rejection = ""
+        match self.stage:
+            case ProfilePrepared():
+                stage, revision = "prepared", ""
+            case ProfilePublished(revision):
+                stage = "published"
+            case ProfileComplete(publication):
+                stage, revision = "complete", publication.revision
+            case ProfileRejected(detail):
+                stage, revision, rejection = "rejected", "", detail
+        return json.dumps({
+            "identity": self.identity, "kind": kind, "destination": destination,
+            "members": [(member.before.to_json(), member.after.to_json(), member.old_keys, member.new_keys)
+                        for member in self.members],
+            "parents": [parent.to_json() for parent in self.parents], "staff_revision": self.staff_revision,
+            "registry": str(self.registry), "registry_revision": self.registry_revision,
+            "profiles": [row.encode() for row in self.profiles], "stage": stage, "published_revision": revision,
+            "notice": self.notice, "rejection": rejection,
+        }) + "\n"
+
+    @classmethod
+    def decode(cls, value: object) -> ProfileOperationReceipt:
+        from scripts.production.development_roles import is_test_role
+
+        fields = cast(dict[str, object], value)
+        members = tuple(ProfileMemberChange(StaffRow.from_json(before), StaffRow.from_json(after),
+                                            tuple(old_keys), tuple(new_keys))
+                        for before, after, old_keys, new_keys in
+                        cast(list[tuple[object, object, list[str], list[str]]], fields["members"]))
+        parents = tuple(StaffRow.from_json(row) for row in cast(list[object], fields["parents"]))
+        if not members or not all(is_test_role(row.name) for member in members for row in (member.before, member.after)):
+            raise StaffRefused("the profile receipt does not contain only test members")
+        if not all(is_test_role(parent.name) for parent in parents):
+            raise StaffRefused("the profile receipt does not contain only test parents")
+        after = members[0].after
+        match fields["kind"]:
+            case "move":
+                destination = ProfileMove(after.parent)
+            case "rename":
+                destination = ProfileRename(after.name)
+            case "convert":
+                destination = _profile_conversion(after)
+            case "restore" if isinstance(fields["destination"], str):
+                destination = ProfileRestore(str(fields["destination"]))
+            case _:
+                raise ValueError("invalid profile destination")
+        revision = str(fields["published_revision"])
+        match fields["stage"]:
+            case "prepared":
+                stage = ProfilePrepared()
+            case "published":
+                stage = ProfilePublished(revision)
+            case "complete":
+                stage = ProfileComplete(ProfilePublished(revision))
+            case "rejected":
+                stage = ProfileRejected(str(fields["rejection"]))
+            case _:
+                raise ValueError("invalid profile stage")
+        notice = fields.get("notice", ProfileNoticeState.UNSENT)
+        return cls(str(fields["identity"]), destination, members, parents, str(fields["staff_revision"]),
+                   Path(str(fields["registry"])), str(fields["registry_revision"]),
+                   tuple(ProfileRowTransition(section, key, profile_row_presence(before), profile_row_presence(after))
+                         for section, key, before, after in
+                         cast(list[tuple[str, str, str | None, str | None]], fields["profiles"])),
+                   stage, ProfileNoticeState(str(notice)))
+
+
+def _profile_receipt_directory() -> Path:
+    return _file().with_name(_file().name + "-profiles")
+
+
+def _profile_receipt_path(identity: str) -> Path:
+    if not re.fullmatch(r"[a-f0-9]{32}", identity):
+        raise StaffRefused(f"{identity}: invalid profile operation ID")
+    return _profile_receipt_directory() / f"{identity}.json"
+
+
+def _read_profile_receipt(path: Path) -> ProfileOperationReceipt:
+    try:
+        receipt = ProfileOperationReceipt.decode(_decode(path.read_text(encoding="utf-8")))
+        if _profile_receipt_path(receipt.identity) != path:
+            raise ValueError("receipt ID differs from the file name")
+        return receipt
+    except (KeyError, TypeError, ValueError, UnicodeError) as error:
+        raise StaffUnreadable(f"{path}: invalid profile receipt: {error}") from error
+
+
+@dataclass(frozen=True)
+class UnstartedProfileAttempt:
+    identity: str
+
+
+def _profile_attempt(identity: str, matches: Callable[[ProfileOperationReceipt], bool],
+                     ) -> ProfileOperationReceipt | UnstartedProfileAttempt:
+    """Find the current attempt from the operation ID in the journal."""
+    while (path := _profile_receipt_path(identity)).exists():
+        receipt = _read_profile_receipt(path)
+        if not matches(receipt):
+            raise _profile_conflict(receipt, "profile operation request conflicts")
+        if not isinstance(receipt.stage, ProfileRejected):
+            return receipt
+        identity = hashlib.sha256(f"retry-profile:{receipt.identity}".encode()).hexdigest()[:32]
+    return UnstartedProfileAttempt(identity)
+
+
+def _profile_receipts() -> Generator[ProfileOperationReceipt]:
+    for path in _profile_receipt_directory().glob("*.json"):
+        yield _read_profile_receipt(path)
+
+
+def _save_profile_receipt(receipt: ProfileOperationReceipt) -> None:
+    from scripts.lib.atomic_file import write_text_atomic
+
+    path = _profile_receipt_path(receipt.identity)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(path, receipt.encode(), new_file_mode=0o600)
+
+
+def _profile_conflict(receipt: ProfileOperationReceipt, detail: str) -> StaffRefused:
+    return StaffRefused(f"{detail}: {', '.join(receipt.member_ids)}")
+
+
+def _profile_aliases(receipt: ProfileOperationReceipt) -> set[str]:
+    from scripts.lib.registry_rows import parse_role_key
+
+    return {"/".join(parse_role_key(key).components) for key in receipt.keys}
+
+
+def pending_profile_owner(keys: Sequence[str], identity: StaffId, selector: str = "", *,
+                          operation: str = "") -> tuple[StaffId, ...]:
+    """Return the IDs whose profile change holds this address."""
+    if not is_owner():
+        value = _remote(["profile-operation", "read-fence"],
+                        input_text=json.dumps([keys, identity, selector, operation]))
+        return tuple(StaffId(item) for item in cast(list[str], value))
+    return tuple(dict.fromkeys(member_id for receipt in _profile_receipts()
+                              if receipt.pending and receipt.identity != operation
+                              and (identity in receipt.member_ids or receipt.keys.intersection(keys)
+                                   or selector and selector in _profile_aliases(receipt))
+                              for member_id in receipt.member_ids))
+
+
+def _profile_staff_fields(row: StaffRow) -> StaffRow:
+    """Compare profile ownership by staff ID. Ignore native session changes."""
+    return StaffRow(row.id, row.kind, row.name, row.parent, current_session=row.id, worktree=row.worktree,
+                    doc=row.doc, showrunner_log=row.showrunner_log, unit_type=row.unit_type,
+                    former_names=row.former_names)
+
+
+def _profile_staff_revision(rows: Sequence[StaffRow]) -> str:
+    return hashlib.sha256(json.dumps([row.to_json() for row in rows], sort_keys=True).encode()).hexdigest()
+
+
+def _profile_children(rows: Sequence[StaffRow], identity: StaffId) -> frozenset[StaffId]:
+    return frozenset(row.id for row in rows if row.parent == ReportsTo(identity) and row.kind in {"unit", "showrunner"})
+
+
+def _profile_cohort(rows: Sequence[StaffRow], receipt: ProfileOperationReceipt) -> tuple[StaffRow, ...]:
+    names = {(row.kind, row.name) for member in receipt.members for row in (member.before, member.after)}
+    parents = {parent.id for parent in receipt.parents}
+    return tuple(sorted((_profile_staff_fields(row) for row in rows
+                         if (row.kind, row.name) in names or row.id in parents), key=lambda row: row.id))
+
+
+def _require_unfenced_staff(previous: Sequence[StaffRow], proposed: Sequence[StaffRow], operation: str) -> None:
+    from scripts.production.development_roles import is_test_role
+
+    current = {row.id: row for row in previous}
+    changed = {row.id: row for row in proposed}
+    if not any((before := current.get(identity)) != (after := changed.get(identity))
+               and any(row is not None and is_test_role(row.name) for row in (before, after))
+               and (before is None or after is None or _profile_staff_fields(before) != _profile_staff_fields(after))
+               for identity in current.keys() | changed.keys()):
+        return
+    for receipt in _profile_receipts():
+        if receipt.identity == operation or not receipt.pending:
+            continue
+        main = receipt.members[0]
+        has_children = "showrunner" in (main.before.kind, main.after.kind)
+        if (_profile_cohort(previous, receipt) != _profile_cohort(proposed, receipt)
+                or has_children and _profile_children(previous, main.before.id) != _profile_children(proposed, main.before.id)):
+            raise _profile_conflict(receipt, "profile change pending")
+
+
+def _staff_profile_keys(row: StaffRow, record: StaffSnapshot) -> tuple[str, ...]:
+    from scripts.lib.registry_rows import encode_component
+
+    if row.kind not in ("producer", "showrunner", "unit"):
+        return ()
+    bare = f"{row.kind}.{encode_component(row.name)}"
+    if row.kind != "unit":
+        return (bare,)
+    parent = record.parent_of(row)
+    if parent is None or parent.kind != "showrunner":
+        raise StaffRefused(f"{row.id}: unit profile has no verified showrunner")
+    return f"unit.{encode_component(parent.name)}/{encode_component(row.name)}", bare
+
+
+def _profile_member_changes(original: StaffSnapshot, desired: StaffSnapshot,
+                            member_ids: Sequence[StaffId]) -> tuple[ProfileMemberChange, ...]:
+    changes: list[ProfileMemberChange] = []
+    for identity in member_ids:
+        before, after = original.by_id(identity), desired.by_id(identity)
+        assert before is not None and after is not None
+        changes.append(ProfileMemberChange(before, after, _staff_profile_keys(before, original),
+                                           _staff_profile_keys(after, desired)))
+    return tuple(changes)
+
+
+def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
+                              original: StaffSnapshot, desired: StaffSnapshot) -> tuple[ProfileRowTransition, ...]:
+    from scripts.lib import registry_rows
+
+    saved = registry_rows.values(text)
+    edits: list[registry_rows.RowChange] = []
+    targets: set[tuple[str, str]] = set()
+    keys = sorted({key for member in members for key in (*member.old_keys, *member.new_keys)})
+    for member in members:
+        old, new = member.old_keys, member.new_keys
+        if not old or not new:
+            continue
+        prior_keys = _profile_registry().member_profile_keys(original, member.before)
+        owner_keys = _profile_registry().member_profile_keys(desired, member.after)
+        if member.before.kind == "unit" and member.after.kind == "unit":
+            # A qualified override keeps its scope. A bare override follows the verified owner.
+            pairs = ((old[0], new[0]), (old[-1], owner_keys[-1]))
+        elif member.after.kind == "unit":
+            pairs = ((old[0], owner_keys[-1]),)
+        else:
+            pairs = tuple((source, owner_keys[0]) for source in old)
+        for section in ("roles", "role_service_tiers"):
+            for key in set(new) - set(old):
+                if (section, key) in saved:
+                    raise StaffRefused(f"{member.before.id}: destination profile {key} already has a [{section}] row")
+        for source, target in pairs:
+            for section in ("roles", "role_service_tiers"):
+                if (section, source) not in saved:
+                    continue
+                if source not in prior_keys:
+                    namesakes = [row for row in original.rows
+                                 if row.kind == "unit" and row.name == member.before.name]
+                    owners = ", ".join(f"{_staff_profile_keys(row, original)[0]} ({row.id})" for row in namesakes)
+                    raise StaffRefused(f"ambiguous profile {source}: {owners}")
+                if source == target:
+                    continue
+                if (section, target) in targets:
+                    raise StaffRefused(f"{member.before.id}: destination profile {target} already has a [{section}] row")
+                targets.add((section, target))
+            edits.extend(registry_rows.move_role_rows(text, registry_rows.parse_role_key(source),
+                                                      registry_rows.parse_role_key(target)))
+    wanted = registry_rows.values(registry_rows.replay(text, edits, False))
+    return tuple(ProfileRowTransition(section, key, profile_row_presence(saved.get((section, key))),
+                                      profile_row_presence(wanted.get((section, key))))
+                 for section in ("roles", "role_service_tiers") for key in keys)
+
+
+def _tracked_profile_members(original: StaffSnapshot, desired: StaffSnapshot, head: StaffId,
+                             destination: ProfileDestination) -> tuple[StaffId, ...]:
+    before = original.by_id(head)
+    assert before is not None
+    children = (row.id for row in original.rows if row.parent == ReportsTo(head)
+                and (isinstance(destination, ProfileConversion) and desired.by_id(row.id) != row
+                     or isinstance(destination, ProfileRename) and before.kind == "showrunner" and row.kind == "unit"))
+    return (head, *children)
+
+
+def _profile_parents(original: StaffSnapshot, desired: StaffSnapshot,
+                     members: Sequence[StaffId]) -> tuple[StaffRow, ...]:
+    parents: dict[StaffId, StaffRow] = {}
+    for record in (original, desired):
+        for identity in members:
+            row = record.by_id(identity)
+            assert row is not None
+            parent = record.parent_of(row)
+            if parent is not None and parent.id not in members:
+                parents[parent.id] = parent
+    return tuple(parents.values())
+
+
+def record_profile_stage(identity: str, stage: ProfilePublished | ProfileComplete | ProfileRejected) -> None:
+    """Record publication or release the profile fence."""
+    def edit(rows: list[StaffRow], _pending: set[StaffId], _cleanup: dict[StaffId, RetirementCleanupReceipt]) -> None:
+        receipt = _read_profile_receipt(_profile_receipt_path(identity))
+        if isinstance(receipt.stage, ProfileRejected):
+            raise _profile_conflict(receipt, receipt.stage.detail)
+        if not receipt.pending or (isinstance(stage, (ProfilePublished, ProfileRejected))
+                                   and isinstance(receipt.stage, ProfilePublished)):
+            return
+        if isinstance(stage, ProfileComplete):
+            _require_profile_state(rows, receipt, after=True)
+            if not _profile_registry().matches_profile_ownership(receipt.registry, receipt.profiles, after=True):
+                raise _profile_conflict(receipt, "registry changed during profile operation")
+        _save_profile_receipt(replace(receipt, stage=stage))
+
+    _record_transaction(edit, report_unchanged=False)
+
+
+def _profile_state(rows: Sequence[StaffRow], receipt: ProfileOperationReceipt, *, after: bool) -> bool:
+    current = {row.id: row for row in rows}
+    wanted = [change.after if after else change.before for change in receipt.members]
+    if not all((saved := current.get(row.id)) is not None and _profile_staff_fields(saved) == _profile_staff_fields(row)
+               for row in (*wanted, *receipt.parents)):
+        return False
+    head = wanted[0]
+    if isinstance(receipt.destination, (ProfileConversion, ProfileRestore)):
+        children = frozenset(row.id for row in wanted if row.parent == ReportsTo(head.id))
+        return _profile_children(rows, head.id) == children
+    if isinstance(receipt.destination, ProfileRename) and head.kind == "showrunner":
+        return frozenset(row.id for row in rows if row.parent == ReportsTo(head.id) and row.kind == "unit") == (
+            frozenset(receipt.member_ids) - {head.id})
+    return True
+
+
+def _require_profile_state(rows: Sequence[StaffRow], receipt: ProfileOperationReceipt, *, after: bool) -> None:
+    if not _profile_state(rows, receipt, after=after):
+        raise _profile_conflict(receipt, "staff changed during profile operation")
+
+
+def _profile_staff_after(rows: Sequence[StaffRow], receipt: ProfileOperationReceipt) -> list[StaffRow]:
+    changes = {change.before.id: change.after for change in receipt.members}
+    return [replace(row, name=after.name, kind=after.kind, parent=after.parent, unit_type=after.unit_type,
+                    worktree=after.worktree, doc=after.doc, showrunner_log=after.showrunner_log,
+                    former_names=after.former_names)
+            if (after := changes.get(row.id)) is not None else row for row in rows]
+
+
+def _apply_profile_staff(receipt: ProfileOperationReceipt,
+                         publication: StaffPublication | OrdinaryStaffWrite) -> StaffRow:
+    def edit(rows: list[StaffRow]) -> StaffRow:
+        if not _profile_state(rows, receipt, after=True):
+            if isinstance(receipt.stage, ProfileComplete):
+                _require_profile_state(rows, receipt, after=True)
+            _require_profile_state(rows, receipt, after=False)
+            rows[:] = _profile_staff_after(rows, receipt)
+        return _required(rows, receipt.member_ids[0])
+
+    return _staff_transaction(lambda rows, _pending, _cleanup, _proofs: edit(rows),
+                              publication=publication, profile_operation=receipt.identity, report_unchanged=False)
+
+
+def _recover_profile_operation(receipt: ProfileOperationReceipt,
+                               publication: StaffPublication | OrdinaryStaffWrite = ORDINARY_STAFF_WRITE) -> StaffRow:
+    registry = _profile_registry()
+    path = _profile_receipt_path(receipt.identity)
+    receipt = _read_profile_receipt(path)
+    if isinstance(receipt.stage, ProfilePrepared):
+        _require_profile_state(authority_snapshot().all_rows, receipt, after=False)
+        try:
+            revision = registry.publish_profile_ownership(
+                receipt.registry, receipt.profiles, receipt.identity, receipt.member_ids,
+                lambda: not isinstance(_read_profile_receipt(path).stage, ProfilePrepared))
+        except ProfileRowsChanged as error:
+            record_profile_stage(receipt.identity, ProfileRejected(str(error)))
+            raise _profile_conflict(receipt, str(error)) from error
+        record_profile_stage(receipt.identity, ProfilePublished(revision))
+        receipt = _read_profile_receipt(path)
+    if isinstance(receipt.stage, ProfileComplete):
+        if isinstance(publication, StaffPublication):
+            return _apply_profile_staff(receipt, publication)
+        return _required(list(authority_snapshot().all_rows), receipt.member_ids[0])
+    if isinstance(receipt.stage, ProfileRejected):
+        raise _profile_conflict(receipt, receipt.stage.detail)
+    assert isinstance(receipt.stage, ProfilePublished)
+    if not registry.matches_profile_ownership(receipt.registry, receipt.profiles, after=True):
+        raise _profile_conflict(receipt, "registry changed during profile operation")
+    changed = _apply_profile_staff(receipt, publication)
+    record_profile_stage(receipt.identity, ProfileComplete(receipt.stage))
+    return changed
+
+
+def _profile_edit(identity: StaffId, destination: ProfileDestination,
+                  edit: Callable[[list[StaffRow]], StaffRow], *, operation: str = "",
+                  expected_children: tuple[StaffId, ...] = (),
+                  publication: StaffPublication | OrdinaryStaffWrite = ORDINARY_STAFF_WRITE) -> StaffRow:
+    from scripts.production.development_roles import is_test_role
+
+    legacy = False
+
+    def prepare(rows: list[StaffRow], _pending: set[StaffId],
+                _cleanup: dict[StaffId, RetirementCleanupReceipt]) -> StaffRow | ProfileOperationReceipt:
+        nonlocal legacy
+        before = _required(rows, identity)
+        if not is_test_role(before.name) or before.kind not in ("unit", "showrunner", "producer"):
+            legacy = True
+            return edit(rows)
+        proposed = list(rows)
+        after = edit(proposed)
+        original = StaffSnapshot(tuple(rows))
+        desired = StaffSnapshot(tuple(proposed))
+        member_ids = _tracked_profile_members(original, desired, identity, destination)
+        parents = _profile_parents(original, desired, member_ids)
+        affected = (*[row for row in (*rows, *proposed) if row.id in member_ids], *parents)
+        if not all(is_test_role(row.name) for row in affected):
+            legacy = True
+            rows[:] = proposed
+            return after
+        request = _profile_conversion(after) if isinstance(destination, ProfileConversion) else destination
+        if operation:
+            attempt = _profile_attempt(operation,
+                                       lambda saved: (saved.member_ids[0], saved.destination) == (identity, request))
+            if isinstance(attempt, ProfileOperationReceipt):
+                return attempt
+            attempt_id = attempt.identity
+        else:
+            attempt_id = uuid4().hex
+        for saved in _profile_receipts():
+            if not saved.pending or identity not in saved.member_ids:
+                continue
+            if (saved.member_ids[0], saved.destination) == (identity, request):
+                return saved
+            raise _profile_conflict(saved, "profile change pending")
+        if after == before or isinstance(destination, ProfileRename) and after.name == before.name:
+            rows[:] = proposed
+            return after
+        if operation and frozenset(member_ids[1:]) != frozenset(expected_children):
+            raise StaffRefused(f"{identity}: the saved director set changed: {', '.join(member_ids[1:])}")
+        try:
+            _validate(proposed)
+        except StaffRefused as error:
+            raise StaffRefused(f"{error}: {', '.join(member_ids)}") from error
+        _require_unclaimed_worktrees(proposed, original, _cleanup)
+        _require_unreserved_identities(proposed, _cleanup)
+        members = _profile_member_changes(original, desired, member_ids)
+        if all(member.old_keys == member.new_keys for member in members):
+            rows[:] = proposed
+            return after
+        registry = _profile_registry()
+        path = registry.registry_path().expanduser().resolve()
+        text = registry.registry_text(path)
+        profiles = _registry_profile_changes(text, members, original, desired)
+        if all(row.before == row.after for row in profiles):
+            rows[:] = proposed
+            return after
+        receipt = ProfileOperationReceipt(attempt_id, request, members, parents,
+                                          _profile_staff_revision(rows), path,
+                                          hashlib.sha256(text.encode()).hexdigest(), profiles)
+        if pending_profile_owner(tuple(receipt.keys), identity):
+            raise _profile_conflict(receipt, "profile change pending")
+        _save_profile_receipt(receipt)
+        return receipt
+
+    result = _staff_transaction(lambda rows, pending, cleanup, _proofs: prepare(rows, pending, cleanup),
+                                publication=publication, check_profile_fence=lambda: not legacy,
+                                publication_ready=lambda result: isinstance(result, StaffRow))
+    return _recover_profile_operation(result, publication) if isinstance(result, ProfileOperationReceipt) else result
+
+
+def _find_profile_rename(old: str, new: str, *, recover: bool) -> StaffRow | None:
+    from scripts.production.development_roles import is_test_role
+
+    if not is_test_role(new):
+        return None
+    if not is_owner():
+        result = _remote(["profile-operation", "recover-rename" if recover else "pending-rename"],
+                         input_text=json.dumps([old, new]))
+        return None if result is None else StaffRow.from_json(result)
+    matches = [receipt for receipt in _profile_receipts()
+               if receipt.destination == ProfileRename(new) and receipt.pending
+               and old in (receipt.members[0].before.name, receipt.member_ids[0], *_profile_aliases(receipt))]
+    if len(matches) > 1:
+        raise StaffRefused(f"multiple pending renames for {old}")
+    if not matches:
+        return None
+    receipt = matches[0]
+    if recover:
+        _ = _recover_profile_operation(receipt)
+    return receipt.members[0].before
+
+
+def pending_profile_rename(old: str, new: str) -> StaffRow | None:
+    """Return the original row if the rename still holds its profile."""
+    return _find_profile_rename(old, new, recover=False)
+
+
+def recover_profile_rename(old: str, new: str) -> StaffRow | None:
+    """Complete the pending rename and return its original row."""
+    return _find_profile_rename(old, new, recover=True)
+
+
+@dataclass(frozen=True)
+class TransferProfileRecovery:
+    member: StaffRow
+    operation: str
+    notice: ProfileNoticeState
+
+    def encode(self) -> dict[str, object]:
+        return {"member": self.member.to_json(), "operation": self.operation, "notice": self.notice}
+
+    @classmethod
+    def decode(cls, value: object) -> TransferProfileRecovery:
+        fields = cast(dict[str, object], value)
+        return cls(StaffRow.from_json(fields["member"]), str(fields["operation"]),
+                   ProfileNoticeState(str(fields["notice"])))
+
+
+def recover_profile_transfer(giving: StaffId, unit: str, receiving: StaffId) -> TransferProfileRecovery | None:
+    """Recover a test transfer by the parent IDs and the original unit selector."""
+    from scripts.production.development_roles import is_test_role
+
+    if not is_owner():
+        result = _remote(["profile-operation", "recover-transfer"], input_text=json.dumps([giving, unit, receiving]))
+        return None if result is None else TransferProfileRecovery.decode(result)
+    record = authority_snapshot()
+    if not all((parent := record.by_id(identity)) is not None
+               and parent.kind == "showrunner" and is_test_role(parent.name) for identity in (giving, receiving)):
+        return None
+    selected = record.by_id(StaffId(unit))
+    if not (is_test_role(selected.name) if selected is not None else is_test_role(unit)):
+        return None
+    matches: list[ProfileOperationReceipt] = []
+    for receipt in _profile_receipts():
+        original = receipt.members[0].before
+        if (receipt.destination != ProfileMove(ReportsTo(receiving)) or isinstance(receipt.stage, ProfileRejected)
+                or receipt.notice == ProfileNoticeState.PLACED or original.parent != ReportsTo(giving)
+                or original.kind != "unit" or unit not in (original.id, *original.current_and_former_names)):
+            continue
+        if isinstance(receipt.stage, ProfileComplete) and not _profile_state(record.all_rows, receipt, after=True):
+            continue
+        member = record.by_id(original.id)
+        if member is not None and is_test_role(member.name):
+            matches.append(receipt)
+    if not matches:
+        return None
+    receipt = max(matches, key=lambda item: _profile_receipt_path(item.identity).stat().st_mtime_ns)
+    return TransferProfileRecovery(_recover_profile_operation(receipt), receipt.identity, receipt.notice)
+
+
+def record_profile_transfer_delivery(operation: str, state: ProfileNoticeState) -> None:
+    """Record transfer notice acceptance or placement."""
+    if not is_owner():
+        _ = _remote(["profile-operation", "transfer-delivery"], input_text=json.dumps([operation, state]))
+        return
+
+    def edit(rows: list[StaffRow], _pending: set[StaffId], _cleanup: dict[StaffId, RetirementCleanupReceipt]) -> None:
+        receipt = _read_profile_receipt(_profile_receipt_path(operation))
+        order = tuple(ProfileNoticeState)
+        current, desired = order.index(receipt.notice), order.index(state)
+        if (not isinstance(receipt.destination, ProfileMove) or not isinstance(receipt.stage, ProfileComplete)
+                or desired > current + 1):
+            raise _profile_conflict(receipt, "invalid transfer notice step")
+        _require_profile_state(rows, receipt, after=True)
+        if desired > current:
+            _save_profile_receipt(replace(receipt, notice=state))
+
+    _record_transaction(edit, report_unchanged=False)
+
+
+def test_director_group(record: StaffSnapshot, source: StaffRow, parent: StaffId,
+                        children: Sequence[StaffId]) -> bool:
+    """Check that the director and every affected member belong to development."""
+    from scripts.production.development_roles import is_test_role
+
+    return is_test_role(source.name) and all(
+        (row := record.by_id(identity)) is not None and is_test_role(row.name) for identity in (source.id, parent, *children))
+
+
+def restore_profile_directors(operation: str, source: StaffRow, children: tuple[StaffId, ...], *,
+                              validate_only: bool = False) -> StaffRow:
+    """Validate or restore the saved director group and its saved profile rows."""
+    from scripts.production.development_roles import is_test_role
+
+    if not is_test_role(source.name):
+        raise StaffRefused(f"{source.id}: profile restoration requires a test director")
+    if not is_owner():
+        response = _remote(["profile-operation", "restore-directors"],
+                           input_text=json.dumps([operation, source.to_json(), children, validate_only]))
+        return StaffRow.from_json(response)
+    inverse_id = hashlib.sha256(f"restore:{operation}:{source.id}".encode()).hexdigest()[:32]
+
+    def prepare(rows: list[StaffRow], _pending: set[StaffId],
+                cleanup: dict[StaffId, RetirementCleanupReceipt]) -> ProfileOperationReceipt | StaffRow:
+        record = StaffSnapshot(tuple(rows))
+        if not isinstance(source.parent, ReportsTo) or not test_director_group(record, source, source.parent.id, children):
+            raise StaffRefused(f"{source.id}: the journal has no proven test director group")
+        saved_group = source.id, frozenset(children)
+        inverse = _profile_attempt(
+            inverse_id, lambda saved: saved.destination == ProfileRestore(operation)
+            and (saved.member_ids[0], frozenset(saved.member_ids[1:])) == saved_group)
+        if isinstance(inverse, ProfileOperationReceipt):
+            _validate_profile_restore(record, inverse, cleanup)
+            return source if validate_only else inverse
+
+        forward = _profile_attempt(
+            operation, lambda saved: isinstance(saved.destination, ProfileConversion)
+            and (saved.member_ids[0], frozenset(saved.member_ids[1:])) == saved_group) if operation else None
+        if isinstance(forward, ProfileOperationReceipt):
+            before = forward.members[0].before
+            origin = replace(source, parent=STAFF_ROOT) if isinstance(before.parent, StaffRoot) else source
+            if (not isinstance(forward.stage, ProfileComplete)
+                    or _profile_staff_fields(before) != _profile_staff_fields(origin)
+                    or forward.members[0].after.parent != source.parent):
+                raise _profile_conflict(forward, "the saved demotion group differs from its receipt")
+            _require_profile_state(rows, forward, after=True)
+            if not _profile_registry().matches_profile_ownership(forward.registry, forward.profiles, after=True):
+                raise _profile_conflict(forward, "registry changed after conversion")
+            main = replace(forward.members[0].reverse(), after=source)
+            receipt = ProfileOperationReceipt(inverse.identity, ProfileRestore(operation),
+                                              (main, *(member.reverse() for member in forward.members[1:])), forward.parents,
+                                              _profile_staff_revision(rows), forward.registry, forward.stage.publication.revision,
+                                              tuple(row.reverse() for row in forward.profiles))
+            _validate_profile_restore(record, receipt, cleanup)
+            if pending_profile_owner(tuple(receipt.keys), source.id):
+                raise _profile_conflict(receipt, "profile change pending")
+            if not validate_only:
+                _save_profile_receipt(receipt)
+        else:
+            desired, restored = _plan_legacy_test_restore(record, source, children)
+            _validate(list(desired.all_rows))
+            _require_unclaimed_worktrees(list(desired.all_rows), record, cleanup)
+            _require_unreserved_identities(list(desired.all_rows), cleanup)
+            _require_unfenced_staff(rows, desired.all_rows, "")
+            if not validate_only:
+                rows[:] = list(desired.all_rows)
+            return restored
+        return source if validate_only else receipt
+
+    result = _record_transaction(prepare, report_unchanged=False)
+    return _recover_profile_operation(result) if isinstance(result, ProfileOperationReceipt) else result
+
+
+def _validate_profile_restore(record: StaffSnapshot, receipt: ProfileOperationReceipt,
+                              cleanup: Mapping[StaffId, RetirementCleanupReceipt]) -> None:
+    restored = _profile_state(record.all_rows, receipt, after=True)
+    published = _profile_registry().matches_profile_ownership(receipt.registry, receipt.profiles, after=True)
+    if not published and (not isinstance(receipt.stage, ProfilePrepared) or not
+                          _profile_registry().matches_profile_ownership(receipt.registry, receipt.profiles, after=False)):
+        raise _profile_conflict(receipt, "registry changed during profile restore")
+    if restored and published:
+        return
+    if isinstance(receipt.stage, ProfileComplete):
+        raise _profile_conflict(receipt, "staff changed after profile restore")
+    _require_profile_state(record.all_rows, receipt, after=False)
+    desired = _profile_staff_after(record.all_rows, receipt)
+    _validate(desired)
+    _require_unclaimed_worktrees(desired, record, cleanup)
+    _require_unreserved_identities(desired, cleanup)
+    _require_unfenced_staff(record.all_rows, desired, receipt.identity)
+
+
+def _plan_legacy_test_restore(original: StaffSnapshot, source: StaffRow,
+                              children: tuple[StaffId, ...]) -> tuple[StaffSnapshot, StaffRow]:
+    from scripts.lib import registry_rows
+
+    head = _required(list(original.all_rows), source.id)
+    if (_profile_staff_fields(head) == _profile_staff_fields(source)
+            and _profile_children(original.rows, source.id) == frozenset(children)):
+        return original, head
+    ids = (source.id, *children)
+    if (head.kind != "unit" or head.name != source.name or head.parent != source.parent
+            or _profile_children(original.rows, source.id)
+            or any((child := original.by_id(identity)) is None or child.kind not in ("unit", "showrunner")
+                   or child.parent != source.parent for identity in children)):
+        raise StaffRefused(f"legacy demotion ownership changed: {', '.join(ids)}")
+    restored = replace(head, kind=source.kind, worktree=source.worktree, doc=source.doc,
+                       showrunner_log=source.showrunner_log, unit_type=source.unit_type)
+    desired = StaffSnapshot(tuple(restored if row.id == source.id else replace(row, parent=ReportsTo(source.id))
+                                  if row.id in children else row for row in original.all_rows))
+    values = registry_rows.values(_profile_registry().registry_text())
+    for member in _profile_member_changes(original, desired, ids):
+        keys = set(member.old_keys).symmetric_difference(member.new_keys)
+        if any((section, key) in values for key in keys for section in ("roles", "role_service_tiers")):
+            raise StaffRefused(f"legacy journal cannot prove the ownership of the profile rows for {', '.join(ids)}")
+    return desired, restored
+
+
 def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole, *,
                     previous: PresentWorktree | WorktreeUnfilled = WORKTREE_UNFILLED,
-                    prepare: Callable[[], object] | None = None) -> StaffRow:
+                    prepare: Callable[[], object] | None = None,
+                    profile_operation: str = "", profile_children: tuple[StaffId, ...] = ()) -> StaffRow:
     """Change a director's role and preserve its identity and workers."""
     validate_unit_name_for_write(destination.name)
     promoting = isinstance(destination, ShowrunnerRole)
@@ -4310,6 +5148,8 @@ def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole, *
                  "--machine", location.machine, "--path", str(location.path)]
     if isinstance(destination, UnitRole):
         arguments.extend(("--unit-type", destination.unit_type))
+        if profile_operation:
+            arguments.extend((f"--profile-id={profile_operation}", f"--profile-children={','.join(profile_children)}"))
     elif isinstance(destination.log, ShowrunnerLog):
         arguments.append(f"--showrunner-log={destination.log.path.as_posix()}")
     current = initial_snapshot().by_id(identity)
@@ -4350,11 +5190,21 @@ def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole, *
                        if child.parent == ReportsTo(identity) and child.kind in {"unit", "showrunner"}
                        else child for child in rows]
         return changed
+
+    def convert_profile(publication: StaffPublication | OrdinaryStaffWrite = ORDINARY_STAFF_WRITE) -> StaffRow:
+        return _profile_edit(identity, ProfileConversion(destination), edit, operation=profile_operation,
+                             expected_children=profile_children, publication=publication)
+
+    local_write = convert_profile if is_test_role(destination.name) else None
     if isinstance(destination, UnitRole):
-        return _publish_staff_location(arguments, destination.worktree, edit, previous=previous, prepare=prepare)
+        return _publish_staff_location(arguments, destination.worktree, edit, previous=previous, prepare=prepare,
+                                       local_write=local_write)
     if isinstance(previous, PresentWorktree):
-        return _publish_staff_location(arguments, previous, edit)
-    return _transaction(edit) if is_owner() else _remote_row(arguments)
+        return _publish_staff_location(arguments, previous, edit, prepare=prepare if local_write else None,
+                                       local_write=local_write)
+    if not is_owner():
+        return _remote_row(arguments)
+    return convert_profile() if local_write else _transaction(edit)
 
 
 def promote_unit(identity: StaffId, *, name: str, parent: StaffId, doc: LiveDoc,
@@ -4432,7 +5282,7 @@ def rename(staff_id: StaffId, new_name: str, *,
             rows[rows.index(row)] = renamed
             return renamed
 
-        renamed = _transaction(edit)
+        renamed = _profile_edit(staff_id, ProfileRename(new_name), edit)
     if renamed.kind == "worker":
         herdr = import_module("scripts.herdr.herdr")
         herdr_types = import_module("scripts.herdr.herdr_types")
@@ -4479,7 +5329,7 @@ def move(staff_id: StaffId, new_parent: ReportsTo | StaffRoot) -> StaffRow:
         rows[rows.index(row)] = moved
         return moved
 
-    return _transaction(edit)
+    return _profile_edit(staff_id, ProfileMove(new_parent), edit)
 
 
 class HoldWrite(StrEnum):
@@ -5672,6 +6522,9 @@ class _MoveCommand(Protocol):
 
 
 class _Arguments:
+    profile_action: str = ""
+    profile_id: str = ""
+    profile_children: str = ""
     publication: str = ""
     publication_request: str = ""
     publication_purpose: str = ""
@@ -5744,6 +6597,10 @@ def _parser() -> argparse.ArgumentParser:
         _ = action.add_argument("publication_request")
         _ = action.add_argument("publication_purpose")
         _ = action.add_argument("--json", action="store_true")
+    profiles = verbs.add_parser("profile-operation", help=argparse.SUPPRESS)
+    _ = profiles.add_argument("profile_action", choices=("read-fence", "pending-rename", "recover-rename",
+                                                         "recover-transfer", "transfer-delivery", "restore-directors"))
+    _ = profiles.add_argument("--json", action="store_true")
     seal_design_start = verbs.add_parser("seal-design-start", help=argparse.SUPPRESS)
     _ = seal_design_start.add_argument("target")
     _ = seal_design_start.add_argument("--json", action="store_true")
@@ -5869,6 +6726,8 @@ def _parser() -> argparse.ArgumentParser:
         _ = director.add_argument("--path", required=True)
         _ = director.add_argument("--json", action="store_true")
         if command == "demote-showrunner":
+            _ = director.add_argument("--profile-id", default="", help=argparse.SUPPRESS)
+            _ = director.add_argument("--profile-children", default="", help=argparse.SUPPRESS)
             _ = director.add_argument("--unit-type", choices=UNIT_TYPES, default="direct")
         else:
             _ = director.add_argument("--showrunner-log", default="")
@@ -6088,12 +6947,15 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
                       recover_committed=arguments.recover_committed)
     if arguments.verb == "promote-unit":
         assert arguments.parent is not None
-        return promote_unit(StaffId(arguments.target), name=arguments.name, parent=StaffId(arguments.parent),
-                            doc=LiveDoc(arguments.machine, Path(arguments.path)), showrunner_log=arguments.log_binding())
+        return change_director(StaffId(arguments.target),
+                               ShowrunnerRole(arguments.name, StaffId(arguments.parent),
+                                              LiveDoc(arguments.machine, Path(arguments.path)), arguments.log_binding()))
     if arguments.verb == "demote-showrunner":
         assert arguments.parent is not None
         return change_director(StaffId(arguments.target), UnitRole(arguments.name, StaffId(arguments.parent),
-                               PresentWorktree(arguments.machine, Path(arguments.path)), arguments.unit_type or "direct"))
+                               PresentWorktree(arguments.machine, Path(arguments.path)), arguments.unit_type or "direct"),
+                               profile_operation=arguments.profile_id,
+                               profile_children=tuple(StaffId(item) for item in arguments.profile_children.split(",") if item))
     if arguments.verb == "rename":
         return rename(StaffId(arguments.target), arguments.name, showrunner_log=arguments.log_binding())
     if arguments.verb == "add-former-name":
@@ -6151,7 +7013,36 @@ def _owner_write(action: str, value: object) -> StaffRow | bool | str | dict[str
     return result.to_json()
 
 
+def _profile_owner_command(action: str, request: object) -> object:
+    if not is_owner():
+        raise StaffRefused("the staff owner must handle the profile operation")
+    args: str | tuple[object, ...] = (tuple(cast(list[object], request)) if isinstance(request, list)
+                                    else request if isinstance(request, str) else ())
+    match action, args:
+        case "pending-rename" | "recover-rename", [str() as old, str() as new]:
+            row = _find_profile_rename(old, new, recover=action == "recover-rename")
+            return row.to_json() if row is not None else None
+        case "read-fence", [keys, str() as identity, str() as selector, str() as operation] if isinstance(keys, list):
+            return pending_profile_owner(cast(list[str], keys), StaffId(identity), selector, operation=operation)
+        case "recover-transfer", [str() as giving, str() as unit, str() as receiving]:
+            saved = recover_profile_transfer(StaffId(giving), unit, StaffId(receiving))
+            return saved.encode() if saved is not None else None
+        case "transfer-delivery", [str() as operation, str() as state]:
+            record_profile_transfer_delivery(operation, ProfileNoticeState(state))
+            return None
+        case "restore-directors", [str() as operation, source, children, bool() as validate_only] if isinstance(children, list):
+            row = restore_profile_directors(operation, StaffRow.from_json(source),
+                                            tuple(StaffId(item) for item in cast(list[str], children)),
+                                            validate_only=validate_only)
+            return row.to_json()
+        case _:
+            raise StaffRefused("invalid profile operation request")
+
+
 def _main(arguments: _Arguments) -> int:
+    if arguments.verb == "profile-operation":
+        print(json.dumps(_profile_owner_command(arguments.profile_action, _decode(sys.stdin.read()))))
+        return 0
     if arguments.verb == "owner-write":
         changed = _owner_write(arguments.value, _decode(sys.stdin.read()))
         print(json.dumps(changed.to_json() if isinstance(changed, StaffRow) else changed, sort_keys=True))
