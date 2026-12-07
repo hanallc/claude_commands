@@ -19343,7 +19343,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                     if group == "producers":
                         entry = pane_record.launch("w1:p1", str(producer.current_session), str(self.root), {},
                                                    ["claude", "--model", "opus"])
-                        _, _, arguments = restart.producer_resume(producer, entry)
+                        _, _, arguments = restart.producer_resume(producer, entry, mode=pane_record.NORMAL_CLAUDE_RESUME)
                         self.assertEqual(arguments[arguments.index("--model") + 1], "fable")
                     usage_store.write({store_key: {"weekly": {**weekly, "left": left},
                                                    "weekly_fable": {**weekly, "left": 0}}})
