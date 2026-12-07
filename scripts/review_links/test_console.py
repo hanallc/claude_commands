@@ -823,10 +823,12 @@ addEventListener('load',async()=>{
   const place=()=>new URLSearchParams(view.location.hash.slice(1));
   const reviewTab=document.querySelector('[data-page="review"]');
   check(place().get('show')==='new' && place().get('q')==='Draft source','Studio starts with both filters.');
+  reviewTab.click();
+  const review=document.querySelector('[data-console-page="review"]');
+  // Console connects this fixture when the Review frame loads.
+  await new Promise(resolve=>review.addEventListener('load',resolve,{once:true}));
   for(const [index,number] of [[0,2264],[1,2265]]){
-   reviewTab.click();
-   const review=document.querySelector('[data-console-page="review"]');
-   await until(()=>review.contentDocument.querySelector('details a'),'Review did not load.');
+   if(index) reviewTab.click();
    const historyLength=view.history.length;
    if(number===2265) check(!row(number),'The closed row must wait for its link.');
    review.contentDocument.querySelectorAll('details a')[index].click();
