@@ -976,6 +976,14 @@ class GateWorker:
         state: ledger.InstanceState = 'unknown'
         operation = 'terminate-instances'
         failure: AwsUnavailable | OSError | subprocess.SubprocessError | None = None
+
+        def saved_termination() -> bool:
+            with suppress(ledger.LedgerUnavailable):
+                return any(row.attempt == attempt and row.region == targets.region
+                           and isinstance(row.state, ledger.GateTerminated) and row.state.confirms(targets.instances)
+                           for row in self.book.read_snapshot().gate_reservations)
+            return False
+
         try:
             try:
                 while self.clock() < deadline:
@@ -1005,6 +1013,9 @@ class GateWorker:
                         print(cleanup_error_message(operation, error), file=sys.stderr, flush=True)
                     except subprocess.TimeoutExpired as error:
                         failure = error
+                        if saved_termination():
+                            confirmed = True
+                            return
                         print(cleanup_error_message(operation, error), file=sys.stderr, flush=True)
                         if operation == 'terminate-instances':
                             # A timed-out call may have reached AWS. Check before the next request.
@@ -1017,12 +1028,7 @@ class GateWorker:
             except (AwsUnavailable, OSError, subprocess.SubprocessError) as error:
                 failure = error
             if not confirmed:
-                with suppress(ledger.LedgerUnavailable):
-                    confirmed = any(
-                        row.attempt == attempt and row.region == targets.region
-                        and isinstance(row.state, ledger.GateTerminated) and row.state.confirms(targets.instances)
-                        for row in self.book.read_snapshot().gate_reservations
-                    )
+                confirmed = saved_termination()
                 if confirmed:
                     return
                 if failure is not None:
@@ -2924,8 +2930,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                             not launch_path.exists() or not read(launch_path).get('instance')):
                         return CloudMachineFailure(outcome.reason, outcome.decline_kind)
                     return outcome
-                if not any(row.attempt == folder.name and isinstance(row.state, ledger.GateTerminated)
-                           for row in book.read_snapshot().gate_reservations):
+                if not booking_terminated(folder, book):
                     return CloudMachineFailure(outcome.reason)
                 if failure in (RetryableCloudFailure.SPOT, RetryableCloudFailure.LOST):
                     if counted_interruption != folder.name:
@@ -3030,6 +3035,11 @@ def run_gate_controller(command: Sequence[str], unit: str, folder: Path, stop_ti
 NO_SCALER_RESULT = 'The scaler service has no final result'
 
 
+def booking_terminated(folder: Path, book: ledger.CostLedger) -> bool:
+    return book.path.exists() and any(row.attempt == folder.name and isinstance(row.state, ledger.GateTerminated)
+                                      for row in book.read_snapshot().gate_reservations)
+
+
 def run_service(repo: Path, folder: Path, request: dict[str, object], command: Sequence[str],
                 service: Callable[[Sequence[str]], int], book: ledger.CostLedger, *,
                 dispatch: AssignedCloudGate | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE) -> CloudDeclined | CloudCompleted:
@@ -3058,16 +3068,19 @@ def run_service(repo: Path, folder: Path, request: dict[str, object], command: S
         _ = service(command)
     except (process_stop.GateControllerRegistrationFailed, process_stop.GateControllerStopFailed) as error:
         print(str(error), file=sys.stderr, flush=True)
-        if not isinstance(error, process_stop.GateControllerCleanupUnconfirmed) and not result.exists():
-            if isinstance(failure := retry_missing_verdict(folder, NO_SCALER_RESULT), CloudMachineFailure):
-                return failure
-            raise GateRefused(NO_SCALER_RESULT) from None
+        if not isinstance(error, process_stop.GateControllerCleanupUnconfirmed):
+            if not result.exists() or read(result).get('status') != 'complete':
+                if booking_terminated(folder, book):
+                    return retry_missing_verdict(folder, NO_SCALER_RESULT)
+                raise GateRefused(NO_SCALER_RESULT) from None
     finally:
         if private_source:
             with cancellation.defer_cleanup_signals():
                 discard_unstarted_archive()
     if not result.exists():
-        return retry_missing_verdict(folder, NO_SCALER_RESULT)
+        if booking_terminated(folder, book):
+            return retry_missing_verdict(folder, NO_SCALER_RESULT)
+        return CloudDeclined(NO_SCALER_RESULT)
     try:
         outcome = read(result)
     except (ValueError, KeyError, TypeError) as error:

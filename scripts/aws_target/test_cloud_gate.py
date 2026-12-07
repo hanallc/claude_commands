@@ -3213,6 +3213,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertIsInstance(booking.cleanup, ledger.GateCleanupPending)
 
     def test_reconcile_resolves_a_lost_termination_reply(self) -> None:
+        received_at = int(self.now)
         # Let the reconciler prove the end after the worker uses its cleanup deadline.
         def lose_termination_reply(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
             result = self.fake(arguments, **options)
@@ -3236,7 +3237,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         with mock.patch.object(cloud_gate, 'process_start', return_value=Unreadable('fixture outage')):
             recovered.reconcile()
         self.assertEqual(self.book.read_snapshot().gate_reservations[0].state,
-                         ledger.GateTerminated(int(self.now), 'i-fixture'))
+                         ledger.GateTerminated(received_at, 'i-fixture'))
 
     def test_pending_cleanup_uses_a_ledger_version_that_old_writers_refuse(self) -> None:
         legacy = cloud_gate.read(self.book.path)
@@ -5230,6 +5231,7 @@ class GateDispatchJournalTests(unittest.TestCase):
                                 return_value=wire.FirstAuthorization(assignment, claim)) as consume,
               mock.patch.object(admission_client, 'report_execution') as report,
               mock.patch.object(cloud_gate, 'append_launch') as append_launch,
+              mock.patch.object(cloud_gate, 'alert_gate_fault') as alert,
               mock.patch.object(cloud_gate, 'run') as run):
             for status, import_fails, settlement in (
                 (0, False, pending),
@@ -5280,6 +5282,7 @@ class GateDispatchJournalTests(unittest.TestCase):
                                      module_time_limit_s=10, assignment=assignment)
             self.assertEqual(str(raised.exception), f'{pending.reason}. {declined.reason}')
             self.assertEqual(errors.getvalue(), '')
+            alert.assert_called_once_with(f'aws-gate-unknown-{claim.claim_id}', mock.ANY)
             report.assert_called_once()
             sent = cast(wire.ExecutionReport, report.call_args.args[0])
             self.assertEqual((sent.claim, sent.outcome, sent.path),
