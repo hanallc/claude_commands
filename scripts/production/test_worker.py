@@ -7636,6 +7636,23 @@ class WorkerCommandTests(unittest.TestCase):
             self.assertEqual(restored.row.current_session, active.current_session)
             self.assertIn(f"Continue pass {dispatch.instance_id} in this conversation.", self.fixture.prompts()[-1][3])
 
+    def test_restore_refuses_a_stopped_showrunner_impl_with_a_detached_run(self) -> None:
+        owner, paths = self.enrolled_showrunner()
+        row = self.fixture.worker("impl")
+        row = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
+        self.fixture.world.add(row, "w2:p1", workspace="w2", tab="w2:t0", live=False)
+        report = worker.RestoreReport()
+        with (patch.object(worker_panes, "resolve_production_paths", return_value=paths),
+              pane_fixtures.live_detached_run(self.run_dir, row),
+              patch.object(worker_panes, "start_or_resume", wraps=worker_panes.start_or_resume) as start):
+            self.assertIsInstance(self.fixture.observation(row), worker_panes.StoppedWorker)
+            self.assertEqual(worker_panes.worker_pass(row, self.run_dir), {})
+            self.assertEqual(worker.restore(owner.id, report=report), worker.ExitCode.UNCERTAIN)
+            start.assert_not_called()
+        name, reason = report.failures[row.id]
+        self.assertEqual(name, row.name)
+        self.assertIn("only review and astra-reviewer can run here", reason)
+
     def test_enrolled_showrunner_receives_both_design_verdicts(self) -> None:
         owner, paths = self.enrolled_showrunner()
         main, integration = paths.main, paths.integration

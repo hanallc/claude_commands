@@ -3531,10 +3531,10 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     if isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
                         failed(state.row, state.reason)
                         continue
-                    if isinstance(worker_panes.enrolled_worker_owner(current_holder), EnrolledPaths):
-                        # A closed worker without a pass has no review delivery to validate.
-                        if passed or isinstance(state, worker_panes.OpenWorker):
-                            _require_review_delivery(current_holder, current, run, passed)
+                    enrolled = isinstance(worker_panes.enrolled_worker_owner(current_holder), EnrolledPaths)
+                    review_checked = enrolled and (bool(passed) or isinstance(state, worker_panes.OpenWorker))
+                    if review_checked:
+                        _require_review_delivery(current_holder, current, run, passed)
                         if isinstance(state, worker_panes.OpenWorker):
                             _require_running_review(current_holder, _client(), state)
                     evidence = detached_runs.restore_result_evidence(run, state, passed, current_record)
@@ -3643,6 +3643,8 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         continue
                     if recover_first:
                         plan = _resume_needed(state, (run, *held_runs), current_record)
+                    if enrolled and not review_checked and plan is not None:
+                        _require_review_delivery(current_holder, current, run, passed)
                     if isinstance(plan, DispatchEvidenceUnknown):
                         failed(state.row, plan.reason, notice=f"anomaly: {name}: {plan.reason}")
                         continue
