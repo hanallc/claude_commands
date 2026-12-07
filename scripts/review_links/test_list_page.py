@@ -5316,6 +5316,24 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertNotIn('value="read">Mark read</button>', saved.get("detail_html", ""))
         self.assertNotIn("Answered by", saved.get("detail_html", ""))
 
+    def test_mark_read_keeps_a_question_to_nate_working_while_a_followup_waits(self) -> None:
+        item = self.studio_team_question()
+        prompt, = the_list.question_item_exchanges(item)
+        answer = list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.READ)
+        answered_prompt = replace(prompt, answer=answer)
+        answered = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, prompt.source_key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Will it fit a phone?", NOW, list_exchange.Nate.USER, DWIGHT.id,
+            list_exchange.ExchangeAnswer("Yes.", NOW, list_exchange.AnswerRead.UNREAD))
+        waiting = replace(answered, exchange_id="followup:2", question="Will it fit a tablet?",
+                          answer=list_exchange.QuestionWithoutAnswer.OPEN)
+        with the_list.lock_exchange_source(prompt.source_key) as source:
+            _ = the_list.file_exchanges(source, (answered_prompt, answered, waiting), item.title,
+                                        linked=investigation.ListDestination(MORTY.id, item.number),
+                                        owner=DWIGHT.id, members=staff.snapshot())
+        # List 2495: a follow-up of nate that waits for its answer keeps the item open.
+        self.assertIs(the_list.mark_read(MORTY.id, item.id, source=the_list.PAGE_SOURCE).state,
+                      the_list.ItemState.WORKING)
+
     def test_mark_read_of_the_last_answer_to_nate_closes_without_a_tooltip(self) -> None:
         item = self.studio_team_question()
         prompt, = the_list.question_item_exchanges(item)
