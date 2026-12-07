@@ -2,6 +2,7 @@
 """Print the last blocks of a saved Claude or Codex conversation.
 
 Usage: catch_up.py NATIVE_ID [--blocks N] [--chars N]
+       catch_up.py NATIVE_ID --since-compaction [--chars N]
        catch_up.py NATIVE_ID --user-prompts --near ISO_TIME [--minutes N]
 
 The defaults and the tool line length come from config/catch_up.conf.
@@ -26,7 +27,7 @@ import json
 from pathlib import Path
 import re
 import sys
-from typing import cast
+from typing import BinaryIO, cast
 
 from scripts.lib import conf, transcripts
 
@@ -105,10 +106,7 @@ def _text(content: object, kinds: tuple[str, ...], *, clean_prompt_parts: bool =
     return "\n".join(parts)
 
 
-def _codex_blocks(at: str, kind: object, payload: dict[str, object], *, user_prompts: bool) -> Iterator[Block]:
-    if kind == "compacted":
-        yield Block(at, "compaction", "The Codex summary is encrypted.", one_line=True)
-        return
+def _codex_blocks(at: str, payload: dict[str, object], *, user_prompts: bool) -> Iterator[Block]:
     item = payload.get("type")
     role = payload.get("role")
     if item == "message" and role in ("user", "assistant"):
@@ -146,17 +144,23 @@ def _claude_blocks(at: str, record: dict[str, object], *, user_prompts: bool) ->
             yield Block(at, "result", _text(part.get("content"), ("text",)), one_line=True)
 
 
-def record_blocks(line: bytes, *, user_prompts: bool = False) -> Iterator[Block]:
-    """Read the blocks of one transcript line of either family; other lines give none."""
+def _read_record(line: bytes) -> dict[str, object]:
     try:
-        record = _fields(cast(object, json.loads(line)))
+        return _fields(cast(object, json.loads(line)))
     except ValueError:
-        return
+        return {}
+
+
+def record_blocks(line: bytes, *, user_prompts: bool = False) -> Iterator[Block]:
+    """Read the blocks of one transcript line of either family."""
+    record = _read_record(line)
     at = record.get("timestamp")
     at = at if isinstance(at, str) else ""
     kind = record.get("type")
-    if kind in ("response_item", "compacted"):
-        yield from _codex_blocks(at, kind, _fields(record.get("payload")), user_prompts=user_prompts)
+    if kind == "compacted":
+        yield Block(at, "compaction", "The Codex summary is encrypted.", one_line=True)
+    elif kind == "response_item":
+        yield from _codex_blocks(at, _fields(record.get("payload")), user_prompts=user_prompts)
     elif kind in ("user", "assistant"):
         if user_prompts:
             content = _fields(record.get("message")).get("content")
@@ -167,22 +171,97 @@ def record_blocks(line: bytes, *, user_prompts: bool = False) -> Iterator[Block]
         yield from _claude_blocks(at, record, user_prompts=user_prompts)
 
 
+def _nonempty_blocks(line: bytes) -> Iterator[Block]:
+    return (block for block in record_blocks(line) if block.text.strip())
+
+
+def _seek_full_line(stream: BinaryIO, start: int) -> int:
+    _ = stream.seek(max(0, start - 1))
+    if start:
+        # Read the preceding newline when the window starts on a line boundary.
+        _ = stream.readline()
+    return stream.tell()
+
+
 def last_blocks(path: Path, count: int, window: int) -> list[Block]:
     """Read from the end in windows that start at `window` bytes and double, so a large transcript is not read in full."""
     with transcripts.open_transcript(path) as stream:
         size = stream.seek(0, 2)
         while True:
             start = max(0, size - window)
-            _ = stream.seek(start)
-            if start:
-                # The window can start inside a line.
-                _ = stream.readline()
+            _ = _seek_full_line(stream, start)
             found: deque[Block] = deque(maxlen=count)
             for line in stream:
-                found.extend(block for block in record_blocks(line) if block.text.strip())
+                found.extend(_nonempty_blocks(line))
             if len(found) == count or not start:
                 return list(found)
             window *= 2
+
+
+def _is_compaction_line(line: bytes) -> bool:
+    if not (b'"compacted"' in line or b'"compact_boundary"' in line or b'"isCompactSummary"' in line):
+        return False
+    record = _read_record(line)
+    kind = record.get("type")
+    if kind == "compacted":
+        return True
+    if record.get("isSidechain"):
+        return False
+    if kind == "system":
+        return record.get("subtype") == "compact_boundary"
+    return kind == "user" and not record.get("isMeta") and bool(record.get("isCompactSummary"))
+
+
+def _backward_windows(stream: BinaryIO, end: int, window: int) -> Iterator[tuple[int, int]]:
+    """Seek to each backward window and yield the bounds of its unread part."""
+    unsearched_end = end
+    while True:
+        start = max(0, end - window)
+        first_full_line = _seek_full_line(stream, start)
+        yield first_full_line, unsearched_end
+        if not start:
+            return
+        unsearched_end = first_full_line
+        window *= 2
+
+
+def _last_compaction_offset(stream: BinaryIO, window: int) -> int:
+    """Return the last compaction offset, or zero if the transcript has none."""
+    size = stream.seek(0, 2)
+    for position, unsearched_end in _backward_windows(stream, size, window):
+        compaction_offset = 0
+        while position < unsearched_end and (line := stream.readline()):
+            if _is_compaction_line(line):
+                compaction_offset = position
+            position += len(line)
+        if compaction_offset:
+            return compaction_offset
+    return 0
+
+
+def _blocks_before_compaction(stream: BinaryIO, compaction_offset: int, count: int, window: int) -> list[Block]:
+    """Read at most count blocks before the compaction."""
+    found: list[Block] = []
+    for position, unsearched_end in _backward_windows(stream, compaction_offset, window):
+        earlier: deque[Block] = deque(maxlen=count - len(found))
+        while position < unsearched_end and (line := stream.readline()):
+            earlier.extend(_nonempty_blocks(line))
+            position += len(line)
+        found[:0] = earlier
+        if len(found) == count:
+            break
+    return found
+
+
+def blocks_since_compaction(path: Path, count: int, window: int) -> list[Block]:
+    """Read from the last compaction and add earlier blocks if the read is short."""
+    with transcripts.open_transcript(path) as stream:
+        compaction_offset = _last_compaction_offset(stream, window)
+        _ = stream.seek(compaction_offset)
+        found = [block for line in stream for block in _nonempty_blocks(line)]
+        if compaction_offset and len(found) < count:
+            found[:0] = _blocks_before_compaction(stream, compaction_offset, count - len(found), window)
+        return found
 
 
 def _utc_time(value: str, zone: tzinfo) -> datetime:
@@ -232,6 +311,8 @@ def main(arguments: list[str] | None = None) -> int:
     _ = parser.add_argument("--blocks", type=int, help="blocks to print (default: blocks in config/catch_up.conf)")
     _ = parser.add_argument("--chars", type=int,
                             help="characters kept in one message (default: message_chars in config/catch_up.conf)")
+    _ = parser.add_argument("--since-compaction", action="store_true",
+                            help="print from the last compaction and add earlier blocks if needed")
     _ = parser.add_argument("--user-prompts", action="store_true", help="print only typed user prompts near a time")
     _ = parser.add_argument("--near", metavar="ISO_TIME", help="center time for --user-prompts")
     _ = parser.add_argument("--minutes", type=int,
@@ -239,6 +320,7 @@ def main(arguments: list[str] | None = None) -> int:
     options = parser.parse_args(arguments)
     native_id = cast(str, options.native_id)
     given_blocks, given_chars = cast(int | None, options.blocks), cast(int | None, options.chars)
+    since_compaction = cast(bool, options.since_compaction)
     user_prompts = cast(bool, options.user_prompts)
     near_text, minutes = cast(str | None, options.near), cast(int | None, options.minutes)
     near: datetime | None = None
@@ -272,11 +354,16 @@ def main(arguments: list[str] | None = None) -> int:
             shown = at.astimezone(zone).strftime(TIME_FORMAT)
             print(f"[{shown}]\n{text}")
         return 0
-    blocks = limits.whole("blocks") if given_blocks is None else given_blocks
     chars = limits.whole("message_chars") if given_chars is None else given_chars
-    found = last_blocks(path, blocks, limits.whole("window_bytes"))
+    window = limits.whole("window_bytes")
+    if since_compaction:
+        found = blocks_since_compaction(path, limits.whole("blocks"), window)
+    else:
+        blocks = limits.whole("blocks") if given_blocks is None else given_blocks
+        found = last_blocks(path, blocks, window)
     tool_chars = limits.whole("tool_chars")
-    print(f"{path}: last {len(found)} blocks, times in {zone.key}")
+    description = "" if since_compaction else "last "
+    print(f"{path}: {description}{len(found)} blocks, times in {zone.key}")
     for block in found:
         print(render(block, chars, tool_chars, zone))
     return 0

@@ -255,10 +255,11 @@ The closed list:
   question being asked.
 - **blocked** — Stop for a structural checkpoint block, a refused action or
   a launch failure after <WorkerLaunchFailure/>'s retry.
-  File a For you question at once when a refused action stops work.
-  Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file`.
-  Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when you solve the refusal another way.
-  Use `pending` in place of `file` to show the refusal IDs.
+  Use `~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
+  Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
+  Use `resumed --all` when all work continues.
+  File a For you question when a refusal stops work and you need Nate.
+  Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
   For form-only refusals (`a && b`, pipes, subshells), run plain, separate steps
   that each pass the safety check (nate, 2026-12-03).
   With no showrunner, report the action if auto mode refused it.

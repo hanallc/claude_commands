@@ -31,7 +31,7 @@ from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.lib import conf, machines, process_start, user_zone
 from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
 from scripts.alerts import active, switch
-from scripts.aws_target import hana_result, machines as aws_machines, remote
+from scripts.aws_target import machines as aws_machines, remote
 from scripts.message import send_result, session_send
 from scripts.aws_target.config import (
     LimitSettingEvidence, MeasurementUnavailable, SpotPolicy, SpendingConfigurationUnavailable, SpendingSettings, gate_spot_policy, money,
@@ -389,6 +389,100 @@ class HanaStorageExposure:
     at: int
     usd_per_month: Decimal
     state: HanaExposureOpen | HanaExposureClosed = HanaExposureOpen()
+
+@dataclass(frozen=True)
+class HanaHostGeneration:
+    """One boot of the removed Hana machine, kept so past attempt rows stay readable."""
+    deployment: str
+    start_token: str
+    boot_id: str
+
+
+@dataclass(frozen=True)
+class HanaAttemptKey:
+    episode: str
+    attempt: str
+    claim_id: str
+    generation: HanaHostGeneration
+
+
+@dataclass(frozen=True)
+class LogicalStepLink:
+    call_id: str
+    episode: str
+
+
+@dataclass(frozen=True)
+class HanaAttemptCharge:
+    """One past attempt on the removed Hana machine."""
+    key: HanaAttemptKey
+    link: LogicalStepLink
+    uploaded_bytes: int
+    downloaded_bytes: int
+    requests: int
+    started_at: float
+    finished_at: float
+    ledger_references: tuple[str, ...]
+
+
+def encode_attempt_charge(charge: HanaAttemptCharge) -> dict[str, object]:
+    generation = charge.key.generation
+    return {'key': {'episode': charge.key.episode, 'attempt': charge.key.attempt, 'claim_id': charge.key.claim_id,
+                    'generation': {'deployment': generation.deployment, 'start_token': generation.start_token,
+                                   'boot_id': generation.boot_id}},
+            'call_id': charge.link.call_id, 'episode': charge.link.episode,
+            'uploaded_bytes': charge.uploaded_bytes, 'downloaded_bytes': charge.downloaded_bytes,
+            'requests': charge.requests, 'started_at': charge.started_at, 'finished_at': charge.finished_at,
+            'ledger_references': list(charge.ledger_references)}
+
+
+def decode_attempt_charge(value: object) -> HanaAttemptCharge:
+    row = _object_fields(value)
+    references = row['ledger_references']
+    if not isinstance(references, list) or any(not isinstance(item, str) for item in cast(list[object], references)):
+        raise ValueError('Invalid Hana ledger references')
+    saved_key = _object_fields(row['key'])
+    generation = _object_fields(saved_key.get('generation'))
+    key = HanaAttemptKey(_string_field(saved_key, 'episode'), _string_field(saved_key, 'attempt'),
+        _string_field(saved_key, 'claim_id'),
+        HanaHostGeneration(_string_field(generation, 'deployment'), _string_field(generation, 'start_token'),
+                           _string_field(generation, 'boot_id')))
+    link = LogicalStepLink(_string_field(row, 'call_id'), _string_field(row, 'episode'))
+    if link.episode != key.episode:
+        raise ValueError('Hana charge has a different episode')
+    charge = HanaAttemptCharge(key, link, _integer_field(row, 'uploaded_bytes'), _integer_field(row, 'downloaded_bytes'),
+        _integer_field(row, 'requests'), _seconds_field(row, 'started_at'), _seconds_field(row, 'finished_at'),
+        tuple(cast(list[str], references)))
+    if charge.finished_at < charge.started_at:
+        raise ValueError('Hana charge ends before it starts')
+    return charge
+
+
+def _object_fields(value: object) -> dict[str, object]:
+    if not isinstance(value, dict) or any(not isinstance(key, str) for key in cast(dict[object, object], value)):
+        raise ValueError('Hana record must be an object')
+    return cast(dict[str, object], value)
+
+
+def _string_field(row: dict[str, object], name: str) -> str:
+    value = row.get(name)
+    if not isinstance(value, str) or '\0' in value or not value:
+        raise ValueError(f'Invalid Hana field: {name}')
+    return value
+
+
+def _integer_field(row: dict[str, object], name: str) -> int:
+    value = row.get(name)
+    if type(value) is not int or value < 0:
+        raise ValueError(f'Invalid Hana integer: {name}')
+    return value
+
+
+def _seconds_field(row: dict[str, object], name: str) -> float:
+    value = row.get(name)
+    if not isinstance(value, int | float) or isinstance(value, bool) or not 0 <= value <= sys.float_info.max:
+        raise ValueError(f'Invalid Hana time: {name}')
+    return float(value)
 
 
 @dataclass(frozen=True)
@@ -1044,7 +1138,7 @@ class LedgerEvidence:
     hana_compute: list[HanaComputeExposure] = field(default_factory=list)
     hana_storage: list[HanaStorageExposure] = field(default_factory=list)
     hana_lifecycle_fence: HanaLifecycleFence | HanaLifecycleUnfenced = HanaLifecycleUnfenced()
-    hana_attempts: list[hana_result.HanaAttemptCharge] = field(default_factory=list)
+    hana_attempts: list[HanaAttemptCharge] = field(default_factory=list)
     gate_quota_refusals: list[GateQuotaRefusal] = field(default_factory=list)
     unstarted_hana_generations: frozenset[int] = frozenset()
     charge_read_failures: list[ChargeReadFailure] = field(default_factory=list)
@@ -1305,7 +1399,7 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
         evidence.hana_storage.append(HanaStorageExposure(
             instant(record, 'at'), money(text(record, 'usd_per_month')), _hana_exposure_state(record)))
     for record in rows(row, 'hana_attempts') if 'hana_attempts' in row else ():
-        evidence.hana_attempts.append(hana_result.decode_attempt_charge(record))
+        evidence.hana_attempts.append(decode_attempt_charge(record))
     if len({r.key for r in evidence.hana_attempts}) != len(evidence.hana_attempts):
         raise LedgerUnavailable('Duplicate Hana attempt charge')
     if 'hana_lifecycle_fence' in row:
@@ -1478,7 +1572,7 @@ def _encode(state: LedgerEvidence) -> dict[str, object]:
              'region': r.region,
              **({'observed_active': True} if r.observed_active else {}),
              **({'instance_type': r.instance_type} if r.instance_type else {})} for r in state.hana_compute],
-        'hana_attempts': [hana_result.encode_attempt_charge(r) for r in state.hana_attempts],
+        'hana_attempts': [encode_attempt_charge(r) for r in state.hana_attempts],
         'hana_storage': [
             {'at': r.at, 'usd_per_month': str(r.usd_per_month), 'state': _hana_state_record(r.state)}
             for r in state.hana_storage],
@@ -3168,21 +3262,20 @@ class CostLedger:
         """Read the published evidence without creating coordination files."""
         return self._read()
 
+    def close_hana_storage(self, now: int) -> None:
+        """Close the open storage row of the removed Hana machine after AWS reports its disk deleted."""
+        with self.transaction() as state:
+            if any(isinstance(row.state, HanaExposureOpen) for row in state.hana_compute):
+                raise ValueError('Confirm the stop before storage deletion')
+            if any(now < row.at for row in state.hana_storage):
+                raise ValueError('Storage deletion precedes its creation')
+            state.hana_storage = [replace(row, state=HanaExposureClosed(now))
+                if isinstance(row.state, HanaExposureOpen) else row for row in state.hana_storage]
+
     def gate_claim_reservations(self, claim_id: str) -> tuple[GateReservation, ...]:
         """Read the reservations for a placement claim without the account lock."""
         state = _decode(mapping(cast(object, json.loads(self.path.read_text()))))
         return tuple(row for row in state.gate_reservations if row.placement_claim == claim_id or row.attempt == claim_id)
-
-    def record_hana_attempt(self, charge: hana_result.HanaAttemptCharge) -> None:
-        """Link transfer and query evidence without adding another dollar total."""
-        _ = hana_result.decode_attempt_charge(hana_result.encode_attempt_charge(charge))
-        with self.transaction() as state:
-            previous = next((row for row in state.hana_attempts if row.key == charge.key), None)
-            if previous is not None:
-                if previous != charge:
-                    raise LedgerUnavailable('Hana attempt charge differs from its saved evidence')
-                return
-            state.hana_attempts.append(charge)
 
     @contextmanager
     def _locked(self, *, lock_wait: LedgerLockDeadline | Literal['until available'] = 'until available'
