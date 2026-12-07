@@ -252,6 +252,12 @@ Phase 1 supplies the named profile. morticia phase 1 supplies permissions. pugsl
 2. The preview compares a Codex worker's saved home. The installed hold check uses the group account; compare that.
 3. The offline preview reads worker pins over SSH. Make it read local data only.
 
+Brain's preview conditions (2026-12-07 17:10) must pass before brain takes go item (a) to nate:
+4. For producer, showrunner, unit, designer and reviewer, the four worker passes in both families, and each CLI task: resolve by the old route on the text before and by the [roles] route on the text after. Compare family, model, effort and tier. Refuse on any difference.
+5. The publication always runs this preview against the live HEAD. No journal skips it.
+6. One test for each role that changes one value and requires the refusal.
+7. One list for nate of what [roles] does not carry (for example the [direct.claude] pair of the family not assigned), with the code that still reads it.
+
 **Follow-up (minor).** A fresh assignment with explicit options reads the registry again after a catalog refresh.
 
 Phase 5 supplies named launch and clone readers. morticia phase 2 protects named rows during rename and normal parent transfer. Both consume the compatibility reader from Phase 1.

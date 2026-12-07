@@ -474,6 +474,38 @@ test_approved_role_pins() (
 )
 test_approved_role_pins
 
+test_legacy_sync_uses_only_the_loaded_registry_table() (
+    AGENTS="$TEST_DIR/legacy-table/models.conf"
+    CODEX_CONFIG="$TEST_DIR/legacy-table.toml"
+    MODELS_CACHE="$TEST_DIR/legacy-table.json"
+    SYNC_STATE="$TEST_DIR/legacy-table-state/last_success"
+    mkdir -p "$(dirname "$AGENTS")"
+    write_test_registry "$AGENTS" --replace-provided-sections --replace-section cli.codex \
+        assignments/direct=codex \
+        direct.codex/impl=gpt-current:high \
+        codex.agents/gpt-current=high
+    printf '%s\n' 'model = "gpt-current"' > "$CODEX_CONFIG"
+    printf '%s\n' '{"models":[{"slug":"gpt-current","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}]}' \
+        > "$MODELS_CACHE"
+    run_sync >/dev/null 2>"$STDERR_FILE" || fail "could not seed the legacy catalog: $(<"$STDERR_FILE")"
+    export TEST_PYTHON_EXECUTABLE TEST_PYTHON_CALLS
+    TEST_PYTHON_EXECUTABLE="$("$SCRIPT_DIR/../lib/py" -c 'import sys; print(sys.executable)')"
+    TEST_PYTHON_CALLS="$TEST_DIR/legacy-table-python-calls"
+    export CLAUDE_PYTHON="$TEST_DIR/legacy-table-python"
+    cat > "$CLAUDE_PYTHON" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1##*/}" == models_registry.py ]]; then
+    printf '%s\n' "$2" >> "$TEST_PYTHON_CALLS"
+fi
+exec "$TEST_PYTHON_EXECUTABLE" "$@"
+EOF
+    chmod +x "$CLAUDE_PYTHON"
+    run_sync --check >/dev/null 2>"$STDERR_FILE" || fail "legacy catalog check failed: $(<"$STDERR_FILE")"
+    registry_calls="$(<"$TEST_PYTHON_CALLS")"
+    [[ "$registry_calls" == $'shell\ncatalog\nshell' ]] || fail "legacy catalog registry calls changed: $registry_calls"
+)
+test_legacy_sync_uses_only_the_loaded_registry_table
+
 write_test_registry "$AGENTS" --replace-provided-sections \
     assignments/direct=codex \
     direct.codex/impl=gpt-current:high \

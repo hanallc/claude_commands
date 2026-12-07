@@ -101,6 +101,20 @@ print(json.dumps((plan, pacer.describe(plan), pacer.load_state()["history"])))
 
 
 class PlanTests(unittest.TestCase):
+    def test_registry_tier_reads_only_the_installed_registry(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        registry = root / "models.conf"
+        (root / "cli.conf").mkdir()
+        legacy = "[direct.options]\ncodex_service_tier=flex\n[role_service_tiers]\nworker=fast\n"
+        _ = registry.write_text(legacy)
+        inherited = models_registry.LaunchModelConfiguration(
+            registry, "[direct.options]\ncodex_service_tier=default\n", ())
+        with (patch.dict(os.environ, inherited.environment({"CONF_DIR": str(root)}), clear=True),
+              patch.object(models_registry, "launch_snapshot", side_effect=AssertionError("read the registry only")),
+              patch.object(models_registry, "registry_text", wraps=models_registry.registry_text) as read):
+            self.assertEqual(pacer.registry_tier(), "flex")
+            read.assert_called_once_with()
+
     def test_registry_tier_follows_the_current_config_directory(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         with patch.dict(os.environ):

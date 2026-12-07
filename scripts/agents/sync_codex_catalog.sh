@@ -310,11 +310,7 @@ families_text="$(
     ' <<< "$cache_text"
 )" || fail "invalid Codex model cache: $CODEX_MODELS_CACHE_FILE"
 
-roles_configured="$(
-    MODELS_LAUNCH_CONFIGURATION="$MODELS_LAUNCH_CONFIGURATION" \
-        "$cache_reader/py" "$cache_reader/models_registry.py" roles-configured
-)" || fail "cannot read the role configuration"
-if [[ "$roles_configured" == yes ]]; then
+if _models_config_roles_configured; then
     assigned_rows="$(
         MODELS_LAUNCH_CONFIGURATION="$MODELS_LAUNCH_CONFIGURATION" \
             "$cache_reader/py" "$cache_reader/models_registry.py" codex-pins

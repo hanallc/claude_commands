@@ -281,7 +281,7 @@ PYTHON
 # Keep the active pair for its family. For a family change, use the target pair.
 _agents_role_profile_edits() {
     local family="$1" only="${2:-}" agent="${3:-}" index task fn key profile pair target_pair
-    _models_config_has_section roles || return 0
+    _models_config_roles_configured || return 0
     for index in "${!_models_role_keys[@]}"; do
         task="${_models_legacy_tasks[index]}"
         fn="${task%%.*}"
@@ -326,7 +326,7 @@ _agents_shadowed_tasks() {
 # Find functions whose legacy tasks all have role defaults.
 _agents_role_only_functions() {
     local only="${1:-}" index task fn key line seen=" " legacy_tasks
-    _models_config_has_section roles || return 0
+    _models_config_roles_configured || return 0
     for index in "${!_models_role_keys[@]}"; do
         task="${_models_legacy_tasks[index]}"
         fn="${task%%.*}"
@@ -357,6 +357,10 @@ _agents_role_only_functions() {
 
 _models_config_has_section() {
     _models_registry_read _models_table_has_section "$@"
+}
+
+_models_config_roles_configured() {
+    _models_config_has_section roles
 }
 
 _models_table_has_section() {
@@ -1536,7 +1540,7 @@ agents_set_service_tier() { models_registry_edit _agents_set_service_tier "$@"; 
 
 _agents_role_tier_edits() {
     local scope="$1" value="$2" index key task workers=0
-    _models_config_has_section roles || return 0
+    _models_config_roles_configured || return 0
     for index in "${!_models_role_keys[@]}"; do
         key="${_models_role_keys[index]}"
         task="${_models_legacy_tasks[index]}"

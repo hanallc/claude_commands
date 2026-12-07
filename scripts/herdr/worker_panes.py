@@ -2211,13 +2211,14 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                                                   or existing.current_session != expected.current_session))):
                 return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, "worker lock does not own this worker")
             # An account move supplies the settings of the conversation it resumes.
+            if isinstance(policy, LaunchPolicy) and isinstance(policy.configuration, models_registry.LaunchModelConfiguration):
+                configuration = configuration or policy.configuration
             if (binding is BaseWorkerLaunch.CURRENT and not role.startswith("astra-")
+                    and (isinstance(policy, UseRolePolicy) or configuration is not None)
                     and not (isinstance(account, DestinationWorkerAccount) and isinstance(policy, LaunchPolicy))):
                 try:
-                    if isinstance(policy, LaunchPolicy) and isinstance(policy.configuration, models_registry.LaunchModelConfiguration):
-                        configuration = configuration or policy.configuration
                     configuration = configuration or models_registry.launch_snapshot()
-                except (OSError, ValueError) as error:
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
                     context = role if isinstance(policy, UseRolePolicy) else name.value
                     return StartRefused(StartRefusal.INVALID_ROLE_CONFIGURATION, f"{context}: {error}")
                 if models_registry.roles_configured(configuration):
@@ -3049,7 +3050,10 @@ def main(arguments: list[str] | None = None) -> int:
             nonlocal configuration
             if role.startswith("astra-"):
                 return resume_launch_kind(role, existing)
-            snapshot = models_registry.launch_snapshot()
+            try:
+                snapshot = models_registry.launch_snapshot()
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return None
             if models_registry.roles_configured(snapshot):
                 configuration = snapshot
                 return None

@@ -9136,6 +9136,26 @@ class WorkerCommandTests(unittest.TestCase):
                     case.assertIn('"review"', output)
                     case.assertEqual(len(case.fixture.world.launches), launches + 1)
 
+    def test_unnamed_add_with_unreadable_registry_preserves_the_legacy_refusal(self) -> None:
+        until = datetime.now(timezone.utc) + timedelta(hours=1)
+        hold = test_holds.add_fixture_hold("codex", self.prompt, until)
+        self.assertEqual(hold.returncode, 0, hold.stdout + hold.stderr)
+        registry = self.fixture.root / "unreadable-models.conf"
+        registry.mkdir()
+        with self.assertRaises(OSError) as unreadable:
+            _ = registry.read_text()
+        staff_before = staff.snapshot().encode()
+        state = self.run_dir / unit_runs.STATE_FILE
+        state_before = state.read_bytes()
+        with patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""}):
+            self.assertEqual(self.command("add", "impl"),
+                             (worker.ExitCode.REFUSED, "",
+                              f"invalid role configuration: impl: {unreadable.exception}\n"))
+        self.assertEqual(staff.snapshot().encode(), staff_before)
+        self.assertEqual(state.read_bytes(), state_before)
+        self.assertEqual(self.fixture.world.launches, [])
+        self.assertEqual(self.agent.submitted, [])
+
     def test_named_worker_holds_use_the_member_family_and_account(self) -> None:
         claude = self.fixture.worker("impl2")
         codex = self.fixture.worker("i1716-00e4a339-6-codex")

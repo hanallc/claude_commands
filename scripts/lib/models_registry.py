@@ -76,9 +76,10 @@ class LaunchModelConfiguration(ConfigurationSources):
         return _environment(environment, OPERATION_ENVIRONMENT[0], self)
 
 
-def roles_configured(configuration: ConfigurationSources) -> bool:
+def roles_configured(configuration: ConfigurationSources | str) -> bool:
     """Check for the roles section, including an empty section."""
-    return any(row.section == "roles" for row in configuration.rows)
+    rows = registry_rows.records(configuration) if isinstance(configuration, str) else configuration.rows
+    return any(row.section == "roles" for row in rows)
 
 
 class UnreadableLaunchModelConfiguration(LaunchModelConfiguration):
@@ -1115,12 +1116,12 @@ def cli_family(key: str, configuration: LaunchModelConfiguration | RegistryEditB
     return family
 
 
-def worker_registry_tier(configuration: LaunchModelConfiguration) -> str:
+def worker_registry_tier(text: str) -> str:
     """Return the worker default without a pass override."""
-    rows = registry_rows.values(configuration.text)
-    if roles_configured(configuration) and (tier := rows.get(("role_service_tiers", "worker"))):
+    rows = parse_registry(text)
+    if roles_configured(text) and (tier := rows.get("role_service_tiers", {}).get("worker")):
         return tier
-    return rows.get(("direct.options", "codex_service_tier"), "")
+    return rows.get("direct.options", {}).get("codex_service_tier", "")
 
 
 def codex_catalog_pins(configuration: LaunchModelConfiguration) -> Generator[tuple[str, str, str]]:
@@ -2240,7 +2241,7 @@ def store_registry(registry: Path, before: str, after: str, description: str, *,
 
 
 def _check_migration_editor(before: str, latest: str, changes: Sequence[registry_rows.RowChange]) -> None:
-    if not changes:
+    if not changes or not roles_configured(latest):
         return
     current = registry_rows.values(latest)
     if not all(("roles", key) in current for key in ROLE_DEFAULT_KEYS):
@@ -2420,7 +2421,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("command", choices=(
         "store", "catalog", "shell", "worker-window", "cli-rows", "cli-tier", "cli-value", "cli-family", "cli-refresh",
-        "role-store", "changed-rows", "codex-pins", "roles-configured", "migration-preview", "migration-publish",
+        "role-store", "changed-rows", "codex-pins", "migration-preview", "migration-publish",
         "migration-reconcile", "migration-reader-revision"))
     _ = parser.add_argument("--launch", action="store_true")
     _ = parser.add_argument("--edit", action="store_true")
@@ -2488,9 +2489,6 @@ def main() -> int:
                 return _print_cli_rows(arguments, _cli_config(configuration))
             finally:
                 _cli_launch_catalog.reset(catalog)
-        if arguments.command == "roles-configured":
-            print("yes" if roles_configured(launch_snapshot()) else "no")
-            return 0
         if arguments.command == "codex-pins":
             for pin in codex_catalog_pins(launch_snapshot()):
                 print(*pin, sep="\t")

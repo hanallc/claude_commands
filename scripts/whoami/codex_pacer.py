@@ -443,15 +443,11 @@ def make_plan(state: State, notes: Sequence[AgentNote], registry: str, now: date
 
 
 def registry_tier() -> str:
-    """Read the worker default from the launch configuration."""
+    """Read the worker tier from models.conf."""
     try:
-        return models_registry.worker_registry_tier(models_registry.launch_snapshot())
-    except (OSError, ValueError):
-        try:
-            rows = models_registry.parse_registry(models_registry.registry_text())
-        except OSError:
-            return ""
-        return rows.get("direct.options", {}).get("codex_service_tier", "")
+        return models_registry.worker_registry_tier(models_registry.registry_text())
+    except OSError:
+        return ""
 
 
 def config_tier() -> str:

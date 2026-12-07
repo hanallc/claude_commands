@@ -871,6 +871,28 @@ class WorkerPaneTests(StaffTestCase):
             code = worker_panes.main(list(arguments))
         return code, output.getvalue(), errors.getvalue()
 
+    def test_cli_hold_preflight_preserves_the_legacy_unreadable_policy_refusal(self) -> None:
+        test_holds.write_holds_config(self.root / "conf")
+        until = datetime.now(timezone.utc) + timedelta(hours=1)
+        hold = test_holds.add_fixture_hold("codex", self.root / "source.jsonl", until)
+        self.assertEqual(hold.returncode, 0, hold.stdout + hold.stderr)
+        for error in (OSError("cannot read models.conf"), ValueError("invalid model settings"),
+                      subprocess.SubprocessError("model settings command failed")):
+            with (self.subTest(error=error), patch.dict(os.environ, {"CODEX_THREAD_ID": self.parent.current_session}),
+                  patch.object(models_registry, "launch_snapshot", side_effect=error)):
+                self.assertEqual(self.command("start-or-resume", "i1716-00e4a339-6-held-pane", "--role", "impl"),
+                                 (worker_panes.ExitCode.REFUSED, "", f"invalid role configuration: impl: {error}\n"))
+        self.assertEqual(self.world.launches, [])
+
+    def test_caller_policy_without_configuration_starts_without_a_registry_read(self) -> None:
+        policy = worker_panes.worker_policy(models_registry.LaunchSettings("codex", "gpt-fixture", "high", ""))
+        name = staff.WorkerName.parse("i1716-00e4a339-6-caller-policy")
+        with patch.object(models_registry, "launch_snapshot", side_effect=OSError("cannot read models.conf")) as read:
+            result = worker_panes.start_or_resume(self.parent.id, name, "impl", policy=policy)
+        read.assert_not_called()
+        self.assertIsInstance(result, worker_panes.OpenWorker)
+        self.assertEqual(len(self.world.launches), 1)
+
     def resume_fixture(self) -> tuple[staff.StaffRow, Path, str]:
         row = self.worker("resume-worker")
         self.world.add(row, "w1:p1")

@@ -2552,8 +2552,13 @@ def add(parent: StaffId, role: WorkerRole, *, name: str = "",
         if not name:
             record = staff.snapshot()
             owner = record.by_id(parent)
-            if owner is not None and development_roles.is_test_role(owner.name) and not role.startswith("astra-"):
-                configuration = configuration or models_registry.launch_snapshot()
+            if (configuration is None and owner is not None and development_roles.is_test_role(owner.name)
+                    and not role.startswith("astra-")):
+                try:
+                    configuration = models_registry.launch_snapshot()
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    # Worker startup reports an unreadable role policy.
+                    pass
             configured_roles = configuration is not None and models_registry.roles_configured(configuration)
             name = _free_name(parent, role, record, configured_roles=configured_roles).value
         return worker_panes.start_or_resume(parent, WorkerName.parse(name), role, configuration=configuration)
@@ -4349,7 +4354,10 @@ def main(arguments: list[str] | None = None) -> int:
                 nonlocal configuration
                 if preflight_role.startswith("astra-"):
                     return worker_panes.resume_launch_kind(preflight_role, None)
-                snapshot = models_registry.launch_snapshot()
+                try:
+                    snapshot = models_registry.launch_snapshot()
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    return None
                 if models_registry.roles_configured(snapshot):
                     configuration = snapshot
                     return None
