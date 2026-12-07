@@ -795,25 +795,6 @@ class PublishedListRecords:
     item_targets: Mapping[int, item_links.ItemLinkTarget]
 
 
-def item_link_targets(rows: Iterable[the_list.ScannedListRow],
-                      members: staff.StaffSnapshot) -> dict[int, item_links.ItemLinkTarget]:
-    """Prefer the main List. Link a number from another folder only when it is unique."""
-    keeper = record_store.configured_list_producer(conf.read_or_repository('console'), members)
-    main: dict[int, item_links.ItemLinkTarget] = {}
-    other: dict[int, item_links.ItemLinkTarget] = {}
-    ambiguous: set[int] = set()
-    for row in rows:
-        item = row.item
-        target = item_links.ItemLinkTarget(row.keeper, item.number, item.title, item.state is the_list.ItemState.CLOSED)
-        if keeper is not None and row.keeper == keeper.id:
-            main[item.number] = target
-        elif item.number in other:
-            ambiguous.add(item.number)
-        else:
-            other[item.number] = target
-    return {**{number: target for number, target in other.items() if number not in ambiguous}, **main}
-
-
 def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members: staff.StaffSnapshot,
                          zone: ZoneInfo, sources: ReviewSourceStamps) -> PublishedListRecords:
     """Read the List link targets and the missing keys that open List items use."""
@@ -852,7 +833,7 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
     sources.notices.update(inputs.notices)
     return PublishedListRecords({item.key: item for item in items},
                                 frozenset(inputs.before_read.keys() - inputs.entries.keys()),
-                                item_link_targets(rows, members))
+                                item_links.item_link_targets(rows, members))
 
 
 def build_snapshot(root: Path) -> ReviewSnapshot:

@@ -325,7 +325,7 @@ def requester_chain(requester: staff.StaffRow, members: staff.StaffSnapshot) -> 
         if showrunner.id != requester.id:
             chain.append(showrunner)
         try:
-            producer = producer_map.producer_for(showrunner.id, members)
+            producer = producer_map.producer_for(requester.id, members)
         except conf.Unusable:
             pass
         else:

@@ -2,12 +2,14 @@
 
 import html
 import re
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
 from urllib.parse import urlencode
 
+from scripts.lib import conf
+from scripts.production import record_store, staff, the_list
 from scripts.review_links import page_frame
 
 _TAG_END = r"""(?:[^>"']|"[^"]*"|'[^']*')*>"""
@@ -73,6 +75,25 @@ class ItemLinkTarget:
 
 type ItemLinkLookup = Callable[[int], ItemLinkTarget | None]
 NO_ITEM_TARGETS: Mapping[int, ItemLinkTarget] = MappingProxyType({})
+
+
+def item_link_targets(rows: Iterable[the_list.ScannedListRow],
+                      members: staff.StaffSnapshot) -> dict[int, ItemLinkTarget]:
+    """Prefer the main List. Link a number from another folder only when it is unique."""
+    keeper = record_store.configured_list_producer(conf.read_or_repository('console'), members)
+    main: dict[int, ItemLinkTarget] = {}
+    other: dict[int, ItemLinkTarget] = {}
+    ambiguous: set[int] = set()
+    for row in rows:
+        item = row.item
+        target = ItemLinkTarget(row.keeper, item.number, item.title, item.state is the_list.ItemState.CLOSED)
+        if keeper is not None and row.keeper == keeper.id:
+            main[item.number] = target
+        elif item.number in other:
+            ambiguous.add(item.number)
+        else:
+            other[item.number] = target
+    return {**{number: target for number, target in other.items() if number not in ambiguous}, **main}
 
 
 @dataclass(frozen=True)
