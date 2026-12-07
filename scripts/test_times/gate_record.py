@@ -22,7 +22,7 @@ import time
 from typing import Final, Literal, NotRequired, TypedDict, cast, get_args
 
 from scripts.buildlog.store import CLOUD_GATE_SOURCE
-from scripts.lib import cancellation, conf
+from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.process_start import Started, process_start
@@ -720,6 +720,7 @@ def write_gate_run(run: GateRun, executions: Sequence[Execution]) -> None:
 def module_failed_after(tree: str, since: datetime) -> bool:
     """Check the Buildlog for a test module failure on this tree after the pass."""
     from scripts.buildlog import index, store
+    from scripts.lib import cancellation
 
     # An imported gate can start in the month before it ends.
     first_month = (since.astimezone(UTC).replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
