@@ -3386,11 +3386,17 @@ class Deployment:
         if failures:
             raise DeploymentRefused('one or more gate regions failed')
 
-    def gate_up(self, *, approve_resources: bool = False) -> bool:
+    def gate_up(self, *, approve_resources: bool = False, trial_instance_types: Sequence[str] = ()) -> bool:
         """Add the gate resources and preserve every Rust parameter."""
         from scripts.aws_target import aws_trial, cloud_gate, hana_placement_adapter
+        for size in trial_instance_types:
+            if size not in cloud_gate.CPU_TRIAL_VCPUS:
+                raise DeploymentRefused(f'{size} is not an extra CPU gate trial type')
         self._authorize(approve_resources)
         with self._require_account_stack('up --workload gates'):
+            values = cloud_gate.settings()
+            for size in trial_instance_types:
+                _ = cloud_gate.cpu_trial_policy(values, size)
             gate_probe.invalidate_record(self.directory)
             settings = read_deployment_settings(self.settings_path)
             regions = gate_regions(settings.region)
@@ -3404,7 +3410,6 @@ class Deployment:
             revision = aws_trial.host_nixpkgs_revision()
             account = ledger.text(api.call('get-caller-identity', service='sts'), 'Account')
             partition = stack_id.split(':')[1]
-            values = cloud_gate.settings()
             manifest_path = self.directory / 'gate-deployment.json'
             previous = remote.read_record(manifest_path) if manifest_path.exists() else {}
             previous_regions = ledger.rows(previous, 'regions') if 'regions' in previous else ()
@@ -3424,6 +3429,8 @@ class Deployment:
             gpu_caps = {size: min(trial_policy.cap, hana_caps.get(size, trial_policy.cap)) for size in gpu_types}
             deployment_id = ledger.text(saved, 'deployment_id')
             parameters = gate_parameters(settings, values, partition, account, deployment_id, networks, gpu_types)
+            cpu_types = tuple(dict.fromkeys((*machines.listed('cpu', values), *trial_instance_types)))
+            parameters['GateInstanceTypes'] = ','.join(cpu_types)
             allow_cpu_gate_images(parameters, partition, cpu_images)
             cpu_rollout = bool(cpu_images) or any(row.get('cpu_image') for row in previous_regions)
             transition = parameters.copy()
@@ -3456,7 +3463,7 @@ class Deployment:
                 'security_group': outputs['GateSecurityGroup']}
             manifest: dict[str, object] = {
                 'deployment_id': deployment_id, 'revision': revision,
-                'instance_types': machines.listed('cpu', values),
+                'instance_types': cpu_types,
                 'gpu_instance_types': gpu_types,
                 'bucket': outputs['GateBucket'], 'artifact_prefix': 'artifacts/' + outputs['GateRoleId'] + ':',
                 'regions': [home],
@@ -3961,6 +3968,7 @@ class DeploymentArguments(argparse.Namespace):
         self.trial_action: str | None = None
         self.trial_folder: Path = Path()
         self.image: Path | None = None
+        self.trial_instance_type: list[str] = []
 
 
 def run_setup_plan(args: DeploymentArguments) -> int:
@@ -3999,6 +4007,8 @@ def main() -> int:
                             help='Use quota-status to read Spot quotas with the plan key. Use quota-request to request increases with the admin key.')
     _ = parser.add_argument('trial_action', nargs='?', choices=('run',))
     _ = parser.add_argument('--trial-folder', type=Path)
+    _ = parser.add_argument('--trial-instance-type', action='append', default=[],
+                            help='Allow this extra CPU type until the next gate up. Repeat for each type.')
     _ = parser.add_argument('--image', type=Path)
     _ = parser.add_argument('--workload', choices=('gates', 'hana', 'plan-identity'), default='gates')
     _ = parser.add_argument('--settings', type=Path)
@@ -4011,6 +4021,8 @@ def main() -> int:
     _ = parser.add_argument('--check', action='store_true', help='Verify the saved plan or test identity without a prompt.')
     _ = parser.add_argument('--dry-run', action='store_true', help='Print the CloudTrail export plan without making AWS calls.')
     args = parser.parse_args(namespace=DeploymentArguments())
+    if args.trial_instance_type and (args.command != 'up' or args.workload != 'gates' or args.plan):
+        parser.error('Use --trial-instance-type with up --workload gates.')
     if args.dry_run and args.command != 'cloudtrail-export':
         parser.error('Use --dry-run with cloudtrail-export.')
     if args.command == 'test-identity':
@@ -4065,7 +4077,8 @@ def main() -> int:
             with step('secrets', 'saving encrypted credentials', args.settings):
                 admin_secrets.configure(args.settings)
         elif args.command == 'up':
-            return 0 if deploy.gate_up(approve_resources=args.approve_resources) else 1
+            return 0 if deploy.gate_up(approve_resources=args.approve_resources,
+                                       trial_instance_types=args.trial_instance_type) else 1
         elif args.command == 'down':
             if args.workload == 'hana':
                 return 0 if deploy.hana_down(approve_destroy=args.approve_destroy) else 1

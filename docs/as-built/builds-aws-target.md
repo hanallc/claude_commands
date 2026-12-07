@@ -785,6 +785,40 @@ It preserves the existing lock and live claim checks.
 The builder controller and remote agent have been removed.
 Teardown still checks retained claims before deletion.
 
+## CPU machine trials
+
+Run one set of gate modules on one named CPU Spot box.
+
+```sh
+scripts/lib/py -m scripts.aws_target.aws_trial --repo REPO --commit SHA \
+  --cpu-box-type c7a.large --modules SUITE/test_one.py SUITE/test_two.py
+```
+
+The trial accepts configured CPU types and the two extra types, `c7a.large` and `c7a.xlarge`.
+The type must also appear in the deployed gate manifest.
+The trial uses only US and EU subnets.
+It uses the CPU gate image selection, tags, Spot price cap, and lifetime.
+The trial uses one cloud slot for the full module list.
+Run the same commit and module list for each comparison.
+Each command reports the verdict, timing, and estimated cost.
+The trial reports an incomplete result if a box ends before it returns a verdict.
+
+Nate can add the extra types with one approved stack update.
+
+```sh
+scripts/lib/py scripts/aws_target/deploy.py up --workload gates --approve-resources \
+  --trial-instance-type c7a.large --trial-instance-type c7a.xlarge
+```
+
+Each option appends one type to the existing `GateInstanceTypes` parameter.
+The home scaler policy uses this parameter for the `ec2:InstanceType` condition on `ec2:RunInstances`.
+The normal gate still uses the CPU types in `cloud_gate.conf`.
+Run the update without the option to remove the extra types.
+
+```sh
+scripts/lib/py scripts/aws_target/deploy.py up --workload gates --approve-resources
+```
+
 ## Paired speed trials
 
 Run `python3 -m scripts.aws_target.aws_trial --base <ref> --changed <ref> --modules <folder>/<file.py> --rounds 3`.

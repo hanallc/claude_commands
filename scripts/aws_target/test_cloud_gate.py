@@ -2344,6 +2344,38 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(self.execute()['status'], gate_dispatch.AWS_CLOSED)
         self.assertEqual(self.fake.launches, [])
 
+    def test_only_the_cpu_trial_worker_launches_an_extra_type(self) -> None:
+        self.deployment['instance_types'] = ['c7a.large', 'm7a.8xlarge']
+        region = {**ledger.rows(self.deployment, 'regions')[0], 'region': 'eu-west-1'}
+        self.deployment['regions'] = [{**region, 'region': 'ap-south-1'}, region]
+        cloud_gate.save(self.state / 'gate-deployment.json', self.deployment)
+        self.request.update({BOX_TYPE_PIN: 'c7a.large', aws_trial.CPU_TRIAL_TYPE: 'c7a.large', 'named_modules': True})
+        cloud_gate.save(self.folder / 'request.json', self.request)
+
+        api = AwsCli('build-scaler', 'fixture-region', 1, execute=self.fake)
+        worker = cloud_gate.GateWorker(api, self.book, self.settings, self.folder / 'reservation.cgroup',
+                                      clock=lambda: self.now, pause=self.advance, cpu_trial_type='c7a.large')
+        with redirect_stdout(StringIO()):
+            self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
+        launch, = self.fake.launches
+        self.assertEqual(launch['InstanceType'], 'c7a.large')
+        self.assertEqual(worker.size_vcpus, 2)
+        self.assertEqual(worker.box_region, 'eu-west-1')
+        market = ledger.mapping(launch['InstanceMarketOptions'])
+        self.assertEqual(market['MarketType'], 'spot')
+        self.assertEqual(ledger.mapping(market['SpotOptions'])['MaxPrice'], '0.80')
+        for specification in ledger.rows(launch, 'TagSpecifications'):
+            tags = {row['Key']: row['Value'] for row in ledger.rows(specification, 'Tags')}
+            self.assertEqual(tags['Workload'], 'cloud-claude-gate')
+            self.assertEqual(tags['ExpiresAt'], str(self.request['expires']))
+
+        self.folder = self.root / 'regular'
+        self.folder.mkdir()
+        self.request.update(attempt=self.folder.name, source_key='')
+        cloud_gate.save(self.folder / 'request.json', self.request)
+        self.assertEqual(self.execute()['status'], gate_dispatch.AWS_CLOSED)
+        self.assertEqual(self.fake.launches, [launch])
+
     def test_a_pinned_run_launches_a_configured_cpu_type(self) -> None:
         override_fixture_settings(self.root / 'cloud_gate.conf',
                                   'machines=m7a.8xlarge cpu 32, m7a.4xlarge cpu 16\ntest_machines=g6.2xlarge gpu 8\n')

@@ -5227,6 +5227,35 @@ sys.exit(7)
         self.assertEqual(remote.read_record(self.state / 'gate-deployment.json')['instance_types'],
                          ['m7a.8xlarge', 'c7a.4xlarge'])
 
+    def test_gate_up_adds_only_the_named_cpu_trial_types_and_removes_them(self) -> None:
+        subject, commands = self.gate_fixture()
+        configuration = self.root / 'cloud_gate.conf'
+        original = configuration.read_bytes()
+        base = ['m7a.8xlarge', 'm7a.4xlarge']
+        expected: list[tuple[list[str], list[str]]] = [
+            (['c7a.large', 'c7a.xlarge'], base + ['c7a.large', 'c7a.xlarge']),
+            (['c7a.large'], base + ['c7a.large']),
+            ([], base),
+        ]
+        parameter_sets: list[dict[str, dict[str, object]]] = []
+        for types, installed in expected:
+            with self.subTest(types=types):
+                commands.clear()
+                arguments = ['deploy.py', 'up', '--workload', 'gates', '--approve-resources']
+                for size in types:
+                    arguments.extend(('--trial-instance-type', size))
+                with (mock.patch.object(sys, 'argv', arguments), mock.patch.object(deploy, 'Deployment', return_value=subject),
+                      mock.patch.dict(os.environ)):
+                    self.assertEqual(deploy.main(), 0)
+                change = next(args for args in commands if 'create-change-set' in args)
+                rows = ledger.rows({'rows': cast(object, json.loads(change[change.index('--parameters') + 1]))}, 'rows')
+                parameters = {ledger.text(row, 'ParameterKey'): row for row in rows}
+                self.assertEqual(parameters.pop('GateInstanceTypes')['ParameterValue'], ','.join(installed))
+                self.assertEqual(remote.read_record(self.state / 'gate-deployment.json')['instance_types'], installed)
+                parameter_sets.append(parameters)
+        self.assertEqual(parameter_sets, [parameter_sets[-1]] * 3)
+        self.assertEqual(configuration.read_bytes(), original)
+
     def test_gate_deployment_preserves_rust_parameters_and_records_scoped_resources(self) -> None:
         subject, commands = self.gate_fixture()
         text_setting(self.root / 'cloud_gate.conf', 'spot_candidate_regions', 'us-east-2 eu-west-1')

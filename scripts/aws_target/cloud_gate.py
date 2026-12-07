@@ -173,6 +173,9 @@ def retryable_cloud_failure(outcome: dict[str, object]) -> RetryableCloudFailure
     return RetryableCloudFailure.NONE
 
 
+CPU_TRIAL_VCPUS: Final = {'c7a.large': 2, 'c7a.xlarge': 4}
+
+
 def settings() -> conf.ConfigRead:
     return conf.read_or_repository('cloud_gate')
 
@@ -203,7 +206,8 @@ class GateQuotaCapacity:
         pool = ledger.SpotQuotaPool(variant.region, ledger.spot_quota_class(variant.instance_type, values))
         quota = self.quotas.get(pool.region)
         limit = quota.limit(pool.quota_class) if quota is not None else ledger.NoSpotQuota()
-        full = isinstance(limit, Decimal) and self.live.get(pool, 0) + ledger.gate_vcpus(variant.instance_type, values) > limit
+        vcpus = ledger.gate_vcpus(variant.instance_type, values) or CPU_TRIAL_VCPUS.get(variant.instance_type, 0)
+        full = isinstance(limit, Decimal) and self.live.get(pool, 0) + vcpus > limit
         return GateQuotaFit(isinstance(limit, Decimal), full, pool in self.refused)
 
 
@@ -214,8 +218,27 @@ def gate_quota_capacity(directory: Path, snapshot: ledger.LedgerEvidence, now: f
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
         quotas = {}
     live = snapshot.live_gate_vcpus(now)
+    for row in snapshot.gate_reservations:
+        if (row.instance_type in CPU_TRIAL_VCPUS and isinstance(row.state, ledger.GateRunning)
+                and row.region and row.expires > now and not ledger.gate_vcpus(row.instance_type)):
+            pool = ledger.SpotQuotaPool(row.region, ledger.SpotQuotaClass.STANDARD)
+            live[pool] = live.get(pool, 0) + CPU_TRIAL_VCPUS[row.instance_type]
     refused = frozenset(row.pool for row in snapshot.gate_quota_refusals if row.within_cooldown(now, cooldown))
     return GateQuotaCapacity(quotas, live, refused)
+
+
+def cpu_trial_policy(values: conf.ConfigRead, size: str) -> SpotPolicy:
+    policy = gate_spot_policy(values)
+    if size not in policy.types and (size not in CPU_TRIAL_VCPUS or machines.spec(size, values) is not None):
+        raise GateRefused(f'{size} is not a CPU gate trial type')
+    return SpotPolicy((size,), policy.cap)
+
+
+def cpu_trial_variants(deployment: dict[str, object], size: str) -> tuple[GateLaunchVariant, ...]:
+    if 'instance_types' not in deployment:
+        return ()
+    variants = run_cost.deployed_gate_variants(deployment, (size,)).variants
+    return tuple(variant for variant in variants if variant.region.startswith(('us-', 'eu-')))
 
 
 class _AvailabilitySpending(local):
@@ -849,7 +872,7 @@ class GateWorker:
     def __init__(self, api: AwsCli, book: ledger.CostLedger, settings_path: Path, sidecar: Path, *,
                  clock: Callable[[], float] = time.time, pause: Callable[[float], None] = time.sleep,
                  dispatch: gate_dispatch.GateDispatchRecord | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE,
-                 launch_cleanup: LaunchCleanup = INLINE_CLEANUP) -> None:
+                 launch_cleanup: LaunchCleanup = INLINE_CLEANUP, cpu_trial_type: str = '') -> None:
         self.api = api
         self.box_region = api.region
         self.box_zone: str = ''
@@ -861,6 +884,7 @@ class GateWorker:
         self.pause = pause
         self.dispatch = dispatch
         self.launch_cleanup = launch_cleanup
+        self.cpu_trial_type = cpu_trial_type
         self.size_vcpus: int = 0
         self.spot: remote_use.SpotRetry | remote_use.NoSpotRetry = remote_use.NoSpotRetry()
         self.kept_modules: int = 0
@@ -1358,7 +1382,10 @@ class GateWorker:
             self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
             return CloudDeclined(refusal, 'aws_closed')
         paired = request.get('task') == 'paired'
-        offer_policy = trial_spot_policy(values) if paired else gate_spot_policy(values)
+        if self.cpu_trial_type:
+            offer_policy = cpu_trial_policy(values, self.cpu_trial_type)
+        else:
+            offer_policy = trial_spot_policy(values) if paired else gate_spot_policy(values)
         sizes = offer_policy.types
         if paired:
             deployment = {**deployment, 'instance_types': deployment.get('gpu_instance_types', [])}
@@ -1370,7 +1397,8 @@ class GateWorker:
             if len(deployed.unsupported_types) == len(sizes) and not resuming:
                 self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
                 return CloudDeclined('The stack allows no configured gate type; run deploy.py up', 'aws_closed')
-        variants: Sequence[GateLaunchVariant] = tuple(variant for variant in deployed.variants if pin.admits(variant))
+        allowed = cpu_trial_variants(deployment, self.cpu_trial_type) if self.cpu_trial_type else deployed.variants
+        variants: Sequence[GateLaunchVariant] = tuple(variant for variant in allowed if pin.admits(variant))
         if not variants and not resuming:
             self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
             return CloudDeclined(f'No deployed gate subnet matches {pin.words()}', 'aws_closed')
@@ -1381,7 +1409,7 @@ class GateWorker:
             variants = [GateLaunchVariant(ledger.text(row, 'region'), ledger.text(row, 'instance_type'),
                 ledger.text(row, 'subnet_id'), ledger.text(row, 'zone')) for row in ledger.rows(launch, 'variants')]
         next_variant = ledger.instant(launch, 'variant') if launch else 0
-        current_variants = set(deployed.variants)
+        current_variants = set(allowed)
         candidates = tuple(variant for variant in variants[next_variant:] if variant in current_variants and pin.admits(variant))
         readings = self.live_spot_prices(candidates)
         live_prices = [price for reading in readings if reading.used for price in reading.prices]
@@ -1447,7 +1475,7 @@ class GateWorker:
             lifetime = max(1, (ledger.instant(request, 'expires') - int(self.clock()) + 59) // 60)
             prefix = 'artifacts/' + ledger.text(request, 'attempt')
             links = {key: ledger.text(request, key) for key in ('attempt', 'commit', 'tree', 'mode', 'origin')}
-            vcpus = ledger.gate_vcpus(size, values)
+            vcpus = ledger.gate_vcpus(size, values) or CPU_TRIAL_VCPUS.get(size, 0)
             if self.clock() >= expires:
                 skipped_for_time = True
                 break
@@ -1531,12 +1559,16 @@ class GateWorker:
                                 'requesting', self.size_vcpus, 0, self.clock(), stage='launch'))
                             self.publish_use()
                         access = (gate_source.source_write_access(self.book.directory, ledger.text(deployment, 'deployment_id'))
-                                  if cpu_image else self._launch_access(request, deployment))
+                                  if cpu_image or self.cpu_trial_type else self._launch_access(request, deployment))
                         with access:
-                            if cpu_image:
+                            if cpu_image or self.cpu_trial_type:
                                 live = read(self.book.directory / 'gate-deployment.json')
-                                if not any(row.get('region') == self.box_region and row.get('cpu_image') == cpu_image
-                                           for row in ledger.rows(live, 'regions')):
+                                if self.cpu_trial_type and variant not in cpu_trial_variants(live, self.cpu_trial_type):
+                                    if not earlier_call_may_have_launched:
+                                        self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
+                                    return CloudDeclined('The gate stack no longer allows the CPU trial launch', 'aws_closed')
+                                if cpu_image and not any(row.get('region') == self.box_region and row.get('cpu_image') == cpu_image
+                                                         for row in ledger.rows(live, 'regions')):
                                     if not earlier_call_may_have_launched:
                                         self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
                                     return CloudDeclined('The CPU gate image changed. Submit the gate again.', 'aws_closed')
@@ -1724,7 +1756,10 @@ class GateWorker:
                     with step('charges'):
                         self.charges()
                 values = settings()
-                offer_policy = trial_spot_policy(values) if request.get('task') == 'paired' else None
+                if self.cpu_trial_type:
+                    offer_policy = cpu_trial_policy(values, self.cpu_trial_type)
+                else:
+                    offer_policy = trial_spot_policy(values) if request.get('task') == 'paired' else None
                 offered = ledger.gate_booking(values, attempt, int(self.clock()), ledger.instant(request, 'expires'),
                                               policy=offer_policy)
                 with step('reserve_gate'):
@@ -1759,7 +1794,8 @@ class GateWorker:
                 launch_path = folder / 'launch.json'
                 launch = read(launch_path)
                 arguments = ledger.mapping(launch['arguments'])
-                self.size_vcpus = ledger.gate_vcpus(ledger.text(arguments, 'InstanceType'))
+                size = ledger.text(arguments, 'InstanceType')
+                self.size_vcpus = ledger.gate_vcpus(size) or CPU_TRIAL_VCPUS.get(size, 0)
                 cloud_progress.publish(self.sidecar, cloud_progress.CloudProgress('requesting', self.size_vcpus, 0, self.clock(),
                     stage='launch', region=self.box_region, zone=self.box_zone))
                 self.publish_use()
