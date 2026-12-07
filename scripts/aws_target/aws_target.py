@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from enum import StrEnum
 import fcntl
 from functools import partial
 import json
@@ -62,6 +63,53 @@ HOURS_GAP_ALERT = 24
 SNAPSHOT_FAILED_ALERT = 27
 HOURS_GAP_RECIPIENT = 'staff:a898cb38-dbac-4751-b72b-d0b14ab9c38d'
 PRICE_READ_ACTION_KEY = 'aws-price-read'
+QUOTA_HISTORY_ACTION = 'servicequotas:ListRequestedServiceQuotaChangeHistoryByQuota'
+PLACEMENT_SCORE_ACTION = 'ec2:GetSpotPlacementScores'
+
+
+class ReadFailureCause(StrEnum):
+    PERMISSION = 'missing permission'
+    CREDENTIALS = 'no credentials'
+    TIMEOUT = 'timeout'
+    OTHER = 'other'
+
+
+@dataclass(frozen=True)
+class ReadFailure:
+    cause: ReadFailureCause
+    action: str = ''
+
+    def detail(self) -> str:
+        return f'{self.cause} ({self.action})' if self.action else str(self.cause)
+
+
+def read_failure(error: Exception, action: str = '') -> ReadFailure:
+    """Keep only the cause class and the denied AWS action."""
+    text = str(error)
+    code = aws_error_code(error) if isinstance(error, AwsUnavailable) else ''
+    if re.search(r'\b(?:AccessDenied(?:Exception)?|UnauthorizedOperation|not authorized|missing permission)\b',
+                 f'{code} {text}', re.IGNORECASE):
+        denied = re.search(r'\b(?:ec2|servicequotas|ce|sts):[A-Z][A-Za-z0-9]+\b', text)
+        return ReadFailure(ReadFailureCause.PERMISSION, denied[0] if denied else action)
+    if (code in KEY_REFUSED_CODES or text.partition('\n')[0].strip() in KEY_REFUSED_CODES or re.search(
+            r'no (?:AWS )?credentials|unable to locate credentials|partial credentials|credentials? (?:were )?not found'
+            + r'|NoCredentialsError|config profile .* could not be found|plan key is (?:locked|missing)',
+            text, re.IGNORECASE)):
+        return ReadFailure(ReadFailureCause.CREDENTIALS)
+    if (isinstance(error, TimeoutError | subprocess.TimeoutExpired) or re.search(
+            r'timeout|timed out|TimeoutExpired|deadline expired', text, re.IGNORECASE)):
+        return ReadFailure(ReadFailureCause.TIMEOUT)
+    return ReadFailure(ReadFailureCause.OTHER)
+
+
+def saved_read_failure(error: AwsUnavailable, code: str, fallback: str) -> str:
+    """Keep a safe code if it preserves the cause and its details."""
+    failure = read_failure(error)
+    if failure.cause is ReadFailureCause.OTHER:
+        return code or fallback
+    if code and not failure.action and read_failure(AwsUnavailable(code)).cause is failure.cause:
+        return code
+    return failure.detail()
 
 
 def largest_gate_vcpus(instance_types: tuple[str, ...]) -> int:
@@ -246,7 +294,8 @@ def read_spot_placement(api: AwsCli, request: ledger.SpotPlacementRequest, now: 
             scores[place] = ledger.SpotPlacementScore(place, ledger.instant(row, 'Score'))
         return ledger.SpotPlacementSample(request, now, tuple(scores.values()))
     except AwsUnavailable as error:
-        reason = aws_error_code(error, operation='GetSpotPlacementScores') or 'AWS request failed'
+        code = aws_error_code(error, operation='GetSpotPlacementScores')
+        reason = saved_read_failure(error, code, 'AWS request failed')
         return ledger.SpotPlacementFailure(request, now, reason)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return ledger.SpotPlacementFailure(request, now, type(error).__name__)
@@ -415,6 +464,10 @@ def hours_gap_notices(settings_path: Path, directory: Path, *, clock: Callable[[
     return status
 
 
+class QuotaHistoryCallFailed(RuntimeError):
+    """Carry a safe reason for a failed quota history call."""
+
+
 def read_snapshot_quota_requests(regions: tuple[str, ...], timeout: float,
                                  execute: AwsExecutor) -> tuple[quota_requests.RegionalQuotaRequests, ...]:
     """Collect independent quota request readings with the plan identity."""
@@ -424,7 +477,28 @@ def read_snapshot_quota_requests(regions: tuple[str, ...], timeout: float,
         return ()
     deadline = monotonic() + timeout
     missed_deadline = quota_requests.QuotaRequestsNotMeasured('The quota request history deadline expired.')
-    plan = plan_run.PlanRun(plan_identity.plan_credentials, execute, time.sleep)
+    known_codes = {'AccessDenied', 'AccessDeniedException', 'NoSuchResourceException',
+                   'ServiceException', 'ThrottlingException', 'TooManyRequestsException'}
+    unavailable = 'QuotaHistoryUnavailable'
+
+    def safe_reason(error: AwsUnavailable) -> str:
+        code = aws_error_code(error)
+        return saved_read_failure(error, code if code in known_codes else '', unavailable)
+
+    def execute_history(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float,
+                        check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        # Classify the failure before the plan executor removes the CLI diagnostic.
+        try:
+            result = execute(arguments, capture_output=capture_output, text=text, timeout=timeout, check=check, env=env)
+        except (TimeoutError, subprocess.TimeoutExpired):
+            raise QuotaHistoryCallFailed(ReadFailureCause.TIMEOUT) from None
+        except AwsUnavailable as error:
+            raise QuotaHistoryCallFailed(safe_reason(error)) from None
+        if result.returncode:
+            raise QuotaHistoryCallFailed(safe_reason(AwsUnavailable(result.stderr)))
+        return result
+
+    plan = plan_run.PlanRun(plan_identity.plan_credentials, execute_history, time.sleep)
 
     def read(region: str, code: str) -> quota_requests.QuotaRequestReading:
         remaining = deadline - monotonic()
@@ -435,12 +509,10 @@ def read_snapshot_quota_requests(regions: tuple[str, ...], timeout: float,
             requests = quota_requests.read_quota_requests(api, code)
             reading: quota_requests.QuotaRequestReading = max(requests, key=lambda request: request.order_time,
                                                               default=quota_requests.NoQuotaRequest())
-        except Exception as error:
-            code_text = aws_error_code(error) if isinstance(error, AwsUnavailable) else ''
-            known_codes = {'AccessDenied', 'AccessDeniedException', 'NoSuchResourceException',
-                           'ServiceException', 'ThrottlingException', 'TooManyRequestsException'}
-            reading = quota_requests.QuotaRequestReadFailed(
-                code_text if code_text in known_codes else 'QuotaHistoryUnavailable')
+        except QuotaHistoryCallFailed as error:
+            reading = quota_requests.QuotaRequestReadFailed(str(error))
+        except Exception:
+            reading = quota_requests.QuotaRequestReadFailed(unavailable)
         return reading if monotonic() < deadline else missed_deadline
 
     workers = ThreadPoolExecutor(max_workers=8)

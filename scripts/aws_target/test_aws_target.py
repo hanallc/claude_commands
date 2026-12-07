@@ -18,7 +18,7 @@ import unittest
 from unittest import mock
 
 from scripts.alerts import switch
-from scripts.aws_target import aws_target, ledger, plan_identity, price_days, run_cost, spot_table
+from scripts.aws_target import aws_target, ledger, plan_identity, price_days, quota_requests, run_cost, spot_table
 from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture, account_fixture_path, instant, write_settled_bill
@@ -398,6 +398,17 @@ class SpotPlacementTests(CostFixture):
         with mock.patch.dict(os.environ, {'AWS_ACCESS_KEY_ID': 'fixture-other-key', 'AWS_MAX_ATTEMPTS': '5'}):
             aws_target.placement_snapshot(self.settings, self.state, execute=self.execute, clock=lambda: now)
 
+    def test_collector_saves_missing_credentials_for_the_page(self) -> None:
+        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(arguments, 1, '', 'Unable to locate credentials. Private fixture detail.')
+
+        request = aws_target.spot_placement_requests(conf.read_or_repository('cloud_gate'))[0]
+        api = aws_target.AwsCli('fixture', self.regions[0], 5, execute)
+        reading = aws_target.read_spot_placement(api, request, self.now)
+        ledger.write_spot_placement_scores(self.state, (reading,), self.now)
+        self.assertEqual(ledger.read_spot_placement_scores(self.state),
+                         (ledger.SpotPlacementFailure(request, self.now, 'no credentials'),))
+
     def test_collection_prioritizes_shapes_and_adds_one_accepted_shape_per_hour(self) -> None:
         regional, zonal = ledger.SpotPlacementScope.REGION, ledger.SpotPlacementScope.ZONE
         pair, all_types = ledger.SpotPlacementTypeSet.GATE_32_VCPU, ledger.SpotPlacementTypeSet.ALL_GATE_TYPES
@@ -556,6 +567,33 @@ class AccountChargeReadTests(unittest.TestCase):
             _ = aws_target.fetch_account_charges(api, instant('2026-11-30T00:00:00Z'), instant('2026-12-01T00:00:00Z'),
                                                  instant('2026-11-30T12:00:00Z'), Decimal('0.01'))
         self.assertEqual((str(raised.exception), raised.exception.query_usd), ('Cost Explorer requires USD', Decimal('0.01')))
+
+
+class QuotaHistoryFailureTests(unittest.TestCase):
+    def test_collector_saves_failure_causes_with_the_plan_executor(self) -> None:
+        region = 'us-east-1'
+        credential = mock.Mock(spec=plan_identity.PlanCredentials, environment=mock.Mock(return_value={}))
+        cases = (
+            ('Unable to locate credentials. Private detail.', 'no credentials'),
+            ('An error occurred (InvalidClientTokenId) when calling the '
+             + 'ListRequestedServiceQuotaChangeHistoryByQuota operation: Private key detail', 'no credentials'),
+            ('An error occurred (AccessDeniedException) when calling the '
+             + 'ListRequestedServiceQuotaChangeHistoryByQuota operation: Private user cannot perform '
+             + 'servicequotas:GetServiceQuota', 'missing permission (servicequotas:GetServiceQuota)'),
+            (subprocess.TimeoutExpired('private command', 1), 'timeout'),
+        )
+        for error, reason in cases:
+            with self.subTest(reason=reason):
+                def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+                    if isinstance(error, str):
+                        return subprocess.CompletedProcess(arguments, 1, '', error)
+                    raise error
+
+                with mock.patch.object(plan_identity, 'plan_credentials', return_value=credential):
+                    row, = aws_target.read_snapshot_quota_requests((region,), 30, execute)
+                expected = {'state': 'read_failed', 'reason': reason}
+                self.assertEqual(quota_requests.request_record(row.standard), expected)
+                self.assertEqual(quota_requests.request_record(row.gpu), expected)
 
 
 class TurnOnPriceReadTests(CostFixture):

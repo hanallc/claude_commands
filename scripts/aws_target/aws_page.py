@@ -33,7 +33,8 @@ from scripts.aws_target import (
     admin_secrets, aws_target, cloud_gate, config as aws_config, console_help, hana_image, ledger,
     quota_amounts, quota_requests, remote, run_cost, spend as aws_spend, spot_table, teardown,
 )
-from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, AwsCli, AwsUnavailable, aws_error_code, execute_command
+from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, execute_command
+from scripts.aws_target.aws_target import PLACEMENT_SCORE_ACTION, QUOTA_HISTORY_ACTION, ReadFailure, read_failure
 from scripts.lib import conf, user_zone
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import read_step_names
@@ -318,48 +319,11 @@ class RegionalImageRead(TypedDict):
     error: str
 
 
-class ReadFailureCause(StrEnum):
-    PERMISSION = 'missing permission'
-    CREDENTIALS = 'no credentials'
-    TIMEOUT = 'timeout'
-    OTHER = 'other'
-
-
-@dataclass(frozen=True)
-class ReadFailure:
-    cause: ReadFailureCause
-    action: str = ''
-
-    def detail(self) -> str:
-        return f'{self.cause} ({self.action})' if self.action else str(self.cause)
-
-
-def read_failure(error: Exception, action: str = '') -> ReadFailure:
-    """Keep only the cause class and the denied AWS action."""
-    text = str(error)
-    code = aws_error_code(error) if isinstance(error, AwsUnavailable) else ''
-    if re.search(r'\b(?:AccessDenied(?:Exception)?|UnauthorizedOperation|not authorized)\b',
-                 f'{code} {text}', re.IGNORECASE):
-        denied = re.search(r'\b(?:ec2|servicequotas|ce|sts):[A-Z][A-Za-z0-9]+\b', text)
-        return ReadFailure(ReadFailureCause.PERMISSION, denied[0] if denied else action)
-    if (code in KEY_REFUSED_CODES or text.partition('\n')[0].strip() in KEY_REFUSED_CODES or re.search(
-            r'no (?:AWS )?credentials|unable to locate credentials|partial credentials|credentials? (?:were )?not found'
-            + r'|NoCredentialsError|config profile .* could not be found|plan key is (?:locked|missing)',
-            text, re.IGNORECASE)):
-        return ReadFailure(ReadFailureCause.CREDENTIALS)
-    if (isinstance(error, TimeoutError | subprocess.TimeoutExpired) or re.search(
-            r'timeout|timed out|TimeoutExpired|deadline expired', text, re.IGNORECASE)):
-        return ReadFailure(ReadFailureCause.TIMEOUT)
-    return ReadFailure(ReadFailureCause.OTHER)
-
-
 SNAPSHOT_READS = {
     'price': ('Spot price', 'ec2:DescribeSpotPriceHistory'),
     'Standard quota': ('Standard quota', 'servicequotas:GetServiceQuota'),
     'G and VT quota': ('G and VT quota', 'servicequotas:GetServiceQuota'),
 }
-QUOTA_HISTORY_ACTION = 'servicequotas:ListRequestedServiceQuotaChangeHistoryByQuota'
-PLACEMENT_SCORE_ACTION = 'ec2:GetSpotPlacementScores'
 
 
 class ImageStorageRow(TypedDict):
@@ -450,6 +414,11 @@ def hours_row_data(row: spot_table.MachineHoursRow) -> ComparedHoursRowData | Un
             'recorded': float(check.box_hours), 'difference_tenths': int(difference * 10), 'limit_result': limit_result}
 
 
+@dataclass(frozen=True)
+class ZonalPlacementUnavailable:
+    region: str
+
+
 def placement_score_table(regions: Sequence[str], readings: Sequence[ledger.SpotPlacementReading],
                           now: int, *, observed_reads: dict[str, str | None] | None = None) -> spot_table.Table:
     columns = (
@@ -459,7 +428,8 @@ def placement_score_table(regions: Sequence[str], readings: Sequence[ledger.Spot
     )
     displayed = {(types, boxes) for types, boxes, _ in columns}
     first = now - ledger.SPOT_PLACEMENT_RETENTION_SECONDS
-    locations: set[ledger.SpotPlacementLocation] = {ledger.SpotPlacementRegion(region) for region in regions}
+    locations: set[ledger.SpotPlacementLocation | ZonalPlacementUnavailable] = {
+        ledger.SpotPlacementRegion(region) for region in regions}
     current_types: dict[ledger.SpotPlacementTypeSet, tuple[str, ...]] = {}
     attempts: dict[tuple[ledger.SpotPlacementScope, ledger.SpotPlacementTypeSet, int, str],
                    ledger.SpotPlacementReading] = {}
@@ -482,19 +452,28 @@ def placement_score_table(regions: Sequence[str], readings: Sequence[ledger.Spot
                 scores[entry.location, request.type_set, request.boxes].append((reading.at, entry.score))
 
     if observed_reads is not None:
-        for (scope, types, boxes, region), reading in attempts.items():
-            if region in regions:
-                name = f'Spot placement score read ({scope.value}, {types.value}, {boxes} boxes) in {region}'
-                observed_reads[name] = (read_failure(AwsUnavailable(reading.reason), PLACEMENT_SCORE_ACTION).detail()
-                                        if isinstance(reading, ledger.SpotPlacementFailure) else None)
+        current = dict.fromkeys(reading for (_, _, _, region), reading in attempts.items() if region in regions)
+        for reading in current:
+            request = reading.request
+            name = (f'Spot placement score read ({request.scope.value}, {request.type_set.value}, '
+                    f'{request.boxes} boxes, {", ".join(request.instance_types)}) in {", ".join(sorted(request.regions))}')
+            _ = observed_reads.setdefault(
+                name, read_failure(AwsUnavailable(reading.reason), PLACEMENT_SCORE_ACTION).detail()
+                if isinstance(reading, ledger.SpotPlacementFailure) else None)
 
-    def cell(location: ledger.SpotPlacementLocation, types: ledger.SpotPlacementTypeSet, boxes: int) -> str:
-        zonal = isinstance(location, ledger.SpotPlacementZone)
+    regions_with_zones = {place.region for place in locations if isinstance(place, ledger.SpotPlacementZone)}
+    locations.update(ZonalPlacementUnavailable(region) for (scope, _, _, region), reading in attempts.items()
+                     if scope is ledger.SpotPlacementScope.ZONE and region not in regions_with_zones
+                     and isinstance(reading, ledger.SpotPlacementFailure))
+
+    def cell(location: ledger.SpotPlacementLocation | ZonalPlacementUnavailable,
+             types: ledger.SpotPlacementTypeSet, boxes: int) -> str:
+        zonal = not isinstance(location, ledger.SpotPlacementRegion)
         if zonal and boxes != 8:
             return 'Not sampled'
         scope = ledger.SpotPlacementScope.ZONE if zonal else ledger.SpotPlacementScope.REGION
         attempt = attempts.get((scope, types, boxes, location.region))
-        observed = scores.get((location, types, boxes), [])
+        observed = [] if isinstance(location, ZonalPlacementUnavailable) else scores.get((location, types, boxes), [])
         note = ''
         if isinstance(attempt, ledger.SpotPlacementFailure):
             cause = read_failure(AwsUnavailable(attempt.reason), PLACEMENT_SCORE_ACTION).detail()
@@ -508,9 +487,11 @@ def placement_score_table(regions: Sequence[str], readings: Sequence[ledger.Spot
         prefix = 'Stale: ' if stale else ''
         return f'{prefix}{latest} / {median(score for _, score in observed):g} / {len(observed)}{note}'
 
-    rows = tuple((place.region, place.zone_id if isinstance(place, ledger.SpotPlacementZone) else 'Region',
+    rows = tuple((place.region, place.zone_id if isinstance(place, ledger.SpotPlacementZone)
+                  else 'Zones' if isinstance(place, ZonalPlacementUnavailable) else 'Region',
                   *(cell(place, types, boxes) for types, boxes, _ in columns))
                  for place in sorted(locations, key=lambda place: (region_filter_key(place.region),
+                                     not isinstance(place, ledger.SpotPlacementRegion),
                                      place.zone_id if isinstance(place, ledger.SpotPlacementZone) else '')))
     headers = ('Region', 'Location', *(label for _, _, label in columns))
     return spot_table.Table('Spot placement scores', headers, frozenset(range(2, len(headers))), rows, 'rows')

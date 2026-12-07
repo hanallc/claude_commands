@@ -86,6 +86,10 @@ class AwsPageQuotaHelpTests(ledger_test_support.CostFixture):
         for reading, cause in (
             (quota_requests.QuotaRequestReadFailed('AccessDeniedException'),
              'missing permission (servicequotas:ListRequestedServiceQuotaChangeHistoryByQuota)'),
+            (quota_requests.QuotaRequestReadFailed('missing permission (servicequotas:GetServiceQuota)'),
+             'missing permission (servicequotas:GetServiceQuota)'),
+            (quota_requests.QuotaRequestReadFailed('no credentials'), 'no credentials'),
+            (quota_requests.QuotaRequestReadFailed('timeout'), 'timeout'),
             (quota_requests.QuotaRequestsNotMeasured('The AWS plan key is missing.'), 'no credentials'),
             (quota_requests.QuotaRequestsNotMeasured('The quota request history deadline expired.'), 'timeout'),
         ):
@@ -1456,6 +1460,48 @@ class AwsCombinedTableTests(PageCostFixture):
 
 
 class AwsPagePlacementScoresTests(ledger_test_support.CostFixture):
+    def test_first_failed_zonal_read_shows_the_cause(self) -> None:
+        region = 'us-east-2'
+        request = ledger.SpotPlacementRequest(ledger.SpotPlacementScope.ZONE,
+            ledger.SpotPlacementTypeSet.GATE_32_VCPU, 8, ('m7a.8xlarge',), (region,))
+        failed = ledger.SpotPlacementFailure(request, 100, 'missing permission (ec2:GetSpotPlacementScores)')
+        table = aws_page.placement_score_table((region,), (failed,), 100)
+        self.assertEqual(table.rows, (
+            (region, 'Region', 'Missing', 'Missing', 'Missing'),
+            (region, 'Zones', 'Missing. Spot placement score read failed: missing permission (ec2:GetSpotPlacementScores).',
+             'Missing', 'Not sampled'),
+        ))
+
+    def test_multi_region_placement_request_sends_one_outage_and_one_recovery(self) -> None:
+        regions = ('us-west-2', 'us-east-2', 'eu-north-1')
+        request = ledger.SpotPlacementRequest(ledger.SpotPlacementScope.REGION,
+            ledger.SpotPlacementTypeSet.ALL_GATE_TYPES, 8, ('m7a.8xlarge',), regions)
+        failed = ledger.SpotPlacementFailure(request, 100, 'no credentials')
+        other_request = replace(request, regions=('us-east-2',))
+        other_sample = ledger.SpotPlacementSample(other_request, 101, ())
+        recovered = ledger.SpotPlacementSample(replace(request, regions=regions[::-1]), 102, ())
+        notices: list[tuple[str, str]] = []
+
+        def send(key: str, message: str, _timeout: float) -> bool:
+            notices.append((key, message))
+            return True
+
+        def publish_reads(readings: tuple[ledger.SpotPlacementReading, ...]) -> None:
+            observed_reads: dict[str, str | None] = {}
+            _ = aws_page.placement_score_table(regions, readings, 102, observed_reads=observed_reads)
+            aws_reads.update(self.state, observed_reads, 1)
+
+        with mock.patch.object(aws_reads, 'send_notice', side_effect=send):
+            publish_reads((failed,))
+            publish_reads((failed, other_sample))
+            self.assertEqual(len(notices), 1)
+            publish_reads((failed, other_sample, recovered))
+            publish_reads((failed, other_sample, recovered))
+        failure, recovery = notices
+        name = 'Spot placement score read (region, all_gate_types, 8 boxes, m7a.8xlarge) in eu-north-1, us-east-2, us-west-2'
+        self.assertEqual(failure[1], f'{name} failed: no credentials.')
+        self.assertEqual(recovery, (f'{failure[0]}:clear', f'{name} works again.'))
+
     def test_page_shows_latest_median_count_and_missing_or_stale_scores(self) -> None:
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')
         region, missing_region = 'us-east-2', 'eu-north-1'
