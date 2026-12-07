@@ -428,7 +428,7 @@ def _log_member_error(member: staff.StaffRow, error: Exception) -> None:
 
 
 def scan(job: RefusalScan, members: staff.StaffSnapshot) -> None:
-    """Read refusals and send notices after releasing the scan lock."""
+    """Read refusals and send notices before repairing old questions."""
     if job.machine != staff.OWNER_MACHINE:
         return
     job.folder.mkdir(parents=True, exist_ok=True)
@@ -436,13 +436,13 @@ def scan(job: RefusalScan, members: staff.StaffSnapshot) -> None:
     with file_lock.exclusive(job.folder / ".scan.lock", wait=False) as lock:
         if lock is file_lock.LockResult.BUSY:
             return
-        _file_open_questions(job, members)
         _scan_members(job, members, notices)
     _send_notices(job, notices)
+    _file_open_questions(job, members)
 
 
 def _file_open_questions(job: RefusalScan, members: staff.StaffSnapshot) -> None:
-    """File open refusal records that do not have a Studio item."""
+    """Complete Studio filing for open refusal records."""
     for folder in record_store.owner_state_paths(record_store.state_root(), "questions"):
         for path in folder.glob("question-*-refusal-*.md"):
             if time.monotonic() >= job.deadline:

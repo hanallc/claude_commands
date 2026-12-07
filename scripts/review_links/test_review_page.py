@@ -393,6 +393,28 @@ class ReviewPageTests(unittest.TestCase):
         self.assertEqual(sum(entry['key'] == key for entry in snapshot.entries), 1)
         self.assertFalse(any('Studio' in notice or question.path.name in notice for notice in snapshot.action_notices))
 
+    def test_refusal_link_waits_for_the_studio_receipt(self) -> None:
+        members = staff.snapshot()
+        question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        item = the_list.load(destination.keeper, f'L{destination.number}')
+        sources: list[Path] = []
+        self.assertTrue(the_list.confirmed_exchanges(key, destination, item.filed_exchanges, sources=sources))
+        receipt, = [path for path in sources if path.suffix == '.saved']
+        receipt.unlink()
+
+        row, = [row for row in for_you.read(members=members).open_rows if row.key == key]
+        self.assertEqual(row.question_href, '')
+
+        update_registration.file_open_refusal_in_studio(question, members)
+        row, = [row for row in for_you.read(members=members).open_rows if row.key == key]
+        body, href = self.refusal_studio_body(review_page.build_snapshot(self.root), key)
+        self.assertEqual(row.question_href, href)
+        self.assertEqual(body.count(b'value="answer"'), 1)
+
     def test_studio_opens_a_refusal_before_the_snapshot_sees_the_filing(self) -> None:
         with patch.object(answer_sources, 'file_saved_question'):
             question = self.file_refusal(self.fixture.unit)

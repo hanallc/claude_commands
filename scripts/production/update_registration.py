@@ -1573,9 +1573,9 @@ def _saved_refusal_question(asker: staff.StaffId, identity: str) -> QuestionReco
     return None
 
 
-def refusal_studio_item(record: QuestionRecord, *, sources: list[Path] | None = None
+def refusal_studio_item(record: QuestionRecord, *, sources: list[Path] | None = None, require_receipt: bool = True
                        ) -> tuple[investigation.ListDestination, the_list.ListItem] | None:
-    """Find the saved Studio item for the refusal source."""
+    """Find the Studio item and check its filing receipt."""
     from scripts.production import the_list
 
     key = staff_question_source_key(record)
@@ -1590,11 +1590,15 @@ def refusal_studio_item(record: QuestionRecord, *, sources: list[Path] | None = 
     if not record_store.saved_path_exists(path):
         return None
     item = the_list.load(destination.keeper, identity, sources=sources)
-    return (destination, item) if any(exchange.source_key == key for exchange in item.filed_exchanges) else None
+    exchanges = frozenset(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
+    if not exchanges or (require_receipt and
+                         the_list.confirmed_exchanges(key, destination, exchanges, sources=sources) != exchanges):
+        return None
+    return destination, item
 
 
 def file_open_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
-    """File an open refusal if its Studio item is absent."""
+    """Finish filing an open refusal in Studio."""
     if record.status == "open" and "permission_refusals" in record.item and refusal_studio_item(record) is None:
         _file_list_exchange(record, members, required=True)
 
@@ -1630,10 +1634,14 @@ def close_refusal_questions(asker: staff.StaffRow, now: datetime,
         closed_records: list[tuple[QuestionRecord, bool]] = []
         with wrap_question_locks(owner, wait=False):
             for path in paths:
-                record = read_question_record(path, owner)
-                if not _covers_refusal(record, asker.id, identity):
+                try:
+                    record = read_question_record(path, owner)
+                    if not _covers_refusal(record, asker.id, identity):
+                        continue
+                    events = review_events.decode(record.item.get("review_log", ""))
+                except (OSError, ValueError, TypeError, KeyError, RegistrationFailure) as error:
+                    print(f"refused-actions: cannot read a refusal question at {path}: {error}", file=sys.stderr)
                     continue
-                events = review_events.decode(record.item.get("review_log", ""))
                 if record.status != "open":
                     if outcome is RefusalQuestionClose.ABSENT:
                         outcome = RefusalQuestionClose.ALREADY_CLOSED
@@ -1658,7 +1666,7 @@ def _finish_refusal_studio_close(record: QuestionRecord, *, required: bool) -> N
     from scripts.production import the_list
 
     try:
-        saved = refusal_studio_item(record)
+        saved = refusal_studio_item(record, require_receipt=False)
         if saved is not None and the_list.has_open_question_to_nate(saved[1]):
             _file_list_exchange(record, staff.snapshot(), required=True)
     except (OSError, ValueError, RegistrationFailure) as error:
