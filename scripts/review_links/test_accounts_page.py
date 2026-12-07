@@ -2573,6 +2573,74 @@ window.fetch=(url,options)=>{
         self.assertEqual(firefox_probe_results(markup.replace(b"</body>", probe + b"</body>"), post_page=post), [[]])
         self.assertEqual(posts, [b"context_role=unit&context_tokens=950000", b"context_role=unit&context_tokens=251000"])
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_max_context_default_changes_the_draft_until_save(self) -> None:
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        _ = registry.write_text("[compact_windows]\nproducer=383000\nunit=auto\n", encoding="utf-8")
+        with patch.object(accounts, "read_status", return_value=sort_reading()):
+            markup = accounts_page.page()
+        posts: list[bytes] = []
+
+        def post(payload: bytes) -> tuple[int, bytes]:
+            posts.append(payload)
+            return 200, b'{"state":"saved","window":0,"notice":""}'
+
+        probe = b"""<script>
+(async()=>{
+ const errors=[];
+ const check=(ok,label)=>{if(!ok) throw Error(label);};
+ try{
+  document.querySelector('[data-context-edit]').click();
+  const units=document.querySelector('[data-context-editor="unit"]');
+  const producers=document.querySelector('[data-context-editor="producer"]');
+  const unitDefault=units.querySelector('[data-context-default]');
+  const useDefault=producers.querySelector('[data-context-default]');
+  const draft=producers.querySelector('[data-context-draft]');
+  const saved=document.querySelector('#context-value-producers');
+  const save=producers.querySelector('[data-context-save]');
+  check(unitDefault.textContent==='Default (367k)' && unitDefault.disabled,'The inherited value disables Default.');
+  check(!useDefault.disabled && draft.textContent==='350k','The override enables Default.');
+  check(useDefault.nextElementSibling===save,'Default sits beside Save.');
+  useDefault.click();
+  check(draft.textContent==='367k' && useDefault.disabled,'Default sets the draft and disables its button.');
+  check(saved.textContent==='350k' && !save.disabled,'Default leaves the saved value until Save.');
+  producers.querySelector('[data-context-step="1"]').click();
+  check(draft.textContent==='375k' && !useDefault.disabled,'A step away from Default enables it.');
+  useDefault.click();
+  const finished=new Promise(resolve=>{
+   const observer=new MutationObserver(()=>{observer.disconnect();resolve();});
+   observer.observe(saved,{attributes:true,attributeFilter:['data-context-value']});
+  });
+  save.click();
+  await finished;
+  check(saved.dataset.contextValue==='' && saved.textContent==='367k','Save shows the inherited value.');
+  check(saved.nextElementSibling.textContent.startsWith('Claude default:'),'Save shows the default tooltip.');
+  check(useDefault.disabled,'Default stays disabled after Save.');
+ }catch(error){errors.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(errors)});
+})();</script>"""
+        self.assertEqual(firefox_probe_results(markup.replace(b"</body>", probe + b"</body>"), post_page=post), [[]])
+        self.assertEqual(posts, [b"context_role=producer&context_tokens=auto"])
+
+    def test_max_context_default_saves_auto_and_updates_the_cache(self) -> None:
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        _ = registry.write_text("[compact_windows]\nproducer=383000\nunit=283800\n", encoding="utf-8")
+        cache = serve.AccountsPageCache()
+        with patch.object(accounts, "read_status", return_value=sort_reading()):
+            cache.page = accounts_page.page()
+            self.assertEqual(cache.save_context("producer", "auto"),
+                             accounts_page.ContextWindowSaved("producer", accounts_page.CONTEXT_DEFAULT_RECEIPT))
+            fresh = accounts_page.page()
+
+        self.assertEqual(models_registry.checked_compact_windows(registry.read_text(encoding="utf-8")),
+                         {"producer": "auto", "unit": "283800"})
+        self.assertEqual(models_registry.compact_window_arguments("producer"), [])
+        for page in (cache.page, fresh):
+            self.assertIn(b'id="context-value-producers" data-context-value="" tabindex="0"', page)
+            self.assertIn(b'data-context-value="283800"', page)
+            self.assertIn(b'data-context-default disabled>Default (367k)</button>', page)
+            self.assertNotIn(b'data-context-value="383000"', page)
+
     def test_max_context_keeps_the_last_render_when_the_registry_is_unreadable(self) -> None:
         registry = Path(os.environ["CONF_DIR"]) / "models.conf"
         _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
