@@ -216,6 +216,8 @@ Bubblewrap binds the tool folder's `tmp` directory to `/tmp` and mounts a privat
 The guest gate puts suite folders in `<guest gate root>/test-runs/<repo>/mac-linux`.
 The guest reads its account build root before it changes `HOME` for the tests.
 It resolves the build root from the guest account's home.
+Each module runner uses the guest account's home for publication locks on its own folders.
+Test code and the gates that a test starts use their own fixture home.
 The guest removes the tool folder when the suite returns.
 A forced stop can leave the tool folder in the fixed checkout.
 On a later allocation, the shared build folder allocator removes the folder if its lease owner has ended and the locks permit removal.

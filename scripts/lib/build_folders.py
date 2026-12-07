@@ -1072,6 +1072,19 @@ def inherited_guest_publication_home() -> AbstractContextManager[None]:
 
 
 @contextmanager
+def without_guest_publication_home() -> Generator[None]:
+    """Keep the guest runner's host home from test code and the gates that a test starts."""
+    token = _gate_publication_home.set(None)
+    previous = os.environ.pop(_MAC_LINUX_HOST_HOME, None)
+    try:
+        yield
+    finally:
+        _gate_publication_home.reset(token)
+        if previous is not None:
+            os.environ[_MAC_LINUX_HOST_HOME] = previous
+
+
+@contextmanager
 def host_publications() -> Generator[None]:
     """Use the host namespace for gate folders that host cleanup can move."""
     token = _host_publication_state.set(True)
