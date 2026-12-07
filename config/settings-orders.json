@@ -32,7 +32,6 @@
     "cap.hana-gpu.hana": 75,
     "cap.hana-gpu.hana.gpu_tests": 75,
     "enabled.claude-aws": 53,
-    "enabled.hana-aws": 34,
     "enabled.hana-gpu": 3,
     "enabled.mac": 65,
     "enabled.mac-linux": 72,
@@ -72,10 +71,6 @@
   },
   "gate": {
     "gate_time_limit_factor": 5
-  },
-  "hana_aws": {
-    "enabled": 34,
-    "source_allowed_ignored": 1
   },
   "lint": {
     "sweep": 11,
