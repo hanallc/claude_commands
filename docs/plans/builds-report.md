@@ -882,21 +882,16 @@ The build log index uses WAL mode, so a spilled update takes no exclusive lock a
 #### As-built
 
 - The hourly vault sync fetches `refs/heads/main:refs/remotes/mac/main`. With the global `fetch.prune true`, the full source name keeps the ref on each run.
-- A vault stop question passes `--production` with the name from `config/build_targets.conf` key `vault.question_production` (`natedev`), read at use.
 - Replies, printed text, stored state and the question text are unchanged.
-- List 1035: the stop question and the stop message go to the root showrunner whose production document is in the repository of this code. The sync reads it from staff at each use, so a rename does not stop the question. No root, or more than one, stops the job with exit 1 and names the count. The key `vault.question_production` stays in config, unread, until a later change deletes it.
+- List 1035: the stop question and the stop message go to the root showrunner whose production document is in the repository of this code. The sync reads it from staff at each use, so a rename does not stop the question. No root, or more than one, stops the job with exit 1 and names the count.
 
 **Files:**
 - `scripts/buildlog/vault_pull.py` — the fetch refspec; the receiver from staff (List 1035).
 - `scripts/buildlog/test_vault_pull.py` — two syncs in a row with `fetch.prune true`, with and without a new Mac commit; the registration reads the owner at use; the root showrunner rule.
-- `config/build_targets.conf` — `vault.question_production=natedev`, unread since List 1035.
 
 **Gotchas:**
 - A URL fetch into a fixed remote-tracking ref with a short source name (`main:refs/remotes/mac/main`) lets prune delete that ref on each second fetch. When the source moved, that fetch fails with `cannot lock ref`.
 - `update_registration.py --production` takes the production name. A production doc path fails with "no showrunner staff row" when the staff row names another copy of the doc.
-
-**Ruled out:**
-- A catch or default for a deleted `vault.question_production` key: the key ships in the same commit as the code that reads it.
 
 ### Phase 42 — Build log tests compare file times with a file-system clock · status: done
 
