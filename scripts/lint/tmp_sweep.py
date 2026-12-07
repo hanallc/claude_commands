@@ -1051,15 +1051,39 @@ def removal_process_scan_failure(uses: ProcessUsesKnown | ProcessUsesUnavailable
 
     A process with more capabilities than the caller does not count, as in worktree migration.
     Desktop services such as systemd and kwin are always such processes.
+    An unreadable process that Linux confirms has exited does not count.
     """
     if isinstance(uses, LsofScanFailed):
         return uses.reason
     if isinstance(uses, ProcessUsesUnavailable):
         return PROCESS_SCAN_INCOMPLETE if isinstance(uses, ProcessUsesIncomplete) else NO_PROC
     hidden = {process.pid for process in uses.kernel_hidden}
-    if uses.unreadable_process_pids or not hidden.issuperset(uses.unreadable_cwd_pids):
+    unreadable = set(uses.unreadable_process_pids) | (set(uses.unreadable_cwd_pids) - hidden)
+    if unreadable and not _all_exited(unreadable):
         return PROCESS_SCAN_INCOMPLETE
     return ""
+
+
+def _all_exited(pids: set[int]) -> bool:
+    """Confirm on Linux that no process with these PIDs runs."""
+    if sys.platform != "linux":
+        return False
+    # A PID from proc must name the same process in the caller's namespace.
+    try:
+        status = (Path(PROC_DIR) / "self/status").read_text(encoding="ascii", errors="replace").splitlines()
+    except OSError:
+        return False
+    if not any(line.split() == ["NSpid:", str(os.getpid())] for line in status if line.startswith("NSpid:")):
+        return False
+    for pid in pids:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        except OSError:
+            pass
+        return False
+    return True
 
 
 def process_scan_failure(uses: ProcessUsesKnown | ProcessUsesUnavailable) -> str:
@@ -1683,10 +1707,13 @@ def remove_idle_entry(entry: RemovableEntry, result: Sweep, dry_run: bool, *,
 
 
 def live_entry_use(path: Path) -> str:
-    """Return the process that uses an entry, or a reason the scan failed."""
+    """Return the process that uses a build folder, or a reason the scan failed.
+
+    The scan reads this user's processes only, as removal_process_paths explains.
+    """
     root = str(path.resolve())
-    paths = process_uses_with_lsof(PROC_DIR, (root,))
-    if failure := process_scan_failure(paths):
+    paths = removal_process_paths(root)
+    if failure := removal_process_scan_failure(paths):
         return failure
     assert isinstance(paths, ProcessUsesKnown)
     return next((f"pid {pid} {how} {name}" for name, pid, how in paths.paths

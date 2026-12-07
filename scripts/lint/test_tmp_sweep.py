@@ -1195,6 +1195,27 @@ class ProcessUseTests(TmpSweepCase):
         self.assertEqual(tmp_sweep.removal_process_scan_failure(
             tmp_sweep.ProcessUsesKnown([], unreadable_cwd_pids=(user,))), tmp_sweep.PROCESS_SCAN_INCOMPLETE)
 
+    def test_live_entry_use_is_complete_beside_another_users_process(self) -> None:
+        fake_caller_capabilities(self.proc)
+        folder = self.tmp / "folder"
+        folder.mkdir()
+        system = 17
+        fake_process(self.proc, system, cwd=str(self.tmp))
+        other = os.geteuid() + 1
+        _ = (self.proc / str(system) / "status").write_text(
+            f"State:\tS\nUid:\t{other}\t{other}\t{other}\t{other}\nCapPrm:\t0\nThreads:\t1\n")
+        read_link = os.readlink
+        hidden = os.fsencode(self.proc / str(system)) + b"/"
+
+        def denied(path: AnyStr) -> AnyStr:
+            if os.fsencode(path).startswith(hidden):
+                raise PermissionError(EACCES, "denied")
+            return read_link(path)
+
+        with (mock.patch.object(tmp_sweep, "PROC_DIR", str(self.proc)), mock.patch.object(sys, "platform", "linux"),
+              mock.patch.object(os, "readlink", side_effect=denied)):
+            self.assertEqual(tmp_sweep.live_entry_use(folder), "")
+
     def test_process_scan_distinguishes_denied_paths_from_vanished_paths(self) -> None:
         fake_caller_capabilities(self.proc, 0b1010)
         fake_process(self.proc, 17)
