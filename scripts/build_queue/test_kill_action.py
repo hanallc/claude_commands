@@ -1022,6 +1022,37 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                 else:
                     self.assertIsInstance(target, kill_action.NoStopRoute)
 
+    def test_a_queued_cargo_or_verify_step_takes_the_stop_route_of_a_running_step(self) -> None:
+        """I451: the waiting process is the holder, and the queued row's run is the row process."""
+        waiter = records.WaitingStep(50, "session", "caller", "check", "/private/tree", 0, 1, records.ReadyForAdmission())
+        processes = {50: memory_admit.ProcessIdentity(1, "500")}
+        candidate = kill_action.waiting_step_candidate(waiter, "natedev", processes)
+        self.assertEqual(candidate, kill_action.KillCandidate(50, "500", 50, "500", "session", "check", ""))
+        in_run = replace(waiter, run=LiveBuildRun(49, "490", 0.0))
+        self.assertEqual(kill_action.waiting_step_candidate(in_run, "natedev", processes),
+                         kill_action.KillCandidate(50, "500", 49, "490", "session", "check", ""))
+        for name, changed, table in (("test run", replace(waiter, step="gate"), processes),
+                                     ("CI runner", replace(waiter, ci_runner="runner"), processes),
+                                     ("no session", replace(waiter, session_id=""), processes),
+                                     ("process gone", waiter, {})):
+            with self.subTest(name):
+                self.assertIsInstance(kill_action.waiting_step_candidate(changed, "natedev", table),
+                                      kill_action.NoKillCandidate)
+        self.assertIsInstance(kill_action.waiting_step_candidate(waiter, "mac", processes), kill_action.NoKillCandidate)
+        assert isinstance(candidate, kill_action.KillCandidate)
+        target = kill_action.TreeKillTarget(candidate, kill_action.OutsideCommandTree(), staff.StaffId("unit"),
+                                            "report, a unit director", "report", "unit director")
+        explanation = SimpleNamespace(running=(), decided_from=SimpleNamespace(reservations=()))
+        reading = SimpleNamespace(explanation=explanation, view=SimpleNamespace(waiting=(waiter,)))
+        with (patch.object(store, "host_name", return_value="natedev"),
+              patch.object(admission_client, "view", return_value=reading),
+              patch.object(kill_action, "between_steps_runs", return_value=[]),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(memory_admit, "process_table", return_value=processes),
+              patch.object(kill_action, "queued_target", return_value=target) as routes):
+            self.assertEqual(kill_action.live_targets(), {candidate.reference: target})
+            routes.assert_called_once_with(candidate, staff.StaffSnapshot(()), processes)
+
     def test_a_failed_target_read_leaves_the_other_rows_their_kill(self) -> None:
         run = kill_action.GateRunCandidate(40, "100", "session", "test all")
         target = kill_action.GateKillTarget(run, kill_action.GateChild(41, "101"), staff.StaffId("unit"),

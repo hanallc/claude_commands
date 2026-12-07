@@ -107,25 +107,44 @@ class NoKillCandidate:
 def candidate(step: admission_records.RunningStep, reservation: admission_records.Reservation,
               machine: str, *, ci: bool = False) -> KillCandidate | NoKillCandidate:
     """Use the recorded local process and caller, independent of the display label."""
-    verify = isinstance(step.verify, admission_records.VerifyCall)
     if (machine != "natedev" or ci or step.ci_runner or step.mac_placement or not step.session_id
             or admission_records.execution_host(step, machine) != machine
             or not memory_admit.running_has_reservation(step)
             or not isinstance(step.measured, admission_records.MeasuredMemory)
             or isinstance(step.execution, execution_identity.ObservedExecution)
             and not isinstance(step.execution.identity, execution_identity.ProcessExecution)
-            or not step.step.isprintable()
             or step.pid != reservation["pid"] or reservation["pid"] <= 1
             or not reservation["start_time"].isdecimal()
-            or step.step in GATE_STEPS
-            or isinstance(step.job, StepJob) and not (verify and step.job.step in VERIFY_VERBS)
-            or step.step not in (BUILD_STEPS | RECORDED_VERBS if verify else BUILD_STEPS)):
+            or not build_step(step)):
         return NoKillCandidate()
     run = step.run
     row_pid, row_start = ((run.pid, run.start_time) if isinstance(run, LiveBuildRun)
                           else (reservation["pid"], reservation["start_time"]))
     return KillCandidate(reservation["pid"], reservation["start_time"], row_pid, row_start,
                          step.session_id, step.step, reservation["admitted_at"])
+
+
+def build_step(step: admission_records.RunningStep | admission_records.WaitingStep) -> bool:
+    """A Cargo step, or a recorded Verify step. A test run row stops through its copies.py run instead."""
+    verify = isinstance(step.verify, admission_records.VerifyCall)
+    return (step.step.isprintable() and step.step not in GATE_STEPS
+            and not (isinstance(step.job, StepJob) and not (verify and step.job.step in VERIFY_VERBS))
+            and step.step in (BUILD_STEPS | RECORDED_VERBS if verify else BUILD_STEPS))
+
+
+def waiting_step_candidate(step: admission_records.WaitingStep, machine: str,
+                           processes: dict[int, memory_admit.ProcessIdentity]) -> KillCandidate | NoKillCandidate:
+    """A queued Cargo or Verify step uses the stop routes of a running step (I451).
+
+    The waiting process is the holder; it has no admission time yet.
+    """
+    process = processes.get(step.pid)
+    if (machine != "natedev" or step.ci_runner or not step.session_id or step.pid <= 1
+            or process is None or not build_step(step)):
+        return NoKillCandidate()
+    run = step.run
+    row_pid, row_start = (run.pid, run.start_time) if isinstance(run, LiveBuildRun) else (step.pid, process.start)
+    return KillCandidate(step.pid, process.start, row_pid, row_start, step.session_id, step.step, "")
 
 
 @dataclass(frozen=True)
@@ -1022,11 +1041,14 @@ def live_targets() -> dict[str, KillTarget | GateKillTarget | TreeKillTarget]:
     verify_owners = [owner for entry in explanation.running
                      if isinstance(owner := remote_verify_owner(entry.step, machine), RemoteVerifyOwner)]
     between = between_steps_runs(explanation)
-    if not candidates and not between and not verify_owners:
+    waiting = [step for step in reading.view.waiting if step.session_id and not step.ci_runner and build_step(step)]
+    if not candidates and not between and not verify_owners and not waiting:
         return {}
     members = staff.snapshot()
-    counts = Counter(run.reference for run in candidates)
     processes = memory_admit.process_table(PROC)
+    candidates.extend(run for step in waiting
+                      if isinstance(run := waiting_step_candidate(step, machine, processes), KillCandidate))
+    counts = Counter(run.reference for run in candidates)
     result: dict[str, KillTarget | GateKillTarget | TreeKillTarget] = {}
     for run in candidates:
         if counts[run.reference] != 1:

@@ -37,6 +37,7 @@
 // Add a folder with live memory.json, report.json, and memory_live.html for the Day images.
 // Add --awscosts as the fourth argument for the AWS costs proof and images.
 // Use --kill-shot or --kill-control as the third argument for the Kill fixture.
+// Use --kill-queued-shot as the third argument for the Kill of a queued row and its dialog (I451).
 // Use --kill-verify-shot with an output PNG path to capture the Verify and gate rows.
 // Use --kill-cell with a comma-separated cell list (A1,B2) to check each Kill cell in one browser.
 // The verdict names each cell with pass or its error.
@@ -110,7 +111,8 @@ const guestMemoryProof = previousPage === '--guest-memory';
 const standingProof = previousPage === '--standing-orders';
 const machineFilterProof = previousPage === '--machine-filter';
 const handlerTipProof = previousPage === '--handler-tip';
-const killShot = previousPage === '--kill-shot';
+const killQueuedShot = previousPage === '--kill-queued-shot';
+const killShot = previousPage === '--kill-shot' || killQueuedShot;
 const killVerifyShot = previousPage === '--kill-verify-shot';
 const killControlProof = previousPage === '--kill-control';
 const killCellProof = previousPage === '--kill-cell' ? comparison.split(',') : undefined;
@@ -1389,6 +1391,7 @@ try {
         killReadReferences = new Set(query.getAll('reference'));
         const listed = [
           ...servedReading.walk,
+          ...servedReading.waiters,
           ...servedReading.outside_queue,
         ].flatMap(row => row.kill_ref ? [row.kill_ref] : []);
         const localIndex = listed.indexOf(killRef);
@@ -2339,7 +2342,10 @@ try {
             name:'research nextest',unit:'research',kill_ref:researchRef,started_at:fixtureTime - 1200};
           servedReading = {...(killBothShot ? readings.outside_queue : base),
             psi:{some:0,full:0}, pressure:'none',
-            walk:[other,local], waiters:[], queued_priority_units:[], outside_queue:killShot ? [] : outsideRows};
+            walk:killQueuedShot ? [other] : [other,local], queued_priority_units:[], outside_queue:killShot ? [] : outsideRows,
+            waiters:killQueuedShot ? [{...structuredClone(base.waiters.find(row => row.kind !== 'held' && row.kind !== 'cloud')),
+              key:'kill-queued-fixture',pid:killOffer.pid,name:'unit-board check',unit:'unit-board',kill_ref:killRef,
+              since:fixtureTime - 420}] : []};
           await call('Page.addScriptToEvaluateOnNewDocument', {source:`(() => {
             const add = EventTarget.prototype.addEventListener;
             window.killReplies = [];
@@ -2604,6 +2610,15 @@ try {
                 height:Math.max(rect.bottom,pop.bottom)+8-Math.max(0,Math.min(top.top,pop.top)-8),scale:1}
             };
           })()`);
+          if (killQueuedShot) {
+            assert.deepEqual(confirmation.labels,['Run','Pid','Queued','Started by']);
+            assert.equal(confirmation.fields[2],'Waiting for 7m');
+            const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip:confirmation.clip});
+            const path = join(folder,'kill-queued-dark.png');
+            await writeFile(path,Buffer.from(shot.data,'base64'));
+            console.log(JSON.stringify({pass:true,path}));
+            break browserProof;
+          }
           if (killShot) {
             const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip:confirmation.clip});
             await writeFile(join(folder,'kill-dark.png'),Buffer.from(shot.data,'base64'));
