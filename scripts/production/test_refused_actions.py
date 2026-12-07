@@ -382,6 +382,28 @@ class RefusedActionTests(RefusedActionFixture):
         body = question.item.get("question", "")
         self.assertIn(f"```\n{kept}\n```\n\nThe command is cut. {len(text) - len(kept)} more characters are not shown.", body)
 
+    def test_scan_and_file_use_the_configured_command_limits(self) -> None:
+        config = self.root / "config" / "stall_watch.conf"
+        with config.open("a", encoding="utf-8") as stream:
+            _ = stream.write("\n# whole: 1..\nrefusal_command_chars=8\n\n# whole: 1..\nrefusal_command_lines=2\n")
+        self.call("chars", "move the file", NOW - MINUTE)
+        self.call("lines", "a\nb\nc\nd", NOW - MINUTE)
+
+        self.scan()
+
+        state = cast(refused_actions.UnitRefusals, json.loads((self.folder / f"{UNIT.id}.json").read_text()))
+        pending = state["refusals"]
+        chars = pending[self.identity("chars")]
+        lines = pending[self.identity("lines")]
+        self.assertEqual((chars["text"], chars["omitted"]), ("move the", 5))
+        self.assertEqual((lines["text"], lines["omitted"]), ("a\nb", 4))
+        settings = config.read_text(encoding="utf-8").replace("refusal_command_lines=2", "refusal_command_lines=1")
+        _ = config.write_text(settings, encoding="utf-8")
+        self.file("lines")
+        question, = self.questions()
+        body = question.item.get("question", "")
+        self.assertIn("```\na\n```\n\nThe command is cut. 6 more characters are not shown.", body)
+
     def test_long_legacy_label_reads_as_capped_text_without_a_tool(self) -> None:
         path = self.folder / f"{UNIT.id}.json"
         state = cast(dict[str, object], json.loads(path.read_text()))
@@ -1249,12 +1271,12 @@ class RefusedActionTests(RefusedActionFixture):
         clock = 0.0
 
         def read(path: Path, state: refused_actions.UnitRefusals, member: staff.StaffId, session: str,
-                 deadline: float, cache: Path) -> bool:
+                 scan: refused_actions.RefusalScan) -> bool:
             nonlocal clock
             if path == first:
-                clock = deadline
+                clock = scan.deadline
                 return False
-            return real(path, state, member, session, deadline, cache)
+            return real(path, state, member, session, scan)
 
         def monotonic() -> float:
             return clock
