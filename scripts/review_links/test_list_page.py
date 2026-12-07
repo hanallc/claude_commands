@@ -6548,7 +6548,7 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertLess(panel.index('class="list-item-fields"'), panel.index('class="item-links"'))
         self.assertLess(panel.index('class="item-links"'), panel.index('<form>'))
         self.assertIn(f'<a class="item-url" href="{html.escape(external)}"', panel)
-        questions = list_page.panel_questions(item, NOW, frozenset({"Q1"}))
+        questions = list_page.panel_questions(entry, NOW, frozenset({"Q1"}), names)
         self.assertIn(f'<a class="item-url" href="{review}" target="_blank" rel="noopener">', questions)
         empty = the_list.add(MORTY.id, "No addresses", owner=OWNER.id, source="nate", changes={})
         empty_panel = self.render_item_links_panel(
@@ -11606,8 +11606,9 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertNotIn('What changed in &lt;List&gt;?', log)
         self.assertNotIn('The &lt;filter&gt; changed.', log)
         self.assertIn('Question Q1</h3>' + asked_time + '<p>What changed in &lt;List&gt;?</p>', panel)
-        self.assertIn('<h3>Answer <span class="question-unread">Unread</span></h3>'
-                      + answer_time + '<p>The &lt;filter&gt; changed.</p>', panel)
+        # List 2495: an unread answer names who answered.
+        self.assertRegex(panel, r'<h3>Answer from <span[^>]*>[^<]+</span> <span class="question-unread">Unread</span></h3>'
+                         + re.escape(answer_time + '<p>The &lt;filter&gt; changed.</p>'))
 
         current = the_list.load(MORTY.id, item.id)
         _ = list_page.submit(root, urlencode(self.fields(current, "read")))

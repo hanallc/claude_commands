@@ -3377,12 +3377,17 @@ def _publish_item(store: record_store.NumberedRecords, item: ListItem, text: rec
 
 def records(keeper: staff.StaffId, *, include_closed: bool = False,
             sources: list[Path] | None = None,
-            on_read_error: Callable[[Path, Exception], None] | None = None) -> list[ListItem]:
+            on_read_error: Callable[[Path, Exception], None] | None = None,
+            only_items: frozenset[str] | AllItems = AllItems.INCLUDED) -> list[ListItem]:
     """Read the available rows for display."""
+    if only_items is not AllItems.INCLUDED and not only_items:
+        return []
     store = _store(keeper)
     zone = _kept_zone()
 
     def read(identity: str) -> ListItem | None:
+        if only_items is not AllItems.INCLUDED and identity not in only_items:
+            return None
         try:
             return _load(store, identity, zone)
         except (OSError, ListError) as error:
@@ -3421,8 +3426,11 @@ class ScannedListRow:
 
 def display_list_records(*, include_closed: bool, sources: list[Path] | None = None,
                          aliases: dict[Path, list[staff.StaffId]] | None = None,
-                         on_read_error: Callable[[Path, Exception], None] | None = None) -> list[ScannedListRow]:
+                         on_read_error: Callable[[Path, Exception], None] | None = None,
+                         only_items: frozenset[str] | AllItems = AllItems.INCLUDED) -> list[ScannedListRow]:
     """Read each available List folder once for display."""
+    if only_items is not AllItems.INCLUDED and not only_items:
+        return []
     found: list[ScannedListRow] = []
     seen: set[Path] = set()
     root = record_store.state_root()
@@ -3455,7 +3463,8 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
                 aliases.setdefault(physical, []).append(keeper)
             if physical in seen:
                 continue
-            items = records(keeper, include_closed=include_closed, sources=sources, on_read_error=on_read_error)
+            items = records(keeper, include_closed=include_closed, sources=sources,
+                            on_read_error=on_read_error, only_items=only_items)
         except (OSError, ValueError) as error:
             print(f"List folder {path}: {error}", file=sys.stderr)
             if on_read_error is not None:
