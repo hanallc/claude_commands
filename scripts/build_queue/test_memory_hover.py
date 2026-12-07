@@ -31,7 +31,7 @@ from scripts.lib import test_hang_guard
 from scripts.lib.build_steps import RECORDED_STEP_NAMES, read_step_names
 from scripts.message import unit_labels
 from scripts.review_links import page_frame
-from scripts.review_links.browser_test_support import chrome_page_dom
+from scripts.review_links.browser_test_support import chrome_page_dom, shared_chrome
 from scripts.review_links import new_item_dialog
 from scripts.production import staff
 from scripts.review_links import staff_names
@@ -249,6 +249,155 @@ WAIT_MEMORY_LABELS = ("Queue cap", "− Builds", "− Build reserved", "− Earl
 
 
 class MemoryHoverTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Scheduled runs view.")
+    def test_scheduled_runs_switch_windows_and_request_only_the_visible_log_batch(self) -> None:
+        from scripts.build_queue.test_scheduled_runs import NIGHTLY, READ_AT, SYNC
+
+        with tempfile.TemporaryDirectory(prefix="scheduled-runs-") as directory:
+            page = Path(directory) / PAGE_NAME
+            _ = page.write_text(memory_feed.page_document(0), encoding="utf-8")
+            stamp = int(READ_AT.timestamp())
+            runs = [
+                {"id": f"{number:032x}", "start": stamp - age, "end": stamp - age + 300,
+                 "status": "failed" if number < 2 else "passed"}
+                for number, age in enumerate((3600, 7200, *range(90000, 90000 + 13 * 3600, 3600)))
+            ]
+            nightly_description = ("Run the full type check and test suite on the main branch. "
+                                   "Send the results to the production owner when the run fails.")
+            report: dict[str, object] = {"kind": "IndexUnavailable", "reason": "No costs in this fixture",
+                                         "scheduled_runs": {
+                "read_at": stamp, "zone": "America/New_York",
+                "jobs": [
+                    {"timer": f"{NIGHTLY}.timer", "name": "Nightly check", "description": nightly_description,
+                     "schedule": "03:00 EST every day on natedev", "next_run": stamp + 43200, "runs": runs},
+                    {"timer": f"{SYNC}.timer", "name": "Claude sync", "description": "Sync Claude on natedev.",
+                     "schedule": "Every 15 minutes on natedev", "next_run": stamp + 900, "runs": []},
+                ],
+            }}
+            paths = [f"scheduled-runs/{number:032x}.json" for number in range(len(runs))]
+            logs: dict[str, dict[str, object]] = {}
+            for number, path in enumerate(paths):
+                logs[path] = {
+                    "lines": [f"fixture log {number:02d}"],
+                    "assigned_unit": "builds/verify" if number == 0 else None,
+                    "assigned_at": stamp - 3000 if number == 0 else None,
+                    "fixed_at": stamp - 900 if number == 0 else None,
+                }
+            browser = shared_chrome(self)
+            session = browser.session
+            _ = browser.command("Emulation.setDeviceMetricsOverride",
+                                {"width": 1200, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
+            _ = browser.command("Emulation.setEmulatedMedia",
+                                {"features": [{"name": "prefers-color-scheme", "value": "dark"}]}, session)
+            source = """
+const fixtureReport = __REPORT__;
+const fixtureLogs = __LOGS__;
+const fixtureLogRequests = [];
+Date.now = () => __NOW__ * 1000;
+globalThis.fetch = async name => {
+  const path = new URL(name, location.href).pathname.split('/').slice(-2).join('/');
+  if (path.endsWith('/report.json')) return Response.json(fixtureReport);
+  if (path.startsWith('scheduled-runs/')) {
+    fixtureLogRequests.push(path);
+    return path in fixtureLogs ? Response.json(fixtureLogs[path]) : new Response(null, {status: 404});
+  }
+  return new Response(null, {status: 404});
+};
+""".replace("__REPORT__", json.dumps(report)).replace("__LOGS__", json.dumps(logs)).replace("__NOW__", str(stamp))
+            hook = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": source}, session)
+            try:
+                browser.navigate(page.as_uri())
+                reply = browser.command("Runtime.evaluate", {
+                    "awaitPromise": True, "returnByValue": True, "expression": r"""
+(async () => {
+  const check = (pass, problem) => { if (!pass) throw new Error(problem); };
+  const until = (predicate, problem) => new Promise((resolve, reject) => {
+    if (predicate()) { resolve(); return; }
+    const observer = new MutationObserver(() => {
+      if (predicate()) { observer.disconnect(); clearTimeout(timeout); resolve(); }
+    });
+    const timeout = setTimeout(() => { observer.disconnect(); reject(new Error(problem)); }, 5000);
+    observer.observe(document.body, {childList:true, subtree:true, characterData:true, attributes:true});
+  });
+  await readReport("scheduled-runs-fixture");
+  const section = document.querySelector("#scheduled-runs");
+  check(section?.innerText.includes("Scheduled runs"), "The report shows Scheduled runs.");
+  const button = label => [...section.querySelectorAll("button")].find(item => item.textContent.includes(label));
+  const nightly = () => section.querySelector('[data-scheduled-timer="claude-nightly.timer"]');
+  const range24 = section.querySelector('[data-scheduled-days="1"]');
+  const range7 = section.querySelector('[data-scheduled-days="7"]');
+  check(range24?.getAttribute("aria-pressed") === "true", "The default window is Last 24 hours.");
+  check(nightly()?.innerText.includes("2 runs") && nightly().innerText.includes("2 failed"), "Count the recent runs.");
+  check(button("Claude sync")?.innerText.includes("0 runs"), "Show a timer with no runs.");
+  check(fixtureLogRequests.length === 0, "Do not request logs before a row click.");
+
+  nightly().scrollIntoView({block:"center"});
+  const point = nightly().getBoundingClientRect();
+  nightly().dispatchEvent(new PointerEvent("pointermove", {bubbles:true, pointerType:"mouse",
+    clientX:point.left + 10, clientY:point.top + 10}));
+  const tip = document.querySelector("#scheduled-tip");
+  check(tip?.getBoundingClientRect().width > 0, "Hover shows the timer tooltip.");
+  const labels = [...tip.querySelectorAll("dt")];
+  const fields = [...tip.querySelectorAll("dd")];
+  check(labels.map(node => node.textContent.trim()).join("|") === "What it does|Schedule|Next run", tip.innerText);
+  check(fields[0]?.textContent.includes("Run the full type check"), tip.innerText);
+  check(fields[1]?.textContent.includes("03:00 EST every day on natedev"), tip.innerText);
+  check(fields[2]?.textContent.includes("03:00 EST"), tip.innerText);
+  const left = node => node.getBoundingClientRect().left;
+  const range = document.createRange();
+  range.selectNodeContents(fields[0]);
+  const wrapped = [...range.getClientRects()];
+  check(wrapped.length > 1, "The fixture description must wrap.");
+  check(fields.every(node => Math.abs(left(node) - left(fields[0])) < 1)
+    && wrapped.every(rect => Math.abs(rect.left - left(fields[0])) < 1)
+    && labels.every(node => node.getBoundingClientRect().right <= left(fields[0])),
+    "Wrapped text stays in a single column beside the labels.");
+
+  range7.click();
+  check(section.querySelector('[data-scheduled-days="7"]')?.getAttribute("aria-pressed") === "true", "Select Last 7 days.");
+  check(nightly()?.innerText.includes("15 runs"), "The seven-day window includes 13 older runs.");
+  const track = nightly().querySelector("canvas");
+  const pixels = track.getContext("2d").getImageData(0, 0, track.width, track.height);
+  const hasMark = (age, red) => {
+    const x = Math.floor(track.width * (1 - age / (7 * 86400)));
+    const index = (11 * track.width + x + 1) * 4;
+    const [r, g, , alpha] = pixels.data.slice(index, index + 4);
+    return alpha > 0 && (red ? r > g : g > r);
+  };
+  check(hasMark(3600, true) && hasMark(90000, false), "Draw red and green marks at the run times.");
+  check(fixtureLogRequests.length === 0, "Changing the window must not request unselected logs.");
+  nightly().click();
+  const shown = index => [...section.querySelectorAll(".scheduled-run-log")]
+    .some(log => log.innerText.includes("fixture log " + String(index).padStart(2, "0")));
+  await until(() => shown(1), "The first two logs did not appear.");
+  check(fixtureLogRequests.length === 2, "Request only the first two logs.");
+  check(section.innerText.indexOf("fixture log 00") < section.innerText.indexOf("fixture log 01"),
+    "Show the newest log first.");
+  const firstLog = section.querySelector(".scheduled-run-log header").innerText;
+  check(firstLog.includes("Assigned to builds/verify at Mon, Dec 7 14:10")
+    && firstLog.includes("Fixed: Mon, Dec 7 14:45") && firstLog.includes("Time to fix: 40m"), firstLog);
+  check(section.innerText.includes("not recorded") && section.innerText.includes("—"), section.innerText);
+  check(!shown(2), "Keep older logs out of the first batch.");
+
+  section.querySelector("#scheduled-load-more").click();
+  await until(() => shown(11), "The next ten logs did not appear.");
+  check(fixtureLogRequests.length === 12 && !shown(12), "Request ten more logs per click.");
+  section.querySelector("#scheduled-load-more").click();
+  await until(() => shown(14), "The last three logs did not appear.");
+  check(fixtureLogRequests.length === 15, "Request each remaining log once.");
+  check(fixtureLogRequests.every((path, index) => path === Object.keys(fixtureLogs)[index]),
+    "Request logs in newest-first order.");
+  const more = section.querySelector("#scheduled-load-more");
+  check(!more || more.hidden, "Hide the load control when all logs are visible.");
+  return "Scheduled runs checked";
+})()
+""",
+                }, session)
+            finally:
+                _ = browser.command("Page.removeScriptToEvaluateOnNewDocument", {"identifier": hook["identifier"]}, session)
+        self.assertNotIn("exceptionDetails", reply, reply)
+        self.assertEqual(cast(dict[str, object], reply["result"])["value"], "Scheduled runs checked")
+
     def test_build_limits_move_names_and_wait_reasons_to_hover(self) -> None:
         wait = limits_view.WaitGroup(limits_view.WaitWords("1 run waits for space.", "{count} runs wait for space."),
                                      ["Test <one>", "Test two"])

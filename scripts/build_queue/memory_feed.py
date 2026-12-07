@@ -60,6 +60,7 @@ from scripts.buildlog import aws_costs, charts, cost_actions, index, mac_idle, m
 from scripts.buildlog.store import host_name, root
 from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import remote_use, rustc_cpu
+from scripts.build_queue import scheduled_runs
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue import cloud_progress, limits_view, person_actions, placement, program_memory_feed, queue_snapshot
 from scripts.build_targets import build_targets, targets
@@ -2080,11 +2081,14 @@ class ReportFile:
 
 
 def report_file(report: ReportSections | charts.IndexUnavailable,
-                costs: aws_costs.AwsCosts | None = None) -> ReportFile:
+                costs: aws_costs.AwsCosts | None = None,
+                schedule: scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable | None = None) -> ReportFile:
     payload = codec.snapshot_value(report)
     assert isinstance(payload, dict)
     if costs is not None:
         payload["aws_costs"] = costs
+    if schedule is not None:
+        payload["scheduled_runs"] = schedule
     text = json.dumps(payload, separators=(",", ":"))
     return ReportFile(text, hashlib.sha256(text.encode()).hexdigest()[:REPORT_VERSION_LENGTH])
 
@@ -5617,6 +5621,11 @@ def main(argv: Sequence[str]) -> int:
     refresh_request = configuration.output_folder / REPORT_REFRESH_REQUEST
     last_refresh_request = ""
     next_report_at = 0.0
+    schedule = scheduled_runs.ScheduledRuns()
+    timeline: scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable | None = None
+    timeline_refresh = None
+    report_sections: ReportSections | charts.IndexUnavailable = charts.IndexUnavailable("Report is not ready.")
+    report_costs: aws_costs.AwsCosts | None = None
     limit_refresh = limits_view.LimitsRefresh(configuration.report_refresh_seconds, configuration.token_dump_seconds)
     mac_refresh = limits_view.MacRefresh(configuration.interval_seconds)
 
@@ -5642,15 +5651,26 @@ def main(argv: Sequence[str]) -> int:
             requested = refresh_request.read_text(encoding="utf-8")
         except FileNotFoundError:
             requested = ""
-        if now >= next_report_at or requested != last_refresh_request:
-            report = report_file(report_reading(configuration.history_days),
-                                 aws_costs.read_saved_costs(int(time.time())))
+        refresh_report = now >= next_report_at or requested != last_refresh_request
+        if refresh_report:
+            report_sections = report_reading(configuration.history_days)
+            report_costs = aws_costs.read_saved_costs(int(time.time()))
+            if args.once:
+                timeline = scheduled_runs.report_timeline(schedule, configuration.output_folder, datetime.now(UTC))
+            elif timeline_refresh is None:
+                timeline_refresh = scheduled_runs.start_refresh(schedule, configuration.output_folder, datetime.now(UTC))
+            last_refresh_request = requested
+            next_report_at = now + configuration.report_refresh_seconds
+        if timeline_refresh is not None and timeline_refresh.done():
+            timeline = timeline_refresh.result()
+            timeline_refresh = None
+            refresh_report = True
+        if refresh_report:
+            report = report_file(report_sections, report_costs, timeline)
             if report.version != report_version:
                 # The report goes first, so memory.json never names a report that is not written.
                 write_text_atomic(configuration.output_folder / REPORT_NAME, report.text, new_file_mode=0o644)
                 report_version = report.version
-            last_refresh_request = requested
-            next_report_at = now + configuration.report_refresh_seconds
         try:
             if now >= next_mac_at:
                 queue_view.refresh_mac_builds()
