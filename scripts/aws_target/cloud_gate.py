@@ -1825,8 +1825,14 @@ class GateWorker:
                                 # Validation names the box in each sample; the outcome reads this file.
                                 save(folder / RESULT_FILE, result)
                             elif 'result_put_started_at' in result:
-                                result['result_received_at'] = received_at
-                                save(folder / RESULT_FILE, result)
+                                timed_result = {**result, 'result_received_at': received_at}
+                                try:
+                                    save(folder / RESULT_FILE, timed_result)
+                                except OSError as error:
+                                    detail = ' '.join(str(error).split())
+                                    print(f'Cannot save the cloud gate result receipt. {detail}', file=sys.stderr, flush=True)
+                                else:
+                                    result = timed_result
                             result_seen_at = int(received_at)
                             self.record_launch(request, ledger.text(arguments, 'InstanceType'), '', 'finished',
                                                gate_s=float(str(result['gate_s'])))

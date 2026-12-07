@@ -443,7 +443,7 @@ subprocess.run = fail_log_put
         self.production_boot_stubs(('', 'boot', 'nix', 'tools shell', 'tools ready', 'bwrap unavailable',
                                     'source ready', 'tests start', 'result upload', 'overlap', 'overlap bwrap unavailable',
                                     'overlap version start', 'overlap copy exited', 'overlap signal',
-                                    'saved guest', 'old summary'))
+                                    'overlap timing 503', 'saved guest', 'old summary'))
 
     def test_transfer_failures_remove_signed_urls_from_boot_and_result(self) -> None:
         self.production_boot_stubs(('source download', 'timings download', 'final log upload',
@@ -639,7 +639,7 @@ def event(value):
     with (root / 'trace').open('a') as output: output.write(value + '\n')
 def fail(stage, url=''):
     marker = root / 'failed'
-    if os.environ['FAIL_STAGE'] == stage and not marker.exists():
+    if os.environ['FAIL_STAGE'] == stage and (stage == 'timings download' or not marker.exists()):
         marker.touch()
         if url:
             from urllib.parse import urlsplit
@@ -686,12 +686,21 @@ if name == 'curl':
         output = args[args.index('-o') + 1]
         if destination.endswith('/module_seconds.json'):
             fail('timings download', url)
-            event('download module seconds')
-            pathlib.Path(output).write_text('{"fixture/test_one.py": 17.0}')
-            if os.environ['FAIL_STAGE'] == 'overlap':
-                # Release the source fetch only after this download has written its data.
+            marker = root / 'failed'
+            timing_outage = os.environ['FAIL_STAGE'] == 'overlap timing 503' and not marker.exists()
+            if timing_outage:
+                marker.touch()
+                event('module seconds HTTP 503')
+            else:
+                event('download module seconds')
+                pathlib.Path(output).write_text('{"fixture/test_one.py": 17.0}')
+            if os.environ['FAIL_STAGE'] == 'overlap' or timing_outage:
+                # Release the source fetch after the early transfer has an outcome.
                 with (root / 'clone-release').open('w') as release:
                     release.write('go\n')
+            if timing_outage:
+                print('503', end='')
+                sys.exit(22)
         elif destination.startswith('file://'):
             from urllib.parse import unquote, urlsplit
             event('read local module seconds')
@@ -741,9 +750,10 @@ elif name == 'runuser':
     overlap*)
         printf '%s\\n' "$$" > "$FIXTURE/clone-started"
         if [ "$FAIL_STAGE" = 'overlap copy exited' ]; then kill -KILL "$PPID"; exit 1; fi
-        if [ "$FAIL_STAGE" != overlap ]; then
-            bash -c 'read -r -t {TEST_HANG_GUARD_SECS} reply' < "$FIXTURE/clone-release" || exit 1
-        fi ;;
+        case "$FAIL_STAGE" in
+            overlap|"overlap timing 503") ;;
+            *) bash -c 'read -r -t {TEST_HANG_GUARD_SECS} reply' < "$FIXTURE/clone-release" || exit 1 ;;
+        esac ;;
 esac
 '''
                 shell_stubs = {
@@ -771,9 +781,10 @@ esac
                             + f'    {shlex.quote(shutil.which("cp") or "cp")} -RL "$FIXTURE/repo" "$last"\n    exit\nfi\n'
                             + 'for word in "$@"; do\n'
                             + '    if [ "$word" = fetch ]; then\n'
-                            + f'''        if [ "$FAIL_STAGE" = overlap ]; then
-            bash -c 'read -r -t {TEST_HANG_GUARD_SECS} reply' < "$FIXTURE/clone-release" || exit 1
-        fi
+                            + f'''        case "$FAIL_STAGE" in
+            overlap|"overlap timing 503")
+                bash -c 'read -r -t {TEST_HANG_GUARD_SECS} reply' < "$FIXTURE/clone-release" || exit 1 ;;
+        esac
 '''
                             + '        echo "fetch $last" >> "$FIXTURE/trace"\n        exit\n    fi\ndone\n'
                             + 'for word in "$@"; do\n'
@@ -830,7 +841,7 @@ esac
                     # With no history limit and a near box expiry, the box life less the result margin sets the limit.
                     del links['gate_time_limit_s']
                     links['expires'] = str(int(time.time()) + 90)
-                if failure in ('overlap', 'timings download'):
+                if failure in ('overlap', 'overlap timing 503', 'timings download'):
                     links['module_seconds'] = 'https://fixture.invalid/artifacts/attempt/module_seconds.json'
                 if failure == 'source rejection upload':
                     links['source_sha256'] = '0' * 64
@@ -904,7 +915,7 @@ esac
                     continue
                 self.assertTrue(results, log + reply.stderr)
                 passed = failure in ('', 'final log upload', 'shell log signal', 'transient result upload',
-                                     'overlap', 'saved guest', 'old summary')
+                                     'overlap', 'overlap timing 503', 'saved guest', 'old summary')
                 expected_error = not passed or candidate_change in ('missing', 'old transfer')
                 verdict = 'error' if expected_error else 'fail' if deadline_stop else 'pass'
                 self.assertEqual(results[-1]['verdict'], verdict,
@@ -988,7 +999,8 @@ esac
                         stopped = True
                     self.assertTrue(stopped, f'The source clone {pid} still runs after bwrap failed')
                     self.assertNotIn('stage=source ready', log)
-                if failure in ('', 'overlap', 'saved guest', 'old summary', 'transient result upload') and candidate_change not in ('missing', 'old transfer'):
+                if (failure in ('', 'overlap', 'overlap timing 503', 'saved guest', 'old summary', 'transient result upload')
+                        and candidate_change not in ('missing', 'old transfer')):
                     limit = float((root / 'received-limit').read_text())
                     if failure == 'transient result upload':
                         self.assertGreater(limit, 0)
@@ -1030,6 +1042,12 @@ esac
                         self.assertLess(trace.index('download module seconds'), trace.index('fetch ' + links['commit']))
                         self.assertLess(trace.index('fetch ' + links['commit']), trace.index('read local module seconds'))
                         self.assertEqual(trace.count('download module seconds'), 1)
+                        self.assertEqual((root / 'received-timings').read_text(), "{'fixture/test_one.py': 17.0}")
+                    if failure == 'overlap timing 503':
+                        self.assertEqual([event for event in trace if 'module seconds' in event
+                                          or event in ('fetch ' + links['commit'], 'remote set-url origin ' + links['origin'])],
+                                         ['module seconds HTTP 503', 'fetch ' + links['commit'],
+                                          'remote set-url origin ' + links['origin'], 'download module seconds'])
                         self.assertEqual((root / 'received-timings').read_text(), "{'fixture/test_one.py': 17.0}")
                     self.assertEqual(list(ledger.mapping(results[-1]['tools'])),
                                      ['git', 'python3', 'cargo', 'rustc', 'rustdoc', 'rustup',

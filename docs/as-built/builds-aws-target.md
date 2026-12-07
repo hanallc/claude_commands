@@ -1087,6 +1087,7 @@ The result also records `result_summary`, `log_collection`, and `log_put` start 
 Each pair uses the suffixes `_started_at` and `_finished_at`.
 The guest sets `result_put_started_at` after it encodes and filters the result and before it starts the PUT.
 The controller saves `result_received_at` in the local result after it validates the result and downloads the final log.
+If this write fails, the controller logs the error and completes the gate with the downloaded result.
 The receipt time bounds the PUT completion time from above and includes polling and download time.
 A result omits timestamps for steps it did not measure.
 The controller accepts absent timestamps, including summary timestamps from an older candidate.
@@ -1121,6 +1122,7 @@ The guest joins the copy before it sets the base ref, checks out and verifies th
 It records `source ready` after these steps.
 When a timing file is available, the public-clone guest starts its download before it joins the source copy.
 The candidate reads and checks the downloaded JSON after the bootstrap verifies the source and finds the entry point.
+If the early download fails, the candidate uses the original timing URL.
 It prepares the environment and calls the candidate's `scripts.aws_target.gate_box.run_guest` entry point.
 The entry point accepts the box directory, links, and mutable result dictionary.
 The candidate supplies its own suite, timing, and record code.

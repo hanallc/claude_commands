@@ -699,7 +699,7 @@ def finish_timing_process(process):
     if process.returncode is None:
         with suppress(ProcessLookupError):
             process.kill()
-        process.communicate()
+        process.wait()
 try:
     if not (links.get('production') and gate_request.get('task') == 'paired'):
         result['tools'] = {}
@@ -735,7 +735,7 @@ try:
                     try:
                         timing_command = timing_transfer.enter_context(
                             transfer_command('module_seconds', get_arguments(timing_path)))
-                        timing_get = subprocess.Popen(timing_command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                        timing_get = subprocess.Popen(timing_command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                         timing_transfer.callback(finish_timing_process, timing_get)
                     except OSError:
                         # The candidate uses its normal download if the prefetch cannot start.
@@ -773,9 +773,7 @@ try:
         entry = getattr(candidate, 'run_guest', None)
         if not callable(entry):
             raise RuntimeError('candidate predates guest entry point')
-        if timing_get is not None:
-            status, _ = timing_get.communicate()
-            check_transfer('GET', 'module_seconds', timing_get.returncode, status)
+        if timing_get is not None and timing_get.wait() == 0:
             # Keep the candidate's existing timing read and JSON check.
             links['module_seconds'] = timing_path.as_uri()
         entry(root, links, result)
