@@ -344,9 +344,9 @@ def clean_reads_to_close() -> int:
 
 
 def mac_off() -> bool:
-    from scripts.buildlog import mac_idle
+    from scripts.mac_test import mac_test
 
-    return mac_idle.mac_off_on_purpose()
+    return mac_test.machine_switched_off("mac")
 
 
 def run(notes: Iterable[str], hand_steps: Iterable[str], now: datetime, zone: tzinfo) -> list[str]:

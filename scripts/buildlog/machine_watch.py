@@ -1,7 +1,7 @@
 """One watch for every build machine: one notice when a machine runs no work for too long.
 
-A machine that is not off on purpose sends one notice when, for longer than its notice time, it is unusable or
-steps wait for it and it runs none. Nate gets a phone push only when a natedev, Mac or mac-linux machine does not
+A machine whose switch enabled.<machine> is on sends one notice when, for longer than its notice time, it is
+unusable or steps wait for it and it runs none. Nate gets a phone push only when a natedev, Mac or mac-linux machine does not
 answer: only he can repair that. Every other notice is a session message to bob and the builds showrunner.
 `buildlog sample` runs `watch_once` each minute on natedev.
 """
@@ -417,7 +417,7 @@ def newest_good_start() -> float:
     return evidence.get("last_good_at", 0.0) if evidence["kind"] == "refused" else 0.0
 
 
-def scaler_reading(target: ScalerTarget, now: float, *, switched_off: bool = False) -> Reading:
+def scaler_reading(target: ScalerTarget, now: float) -> Reading:
     """Read the published queue view, the same read as the Builds page (List 948).
 
     A running step clears waits that can recover without a person. A stale view keeps the saved state.
@@ -451,12 +451,8 @@ def scaler_reading(target: ScalerTarget, now: float, *, switched_off: bool = Fal
                              placement.LANE_CLOSED) or placement.CLOUD_GATE_OFF_REASON in reason
             words = candidate_reason_words(reason)
             limit = any(value in words.casefold() for value in ("daily limit", "daily spending limit", "retry limit"))
-            if switched_off and isinstance(state, placement.TemporaryExclusion):
-                # The queue view can still show a decline from before the switch changed.
-                words = candidate_reason_words("off")
-                off = True
             immediate = not backup_ready and (off or limit)
-            if switched_off and not off or off and backup_ready or running and not immediate:
+            if off and backup_ready or running and not immediate:
                 continue
             starts.append(step.since)
             if words:
@@ -538,23 +534,20 @@ def notice_kind(transport: Transport,
     return NoticeKind.MESSAGE
 
 
-# The Mac held but idle and AWS machine watch rows on the Alerts page (scripts/alerts/registry.py).
-# The Machine down row switches with notices.<machine>.
+# The Machine down, Mac held but idle and AWS machine watch rows on the Alerts page (scripts/alerts/registry.py).
+# The machine switch enabled.<machine> is the one switch per machine: a machine that is off sends nothing.
+MACHINE_DOWN_ALERT = 1
 HELD_IDLE_ALERT = 2
 AWS_ALERT = 66
 
 
 def send_notice(target: RegisteredTarget, kind: NoticeKind, cause: Unusable | StepsWait | AwsStepsWait | UnreachableMacAlert,
-                since: float, now: float, settings: conf.ConfigRead) -> bool:
+                since: float, now: float) -> bool:
     from scripts.build_targets.target_config import ScalerTarget
 
-    if isinstance(target, ScalerTarget) and not switch.allowed(AWS_ALERT):
+    if not switch.allowed(MACHINE_DOWN_ALERT) or isinstance(target, ScalerTarget) and not switch.allowed(AWS_ALERT):
         return True
     machine = target.name
-    if kind is NoticeKind.PUSH and not settings.value(
-            f"notices.{machine}", conf.on_off, default=True, recover_invalid=False,
-            host_override=conf.HostOverride.IGNORED):
-        return False
     if isinstance(cause, UnreachableMacAlert):
         return mac_idle.push_outage(cause.alert, now)
     if kind is NoticeKind.PUSH:
@@ -568,12 +561,11 @@ def send_notice(target: RegisteredTarget, kind: NoticeKind, cause: Unusable | St
 
 
 def nate_ordered(block: PendingMacBlock | ActiveMacBlock, machine: str) -> bool:
-    """A block that nate ordered names him in its reason, or enabled.mac=off turns the Mac off."""
+    """A block that nate ordered names him in its reason, or the machine switch is off."""
     from scripts.mac_test import mac_test
 
     return (re.search(r"\bnate\b", block.reason, re.IGNORECASE) is not None
-            or isinstance(mac_test.machine_off_on_purpose(machine, mac_test.AskingSession(block.holder)),
-                          mac_test.OffOnPurpose))
+            or mac_test.machine_switched_off(machine))
 
 
 def holder_showrunner(block: PendingMacBlock | ActiveMacBlock) -> Showrunner:
@@ -633,7 +625,7 @@ def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float)
 
 def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, settings: conf.ConfigRead) -> None:
     """Apply the one rule to one machine."""
-    from scripts.build_targets.target_config import ScalerTarget, SshTarget, uses_legacy_mac_layout
+    from scripts.build_targets.target_config import SshTarget, uses_legacy_mac_layout
     from scripts.mac_test import mac_test
     from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
@@ -645,9 +637,9 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
             # A failed block check must not stop the outage notice below.
             print(f"Machine watch: {target.name} block check failed: {error}", file=sys.stderr)
     path = paths.state / f"{target.name}.json"
-    switched_off = isinstance(mac_test.machine_off_on_purpose(target.name), mac_test.OffOnPurpose)
-    if switched_off and not isinstance(target, ScalerTarget):
-        # A machine that the user turned off ends a sent notice, so a new outage sends again when it is in use.
+    if mac_test.machine_switched_off(target.name):
+        # A switched-off machine ends a sent notice, so a new outage sends again when the switch is on.
+        # A block or a hold does not stop the notice: an outage with the switch on is an error (List 2531).
         path.unlink(missing_ok=True)
         return
     saved = read_notice(path)
@@ -663,8 +655,7 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
         else:
             awaiting_guest_answer = True
     transport = transport_for(target)
-    reading = (scaler_reading(target, now, switched_off=True) if switched_off and isinstance(target, ScalerTarget)
-               else read_machine(target, transport, paths, now))
+    reading = read_machine(target, transport, paths, now)
     if awaiting_guest_answer and (not isinstance(reading, Outage) or not isinstance(reading.cause, Unusable)):
         reading = Outage(Unusable("Builds could not connect to it (no fresh answer)"), FIRST_SEEN)
     if isinstance(reading, NoChange):
@@ -689,7 +680,7 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
             since = kept["since"]
     sent = not isinstance(kept, NoSavedNotice) and int(kept["since"]) == int(since) and kept["sent"]
     if not sent and (send_now or now - since >= notice):
-        sent = send_notice(target, kind, reading.cause, since, now, settings)
+        sent = send_notice(target, kind, reading.cause, since, now)
     saved_notice = SavedNotice(since=since, sent=sent, kind=kind)
     if isinstance(reading.cause, AwsStepsWait):
         saved_notice["waiting_since"] = reading.cause.waiting_since
@@ -717,11 +708,11 @@ def watch_once(paths: WatchPaths, now: float) -> None:
 
 
 def cleared(machine: str, since: float) -> bool:
-    """The clear check of a phone push: the machine is off on purpose, or the saved push outage ended."""
+    """The clear check of a phone push: the machine switch is off, or the saved push outage ended."""
     from scripts.mac_test import mac_test
     from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
-    if isinstance(mac_test.machine_off_on_purpose(machine), mac_test.OffOnPurpose):
+    if mac_test.machine_switched_off(machine):
         return True
     path = watch_paths().state / f"{machine}.json"
     if not path.exists():
