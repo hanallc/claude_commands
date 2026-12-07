@@ -6904,8 +6904,11 @@ with (patch.object(conf, 'read', read_config),
               redirect_stdout(io.StringIO()) as output,
               self.assertRaisesRegex(GateResultUnknown, 'fixture SSH dropped after the first failure')):
             _ = self.route('rerun-red')
-        self.assertIn('--- fixture/test_first.py exit=1 ---\nfixture first failure', output.getvalue())
-        self.assertNotIn('Gate tests:', output.getvalue())
+        streamed = output.getvalue()
+        self.assertIn('--- module attempt failure: fixture/test_first.py exit=1 ---\nfixture first failure', streamed)
+        self.assertIn('--- end module failure ---', streamed)
+        self.assertNotIn('Red module:', streamed)
+        self.assertNotIn('Gate tests:', streamed)
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def test_host_prints_structured_failures_with_missing_or_discarded_frames(self) -> None:
