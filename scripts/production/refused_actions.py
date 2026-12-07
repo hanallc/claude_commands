@@ -62,6 +62,7 @@ class RefusalScan:
     machine: str
     now: float
     deadline: float
+    repair_seconds: float
 
 def _read_state(path: Path, now: float) -> tuple[UnitRefusals, bool]:
     """Load the refusal state and report whether the watch start needs a save."""
@@ -428,7 +429,7 @@ def _log_member_error(member: staff.StaffRow, error: Exception) -> None:
 
 
 def scan(job: RefusalScan, members: staff.StaffSnapshot) -> None:
-    """Read refusals and send notices after releasing the scan lock."""
+    """Read refusals and send notices before repairing old questions."""
     if job.machine != staff.OWNER_MACHINE:
         return
     job.folder.mkdir(parents=True, exist_ok=True)
@@ -438,6 +439,20 @@ def scan(job: RefusalScan, members: staff.StaffSnapshot) -> None:
             return
         _scan_members(job, members, notices)
     _send_notices(job, notices)
+    _file_open_questions(members, time.monotonic() + job.repair_seconds)
+
+
+def _file_open_questions(members: staff.StaffSnapshot, deadline: float) -> None:
+    """Complete Studio filing for open refusal records."""
+    for folder in record_store.owner_state_paths(record_store.state_root(), "questions"):
+        for path in folder.glob("question-*-refusal-*.md"):
+            if time.monotonic() >= deadline:
+                return
+            try:
+                record = update_registration.read_question_record(path, folder.parent.name)
+                update_registration.file_open_refusal_in_studio(record, members)
+            except (OSError, ValueError, update_registration.RegistrationFailure) as error:
+                print(f"refused-actions: cannot file an open refusal in Studio: {error}", file=sys.stderr)
 
 
 def _scan_members(job: RefusalScan, members: staff.StaffSnapshot, notices: list[RefusalNotice]) -> None:
@@ -477,7 +492,7 @@ def _job() -> RefusalScan:
     projects = Path(os.environ.get("STALL_WATCH_PROJECTS_DIR") or Path.home() / ".claude" / "projects")
     folder = Path(os.environ.get("STALL_WATCH_STATE_DIR") or Path.home() / ".local/state/stall-watch") / "refused-actions"
     send = Path(os.environ.get("STALL_WATCH_SEND") or session_send.SEND_SCRIPT)
-    return RefusalScan(projects, folder, send, local_machine(), time.time(), time.monotonic() + seconds)
+    return RefusalScan(projects, folder, send, local_machine(), time.time(), time.monotonic() + seconds, seconds)
 
 
 class RefusalArguments(argparse.Namespace):
