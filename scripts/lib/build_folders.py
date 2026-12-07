@@ -1098,7 +1098,9 @@ def _private_publication_tree(fixture: Path) -> Path | None:
     """Find the outer private directory of a temporary fixture."""
     temporary = {Path(path).resolve() for path in ("/tmp", "/var/tmp")}
     temporary.update(parent for parent in fixture.parents if parent.name in (TEST_RUNS_NAME, GATE_TEST_RUNS_NAME))
-    if sys.platform == "linux" and temporary.isdisjoint(fixture.parents):
+    # Read the host kernel: a test that mocks sys.platform still runs on this host.
+    kernel = os.uname().sysname
+    if kernel == "Linux" and temporary.isdisjoint(fixture.parents):
         with suppress(OSError, ValueError):
             temporary.update(mount.point for mount in linux_mounts() if mount.filesystem == b"tmpfs")
     tree = None
@@ -1116,11 +1118,11 @@ def _publication_root_in_fixture(root: Path, tree: Path, run: Path | None) -> bo
     if root.is_relative_to(tree):
         if root != tree:
             _ = _publication_name(PublicationName(tree, root))
-            if sys.platform == "darwin" and any(point != tree and _fixed_path_is_within(point, tree)
+            if os.uname().sysname == "Darwin" and any(point != tree and _fixed_path_is_within(point, tree)
                                                and _fixed_path_is_within(root, point) for point in _mac_mount_points()):
                 raise ValueError(f"{root}: the publication root crosses a fixture mount")
         return True
-    if sys.platform != "linux" or run != tree or root == Path("/"):
+    if os.uname().sysname != "Linux" or run != tree or root == Path("/"):
         return False
     # The removal sandbox mounts fixture directories at absolute system paths.
     projected = tree / root.relative_to("/")

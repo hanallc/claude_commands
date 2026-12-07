@@ -382,7 +382,6 @@ class SessionTempMoveTests(unittest.TestCase):
             with self.subTest(lsof_field=field):
                 result = subprocess.CompletedProcess(["lsof"], 0, f"p{pid}\nf{field}\nn{path}\n", "")
                 with (patch.object(sys, "platform", "darwin"),
-                      patch.object(build_folders, "_mac_mount_points", return_value=()),
                       patch.object(subprocess, "run", return_value=result) as command,
                       patch.object(os, "rename") as rename,
                       self.assertRaisesRegex(ValueError, re.escape(str(path)) + f": pid {pid} ")):

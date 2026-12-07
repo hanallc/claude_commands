@@ -11,6 +11,7 @@ from types import TracebackType
 from typing import NewType
 
 from scripts.lib import build_folders
+from scripts.lib.session_folder import FORMER_ROOT_ENV as SESSION_FORMER_ROOT_ENV
 from scripts.lib.session_folder import ROOT_ENV as SESSION_ROOT_ENV
 from scripts.lib.showrunner_state import STATE_ROOT_ENV
 
@@ -55,9 +56,17 @@ def private_roots(folder: Path) -> dict[str, str]:
         RUN_FOLDER_ENV: str(folder.resolve()),
         build_folders.TEST_LIVE_BUILD_ROOT_ENV: str(build_folders.live_build_root()),
         SESSION_ROOT_ENV: str(folder / "session"),
+        SESSION_FORMER_ROOT_ENV: str(folder / "former-session"),
         STATE_ROOT_ENV: str(folder / "showrunner-state"),
         "XDG_STATE_HOME": str(folder / "state"),
     }
+
+
+def run_environment() -> dict[str, str]:
+    """Give a child with a new environment the run marker and private roots of this test run."""
+    names = (RUN_FOLDER_ENV, build_folders.GATE_MODULE_TEMP_DIR, build_folders.TEST_LIVE_BUILD_ROOT_ENV,
+             SESSION_ROOT_ENV, SESSION_FORMER_ROOT_ENV, STATE_ROOT_ENV)
+    return {name: os.environ[name] for name in names if name in os.environ}
 
 
 @contextmanager
