@@ -3059,6 +3059,19 @@ def _native_reply_target(record: QuestionRecord, text: str, question_id: str
     return current, exchange
 
 
+def _repeated_native_reply(record: QuestionRecord, text: str, question_id: str) -> bool:
+    """Return True when the newest saved reply is these words or their saved simple form."""
+    identity = _numbered_question_id(record)
+    try:
+        current = read_question_record(record.path, record.owner) if identity else _current_legacy_question(record)
+    except (RegistrationFailure, OSError):
+        return False
+    exchanges = current.item.get("followups", [])
+    if current.status != "open" or "followup" in current.item or not exchanges:
+        return False
+    return exchanges[-1]["reply"] == console_text.saved_form(text.strip(), reply_review_key(current, question_id))
+
+
 def reply_record(record: QuestionRecord, text: str, who: str, *, identities: QuestionStaff, question_id: str = '') -> None:
     """Review and save the reply to the selected question."""
     prepare_reply_record(record, text, who, identities=identities, question_id=question_id)()
@@ -3070,6 +3083,9 @@ def prepare_reply_record(record: QuestionRecord, text: str, who: str, *,
     if not text.strip():
         raise RegistrationFailure("reply", "the reply is empty")
     scope = question_scope(record.owner, identities.record)
+    if _repeated_native_reply(record, text, question_id):
+        # List 2495: a repeat with the same original words is a success with no second save.
+        return lambda: report("reply", "ok", f"{scope.name}: {record.item['text']}: the reply is already saved")
     selected, exchange = _native_reply_target(record, text, question_id)
     review_key = reply_review_key(selected, question_id)
     settled = review_console_reply(selected, text, question_id, key=review_key)

@@ -1005,7 +1005,7 @@ class NewItemServerTests(unittest.TestCase):
         self.assertLessEqual(len(cut), 120)
         self.assertEqual(title("x" * 130), "x" * 119 + "…")
         # A first part of only punctuation keeps its characters.
-        self.assertEqual(title("- " * 59 + "x" * 20), ("- " * 59).rstrip() + "…")
+        self.assertEqual(title("- " * 59 + "x" * 20), "- " * 59 + "x…")
         # Other kinds keep the first 120 characters.
         self.assertEqual(review_submissions.submission_title(words), words[:120].rstrip())
 

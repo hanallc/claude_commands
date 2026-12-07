@@ -6680,6 +6680,12 @@ def _stored_moment(text: str) -> datetime | None:
     return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
 
 
+def question_wait_minutes() -> tuple[int, int]:
+    """Return the owner wait and the producer wait of a question of nate, in minutes."""
+    settings = conf.read("the_list")
+    return settings.whole("question_answer.owner_minutes"), settings.whole("question_answer.producer_minutes")
+
+
 def _question_reminder_due(item: ListItem, question: question_record.Question, receipts: Path,
                            moment: datetime) -> QuestionReminder | None:
     """Return the next order that is due, or None.
@@ -6687,13 +6693,13 @@ def _question_reminder_due(item: ListItem, question: question_record.Question, r
     The owner order comes first. The producer wait starts at the owner order's receipt,
     so the owner always gets its full wait.
     """
-    settings = conf.read("the_list")
+    owner_minutes, producer_minutes = question_wait_minutes()
     owner_receipt = _question_receipt(receipts, item, question, QuestionReminder.OWNER)
     try:
         owner_sent = _stored_moment(owner_receipt.read_text())
     except FileNotFoundError:
         asked = _stored_moment(question.asked_at)
-        if asked is None or moment < asked + timedelta(minutes=settings.whole("question_answer.owner_minutes")):
+        if asked is None or moment < asked + timedelta(minutes=owner_minutes):
             return None
         return QuestionReminder.OWNER
     if _question_receipt(receipts, item, question, QuestionReminder.PRODUCER).exists():
@@ -6701,7 +6707,7 @@ def _question_reminder_due(item: ListItem, question: question_record.Question, r
     if owner_sent is None:
         # An unreadable receipt starts the wait at its file time.
         owner_sent = datetime.fromtimestamp(owner_receipt.stat().st_mtime, UTC)
-    if moment < owner_sent + timedelta(minutes=settings.whole("question_answer.producer_minutes")):
+    if moment < owner_sent + timedelta(minutes=producer_minutes):
         return None
     return QuestionReminder.PRODUCER
 

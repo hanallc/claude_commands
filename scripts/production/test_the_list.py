@@ -219,9 +219,8 @@ class TheListTests(unittest.TestCase):
         store = the_list._store(MORTY.id)  # pyright: ignore[reportPrivateUsage]
         the_list._save(store, replace(item, producer=BOB.id, questions=(asked,)))  # pyright: ignore[reportPrivateUsage]
         members = staff.snapshot()
-        settings = conf.read("the_list")
-        owner_wait = settings.whole("question_answer.owner_minutes")
-        producer_wait = settings.whole("question_answer.producer_minutes")
+        owner_wait, producer_wait = 10, 15
+        _ = self.enterContext(patch.object(the_list, "question_wait_minutes", return_value=(owner_wait, producer_wait)))
         sent: list[tuple[staff.StaffId, bool]] = []
 
         def record(recipient: staff.StaffRow, text: str, *, urgent: bool = False, once_key: str = "",
@@ -257,7 +256,8 @@ class TheListTests(unittest.TestCase):
         naive = question_record.Question("Q1", START.replace(tzinfo=None).isoformat(), "Why did the run stop?")
         store = the_list._store(MORTY.id)  # pyright: ignore[reportPrivateUsage]
         the_list._save(store, replace(item, questions=(naive,)))  # pyright: ignore[reportPrivateUsage]
-        owner_wait = conf.read("the_list").whole("question_answer.owner_minutes")
+        owner_wait = 10
+        _ = self.enterContext(patch.object(the_list, "question_wait_minutes", return_value=(owner_wait, 10)))
         moment = START + timedelta(minutes=owner_wait)
         due = the_list.due_question_reminders(store, moment)
         self.assertEqual([(question.question_id, reminder) for _, question, reminder in due],

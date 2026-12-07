@@ -24,7 +24,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 from scripts.console_text import check as console_text
-from scripts.console_text.test_support import accepting_console_text
+from scripts.console_text.test_support import accepting_console_text, settled_as_given
 from scripts.lib import atomic_file
 from scripts.lib.file_lock import exclusive
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -260,7 +260,7 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual((folder / ".next-number").read_bytes(), counter)
 
     def test_migration_refreshes_changed_review_links_under_the_filing_lock(self) -> None:
-        with (patch.object(console_text, "require"),
+        with (patch.object(console_text, "require"), patch.object(console_text, "settle", side_effect=settled_as_given),
               patch.object(the_list, "file_exchanges", side_effect=OSError("The List save stopped."))):
             report = investigation.file(OWNER.id, "Choose a route", "Which route?", waiting_why="Check the route.")
             report = investigation.answer(OWNER.id, report.id, "Use the north route.")
@@ -3469,7 +3469,7 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertIn('value="read">Mark read', markup)
 
     def test_new_investigation_answer_files_when_the_source_saves(self) -> None:
-        with patch.object(console_text, "require"):
+        with patch.object(console_text, "require"), patch.object(console_text, "settle", side_effect=settled_as_given):
             record = investigation.file(OWNER.id, "Choose a route", "Which route?",
                                         waiting_why="The owner must check the route.")
             self.assertEqual(the_list.records(KEEPER.id), [])
@@ -3508,7 +3508,7 @@ class AnswerSourceTests(unittest.TestCase):
                     self.assertEqual(handoff.filed_slot_id, "second")
 
     def test_investigation_first_filing_after_two_replies_keeps_the_pairs(self) -> None:
-        with (patch.object(console_text, "require"),
+        with (patch.object(console_text, "require"), patch.object(console_text, "settle", side_effect=settled_as_given),
               patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed."))):
             report = investigation.file(OWNER.id, "Choose a route", "Which route?", waiting_why="Check the route.")
             _ = investigation.answer(OWNER.id, report.id, "Use the north route.")
@@ -3531,7 +3531,7 @@ class AnswerSourceTests(unittest.TestCase):
         path = investigation.folder(OWNER.id) / (report.id + ".md")
         key = new_item_dialog.read_submission_key(new_item_dialog.submission_key(
             kind, OWNER.id, report.id, submission.request_id))
-        with patch.object(console_text, "require"):
+        with patch.object(console_text, "require"), patch.object(console_text, "settle", side_effect=settled_as_given):
             self.assertTrue(investigation.answer_submission(path, key, "Ten minutes.", reply_tokens.derive(proof), owner=OWNER.id))
         self.assertEqual(self.migrate(apply=True)[0], 0)
         row, = the_list.records(KEEPER.id)
@@ -3543,7 +3543,7 @@ class AnswerSourceTests(unittest.TestCase):
                 if isinstance(exchange.answer, list_exchange.ExchangeAnswer)}
 
     def test_investigation_stays_visible_until_the_pending_reply_has_a_receipt(self) -> None:
-        with (patch.object(console_text, "require"),
+        with (patch.object(console_text, "require"), patch.object(console_text, "settle", side_effect=settled_as_given),
               patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed."))):
             report = investigation.file(OWNER.id, "Choose a route", "Which route?", waiting_why="Check the route.")
             _ = investigation.answer(OWNER.id, report.id, "Use the north route.")
@@ -3563,7 +3563,7 @@ class AnswerSourceTests(unittest.TestCase):
                 raise OSError("The receipt write failed.")
             write(path, words, new_file_mode=new_file_mode)
 
-        with patch.object(console_text, "require"), patch.object(the_list, "write_text_atomic", fail_receipt):
+        with patch.object(console_text, "require"), patch.object(console_text, "settle", side_effect=settled_as_given), patch.object(the_list, "write_text_atomic", fail_receipt):
             _ = investigation.answer(OWNER.id, report.id, "Ten minutes.")
         row, = the_list.records(KEEPER.id)
         self.assertEqual(self.saved_pairs(row), {"Which route?": "Use the north route.", "How long?": "Ten minutes."})
@@ -3579,7 +3579,7 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertFalse(review_items.read(self.review, members=MEMBERS, show="open"))
 
     def test_suspect_investigation_filing_leaves_the_later_reply_in_review(self) -> None:
-        with (patch.object(console_text, "require"),
+        with (patch.object(console_text, "require"), patch.object(console_text, "settle", side_effect=settled_as_given),
               patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed."))):
             report = investigation.file(OWNER.id, "Choose a route", "Which route?", waiting_why="Check the route.")
             _ = investigation.answer(OWNER.id, report.id, "Use the north route.")

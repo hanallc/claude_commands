@@ -8,6 +8,7 @@ import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from scripts.console_text import check
 from scripts.notify import review
 
 
@@ -16,6 +17,12 @@ real_review_question = review.review_question
 
 def _accept(_key: review.QuestionKey, words: str, *_args: object, **_options: object) -> review.QuestionAccepted:
     return review.QuestionAccepted(words)
+
+
+def settled_as_given(text: str, _kind: str, *, key: review.QuestionKey) -> check.Settled:
+    """Settle the words as given, with no reader call."""
+    del key
+    return check.Settled(text)
 
 
 @contextmanager
