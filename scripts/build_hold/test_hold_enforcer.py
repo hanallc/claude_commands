@@ -24,6 +24,7 @@ from unittest import mock
 
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import build_hold, hold_enforcer, override_guard
+from scripts.build_hold.build_hold_test_support import FUTURE_RELEASE_ETA
 from scripts.build_queue import admission_protocol, admission_service, admission_records
 from scripts.agents import detached_run_record, detached_runs
 from scripts.build_targets import target_config
@@ -302,7 +303,7 @@ class HoldEnforcerTests(unittest.TestCase):
              mock.patch.object(os, "kill") as kill, \
              mock.patch.object(build_hold, "print_hold_audit"), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(build_hold.main(["drain", "--holder", "holder", "--for", "private drain",
-                "--keep", "40", "--release-eta", "23:59", "--zone", "Etc/GMT+12",
+                "--keep", "40", *FUTURE_RELEASE_ETA,
                 "--proc-root", str(self.proc)]), 0)
         stop.assert_not_called()
         kill.assert_not_called()
@@ -364,7 +365,7 @@ class HoldEnforcerTests(unittest.TestCase):
              mock.patch.object(hold_enforcer, "start", side_effect=start_enforcer), \
              mock.patch.object(hold_enforcer, "wait_for_kept_runs", return_value=0), redirect_stdout(io.StringIO()):
             self.assertEqual(build_hold.main(["drain", "--holder", "holder", "--for", "private drain",
-                "--release-eta", "23:59", "--zone", "Etc/GMT+12",
+                *FUTURE_RELEASE_ETA,
                 "--proc-root", str(self.proc)]), 0)
 
     def local_reservation(self, pid: int, run: admission_protocol.RunIdentity | admission_protocol.NoRun, *,
@@ -543,7 +544,7 @@ class HoldEnforcerTests(unittest.TestCase):
         with mock.patch.object(hold_enforcer, "stop_waiting_run", side_effect=stop), \
              mock.patch.object(hold_enforcer, "start") as start, redirect_stdout(io.StringIO()):
             self.assertEqual(build_hold.main(["clear", "--holder", "holder", "--for", "private clear",
-                "--release-eta", "23:59", "--zone", "Etc/GMT+12",
+                *FUTURE_RELEASE_ETA,
                 "--keep", "30", "--proc-root", str(self.proc)]), 0)
         start.assert_called_once_with()
         self.assertCountEqual(signals, [(10, signal.SIGTERM), (20, signal.SIGTERM), (21, signal.SIGTERM)])
@@ -561,7 +562,7 @@ class HoldEnforcerTests(unittest.TestCase):
         with mock.patch.object(hold_enforcer, "start"), \
              mock.patch.object(hold_enforcer, "stop_waiting_run") as stop, redirect_stdout(io.StringIO()):
             self.assertEqual(build_hold.main(["clear", "--holder", "holder", "--for", "private clear",
-                "--release-eta", "23:59", "--zone", "Etc/GMT+12",
+                *FUTURE_RELEASE_ETA,
                 "--keep", "11", "--proc-root", str(self.proc)]), 0)
         stop.assert_not_called()
         decisions = hold_enforcer.decide_builds(self.table(), build_hold.home_holds(self.holders).in_force,
@@ -699,7 +700,7 @@ class HoldEnforcerTests(unittest.TestCase):
              mock.patch.object(hold_enforcer, "start"), \
              mock.patch.object(hold_enforcer, "wait_for_kept_runs", side_effect=wait), redirect_stdout(io.StringIO()):
             self.assertEqual(build_hold.main(["drain", "--holder", "holder", "--for", "private drain",
-                "--release-eta", "23:59", "--zone", "Etc/GMT+12",
+                *FUTURE_RELEASE_ETA,
                 "--keep", "45", "--proc-root", str(self.proc)]), 0)
         clock.assert_called_once_with(time.CLOCK_BOOTTIME)
 
@@ -722,7 +723,7 @@ class HoldEnforcerTests(unittest.TestCase):
              mock.patch.object(hold_enforcer, "start") as start, \
              mock.patch.object(hold_enforcer, "wait_for_kept_runs") as wait, redirect_stdout(io.StringIO()) as output:
             self.assertEqual(build_hold.main(["drain", "--holder", "holder", "--for", "private drain",
-                "--release-eta", "23:59", "--zone", "Etc/GMT+12",
+                *FUTURE_RELEASE_ETA,
                 "--proc-root", str(self.proc)]), 0)
         self.assertFalse((self.holders / member.id).exists())
         self.assertIn("the hold was released", output.getvalue())

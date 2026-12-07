@@ -340,6 +340,22 @@ class ReviewPageTests(unittest.TestCase):
     root: Path = Path()
     status: change_page.DeliveryStatus = change_page.DeliveryStatus(Path())
 
+    def refusal_studio_body(self, snapshot: review_page.ReviewSnapshot, key: str) -> tuple[bytes, str]:
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        studio_item = f'{destination.keeper}/L{destination.number}'
+        body = snapshot.body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=studio_item)
+        return body, page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(
+            destination.keeper, destination.number, only_item=True)
+
+    def refusal_answer(self, snapshot: review_page.ReviewSnapshot, key: str, words: str) -> str:
+        body, _ = self.refusal_studio_body(snapshot, key)
+        self.assertIn(b'value="answer"', body)
+        revision = re.search(rb'name="revision" value="([^"]+)"', body)
+        assert revision is not None
+        return self.body(key, 'answer', words) + '&' + urlencode({'revision': revision[1].decode()})
+
     def file_refusal(self, unit: staff.StaffRow, tool: str = 'refusal') -> update_registration.QuestionRecord:
         draft = update_registration.RefusalQuestion(
             f'{unit.id}/{unit.current_session}/{tool}', 'it cannot move the file', 'mv old new',
@@ -347,13 +363,69 @@ class ReviewPageTests(unittest.TestCase):
             (('Move it', 'The archive gets the file.'), ('Keep it', 'The file stays here.')))
         return update_registration.file_refusal_question(unit, datetime.now(user_zone()), draft)
 
-    def test_refusal_question_keeps_its_native_review_answer(self) -> None:
+    def test_refusal_question_has_one_native_studio_answer(self) -> None:
         question = self.file_refusal(self.fixture.unit)
         key = review_items.question_record_key(question)
         snapshot = review_page.build_snapshot(self.root)
-        self.assertEqual(sum(entry['key'] == key for entry in snapshot.entries), 1)
+        self.assertEqual(sum(entry['key'] == key for entry in snapshot.entries), 0)
         self.assertIsInstance(snapshot.records[key].source, review_items.QuestionSource)
-        self.assertIn('value="answer"', snapshot.linked_card(self.root, key).decode())
+        body, _ = self.refusal_studio_body(snapshot, key)
+        self.assertEqual(body.count(b'value="answer"'), 1)
+
+    def test_unfiled_refusal_stays_a_native_question_in_review(self) -> None:
+        members = staff.snapshot()
+        with patch.object(answer_sources, 'file_saved_question', return_value=None):
+            question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        row, = [row for row in for_you.read(members=members).open_rows if row.key == key]
+        self.assertEqual(row.question_href, '')
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIsInstance(snapshot.records[key].source, review_items.QuestionSource)
+        self.assertEqual(sum(entry['key'] == key for entry in snapshot.entries), 1)
+        self.assertFalse(any('Studio' in notice or question.path.name in notice for notice in snapshot.action_notices))
+
+    def test_refusal_link_waits_for_the_studio_receipt(self) -> None:
+        members = staff.snapshot()
+        question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        item = the_list.load(destination.keeper, f'L{destination.number}')
+        sources: list[Path] = []
+        self.assertTrue(the_list.confirmed_exchanges(key, destination, item.filed_exchanges, sources=sources))
+        receipt, = [path for path in sources if path.suffix == '.saved']
+        receipt.unlink()
+
+        row, = [row for row in for_you.read(members=members).open_rows if row.key == key]
+        self.assertEqual(row.question_href, '')
+
+        update_registration.file_open_refusal_in_studio(question, members)
+        row, = [row for row in for_you.read(members=members).open_rows if row.key == key]
+        body, href = self.refusal_studio_body(review_page.build_snapshot(self.root), key)
+        self.assertEqual(row.question_href, href)
+        self.assertEqual(body.count(b'value="answer"'), 1)
+
+    def test_studio_opens_a_refusal_before_the_snapshot_sees_the_filing(self) -> None:
+        with patch.object(answer_sources, 'file_saved_question'):
+            question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        retained = cache.get()
+        update_registration.file_open_refusal_in_studio(question, staff.snapshot())
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        address = f'{route.destination.keeper}/L{route.destination.number}'
+        self.assertFalse(review_page.studio_question_open(retained.records[key]))
+
+        with self.assertRaises(LookupError):
+            _ = cache.studio_inline_body(retained, key, f'{route.destination.keeper}/L999')
+        body, version = cache.studio_inline_body(retained, key, address)
+
+        self.assertIn(b'value="answer"', body)
+        self.assertEqual(cache.get().version, version)
+        self.assertTrue(review_page.studio_question_at(cache.get().records[key], address))
 
     def test_refusal_question_answer_reaches_a_standalone_unit(self) -> None:
         producer = fixture_member('producer', name='standalone-producer')
@@ -365,9 +437,8 @@ class ReviewPageTests(unittest.TestCase):
             question = self.file_refusal(unit)
         key = review_items.question_record_key(question)
         snapshot = review_page.build_snapshot(self.root)
-        self.assertIn('value="answer"', snapshot.linked_card(self.root, key).decode())
         words = 'Keep both files.'
-        delivery, _ = review_page.submit(self.root, self.card_body(snapshot, key, 'answer', words),
+        delivery, _ = review_page.submit(self.root, self.refusal_answer(snapshot, key, words),
                                          self.status, snapshot=snapshot)
         assert isinstance(delivery, change_page.MessageDelivery)
         self.assertEqual(delivery.recipients, (unit.id,))
@@ -385,8 +456,7 @@ class ReviewPageTests(unittest.TestCase):
         def answer(question: update_registration.QuestionRecord) -> None:
             key = review_items.question_record_key(question)
             snapshot = review_page.build_snapshot(self.root)
-            self.assertIn('value="answer"', snapshot.linked_card(self.root, key).decode())
-            delivery, _ = review_page.submit(self.root, self.card_body(snapshot, key, 'answer', words),
+            delivery, _ = review_page.submit(self.root, self.refusal_answer(snapshot, key, words),
                                              self.status, snapshot=snapshot)
             assert isinstance(delivery, change_page.MessageDelivery)
             self.assertEqual(delivery.recipients, (unit.id,))
@@ -403,17 +473,159 @@ class ReviewPageTests(unittest.TestCase):
             _ = staff.move(unit.id, staff.ReportsTo(runner.id))
         current = staff.snapshot()
         second = self.file_refusal(unit, 'second')
+        second_key = review_items.question_record_key(second)
         self.assertEqual(second.owner, runner.id)
         self.assertNotEqual(second.item.get('review_id'), first.item.get('review_id'))
         self.assertEqual(update_registration.read_question_record(first.path, first.owner), closed)
 
         rows = for_you.read(members=current).open_rows
-        link, = [row.question_href for row in rows if row.question_href]
-        self.assertIn(runner.id, link)
-        self.assertIn(second.path.name, link)
+        refusal, = [row for row in rows if row.question_href]
+        self.assertEqual(refusal.key, f'question/{runner.id}/{second.path.name}')
+        _body, href = self.refusal_studio_body(review_page.build_snapshot(self.root), second_key)
+        self.assertEqual(refusal.question_href, href)
+        second_route = the_list.exchange_reservation(second_key)
+        assert isinstance(second_route, the_list.ExchangeDestination)
+        self.assertNotEqual(second_route, the_list.exchange_reservation(review_items.question_record_key(first)))
         answer(second)
         saved = update_registration.read_question_record(second.path, second.owner)
         self.assertIn('answer: ' + words, [event.words for event in review_events.decode(saved.item.get('review_log', ''))])
+        for question in (first, second):
+            key = review_items.question_record_key(question)
+            exchange, = the_list.exchange_history(key)
+            assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
+            self.assertEqual(exchange.answer.text, words)
+
+    def reopen_legacy_refusal(self, record: update_registration.QuestionRecord) -> update_registration.QuestionRecord:
+        saved = update_registration.read_question_record(record.path, record.owner)
+        first = saved.item.get('permission_refusals', [])
+        identity = f'{self.fixture.unit.id}/{self.fixture.unit.current_session}/second'
+        item = replace(saved, status='open', item={
+            **saved.item, 'permission_refusals': [*first, identity], 'permission_refusals_settled': first,
+            'permission_refusal_reopened_by': identity,
+            'question': saved.item.get('question', '') + '\n\nThe work stopped again.',
+        })
+        update_registration.write_question_record(item)
+        answer_sources.file_saved_question(item, staff.snapshot())
+        return item
+
+    def test_reopen_recovers_a_saved_refusal_answer_after_filing_fails(self) -> None:
+        unit = self.fixture.unit
+        moment = datetime.now(user_zone())
+        first = self.file_refusal(unit, 'first')
+        key = review_items.question_record_key(first)
+        words = 'Keep the draft.'
+        event = update_registration.question_review_event(first.item, moment, 'nate', 'answer: ' + words)
+        answered = replace(first, status='closed', item={**first.item, 'review_log': review_events.encode((event,))})
+        update_registration.write_question_record(answered)
+        self.assertEqual(update_registration.read_question_record(first.path, first.owner).status, 'closed')
+        previous, = the_list.exchange_history(key)
+        self.assertIs(previous.answer, list_exchange.QuestionWithoutAnswer.OPEN)
+
+        _ = self.reopen_legacy_refusal(first)
+        initial, current = the_list.exchange_history(key)
+        assert isinstance(initial.answer, list_exchange.ExchangeAnswer)
+        self.assertEqual(initial.answer.text, words)
+        self.assertEqual(initial.question, previous.question)
+        self.assertIs(current.answer, list_exchange.QuestionWithoutAnswer.OPEN)
+
+    def test_reopen_recovers_the_source_answer_without_a_prior_studio_item(self) -> None:
+        with patch.object(answer_sources, 'file_saved_question', return_value=None):
+            first = self.file_refusal(self.fixture.unit, 'first')
+        key = review_items.question_record_key(first)
+        self.assertEqual(the_list.exchange_history(key), ())
+        words = 'Keep the draft.'
+        event = update_registration.question_review_event(first.item, datetime.now(user_zone()), 'nate',
+                                                          'answer: ' + words)
+        answered = replace(first, status='closed', item={**first.item, 'review_log': review_events.encode((event,))})
+        update_registration.write_question_record(answered)
+
+        _ = self.reopen_legacy_refusal(first)
+
+        initial, current = the_list.exchange_history(key)
+        self.assertEqual(initial.exchange_id, 'initial')
+        self.assertEqual(initial.question, first.item.get('question', ''))
+        self.assertEqual(initial.answer, list_exchange.ExchangeAnswer(words, event.time,
+                                                                      list_exchange.AnswerRead.NOT_TRACKED))
+        self.assertIs(current.answer, list_exchange.QuestionWithoutAnswer.OPEN)
+
+    def test_list_withdrawal_closes_the_reopened_refusal_and_keeps_the_first_answer(self) -> None:
+        unit = self.fixture.unit
+        moment = datetime.now(user_zone())
+        first = self.file_refusal(unit, 'first')
+        key = review_items.question_record_key(first)
+        snapshot = review_page.build_snapshot(self.root)
+        _ = review_page.submit(self.root, self.refusal_answer(snapshot, key, 'Keep the draft.'),
+                               self.status, snapshot=snapshot)
+        reopened = self.reopen_legacy_refusal(first)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        words = 'The unit no longer needs an answer.'
+        with patch.object(the_list, 'now', return_value=moment + timedelta(minutes=1)):
+            closed = the_list.close(destination.keeper, f'L{destination.number}', words, source=unit.name,
+                                    assigned_to=the_list.ListCloseCaller(unit, False))
+            retried = the_list.close(destination.keeper, closed.id, words, source=unit.name,
+                                     assigned_to=the_list.ListCloseCaller(unit, False))
+        source = update_registration.read_question_record(reopened.path, reopened.owner)
+        self.assertEqual(source.status, 'closed')
+        withdrawal = update_registration.list_question_withdrawal(source)
+        assert isinstance(withdrawal, update_registration.ListQuestionWithdrawal)
+        self.assertEqual(withdrawal.words, words)
+        self.assertEqual(closed.state, the_list.ItemState.CLOSED)
+        self.assertEqual(retried, closed)
+        initial, current = the_list.question_item_exchanges(closed)
+        assert isinstance(initial.answer, list_exchange.ExchangeAnswer)
+        self.assertEqual(initial.answer.text, 'Keep the draft.')
+        self.assertIs(current.answer, list_exchange.QuestionWithoutAnswer.CLOSED)
+        self.assertEqual(the_list.confirmed_exchanges(key, destination, (current,)), frozenset({current}))
+
+    def test_refiling_an_open_refusal_keeps_a_working_followup(self) -> None:
+        unit = self.fixture.unit
+        first = self.file_refusal(unit, 'first')
+        key = review_items.question_record_key(first)
+        snapshot = review_page.build_snapshot(self.root)
+        _ = review_page.submit(self.root, self.refusal_answer(snapshot, key, 'Keep the draft.'),
+                               self.status, snapshot=snapshot)
+        reopened = self.reopen_legacy_refusal(first)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        snapshot = review_page.build_snapshot(self.root)
+        body = self.refusal_answer(snapshot, key, 'Which file failed?').replace('outcome=answer', 'outcome=question')
+        _ = review_page.submit(self.root, body, self.status, snapshot=snapshot)
+        pending = update_registration.read_question_record(reopened.path, reopened.owner)
+        self.assertEqual(pending.item.get('followup', {}).get('text'), 'Which file failed?')
+        answer_sources.file_saved_question(pending, staff.snapshot())
+        waiting = the_list.load(destination.keeper, f'L{destination.number}')
+        self.assertIs(waiting.state, the_list.ItemState.WORKING)
+        self.assertTrue(the_list.has_open_followup(waiting))
+        answer_sources.file_saved_question(pending, staff.snapshot())
+        self.assertEqual(the_list.load(destination.keeper, waiting.id), waiting)
+
+    def test_refusal_answers_in_the_question_queue_keep_the_reopening_id(self) -> None:
+        unit = self.fixture.unit
+        words = 'Keep both files.'
+        second_id = f'{unit.id}/{unit.current_session}/second'
+        def answer(record: update_registration.QuestionRecord) -> change_browser.WaitingQuestion:
+            row = staff.snapshot().by_id(record.owner)
+            assert row is not None
+            question = change_browser.WaitingQuestion(change_browser.question_key(record), row.name, record, row,
+                                                      record.owner, unit.id)
+            delivery, _ = change_browser.submit_question(question, 'answer', words, self.status)
+            self.assertEqual(delivery.recipients, (unit.id,))
+            with patch.object(change_page, 'send_to_staff'):
+                change_page.deliver(delivery, self.status)
+            return question
+
+        first = self.file_refusal(unit, 'first')
+        _ = answer(first)
+        question = answer(self.reopen_legacy_refusal(first))
+        with self.assertRaises(change_page.QuestionAnswerRefused):
+            _ = change_browser.submit_question(question, 'answer', words, self.status)
+        saved = update_registration.read_question_record(question.record.path, question.owner)
+        events = review_events.decode(saved.item.get('review_log', ''))
+        answers = [event for event in events if event.words == 'answer: ' + words]
+        self.assertEqual([event.feedback_request_id for event in answers], ['', second_id])
 
     def test_staff_owners_sources_and_log_names_have_role_colors(self) -> None:
         _ = self.question()

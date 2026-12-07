@@ -871,8 +871,9 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
                 if len(sources.notices) == notices_before_handoffs and len(keys.reports) == len(items)
                 else NoSnapshotListHandoffs.UNAVAILABLE)
     action_folder = ActionStore().folder
+    native_keys = {item.key for item in items}
     for row in actions.rows:
-        if not row.question_href and row.status not in ('done', 'withdrawn'):
+        if not row.is_question_card and row.key not in native_keys and row.status not in ('done', 'withdrawn'):
             with guard_source(action_folder, sources, entry=row.key):
                 items.append(review_items.for_you_item(row, members, zone=zone))
     for item in items:
@@ -1137,6 +1138,30 @@ class ReviewSnapshotCache:
             self._initialization_requested = True
             self._generation += 1
             self._wake.set()
+
+    def studio_inline_body(self, snapshot: ReviewSnapshot, key: str, studio_item: str) -> tuple[bytes, str]:
+        """Read a filed refusal if the background snapshot still shows it as unfiled."""
+        try:
+            return snapshot.body(key, view=ReviewBodyView.STUDIO_INLINE, studio_item=studio_item), snapshot.version
+        except LookupError as unavailable:
+            if re.fullmatch(r'question/[^/]+/question-[^/]+-refusal-(?:[a-f0-9]{32}|[a-f0-9]{64})\.md', key) is None:
+                raise
+            with self._save_lock, self.staff_scope():
+                current = self.get()
+                members = staff.snapshot()
+                sources = ReviewSourceStamps(review_save_bug.file_source_failure)
+                try:
+                    retained = current.records.get(key) or review_items.read_reply_target(self.root, key, members)
+                    source = retained.source
+                    if not isinstance(source, review_items.QuestionSource) or 'permission_refusals' not in source.record.item:
+                        raise unavailable
+                    item = review_items.read_current(self.root, retained, members, sources=sources)
+                except review_items.ReviewRecordMissing as error:
+                    raise unavailable from error
+                if not studio_question_at(item, studio_item):
+                    raise unavailable
+                fresh = self.publish_item(current, key, item, members, stamps=sources.before_read)
+                return fresh.body(key, view=ReviewBodyView.STUDIO_INLINE, studio_item=studio_item), fresh.version
 
     def failure_card_label(self, key: str) -> str:
         """Use the card title when Review still has it."""

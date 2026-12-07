@@ -1501,7 +1501,7 @@ class StandingTests(unittest.TestCase):
         published: list[Path] = []
 
         def check_maker(path: Path, **options: object) -> AbstractContextManager[tuple[int, ...]]:
-            if path.parent == snapshot_root or path.parent == self.gates:
+            if path.parent in (snapshot_root, self.gates, build_folders.build_root()):
                 require_prefix_before_legacy(path)
                 held[path] = build_folders.held_publication_descriptors()
             return maker(path, publish_lease=options.get("publish_lease", False) is True)
@@ -1544,6 +1544,11 @@ class StandingTests(unittest.TestCase):
             self.assertEqual(copies.run_copy(args, ("bash", "verify.sh", "check"), policy, copies.NO_MERGE), 0)
         self.assertEqual(len(launched), 2)
         self.assertEqual(published, [launched[0], launched[1] / "source"])
+
+    def test_requested_source_puts_the_snapshot_in_the_build_root(self) -> None:
+        with copies.requested_source(self.source, copies.CommittedSource(self.head), copies.NO_MERGE) as snapshot:
+            self.assertEqual(snapshot.parent.parent, build_folders.build_root())
+            self.assertFalse(snapshot.is_relative_to(build_folders.inherited_temporary_parent()))
 
     def test_scratch_recorder_clones_a_snapshot_with_an_inherited_hold(self) -> None:
         scratch_root = self.base / "scratch"
