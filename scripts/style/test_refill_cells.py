@@ -80,21 +80,63 @@ class JudgmentCellsTests(LedgerTestCase):
         self.set_tip(self.initial_tip)
         self.record(read, self.sources[0], self.initial_tip)
         self.assert_full_recomputation()
-        # A replaced row gets a new rowid; an updated or untouched row keeps it (List 203).
         rows = ("SELECT rowid FROM refill_cells UNION ALL SELECT -1 UNION ALL "
                 + "SELECT rowid FROM refill_dependencies WHERE consumer_table='refill_cells' ORDER BY 1")
         with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection:
             before = cast(list[tuple[int]], connection.execute(rows).fetchall())
-            identities = cast(list[tuple[str]], connection.execute("SELECT input_identity FROM refill_cells").fetchall())
-        self.assertTrue(before)
+            identities = self.stored_cells(connection)
+        self.assertTrue(identities)
         self.write("crates/alpha/src/unrelated.rs", "pub fn unrelated() {}\n")
         self.set_tip(self.commit("An unrelated file"))
         self.assert_full_recomputation()
         with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection:
             after = cast(list[tuple[int]], connection.execute(rows).fetchall())
-            changed = cast(list[tuple[str]], connection.execute("SELECT input_identity FROM refill_cells").fetchall())
-        self.assertNotEqual(set(changed) & set(identities), set(changed))
+            changed = self.stored_cells(connection)
+        self.assertEqual({key: changed[key] for key in identities}, identities)
+        self.assertEqual(len(changed), len(identities) + 1)
         self.assertLessEqual(set(before), set(after))
+
+    def stored_cells(self, connection: sqlite3.Connection) -> dict[str, tuple[int, str]]:
+        rows = cast(list[tuple[str, int, str]], connection.execute(
+            "SELECT consumer_key,rowid,input_identity FROM refill_cells").fetchall())
+        return {key: (rowid, identity) for key, rowid, identity in rows}
+
+    def test_an_unrelated_commit_writes_no_cell_rows(self) -> None:
+        rule = self.rule("modules", "tier: C\nfamily: modules\ninput_scope: crate\n")
+        lint = self.rule("lint", "tier: A\nmechanism: clippy\n")
+        self.write("notes.txt", "Before\n")
+        base = self.commit("Add notes")
+        self.set_tip(base)
+        self.record(rule, self.sources[0], base)
+        self.assert_full_recomputation()
+        with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection, connection:
+            before = self.stored_cells(connection)
+            _ = connection.execute("CREATE TABLE cell_writes (operation TEXT)")
+            for operation in ("INSERT", "UPDATE", "DELETE"):
+                _ = connection.execute(f"CREATE TRIGGER log_cell_{operation} AFTER {operation} ON refill_cells "
+                                       + f"BEGIN INSERT INTO cell_writes VALUES ('{operation}'); END")
+        self.assertTrue(before)
+        self.write("notes.txt", "After\n")
+        tip = self.commit("Edit notes")
+        self.set_tip(tip)
+        self.assert_full_recomputation()
+        with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection:
+            self.assertEqual(self.stored_cells(connection), before)
+            self.assertEqual(connection.execute("SELECT operation FROM cell_writes").fetchall(), [])
+        self.assertEqual(self.states(rule)[self.sources[0]], "current")
+        self.assertEqual(self.states(lint)[self.sources[0]], "open")
+
+    def test_cell_ancestry_changes_when_the_synced_tip_moves_back(self) -> None:
+        rule = self.rule("read")
+        _ = self.git("commit", "--allow-empty", "-m", "Record the judgment after the base")
+        judged = self.git("rev-parse", "HEAD")
+        self.set_tip(judged)
+        self.record(rule, self.sources[0], judged)
+        for tip, state in ((judged, "current"), (self.initial_tip, "stale"), (judged, "current")):
+            with self.subTest(tip=tip, state=state):
+                self.set_tip(tip)
+                self.assert_full_recomputation()
+                self.assertEqual(self.states(rule)[self.sources[0]], state)
 
     def test_unchanged_reopen_reads_no_historical_judgment_source(self) -> None:
         rule = self.rule("modules", "tier: C\nfamily: modules\ninput_scope: crate\n")
