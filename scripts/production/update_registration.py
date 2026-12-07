@@ -1558,7 +1558,7 @@ def file_refusal_question(asker: staff.StaffRow, now: datetime, draft: RefusalQu
             raise ValueError(f"The staff row for {asker.name} is unavailable.")
         record, filename = _saved_refusal_question(current.id, draft.identity)
         if record is not None:
-            if refuse_open:
+            if refuse_open and not record.item.get("studio_filing_error"):
                 identity = _numbered_question_id(record) or record.path.stem
                 raise RefusalQuestionAlreadyFiled(
                     f"Question {identity} is open for this refusal. Withdraw it, then file again.")
@@ -1672,28 +1672,37 @@ def _closed_refusal_filing_error(record: QuestionRecord, identity: str) -> str:
     return f"Question {number} for this refusal is closed. Run resumed {identity}."
 
 
-def refusal_studio_item(record: QuestionRecord, *, sources: list[Path] | None = None, require_receipt: bool = True
-                       ) -> tuple[investigation.ListDestination, the_list.ListItem] | None:
-    """Find the Studio item and check its filing receipt."""
-    from scripts.production import the_list
+def staff_question_exchange_id(item: OutstandingItem) -> str:
+    """Identify the current opening of the source question."""
+    return staff_question_episode_id(item.get("permission_refusal_reopened_by", ""))
 
-    key = staff_question_source_key(record)
-    route = the_list.exchange_reservation(key)
-    if not isinstance(route, the_list.ExchangeDestination):
-        return None
-    destination = route.destination
-    identity = f"L{destination.number}"
-    path = the_list.folder(destination.keeper) / f"{identity}.md"
-    if sources is not None:
-        sources.append(path)
-    if not record_store.saved_path_exists(path):
-        return None
-    item = the_list.load(destination.keeper, identity, sources=sources)
-    exchanges = frozenset(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
-    if not exchanges or (require_receipt and
-                         the_list.confirmed_exchanges(key, destination, exchanges, sources=sources) != exchanges):
-        return None
-    return destination, item
+
+def staff_question_episode_id(identity: str) -> str:
+    """Identify the opening for a saved refusal ID."""
+    return "refusal:" + hashlib.sha256(identity.encode()).hexdigest() if identity else "initial"
+
+
+@contextmanager
+def save_studio_refusal_end(record: QuestionRecord, moment: datetime, source: str) -> Generator[None]:
+    """Save the exact source close with its Studio edit under the owner's lock."""
+    current = current_open_question(record, "withdraw")
+    if ("permission_refusals" not in current.item
+            or staff_question_exchange_id(current.item) != staff_question_exchange_id(record.item)):
+        raise RegistrationFailure("withdraw", "The refusal question changed. Open the item again.")
+    item = current.item.copy()
+    events = review_events.decode(item.get("review_log", ""))
+    event = review_events.ReviewLog(moment, "nate", "Closed in Studio.")
+    item["review_log"] = review_events.encode(review_events.append(events, event))
+    item["closed_by"] = source
+    closed = replace(current, item=item, status="closed")
+    with _committed_question_writes() as commits, record_store.keep_file_on_error(current.path):
+        _write_question_text(closed, _question_text(closed), closed=commits)
+        yield
+
+
+def file_studio_refusal_end(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
+    """File the saved close after the Studio edit releases the List lock."""
+    _file_list_exchange(record, members)
 
 
 class StudioFilingReason(StrEnum):
@@ -1715,16 +1724,30 @@ def studio_filing_reason(error: Exception, *, reading: bool = False) -> StudioFi
     return StudioFilingReason.READ_LIST if reading else StudioFilingReason.SAVE_ITEM
 
 
-def file_open_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
-    """Finish filing an open refusal in Studio."""
+def refusal_studio_item(record: QuestionRecord, *, sources: list[Path] | None = None, require_receipt: bool = True
+                       ) -> tuple[investigation.ListDestination, the_list.ListItem] | None:
+    """Find the Studio item for a saved refusal."""
     from scripts.production import the_list
 
-    if record.status != "open" or "permission_refusals" not in record.item:
+    return the_list.refusal_studio_item(record, sources=sources, require_receipt=require_receipt)
+
+
+def file_open_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
+    """File an open refusal or finish a saved close in Studio."""
+    from scripts.production import the_list
+
+    if "permission_refusals" not in record.item:
+        return
+    if record.status == "closed":
+        if record.item.get("closed_by") in (the_list.PAGE_SOURCE, "nate"):
+            if the_list.refusal_needs_filing(record):
+                _file_list_exchange(record, members, required=True)
+        else:
+            _finish_refusal_studio_close(record, required=False, members=members)
         return
     reading = True
     try:
-        saved = refusal_studio_item(record)
-        if saved is None:
+        if the_list.refusal_needs_filing(record):
             # Check the pending exchange before filing can change the List.
             _ = the_list.pending_exchanges(staff_question_source_key(record))
             reading = False
@@ -1757,16 +1780,6 @@ def _save_refusal_studio_error(record: QuestionRecord, reason: str) -> None:
                 _ = record.item.pop("studio_filing_error", None)
     except (OSError, ValueError, RegistrationFailure) as error:
         print(f"refused-actions: cannot save the Studio filing error for {record.path}: {error}", file=sys.stderr)
-
-
-def repair_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
-    """File the open question or close a stale question in Studio."""
-    if "permission_refusals" not in record.item:
-        return
-    if record.status == "closed":
-        _finish_refusal_studio_close(record, required=False)
-    else:
-        file_open_refusal_in_studio(record, members)
 
 
 def refusal_command_cut_note(omitted: int) -> str:
@@ -1845,14 +1858,14 @@ def close_refusal_questions(asker: staff.StaffRow, now: datetime,
     return outcome
 
 
-def _finish_refusal_studio_close(record: QuestionRecord, *, required: bool) -> None:
-    """Update a Studio item that still shows a closed refusal as open."""
-    from scripts.production import the_list
-
+def _finish_refusal_studio_close(record: QuestionRecord, *, required: bool,
+                                members: staff.StaffSnapshot | None = None) -> None:
+    """Update a Studio item that still shows the resumed refusal as open."""
+    has_open_prompt = cast(Callable[[QuestionRecord], bool],
+                           import_module("scripts.production.the_list").refusal_still_open_in_studio)
     try:
-        saved = refusal_studio_item(record, require_receipt=False)
-        if saved is not None and the_list.has_open_question_to_nate(saved[1]):
-            _file_list_exchange(record, staff.snapshot(), required=True)
+        if has_open_prompt(record):
+            _file_list_exchange(record, members if members is not None else staff.snapshot(), required=True)
     except (OSError, ValueError, RegistrationFailure) as error:
         if required:
             raise

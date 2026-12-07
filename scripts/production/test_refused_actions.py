@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
@@ -628,6 +628,46 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertNotIn("studio_filing_error", repaired.item)
         self.assertIsNotNone(update_registration.refusal_studio_item(repaired))
 
+    def test_file_and_scan_repair_a_missing_receipt_on_the_same_studio_item(self) -> None:
+        def refuse_receipt(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+            if path.suffix == ".saved":
+                raise OSError("Cannot save the exchange receipt.")
+            write_text_atomic(path, text, new_file_mode=new_file_mode)
+
+        for repair in ("file", "scan"):
+            with self.subTest(repair=repair):
+                self.call(repair, "mv draft archive", NOW - 30)
+                with (patch.object(the_list, "write_text_atomic", side_effect=refuse_receipt),
+                      staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+                      redirect_stderr(io.StringIO()) as errors):
+                    self.assertEqual(refused_actions.main(self.file_words(repair)), 1)
+                self.assertIn("Cannot save the exchange receipt.", errors.getvalue())
+                questions = self.questions()
+                saved, = [record for record in questions
+                          if record.item.get("permission_refusals") == [self.identity(repair)]]
+                key = review_items.question_record_key(saved)
+                route = the_list.exchange_reservation(key)
+                assert isinstance(route, the_list.ExchangeDestination)
+                destination = route.destination
+                item = the_list.load(destination.keeper, f"L{destination.number}")
+                self.assertTrue(the_list.has_open_question_to_nate(item))
+                self.assertEqual(the_list.confirmed_exchanges(key, destination, item.filed_exchanges), frozenset())
+                rows = the_list.records(destination.keeper, include_closed=True)
+
+                if repair == "file":
+                    self.file(repair)
+                else:
+                    self.scan()
+
+                self.assertEqual(the_list.confirmed_exchanges(key, destination, item.filed_exchanges),
+                                 frozenset(item.filed_exchanges))
+                expected = saved.item.copy()
+                self.assertEqual(expected.pop("studio_filing_error"), "The List item could not be saved.")
+                self.assertEqual(self.questions(),
+                                 [replace(record, item=expected) if record.path == saved.path else record
+                                  for record in questions])
+                self.assertEqual(the_list.records(destination.keeper, include_closed=True), rows)
+
     def test_scan_repairs_a_missing_receipt_on_the_same_studio_item(self) -> None:
         def refuse_receipt(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
             if path.suffix == ".saved":
@@ -779,6 +819,54 @@ class RefusedActionTests(RefusedActionFixture):
         filed, = the_list.records(route.destination.keeper, include_closed=True)
         self.assertEqual(filed.number, route.destination.number)
         self.assertTrue(the_list.has_open_question_to_nate(filed))
+
+    def test_scan_files_open_refusals_before_rotating_through_a_bounded_closed_batch(self) -> None:
+        with patch.object(answer_sources, "file_saved_question"):
+            for tool in ("open", *(f"closed-{index}" for index in range(6))):
+                self.call(tool, "mv old new", NOW - MINUTE)
+                self.file(tool)
+        records = self.questions()
+        opened, = (record for record in records if record.item.get("permission_refusals") == [self.identity("open")])
+        closed = [record for record in records if record.path != opened.path]
+        for record in closed:
+            with (update_registration.wrap_question_locks(record.owner),
+                  update_registration.save_studio_refusal_end(record, the_list.now(), the_list.PAGE_SOURCE)):
+                pass
+
+        paths = sorted(record.path for record in closed)
+        visited: list[Path] = []
+        glob = Path.glob
+        file = update_registration.file_open_refusal_in_studio
+        clock = 0.0
+        slow_closed = True
+
+        def closed_paths_first(folder: Path, pattern: str) -> Iterator[Path]:
+            if folder == opened.path.parent and pattern == "question-*-refusal-*.md":
+                yield from (*paths, opened.path)
+            else:
+                yield from glob(folder, pattern)
+
+        def monotonic() -> float:
+            return clock
+
+        def record_filing(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
+            nonlocal clock
+            visited.append(record.path)
+            if record.status == "closed" and slow_closed:
+                clock += 11
+            file(record, members)
+
+        with (patch.object(Path, "glob", closed_paths_first), patch.object(time, "monotonic", monotonic),
+              patch.object(update_registration, "file_open_refusal_in_studio", record_filing)):
+            self.scan()
+            self.assertEqual(visited, [opened.path, paths[0]])
+            self.assertIsInstance(the_list.exchange_reservation(review_items.question_record_key(opened)),
+                                  the_list.ExchangeDestination)
+            slow_closed = False
+            for expected in (paths[1:5], [paths[5], *paths[:3]]):
+                visited.clear()
+                self.scan()
+                self.assertEqual(visited, [opened.path, *expected])
 
     def test_scan_closes_a_stale_studio_question_after_the_source_closes(self) -> None:
         self.call("move", "mv old archive", NOW - MINUTE)

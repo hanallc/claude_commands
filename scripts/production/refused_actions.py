@@ -29,6 +29,8 @@ _RECORD_MARKERS = (b'"tool_use"', b'"tool_result"')
 _MISSING_TRANSCRIPT_GRACE = 86400
 _COMMAND = "~/.claude/scripts/lib/py -m scripts.production.refused_actions"
 _DECODE_STALL_SECONDS = 120
+_CLOSED_REPAIRS_PER_SCAN = 4
+_CLOSED_REPAIR_SECONDS = 1.0
 _LABEL_FIELDS = ("command", "code", "file_path", "notebook_path", "url", "pattern", "query", "prompt")
 _RUN_WORD = re.compile(r"\b(?:runs?|rerun)\b", re.IGNORECASE)
 _ANSWER_CODE = re.compile(r"(?<![\\`])`([^`\n]+)`(?!`)")
@@ -500,20 +502,57 @@ def scan(job: RefusalScan, members: staff.StaffSnapshot) -> None:
             return
         _scan_members(job, members, notices)
     _send_notices(job, notices)
-    _repair_studio_questions(members, time.monotonic() + job.repair_seconds)
+    with file_lock.exclusive(job.folder / ".repair.lock", wait=False) as lock:
+        if lock is file_lock.LockResult.ACQUIRED:
+            _repair_questions(job, members)
 
 
-def _repair_studio_questions(members: staff.StaffSnapshot, deadline: float) -> None:
-    """Repair Studio filing for saved refusal records."""
+def _file_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
+    try:
+        update_registration.file_open_refusal_in_studio(record, members)
+    except (OSError, ValueError, update_registration.RegistrationFailure) as error:
+        print(f"refused-actions: cannot file a refusal in Studio: {error}", file=sys.stderr)
+
+
+def _repair_questions(job: RefusalScan, members: staff.StaffSnapshot) -> None:
+    """File open refusals before checking a batch of closed refusals."""
+    deadline = time.monotonic() + job.repair_seconds
+    closed: list[update_registration.QuestionRecord] = []
     for folder in record_store.owner_state_paths(record_store.state_root(), "questions"):
         for path in folder.glob("question-*-refusal-*.md"):
             if time.monotonic() >= deadline:
                 return
             try:
                 record = update_registration.read_question_record(path, folder.parent.name)
-                update_registration.repair_refusal_in_studio(record, members)
             except (OSError, ValueError, update_registration.RegistrationFailure) as error:
-                print(f"refused-actions: cannot file an open refusal in Studio: {error}", file=sys.stderr)
+                print(f"refused-actions: cannot read a refusal question at {path}: {error}", file=sys.stderr)
+                continue
+            if record.status == "open":
+                _file_question(record, members)
+            else:
+                closed.append(record)
+    closed_deadline = min(deadline, time.monotonic() + _CLOSED_REPAIR_SECONDS)
+    if closed and time.monotonic() < closed_deadline:
+        _repair_closed_questions(closed, members, job.folder / ".last-closed-refusal", closed_deadline)
+
+
+def _repair_closed_questions(records: list[update_registration.QuestionRecord], members: staff.StaffSnapshot,
+                             cursor: Path, deadline: float) -> None:
+    try:
+        last = Path(cursor.read_text(encoding="utf-8").rstrip("\n"))
+    except FileNotFoundError:
+        last = Path()
+    records.sort(key=lambda record: record.path)
+    start = next((index for index, record in enumerate(records) if record.path > last), 0)
+    latest = None
+    for offset in range(min(len(records), _CLOSED_REPAIRS_PER_SCAN)):
+        if time.monotonic() >= deadline:
+            break
+        record = records[(start + offset) % len(records)]
+        _file_question(record, members)
+        latest = record.path
+    if latest is not None:
+        write_text_atomic(cursor, f"{latest}\n")
 
 
 def _scan_members(job: RefusalScan, members: staff.StaffSnapshot, notices: list[RefusalNotice]) -> None:

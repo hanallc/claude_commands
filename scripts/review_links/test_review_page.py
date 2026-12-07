@@ -48,7 +48,7 @@ from scripts.nightly_review import candidates
 from scripts.production.production_doc import read_production
 from scripts.production.issues import Issue
 from scripts.production import issues as issue_store
-from scripts.production import list_exchange
+from scripts.production import list_exchange, refused_actions
 from scripts.production.staff_test_support import fixture_member
 from scripts.production import change_review, change_routing, footer_counts, investigation, investigation_items, next_item, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_page
@@ -365,9 +365,10 @@ class ReviewPageTests(unittest.TestCase):
         assert revision is not None
         return self.body(key, 'answer', words) + '&' + urlencode({'revision': revision[1].decode()})
 
-    def file_refusal(self, unit: staff.StaffRow, tool: str = 'refusal') -> update_registration.QuestionRecord:
+    def file_refusal(self, unit: staff.StaffRow, tool: str = 'refusal', *,
+                     command: str = 'mv old new') -> update_registration.QuestionRecord:
         draft = update_registration.RefusalQuestion(
-            f'{unit.id}/{unit.current_session}/{tool}', 'it cannot move the file', 'mv old new',
+            f'{unit.id}/{unit.current_session}/{tool}', 'it cannot move the file', command,
             'The permission check refused the command.', 'The archive needs the file.',
             (('Move it', 'The archive gets the file.'), ('Keep it', 'The file stays here.')))
         return update_registration.file_refusal_question(unit, datetime.now(user_zone()), draft)
@@ -380,6 +381,254 @@ class ReviewPageTests(unittest.TestCase):
         self.assertIsInstance(snapshot.records[key].source, review_items.QuestionSource)
         body, _ = self.refusal_studio_body(snapshot, key)
         self.assertEqual(body.count(b'value="answer"'), 1)
+
+    def test_refusal_command_with_a_question_mark_keeps_one_copy_block(self) -> None:
+        command = "cat 'example?.md'\n# ```"
+        for form in ('indented', 'fenced'):
+            with self.subTest(form=form):
+                with patch.object(update_registration, 'file_open_refusal_in_studio'):
+                    question = self.file_refusal(self.fixture.unit, form, command=command)
+                text = question.item.get('question', '')
+                saved_command = f'\n````\n{command}\n````\n'
+                self.assertIn(saved_command, text)
+                indent = '\n'.join('    ' + line for line in command.splitlines())
+                text = text.replace(saved_command, f'\n{indent}\n', 1)
+                self.assertIn(indent, text)
+                if form == 'fenced':
+                    text = text.replace(indent, f'````sh\n{command}\n````', 1)
+                question.item['question'] = text
+                update_registration.write_question_record(question)
+                update_registration.file_open_refusal_in_studio(question, staff.snapshot())
+                key = review_items.question_record_key(question)
+                snapshot = review_page.build_snapshot(self.root)
+                studio_body, _ = self.refusal_studio_body(snapshot, key)
+                row, = (row for row in for_you.read().open_rows if row.key == key)
+                with patch.object(for_you, 'read_for_console',
+                                  return_value=for_you.ForYouSnapshot((row,), (), members=snapshot.members)):
+                    for_you_body = for_you_page.render()
+
+                for page, body in (('Review', snapshot.body(key)), ('Studio', studio_body), ('For you', for_you_body)):
+                    with self.subTest(page=page):
+                        self.assertIn(page_frame.copy_code_block(command).encode(), body)
+                        self.assertEqual(body.count(b'<button type="button" data-copy-code'), 1)
+                        self.assertIn(b'The archive needs the file.', body)
+
+    def test_filed_question_uses_its_actual_studio_keeper_in_the_dialog(self) -> None:
+        question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        snapshot = review_page.build_snapshot(self.root)
+        href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(destination.keeper, destination.number)
+        self.assertIn(f'data-review-item-link="" aria-haspopup="dialog" href="{href}"'.encode(), snapshot.body(key))
+
+    def test_refusal_text_opens_the_referenced_item_in_the_shared_dialog(self) -> None:
+        keeper = fixture_member('producer', name='morty').id
+        target = the_list.add(keeper, 'Verify the result', owner=self.fixture.unit.id,
+                              source='test', changes={}, number=2461)
+        unit = self.fixture.unit
+        draft = update_registration.RefusalQuestion(
+            f'{unit.id}/{unit.current_session}/verify', 'verify the result', 'verify',
+            'The permission check refused the command.', 'The evidence is on #2461.',
+            (('Allow', 'Verify the result.'), ('Skip', 'Keep the current result.')))
+        question = update_registration.file_refusal_question(unit, the_list.now(), draft)
+        key = review_items.question_record_key(question)
+        snapshot = review_page.build_snapshot(self.root)
+        row, = (row for row in for_you.read().open_rows if row.key == key)
+        with patch.object(for_you, 'read_for_console',
+                          return_value=for_you.ForYouSnapshot((row,), (), members=snapshot.members)):
+            for_you_body = for_you_page.render()
+        href = html.escape(page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(keeper, target.number, only_item=True))
+        anchor = (f'<a class="list-number-reference" data-review-item-link="" aria-haspopup="dialog" href="{href}"'
+                  ' title="Verify the result">#2461</a>').encode()
+        for body in (snapshot.body(key), snapshot.body(key, view=review_page.ReviewBodyView.CARD), for_you_body):
+            self.assertIn(anchor, body)
+
+    def test_for_you_hides_a_closed_studio_refusal_with_an_open_source(self) -> None:
+        question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        path = the_list.folder(destination.keeper) / f'L{destination.number}.md'
+        content = path.read_text()
+        self.assertIn('state: "New"', content)
+        _ = path.write_text(content.replace('state: "New"', 'state: "Closed"', 1)
+                            .replace('closed: ""', f'closed: "{the_list.now().isoformat()}"', 1)
+                            .replace('closing_words: ""', 'closing_words: "Closed in Studio."', 1)
+                            .replace('closed_by: ""', f'closed_by: "{the_list.PAGE_SOURCE}"', 1))
+        self.assertIs(the_list.load(destination.keeper, f'L{destination.number}').state, the_list.ItemState.CLOSED)
+
+        self.assertEqual(update_registration.read_question_record(question.path, question.owner).status, 'open')
+        self.assertFalse(any(row.key == key for row in for_you.read().open_rows))
+        href = html.escape(page_frame.STUDIO_PAGE_PATH
+                           + page_frame.list_item_fragment(destination.keeper, destination.number) + '&reveal=1')
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIn(f'data-review-item-link="" aria-haspopup="dialog" href="{href}"'.encode(), snapshot.body(key))
+
+    def test_studio_actions_keep_or_close_the_native_refusal(self) -> None:
+        source = the_list.PAGE_SOURCE
+        now = the_list.now()
+        until = now + timedelta(days=1)
+        for action in ('Answer', 'Close', 'Mark read', 'Turn into', 'Later'):
+            with self.subTest(action=action):
+                question = self.file_refusal(self.fixture.unit, action.lower().replace(' ', '-'))
+                key = review_items.question_record_key(question)
+                route = the_list.exchange_reservation(key)
+                assert isinstance(route, the_list.ExchangeDestination)
+                keeper, identity = route.destination.keeper, f'L{route.destination.number}'
+                self.assertTrue(any(row.key == key for row in for_you.read().open_rows))
+
+                if action == 'Answer':
+                    snapshot = review_page.build_snapshot(self.root)
+                    _ = review_page.submit(self.root, self.refusal_answer(snapshot, key, 'Keep the draft.'),
+                                           self.status, snapshot=snapshot)
+                elif action == 'Close':
+                    notice = the_list.PageItemNotice('close-refusal', 'Studio: nate closed the item.', 'remove', '')
+                    _ = the_list.close(keeper, identity, 'Closed in Studio.', source=source, notice=notice)
+                elif action == 'Mark read':
+                    _ = the_list.mark_read_edit(keeper, identity, source=source,
+                        update=the_list.ReadCurrentUpdate.CURRENT, page_request=the_list.NoPageRequest.ABSENT,
+                        prepare_reply_read=lambda _: the_list.PreparedReplyRead(now, True, False, lambda: None))
+                elif action == 'Turn into':
+                    _ = the_list.make_work_item(keeper, identity, the_list.WorkItemKind.BUG, source=source)
+                else:
+                    _ = the_list.park(keeper, identity, until, source=source)
+
+                saved = update_registration.read_question_record(question.path, question.owner)
+                stays_open = action in ('Mark read', 'Later')
+                self.assertEqual(saved.status, 'open' if stays_open else 'closed')
+                self.assertEqual(any(row.key == key for row in for_you.read().open_rows), action == 'Mark read')
+                item = the_list.load(keeper, identity)
+                self.assertEqual(the_list.has_open_question_to_nate(item), stays_open)
+                if action == 'Close':
+                    self.assertIs(item.state, the_list.ItemState.CLOSED)
+                elif action == 'Later':
+                    self.assertEqual(item.parked_until, until)
+                elif action == 'Turn into':
+                    self.assertIs(the_list.item_type(item), the_list.ItemType.BUG)
+
+    def test_studio_converts_a_refusal_with_a_missing_source_and_closes_its_prompt(self) -> None:
+        question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        keeper, identity = route.destination.keeper, f'L{route.destination.number}'
+        before = the_list.load(keeper, identity)
+        prompt, = before.filed_exchanges
+        self.assertTrue(the_list.has_open_question_to_nate(before))
+        question.path.unlink()
+
+        _ = the_list.make_work_item(keeper, identity, the_list.WorkItemKind.BUG, source=the_list.PAGE_SOURCE)
+
+        item = the_list.load(keeper, identity)
+        self.assertIs(item.state, the_list.ItemState.WORKING)
+        self.assertIs(the_list.item_type(item), the_list.ItemType.BUG)
+        self.assertFalse(the_list.has_open_question_to_nate(item))
+        self.assertEqual(item.filed_exchanges, (replace(prompt, answer=list_exchange.QuestionWithoutAnswer.CLOSED),))
+        self.assertFalse(question.path.exists())
+
+    def test_studio_refusal_stays_open_when_later_does_not_save(self) -> None:
+        question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        keeper, identity = route.destination.keeper, f'L{route.destination.number}'
+        before = the_list.load(keeper, identity)
+        with (patch('scripts.production.the_list._save', side_effect=OSError('Cannot save Later.')),
+              self.assertRaisesRegex(OSError, 'Cannot save Later')):
+            _ = the_list.park(keeper, identity, the_list.now() + timedelta(days=1), source=the_list.PAGE_SOURCE)
+        self.assertEqual(the_list.load(keeper, identity), before)
+        self.assertEqual(update_registration.read_question_record(question.path, question.owner), question)
+        self.assertTrue(any(row.key == key for row in for_you.read().open_rows))
+
+    def test_studio_can_close_a_refusal_after_later_expires(self) -> None:
+        question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        keeper, identity = route.destination.keeper, f'L{route.destination.number}'
+        until = the_list.now() + timedelta(days=1)
+        _ = the_list.park(keeper, identity, until, source=the_list.PAGE_SOURCE)
+        self.assertFalse(any(row.key == key for row in for_you.read().open_rows))
+        with patch.object(the_list, 'now', return_value=until):
+            self.assertTrue(any(row.key == key for row in for_you.read().open_rows))
+            notice = the_list.PageItemNotice('close-refusal', 'Studio: nate closed the item.', 'remove', '')
+            _ = the_list.close(keeper, identity, 'Closed in Studio.', source=the_list.PAGE_SOURCE, notice=notice)
+            self.assertFalse(any(row.key == key for row in for_you.read().open_rows))
+        self.assertEqual(update_registration.read_question_record(question.path, question.owner).status, 'closed')
+        self.assertIs(the_list.load(keeper, identity).state, the_list.ItemState.CLOSED)
+
+    def test_refusal_scan_files_a_saved_studio_close_after_filing_fails(self) -> None:
+        question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        identity = f'L{destination.number}'
+        until = the_list.now() + timedelta(days=1)
+        _ = the_list.park(destination.keeper, identity, until, source=the_list.PAGE_SOURCE)
+        errors = io.StringIO()
+        with (patch('scripts.production.the_list._save_linked_exchanges', side_effect=OSError('Cannot file close.')),
+              redirect_stderr(errors)):
+            _ = the_list.make_work_item(destination.keeper, identity, the_list.WorkItemKind.BUG,
+                                        source=the_list.PAGE_SOURCE)
+        self.assertIn('Cannot file close.', errors.getvalue())
+        saved = update_registration.read_question_record(question.path, question.owner)
+        self.assertEqual(saved.status, 'closed')
+        item = the_list.load(destination.keeper, identity)
+        self.assertTrue(the_list.has_open_question_to_nate(item))
+        self.assertEqual(item.parked_until, until)
+
+        members = staff.snapshot()
+        update_registration.file_open_refusal_in_studio(saved, members)
+        item = the_list.load(destination.keeper, identity)
+        self.assertFalse(the_list.has_open_question_to_nate(item))
+        self.assertEqual(item.parked_until, until)
+        self.assertEqual(the_list.confirmed_exchanges(key, destination, item.filed_exchanges),
+                         frozenset(item.filed_exchanges))
+        with patch.object(answer_sources, 'file_saved_question') as file_question:
+            update_registration.file_open_refusal_in_studio(saved, members)
+        file_question.assert_not_called()
+
+    def test_refusal_scan_files_a_saved_studio_answer_after_filing_fails(self) -> None:
+        question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        identity = f'L{destination.number}'
+        snapshot = review_page.build_snapshot(self.root)
+        words = 'Keep the draft.'
+        body = self.refusal_answer(snapshot, key, words)
+        with (patch('scripts.production.the_list._save_linked_exchanges', side_effect=OSError('Cannot file answer.')) as save,
+              redirect_stderr(io.StringIO()) as errors):
+            _ = review_page.submit(self.root, body, self.status, snapshot=snapshot)
+        save.assert_called_once()
+        self.assertIn('Cannot file answer.', errors.getvalue())
+        saved = update_registration.read_question_record(question.path, question.owner)
+        self.assertEqual(saved.status, 'closed')
+        self.assertEqual(saved.item.get('closed_by'), 'nate')
+        self.assertTrue(the_list.has_open_question_to_nate(the_list.load(destination.keeper, identity)))
+
+        members = staff.snapshot()
+        scratch = self.fixture.temporary
+        job = refused_actions.RefusalScan(scratch / 'projects', scratch / 'refusals', scratch / 'send.py',
+                                         staff.OWNER_MACHINE, time.time(), time.monotonic() + 10, 10,
+                                         refused_actions.RefusalCommandLimits(2000, 40))
+        refused_actions.scan(job, members)
+
+        item = the_list.load(destination.keeper, identity)
+        self.assertFalse(the_list.has_open_question_to_nate(item))
+        exchange, = item.filed_exchanges
+        assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
+        self.assertEqual(exchange.answer.text, words)
+        self.assertEqual(the_list.confirmed_exchanges(key, destination, (exchange,)), frozenset((exchange,)))
+        self.assertEqual(update_registration.read_question_record(question.path, question.owner), saved)
+        with patch.object(answer_sources, 'file_saved_question') as file_question:
+            refused_actions.scan(job, members)
+        file_question.assert_not_called()
 
     def test_refusal_studio_card_keeps_the_full_command_in_one_code_block(self) -> None:
         unit = self.fixture.unit
@@ -2669,9 +2918,9 @@ function installCardTransport(view){
         snapshot = review_page.build_snapshot(self.root)
         with patch.object(the_list, 'load', side_effect=AssertionError('A Review body read a List item.')):
             body = snapshot.body(key).decode()
-        place = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(keeper, target.number)
-        href = html.escape('/console/?' + urlencode({'page': 'studio', 'at.studio': place}))
-        anchor = (f'<a class="list-number-reference" target="_top" href="{href}"'
+        place = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(keeper, target.number, only_item=True)
+        href = html.escape(place)
+        anchor = (f'<a class="list-number-reference" data-review-item-link="" aria-haspopup="dialog" href="{href}"'
                   ' title="Compare &lt;the&gt; results">2262</a>')
         self.assertIn(f'check item {anchor}?', body)
         self.assertIn(f'Use List {anchor} after 3 runs.', body)

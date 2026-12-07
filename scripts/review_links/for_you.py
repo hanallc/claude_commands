@@ -24,7 +24,7 @@ from scripts.for_you.action import (
 )
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, file_lock, tailscale
-from scripts.production import record_store, staff, update_registration
+from scripts.production import list_exchange, record_store, staff, update_registration
 from scripts.rebuild import need
 from scripts.review_links import page_frame
 from scripts.statusline import rebuild_row
@@ -454,7 +454,10 @@ def _refusal_question_paths(sources: list[Path], unavailable: list[UnavailableSo
 
 def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
                            unavailable: list[UnavailableSource]) -> list[ForYouRow]:
+    from scripts.production import the_list
+
     rows: list[ForYouRow] = []
+    now = the_list.now()
     for path in _refusal_question_paths(sources, unavailable):
         try:
             question = update_registration.read_question_record(path, path.parent.parent.name)
@@ -470,11 +473,20 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
             reason = (update_registration.StudioFilingReason(stored) if stored in update_registration.StudioFilingReason
                       else update_registration.StudioFilingReason.SAVE_ITEM)
         try:
-            saved = update_registration.refusal_studio_item(question, sources=sources)
+            saved = the_list.refusal_studio_item(question, sources=sources, require_receipt=False)
             if saved is not None:
-                destination, _ = saved
-                href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(
-                    destination.keeper, destination.number, only_item=True)
+                destination, item = saved
+                if (item.state is the_list.ItemState.CLOSED
+                        or the_list.parking_active(item.parked_until, now)):
+                    continue
+                exchanges = frozenset(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
+                episode = update_registration.staff_question_exchange_id(question.item)
+                if any(exchange.exchange_id == episode and exchange.answer is not list_exchange.QuestionWithoutAnswer.OPEN
+                       for exchange in exchanges):
+                    continue
+                if the_list.confirmed_exchanges(key, destination, exchanges, sources=sources) == exchanges:
+                    href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(
+                        destination.keeper, destination.number, only_item=True)
         except (OSError, ValueError) as error:
             reason = update_registration.studio_filing_reason(error, reading=True)
             unavailable.append(UnavailableSource("Studio", "The question link could not be read."))

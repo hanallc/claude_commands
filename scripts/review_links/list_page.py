@@ -1271,6 +1271,7 @@ def work_item_menu(number: int) -> str:
             + 'Make it a work item ▾</button><div role="menu" hidden>'
             + f'<p>Item {number} keeps its number and your words.</p>{choices}</div></div>')
 FEEDBACK_FORM = '<form method="post" data-feedback-form onsubmit="return false"'
+CLOSE_ITEM_BUTTON = '<button name="action" value="remove">Close item</button>'
 
 
 def unpause_button(item: the_list.ListItem) -> str:
@@ -1309,6 +1310,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                 + review_page.words_field(field, "words", 4, maxlength=10000).replace('<textarea', '<div class="list-composer"><textarea', 1)
                 + '<div class="list-composer-bar"><div class="list-tell"><span role="status" data-send-status hidden></span>'
                 + ask + mark_read_button(suggestion, tooltip=tooltip) + tell
+                + (CLOSE_ITEM_BUTTON if the_list.is_refusal_question(entry.item) else '')
                 + work_item_menu(entry.item.number) + '</div></div></div></form>')
     bug = the_list.item_type(entry.item) is the_list.ItemType.BUG
     has_report = isinstance(entry.item.report, the_list.ListReport)
@@ -1332,8 +1334,8 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     close = ''
     if bug:
         close = verdict_buttons(entry, members, works_shown=True, suggested=suggestion is SuggestedAction.WORKS)
-    elif entry.item.question_kind is the_list.NoQuestionItem.ORDINARY:
-        close = '<button name="action" value="remove">Close item</button>'
+    elif entry.item.question_kind is the_list.NoQuestionItem.ORDINARY or the_list.is_refusal_question(entry.item):
+        close = CLOSE_ITEM_BUTTON
     repair = ''
     if has_report and not bug:
         if repaired:
@@ -2940,7 +2942,9 @@ def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, me
     top = top_button(mark)
     unpause = unpause_button(entry.item)
     repair = repair_buttons(entry, members, repaired=False) if isinstance(entry.item.report, the_list.ListReport) else ''
-    if not parking_label and not unread and not top and not repair and not unpause:
+    close = (CLOSE_ITEM_BUTTON if entry.item.state is not the_list.ItemState.CLOSED
+             and the_list.is_refusal_question(entry.item) else '')
+    if not parking_label and not unread and not top and not repair and not unpause and not close:
         return ""
     parked = '' if parking_label else ' hidden'
     unpark = parked if entry.item.state != the_list.ItemState.CLOSED else ' hidden'
@@ -2951,7 +2955,7 @@ def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, me
     return (FEEDBACK_FORM + f' data-waiting-actions{closed}>' + signed_form_fields(entry, secret, change_read=change_read)
             + '<input type="hidden" name="words"><input type="hidden" name="until">'
             + f'<p data-parked-detail{parked}>{note}</p>'
-            + '<div class="list-actions">' + read + top + unpause
+            + '<div class="list-actions">' + close + read + top + unpause
             + '<div class="list-parking-actions">'
             + f'<button name="action" value="unpark" id="unpark-{key}"{unpark}>Unpark</button></div></div>'
             + repair + '<span role="status" data-send-status hidden></span></form>')
