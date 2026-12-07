@@ -145,19 +145,28 @@ def key_for_identity(kind: Kind, identity: str) -> review.QuestionKey:
     return review.QuestionKey(f"{kind}/{identity}", "")
 
 
+def draft_field_key(draft: review.QuestionKey, field: str) -> review.QuestionKey:
+    """Keep each field refusal under the same draft."""
+    key = draft_key(draft.name, draft.text, field)
+    return replace(key, refusal_scope=draft.text)
+
+
 def _refusal_path(key: review.QuestionKey) -> Path:
-    if key.refusal_scope:
-        identity = review.question_part_digest((key.name, key.text, key.refusal_scope))
-    elif key.request_key == key.text and re.fullmatch(r"[0-9a-f]{64}", key.text):
+    folder = review.state_path() / "console-refusals"
+    if key.request_key == key.text and re.fullmatch(r"[0-9a-f]{64}", key.text):
+        if key.refusal_scope:
+            return folder / "draft-fields" / key.refusal_scope / key.text
         # Keep the file name from draft_key.
         identity = key.text
+    elif key.refusal_scope:
+        identity = review.question_part_digest((key.name, key.text, key.refusal_scope))
     elif key.request_key:
         identity = review.question_part_digest((key.name, key.request_key))
     elif isinstance(key.title_change, review.QuestionTitleChange):
         identity = replace(key, text=key.title_change.former_title).digest
     else:
         identity = key.digest
-    return review.state_path() / "console-refusals" / identity
+    return folder / identity
 
 
 def clear_refusal(key: review.QuestionKey) -> None:
@@ -170,6 +179,15 @@ def clear_refusal(key: review.QuestionKey) -> None:
             review.save_question_review(former, review.QuestionAccepted(""))
     except OSError as error:
         print(f"Could not clear the text review refusal. {error}", file=sys.stderr)
+
+
+def clear_draft_field_refusals(draft: review.QuestionKey) -> None:
+    """Clear refusals for fields the caller omitted on the successful save."""
+    folder = _refusal_path(draft).parent / "draft-fields" / draft.text
+    for marker in folder.glob("*"):
+        digest = marker.name
+        if re.fullmatch(r"[0-9a-f]{64}", digest):
+            clear_refusal(review.QuestionKey(draft.name, digest, request_key=digest, refusal_scope=draft.text))
 
 
 def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None, title: str = "",
