@@ -260,6 +260,7 @@ The closed list:
   Use `resumed --all` when all work continues.
   File a For you question when a refusal stops work and you need Nate.
   Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
+  Put the exact command in backticks in an answer that asks Nate to run it.
   For form-only refusals (`a && b`, pipes, subshells), run plain, separate steps
   that each pass the safety check (nate, 2026-12-03).
   With no showrunner, report the action if auto mode refused it.

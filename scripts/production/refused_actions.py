@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -28,6 +29,10 @@ _RECORD_MARKERS = (b'"tool_use"', b'"tool_result"')
 _MISSING_TRANSCRIPT_GRACE = 86400
 _COMMAND = "~/.claude/scripts/lib/py -m scripts.production.refused_actions"
 _DECODE_STALL_SECONDS = 120
+_LABEL_FIELDS = ("command", "code", "file_path", "notebook_path", "url", "pattern", "query", "prompt")
+_RUN_WORD = re.compile(r"\brun\b", re.IGNORECASE)
+_ANSWER_CODE = re.compile(r"(?<![\\`])`([^`\n]+)`(?!`)")
+_RUN_ANSWER_HELP = "Put the exact command in backticks in an answer that asks Nate to run it."
 
 
 class PendingRefusal(TypedDict):
@@ -109,11 +114,14 @@ def _locked_state(folder: Path, member: staff.StaffId, now: float) -> Generator[
 
 def _label(block: transcripts.ContentBlock) -> str:
     fields = block.get("input", {})
-    if isinstance(command := fields.get("command"), str):
-        return command
-    target = fields.get("file_path") or fields.get("notebook_path")
-    name = block.get("name", "")
-    return f"{name} {target}".strip() if isinstance(target, str) else name
+    for field in _LABEL_FIELDS:
+        if isinstance(value := fields.get(field), str):
+            text = value
+            break
+    else:
+        text = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
+    name = block.get("name") or "Tool"
+    return text if name == "Bash" else f"{name}: {text}"
 
 
 def _classifier_reason(entry: transcripts.TranscriptEntry, block: transcripts.ContentBlock) -> str:
@@ -396,7 +404,8 @@ def _send_notice(job: RefusalScan, notice: RefusalNotice, deadline: float) -> No
             f"{_COMMAND} resumed {identity}\n\n"
             f"If work stops and needs Nate, run this command in the {unit} session.\n"
             f'{_COMMAND} file {identity} --action "<action>" --why "<why>" '
-            '--answer "<answer>: <effect>" --answer "<answer>: <effect>"'
+            '--answer "<answer>: <effect>" --answer "<answer>: <effect>"\n'
+            f"{_RUN_ANSWER_HELP}"
         )
         recipient = f"staff:{notice.recipient}"
         command = session_send.send_argv(
@@ -521,6 +530,8 @@ def _file_answers(options: RefusalArguments) -> tuple[tuple[str, str], ...]:
         answer, _, effect = value.partition(":")
         if not answer.strip() or not effect.strip() or record_store.has_line_break(value):
             raise ValueError('Use --answer "<answer>: <what it does>" on one line.')
+        if _RUN_WORD.search(effect) and not any(match[1].strip() for match in _ANSWER_CODE.finditer(effect)):
+            raise ValueError(_RUN_ANSWER_HELP)
         answers.append((answer.strip(), effect.strip()))
     return tuple(answers)
 
@@ -540,7 +551,8 @@ def main(argv: list[str] | None = None) -> int:
     _ = file.add_argument("identity", nargs="?", default="", help="one refusal ID from pending")
     _ = file.add_argument("--action", default="", help="the stopped action in simple words")
     _ = file.add_argument("--why", default="", help="why the unit ran the command")
-    _ = file.add_argument("--answer", action="append", default=[], help="an answer and its effect, separated by a colon")
+    _ = file.add_argument("--answer", action="append", default=[],
+                          help=f"An answer and its effect, separated by a colon. {_RUN_ANSWER_HELP}")
     decode = commands.add_parser("decode", help="decode an archive for the refusal scan service")
     _ = decode.add_argument("archive", type=Path)
     _ = decode.add_argument("source")

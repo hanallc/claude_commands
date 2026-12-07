@@ -1024,6 +1024,7 @@ Use `cargo-berth sequence` for merge order.
    Use `resumed --all` when all work continues.
    File a For you question when a refusal stops work and you need Nate.
    Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
+   Put the exact command in backticks in an answer that asks Nate to run it.
    For a unit's refusal, have that unit run the command.
    1. **Find the real cause** in the unit director's transcript, not in its
       one-line `blocked:`. Name the exact action that was refused and the

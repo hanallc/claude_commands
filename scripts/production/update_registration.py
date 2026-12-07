@@ -1724,9 +1724,10 @@ def repair_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnapsho
 def _save_refusal_question(owner: staff.StaffRow, asker: staff.StaffRow, now: datetime,
                           draft: RefusalQuestion) -> QuestionRecord:
     title = f"{asker.name} is stopped: {draft.action}"
-    console_text.require(title, "list field")
-    body = "\n".join(("The permission check refused this command.", "",
-                       *(f"    {line}" for line in draft.command.splitlines()), "",
+    lead = f"The permission check refused this action: {draft.action.removesuffix('.')}."
+    console_text.require((title, lead), "list field")
+    command = "\n".join(f"    {line}" for line in draft.command.split("\n"))
+    body = "\n".join((lead, "", command, "",
                        draft.reason, "", "Why the unit ran the command", "", draft.why,
                        "", "Answers", "",
                        *(f"- **{answer}**. {effect}" for answer, effect in draft.answers)))

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import io
 import json
 import os
@@ -23,7 +24,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import rca
 from scripts.production import investigation, record_store, refused_actions, staff, stall_watch, the_list, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
-from scripts.review_links import answer_sources, review_events, review_items
+from scripts.review_links import answer_sources, for_you_page, review_events, review_items
 
 NOW = datetime(2026, 12, 5, 14, tzinfo=timezone.utc).timestamp()
 MINUTE = 60
@@ -93,8 +94,10 @@ class RefusedActionFixture(unittest.TestCase):
         self.alerts.append(command)
         return subprocess.CompletedProcess(command, self.alert_status)
 
-    def call(self, tool_id: str, command: str, at: float, *, refused: bool = True) -> None:
-        call = {"type": "tool_use", "id": tool_id, "name": "Bash", "input": {"command": command}}
+    def call(self, tool_id: str, command: str | dict[str, object], at: float, *,
+             refused: bool = True, tool: str = "Bash") -> None:
+        fields = {"command": command} if isinstance(command, str) else command
+        call = {"type": "tool_use", "id": tool_id, "name": tool, "input": fields}
         result = {"type": "tool_result", "tool_use_id": tool_id, "is_error": refused,
                   "content": rca.CLASSIFIER_REFUSAL + " Reason: [Git Destructive]." if refused else "Success."}
         for kind, block, stamp in (("assistant", call, at - 1), ("user", result, at)):
@@ -205,6 +208,7 @@ class RefusedActionTests(RefusedActionFixture):
                 self.assertIn("[Git Destructive].", message)
                 self.assertIn(f"resumed {identity}", message)
                 self.assertIn(f"file {identity} --action", message)
+                self.assertIn("Put the exact command in backticks in an answer that asks Nate to run it.", message)
 
     def test_successful_retry_leaves_the_refusal_pending(self) -> None:
         self.call("move", "mv old new", NOW - 59 * MINUTE)
@@ -282,8 +286,9 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(question.item["text"], "report is stopped: it cannot move the file")
         self.assertEqual(question.item.get("permission_refusals"), [self.identity("move")])
         body = question.item.get("question", "")
-        self.assertIn("    " + command.replace("\n", "\n    "), body)
-        self.assertIn("[Git Destructive].", body)
+        indented = "    " + command.replace("\n", "\n    ")
+        lead = "The permission check refused this action: it cannot move the file."
+        self.assertTrue(body.startswith(f"{lead}\n\n{indented}\n\n[Git Destructive]."))
         self.assertIn("The archive needs the file.", body)
         self.assertIn("- **Move it**. The archive gets the file.", body)
         self.assertIn("- **Keep it**. The file stays here.", body)
@@ -296,6 +301,42 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertTrue(the_list.has_open_question_to_nate(item))
         exchange, = item.filed_exchanges
         self.assertEqual(exchange.question, body)
+
+    def test_repl_refusal_keeps_the_code_in_pending_and_on_the_card(self) -> None:
+        code = 'const choice = 1 < 2;\n\nconsole.log(choice);\n'
+        fields: dict[str, object] = {"command": False, "code": code, "file_path": "/tmp/other"}
+        self.call("repl", fields, NOW - MINUTE, tool="REPL")
+        self.assertEqual(self.pending(), f"{self.identity('repl')} REPL: {code}\n")
+        self.file("repl")
+        question, = self.questions()
+        body = question.item.get("question", "")
+        label = f"REPL: {code}"
+        indented = "    " + label.replace("\n", "\n    ")
+        self.assertIn(f"\n\n{indented}\n\n[Git Destructive].", body)
+        markup = for_you_page._refusal_body(body)  # pyright: ignore[reportPrivateUsage]
+        self.assertIn(f"<code>{html.escape(label)}</code>", markup)
+
+    def test_refusal_without_a_known_input_field_shows_compact_json(self) -> None:
+        self.call("filter", {"start": 2, "options": {"strict": True}}, NOW - MINUTE, tool="Filter")
+        self.assertEqual(self.pending(), self.identity("filter") + ' Filter: {"start":2,"options":{"strict":true}}\n')
+
+    def test_run_answer_requires_backticks_and_renders_the_command(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        words = self.file_words("move")
+        words[-3] = "Keep it: The runtime can keep the file."
+        message = "Put the exact command in backticks in an answer that asks Nate to run it."
+        for effect in ("Nate can RUN mv old new.", "Nate can run it with ` `."):
+            with self.subTest(effect=effect), redirect_stderr(io.StringIO()) as errors:
+                words[-1] = f"Move it: {effect}"
+                self.assertEqual(refused_actions.main(words), 1)
+                self.assertEqual(errors.getvalue(), f"refused-actions: {message}\n")
+                self.assertEqual(self.questions(), [])
+        words[-1] = "Move it: Run `mv old archive`."
+        with redirect_stdout(io.StringIO()):
+            self.run_command(*words)
+        question, = self.questions()
+        markup = for_you_page._refusal_body(question.item.get("question", ""))  # pyright: ignore[reportPrivateUsage]
+        self.assertIn("Run <code>mv old archive</code>.", markup)
 
     def test_file_reports_a_list_read_failure(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
