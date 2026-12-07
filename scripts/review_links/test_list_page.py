@@ -6836,7 +6836,7 @@ window.fetch=()=>new Promise(resolve=>{
                 self.assertNotIn(late, list_page.item_state_badges(replace(item, questions=(answered,))))
 
     def test_answer_state_names_the_newest_answer_and_its_time(self) -> None:
-        """List 2495 (List 2397): the status gives who gave the newest answer and when."""
+        """List 2495 (List 2397): the status names who gave the newest answer."""
         item = self.add("Show the newest answer")
         answered_at = NOW + timedelta(days=2)
         question = question_record.Question("Q1", NOW.isoformat(), "Did it arrive?",
@@ -6844,9 +6844,8 @@ window.fetch=()=>new Promise(resolve=>{
         item = replace(item, questions=(question,),
                        log=(*item.log, the_list.ItemChange(answered_at, the_list.QuestionAnswered("Q1"), MORTY.id)))
         self.assertEqual(list_page.answer_state_text(item, staff_names.read(), MORTY.id),
-                         ("Answered by morty.", answered_at.astimezone(UTC)))
-        self.assertEqual(list_page.answer_state_text(replace(item, questions=()), staff_names.read(), MORTY.id),
-                         ("", None))
+                         "Answered by morty.")
+        self.assertEqual(list_page.answer_state_text(replace(item, questions=()), staff_names.read(), MORTY.id), "")
 
     def test_log_marks_historical_question_events_with_bold_labels_and_the_question_class(self) -> None:
         item = self.add("Show historical questions")

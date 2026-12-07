@@ -5208,11 +5208,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
             reader.side_effect = reject
             result = self.command("answer", item.id, "--question", "Q1", "--text", reply)
-            self.assertEqual(result[0], 1)
-            self.assertIn("console-standard-5: Step B", result[2])
+            # List 2495: the failed reply still saves at the first call.
+            self.assertEqual(result[0], 0, result[2])
             key = review.QuestionKey(f"reply/list/{MORTY.id}/{item.id}/Q1", "")
-            reader.assert_called_once_with(key, reply, console_kind="reply")
-            self.assertEqual(the_list.load(MORTY.id, item.id), before)
+            reader.assert_any_call(key, reply, console_kind="reply")
+            self.assertNotEqual(the_list.load(MORTY.id, item.id), before)
 
     def test_answer_refusals_leave_the_record_unchanged(self) -> None:
         item = self.add()

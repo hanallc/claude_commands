@@ -3331,7 +3331,8 @@ class AnswerSourceTests(unittest.TestCase):
         if isinstance(delivery.job, change_page.QuestionJob):
             delivery.job.release()
         with (patch.object(staff, "caller_identity", return_value=KEEPER.id),
-              patch.object(console_text, "require"), redirect_stdout(io.StringIO())):
+              patch.object(console_text, "settle", return_value=console_text.Settled("Plan A works.")),
+              redirect_stdout(io.StringIO())):
             self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "Plan A works."]), 0)
         answered = the_list.load(KEEPER.id, item.id)
         self.assertIs(answered.state, the_list.ItemState.ANSWERED)

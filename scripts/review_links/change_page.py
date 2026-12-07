@@ -4470,8 +4470,11 @@ def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) 
                 source.record.owner, source.record.id, words, question_id=question_id)
         else:
             review_key = console_text.key_for_identity("reply", f"{path}/{row}/{question_id}")
+            # Capture the proposal before the review, so a change during the review refuses the answer.
+            answer = decision_store.prepare_answer(item, who)
             # List 2495: a failed answer saves in its simple form at the first call.
-            save = decision_store.prepare_answer(item, console_text.settle(words, "reply", key=review_key).words, who)
+            saved_words = console_text.settle(words, "reply", key=review_key).words
+            save = partial(answer, saved_words)
 
         with status.locked():
             slots = status.slots(page, row)

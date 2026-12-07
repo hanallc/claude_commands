@@ -2623,11 +2623,11 @@ def log_toggle_html(log_id: str, count: int) -> str:
             + f'<span class="list-chevron" aria-hidden="true">›</span>Log <b>{count}</b></button>')
 
 
-def answer_state_text(item: the_list.ListItem, names: staff_names.StaffNames,
-                      keeper: staff.StaffId) -> tuple[str, datetime | None]:
+def answer_state_text(item: the_list.ListItem, names: staff_names.StaffNames, keeper: staff.StaffId) -> str:
     """Item 1029: the status of a question item says the state of its answer, never the question again.
 
-    List 2495: the newest answer gives the name and the time, from a filed exchange or a List question.
+    List 2495: the newest answer gives the name, from a filed exchange or a List question.
+    The log row of that answer shows its time, so the status shows no time.
     """
     answers: list[tuple[datetime | None, str]] = []
     for exchange in item.filed_exchanges:
@@ -2644,10 +2644,10 @@ def answer_state_text(item: the_list.ListItem, names: staff_names.StaffNames,
             stamp = datetime.fromisoformat(question.answer.answered_at).astimezone(UTC)
             answers.append((stamp, owner_name(names.members, staff.StaffId(source))))
     if not answers:
-        return "", None
+        return ""
     dated = [(stamp, who) for stamp, who in answers if stamp is not None]
-    stamp, who = max(dated, key=lambda answer: answer[0]) if dated else answers[-1]
-    return f"Answered by {who}.", stamp
+    _, who = max(dated, key=lambda answer: answer[0]) if dated else answers[-1]
+    return f"Answered by {who}."
 
 
 def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff_names.StaffNames,
@@ -2680,8 +2680,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     status_time = progress.status_time if isinstance(progress.status_time, datetime) else None
     followup_open = question and the_list.has_open_followup(item)
     if question and not followup_open and (not latest_status.strip() or repeats_question(latest_status, asked)):
-        latest_status, answered_at = answer_state_text(item, names, entry.keeper)
-        status_time = answered_at or status_time
+        latest_status = answer_state_text(item, names, entry.keeper)
+        status_time = None
     delivered = the_list.delivered_status_lines(item)
     duplicate_status = bool(delivered) or (isinstance(item.report, the_list.ListReport)
                                            and latest_status.strip() == item.report.words.strip())

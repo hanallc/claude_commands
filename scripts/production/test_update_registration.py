@@ -27,7 +27,7 @@ from scripts.production.rename_test_support import RenameDisplays
 from scripts.production.cli_fixture import production_paths
 from scripts.production.staff_test_support import fixture_member, showrunner_relationship
 from scripts.production.update_registration_test_support import RegistrationFixture, review, registration
-from scripts.console_text.test_support import real_review_question
+from scripts.console_text.test_support import real_review_question, rewriting_reader
 
 from scripts.production import footer_counts
 from scripts.production import next_item
@@ -781,11 +781,10 @@ class QuestionIdentityTests(RegistrationFixture):
 
         # List 2495: a failed reply saves at the first call, in the reader's simple form.
         words = "Use the layout settings."
-        simple = review.QuestionReviewFailed("Use /tmp/layout.toml.", ("omit-file-path",), rewrite=words)
+        failed = review.QuestionReviewFailed("Use /tmp/layout.toml.", ("omit-file-path",))
         with mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(self.state / "notify")}):
-            with mock.patch.object(review, "review_question", return_value=simple) as reviewer:
+            with mock.patch.object(review, "review_question", side_effect=rewriting_reader(failed, words)):
                 replied = self.run_command("reply", "--item", "Choose the layout", "--text", "Use /tmp/layout.toml.")
-        self.assertEqual(reviewer.call_args.kwargs["console_kind"], "reply")
         self.assertEqual(replied.returncode, 0, replied.stdout + replied.stderr)
         self.assertIn("reply: ok", replied.stdout)
         again = self.run_command("reply", "--item", "Choose the layout", "--text", "Again")
@@ -863,23 +862,18 @@ class QuestionIdentityTests(RegistrationFixture):
                     self.assertEqual(path.read_bytes(), broken)
                     reader.assert_called_once()
 
-    def test_reply_saves_an_edit_after_one_model_refusal(self) -> None:
+    def test_reply_saves_the_words_when_the_reader_gives_no_rewrite(self) -> None:
+        """List 2495: a model refusal with no rewrite saves the words as given, at the first call."""
         self.file_question()
         with mock.patch.dict(os.environ, self.env), production_paths(self.env):
             _ = registration.followup(read_production("example"), "Choose the layout", "Where is the setting?")
         first = "Use the layout settings."
-        revised = "Use the layout settings in the design panel."
         with mock.patch.object(review, "review_question",
-                               return_value=review.QuestionReviewFailed(first, ("Name the panel.",))) as reader:
-            refused = self.run_command("reply", "--item", "Choose the layout", "--text", first)
-            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
-            self.assertIn("Name the panel.", refused.stdout)
-            self.assertNotIn("followups", self.question_rows()[-1])
-            saved = self.run_command("reply", "--item", "Choose the layout", "--text", revised)
-            self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
-            exchanges = cast(list[registration.FollowupExchange], self.question_rows()[-1]["followups"])
-            self.assertEqual(exchanges[-1]["reply"], revised)
-            reader.assert_called_once()
+                               return_value=review.QuestionReviewFailed(first, ("Name the panel.",))):
+            saved = self.run_command("reply", "--item", "Choose the layout", "--text", first)
+        self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
+        exchanges = cast(list[registration.FollowupExchange], self.question_rows()[-1]["followups"])
+        self.assertEqual(exchanges[-1]["reply"], first)
 
     def test_reply_saves_the_reason_when_the_console_reviewer_times_out(self) -> None:
         self.file_question()

@@ -262,22 +262,24 @@ class Settled:
 def settle(text: str, kind: Kind, *, key: review.QuestionKey) -> Settled:
     """Return the words to save at the first call. Never refuse them (List 2495).
 
-    A failed draft saves the reader's simple form. With no simple form, the words save as given.
+    A failed draft saves the reader's checked rewrite. With no rewrite, the words save as given.
     """
     result = check(text, kind, key=key)
     if isinstance(result, review.QuestionReviewUnavailable):
         return Settled(text, result.reason)
     if not refusal_reason(result, kind):
         return Settled(text)
-    rewrite = result.rewrite if isinstance(result, review.QuestionReviewFailed) else ""
-    if not rewrite and isinstance(result, review.QuestionReviewFailed) and not result.model_refusal:
-        # The fast check found the fault, so the reader has not seen the words yet.
-        try:
-            model = review.review_question(key, text, console_kind=kind)
-        except (OSError, ValueError):
-            model = result
-        rewrite = model.rewrite if isinstance(model, review.QuestionReviewFailed) else ""
-    return Settled(rewrite.strip() or text)
+    return Settled(simple_form(text, key) or text)
+
+
+def simple_form(text: str, key: review.QuestionKey) -> str:
+    """Return the reader's checked rewrite of a failed draft, or "" when the reader gives none."""
+    simple = review.QuestionKey(key.name + "/simple-form", key.text)
+    try:
+        outcome = review.review_question(simple, text)
+    except (OSError, ValueError):
+        return ""
+    return outcome.question.strip() if isinstance(outcome, review.QuestionAccepted) else ""
 
 
 def refusal_reason(result: review.QuestionOutcome, kind: Kind) -> str:

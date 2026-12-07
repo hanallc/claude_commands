@@ -57,12 +57,21 @@ class ConsoleTextCheckTests(unittest.TestCase):
         """List 2495: an answer saves at the first call; a failed answer saves in its simple form."""
         key = check.draft_key("test-reply", "2495")
         simple = "The display check passed."
-        rewrite = review.QuestionReviewFailed("x", ("Name the check.",), rewrite=simple)
-        with patch.object(review, "review_question", return_value=rewrite) as reader:
+        rewrites: list[str] = []
+
+        def read(asked: review.QuestionKey, words: str, *, console_kind: str = "") -> review.QuestionOutcome:
+            # The Console reader refuses the draft; the plain reader gives its checked rewrite.
+            if console_kind:
+                return review.QuestionReviewFailed(words, ("Name the check.",))
+            rewrites.append(asked.name)
+            return review.QuestionAccepted(simple)
+
+        with patch.object(review, "review_question", side_effect=read):
             self.assertEqual(check.settle("The check passed.", "reply", key=key), check.Settled(simple))
             self.assertEqual(check.settle("Read /tmp/proof.", "reply", key=check.draft_key("test-reply", "2496")),
                              check.Settled(simple))
-            self.assertEqual(reader.call_count, 2)
+            self.assertTrue(rewrites and all(name.endswith("/simple-form") for name in rewrites))
+            self.assertEqual(len(rewrites), 2)
         refused = review.QuestionAwaitingFacts("x", ("Name the check.",))
         with patch.object(review, "review_question", return_value=refused):
             words = "The check passed again."
@@ -251,8 +260,6 @@ class ConsoleTextCheckTests(unittest.TestCase):
                   patch.object(review, "structured_call", return_value=call) as reader):
                 result = review.review_question(key, text, runner=guide, console_kind="reply")
             self.assertEqual(result, review.QuestionReviewFailed(text, (), (failure,)))
-            assert isinstance(result, review.QuestionReviewFailed)
-            self.assertEqual(result.rewrite, "The display is ready.")
             reader.assert_called_once()
             system_prompt = cast(str, reader.call_args.kwargs["system_prompt"])
             self.assertIn(review.CONSOLE_STANDARD.read_text(), system_prompt)
