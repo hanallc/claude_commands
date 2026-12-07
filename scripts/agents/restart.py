@@ -963,7 +963,7 @@ def _saved_launch(entry: pane_record.PaneLaunch, identity: str, name: str, *,
 def producer_first_arguments(name: str) -> tuple[Literal["claude", "codex"], list[str]]:
     """Select the configured producer settings and compact window without a resume identity."""
     configuration = models_registry.launch_snapshot()
-    settings = models_registry.producer_launch_settings(configuration=configuration)
+    settings = models_registry.producer_member_settings(name, "", configuration=configuration)
     return settings.kind, producer_arguments(name, settings, configuration)
 
 
@@ -976,8 +976,9 @@ def producer_arguments(name: str, settings: models_registry.LaunchSettings,
     else:
         naming = (code_mode.launch_form(mode, name, remote_control=True) if isinstance(mode, staff.CodeMode)
                   else ["--name", name, "--remote-control", name])
+        effort = ["--effort", settings.effort] if settings.effort else []
         arguments = [*naming,
-                     "--model", settings.model, "--effort", settings.effort,
+                     "--model", settings.model, *effort,
                      *models_registry.compact_window_arguments("producer", configuration=configuration),
                      "--settings", '{"disableAgentView": true}']
     return arguments
@@ -987,13 +988,13 @@ def producer_launch(row: staff.StaffRow, *, configuration: models_registry.Launc
                     ) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]:
     """Resume the producer's current conversation with its configured settings."""
     configuration = models_registry.launch_snapshot() if configuration is None else configuration
-    settings = models_registry.producer_launch_settings(configuration=configuration)
+    settings = models_registry.producer_member_settings(row.name, row.id, configuration=configuration)
     if settings.kind == "codex":
         command = member_launch.codex_command(operation="resume", identity=row.current_session, settings=settings)
         return settings.kind, command.environment, command.arguments
     mode = code_mode.resume_mode(row, row.current_session, {})
     arguments = producer_arguments(row.name, settings, configuration, mode=mode)
-    environment = configuration.environment({})
+    environment = configuration.environment({}) if settings.kind == "claude" else {}
     environment = code_mode.launch_environment(mode, environment)
     return settings.kind, environment, ["--resume", str(row.current_session), *arguments]
 
@@ -1004,7 +1005,7 @@ def producer_resume(row: staff.StaffRow, entry: pane_record.PaneLaunch, *,
                     ) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]:
     """Keep saved launch options with the producer's current model settings; a Claude producer runs with Remote Control."""
     configuration = models_registry.launch_snapshot() if configuration is None else configuration
-    settings = models_registry.producer_launch_settings(configuration=configuration)
+    settings = models_registry.producer_member_settings(row.name, row.id, configuration=configuration)
     if settings.kind == "claude":
         entry = entry.copy()
         entry["remote_control"] = True
@@ -1311,8 +1312,10 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 raise OSError(" ".join(reading.reason.splitlines()))
             switch = reading
         if row.kind == "producer":
+            configuration = models_registry.launch_snapshot() if configuration is None else configuration
             kind, environment, arguments = (producer_resume(row, original, configuration=configuration)
                 if original is not None else producer_launch(row, configuration=configuration))
+            environment = configuration.environment(environment)
         elif isinstance(pending, code_mode.PendingDirectorOpening) and original is None:
             kind = "claude"
             environment = code_mode.launch_environment(row.code_mode, {})
@@ -1332,7 +1335,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         mode = (row.code_mode if isinstance(switch, code_mode.CodeModeSwitch) or isinstance(pending, code_mode.PendingDirectorOpening)
                 else staff.CodeMode() if environment.get(code_mode.CODE_MODE_ENV) == "1" else staff.NoCodeMode())
         configured = (member_launch.LaunchWithoutStaff() if row.kind == "session"
-                      else member_launch.configured_launch(row.id))
+                      else member_launch.configured_launch(row.id, configuration=configuration
+                          if configuration is not None else models_registry.FRESH_LAUNCH_CONFIGURATION))
         if isinstance(configured, member_launch.ConfiguredLaunch):
             selected = accounts.configured_launch_account(configured)
         else:
@@ -1347,7 +1351,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             environment = named_account_environment(selected.dir)
             environment.update(configuration_environment)
         else:
-            environment = member_launch.codex_command(codex_home=selected.home).environment
+            environment = member_launch.codex_command(codex_home=selected.home, environment=configuration_environment).environment
         if projected is not None:
             environment = {**names.environment(projected), **environment}
         remove = herdr.NO_ENVIRONMENT_REMOVALS
@@ -1384,8 +1388,12 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             opening = NO_RESTART_MESSAGE
         elif isinstance(opening, PausedRestartNotice):
             opening = opening.for_backend(kind)
-        expectation = pane_launch.ProducerLaunchRequest(row.id, row.current_session, kind, Path(folder), selected_home)
+        expectation = None
         if row.kind == "producer":
+            assert configuration is not None
+            profile = models_registry.producer_member_settings(row.name, row.id, configuration=configuration)
+            expectation = pane_record.producer_launch_request(
+                row, row.current_session, Path(folder), selected_home, profile, configuration)
             environment = expectation.environment(environment)
         prepared = herdr.prepare_session_environment(str(row.current_session), str(folder), environment, remove)
         if isinstance(prepared, nix_env.Refused):
@@ -1497,9 +1505,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                         return before_prompt(actual)
 
                     opening = replace(opening, before_prompt=native_transcript)
-        scope = (pane_launch.producer_launch_request(expectation)
-                 if row.kind == "producer" else nullcontext())
-        with scope:
+        with (pane_launch.producer_launch_request(expectation) if expectation is not None else nullcontext()):
             launch_seconds = (max(start_seconds, settings.number("opening_prompt_seconds"))
                               if kind == "claude" and isinstance(opening, herdr.OpeningPrompt) else start_seconds)
             launch_limit = limit_stops.ConfigLimit(
@@ -1568,7 +1574,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 and (publication.path != path or result.pane != original["pane_id"])):
             try:
                 if isinstance(exiting_source, RetainedRestartPane):
-                    completed = expectation.expected_launch(projected) if row.kind == "producer" else projected
+                    completed = expectation.expected_launch(projected) if expectation is not None else projected
                     cleanup = ReplacedRestartPane(exiting_source, client, path,
                                                   pane_launch.resume_attempt(path, result.pane),
                                                   names.resume_proof(original, completed))
@@ -1579,7 +1585,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                             DirectorResumeChecks(replaced_panes=[cleanup]).report()
                 elif (isinstance(source_pane, pane_launch.ResumeSourceAbsent)
                         or not pane_holds_other_work(source_client, source_pane.pane, str(row.current_session))):
-                    completed = expectation.expected_launch(projected) if row.kind == "producer" else projected
+                    completed = expectation.expected_launch(projected) if expectation is not None else projected
                     pane_launch.finish_restore(publication.path, original,
                                                pane_launch.resume_attempt(path, result.pane),
                                                names.resume_proof(original, completed), close=client.close_tab_confirmed,

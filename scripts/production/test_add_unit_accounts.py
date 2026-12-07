@@ -6,8 +6,10 @@ import argparse
 import io
 import json
 import os
+import tomllib
 import unittest
 from contextlib import redirect_stderr
+from datetime import datetime
 from pathlib import Path
 from typing import cast, final, override
 from unittest.mock import patch
@@ -15,14 +17,17 @@ from unittest.mock import patch
 from scripts.production import add_unit
 from scripts.lib import autocompact
 from scripts.lib.test_models_registry import write_registry
-from scripts.agents import inventory
-from scripts.accounts import accounts
+from scripts.agents import inventory, member_launch, pane_record
+from scripts.accounts import accounts, role_map, worker_names
+from scripts.herdr import herdr, pane_launch
 from scripts.message import sessions
+from scripts.whoami.account_test_support import write_codex_auth
 
 
 from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone
 from scripts.production import staff
-from scripts.production.staff_test_support import unit_membership
+from scripts.production.production_doc import read_production
+from scripts.production.staff_test_support import fixture_runtime_id, unit_membership
 
 
 def setUpModule() -> None:
@@ -402,6 +407,139 @@ class AddUnitAccountsTests(AddUnitTestCase):
         self.assertEqual(result.stderr.strip().splitlines(), [
             "add_unit: unit directors launch only on claude; production.director resolves to codex (gpt-test)"])
         self.assert_no_launch_change(document, head)
+
+    def test_named_codex_unit_reuses_its_pending_account_after_authority_returns(self) -> None:
+        name = "i1716-00e4a339-5-codex-director"
+        identity = fixture_runtime_id(name)
+        _ = write_registry(self.agent_config, {
+            "roles": {"unit": "claude:opus:high", f"unit.{name}": "codex:gpt-test:high"},
+        })
+        home = Path(self.env["HOME"])
+        codex = home / ".codex2"
+        codex.mkdir()
+        write_codex_auth(codex, "pilot@example.invalid")
+        _ = (Path(self.env["AGENT_NOTES_DIR"]) / "codex2.md").write_text(
+            "---\nlogin: pilot@example.invalid\nsessions: 1\n---\n")
+        workers = worker_names.migrated_accounts_state(home).file
+        workers.parent.mkdir(parents=True, exist_ok=True)
+        _ = workers.write_text('{"workers":"codex2"}')
+        attempts: list[list[str]] = []
+        prompts: list[bool] = []
+        native_arguments: list[str] = []
+        native_environment: dict[str, str] = {}
+        pane = "w1:p1"
+        running = False
+        process = herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "fixture-start", native_environment)
+
+        def start(host: str, destination: herdr.ExistingPane, prepared: herdr.PreparedAgentEnvironment,
+                  kind: str, agent_arguments: list[str], opening: object, timeout_ms: int, *,
+                  agent: str, client: herdr.Herdr, configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
+            nonlocal running
+            del agent, client, timeout_ms
+            attempts.append(agent_arguments)
+            self.assertEqual(kind, "codex")
+            self.assertIsInstance(opening, herdr.NoOpeningPrompt)
+            self.assertNotIn("--remote-control", agent_arguments)
+            self.assertEqual(destination, herdr.ExistingPane(pane, "term-director"))
+            self.assertEqual(prepared.directory, self.unit_tree(name))
+            self.assertEqual(Path(prepared.env[member_launch.UNIT_LAUNCH_INTENT_ENV]), intent_file)
+            claim = cast(dict[str, str], json.loads(opening_file.read_text()))
+            self.assertEqual((claim["pane"], claim["terminal"]), (pane, "term-director"))
+            native_arguments[:] = ["codex", *configured.arguments()]
+            native_environment.update(accounts.configured_launch_environment(configured),
+                                      HERDR_SESSION=host, HERDR_PANE_ID=pane)
+            running = True
+            if len(attempts) == 1:
+                raise OSError("fixture launch interrupted after starting Codex")
+            return herdr.AgentLaunched(pane, herdr.PromptSubmissionNotRequired())
+
+        def submit(_pane: str, opening: herdr.OpeningPrompt, at: datetime, _timeout: int) -> herdr.PromptSubmitOutcome:
+            prompts.append(opening.may_type)
+            if len(prompts) == 1:
+                return herdr.PromptNotSubmitted("destination never became ready for input", state="not_sent")
+            return herdr.PromptSubmitted(at)
+
+        def foreground(_pane: str) -> pane_launch.CurrentLaunch:
+            entry = pane_launch.launch(pane, identity, str(self.unit_tree(name)), native_environment,
+                                       native_arguments, kind="codex")
+            entry.update(pid=199100, proc_start="fixture-start")
+            return entry
+
+        def activity(_pane: str) -> herdr.PaneRunning | herdr.PaneAtShell:
+            return herdr.PaneRunning(("codex",)) if running else herdr.PaneAtShell()
+
+        def reach(_session: str, _kind: str) -> herdr.LiveConversation | herdr.StoppedConversation:
+            return herdr.LiveConversation("codex", (199100,)) if running else herdr.StoppedConversation()
+
+        def arguments(_pid: int) -> list[str]:
+            return native_arguments
+
+        command = (name, "--standby")
+        with patch.dict(os.environ, self.env):
+            production = read_production(self.production_name)
+        intent_file = add_unit.unit_intent_path(production, name)
+        opening_file = add_unit.opening_record(production, name)
+        roster = self.staff.staff_file.read_bytes()
+        with (patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(herdr, "start_server"),
+              patch.object(herdr, "launch_prepared_agent", side_effect=start),
+              patch.object(herdr.Herdr, "open_tab", return_value=pane) as opened,
+              patch.object(herdr.Herdr, "command_terminal", return_value="term-director"),
+              patch.object(herdr.Herdr, "pane_row", return_value={"terminal_id": "term-director"}),
+              patch.object(herdr.Herdr, "pane_activity", side_effect=activity),
+              patch.object(herdr, "read_conversation", side_effect=reach),
+              patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
+              patch.object(herdr, "native_process", return_value=process),
+              patch.object(pane_record, "process_arguments", side_effect=arguments),
+              patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=submit)):
+            wrong_family = self.cli(*command, "--account", "claude2")
+            self.assertIn("not a numbered codex account", wrong_family.stderr)
+            self.assertEqual(attempts, [])
+            first = self.cli(*command)
+            self.assertIn("fixture launch interrupted", first.stderr)
+            self.assertEqual(len(attempts), 1)
+            saved = intent_file.read_bytes()
+            with (patch.object(role_map, "is_role_map_host", return_value=False),
+                  patch.object(role_map, "ssh_role_map", side_effect=OSError("fixture authority is offline"))):
+                self.assertIn("fixture authority is offline", self.cli(*command).stderr)
+            _ = workers.write_text('{"workers":"codex3"}')
+            changed = self.cli(*command)
+            self.assertNotEqual(changed.returncode, 0)
+            self.assertEqual(intent_file.read_bytes(), saved)
+            self.assertEqual(self.staff.staff_file.read_bytes(), roster)
+            self.assertEqual(len(attempts), 1)
+            _ = workers.write_text('{"workers":"codex2"}')
+            failure = self.cli(*command)
+            self.assertIn("destination never became ready", failure.stderr)
+            recovered = self.cli(*command)
+            self.assertEqual(recovered.returncode, 0, recovered.stderr)
+            self.assertEqual(len(attempts), 1)
+            opened.assert_called_once()
+            self.assertEqual(prompts, [True, True])
+            self.assertFalse(intent_file.exists())
+            first_owner = staff.authority_snapshot().by_current_session(identity)
+            assert first_owner is not None
+            running = False
+            resumed = self.cli(*command, "--resume", identity, "--cwd", str(self.unit_tree(name)))
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[-1][-2:], ["resume", identity])
+        for operation, launch_arguments in zip(("start", "resume"), attempts, strict=True):
+            with self.subTest(operation=operation):
+                folder = str(self.unit_tree(name).resolve())
+                self.assertEqual(launch_arguments[:3], ["-C", folder, "-c"])
+                self.assertEqual(cast(object, tomllib.loads(launch_arguments[3])), {
+                    "projects": {path: {"trust_level": "trusted"}
+                                 for path in (folder, str(self.checkout.resolve()))},
+                })
+        self.assertEqual(opened.call_count, 2)
+        self.assertEqual(native_environment["CODEX_HOME"], str(codex))
+        self.assertFalse(intent_file.exists())
+        owner = staff.authority_snapshot().by_current_session(identity)
+        assert owner is not None
+        self.assertEqual(owner.id, first_owner.id)
+        self.assertEqual((owner.name, owner.home), (name, staff.SessionHome(codex)))
+        self.assertEqual(owner.ownership, staff.RecordedOwnership(1, "codex", "natedev"))
 
     def test_missing_claude_director_set_returns_resolver_error_before_change(self) -> None:
         self.write_agent_config(claude_set=False)

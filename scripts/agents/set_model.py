@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from hashlib import sha256
@@ -26,7 +28,7 @@ from scripts.production.session_pane import HerdrFailure
 
 COMMAND = "set-model"
 LOCAL_COMMAND = "_" + COMMAND + "-local"
-ARGUMENTS = "ROLE MODEL [EFFORT]"
+ARGUMENTS = "ROLE [MODEL [EFFORT]]"
 TOKEN = re.compile(r"[a-z0-9][a-z0-9._-]*")
 ROLE_KINDS: dict[str, staff.Kind] = {
     "producer": "producer",
@@ -108,6 +110,12 @@ class CodexRolloutResult(StrEnum):
 
 
 @dataclass(frozen=True)
+class CodexRolloutCheck:
+    result: CodexRolloutResult
+    effort: str = ""
+
+
+@dataclass(frozen=True)
 class CodexRolloutOffset:
     complete_bytes: int
     partial_line: bool = False
@@ -124,10 +132,7 @@ class CodexTranscriptCursor:
         process = client.native_pane_process(pane, "codex", operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS))
         if process.current_identity != identity:
             raise HerdrFailure(f"{pane}: the conversation changed", "wrong_target")
-        directory = process.environment.get("CODEX_HOME")
-        home = Path(directory) if directory else Path(process.environment.get("HOME", "")) / ".codex"
-        if not home.is_absolute():
-            raise ValueError("the selected pane's Codex account is unresolved")
+        home = _process_home(process.environment, "CODEX_HOME", "codex")
         try:
             source = worker_admission.codex_transcript_source(identity, home)
         except ValueError:
@@ -137,23 +142,23 @@ class CodexTranscriptCursor:
             position = CodexRolloutOffset(offset, stream.seek(0, io.SEEK_END) != offset)
             return cls(identity, home, {source: position})
 
-    def check_settings(self, command: str, target: models_registry.LaunchSettings) -> CodexRolloutResult:
+    def check_settings(self, command: str, target: models_registry.LaunchSettings) -> CodexRolloutCheck:
         try:
             source = worker_admission.codex_transcript_source(self.thread, self.home)
         except ValueError:
-            return CodexRolloutResult.PENDING
+            return CodexRolloutCheck(CodexRolloutResult.PENDING)
         position = self.offsets.get(source, CodexRolloutOffset(0))
         if self.offsets and (source not in self.offsets or
                              (source.suffix != ".zst" and source.stat().st_size < position.complete_bytes)):
             raise ValueError("unconfirmed: the Codex rollout changed during submission")
-        result = CodexRolloutResult.PENDING
+        result = CodexRolloutCheck(CodexRolloutResult.PENDING)
         saw_user_prompt = False
         started_before_send = position.partial_line
         for row in worker_admission.transcript_records(
                 source, offset=position.complete_bytes,
                 boundary=worker_admission.TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL):
             if isinstance(row, worker_admission.IncompleteTranscriptTail):
-                return CodexRolloutResult.UNCONFIRMED if saw_user_prompt else CodexRolloutResult.PENDING
+                return CodexRolloutCheck(CodexRolloutResult.UNCONFIRMED if saw_user_prompt else CodexRolloutResult.PENDING)
             if isinstance(row, worker_admission.TornTranscriptRecord):
                 raise ValueError("unconfirmed: the Codex rollout has a malformed record")
             if started_before_send:
@@ -169,7 +174,7 @@ class CodexTranscriptCursor:
                     or (record_type == "response_item" and payload_type == "message"
                         and payload.get("role") == "user")):
                 if command in worker_admission.transcript_entry(row, set()):
-                    return CodexRolloutResult.MIXED_INPUT
+                    return CodexRolloutCheck(CodexRolloutResult.MIXED_INPUT)
                 saw_user_prompt = True
                 continue
             if (record_type != "event_msg" or payload_type != "thread_settings_applied"
@@ -177,16 +182,32 @@ class CodexTranscriptCursor:
                 continue
             snapshot = payload.get("thread_settings")
             settings = cast(dict[str, object], snapshot) if isinstance(snapshot, dict) else {}
-            matches = settings.get("model") == target.model and settings.get("reasoning_effort") == target.effort
-            result = CodexRolloutResult.MATCH if matches else CodexRolloutResult.SETTINGS_CONFLICT
-        return CodexRolloutResult.UNCONFIRMED if saw_user_prompt else result
+            effort = settings.get("reasoning_effort")
+            if (settings.get("model") == target.model and isinstance(effort, str) and effort
+                    and (not target.effort or effort == target.effort)):
+                result = CodexRolloutCheck(CodexRolloutResult.MATCH, effort)
+            else:
+                result = CodexRolloutCheck(CodexRolloutResult.SETTINGS_CONFLICT)
+        return CodexRolloutCheck(CodexRolloutResult.UNCONFIRMED) if saw_user_prompt else result
+
+
+def _process_home(environment: Mapping[str, str], variable: str, kind: str) -> Path:
+    directory = environment.get(variable)
+    home = Path(directory) if directory else Path(environment.get("HOME", "")) / f".{kind}"
+    if not home.is_absolute():
+        raise ValueError(f"the selected pane's {kind.title()} account is unresolved")
+    return home
+
+
+def _claude_pane_profile(client: herdr.Herdr, pane: str, terminal: str, identity: str) -> session_footer.ScreenModel:
+    return session_footer.current_claude_model(client.command_footer(pane, terminal, target=identity, codex=False))
 
 
 def _wait_for_claude_model(client: herdr.Herdr, pane: str, terminal: str, identity: str,
                            wanted: session_footer.ScreenModel, interval: float, deadline: float, *, require_effort: bool) -> str:
     while time.monotonic() < deadline:
         try:
-            current = session_footer.current_claude_model(client.command_footer(pane, terminal, target=identity, codex=False))
+            current = _claude_pane_profile(client, pane, terminal, identity)
         except (TimeoutError, HerdrFailure):
             if time.monotonic() >= deadline:
                 break
@@ -215,18 +236,45 @@ def _codex_model_labels(home: Path, model: str) -> set[str]:
     return {model, *(label for label, matches in slugs.items() if matches == {model})}
 
 
+def _codex_footer_matches(footer: tuple[str, ...], labels: set[str], effort: str) -> bool:
+    fields = {field.strip() for line in footer for field in line.split(" · ")}
+    return any(f"{label} {effort}{tier}" in fields for label in labels for tier in ("", " fast", " standard", " flex"))
+
+
+def verify_live_pane_profile(client: herdr.Herdr, pane: str, identity: str,
+                             settings: models_registry.LaunchSettings) -> None:
+    """Check the model and effort the verified pane shows now."""
+    terminal = client.command_terminal(pane)
+    process = client.native_pane_process(pane, settings.kind, operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS))
+    if process.current_identity != identity:
+        raise HerdrFailure(f"{pane}: the conversation changed", "wrong_target")
+    if settings.kind == "claude":
+        model = _claude_account_model(settings.model, _process_home(process.environment, "CLAUDE_CONFIG_DIR", "claude"))
+        wanted = session_footer.claude_model_key(model)
+        visible = (_claude_pane_profile(client, pane, terminal, identity),)
+    else:
+        home = _process_home(process.environment, "CODEX_HOME", "codex")
+        footer = client.command_footer(pane, terminal, target=identity, codex=True)
+        wanted = settings.model
+        visible = session_footer.current_codex_models(footer, session_footer.codex_models(home))
+    if not any(current.model == wanted and (not settings.effort or current.effort == settings.effort)
+               for current in visible):
+        raise ValueError(f"{pane}: the live profile does not match {settings.model}:{settings.effort or 'native effort'}")
+
+
 def _update_codex(client: herdr.Herdr, pane: str, terminal: str, identity: str,
                   target: models_registry.LaunchSettings, checks: ScreenChecks) -> str:
     deadline = worker_lifecycle.effective_deadline(time.monotonic() + checks.pane_timeout)
     interval = checks.delay or herdr.PANE_POLL_SECONDS
-    command = f"/model {target.model} --reasoning={target.effort}"
+    command = f"/model {target.model}"
+    if target.effort:
+        command += f" --reasoning={target.effort}"
     transcript = CodexTranscriptCursor.before_send(client, pane, identity)
-    settings = {f"{label} {target.effort}{tier}" for label in _codex_model_labels(transcript.home, target.model)
-                for tier in ("", " fast", " standard", " flex")}
+    labels = _codex_model_labels(transcript.home, target.model)
     client.idle_command(pane, terminal, command, target=identity, codex=True, allow_working=True)
     footer_mismatch = False
     while time.monotonic() < deadline:
-        result = transcript.check_settings(command, target)
+        result = transcript.check_settings(command, target).result
         if result in (CodexRolloutResult.MIXED_INPUT, CodexRolloutResult.UNCONFIRMED):
             return result.value
         remaining = deadline - time.monotonic()
@@ -247,11 +295,12 @@ def _update_codex(client: herdr.Herdr, pane: str, terminal: str, identity: str,
             raise
         if time.monotonic() >= deadline:
             break
-        result = transcript.check_settings(command, target)
+        receipt = transcript.check_settings(command, target)
+        result = receipt.result
         if result is CodexRolloutResult.MATCH:
             if time.monotonic() >= deadline:
                 break
-            footer_mismatch = not any(field.strip() in settings for line in footer for field in line.split(" · "))
+            footer_mismatch = not _codex_footer_matches(footer, labels, receipt.effort)
             if not footer_mismatch:
                 return ""
             continue
@@ -262,6 +311,25 @@ def _update_codex(client: herdr.Herdr, pane: str, terminal: str, identity: str,
     return "the footer did not confirm the model and effort" if footer_mismatch else CodexRolloutResult.UNCONFIRMED.value
 
 
+_CLAUDE_AUTO_RECEIPT = re.compile(r"^\s*(?:⎿\s*)?Effort level set to auto(?: \(this session only\))?(?: · .*)?\s*$", re.M)
+
+
+def _reset_claude_effort(client: herdr.Herdr, pane: str, terminal: str, identity: str, model: str,
+                         interval: float, deadline: float) -> str:
+    screen = ("pane", "read", pane, "--source", "recent", "--lines", "200")
+    before = len(_CLAUDE_AUTO_RECEIPT.findall(client.run(*screen)))
+    client.idle_command(pane, terminal, "/effort auto", target=identity, codex=False, allow_working=True)
+    while time.monotonic() < deadline:
+        if len(_CLAUDE_AUTO_RECEIPT.findall(client.run(*screen))) > before:
+            if _claude_pane_profile(client, pane, terminal, identity).model == model:
+                return ""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(interval, remaining))
+    return "the pane did not confirm the native effort reset"
+
+
 def update_pane(place: unit_lookup.Place, identity: str, target: models_registry.LaunchSettings,
                 checks: ScreenChecks) -> str:
     client = herdr.Herdr(place.session)
@@ -270,9 +338,9 @@ def update_pane(place: unit_lookup.Place, identity: str, target: models_registry
         terminal = client.command_terminal(pane)
         if target.kind == "codex":
             return _update_codex(client, pane, terminal, identity, target, checks)
-        current = session_footer.current_claude_model(client.command_footer(pane, terminal, target=identity, codex=False))
+        current = _claude_pane_profile(client, pane, terminal, identity)
         wanted = session_footer.ScreenModel(session_footer.claude_model_key(target.model), target.effort)
-        if current == wanted:
+        if target.effort and current == wanted:
             return ""
         interval = checks.delay or herdr.PANE_POLL_SECONDS
         if current.model != wanted.model:
@@ -281,6 +349,8 @@ def update_pane(place: unit_lookup.Place, identity: str, target: models_registry
                                              require_effort=False)
             if problem:
                 return problem
+        if not target.effort:
+            return _reset_claude_effort(client, pane, terminal, identity, wanted.model, interval, deadline)
         client.idle_command(pane, terminal, f"/effort {target.effort}", target=identity, codex=False, allow_working=True)
         return _wait_for_claude_model(client, pane, terminal, identity, wanted, interval, deadline, require_effort=True)
 
@@ -352,12 +422,18 @@ def _claude_selection(pane: unit_lookup.LabeledSession, owner: unit_lookup.LiveC
     except (OSError, ValueError, HerdrFailure, subprocess.SubprocessError) as error:
         operation_deadline.check()
         raise ValueError("the selected pane's Claude account is unresolved") from error
-    environment = {**os.environ, models_registry.OPERATION_ENVIRONMENT[0]: "", "CLAUDE_CONFIG_DIR": config_dir}
-    model = models_registry.claude_model(target.model, environment, timeout=operation_deadline.remaining())
+    return target._replace(model=_claude_account_model(target.model, Path(config_dir)))
+
+
+def _claude_account_model(model: str, home: Path) -> str:
+    environment = {**os.environ, models_registry.OPERATION_ENVIRONMENT[0]: "", "CLAUDE_CONFIG_DIR": str(home)}
+    remaining = operation_deadline.remaining()
+    timeout = remaining if math.isfinite(remaining) else herdr.PROGRAM_TIMEOUT_SECONDS
+    selected = models_registry.claude_model(model, environment, timeout=timeout)
     operation_deadline.check()
-    if not TOKEN.fullmatch(model) or not re.fullmatch(session_footer.CLAUDE_MODEL, model):
-        raise ValueError(f"could not resolve {target.model} to one Claude model version")
-    return target._replace(model=model)
+    if not TOKEN.fullmatch(selected) or not re.fullmatch(session_footer.CLAUDE_MODEL, selected):
+        raise ValueError(f"could not resolve {model} to one Claude model version")
+    return selected
 
 
 def _apply(row: staff.StaffRow, pane: unit_lookup.LabeledSession, target: models_registry.LaunchSettings,
@@ -420,7 +496,8 @@ def on_remote(arguments: list[str]) -> int:
     match arguments:
         case ["observe", *identities]:
             target = None
-        case ["apply", "claude" | "codex" as family, model, effort, *identities] if TOKEN.fullmatch(model) and TOKEN.fullmatch(effort):
+        case ["apply", "claude" | "codex" as family, model, effort, *identities] if (
+                TOKEN.fullmatch(model) and (not effort or TOKEN.fullmatch(effort))):
             target = models_registry.LaunchSettings(family, model, effort, "")
         case _:
             raise ValueError("invalid remote model request")
@@ -534,6 +611,10 @@ def _apply_default(role_name: str, role: Role, model: str, target: models_regist
     if configuration.approved_roles and role.kind == "worker":
         names = role.worker_roles or ORDINARY_WORKER_ROLES
         rows = [row for row in rows if isinstance(row.role, staff.KnownWorkerRole) and row.role.value in names]
+    if role.kind in ("producer", "unit", "showrunner", "worker") and any(
+            item.section == "roles" and models_registry.is_named_profile_key(item.key, role.kind)
+            for item in configuration.rows):
+        rows = [row for row in rows if not _has_named_profile(row, record, configuration)]
     owners, changes = _default_edit(role, model, target, configuration)
     if revalidate:
         edit = models_registry.prepare_group_profile_edit(owners, configuration, changes, role=role.kind)
@@ -555,6 +636,14 @@ def _apply_default(role_name: str, role: Role, model: str, target: models_regist
     return 0
 
 
+def _has_named_profile(row: staff.StaffRow, record: staff.StaffSnapshot,
+                       configuration: models_registry.RegistryEditBase) -> bool:
+    if row.kind == "worker" and (not isinstance(row.role, staff.KnownWorkerRole) or row.role.value in DESIGN_TASKS):
+        return False
+    owner = models_registry.resolve_profile_owner(row.kind, row.id, record)
+    return isinstance(owner, models_registry.EnrolledProfileOwner) and models_registry.has_named_profile(owner, configuration)
+
+
 @dataclass(frozen=True)
 class ModelRequest:
     role: str
@@ -562,6 +651,7 @@ class ModelRequest:
     effort: str
     account: str
     request_id: str
+    remove_override: bool
 
 
 class PreviewProfile(TypedDict):
@@ -584,14 +674,18 @@ class ModelPreview(TypedDict):
     revision: str
     request_id: str
     preview_id: str
+    member: str
+    owner: str
+    remove_override: bool
 
 
 def _profile_values(settings: models_registry.LaunchSettings) -> PreviewProfile:
     return PreviewProfile(family=settings.kind, model=settings.model, effort=settings.effort)
 
 
-def preview_move(request: ModelRequest, role: Role, owner: models_registry.RoleDefaultOwner,
+def preview_move(request: ModelRequest, role: Role, owner: models_registry.ProfileOwner,
                  actual: models_registry.ResolvedProfile, desired: models_registry.LaunchSettings,
+                 key: str, source: str,
                  configuration: models_registry.RegistryEditBase) -> ModelPreview:
     """Resolve the requested profile and account against frozen inputs."""
     ad_hoc = request.role in DESIGN_TASKS.values()
@@ -606,14 +700,17 @@ def preview_move(request: ModelRequest, role: Role, owner: models_registry.RoleD
                                                         claude_worker=role.kind == "worker").label
         except accounts.AccountsError as error:
             reason = str(error)
-    source = actual.key if ad_hoc and not configuration.approved_roles else owner.key
+    enrolled = owner if isinstance(owner, models_registry.EnrolledProfileOwner) else None
+    member_name = owner.name if isinstance(owner, (models_registry.AdHocProfileOwner,
+                                                   models_registry.EnrolledProfileOwner)) else ""
     preview = ModelPreview(
-        role=request.role, key=owner.key, source=source,
+        role=request.role, member=member_name, owner=enrolled.staff_id if enrolled else "", key=key, source=source,
         account=account, requested_account=request.account, account_verified=bool(account), eligible=ad_hoc or bool(account),
         reason=reason, actual_profile=_profile_values(actual.settings), profile=_profile_values(desired),
-        revision=configuration.revision, request_id=request.request_id, preview_id="")
+        revision=configuration.revision, request_id=request.request_id, preview_id="", remove_override=request.remove_override)
     token = json.dumps(
-        [preview, request.model, request.effort, account_revision], sort_keys=True, separators=(",", ":"))
+        [preview, request.model, request.effort, enrolled.enrollment_revision if enrolled else "", account_revision],
+        sort_keys=True, separators=(",", ":"))
     preview["preview_id"] = sha256(token.encode()).hexdigest()
     return preview
 
@@ -625,37 +722,111 @@ def _report_profile_save(saved: models_registry.SavedRegistry, preview: ModelPre
     return 0
 
 
-def run(role_name: str, model: str, effort: str, *, account: str = "", request_id: str = "",
-        preview_id: str = "", dry_run: bool = False) -> int:
-    effort = effort or conf.read("set_model").text("default_effort")
-    if not TOKEN.fullmatch(model) or not TOKEN.fullmatch(effort):
-        raise ValueError("model and effort must be single names")
+def _removal_binding(request: ModelRequest, owner: models_registry.ProfileOwner,
+                     configuration: models_registry.RegistryEditBase, key: str) -> str:
+    if isinstance(owner, models_registry.EnrolledProfileOwner):
+        member = owner.staff_id
+    elif isinstance(owner, models_registry.AdHocProfileOwner):
+        member = owner.name
+    else:
+        raise ValueError("removing an override requires a named profile")
+    identity = json.dumps((request.role, request.request_id, str(configuration.path.resolve()), key, member))
+    return f"{key}:{sha256(identity.encode()).hexdigest()}:"
+
+
+def _removal_target(request: ModelRequest, owner: models_registry.ProfileOwner,
+                    configuration: models_registry.RegistryEditBase, preview_id: str
+                    ) -> models_registry.SelectProfileOverride | models_registry.RemoveProfileOverride:
+    if not preview_id:
+        return models_registry.REMOVE_PROFILE_OVERRIDE
+    key = preview_id.partition(":")[0]
+    binding = _removal_binding(request, owner, configuration, key)
+    if not preview_id.startswith(binding) or not re.fullmatch("[a-f0-9]{64}", preview_id.removeprefix(binding)):
+        raise ValueError("the preview is stale or belongs to a different request")
+    return models_registry.RemoveProfileOverride(key)
+
+
+def _apply_named_edit(edit: models_registry.ConditionalProfileEdit, profile_role: str, preview: ModelPreview,
+                      record: staff.StaffSnapshot) -> int:
+    owner = edit.owner
+    if not isinstance(owner, (models_registry.AdHocProfileOwner, models_registry.EnrolledProfileOwner)):
+        raise ValueError("the edit requires a named profile")
+    selector = owner.staff_id if isinstance(owner, models_registry.EnrolledProfileOwner) else owner.name
+    saved = models_registry.apply_profile_edit(
+        edit, lambda: models_registry.resolve_profile_owner(profile_role, selector, staff.initial_snapshot())
+        if isinstance(owner, models_registry.EnrolledProfileOwner) else owner)
+    _ = _report_profile_save(saved, preview)
+    if not isinstance(owner, models_registry.EnrolledProfileOwner):
+        return 0
+    row = record.by_id(staff.StaffId(owner.staff_id))
+    if row is not None:
+        if not edit.result.settings.effort and not preview["remove_override"]:
+            print(f"{row.name}: the profile uses native effort on the next start.", file=sys.stderr)
+            return 0
+        results = _update_sessions([row], edit.result.settings, _checks(conf.read("set_model")))
+        result = results[row.id]
+        if result.state not in (SessionState.CONFIRMED, SessionState.ABSENT):
+            print(f"{row.name}: {result.reason}", file=sys.stderr)
+            return 1
+    return 0
+
+
+def run(role_name: str, model: str, effort: str, *, member: str = "", account: str = "", request_id: str = "",
+        preview_id: str = "", dry_run: bool = False, remove_override: bool = False) -> int:
+    if remove_override:
+        if not member or model or effort or account:
+            raise ValueError("--remove-override needs --member and accepts no model, effort or account")
+    else:
+        effort = effort or conf.read("set_model").text("default_effort")
+        if not TOKEN.fullmatch(model) or not TOKEN.fullmatch(effort):
+            raise ValueError("model and effort must be single names")
     profile_role_name = role_name.removesuffix("s")
     ad_hoc_role, selected_role = next(
         ((name, task) for task, name in DESIGN_TASKS.items() if profile_role_name in (task, name)),
         ("", role_name))
     role = select_role(selected_role)
     environment = {**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""}
-    if not (request_id or preview_id or dry_run):
+    if not (member or request_id or preview_id or dry_run):
         configuration = models_registry.edit_base(environment)
         target = models_registry.requested_model(model, effort, configuration)
         return _apply_default(role_name, role, model, target, configuration, staff.initial_snapshot())
 
     configuration = models_registry.preview_snapshot(environment)
     scope = ad_hoc_role or next(iter(role.worker_roles), role.kind)
-    owner = models_registry.resolve_profile_owner("impl" if scope == "worker" else scope, "", staff.StaffSnapshot(()))
-    assert isinstance(owner, models_registry.RoleDefaultOwner)
+    profile_role = "impl" if scope == "worker" and not member else scope
+    record = staff.initial_snapshot() if member and not ad_hoc_role else staff.StaffSnapshot(())
+    owner = models_registry.resolve_profile_owner(profile_role, member, record)
     actual = models_registry.resolve_owned_profile(owner, configuration)
-    target = models_registry.requested_model(model, effort, configuration)
-    request = ModelRequest(scope, model, effort, account, request_id)
-    preview = preview_move(request, role, owner, actual, target, configuration)
+    request = ModelRequest(scope, model, effort, account, request_id, remove_override)
+    edit = None
+    already_removed = False
+    if remove_override:
+        removal = _removal_target(request, owner, configuration, preview_id)
+        edit = models_registry.prepare_profile_edit(profile_role, owner, "", configuration, removal)
+        target = edit.result.settings
+        already_removed = isinstance(removal, models_registry.RemoveProfileOverride) and not any(
+            row.section == "roles" and row.key == removal.key for row in configuration.rows)
+    else:
+        target = models_registry.requested_model(model, effort, configuration)
+        if member:
+            edit = models_registry.prepare_profile_edit(profile_role, owner, "", configuration,
+                models_registry.role_profile(target.kind, model, effort))
+            target = edit.result.settings
+    key = edit.key if edit is not None else owner.key
+    source = edit.result.key if edit is not None else actual.key if ad_hoc_role and not configuration.approved_roles else key
+    preview = preview_move(request, role, owner, actual, target, key, source, configuration)
+    if remove_override:
+        preview["preview_id"] = (preview_id if already_removed else
+                                 _removal_binding(request, owner, configuration, key) + preview["preview_id"])
     if preview_id and preview_id != preview["preview_id"]:
         raise ValueError("the preview is stale or belongs to a different request")
     if dry_run:
         print(json.dumps(preview, sort_keys=True))
         return 0
-    if not preview["eligible"]:
+    if not already_removed and not preview["eligible"]:
         raise ValueError(preview["reason"])
+    if edit is not None:
+        return _apply_named_edit(edit, profile_role, preview, record)
     if ad_hoc_role:
         owners, changes = _default_edit(role, model, target, configuration)
         if not configuration.approved_roles:

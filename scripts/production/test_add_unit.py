@@ -29,6 +29,7 @@ from uuid import UUID
 from unittest.mock import call, patch
 from zoneinfo import ZoneInfo
 
+from scripts.agents import member_launch
 from scripts.production import add_unit
 from scripts.production import unit_lookup
 from scripts.direct import phase_reservation, recorder_state
@@ -1099,12 +1100,22 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertEqual(row.code_mode, staff.CodeMode())
 
     def test_a_default_launch_keeps_remote_control_and_no_code_mode(self) -> None:
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
-        self.assertIn("--remote-control", self.agent_arguments())
-        self.assertNotIn("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", self.pane_environment())
-        with patch.dict(os.environ, self.env):
-            row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
-        self.assertEqual(row.code_mode, staff.NoCodeMode())
+        for name, named in (("alpha", False), ("i1716-00e4a339-5-ordinary", True)):
+            with self.subTest(named_sibling=named):
+                if named:
+                    _ = write_registry(self.agent_config, {
+                        "production.claude": {"director": "opus:xhigh"},
+                        "roles": {"unit.i1716-00e4a339-5-sibling": "codex:gpt-test:high"},
+                    })
+                    (self.state / "claude-arguments.jsonl").unlink()
+                _ = self.successful(name, "--plan", "docs/plans/given.md")
+                self.assertIn("--remote-control", self.agent_arguments())
+                self.assertNotIn("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", self.pane_environment())
+                self.assertNotIn(member_launch.UNIT_LAUNCH_INTENT_ENV, self.pane_environment())
+                with patch.dict(os.environ, self.env):
+                    row = next(row for row in staff.find(kind="unit") if row.name == name)
+                self.assertEqual(row.code_mode, staff.NoCodeMode())
+                self.assertIsInstance(row.ownership, staff.LegacyOwnership)
 
     def test_a_review_named_unit_opens_unit_direct(self) -> None:
         _ = self.successful("review", "--plan", "docs/plans/given.md")
@@ -1236,6 +1247,19 @@ class AddUnitLaunchTests(AddUnitTestCase):
         # Adding a unit registers nothing: the showrunner's update timer already names the doc.
         self.assertFalse(self.config.exists())
         self.assertEqual(len(self.log.read_text().splitlines()), 1)
+
+    def test_a_bound_claude_unit_requires_the_bridge_before_staff_admission(self) -> None:
+        name = "i1716-00e4a339-5-bridge"
+        _ = write_registry(self.agent_config, {"roles": {f"unit.{name}": "claude:opus:high"}})
+        (self.state / "ready").unlink()
+        before = self.staff.staff_file.read_bytes()
+        with patch.object(add_unit, "time", RemoteControlDeadlineClock()):
+            result = self.cli(name, "--standby", "--timeout", "10")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("/remote-control did not become active", result.stderr)
+        self.assertEqual(self.staff.staff_file.read_bytes(), before)
+        self.assertEqual([entry for entry in self.herdr_calls()
+                          if entry[2:4] in (["pane", "send-text"], ["agent", "prompt"])], [])
 
     def test_refusals_change_no_repository_or_registry_state(self) -> None:
         cases: tuple[tuple[str, tuple[str, ...]], ...] = (

@@ -51,6 +51,13 @@ class CloneSource:
         return self.launch.process.current_identity
 
 
+@dataclass(frozen=True)
+class ProducerForkProfile:
+    owner: staff.StaffRow
+    configuration: models_registry.LaunchModelConfiguration
+    settings: models_registry.LaunchSettings
+
+
 def _source_id(reference: str, record: staff.StaffSnapshot) -> str:
     member = record.by_member_reference(reference)
     if member is None and "/" in reference:
@@ -150,7 +157,8 @@ def _arguments(source: CloneSource, settings: models_registry.LaunchSettings, na
 
 
 def _admit_clone(name: str, source: CloneSource, client: herdr.Herdr, launched: herdr.ForkLaunched,
-                 prepared: herdr.PreparedAgentEnvironment, environment: dict[str, str], home: Path) -> str:
+                 prepared: herdr.PreparedAgentEnvironment, environment: dict[str, str], home: Path,
+                 profile: ProducerForkProfile | staff.NotAClone) -> str:
     pane, terminal = launched.pane, launched.terminal
     try:
         native = stop_resume.wait_for_native_session(client, pane,
@@ -165,6 +173,13 @@ def _admit_clone(name: str, source: CloneSource, client: herdr.Herdr, launched: 
         if client.command_terminal(pane) != terminal:
             raise ValueError(f"{name}: pane {pane} changed terminals")
         record = staff.initial_snapshot()
+        if isinstance(profile, ProducerForkProfile):
+            current_owner = record.by_id(profile.owner.id)
+            if (current_owner is None or current_owner.current_session != source.identity
+                    or current_owner.ownership != profile.owner.ownership
+                    or client.foreground_launch(source.pane, source.kind) != source.launch):
+                raise ValueError(f"{source.name}: the source owner changed during the fork")
+            pane_record.verify_native_profile(profile.settings, clone.arguments, clone.process.environment, home)
         if any(row.name.casefold() == name.casefold() for row in record.all_rows):
             raise ValueError(f"{name}: another staff row has this name")
         if any(native in (row.id, row.current_session) for row in record.all_rows):
@@ -195,6 +210,16 @@ def _admit_clone(name: str, source: CloneSource, client: herdr.Herdr, launched: 
         if not client.close_terminal_pane(pane, terminal):
             raise ValueError(f"{name}: fork pane {pane} closure is unconfirmed ({error})") from error
         raise ValueError(f"{name}: fork pane {pane} closed after refusal ({error})") from error
+    if isinstance(profile, ProducerForkProfile):
+        receipt = pane_launch.ProducerForkReceipt(profile.owner.id, staff.StaffId(source.identity),
+            row.id, row.current_session, clone.pid, clone.process.started, pane)
+        request = pane_record.producer_launch_request(
+            row, row.current_session, prepared.directory, home, profile.settings, profile.configuration, fork=receipt)
+        with (pane_launch.producer_launch_request(request), pane_launch.producer_publication_configuration(profile.configuration)):
+            row = pane_launch.staff_admitted(row)
+        binding = pane_record.read(client.session).get(pane)
+        if binding is None or not binding.get("producer_binding", False):
+            raise _AdmissionUnconfirmed(f"{name}: the fork pane publication is unconfirmed. The staff and pane are retained.")
     try:
         client.remember_row_tab(row.id, pane)
     except (herdr_types.HerdrFailure, OSError, ValueError) as error:
@@ -224,11 +249,22 @@ def run(reference: str, name: str) -> int:
         prepared = replace(prepared, env={**{key: value for key, value in prepared.env.items() if key not in unset},
                                           **environment},
                            unset_environment=(prepared.unset_environment | unset).difference(environment))
+        profile: ProducerForkProfile | staff.NotAClone = staff.NotAClone()
         if isinstance(source.producer_clone, staff.ProducerClone):
+            owner = record.by_id(source.producer_clone.source)
+            if owner is None or owner.current_session != source.identity:
+                raise ValueError(f"{source.name}: the producer owner changed before the fork")
             configuration = models_registry.launch_configuration(os.environ)
-            settings = models_registry.producer_launch_settings(configuration=configuration)
+            settings = models_registry.producer_launch_settings(
+                name=source.name, staff_id=owner.id, configuration=configuration)
+            bound = (models_registry.producer_profile_is_bound(source.name, configuration)
+                     or models_registry.producer_profile_is_bound(name, configuration))
             if settings.kind != source.kind:
-                raise ValueError(f"{source.name}: the producer family differs from the live conversation")
+                if not bound:
+                    raise ValueError(f"{source.name}: the producer family differs from the live conversation")
+                settings = _live_settings(source, client, home)
+            if bound:
+                profile = ProducerForkProfile(owner, configuration, settings)
             prepared = replace(prepared, env=configuration.environment(prepared.env))
         else:
             settings = _live_settings(source, client, home)
@@ -242,7 +278,7 @@ def run(reference: str, name: str) -> int:
         if not isinstance(launched, herdr.ForkLaunched):
             raise ValueError(f"{name}: cannot prove the fork terminal")
         try:
-            native = _admit_clone(name, source, client, launched, prepared, environment, home)
+            native = _admit_clone(name, source, client, launched, prepared, environment, home, profile)
         except _AdmissionUnconfirmed as error:
             raise ValueError(str(error)) from error
     print(f"{name}: cloned {source.name} as {native} in pane {launched.pane}")

@@ -24,8 +24,17 @@ class StaffLabels:
     def environment(self, environment: Mapping[str, str], session_id: str) -> dict[str, str]:
         """Join the current native runtime identity without inferring a member."""
         result = legacy_identity.without_legacy_identity(environment)
-        row = self.record.by_current_session(session_id) if session_id else None
-        if row is None:
-            return result
-        result["CLAUDE_CODE_SESSION_ID"] = row.current_session
+        if session_id:
+            match staff.resolve_native_owner(self.record, session_id):
+                case staff.StaffOwner(row=row, family=family):
+                    key = "CODEX_THREAD_ID" if family == "codex" else "CLAUDE_CODE_SESSION_ID"
+                    other = "CLAUDE_CODE_SESSION_ID" if family == "codex" else "CODEX_THREAD_ID"
+                    _ = result.pop(other, None)
+                    result[key] = row.current_session
+                case staff.LegacyOwner(row=row):
+                    result["CLAUDE_CODE_SESSION_ID"] = row.current_session
+                case staff.OwnerFenced() | staff.OwnerStopped() | staff.OwnerUnproved():
+                    if self.record.by_current_session(session_id) is not None:
+                        _ = result.pop("CLAUDE_CODE_SESSION_ID", None)
+                        _ = result.pop("CODEX_THREAD_ID", None)
         return result

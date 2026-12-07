@@ -283,36 +283,49 @@ _WORKER_TASKS = {
 }
 
 
-class ProducerProfile(NamedTuple):
+class NativeDefaultEffort(NamedTuple):
+    """Let the native client select its effort."""
+
+
+class ConfiguredEffort(NamedTuple):
+    name: str
+
+
+class RoleProfile(NamedTuple):
     family: Literal["claude", "codex"]
     model: str
-    effort: str
+    effort: NativeDefaultEffort | ConfiguredEffort
 
     def value(self) -> str:
-        return f"{self.family}:{self.model}:{self.effort}"
+        effort = self.effort.name if isinstance(self.effort, ConfiguredEffort) else ""
+        return f"{self.family}:{self.model}:{effort}"
 
     def model_pair(self) -> str:
-        return f"{self.model}:{self.effort}" if self.effort else self.model
+        return f"{self.model}:{self.effort.name}" if isinstance(self.effort, ConfiguredEffort) else self.model
 
 
-def parse_role_profile(value: str) -> ProducerProfile:
+def role_profile(family: Literal["claude", "codex"], model: str, effort: str) -> RoleProfile:
+    return RoleProfile(family, model, ConfiguredEffort(effort) if effort else NativeDefaultEffort())
+
+
+def parse_role_profile(value: str) -> RoleProfile:
     match value.split(":"):
         case ["claude" | "codex" as family, model, effort] if model:
-            return ProducerProfile(family, model, effort)
+            return role_profile(family, model, effort)
         case _:
             raise ValueError("expected <family>:<model>:<effort>")
 
 
-def parse_producer_profile(value: str) -> ProducerProfile:
+def parse_producer_profile(value: str) -> RoleProfile:
     match value.split(":"):
         case ["claude" | "codex" as family, model, effort] if model and effort:
-            return ProducerProfile(family, model, effort)
+            return RoleProfile(family, model, ConfiguredEffort(effort))
         case _:
             raise ValueError("expected <family>:<model>:<effort>")
 
 
 class ResolvedProfile(NamedTuple):
-    triple: ProducerProfile
+    triple: RoleProfile
     key: str
     expanded_model: str
     revision: str
@@ -510,7 +523,7 @@ def _resolve_profile_keys(role: str, keys: tuple[str, ...],
         model, separator, effort = rows.get((f"{section}.{family}", subtask), "").partition(":")
         if not model or (separator and not effort) or ":" in effort:
             raise ValueError(f"{key}: expected a model or model:effort")
-        profile = ProducerProfile(family, model, effort)
+        profile = role_profile(family, model, effort)
     settings = _resolve_settings(
         snapshot, '_agents_resolve_pair "$2" "$3" "$4" "$5"',
         [launch_task, profile.family, profile.model_pair(), key if key in keys else keys[-1]], key)
@@ -542,8 +555,56 @@ class ConditionalProfileEdit(NamedTuple):
     result: ResolvedProfile
 
 
+class SelectProfileOverride(NamedTuple):
+    """Select the current named override for removal."""
+
+
+REMOVE_PROFILE_OVERRIDE = SelectProfileOverride()
+
+
+class RemoveProfileOverride(NamedTuple):
+    """Remove the exact key from the prior preview."""
+
+    key: str
+
+
+class ConditionalUnitRekey(NamedTuple):
+    owner: ProspectiveUnitOwner
+    rows: ConditionalProfileRows
+    result: ResolvedProfile
+
+
 def is_named_profile_key(key: str, role: str) -> bool:
     return key.startswith(role + ".") and key not in ROLE_DEFAULT_KEYS
+
+
+def has_named_profile(owner: EnrolledProfileOwner, snapshot: LaunchModelConfiguration | RegistryEditBase) -> bool:
+    role = registry_rows.parse_role_key(owner.key).role
+    keys = _owner_profile_keys(role, owner.task, owner)[:-1]
+    return any(row.section == "roles" and row.key in keys for row in snapshot.rows)
+
+
+def _owner_for_role_key(key: registry_rows.RoleKey) -> ProfileOwner:
+    encoded = key.encoded()
+    if encoded in ROLE_DEFAULT_KEYS:
+        return RoleDefaultOwner(encoded, key.components[0] if key.role == "worker" else "")
+    from scripts.production import staff
+
+    if key.role in ("designer", "reviewer") and key.components:
+        return AdHocProfileOwner(encoded, key.components[0])
+    record = staff.initial_snapshot()
+    if key.role == "unit" and len(key.components) == 2:
+        parent, name = key.components
+        candidates = [row for row in staff.active(record, "unit") if row.name == name
+                      and (owner := record.parent_of(row)) is not None and owner.name == parent]
+        if len(candidates) != 1:
+            raise ValueError(f"{encoded}: expected one staff owner")
+        selector = candidates[0].id
+    elif key.components:
+        selector = key.components[0]
+    else:
+        raise ValueError(f"{encoded}: expected a default or named profile")
+    return resolve_profile_owner(key.role, selector, record)
 
 
 def _profile_preconditions(text: str, scope: ProfileEditScope) -> dict[tuple[str, str], str]:
@@ -567,49 +628,80 @@ def _edit_profiles(text: str, changes: tuple[registry_rows.RowChange, ...]) -> s
     return registry_rows.replay(text, list(changes), False)
 
 
+def _unit_rekey_rows(owner: ProspectiveUnitOwner, snapshot: LaunchModelConfiguration | RegistryEditBase,
+                     keys: tuple[str, ...]) -> ConditionalProfileRows:
+    changes: tuple[registry_rows.RowChange, ...] = ()
+    if not owner.unique_name:
+        bare = f"unit.{registry_rows.encode_component(owner.name)}"
+        keys = (*keys, bare, *owner.existing_unit_keys)
+        if any(row.key == bare and row.section in ("roles", "role_service_tiers") for row in snapshot.rows):
+            if len(owner.existing_unit_keys) != 1:
+                raise ValueError(f"ambiguous role key {bare}: {', '.join(owner.competing_units)}")
+            changes = tuple(registry_rows.move_role_rows(snapshot.text, registry_rows.parse_role_key(bare),
+                registry_rows.parse_role_key(owner.existing_unit_keys[0])))
+    return ConditionalProfileRows(RegistryEditBase(*snapshot), ProfileEditScope(keys, (ROLE_LAUNCH_TASKS["unit"],), ()),
+                                  changes)
+
+
+def _profile_after_edit(edit: ConditionalProfileRows, role: str, keys: tuple[str, ...]) -> ResolvedProfile:
+    base = edit.snapshot
+    text = _edit_profiles(base.text, edit.changes)
+    snapshot = RegistryEditBase(base.path, text, registry_rows.configuration_rows(text), base.cli, base.frozen_catalog)
+    return _resolve_profile_keys(role, keys, snapshot)
+
+
+def prepare_unit_rekey(owner: ProspectiveUnitOwner,
+                       snapshot: LaunchModelConfiguration | RegistryEditBase) -> ConditionalUnitRekey:
+    """Preserve an existing unit's bare profile before a namesake enrolls."""
+    keys = _owner_profile_keys("unit", "", owner)
+    edit = _unit_rekey_rows(owner, snapshot, keys)
+    return ConditionalUnitRekey(owner, edit, _profile_after_edit(edit, "unit", keys))
+
+
+def apply_unit_rekey(edit: ConditionalUnitRekey,
+                     current_owner: ProspectiveUnitOwner | Callable[[], ProspectiveUnitOwner]) -> SavedRegistry:
+    """Check enrollment and registry preconditions before moving rows."""
+    return _apply_profile_rows(edit.rows, edit.owner.key, lambda: _require_profile_owner(edit.owner, current_owner))
+
+
 def prepare_profile_edit(role: str, owner: ProfileOwner, task: str,
                          snapshot: LaunchModelConfiguration | RegistryEditBase,
-                         replacement: ProducerProfile) -> ConditionalProfileEdit:
+                         replacement: RoleProfile | SelectProfileOverride | RemoveProfileOverride, *,
+                         write_key: str = "") -> ConditionalProfileEdit:
     """Prepare a row edit with its registry and ownership preconditions."""
     role, task = _role_task(role, task)
     keys = _owner_profile_keys(role, task, owner)
     launch_task = ROLE_LAUNCH_TASKS[keys[-1]]
     rows = registry_rows.values(snapshot.text)
-    key = next((key for key in keys[:-1] if ("roles", key) in rows), owner.key)
+    key = (replacement.key if isinstance(replacement, RemoveProfileOverride) else
+           write_key or next((key for key in keys[:-1] if ("roles", key) in rows), owner.key))
     if key not in keys:
         raise ValueError(f"profile owner does not own {key!r}")
+    if not isinstance(replacement, RoleProfile) and key == keys[-1]:
+        raise ValueError("removing an override requires a named profile")
     checks = keys
-    changes: list[registry_rows.RowChange] = []
+    changes: tuple[registry_rows.RowChange, ...] = ()
     if role == "worker":
         checks = (*checks, "worker")
-    if isinstance(owner, ProspectiveUnitOwner) and not owner.unique_name:
-        bare = f"unit.{registry_rows.encode_component(owner.name)}"
-        checks = (*checks, bare)
-        if any((section, bare) in rows for section in ("roles", "role_service_tiers")):
-            if len(owner.existing_unit_keys) != 1:
-                raise ValueError(f"ambiguous role key {bare}: {', '.join(owner.competing_units)}")
-            existing = owner.existing_unit_keys[0]
-            checks = (*checks, existing)
-            changes.extend(registry_rows.move_role_rows(snapshot.text, registry_rows.parse_role_key(bare),
-                                                        registry_rows.parse_role_key(existing)))
-    changes.append(registry_rows.RowChange("roles", key, f"{key}={replacement.value()}"))
-    edits = tuple(changes)
-    text = _edit_profiles(snapshot.text, edits)
-    edited = RegistryEditBase(snapshot.path, text, registry_rows.configuration_rows(text), snapshot.cli,
-                              snapshot.frozen_catalog)
-    result = _resolve_profile_keys(role, keys, edited)
+    if isinstance(owner, ProspectiveUnitOwner):
+        rekey = _unit_rekey_rows(owner, snapshot, keys)
+        checks, changes = rekey.scope.keys, rekey.changes
+    line = f"{key}={replacement.value()}" if isinstance(replacement, RoleProfile) else ""
+    changes = (*changes, registry_rows.RowChange("roles", key, line))
     scope = ProfileEditScope(checks, (launch_task,), ())
-    return ConditionalProfileEdit(owner, key, ConditionalProfileRows(RegistryEditBase(*snapshot), scope, edits),
-                                  result)
+    edit = ConditionalProfileRows(RegistryEditBase(*snapshot), scope, changes)
+    return ConditionalProfileEdit(owner, key, edit, _profile_after_edit(edit, role, keys))
 
 
-def apply_profile_edit(edit: ConditionalProfileEdit, current_owner: ProfileOwner) -> SavedRegistry:
+def _require_profile_owner(expected: ProfileOwner, current: ProfileOwner | Callable[[], ProfileOwner]) -> None:
+    if expected != (current() if callable(current) else current):
+        raise ValueError(f"ownership of {expected.key} changed after preview")
+
+
+def apply_profile_edit(edit: ConditionalProfileEdit,
+                       current_owner: ProfileOwner | Callable[[], ProfileOwner]) -> SavedRegistry:
     """Check the frozen target under the registry lock before applying its edit."""
-    def verify_owner() -> None:
-        if edit.owner != current_owner:
-            raise ValueError(f"ownership of {edit.key} changed after preview")
-
-    return _apply_profile_rows(edit.rows, edit.key, verify_owner)
+    return _apply_profile_rows(edit.rows, edit.key, lambda: _require_profile_owner(edit.owner, current_owner))
 
 
 def prepare_group_profile_edit(targets: tuple[RoleDefaultOwner, ...], snapshot: RegistryEditBase,
@@ -649,13 +741,15 @@ def _apply_profile_rows(edit: ConditionalProfileRows, label: str,
                          edit_latest=revalidate, publish_conditionally=True)
 
 
-def producer_launch_settings(*, configuration: LaunchModelConfiguration | FreshLaunchConfiguration =
+def producer_launch_settings(*, name: str = "", staff_id: str = "",
+                             configuration: LaunchModelConfiguration | FreshLaunchConfiguration =
                              FRESH_LAUNCH_CONFIGURATION) -> LaunchSettings:
-    """Read the launch settings of each producer from the one saved profile."""
+    """Read a named producer's profile or the producer default."""
     if isinstance(configuration, FreshLaunchConfiguration):
         configuration = launch_snapshot()
-    if any(row.section == "roles" and row.key == "producer" for row in configuration.rows):
-        return resolve_profile("producer", "", "", "", "", configuration).settings
+    keys = _profile_keys("producer", name, "", staff_id, "", False)
+    if any(row.section == "roles" and row.key in keys for row in configuration.rows):
+        return _resolve_profile_keys("producer", keys, configuration).settings
     value = next((row.value for row in reversed(configuration.rows)
                   if (row.section, row.key) == PRODUCER_PROFILE_ROW), "")
     context = ".".join(PRODUCER_PROFILE_ROW)
@@ -666,10 +760,24 @@ def producer_launch_settings(*, configuration: LaunchModelConfiguration | FreshL
     settings = _resolve_settings(
         configuration,
         'AGENT_FAMILY="$4"; _agents_validate_pair "$2.$3" "$4" "$5" && _agents_resolve_service_tier "$2.$3" "$4"',
-        [*PRODUCER_PROFILE_ROW, profile.family, f"{profile.model}:{profile.effort}"], context)
+        [*PRODUCER_PROFILE_ROW, profile.family, profile.model_pair()], context)
     if settings.effort == "unset":
         raise ValueError(f"{configuration.path}: {context}: missing effort")
     return settings
+
+
+def producer_profile_is_bound(name: str, configuration: LaunchModelConfiguration) -> bool:
+    """Check whether the producer uses a canonical profile."""
+    keys = _profile_keys("producer", name, "", "", "", False)
+    return any(row.section == "roles" and row.key in keys for row in configuration.rows)
+
+
+def producer_member_settings(name: str, staff_id: str, *,
+                             configuration: LaunchModelConfiguration) -> LaunchSettings:
+    """Resolve a producer's profile from the operation's launch snapshot."""
+    if producer_profile_is_bound(name, configuration):
+        return producer_launch_settings(name=name, staff_id=staff_id, configuration=configuration)
+    return producer_launch_settings(configuration=configuration)
 
 
 def launch_snapshot(environment: Mapping[str, str] | None = None) -> LaunchModelConfiguration:
@@ -1360,12 +1468,12 @@ def main() -> int:
                 _cli_launch_catalog.reset(catalog)
         if arguments.command == "role-store":
             key = registry_rows.parse_role_key(arguments.task)
-            task = key.components[0] if key.role == "worker" and key.components else ""
-            owner = RoleDefaultOwner(key.encoded(), task)
+            owner = _owner_for_role_key(key)
             base = RegistryEditBase(*_snapshot(os.environ, OPERATION_ENVIRONMENT[0], arguments.registry,
                                                synchronize=True))
-            edit = prepare_profile_edit(key.role, owner, task, base, parse_role_profile(arguments.value))
-            receipt = apply_profile_edit(edit, owner)
+            edit = prepare_profile_edit(key.role, owner, "", base, parse_role_profile(arguments.value),
+                                        write_key=key.encoded())
+            receipt = apply_profile_edit(edit, lambda: _owner_for_role_key(key))
             if receipt.publication == RegistryPublication.UNCONFIRMED:
                 raise OSError(f"role profile publication unconfirmed: {receipt.detail}")
             updated = RegistryEditBase(base.path, receipt.text, registry_rows.configuration_rows(receipt.text), base.cli,

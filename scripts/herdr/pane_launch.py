@@ -55,6 +55,7 @@ class LaunchOptions(TypedDict):
     proc_start: NotRequired[str]
     retirement_write_id: NotRequired[str]
     producer_binding: NotRequired[bool]
+    profile_revision: NotRequired[str]
     implicit_claude_home: NotRequired[str]
 
 
@@ -135,6 +136,21 @@ class NativeProcessReader(Protocol):
 
 
 @dataclass(frozen=True)
+class ProducerForkReceipt:
+    source_member: staff.StaffId
+    source_session: staff.StaffId
+    clone_member: staff.StaffId
+    clone_session: staff.StaffId
+    pid: int
+    started: str
+    pane: str
+
+
+class ProducerOwnerFromStaff(Enum):
+    CURRENT = "the start uses the current staff binding"
+
+
+@dataclass(frozen=True)
 class ProducerLaunchRequest:
     """The parent operation's selected conversation, backend, folder, and account."""
 
@@ -143,16 +159,32 @@ class ProducerLaunchRequest:
     kind: Literal["claude", "codex"]
     folder: Path
     home: Path
+    settings: models_registry.LaunchSettings | ProducerOwnerFromStaff = ProducerOwnerFromStaff.CURRENT
+    revision: str = ""
+    fork: ProducerForkReceipt | ProducerOwnerFromStaff = ProducerOwnerFromStaff.CURRENT
+    owner_generation: int | ProducerOwnerFromStaff = ProducerOwnerFromStaff.CURRENT
+    live_transfer: bool = False
 
     @property
     def environment_key(self) -> str:
-        return PRODUCER_LAUNCH_REQUEST_ENV + self.member.encode().hex()
+        return producer_launch_request_key(self.member)
 
     def environment(self, base: Mapping[str, str]) -> dict[str, str]:
         """Give the child process the selected launch request."""
-        return {**base, self.environment_key: json.dumps({
+        fields: dict[str, object] = {
             "member": self.member, "session": self.session, "kind": self.kind,
-            "folder": str(self.folder), "home": str(self.home)})}
+            "folder": str(self.folder), "home": str(self.home)}
+        if self.revision:
+            fields["revision"] = self.revision
+        if isinstance(self.settings, models_registry.LaunchSettings):
+            fields["settings"] = self.settings
+        if isinstance(self.fork, ProducerForkReceipt):
+            fields["fork"] = vars(self.fork)
+        if isinstance(self.owner_generation, int):
+            fields["owner_generation"] = self.owner_generation
+        if self.live_transfer:
+            fields["live_transfer"] = True
+        return {**base, self.environment_key: json.dumps(fields)}
 
     def expected_launch(self, entry: NativePaneLaunch) -> CurrentLaunch:
         expected = cast(CurrentLaunch, entry.copy())
@@ -166,12 +198,45 @@ class ProducerLaunchFromStaff(Enum):
 
 def process_producer_launch_request(member: staff.StaffId) -> ProducerLaunchRequest | ProducerLaunchFromStaff:
     """Read the launch request from the publisher's process environment."""
-    encoded = os.environ.get(PRODUCER_LAUNCH_REQUEST_ENV + member.encode().hex())
+    encoded = os.environ.get(producer_launch_request_key(member))
     if encoded is None:
         return ProducerLaunchFromStaff.CURRENT
-    request = cast(dict[str, str], json.loads(encoded))
-    return ProducerLaunchRequest(staff.StaffId(request["member"]), staff.StaffId(request["session"]),
-        cast(Literal["claude", "codex"], request["kind"]), Path(request["folder"]), Path(request["home"]))
+    request = cast(ProducerLaunchRequestFields, json.loads(encoded))
+    settings = request.get("settings")
+    fork = request.get("fork")
+    return ProducerLaunchRequest(request["member"], request["session"], request["kind"],
+        Path(request["folder"]), Path(request["home"]),
+        settings=models_registry.LaunchSettings(*settings) if settings is not None else ProducerOwnerFromStaff.CURRENT,
+        revision=request.get("revision", ""), fork=ProducerForkReceipt(**fork) if fork is not None else ProducerOwnerFromStaff.CURRENT,
+        owner_generation=request.get("owner_generation", ProducerOwnerFromStaff.CURRENT),
+        live_transfer=request.get("live_transfer", False))
+
+
+def producer_launch_request_key(member: staff.StaffId) -> str:
+    return PRODUCER_LAUNCH_REQUEST_ENV + member.encode().hex()
+
+
+class ProducerForkFields(TypedDict):
+    source_member: staff.StaffId
+    source_session: staff.StaffId
+    clone_member: staff.StaffId
+    clone_session: staff.StaffId
+    pid: int
+    started: str
+    pane: str
+
+
+class ProducerLaunchRequestFields(TypedDict):
+    member: staff.StaffId
+    session: staff.StaffId
+    kind: Literal["claude", "codex"]
+    folder: str
+    home: str
+    settings: NotRequired[tuple[Literal["claude", "codex"], str, str, str]]
+    revision: NotRequired[str]
+    fork: NotRequired[ProducerForkFields]
+    owner_generation: NotRequired[int]
+    live_transfer: NotRequired[bool]
 
 
 @contextmanager
@@ -576,7 +641,7 @@ def _validated_launch(path: Path, pane_id: str, value: object, *, required_strin
     else:
         _ = saved_kind(cast(NativePaneLaunch, cast(object, launch)))
     for field in ("pane_id", "session_id", "staff_id", "config_dir", "cwd", "name", "model", "written_at",
-                  "retirement_write_id"):
+                  "retirement_write_id", "profile_revision"):
         if field not in launch and field not in required_strings:
             continue
         if not isinstance(launch.get(field), str):
@@ -831,6 +896,8 @@ def write(path: Path, launch: PaneLaunch, *, sources: Sequence[Path] = ()) -> No
                 return
             request = process_producer_launch_request(owner.id)
             if isinstance(request, ProducerLaunchRequest) and request.session != native_session:
+                if isinstance(request.settings, models_registry.LaunchSettings):
+                    raise ValueError("producer start expectation names another conversation")
                 request = ProducerLaunchFromStaff.CURRENT
             _publish_producer(path, launch, owner, membership, sources, request)
             return
@@ -860,6 +927,8 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
             raise ValueError("producer publication is older than its current binding")
     pid, generation = launch.get("pid"), launch.get("proc_start", "")
     if not isinstance(pid, int) or isinstance(pid, bool) or not generation:
+        if isinstance(request, ProducerLaunchRequest) and isinstance(request.settings, models_registry.LaunchSettings):
+            raise ValueError("producer publication has no native process evidence")
         if previous:
             current = records[path.absolute()].get(launch["pane_id"])
             if current is None or current.get("producer_binding", False):
@@ -879,22 +948,43 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
         raise ValueError("producer publication does not match the current process")
     expected = observed_launch.copy()
     expected["session_id"] = owner.id
-    expected["kind"] = models_registry.producer_launch_settings(
-        configuration=_producer_publication_configuration.get()).kind
     if isinstance(request, ProducerLaunchRequest):
         if request.member != owner.id or request.session != owner.current_session:
             raise ValueError("producer start expectation names another conversation")
         expected["cwd"] = str(request.folder)
         if request.kind != saved_kind(observed_launch):
             raise ValueError("producer publication uses another backend")
+        expected["kind"] = request.kind
         variable = "CODEX_HOME" if saved_kind(observed_launch) == "codex" else "CLAUDE_CONFIG_DIR"
         process_home = Path(observed.environment.get(variable) or Path.home() / (".codex" if saved_kind(observed_launch) == "codex" else ".claude"))
         if process_home.resolve() != request.home.resolve():
             raise ValueError("producer publication uses another account")
-    elif isinstance(owner.worktree, staff.PresentWorktree):
-        expected["cwd"] = str(owner.worktree.path)
-    elif newest is not None:
-        expected["cwd"] = current_launch(newest, membership)["cwd"]
+        if isinstance(request.settings, models_registry.LaunchSettings):
+            if not request.revision or request.settings.kind != request.kind:
+                raise ValueError("producer publication has no bound profile revision")
+            if request.live_transfer:
+                from scripts.agents import set_model
+                from scripts.herdr.herdr import Herdr
+
+                set_model.verify_live_pane_profile(Herdr(path.stem), launch["pane_id"], owner.current_session,
+                                                   request.settings)
+            else:
+                from scripts.agents import pane_record
+
+                pane_record.verify_native_profile(request.settings, pane_record.process_arguments(pid),
+                                                  observed.environment, request.home)
+        if isinstance(request.fork, ProducerForkReceipt):
+            fork = request.fork
+            if ((fork.clone_member, fork.clone_session, fork.pid, fork.started, fork.pane)
+                    != (owner.id, owner.current_session, pid, generation, launch["pane_id"])):
+                raise ValueError("producer publication does not match the fork receipt")
+    else:
+        expected["kind"] = models_registry.producer_launch_settings(
+            configuration=_producer_publication_configuration.get()).kind
+        if isinstance(owner.worktree, staff.PresentWorktree):
+            expected["cwd"] = str(owner.worktree.path)
+        elif newest is not None:
+            expected["cwd"] = current_launch(newest, membership)["cwd"]
     _usable_replacement(path, ResumeAttempt(launch["pane_id"], launch), observed_launch,
                         VerifiedResume(expected, frozenset({owner.id, owner.current_session}), membership), same_pane=False)
     place = cast(Callable[[int], object], import_module("scripts.herdr.herdr").herdr_place_of)(pid)
@@ -905,6 +995,8 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
         raise ValueError("producer process changed before publication")
     committed = retained_launch(launch, membership)
     committed["producer_binding"] = True
+    if isinstance(request, ProducerLaunchRequest) and request.revision:
+        committed["profile_revision"] = request.revision
     updates = {source: entries.copy() for source, entries in records.items()}
     for source, entries in records.items():
         prior = {pane for pane, entry in entries.items()
@@ -931,6 +1023,24 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
         for pane in dropped:
             del updates[source][pane]
     updates[path.absolute()][launch["pane_id"]] = committed
+    if isinstance(request, ProducerLaunchRequest) and isinstance(request.settings, models_registry.LaunchSettings):
+        latest = staff.authority_snapshot()
+        current_owner = latest.by_id(request.member)
+        if (current_owner is None or current_owner.current_session != request.session
+                or current_owner.ownership != owner.ownership
+                or (isinstance(request.owner_generation, int) and
+                    (not isinstance(current_owner.ownership, staff.RecordedOwnership)
+                     or current_owner.ownership.generation != request.owner_generation))):
+            raise ValueError("producer owner changed before publication")
+        if isinstance(request.fork, ProducerForkReceipt):
+            source = latest.by_id(request.fork.source_member)
+            if (source is None or source.id == current_owner.id or source.current_session != request.fork.source_session
+                    or current_owner.clone_of != staff.ProducerClone(source.id)):
+                raise ValueError("producer fork source changed before publication")
+        current = process_reader.native_process(pid, saved_kind(observed_launch))
+        if (current.current_identity != observed.current_identity or current.started != generation
+                or current.environment != observed.environment):
+            raise ValueError("producer process changed before publication")
     changed = {source: entries for source, entries in updates.items() if entries != records[source]}
     if len(changed) > 1:
         journal = path.parent / ".producer-publication"

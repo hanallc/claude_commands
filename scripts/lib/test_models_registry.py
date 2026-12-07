@@ -17,7 +17,7 @@ from threading import Event, get_ident
 import unittest
 from contextlib import contextmanager, redirect_stderr
 from collections.abc import Generator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TextIO, cast, final, override
 from unittest.mock import patch
@@ -194,7 +194,7 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
         self.seed()
         original = self.git("rev-parse", "HEAD").stdout.strip()
         owner = models_registry.resolve_profile_owner("designer", "i1716-registry-1-layout", staff.StaffSnapshot(()))
-        replacement = models_registry.ProducerProfile("claude", "opus", "high")
+        replacement = models_registry.role_profile("claude", "opus", "high")
         environment = {**self.environment, "CONF_DIR": str(path.parent), "XDG_STATE_HOME": str(self.root / "state"),
                        "MODELS_CONFIG_PUBLISH": "1", "MODELS_CONFIG_TIER_ONLY": "1"}
         with patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path):
@@ -228,7 +228,7 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
         merge_head = self.repo / ".git/MERGE_HEAD"
         hook = self.write(self.repo / land_main.HOOK_PATH, f'printf "%s\\n" "{original}" > .git/MERGE_HEAD\n')
         owner = models_registry.resolve_profile_owner("designer", "i1716-registry-1-layout", staff.StaffSnapshot(()))
-        replacement = models_registry.ProducerProfile("claude", "opus", "high")
+        replacement = models_registry.role_profile("claude", "opus", "high")
         environment = {**self.environment, "CONF_DIR": str(path.parent), "XDG_STATE_HOME": str(self.root / "state"),
                        "MODELS_CONFIG_PUBLISH": "1", "MODELS_CONFIG_TIER_ONLY": "1"}
         with patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path):
@@ -674,13 +674,13 @@ class LaunchSettingsTests(unittest.TestCase):
                 self.assertEqual(new.settings, old.settings)
 
     @staticmethod
-    def namesake_units(name: str) -> staff.StaffSnapshot:
-        parents = tuple(staff.StaffRow(staff.StaffId(f"i1716-registry-1-{side}"), "showrunner", side, staff.StaffRoot(),
-                                      current_session=staff.StaffId(f"i1716-registry-1-session-{side}"))
+    def namesake_units(name: str, *, phase: int = 1) -> staff.StaffSnapshot:
+        parents = tuple(staff.StaffRow(staff.StaffId(f"i1716-registry-{phase}-{side}"), "showrunner", side, staff.StaffRoot(),
+                                      current_session=staff.StaffId(f"i1716-registry-{phase}-session-{side}"))
                         for side in ("east#1", "west%231"))
-        units = tuple(staff.StaffRow(staff.StaffId(f"i1716-registry-1-unit-{index}"), "unit", name,
+        units = tuple(staff.StaffRow(staff.StaffId(f"i1716-registry-{phase}-unit-{index}"), "unit", name,
                                     staff.ReportsTo(parent.id),
-                                    current_session=staff.StaffId(f"i1716-registry-1-session-unit-{index}"))
+                                    current_session=staff.StaffId(f"i1716-registry-{phase}-session-unit-{index}"))
                       for index, parent in enumerate(parents))
         return staff.StaffSnapshot((*parents, *units))
 
@@ -703,7 +703,7 @@ class LaunchSettingsTests(unittest.TestCase):
             with self.subTest(parent=parent.name):
                 unverified = models_registry.resolve_profile("unit", row.name, parent.name, row.id, "", base)
                 self.assertEqual(unverified, self.unit_profile(east))
-        profile = models_registry.ProducerProfile("codex", "gpt-test", "medium")
+        profile = models_registry.role_profile("codex", "gpt-test", "medium")
         edit = models_registry.prepare_profile_edit("unit", east, "", base, profile)
         _ = models_registry.apply_profile_edit(edit, east)
         self.assertEqual(registry_rows.parse_role_key(self.unit_profile(east).key).components, ("east#1", name))
@@ -723,7 +723,7 @@ class LaunchSettingsTests(unittest.TestCase):
         intent = "i1716-registry-1-launch-west"
         owner = models_registry.prospective_unit_owner(name, records.rows[1].id, intent, before_enrollment)
         snapshot = models_registry.preview_snapshot()
-        profile = models_registry.ProducerProfile("codex", "gpt-test", "high")
+        profile = models_registry.role_profile("codex", "gpt-test", "high")
         edit = models_registry.prepare_profile_edit("unit", owner, "", snapshot, profile)
         _ = write_registry(self.path, {"production.claude": {"director": "opus:high"}}, update=True)
         concurrent_text = self.path.read_text()
@@ -734,8 +734,39 @@ class LaunchSettingsTests(unittest.TestCase):
         _ = models_registry.apply_profile_edit(edit, owner)
         east = models_registry.resolve_profile_owner("unit", records.rows[2].id, records)
         west = models_registry.resolve_profile_owner("unit", records.rows[3].id, records)
-        self.assertEqual(self.unit_profile(east).triple, models_registry.ProducerProfile("claude", "sonnet", "high"))
+        self.assertEqual(self.unit_profile(east).triple, models_registry.role_profile("claude", "sonnet", "high"))
         self.assertEqual(self.unit_profile(west).triple, profile)
+
+    def test_second_unit_inherits_after_a_rekey_preserves_the_first_override(self) -> None:
+        name = "i1716-registry-5-namesake"
+        records = self.namesake_units(name, phase=5)
+        before_enrollment = staff.StaffSnapshot(records.rows[:3])
+        bare = f"unit.{name}"
+        _ = write_registry(self.path, {"roles": {"unit": "claude:opus:high", bare: "codex:gpt-test:"},
+                                      "role_service_tiers": {bare: "flex"}})
+        intent = "i1716-registry-5-launch-west"
+        owner = models_registry.prospective_unit_owner(name, records.rows[1].id, intent, before_enrollment)
+        edit = models_registry.prepare_unit_rekey(owner, models_registry.preview_snapshot())
+        _ = write_registry(self.path, {"roles": {bare: "codex:gpt-test:high"}}, update=True)
+        concurrent_text = self.path.read_text()
+        with self.assertRaisesRegex(ValueError, "configuration.*changed after preview"):
+            _ = models_registry.apply_unit_rekey(edit, owner)
+        self.assertEqual(self.path.read_text(), concurrent_text)
+        _ = write_registry(self.path, {"roles": {bare: "codex:gpt-test:"}}, update=True)
+        fresh = models_registry.prepare_unit_rekey(owner, models_registry.preview_snapshot())
+        rival = replace(records.rows[2], id=staff.StaffId("i1716-registry-5-rival"))
+        changed = models_registry.prospective_unit_owner(
+            name, records.rows[1].id, intent, staff.StaffSnapshot((*records.rows[:2], rival)))
+        with self.assertRaisesRegex(ValueError, "ownership.*changed after preview"):
+            _ = models_registry.apply_unit_rekey(fresh, lambda: changed)
+        saved = models_registry.apply_unit_rekey(fresh, owner)
+        self.assertNotIn(bare, models_registry.parse_registry(saved.text)["roles"])
+        east = models_registry.resolve_profile_owner("unit", records.rows[2].id, records)
+        west = models_registry.resolve_profile_owner("unit", records.rows[3].id, records)
+        self.assertEqual(self.unit_profile(east).settings, ("codex", "gpt-test", "", "flex"))
+        self.assertIsInstance(self.unit_profile(east).triple.effort, models_registry.NativeDefaultEffort)
+        self.assertEqual(self.unit_profile(west).settings, ("claude", "opus", "high", ""))
+        self.assertEqual(self.unit_profile(west).key, "unit")
 
     def test_launch_settings_match_shell_role_resolution_and_tier_precedence(self) -> None:
         # Neither resolver has a branch for one key name, so each section checks one or two keys.

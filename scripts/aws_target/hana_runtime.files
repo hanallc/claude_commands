@@ -16,6 +16,7 @@ scripts/agents/member_launch.py
 scripts/agents/pane_record.py
 scripts/agents/remote.py
 scripts/agents/session_types.py
+scripts/agents/set_model.py
 scripts/agents/shutdown_record.py
 scripts/agents/staff_record.py
 scripts/agents/stop_results.py
@@ -210,6 +211,7 @@ scripts/production/hold_registry.py
 scripts/production/production_doc.py
 scripts/production/production_names.py
 scripts/production/session_labels.py
+scripts/production/session_pane.py
 scripts/production/session_staff.py
 scripts/production/showrunners.py
 scripts/production/staff.py

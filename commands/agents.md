@@ -98,6 +98,9 @@ A repeated command prints `unchanged` when no cleanup record or selected resourc
 ## Set a model
 
 `agents set-model units sol high` sets the group default. Add `--dry-run` to preview the change.
+Add `--member NAME` to select one member. Use a staff ID or `SHOWRUNNER/UNIT` to select a namesake unit.
+Use `agents set-model units --member STAFF_ID --remove-override` to remove the selected override.
+The command reports the inherited profile after removal.
 
 `astra-designer` and `astra-reviewer` save the role default and update live sessions for that role.
 The command reports each session that it cannot update.

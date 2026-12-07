@@ -65,6 +65,63 @@ ANCESTOR_LIMIT = 16
 PROC = Path(os.environ.get("HERDR_PROC", "/proc"))
 
 
+def _codex_profile_arguments(arguments: Sequence[str]) -> tuple[str, str]:
+    model, effort = "", ""
+    remaining = iter(arguments)
+    for argument in remaining:
+        if argument == "--":
+            break
+        flag, equals, value = argument.partition("=")
+        if flag in ("-m", "--model"):
+            model = value if equals else next(remaining, "")
+        elif flag in ("-c", "--config"):
+            key, _, setting = (value if equals else next(remaining, "")).partition("=")
+            if key.strip() == "model":
+                model = setting.strip().strip('\"\'')
+            elif key.strip() == "model_reasoning_effort":
+                effort = setting.strip().strip('\"\'')
+    return model, effort
+
+
+def verify_native_profile(settings: models_registry.LaunchSettings, arguments: Sequence[str],
+                          environment: Mapping[str, str], home: Path) -> None:
+    """Check the account home, model, and effort of a native process."""
+    variable = "CODEX_HOME" if settings.kind == "codex" else "CLAUDE_CONFIG_DIR"
+    configured = environment.get(variable)
+    if configured:
+        actual_home = Path(configured)
+    else:
+        actual_home = Path(environment.get("HOME", str(Path.home()))) / f".{settings.kind}"
+    if actual_home.resolve() != home.resolve():
+        raise ValueError("the native process uses another account home")
+    expected_model = settings.model
+    if settings.kind == "codex":
+        model, effort = _codex_profile_arguments(arguments)
+    else:
+        flags = parse_claude_flags(arguments)
+        model, effort = flags.value(frozenset({"--model"})), flags.value(frozenset({"--effort"}))
+        if model != expected_model:
+            expected_model = models_registry.claude_model(expected_model, environment)
+    if (model, effort) != (expected_model, settings.effort):
+        raise ValueError(f"the native process uses {model}:{effort}. Expected {expected_model}:{settings.effort}.")
+
+
+def producer_launch_request(row: staff.StaffRow, native: staff.StaffId, folder: Path, home: Path,
+                            settings: models_registry.LaunchSettings,
+                            configuration: models_registry.LaunchModelConfiguration, *,
+                            fork: pane_launch.ProducerForkReceipt | pane_launch.ProducerOwnerFromStaff =
+                            pane_launch.ProducerOwnerFromStaff.CURRENT) -> pane_launch.ProducerLaunchRequest:
+    """Bind a producer publication to the staff owner and launch profile."""
+    generation = (row.ownership.generation if isinstance(row.ownership, staff.RecordedOwnership)
+                  else pane_launch.ProducerOwnerFromStaff.CURRENT)
+    profile = (settings if isinstance(fork, pane_launch.ProducerForkReceipt)
+               or models_registry.producer_profile_is_bound(row.name, configuration)
+               else pane_launch.ProducerOwnerFromStaff.CURRENT)
+    revision = configuration.revision if isinstance(profile, models_registry.LaunchSettings) else ""
+    return pane_launch.ProducerLaunchRequest(row.id, native, settings.kind, folder, home, settings=profile,
+                                             revision=revision, fork=fork, owner_generation=generation)
+
+
 def record_directory() -> Path:
     """Use the configured store, including an explicit binding by an embedded caller."""
     return RECORD_DIR
@@ -321,7 +378,9 @@ def configured_resume_arguments(entry: PaneLaunch, identity: str, name: str,
         return member_launch.codex_command(arguments, operation="resume", identity=identity, settings=settings).arguments
     current.update(kind=settings.kind, session_id=identity, name=name, model=settings.model)
     arguments = _resume_arguments(current, claude_settings=ClaudeResumeSettings(model=settings.model), mode=mode)
-    arguments.extend(("--effort", settings.effort, *models_registry.compact_window_arguments("producer", configuration=configuration)))
+    if settings.effort:
+        arguments.extend(("--effort", settings.effort))
+    arguments.extend(models_registry.compact_window_arguments("producer", configuration=configuration))
     return arguments
 
 
