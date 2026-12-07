@@ -3023,6 +3023,9 @@ if actual != sys.argv[1]:
     except worker_lifecycle.OperationDeadlineExpired:
         # The claims are gone, so the watcher reads the block itself.
         block_present = True
+    except StateReadError as error:
+        print(f"warning: block state unreadable after release: {error}", file=sys.stderr)
+        block_present = False
     if block_present:
         start_watcher(paths)
     return ClaimsReleased(len(owned), tuple(transfers), fence_missing=fence_missing)

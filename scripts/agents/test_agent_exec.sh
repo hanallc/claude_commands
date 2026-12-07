@@ -47,7 +47,7 @@ login = "workers@example.invalid"
 home = Path.home() / ".codex1"
 home.mkdir()
 write_codex_auth(home, login)
-_ = (notes / "codex 1.md").write_text(f"---\nlogin: {login}\n---\n")
+_ = (notes / "codex1.md").write_text(f"---\nlogin: {login}\n---\n")
 accounts.set_role("workers", "codex1")
 PYTHON
 export CLAUDE_CONFIG_DIR="$HOME/.claude2"

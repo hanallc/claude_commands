@@ -3517,6 +3517,17 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.check_director_claim_expires(key, batch, at)
                 self.assertFalse(queue.exists())
 
+    def test_director_group_does_not_retry_with_a_timestamp_only_claim(self) -> None:
+        at = self.director_batch()
+        key, batch, _ = self.pending_director_group(at, ready=True)
+        with send.key_states() as states:
+            state = states[batch.receipt]
+            assert "pending" in state
+            timestamp = (at + timedelta(seconds=10)).isoformat()
+            state["last"]["session:other"] = timestamp
+            state["pending"]["session:other"] = timestamp
+        self.check_director_claim_expires(key, batch, at)
+
     def test_director_group_expires_with_a_staff_copy_in_a_former_session_queue(self) -> None:
         at = self.director_batch()
         key, batch, _ = self.pending_director_group(at, ready=True)
@@ -9424,6 +9435,23 @@ with open(sys.argv[1], "a") as lock:
                     first.assert_called_once()
                 with mock.patch.object(send, "now", return_value=started + timedelta(seconds=limit + 2)):
                     self.assertEqual(send.send(options).outcome, "sent" if target == "recipient" else "skipped")
+
+    def test_legacy_pending_timestamp_uses_the_default_delivery_limit(self) -> None:
+        self.session("recipient", "Recipient")
+        started = send.now()
+        path = self.root / "keys.json"
+        state = {"last": {"staff:recipient": started.isoformat()},
+                 "pending": {"staff:recipient": started.isoformat()}}
+        _ = path.write_text(json.dumps({"notice": state}))
+        before = path.read_bytes()
+        options = local_options(["--to", "recipient", "--key", "notice", "--repeat-minutes", "30", "--text", "Notice"])
+        with mock.patch.object(send, "now", return_value=started + timedelta(seconds=send.delivery_timeout() - 1)):
+            self.assertEqual(send.send(options).outcome, "pending")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.relayed, [])
+        with mock.patch.object(send, "now", return_value=started + timedelta(seconds=send.delivery_timeout() + 1)):
+            self.assertEqual(send.send(options).outcome, "sent")
+        self.assertEqual(len(self.relayed), 1)
 
     def test_staff_claim_blocks_its_successor_until_the_first_attempt_fails(self) -> None:
         self.session("before", "resources")

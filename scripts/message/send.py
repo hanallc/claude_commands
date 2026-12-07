@@ -514,7 +514,7 @@ class LegacyWorkerPaneTarget(TypedDict):
 class KeyState(TypedDict):
     # Map each recipient to its claim time. A failed send releases its claim.
     last: dict[str, str]
-    pending: NotRequired[dict[str, PendingDelivery]]
+    pending: NotRequired[dict[str, str | PendingDelivery]]
     acknowledged: NotRequired[str]
     clearing: NotRequired[Emergency]
     clearings: NotRequired[dict[str, Emergency]]
@@ -1355,25 +1355,13 @@ def write_key_states(states: KeyStates) -> None:
 
 def read_key_states(*, require_readable: bool = False) -> KeyStates:
     try:
-        raw = cast(object, json.loads((STATE / "keys.json").read_text(encoding="utf-8")))
+        return cast(KeyStates, json.loads((STATE / "keys.json").read_text(encoding="utf-8")))
     except FileNotFoundError:
         return {}
     except (OSError, ValueError):
         if require_readable:
             raise
         return {}
-    for value in as_dict(raw).values():
-        state = as_dict(value)
-        pending = as_dict(state.get("pending"))
-        for recipient, attempt in tuple(pending.items()):
-            if isinstance(attempt, dict):
-                continue
-            del pending[recipient]
-            # A timestamp from an invalid attempt cannot confirm delivery.
-            last = as_dict(state.get("last"))
-            if recipient in last and last[recipient] == attempt:
-                del last[recipient]
-    return cast(KeyStates, raw)
 
 
 @contextmanager
@@ -2128,7 +2116,7 @@ def read_director_group_archive(path: Path, group_id: str) -> DirectorGroupArchi
 
 
 def director_group_has_pending_claim(state: KeyState, *, include_early: bool = False) -> bool:
-    return any(attempt.get("once_per_key") and "postmaster" in attempt
+    return any(isinstance(attempt, dict) and attempt.get("once_per_key") and "postmaster" in attempt
                and (include_early or director_relay_limit_reached(attempt))
                for attempt in state.get("pending", {}).values())
 
@@ -2345,8 +2333,9 @@ def codex_pane_unconfirmed(pending: dict[str, PendingDelivery], addresses: tuple
 
 
 def pending_deliveries(state: KeyState) -> dict[str, PendingDelivery]:
-    """Return a copy of the pending entries."""
-    return dict(state.get("pending", {}))
+    """Read legacy pending timestamps with the default delivery limit."""
+    return {recipient: PendingDelivery(started=mark, limit_seconds=delivery_timeout()) if isinstance(mark, str) else mark
+            for recipient, mark in state.get("pending", {}).items()}
 
 
 def release_postmaster_claim(state: KeyState, recipient: str, pending: PendingDelivery) -> None:

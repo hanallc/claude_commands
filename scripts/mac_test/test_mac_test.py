@@ -2769,6 +2769,24 @@ subprocess.run = expire_gh
         self.assertEqual(command[-1], "watch")
         self.assertEqual(self.block_state()["state"], "pending")
 
+    def test_release_reports_transfers_when_the_block_record_is_unreadable(self) -> None:
+        child = self.start_child()
+        self.claim(child)
+        claim = self.state_directory / "run.json"
+        transfers = [{"operation": "ssh_activity", "sent_bytes": 20, "received_bytes": 5, "complete": True}]
+        record = self.run_state()
+        _ = claim.write_text(json.dumps({**record, "transfers": transfers}))
+        block = self.state_directory / "block.json"
+        contents = json.dumps({"holder": "alice", "session": None, "for": "rendering",
+                               "since": datetime.now(timezone.utc).isoformat(), "state": "active"})
+        _ = block.write_text(contents)
+
+        released = self.release_record(record)
+        self.assertFalse(claim.exists())
+        self.assert_command(released, 0, "copy_bytes=" + json.dumps(transfers) + "\n",
+                            f"warning: block state unreadable after release: {block} has an invalid block record\n")
+        self.assertEqual(block.read_text(), contents)
+
     def test_release_start_does_not_import_offload(self) -> None:
         child = self.start_child()
         self.claim(child)
