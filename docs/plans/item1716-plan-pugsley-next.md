@@ -4,10 +4,10 @@
 
 nate's rule: a phase gets at most three repair rounds. These rare cases are no worse than main. They are due at the item 1716 phase 4 checkpoint.
 
-- [ ] **A delivery accepted before its ID is saved can repeat on the successor** (F006)
-  - Target: `scripts/message/send.py`, `scripts/production/staff.py`
-  - Why needed: if the receipt write fails after the transport accepts a delivery, and the owner then changes, a retry can deliver the same ID again.
-  - Completion condition: settlement reads the saved attempt under the staff lock (token and generation). It confirms an accepted attempt, releases a rejected one and keeps an unproved one. A test makes the receipt write fail after acceptance, changes the owner, retries, and counts one delivery.
+- [ ] **A delivery can stay pending after transport acceptance** (F006)
+  - Target: `scripts/message/send.py`, `scripts/production/staff.py`, `scripts/accounts/test_unit_watchdog.py`
+  - Why needed: if transport accepts the delivery and the proof write fails, the started reservation stays unproved.
+  - Completion condition: settle only from durable transport evidence for the same attempt. Fail the proof write after acceptance, transfer the owner and retry. Require one transport acceptance and a pending result until matching evidence becomes available.
   - Revealed by: Phase 1 review, rounds 1 to 4.
 
 - [ ] **A Claude once-per-key retry can acknowledge an unsettled receipt** (F032)
@@ -22,8 +22,8 @@ nate's rule: a phase gets at most three repair rounds. These rare cases are no w
   - Completion condition: the broadcast prints the retry command for each uncertain peer send. A test loses the only peer reply and reads the printed command.
   - Revealed by: Phase 1 round 3 closure review.
 
-- [ ] **The printed broadcast retry repeats successful legacy sends** (F034, minor)
-  - Target: `scripts/production/broadcast.py`
-  - Why needed: the retry runs the full selection again, and the legacy path passes no delivery ID. This is the same as a rerun on main.
-  - Completion condition: a retry skips legacy recipients that the first run reached. A test retries a partial legacy broadcast and counts one send for each recipient.
+- [ ] **The printed broadcast retry can repeat a legacy send** (F034)
+  - Target: `scripts/production/broadcast.py`, `scripts/production/test_broadcast.py`
+  - Why needed: the retry repeats the selection, and a lost peer reply can hide a successful legacy send.
+  - Completion condition: keep ordinary legacy sends unchanged. Exclude accepted legacy sends from the printed retry and report any legacy outcome that remains uncertain. Execute the printed command after losing the only peer reply in a mixed broadcast. Require one send per accepted recipient and delivery to each recorded recipient that still needs it.
   - Revealed by: Phase 1 round 3 closure review.
