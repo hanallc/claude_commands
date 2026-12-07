@@ -1213,13 +1213,23 @@ def _in_live_test_runs(paths: Collection[Path]) -> bool:
         return False
     live = live_build_root()
 
+    def gate_level(parts: tuple[str, ...]) -> bool:
+        # A gate keeps its folders in test-runs/<checkout identity> at the live root (test_runs_parent).
+        for length in (2, 3):
+            identity = parts[1:1 + length]
+            if (len(identity) == length and len(parts) - length <= 2
+                    and isinstance(parse_resolved_form(live.joinpath(*identity), live),
+                                   (BuildCopy, WorktreeOutput, MainOutput))):
+                return True
+        return False
+
     def run_level(path: Path) -> bool:
         if not path.is_relative_to(live):
             return False
         parts = path.relative_to(live).parts
         marks = [index for index, part in enumerate(parts) if part in (TEST_RUNS_NAME, GATE_TEST_RUNS_NAME)]
         # Only the folder, a run folder or a removal stage; a fixture inside a run keeps the strict rule.
-        return bool(marks) and len(parts) - marks[-1] <= 2
+        return bool(marks) and (len(parts) - marks[-1] <= 2 or (marks[-1] == 0 and gate_level(parts)))
 
     return all(run_level(path) for path in paths)
 
