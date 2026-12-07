@@ -14326,6 +14326,7 @@ const until=async(test,message)=>{
   const labels=[...rows.querySelectorAll('dt')].map(label=>label.textContent);
   const expectedLabels=roles.map(([label])=>label);
   if(linked) expectedLabels.push('Item');
+  expectedLabels.push('Requested');
   check(labels.join()===expectedLabels.join(),'The action card has incorrect row labels: '+key);
   const names=[...rows.querySelectorAll('dd .staff-name')];
   check(names.length===roles.length && roles.every(([,name,color],i)=>
