@@ -465,7 +465,7 @@ class SetModelTests(unittest.TestCase):
                     self.assert_panes(self.invoke("producers", "sol", panes=(pane,)), 1, f"brain: {problem}\n")
 
     def test_f002_rejects_an_incorrect_claude_footer(self) -> None:
-        for status in ("", "Fable 5.2 high", "Fable 5.2", "Opus 5.5 medium"):
+        for status in ("", "Fable 5.2 high", "Fable 5.2", "Opus 5.5 medium", "claude1 | Opus 5.5 h…"):
             with self.subTest(status=status):
                 FakeHerdr.calls.clear()
                 fixture = FakePane("claude", "Fixture history", status="Fable 5.2 medium", final_status=status,
@@ -476,16 +476,19 @@ class SetModelTests(unittest.TestCase):
                 self.assertEqual([call[-1] for call in FakeHerdr.calls], [OPUS_COMMAND, "/effort high"])
 
     def test_claude_confirms_working_pane_when_the_footer_changes(self) -> None:
-        for scenario, expected_code, expected_output in (
-            ("live viewport", 0, "100 percent\n"),
-            ("scrolled viewport", 0, "100 percent\n"),
-            ("process check timed out", 1, "brain: the screen did not confirm the model and effort\n"),
+        for scenario, scrolled, ellipsis, expected_code, expected_output in (
+            ("live viewport", False, "", 0, "100 percent\n"),
+            ("scrolled viewport", True, "", 0, "100 percent\n"),
+            ("narrow viewport", False, "…", 0, "100 percent\n"),
+            ("narrow scrolled viewport", True, " …", 0, "100 percent\n"),
+            ("process check timed out", False, "", 1, "brain: the screen did not confirm the model and effort\n"),
         ):
             with self.subTest(scenario=scenario):
                 FakeHerdr.calls.clear()
                 fixture = FakePane("claude", "Fixture history", status="Fable 5.2 medium",
                                    agent_status=herdr.AgentStatus.WORKING, refuses=True)
-                pane = self.row("brain", fixture)
+                name = MOVE_FIXTURE + "footer" if ellipsis else "brain"
+                pane = self.row(name, fixture)
                 waited_for: list[str] = []
                 now = time.monotonic()
 
@@ -493,10 +496,11 @@ class SetModelTests(unittest.TestCase):
                     del seconds
                     command = FakeHerdr.calls[-1][-1]
                     waited_for.append(command)
-                    if command == "/effort high" and scenario == "scrolled viewport":
+                    if command == "/effort high" and scrolled:
                         fixture.scrolled_up = True
                     if waited_for.count(command) == 2:
-                        fixture.status = "Opus 5.5 medium" if command == OPUS_COMMAND else "Opus 5.5 high"
+                        status = "Opus 5.5 medium" if command == OPUS_COMMAND else "Opus 5.5 high"
+                        fixture.status = f"claude1 | {status}{ellipsis}" if ellipsis else status
 
                 def check_process(pane_id: str, kind: str, timeout: float, *,
                                   pane_row: object = None) -> herdr.NativeAgentProcess:
