@@ -1595,7 +1595,7 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
             "outcome": "reused",
             "status": 0,
             "cached": True,
-            "wait_before_first_step_s": 3,
+            "wait_s": 3,
             "wall_s": 0,
             "build_s": None,
             "saved_s": 42,
@@ -1656,7 +1656,7 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
         self.assertEqual(result.returncode, 0, result.stderr)
         call_record = self.records()[-1]
         self.assertEqual(call_record["token_wait_s"], 4)
-        self.assertEqual(call_record["wait_before_first_step_s"], 9)
+        self.assertEqual(call_record["wait_s"], 9)
 
     def test_later_memory_wait_preserves_the_cargo_token_interval(self) -> None:
         directory = self.base / "waits"
@@ -1673,7 +1673,7 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
         measured = self.record(*args, extra={"BUILDLOG_WAIT_DIR": str(directory), "BUILDLOG_TOKEN_WAIT_S": "0"})
         self.assertEqual(measured.returncode, 0, measured.stderr)
         legacy_row, measured_row = self.records()
-        self.assertEqual(measured_row["wait_before_first_step_s"], legacy_row["wait_before_first_step_s"])
+        self.assertEqual(measured_row["wait_s"], legacy_row["wait_s"])
         self.assertEqual(measured_row["token_wait_s"], legacy_row["token_wait_s"])
         self.assertEqual(measured_row["admission_wait_s"], 15)
         self.assertEqual(measured_row["step_wait_s"], {"fmt": 4, "clippy": 11})
@@ -1683,7 +1683,7 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
             holder = report.TokenHolder("previous-call", "unit", "worker",
                                         start + timedelta(seconds=5), start + timedelta(seconds=9))
             attribution = report.attribute_token_wait(str(row["id"]), "unit", "worker", start,
-                report.wait_seconds(row["wait_before_first_step_s"]), report.wait_seconds(row["token_wait_s"]), [holder])
+                report.wait_seconds(row["wait_s"]), report.wait_seconds(row["token_wait_s"]), [holder])
             self.assertEqual(attribution, report.TokenWaitAttribution(0, 4))
 
     def test_ssh_attempts_keep_each_target_and_outcome_after_local_fallback(self) -> None:

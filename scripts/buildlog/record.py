@@ -1346,7 +1346,7 @@ def call(args: list[str]) -> None:
         "outcome": outcome,
         "status": optional_int(status),
         "cached": cached == "1",
-        "wait_before_first_step_s": optional_int(wait) or 0,
+        "wait_s": optional_int(wait) or 0,
         "token_wait_s": optional_int(os.environ.get("BUILDLOG_TOKEN_WAIT_S", "0")) or 0,
         "mac": os.environ.get("BUILDLOG_MAC", ""),
         "mac_reason": os.environ.get("BUILDLOG_MAC_REASON", ""),
@@ -1651,7 +1651,7 @@ def backfill(args: list[str]) -> None:
             # ran and reused exit 0 by definition; a failure's status was never written down.
             "status": 0 if outcome in ("ran", "reused") else None,
             "cached": True,
-            "wait_before_first_step_s": event["wait_s"],
+            "wait_s": event["wait_s"],
             "wall_s": event["wall_s"],
             "build_s": event["build_s"],
             "saved_s": event["saved_s"],

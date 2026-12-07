@@ -536,14 +536,14 @@ def build_folder_waits(connection: sqlite3.Connection, day: str) -> tuple[WaitMe
     calls = fetch(
         connection,
         "SELECT id, token_wait_s, coalesce(worktree_name, '(unknown worktree)'), started_at,"
-        + " coalesce(wait_before_first_step_s, 0), coalesce(worker, '(unknown worker)'), unit_session FROM calls"
+        + " coalesce(wait_s, 0), coalesce(worker, '(unknown worker)'), unit_session FROM calls"
         + " WHERE tool = 'verify.sh' AND started_at >= ? AND started_at < ? AND token_wait_s > 0"
         + f" AND {natedev_call_predicate()}",
         start, end,
     )
     holder_rows = fetch(
         connection,
-        "SELECT id, started_at, coalesce(wait_before_first_step_s, 0), ended_at,"
+        "SELECT id, started_at, coalesce(wait_s, 0), ended_at,"
         + " coalesce(worker, '(unknown worker)'), unit_session"
         + " FROM calls WHERE tool = 'verify.sh' AND ended_at IS NOT NULL AND unit_session IS NOT NULL"
         + " AND ended_at >= ?"
@@ -1262,23 +1262,26 @@ class CallOutcomeTotals:
 def calls_section(connection: sqlite3.Connection, day: str) -> tuple[list[str], str]:
     rows = fetch(
         connection,
-        "SELECT started_at, id, command, worktree_name, wall_s, wait_s, run_s, outcome, saved_s,"
+        "SELECT started_at, id, command, worktree_name, call_s, linked_step_s, outcome, wall_s, saved_s,"
         + f" {natedev_call_predicate('call_times')} FROM call_times"
         + " WHERE tool = 'verify.sh' AND started_at >= ? AND started_at < ?",
         *day_range(day),
     )
-    if not rows:
-        return [], "Agent calls: none."
     rows.sort(key=lambda row: (str(row[0]), str(row[1])))
     zone = user_zone()
     times: list[list[str]] = []
     totals: defaultdict[str, CallOutcomeTotals] = defaultdict(CallOutcomeTotals)
-    for started_at, _, command, worktree, wall, wait, run, outcome, saved, local in rows:
+    for started_at, _, command, worktree, call_s, linked_step_s, outcome, wall, saved, local in rows:
+        try:
+            started = call_time(started_at).astimezone(zone)
+        except ValueError:
+            continue
+        wait, run = index.call_wait_and_run(call_s, linked_step_s)
         times.append([
             " ".join(str(command or "").splitlines()).replace("|", r"\|"),
             " ".join(str(worktree or "").splitlines()).replace("|", r"\|"),
-            call_time(started_at).astimezone(zone).strftime("%Y-%m-%d %H:%M:%S %Z"),
-            seconds(wall) or "unknown",
+            started.strftime("%Y-%m-%d %H:%M:%S %Z"),
+            seconds(call_s) or "unknown",
             seconds(wait) or "unknown",
             seconds(run) or "unknown",
         ])
@@ -1288,6 +1291,8 @@ def calls_section(connection: sqlite3.Connection, day: str) -> tuple[list[str], 
             group.wall_s += wall if isinstance(wall, int | float) else 0.0
             group.saved_s += saved if isinstance(saved, int | float) else 0.0
 
+    if not times:
+        return [], "Agent calls: none."
     outcomes_in_order = [outcome for outcome in OUTCOME_ORDER if outcome in totals]
     outcomes_in_order += sorted(totals.keys() - OUTCOME_ORDER)
     section = ["### Agent calls (verify.sh)", ""]

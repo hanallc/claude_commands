@@ -98,6 +98,7 @@ class ReportSpeedTests(unittest.TestCase):
                     call("saved", started_at=stamp, outcome="reused", saved_s=120, hold_wait_s=0),
                     call("blocked", started_at=stamp, mac="declined", mac_reason="blocked",
                          mac_s=1, target="natedev", hold_wait_s=600, wall_s=40),
+                    call("bad-time", started_at=stamp[:16] + ":badZ", verb="check", command="check bad-time"),
                     step("confirmation", started_at=stamp, ended_at=stamp, call_id="passed",
                          step="nextest", caller="verify", status=1, tests_flaky=2),
                 )))
@@ -113,6 +114,7 @@ class ReportSpeedTests(unittest.TestCase):
                 self.assertIn("Mac when usable: 1 of 1", result.stdout)
                 self.assertIn("| Held target | 10.0 min", result.stdout)
                 self.assertIn("| Mac ran | Mac passed | Mac failed |", result.stdout)
+                self.assertNotIn("check bad-time", result.stdout)
                 print(result.stdout, flush=True)
 
     def test_report_command_refuses_an_unknown_user_zone(self) -> None:
@@ -1603,9 +1605,9 @@ class ReportTests(unittest.TestCase):
                 mac_reason="",
                 mac_s=10.0,
             ),
-            call("mac-lint", command="lint hana", target="mac", wait_s=7, wall_s=16_500),
-            call("mac-check", command="check hana", target="mac", wall_s=35),
-            call("short-wall", command="check widget", target="mac", wall_s=0),
+            call("mac-lint", command="lint hana", target="mac", wall_s=0, ended_at="2026-10-02T16:35:00.000Z"),
+            call("mac-check", command="check hana", target="mac", wall_s=35, ended_at="2026-10-02T12:00:35.000Z"),
+            call("short-wall", command="check widget", target="mac", wall_s=0, ended_at="2026-10-02T12:00:34.000Z"),
         )
         self.write(
             self.root / "Mac" / "2026-10.jsonl",
@@ -1631,7 +1633,7 @@ class ReportTests(unittest.TestCase):
             section,
         )
         self.assertIn(
-            f"| check widget | feature | {report.local_time(STAMP)} | 0.0 s | unknown | unknown |",
+            f"| check widget | feature | {report.local_time(STAMP)} | 34.0 s | unknown | unknown |",
             section,
         )
         self.assertIn(

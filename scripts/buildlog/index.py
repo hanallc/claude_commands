@@ -308,7 +308,7 @@ CALL_COLUMNS: list[Column] = [
     ),
     ("status", "INTEGER", "exit status, NULL when unknown or interrupted"),
     ("cached", "INTEGER", "1 when the call could use a pass record (a worker session's test or lint)"),
-    ("wait_before_first_step_s", "INTEGER", "recorded seconds before the first step"),
+    ("wait_s", "INTEGER", "seconds from script start until the run began"),
     ("token_wait_s", "INTEGER", "seconds spent acquiring the cargo token, a wait that timed out included; 0 when verify.sh sought none"),
     ("mac", "TEXT", "passed (natedev confirmed it; before 2026-10-16), passed_filter, passed_full (ended the call), failed, lost or declined when Mac offload ran or was considered"),
     ("mac_reason", "TEXT", "why Mac offload declined or had no usable result"),
@@ -619,21 +619,11 @@ FROM steps GROUP BY day, host, repo, step, caller""",
 FROM calls GROUP BY day, host, repo, tool, verb, outcome""",
     ),
     "call_times": (
-        "step time and remaining wall time per call, NULL when they cannot be reconciled",
-        """WITH linked AS (
-    SELECT c.id, c.tool, c.command, c.worktree_name, c.started_at, c.wall_s, c.outcome, c.saved_s, c.mac, c.target,
-           CASE WHEN count(s.id) = count(CASE WHEN typeof(s.duration_s) IN ('integer', 'real')
-                                                AND s.duration_s >= 0 THEN 1 END)
-                THEN sum(s.duration_s) END AS linked_step_s
-    FROM calls c LEFT JOIN steps s ON s.call_id = c.id
-    GROUP BY c.started_at, c.id
-), measured AS (
-    SELECT id, tool, command, worktree_name, started_at, wall_s, outcome, saved_s, mac, target,
-           CASE WHEN typeof(wall_s) IN ('integer', 'real') AND linked_step_s <= wall_s THEN linked_step_s END AS run_s
-    FROM linked
-)
-SELECT id, tool, command, worktree_name, started_at, wall_s, outcome, saved_s, mac, target,
-       wall_s - run_s AS wait_s, run_s FROM measured""",
+        "elapsed call time and total linked step time per call",
+        """SELECT c.id, c.tool, c.command, c.worktree_name, c.started_at, c.wall_s, c.outcome, c.saved_s, c.mac, c.target,
+       round(unixepoch(c.ended_at, 'subsec') - unixepoch(c.started_at, 'subsec'), 3) AS call_s,
+       (SELECT round(sum(coalesce(s.duration_s, 0)), 3) FROM steps s WHERE s.call_id = c.id) AS linked_step_s
+FROM calls c""",
     ),
     "slow_tests": (
         "tests over 1 s or reported SLOW, per repo and test: runs, avg_s, max_s, slow_runs, last_at",
@@ -839,6 +829,17 @@ def elapsed_seconds(start: object, end: object) -> float | None:
 def seconds_between(start: object, end: object) -> float | None:
     elapsed = elapsed_seconds(start, end)
     return round(elapsed, 3) if elapsed is not None else None
+
+
+def call_wait_and_run(call_s: object, linked_step_s: object) -> tuple[float | None, float | None]:
+    """Return the wait and run in seconds from the indexed call and step times."""
+    if not isinstance(linked_step_s, int | float):
+        return None, None
+    if not isinstance(call_s, int | float):
+        return None, float(linked_step_s)
+    if linked_step_s > call_s:
+        return None, None
+    return round(call_s - linked_step_s, 3), float(linked_step_s)
 
 
 def epoch_microseconds(value: object) -> int | None:
@@ -1162,7 +1163,6 @@ def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src:
 def add_call(connection: sqlite3.Connection, record: dict[str, object], src: str) -> None:
     record = {
         **record,
-        "wait_before_first_step_s": record.get("wait_before_first_step_s", record.get("wait_s")),
         "token_wait_s": record.get("token_wait_s", 0),
         "src": src,
         "repo": folder_name(record.get("repo_path")),
