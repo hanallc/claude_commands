@@ -76,7 +76,7 @@ class SilenceTests(unittest.TestCase):
         self.assertEqual(silence.keep_here(PUSH), silence.NotSilent())
         self.assertEqual(self.main("status"), "silence off\n")
 
-    def test_nightly_result_without_herdr_keeps_only_the_newest_result_until_silence_ends(self) -> None:
+    def test_nightly_pushes_without_herdr_keep_one_message_per_result_until_silence_ends(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         checkout = Path(__file__).resolve().parents[2]
         _ = copy_config_fixture(checkout / "config", root / "config")
@@ -113,26 +113,30 @@ raise SystemExit(pushover.send(sys.argv[1:], keys, post))
                      "send.USER_CHANNEL = Path(sys.argv[1]); raise SystemExit(send.main(sys.argv[2:]))")
         with mock.patch.dict(os.environ, environment, clear=True):
             _ = self.main("on")
-            results = tuple(push_texts.render("nightly.result", branch="main", time="03:53 EST",
-                outcome=outcome, types="passed", tests="passed" if outcome == "passed" else "failed in message/test_send.py")
-                for outcome in ("passed", "failed"))
-            for rendered in results:
-                command = push_texts.user_send_argv(rendered, key="nightly-result")
+            first = push_texts.render("nightly.incomplete", types="passed")
+            second = push_texts.render("nightly.unassigned", minutes="30", types="passed",
+                                       tests="failed in message/test_send.py")
+            results = ((first, "nightly-result:first"), (second, "nightly-result:second"))
+            for index, (rendered, key) in enumerate(results, 1):
+                command = push_texts.user_send_argv(rendered, key=key)
                 result = subprocess.run([command[0], "-c", bootstrap, str(channel), *command[2:]],
                     capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("KEPT:", result.stdout)
                 self.assertFalse(posted.exists())
-                kept, = silence.read_kept()
-                self.assertEqual((kept["title"], kept["message"], kept["key"]),
-                                 (rendered.title, rendered.message, "nightly-result"))
+                self.assertEqual([(kept["title"], kept["message"], kept["key"]) for kept in silence.read_kept()],
+                                 [(item.title, item.message, item_key) for item, item_key in results[:index]])
             released = subprocess.run([sys.executable, str(channel), "release"], capture_output=True,
                 text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(released.returncode, 0, released.stdout + released.stderr)
-            delivery, = [cast(dict[str, list[str]], json.loads(line)) for line in posted.read_text().splitlines()]
-            self.assertEqual(delivery["title"], [results[-1].title])
-            self.assertEqual(results[-1].message, "")
-            self.assertEqual(delivery["message"], ["Sent by: nightly · Template: nightly.result"])
+            deliveries = [cast(dict[str, list[str]], json.loads(line)) for line in posted.read_text().splitlines()]
+            self.assertEqual([delivery["title"] for delivery in deliveries],
+                             [["Nightly check did not finish"], ["Nightly check failed: no fix assigned"]])
+            self.assertEqual([delivery["message"] for delivery in deliveries], [
+                ["Type check: passed.\nTests: did not finish.\n\nSent by: nightly · Template: nightly.incomplete"],
+                ["No unit took the fix in 30 minutes.\nType check: passed.\nTests: failed in message/test_send.py."
+                 + "\n\nSent by: nightly · Template: nightly.unassigned"],
+            ])
             self.assertEqual(silence.read_kept(), [])
             self.assertIsNone(silence.read_state())
 

@@ -1188,7 +1188,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
             with (mock.patch.object(gate, 'nightly_owner', return_value='fixture'),
                   mock.patch.object(gate, '_sweep_nightly_build_folders'),
                   mock.patch.object(gate, 'gate_state_dir', return_value=repo),
-                  mock.patch.object(gate, 'push_nightly_result') as publish,
+                  mock.patch.object(nightly_run, 'send_push') as publish,
                   mock.patch.object(first_step, 'gate_targets',
                                     return_value=placement.GateTargets(('mac-linux', 'natedev'), ())),
                   mock.patch.object(first_step, 'admitted_run', return_value=nullcontext(admitted)) as admit,
@@ -1199,7 +1199,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 ('mac-linux', 'natedev'), (('aws', gate.DIRECT_GATE_TARGETS_ONLY),)))
             self.assertEqual(run.call_args.args[0], clone)
             self.assertEqual(run.call_args.kwargs['target'], gate.MacLinuxAssignment(assignment.assignment))
-            publish.assert_called_once()
+            publish.assert_not_called()
 
     def test_nightly_keeps_placement_status_through_cleanup(self) -> None:
         with TemporaryDirectory() as directory:

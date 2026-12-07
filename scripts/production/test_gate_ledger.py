@@ -18,7 +18,7 @@ from collections.abc import Sequence
 from contextlib import ExitStack, redirect_stdout
 from unittest import mock
 from zoneinfo import ZoneInfo
-from scripts.production import gate
+from scripts.production import gate, nightly_run
 from scripts.lib import build_folders, conf
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -305,7 +305,7 @@ class MergeGateLedgerTests(MergeGateFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
-        _ = cast(object, self.enterContext(mock.patch.object(gate, "push_nightly_result")))
+        _ = cast(object, self.enterContext(mock.patch.object(nightly_run, "send_push")))
         _ = cast(object, self.enterContext(mock.patch.object(gate, "_sweep_nightly_build_folders")))
         # The memory tests measure real processes. The ledger tests need only available capacity.
         _ = self.enterContext(mock.patch.object(gate, "process_memory_mib", new=fixture_job_memory))

@@ -828,21 +828,20 @@ Types, admission, isolated reruns, and later checks on the merge keep their exis
 It uses the production's standing checkout through `copies.standing(owner, repo, copies.CommittedSource(commit))`.
 It runs all test modules and basedpyright over `NIGHTLY_TYPE_DIRS`, which names `scripts` and includes hooks.
 The 03:00 timer calls this path.
-Each green exit sends `nightly.result`.
-An exit before the checks end sends `nightly.not_run` and tells the production owner.
-This covers a failed fetch, a refused copy, a guest that took no run, and an interrupt.
-The result names the branch, finish time, type result and full test result.
-The failure push shows `Nightly check did not run`, the reason, and the next run time in the user's time zone.
+The gate sends `nightly.incomplete` as soon as it has an incomplete result.
+The push gives the type result and says that the tests did not finish.
+A failed fetch, a refused copy, or another exit with no result sends `nightly.not_run` and tells the production owner.
+The push shows `Nightly check did not run`, the reason, and the next run time in the user's time zone.
 The gate reads the schedule from `claude-nightly.timer`.
 The gate limits the reason so the next run time and footer fit in the push.
-Both pushes use need `note` and the key `nightly-result`.
-The gate sends the failure push without an action line.
+Nightly pushes use need `note`.
+`nightly.not_run` uses the key `nightly-result`. The gate sends this push without an action line.
 The timer keeps the `github-warmup` action line when GitHub credentials are cold.
 Silence keeps only the newest push on that key and delivers it when silence ends.
 The gate reads `nightly_result_push` and `nightly_result_modules` from `config/gate.conf` at use.
 `nightly_result_push=off` disables all nightly result pushes. The default is `on`.
-Only a run of `main` sends these pushes, for `--nightly` and for the daily type check.
-A run of another branch is a test run: the gate prints that it sent no push, and the production owner still gets each notice.
+Only runs of `main` can send these pushes, for `--nightly` and for the daily type check.
+The production owner gets notices for other branches.
 `nightly_result_modules=8` limits the failed test modules named before `and N more`.
 A push failure does not change the gate result, marker or showrunner notice.
 The timer script handles notifications for failures before `gate.py` starts.
@@ -888,8 +887,7 @@ The AWS result check accepts one type check job only when the request names `typ
 Other AWS gate runs check types on natedev, as before.
 When an AWS box returns no type check (no tools, a failed install, or an unread natedev version), natedev runs it after the box result.
 The Mac Linux guest refuses the run when it cannot install the type checker, for example when `type_checker_heap_mib` is not usable.
-A green run sends `nightly.result`, with the tests shown as `not part of this check`.
-A red run uses the nightly red path: each author unit gets its type diagnostics, and the production owner gets the notice.
+Each author unit gets its type diagnostics. The production owner gets the notice for a red run.
 The notice says that the run checks types only. A types-only red does not write or remove the full-required marker.
 A run with no result sends `nightly.not_run` and tells the production owner.
 The owner notice names the job, the error line and the log place.
@@ -909,23 +907,21 @@ After assignment, run `gate.py nightly-assigned --result ID --unit UNIT`.
 The command accepts a unit director of any production.
 `UNIT` accepts the staff ID, a `<production>/<unit>` path, or the name of an sdlc unit.
 The command confirms receipt if the original notice has no delivery confirmation.
-It saves the assignment before it sends `nightly.assigned`.
-The push shows the title `Nightly check failed` and one body line that names the assigned unit.
-A rerun prints `unchanged` after the sender accepts the push.
-Both automatic and manual assignment send a user push.
-The push names the assignee when the receipt is confirmed.
-If automatic assignment has no confirmed receipt, the push shows the nightly result without a receipt time.
-An unassigned red result never sends a user push.
+A repeat assignment to the same unit prints `unchanged`.
+Passing results and assignments send no user push.
 `gate.py nightly-check` alerts the production owner when an unassigned result reaches its deadline.
 The alert repeats once in each later deadline window until the fix is assigned.
 `nightly_assign_minutes=30` sets that window in `config/gate.conf`.
+At the deadline, the check sends `nightly.unassigned` once for a finished red result that still has no assignment.
+The push gives the assignment window, the type result, and the tests result.
+An incomplete result uses only the `nightly.incomplete` push.
 The alert uses the key `gate-nightly-unassigned:<id>` and names the `nightly-assigned` command.
 A failed alert stays due, and the next check sends it again.
 The existing `scripts/maintenance/herdr_upkeep.py` job runs this check every 120 seconds.
 It checks results before it restores terminal sessions.
 Assignment and the check use the same file lock.
-A failed push keeps the result pending.
-The next `nightly-check` retries the push for each assigned result with pending delivery.
+A failed push keeps delivery pending.
+The next `nightly-check` retries an incomplete push or a due push for an unassigned result.
 Each red result uses the key `nightly-result:<id>`.
 The sender suppresses a second accepted push for the complete `datetime` range.
 This also prevents another push when the gate cannot save its acceptance state.
