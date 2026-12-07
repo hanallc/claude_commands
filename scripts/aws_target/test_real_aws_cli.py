@@ -46,8 +46,6 @@ P = ParamSpec('P')
 
 # Reuse fake calls. The source check identifies uncovered call sites.
 SCENARIOS = {
-    'test_aws_target.HanaDiskCheckTests': (
-        'test_an_absent_disk_closes_the_open_storage_row',),
     'test_aws_target.SpotPlacementTests': (
         'test_refusals_pause_growth_until_the_next_hour_and_keep_partial_scores',),
     'test_measurement.MeasurementTests': (
