@@ -985,7 +985,7 @@ __BUILDS_PAGE_DIALOGS__
       <dt id="kill-progress-label">Progress</dt><dd id="kill-progress"></dd>
       <dt>Started by</dt><dd id="kill-starter"></dd>
     </dl>
-    <p id="kill-warning">The run stops at once and its work is lost. This message goes to <span id="kill-recipient"></span>:</p>
+    <p id="kill-warning"><span id="kill-effect">The run stops at once and its work is lost.</span> This message goes to <span id="kill-recipient"></span>:</p>
     <p id="kill-message"></p>
     <label for="kill-words">Your own words, added to the message (optional)</label>
     <textarea id="kill-words" name="words" rows="2" data-paste-image></textarea>
@@ -4377,6 +4377,7 @@ document.addEventListener("click", event => {
   $("kill-name").innerHTML = [unitLabel, offer.step ? esc(offer.step) : ""].filter(Boolean).join(" · ");
   $("kill-pid").textContent = `${offer.pid} and its child processes`;
   $("kill-progress-label").textContent = running ? "Progress" : queued ? "Queued" : "Age";
+  $("kill-effect").textContent = queued ? "The run leaves the queue before it starts." : "The run stops at once and its work is lost.";
   if (queued) {
     $("kill-progress").textContent = `Waiting for ${ago(queued.since, latest.read_at)}`;
   } else if (running) {

@@ -1179,7 +1179,8 @@ try {
     'print(datetime.fromisoformat("2026-11-19T00:41:00+00:00").astimezone(user_zone()).strftime("%H:%M %Z"))',
   ].join('\n')], {cwd:repo, encoding:'utf8'}).trim() : '';
   const killMessage = (step, pid) => `nate killed your run "${step}" (pid ${pid}) from the Builds page at ${killTime}.`;
-  const killWarning = name => `The run stops at once and its work is lost. This message goes to ${name}:`;
+  const killWarning = (name, queued = false) =>
+    `${queued ? 'The run leaves the queue before it starts.' : 'The run stops at once and its work is lost.'} This message goes to ${name}:`;
   const killWordsLabel = 'Your own words, added to the message (optional)';
   const killPath = '/console/build-kill';
   const killRef = 'a'.repeat(64);
@@ -2613,6 +2614,7 @@ try {
           if (killQueuedShot) {
             assert.deepEqual(confirmation.labels,['Run','Pid','Queued','Started by']);
             assert.equal(confirmation.fields[2],'Waiting for 7m');
+            assert.equal(confirmation.warning,killWarning(killOffer.recipient_name,true));
             const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip:confirmation.clip});
             const path = join(folder,'kill-queued-dark.png');
             await writeFile(path,Buffer.from(shot.data,'base64'));

@@ -2679,6 +2679,7 @@ The server sends one TERM to `copies.py`, which leaves the queue and frees its c
 The queued row and its later running row have one Kill reference, so a Kill holds across admission.
 A queued Cargo or Verify step takes the route of a running step through `kill_action.queued_target`.
 Its waiting process is the holder, and its run is the row process.
+The dialog of a queued row shows **Queued: Waiting for** its wait time and the warning "The run leaves the queue before it starts."
 A queued CI runner row and a row with no caller session get no Kill, as running rows.
 The Kill dialog shows **Queued** and the wait time in place of **Progress**.
 `memory_page_proof.mjs --kill-queued-shot` captures the queued row and its dialog.
