@@ -1140,7 +1140,9 @@ The launch reads the pin before it reads the group account.
 A test role can store separate family pins under `test_member_pins`.
 A group move ends a current test pin that points to a different Claude account.
 The test pin cleanup uses the saved selection after the group move releases its lock.
-Only test roles use the member move claim store.
+A separate process expires the test pins.
+Only test roles use the claim store at `member-move-claims/<native_row_key>` beside the role map store.
+Only a test role's latest request file contains the `generation` field.
 A hand move saves the test role's admitted group request for Retry before it replaces the current request.
 Retry clears the saved group request after the member resumes on its saved destination.
 

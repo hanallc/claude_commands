@@ -5114,8 +5114,9 @@ class StopResumeTests(unittest.TestCase):
         log = self.root / "older-move.log"
         write = moves.write_latest_request
 
-        def crash_after_write(native: str, request: moves.LatestMoveRequest, *, name: str = "") -> None:
-            write(native, request, name=name)
+        def crash_after_write(native: str, request: moves.LatestMoveRequest, *, name: str = "",
+                              test_role: bool = False) -> None:
+            write(native, request, name=name, test_role=test_role)
             raise KeyboardInterrupt
 
         with (patch.object(stop_resume, "_load_batch_modules"),
@@ -5286,6 +5287,70 @@ class StopResumeTests(unittest.TestCase):
                 self.assertEqual(self.client.prompts, [])
                 self.assertEqual([path.read_bytes() for path in paths], requests)
                 self.assertEqual(legacy.read_text(), report)
+
+    def test_result_and_retry_skip_an_unavailable_staff_authority_without_claims(self) -> None:
+        identity = self.entry["session_id"]
+        batch = "a" * 32
+        for command, exact in (("result", False), ("retry", False), ("retry", True)):
+            with (self.subTest(command=command, exact=exact),
+                  patch.object(staff, "initial_snapshot", side_effect=OSError("Fixture authority is unavailable.")) as initial,
+                  patch.object(staff, "local_snapshot", wraps=staff.local_snapshot) as local,
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                arguments = [command, batch, identity] if exact else [command]
+                self.assertEqual(stop_resume.main(arguments), int(exact), errors.getvalue())
+                self.assertEqual(output.getvalue(), "" if exact else "No sessions need a move.\n")
+                self.assertEqual(errors.getvalue(), f"{identity}: no matching pending move request\n" if exact else "")
+                initial.assert_not_called()
+                local.assert_not_called()
+
+    def test_live_result_and_retry_use_only_the_base_staff_reads(self) -> None:
+        identity = self.entry["session_id"]
+        owner = fixture_member("showrunner", name="alpha", runtime_id=identity)
+        batch = "a" * 32
+        path = moves.latest_request_path(identity)
+        legacy = json.dumps({"request_id": batch, "target": "claude4", "name": owner.name, "native_session": identity})
+        atomic_file.write_text_atomic(path, legacy)
+        cases = (("result", batch, "claude3"), ("retry", "b" * 32, "claude4"), ("retry", batch, "claude4"))
+        for command, requested, account in cases:
+            mismatch = requested != batch
+            arguments = [command, requested]
+            if command == "retry":
+                arguments.append(identity)
+                (moves.store_file().parent / "member-move-claims").mkdir(exist_ok=True)
+            up = stop_resume.ClaudeUp(identity, "w1:p2", account)
+            with (self.subTest(command=command, mismatch=mismatch),
+                  patch.object(staff, "initial_snapshot", wraps=staff.initial_snapshot) as initial,
+                  patch.object(staff, "local_snapshot", wraps=staff.local_snapshot) as local,
+                  patch.object(stop_resume, "_read_move_source", return_value=stop_resume.LiveMoveSource(up, 123, "fixture")),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(stop_resume.main(arguments), int(mismatch), errors.getvalue())
+                self.assertEqual(output.getvalue(), "alpha: claude4\n" if command == "result" else "")
+                self.assertEqual(errors.getvalue(), f"{identity}: no matching pending move request\n" if mismatch else "")
+                self.assertEqual(initial.call_count, 0 if mismatch else 2)
+                local.assert_not_called()
+                if command == "result" or mismatch:
+                    self.assertEqual(path.read_text(), legacy)
+                else:
+                    self.assertIsInstance(moves.read_latest_request(identity), moves.NoLatestMoveRequest)
+
+    def test_live_group_retry_resumes_a_pending_request_without_an_extra_staff_read(self) -> None:
+        identity = self.entry["session_id"]
+        owner = fixture_member("showrunner", name="alpha", runtime_id=identity)
+        batch, target = "a" * 32, "claude4"
+        moves.write_latest_request(identity, moves.LatestMoveRequest(batch, target, explicit_group_scope=True),
+                                   name=owner.name)
+        destination = stop_resume.ClaudeUp(identity, "w1:p2", target)
+        with (patch.object(staff, "local_snapshot", wraps=staff.local_snapshot) as local,
+              patch.object(stop_resume, "_read_move_source", return_value=stop_resume.StoppedMoveSource()),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)),
+              patch.object(stop_resume, "_resume_move", return_value=destination) as resume,
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(stop_resume.main(["retry", batch, identity]), 0, errors.getvalue())
+        self.assertEqual(output.getvalue(), "The retry starts a new move request.\n")
+        self.assertEqual(resume.call_count, 1)
+        self.assertEqual(resume.call_args.args[:2], (identity, target))
+        self.assertIsInstance(moves.read_latest_request(identity), moves.NoLatestMoveRequest)
+        local.assert_not_called()
 
     def test_retry_names_an_invalid_file_and_moves_the_valid_member(self) -> None:
         identity = self.entry["session_id"]
@@ -7107,7 +7172,7 @@ class StopResumeTests(unittest.TestCase):
                     with patch.object(moves, "pin_member", wraps=moves.pin_member) as pin:
                         self.assertEqual(stop_resume.main(shlex.split(last_command)), 0)
                     if replay_after_exit and not (following_group_retry or admitted_group_retry):
-                        pin.assert_called_once_with(row.id, moves.member_group(row), target)
+                        pin.assert_called_once_with(row.id, moves.member_group(row), target, test_pin=False)
                     else:
                         pin.assert_not_called()
                     if admitted_group_retry:

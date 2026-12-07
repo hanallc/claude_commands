@@ -195,7 +195,8 @@ def _recover_claim_source(needed: WorkerMoveNeedsRollback) -> accounts.SessionMo
         return _rollback_result(needed, absent)
     try:
         with accounts.worker_moves_remote_checks():
-            _ = moves.pin_member(move.row.id, move.account_role, needed.source, action=moves.MemberPinAction.ROLLBACK)
+            _ = moves.pin_member(move.row.id, move.account_role, needed.source, action=moves.MemberPinAction.ROLLBACK,
+                                 test_pin=development_roles.is_test_role(move.row.name))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return _rollback_result(needed, f"source not started; cannot pin {needed.source}: {' '.join(str(error).splitlines())}")
     name = staff.WorkerName.parse(move.row.name)
@@ -433,7 +434,7 @@ def move_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str, w
         with accounts.worker_moves_remote_checks():
             prepared = _admit_worker_move(result)
     except role_map.RemoteCommandRefused as error:
-        if not moves.test_pin_command_unsupported(error):
+        if not moves.development_pin_command_unsupported(error):
             return accounts.SessionMoveRefused(row.id, " ".join(str(error).splitlines()))
         test_move = False
     except (OSError, ValueError, subprocess.SubprocessError) as error:

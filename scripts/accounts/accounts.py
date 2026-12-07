@@ -2333,7 +2333,8 @@ def _stop_move_lines(progress: moves.MoveProgress, source: str, *, draining: boo
     unfinished = tuple(row for row in rows if not isinstance(row.state, moves.MemberMoved))
     lines: list[str] = []
     resuming = 0
-    admissions = moves.group_member_admissions(progress.batch_id) if draining else {}
+    admissions = (moves.group_member_admissions(progress.batch_id, development_members=moves.development_group_members(progress))
+                  if draining else {})
     for row in unfinished:
         state = row.state
         account = row.account_if_skipped(source)
@@ -4431,6 +4432,17 @@ def _finish_group_startup(startup: moves.HandMoveWait) -> None:
         finish_group_batch(group, record, startup=startup)
 
 
+def _start_test_group_pin_cleanup(group: ClaudeGroup, selection_id: str, members: tuple[staff.StaffId, ...]) -> None:
+    """Start cleanup outside the lifetime of the group command."""
+    try:
+        child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "expire-test-group-pins",
+                                  group, selection_id, *members], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return
+    Thread(target=child.wait, daemon=True).start()
+
+
 @role_map.role_map_command
 def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: str = "", alerts: MoveAlerts = "user",
                account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
@@ -4512,13 +4524,9 @@ def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: s
         outcome = GroupMoveStartFailed if code else GroupMoveStarted
         result = outcome(ids, target, stdout, stderr, code, outcomes=results)
     if isinstance(intent, moves.SelectedGroupMove):
-        test_members = tuple(row for row in (*rows, *members.inactive) if development_roles.is_test_role(row.name))
-        if test_members:
-            try:
-                moves.expire_test_group_pins(group, intent.selection_id, tuple(row.id for row in test_members))
-            except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
-                test_names = ", ".join(row.name for row in test_members)
-                account_anomaly(f"{test_names}: could not expire the test account pins: {error}")
+        test_ids = tuple(row.id for row in (*rows, *members.inactive) if development_roles.is_test_role(row.name))
+        if test_ids:
+            _start_test_group_pin_cleanup(group, intent.selection_id, test_ids)
     return result
 
 
@@ -4542,7 +4550,7 @@ def move(session: str, target: str, *, dry_run: bool, why: str = "", alerts: Mov
 
 def move(session: str, target: str, *, dry_run: bool = False, why: str = "", alerts: MoveAlerts = "user", account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> MoveStarted | MoveStartFailed | MoveDryRun | MoveRefused:
     """Skip an owner on the target; check quota before moving another owner."""
-    from scripts.production import staff
+    from scripts.production import development_roles, staff
 
     account_config = read_account_settings(account_config)
     del alerts
@@ -4576,9 +4584,10 @@ def move(session: str, target: str, *, dry_run: bool = False, why: str = "", ale
                     if len(matches) == 1 and session_account_label(matches[0]) == target:
                         member = staff.initial_snapshot().by_current_session(session)
                         if member is not None and member.kind != "session":
-                            if moves.test_move_member(member.id):
+                            test_role = development_roles.is_test_role(member.name)
+                            if test_role:
                                 moves.supersede_group_member_move(member.id, session)
-                            _ = moves.pin_member(member.id, moves.member_group(member), target)
+                            _ = moves.pin_member(member.id, moves.member_group(member), target, test_pin=test_role)
                         with moves.claim_lock():
                             moves.latest_request_path(session).unlink(missing_ok=True)
                         return MoveStarted(session, target, f"{matches[0].name}: already on {target}\n", "", 0)
@@ -9269,7 +9278,7 @@ def _member_pin_command(arguments: list[str]) -> int:
         raise AccountsError(f"member pins belong on {role_map.ROLE_MAP_HOST}")
     match arguments:
         case ["member-pin-read", identity, "units" | "showrunners" | "producers" | "workers" as group, *mode] if mode in ([], ["test-role"]):
-            if mode and not moves.test_move_member(identity):
+            if mode and not moves.development_move_member(identity):
                 raise AccountsError("invalid member pin request")
             pin = moves.member_pin(staff.StaffId(identity), group, test_pin=bool(mode))
             if isinstance(pin, note_file.NumberedAccountLabel):
@@ -9278,16 +9287,16 @@ def _member_pin_command(arguments: list[str]) -> int:
             action = moves.MemberPinAction.ROLLBACK if mode else moves.MemberPinAction.MOVE
             _ = moves.pin_member(staff.StaffId(identity), group, label, action=action, test_pin=False)
         case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label,
-              "test-role", "move" | "rollback" as action, revision] if moves.test_move_member(identity):
+              "test-role", "move" | "rollback" as action, revision] if moves.development_move_member(identity):
             if not moves.pin_member(staff.StaffId(identity), group, label, action=moves.MemberPinAction(action),
                                     expected_revision=revision, test_pin=True):
                 print("changed")
         case ["member-pin-write", "test-role", "units" | "showrunners" | "producers" as group, "expire",
               selection_id, *members]:
             moves.expire_test_group_pins(group, selection_id,
-                                         tuple(staff.StaffId(member) for member in members if moves.test_move_member(member)))
+                                         tuple(staff.StaffId(member) for member in members if moves.development_move_member(member)))
         case ["member-pin-read", identity, "units" | "showrunners" | "producers" | "workers" as group,
-              "test-role", "revision", *target] if len(target) <= 1 and moves.test_move_member(identity):
+              "test-role", "revision", *target] if len(target) <= 1 and moves.development_move_member(identity):
             print(moves.member_move_revision(group, target=target[0] if target else ""))
         case ["member-pins-current", "units" | "showrunners" | "producers" as group]:
             if moves.group_has_member_pins(group):
@@ -9300,6 +9309,19 @@ def _member_pin_command(arguments: list[str]) -> int:
 @role_map.role_map_command
 def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
          move_initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> int:
+    if argv[:1] == ["expire-test-group-pins"]:
+        from scripts.production import staff
+
+        match argv[1:]:
+            case ["units" | "showrunners" | "producers" as group, selection_id, *members]:
+                try:
+                    moves.expire_test_group_pins(group, selection_id,
+                        tuple(staff.StaffId(member) for member in members if moves.development_move_member(member)))
+                except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+                    return 1
+                return 0
+            case _:
+                return 2
     if argv and argv[0] in {"member-pin-read", "member-pin-write", "member-pins-current"}:
         try:
             return _member_pin_command(argv)
