@@ -221,6 +221,27 @@ class WaitingRowsTests(unittest.TestCase):
         with waiting_rows.locked_journal(journal) as pending:
             self.assertEqual(pending.accepted["example"]["amount"], waiting_rows.AcceptedOrder(2))
 
+    def test_journal_read_renames_the_aws_refresh_keys(self) -> None:
+        journal = waiting_rows.journal_path()
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        _ = journal.write_text(json.dumps({
+            "last_order": 109,
+            "register": {"aws_target": {"refresh_interval_s": {"order": 108},
+                                        "refresh_timeout_s": {"order": 109, "value": "45"}}},
+            "changes": [{"stem": "aws_target", "key": "refresh_timeout_s", "value": "45",
+                         "message": "Set the AWS refresh timeout", "save_order": 109}],
+        }))
+        with waiting_rows.locked_journal(journal) as pending:
+            self.assertEqual(pending.accepted["aws_target"], {
+                "account_refresh_interval_seconds": waiting_rows.AcceptedOrder(108),
+                "account_refresh_timeout_seconds": waiting_rows.AcceptedSave(109, "45"),
+            })
+            self.assertEqual(pending.changes, [waiting_rows.WaitingChange(
+                "aws_target", "account_refresh_timeout_seconds", "45", "Set the AWS refresh timeout", save_order=109)])
+        saved = journal.read_text()
+        self.assertNotIn('"refresh_interval_s"', saved)
+        self.assertNotIn('"refresh_timeout_s"', saved)
+
     def test_a_newer_published_order_supersedes_an_old_save(self) -> None:
         _ = (self.peer / waiting_rows.ORDER_PATH).write_text(json.dumps({
             "example": {"AMOUNT": 5, "amount": 1},
