@@ -6824,12 +6824,14 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertNotIn('<dt>Evidence</dt>', unchanged)
 
     def test_late_mark_shows_after_the_owner_and_producer_orders(self) -> None:
-        """List 2495: nate's approved Late mark shows 20 minutes after his question, until it has an answer."""
+        """List 2495: nate's approved Late mark shows after both orders, until the question has an answer."""
         item = self.add("Answer the question")
         question = question_record.Question("Q1", NOW.isoformat(), "Why did the run stop?")
         item = replace(item, questions=(question,))
         late = '<span class="list-state state-blocked" data-question-late>Late</span>'
-        for minutes, shown in ((19, False), (20, True)):
+        settings = conf.read("the_list")
+        both = (settings.whole("question_answer.owner_minutes") + settings.whole("question_answer.producer_minutes"))
+        for minutes, shown in ((both - 1, False), (both, True)):
             with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=minutes)):
                 self.assertEqual(late in list_page.item_state_badges(item), shown, minutes)
                 answered = replace(question, answer=question_record.Answer("It ran out of disk.", NOW.isoformat()))
