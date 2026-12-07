@@ -1742,6 +1742,7 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
              new_pass_instance_id: uuid.UUID | None = None,
              availability: CheckAssignmentAvailability | AvailabilityAtUse = AvailabilityAtUse.DIRECT_DISPATCH,
              binding: worker_panes.WorkerLaunchBinding | worker_panes.BaseWorkerLaunch = worker_panes.BaseWorkerLaunch.CURRENT,
+             configuration: models_registry.LaunchModelConfiguration | None = None,
              ) -> DispatchSubmission | ExitCode:
     """Record the hook destinations, submit one prompt, and return at once."""
     record = staff.snapshot()
@@ -1780,8 +1781,9 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
                 or (expected is not None and (row is None or row.id != expected.id
                                              or row.current_session != expected.current_session))):
             return _busy_dispatch(f"{name.value}: the worker changed before dispatch")
-        if isinstance(binding, worker_panes.BaseWorkerLaunch):
-            bound = worker_panes.bind_worker_launch(record, owner, name, role, policy)
+        if binding is worker_panes.BaseWorkerLaunch.CURRENT and not isinstance(started, StartAtDispatch):
+            bound = worker_panes.bind_worker_launch(record, owner, name, role, policy,
+                configuration=configuration or models_registry.FRESH_LAUNCH_CONFIGURATION)
             if isinstance(bound, worker_panes.StartRefused):
                 return startup_result(name, bound)
             binding = bound
@@ -1873,7 +1875,8 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
         if isinstance(started, StartAtDispatch):
             before = rows_before_launch()
             current_start = worker_panes.start_or_resume(parent, name, role, lock=hold, policy=policy,
-                dispatch_run=worker_panes.DispatchRun(session_dir), phase=phase, binding=binding)
+                dispatch_run=worker_panes.DispatchRun(session_dir), phase=phase, binding=binding,
+                configuration=configuration)
             arm_launch_cleanup(cleanup, before, current_start)
         else:
             if not started.row.reports_to(parent) or not hold.owns(started.row):
@@ -2543,9 +2546,17 @@ def launch(target: worker_panes.StaffWorker | worker_panes.DurableDesignRole,
                                             dispatch_run=target.dispatch_run, phase=phase)
 
 
-def add(parent: StaffId, role: WorkerRole, *, name: str = "") -> worker_panes.WorkerStart:
+def add(parent: StaffId, role: WorkerRole, *, name: str = "",
+        configuration: models_registry.LaunchModelConfiguration | None = None) -> worker_panes.WorkerStart:
     with staff.row_operation(parent):
-        return worker_panes.start_or_resume(parent, WorkerName.parse(name) if name else _free_name(parent, role, staff.snapshot()), role)
+        if not name:
+            record = staff.snapshot()
+            owner = record.by_id(parent)
+            if owner is not None and development_roles.is_test_role(owner.name) and not role.startswith("astra-"):
+                configuration = configuration or models_registry.launch_snapshot()
+            configured_roles = configuration is not None and models_registry.roles_configured(configuration)
+            name = _free_name(parent, role, record, configured_roles=configured_roles).value
+        return worker_panes.start_or_resume(parent, WorkerName.parse(name), role, configuration=configuration)
 
 
 @herdr.pane_evidence_run()
@@ -2556,7 +2567,8 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
            policy: worker_panes.UseRolePolicy | worker_panes.LaunchPolicy = worker_panes.UseRolePolicy.CURRENT,
            model: str = "", effort: str = "",
            completion_actions: pass_recorder.CompletionActions = progress_history.NO_COMPLETION_ACTIONS,
-           new_pass_instance_id: uuid.UUID | None = None) -> DispatchSubmission | ExitCode:
+           new_pass_instance_id: uuid.UUID | None = None,
+           configuration: models_registry.LaunchModelConfiguration | None = None) -> DispatchSubmission | ExitCode:
     with ExitStack() as cleanup, ExitStack() as notices, ExitStack() as operations:
         record = staff.snapshot()
         if not name:
@@ -2581,8 +2593,11 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
                 return ExitCode.REFUSED
         default_roles: tuple[WorkerRole, ...] = ("impl", "fix", "review", "test")
         filled_team_roles: list[Path] = []
-        configured_roles = (not role.startswith("astra-")
-                            and models_registry.roles_configured(models_registry.launch_snapshot()))
+        if not role.startswith("astra-") and (not name or model or effort
+                or os.environ.get(worker_panes.WORKER_LAUNCH_BINDING_ENV)):
+            configuration = configuration or models_registry.launch_snapshot()
+        configured_roles = configuration is not None and models_registry.roles_configured(configuration)
+        legacy_configuration = None if configured_roles else configuration
         test_parent = configured_roles and owner is not None and development_roles.is_test_role(owner.name)
         if not enrolled and not name and role in default_roles and not test_parent:
             needs_team = not any(isinstance(worker_panes.dispatch_role(row), str) for row in rows)
@@ -2595,6 +2610,12 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
                     return ExitCode.REFUSED
             names = {row.name for row in rows}
             team = staff.record_path().parent / "deferred-team" / parent
+
+            def team_hold_kind(default_role: WorkerRole) -> Literal["claude", "codex"] | None:
+                nonlocal legacy_configuration
+                snapshot, legacy_configuration = legacy_configuration, None
+                return worker_panes.resume_launch_kind(default_role, None, configuration=snapshot)
+
             for default_role in default_roles:
                 marker = team / default_role
                 deferred = marker.is_file()
@@ -2604,15 +2625,18 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
                     continue
                 if not deferred and not needs_team:
                     continue
-                if held := worker_panes.start_hold(partial(worker_panes.resume_launch_kind, default_role, None)):
+                if held := worker_panes.start_hold(partial(team_hold_kind, default_role)):
                     team.mkdir(parents=True, exist_ok=True)
                     marker.touch()
                     print(f"worker.py: {default_role}: {held.refusal()}", file=sys.stderr)
                     continue
                 before = rows_before_launch()
+                snapshot, legacy_configuration = legacy_configuration, None
                 with redirect_stderr(io.StringIO()) as diagnostics:
                     result = worker_panes.start_or_resume(parent, WorkerName.parse(default_role), default_role,
-                                                          dispatch_run=worker_panes.DispatchRun(session_dir))
+                        dispatch_run=worker_panes.DispatchRun(session_dir), configuration=snapshot,
+                        binding=worker_panes.BaseWorkerLaunch.LEGACY if not configured_roles
+                        else worker_panes.BaseWorkerLaunch.CURRENT)
                 if isinstance(result, worker_panes.OpenWorker):
                     arm_launch_cleanup(cleanup, before, result)
                     if deferred:
@@ -2632,7 +2656,8 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
             record = staff.snapshot()
         runs = unit_runs.LauncherRunDirectories({}, {}) if name else _assignment_runs(
             record, parent, role, additional=(session_dir,), configured_roles=configured_roles)
-        chosen = WorkerName.parse(name) if name else select_worker(parent, role, record, runs=runs)
+        chosen = (WorkerName.parse(name) if name else
+                  select_worker(parent, role, record, runs=runs, configured_roles=configured_roles))
         if not isinstance(chosen, WorkerName):
             if isinstance(chosen, worker_panes.StartRefused) and chosen.reason is worker_panes.StartRefusal.BUSY_ROLE_CHANGE:
                 print(f"{chosen.reason.value}: {chosen.detail}", file=sys.stderr)
@@ -2662,9 +2687,13 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
             return settings._replace(model=model or settings.model, effort=effort or settings.effort)
 
         explicit = bool(model or effort)
-        binding = (worker_panes.bind_worker_launch(record, owner, chosen, role, policy,
-                                                    model_override=override if explicit else None)
-                   if owner is not None else worker_panes.BaseWorkerLaunch.CURRENT)
+        binding: worker_panes.WorkerLaunchBinding | worker_panes.BaseWorkerLaunch | worker_panes.StartRefused
+        if configured_roles and owner is not None and configuration is not None:
+            binding = worker_panes.bind_worker_launch(record, owner, chosen, role, policy,
+                model_override=override if explicit else None, configuration=configuration)
+        else:
+            binding = (worker_panes.BaseWorkerLaunch.LEGACY if configuration is not None
+                       else worker_panes.BaseWorkerLaunch.CURRENT)
         if isinstance(binding, worker_panes.StartRefused):
             return startup_result(chosen, binding)
         if isinstance(binding, worker_panes.WorkerLaunchBinding):
@@ -2712,7 +2741,8 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
             phase=phase, kind=kind, lens=lens, launcher_command=launcher_command, reply=reply,
             fix_cause=fix_cause, fix_pass=fix_pass, activity=activity, early_ready=early_ready, policy=policy,
             completion_actions=completion_actions, on_submission=cleanup.pop_all, lock=hold,
-            new_pass_instance_id=new_pass_instance_id, notices=notices, availability=availability, binding=binding)
+            new_pass_instance_id=new_pass_instance_id, notices=notices, availability=availability, binding=binding,
+            configuration=configuration if configured_roles else legacy_configuration)
         if result is DispatchSubmission.SUBMITTED:
             _ = cleanup.pop_all()
             for marker in filled_team_roles:
@@ -4311,11 +4341,21 @@ def main(arguments: list[str] | None = None) -> int:
             print(f"worker.py: {quota_state.NO_WORKER_START}", file=sys.stderr)
             return ExitCode.REFUSED
     try:
+        configuration: models_registry.LaunchModelConfiguration | None = None
         if args.command in ("add", "assign"):
             preflight_role = cast(WorkerRole, args.role)
-            if held := worker_panes.start_hold(lambda: None if not preflight_role.startswith("astra-")
-                    and models_registry.roles_configured(models_registry.launch_snapshot())
-                    else worker_panes.resume_launch_kind(preflight_role, None)):
+
+            def preflight_kind() -> Literal["claude", "codex"] | None:
+                nonlocal configuration
+                if preflight_role.startswith("astra-"):
+                    return worker_panes.resume_launch_kind(preflight_role, None)
+                snapshot = models_registry.launch_snapshot()
+                if models_registry.roles_configured(snapshot):
+                    configuration = snapshot
+                    return None
+                return worker_panes.resume_launch_kind(preflight_role, None, configuration=snapshot)
+
+            if held := worker_panes.start_hold(preflight_kind):
                 print(f"worker.py: {held.refusal()}", file=sys.stderr)
                 return ExitCode.REFUSED
         if args.command == "finish-dispatch":
@@ -4366,7 +4406,7 @@ def main(arguments: list[str] | None = None) -> int:
         elif args.command == "end":
             code = end(owner.id, WorkerName.parse(args.name))
         elif args.command == "add":
-            result = add(owner.id, cast(WorkerRole, args.role), name=args.name)
+            result = add(owner.id, cast(WorkerRole, args.role), name=args.name, configuration=configuration)
             if args.json and isinstance(result, worker_panes.OpenWorker):
                 print(json.dumps(result.row.to_json()))
                 return ExitCode.OK
@@ -4375,12 +4415,14 @@ def main(arguments: list[str] | None = None) -> int:
             policy: worker_panes.UseRolePolicy | worker_panes.LaunchPolicy = worker_panes.UseRolePolicy.CURRENT
             role = cast(WorkerRole, args.role)
             model, effort = args.model, args.effort
-            if (model or effort) and (role.startswith("astra-")
-                                      or not models_registry.roles_configured(models_registry.launch_snapshot())):
-                selected = worker_panes.launch_policy(role)
-                policy = replace(selected, settings=selected.settings._replace(
-                    model=model or selected.settings.model, effort=effort or selected.settings.effort))
-                model, effort = "", ""
+            if model or effort:
+                if not role.startswith("astra-"):
+                    configuration = configuration or models_registry.launch_snapshot()
+                if configuration is None or not models_registry.roles_configured(configuration):
+                    selected = worker_panes.launch_policy(role, configuration=configuration)
+                    policy = replace(selected, settings=selected.settings._replace(
+                        model=model or selected.settings.model, effort=effort or selected.settings.effort))
+                    model, effort = "", ""
             code = assign(owner.id, role, Path(args.prompt), session_dir=Path(args.session_dir),
                 slot=args.slot, phase=args.phase, kind=args.kind, lens=args.lens, name=args.name,
                 reply=Path(args.reply) if args.reply else REPLY_BESIDE_PROMPT, dispatch_id=args.dispatch_id,
@@ -4389,7 +4431,7 @@ def main(arguments: list[str] | None = None) -> int:
                 early_ready=Path(args.early_ready) if args.early_ready else SINGLE_STAGE_REVIEW, policy=policy,
                 model=model, effort=effort,
                 completion_actions=pass_recorder.dispatch_delivery({"delivery": {"actions": cast(object, json.loads(args.completion_actions))}}).actions,
-                new_pass_instance_id=args.new_pass_instance_id)
+                new_pass_instance_id=args.new_pass_instance_id, configuration=configuration)
         if isinstance(code, DispatchSubmission):
             print("submitted")
         elif code == ExitCode.OK:

@@ -7590,7 +7590,8 @@ class WorkerCommandTests(unittest.TestCase):
         families: dict[staff.WorkerRole, Literal["claude", "codex"]] = {"review": "claude", "astra-reviewer": "codex"}
 
         def launch_policy(role: staff.WorkerRole,
-                          family: Literal["claude", "codex", "assigned"] = "assigned") -> worker_panes.LaunchPolicy:
+                          family: Literal["claude", "codex", "assigned"] = "assigned",
+                          **_options: object) -> worker_panes.LaunchPolicy:
             selected = families[role] if family == "assigned" else family
             settings = models_registry.LaunchSettings(selected, "fixture", "high", "")
             return worker_panes.LaunchPolicy(settings, "read-only", "plan")

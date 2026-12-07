@@ -1047,6 +1047,12 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertIn('model_reasoning_effort="max"', second)
         self.assertEqual(self.turn_starts, 2)
 
+    def test_legacy_worker_start_reads_the_registry_as_on_main(self) -> None:
+        with patch.object(models_registry, "registry_text", wraps=models_registry.registry_text) as read:
+            _ = self.successful("implement", "--new-worker", "i1716-00e4a339-6-read-count")
+        # The base reads the launch policy, the member account settings, and the pass digest.
+        self.assertEqual([call.args for call in read.call_args_list], [(self.registry,), (self.registry,), ()])
+
     def test_legacy_codex_hold_refuses_explicit_effort_before_catalog_refresh(self) -> None:
         added = test_holds.add_fixture_hold("codex", self.prompt, datetime.now(timezone.utc) + timedelta(hours=1))
         self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
