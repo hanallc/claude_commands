@@ -260,6 +260,20 @@ def module_read_record(configs: object, folders: object, contents: object) -> Mo
     return ModuleReadRecord(config_record, folder_record, content_record)
 
 
+def used_read_record(configs: object, paths: list[str]) -> ModuleReadRecord:
+    """Convert a used-read list to the records the folder matcher reads."""
+    folders: list[str] = []
+    files: list[str] = []
+    for path in paths:
+        if path.endswith("/**"):
+            folders.append(path[:-2])
+        elif path.endswith("/"):
+            folders.append(path[:-1] or ".")
+        else:
+            files.append(path)
+    return module_read_record(configs, folders, files)
+
+
 def folder_scan_strings(scans: RecordedFolderScans) -> list[str]:
     """Encode the named folder states in the existing JSON format."""
     return sorted(folder.path if isinstance(folder, ListedDirectory)
