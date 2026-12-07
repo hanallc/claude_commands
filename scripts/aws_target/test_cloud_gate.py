@@ -57,13 +57,12 @@ from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNot
 from scripts.build_queue.admission_wire import CloudGroup, Owner, ReservedCloudSlot
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission
 from scripts.build_queue.placement_test_support import PlacementFixture, assignment_for, aws_gate_request, read_aws_gate_evidence
-from scripts.buildlog import aws_report, index, store
+from scripts.buildlog import aws_report, index, store, treekey
 from scripts.build_targets import target_config
 from scripts.production import affected_modules
 from scripts.production import change_review, gate, nightly_run
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import GatePlacementIncomplete, GateTookNoRun
-from scripts.production.gate_test_support import nightly_child_checkout
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
 from scripts.lib import atomic_file, conf, limit_stops, process_stop
@@ -290,16 +289,21 @@ def aws_gate_assignment(attempt: str = 'attempt') -> gate.AwsGateAssignment:
         NoOwningSession(), 1.0))
 
 
-def assigned_cloud_fixture(fixture: PlacementFixture, book: ledger.CostLedger,
-                           command: Sequence[str]) -> tuple[placement.PlacementAssignment, gate_dispatch.GateDispatchBinding, Path]:
+def assigned_cloud_fixture(fixture: PlacementFixture, book: ledger.CostLedger, command: Sequence[str], *,
+                           source: Path | None = None
+                           ) -> tuple[placement.PlacementAssignment, gate_dispatch.GateDispatchBinding, Path]:
     """Grant a real queue assignment with private AWS evidence."""
     start = process_start(os.getpid())
     assert isinstance(start, Started)
     owner = fixture.fixture_owner(os.getpid(), start.start)
     request = aws_gate_request(fixture)
+    constraints = replace(request.constraints, command=tuple(command))
+    if source is not None:
+        key = treekey.tree_key(str(source))
+        assert key is not None
+        constraints = replace(constraints, source_key=execution_identity.SourceKeyKnown(key))
     request = replace(request, owner=placement.SubmittingOwner(fixture.server.host, owner.pid, owner.start_time),
-        run=wire.RunIdentity(owner.pid, owner.start_time),
-        constraints=replace(request.constraints, command=tuple(command)))
+        run=wire.RunIdentity(owner.pid, owner.start_time), constraints=constraints)
     book.record_inventory(ledger.ResourceInventory(int(fixture.clock.now()), (), 'fixture', builder_removed=True))
     _ = read_aws_gate_evidence(fixture, request)
     assignment = assignment_for(fixture, request)
@@ -5800,7 +5804,9 @@ print('200', end='')
                 with (self.subTest(nightly=command is nightly, status=status),
                       PlacementFixture() as fixture,
                       mock.patch.dict(os.environ, {'HOME': str(self.root)})):
-                    assignment, binding, sidecar = assigned_cloud_fixture(fixture, book, ('gate.py', *command))
+                    source = repo if command is nightly else None
+                    assignment, binding, sidecar = assigned_cloud_fixture(fixture, book, ('gate.py', *command),
+                                                                         source=source)
                     assignment_file = fixture.root / 'assignment.json'
                     admission_wire.write_assignment(assignment_file, wire.Assignment(assignment))
                     fake = FakeGateAws()
@@ -5833,7 +5839,6 @@ print('200', end='')
                                       mock.patch.object(change_review, 'unit_producer', return_value=None),
                                       mock.patch.object(gate, 'nightly_owner', return_value='fixture'),
                                       mock.patch.object(copies, 'standing', return_value=nullcontext(repo)),
-                                      nightly_child_checkout(repo),
                                       mock.patch.object(gate, '_sweep_nightly_build_folders')):
                             _ = isolated.enter_context(patch)
                         nightly_red = isolated.enter_context(mock.patch.object(gate, 'nightly_red_lock',
@@ -5847,7 +5852,10 @@ print('200', end='')
                         try:
                             with os.fdopen(writer, 'wb') as token:
                                 _ = token.write(f'{os.getpid()}\n'.encode('ascii'))
-                            actual = gate.main(command)
+                            entry = (mock.patch.object(gate, '__file__', str(source / 'scripts/production/gate.py'))
+                                     if source is not None else nullcontext())
+                            with entry:
+                                actual = gate.main(command)
                         finally:
                             if os.environ.pop(copies.PREPARED_GATE_FD, None) is not None:
                                 os.close(reader)

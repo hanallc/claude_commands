@@ -234,7 +234,6 @@ class NightlyChild:
 
 
 _NIGHTLY_START_FD_ENV = "CLAUDE_NIGHTLY_START_FD"
-_NIGHTLY_CHILD_MESSAGE_BYTES = 4096
 
 
 @dataclass(frozen=True)
@@ -4431,7 +4430,7 @@ def run_nightly_child(command: Sequence[str], clone: Path, child_start: NightlyC
                             and first_step.is_gate_placement_exit(child.returncode))
             if child_start.state is NightlyChildState.STARTED:
                 with suppress(BlockingIOError):
-                    message = os.read(read_fd, _NIGHTLY_CHILD_MESSAGE_BYTES)
+                    message = os.read(read_fd, select.PIPE_BUF)
                     if message.startswith(b"1"):
                         if relinquished:
                             child_start.placement_failure = message[1:].decode(errors="replace")
@@ -4604,7 +4603,7 @@ def nightly(args: GateArguments, clone: Path) -> int:
             owns_nightly = False
             if confirm is not None:
                 with suppress(OSError):
-                    _ = confirm.write(str(error).encode()[:_NIGHTLY_CHILD_MESSAGE_BYTES - 1])
+                    _ = confirm.write(str(error).encode()[:select.PIPE_BUF - 1])
             raise
         if not result_sent and isinstance(run, GateRun) and run.passed:
             push_nightly_result(args, run)
