@@ -3547,11 +3547,12 @@ def _shown_read_cutoff(keeper: staff.StaffId, identity: str,
         return the_list.NoTimestamp.UNSET
 
 
-def _mark_read_after_action(keeper: staff.StaffId, identity: str, cutoff: the_list.Timestamp) -> None:
+def _mark_read_after_action(keeper: staff.StaffId, identity: str,
+                            cutoff: the_list.Timestamp) -> the_list.ListItem | None:
     try:
-        the_list.mark_read_after_action(keeper, identity, cutoff)
+        return the_list.mark_read_after_action(keeper, identity, cutoff)
     except (OSError, ValueError, the_list.ListError):
-        pass
+        return None
 
 
 def _replay_ask(keeper: staff.StaffId, item: the_list.ListItem, receipt: the_list.QuestionRequestReceipt,
@@ -3983,7 +3984,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
                                       _notice_delivery(keeper, read_edit.item, request, status or change_page.DeliveryStatus(root)), words)
     else:
         delivery = _submit_action(root, keeper, identity, request, prefix, action, words, until, status, submitted)
-    _mark_read_after_action(keeper, identity, read_cutoff)
+    changed_item = _mark_read_after_action(keeper, identity, read_cutoff) or changed_item
     if not include_detail or action == "delete-picture":
         return delivery, None
     try:

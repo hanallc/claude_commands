@@ -9293,7 +9293,7 @@ def shown_read_cutoff(item: ListItem, update: UnreadUpdate | NoUnreadUpdate) -> 
     return max((change.time for change in item.log), default=NoTimestamp.UNSET)
 
 
-def mark_read_after_action(keeper: staff.StaffId, identity: str, cutoff: Timestamp) -> None:
+def mark_read_after_action(keeper: staff.StaffId, identity: str, cutoff: Timestamp) -> ListItem | None:
     """Mark the answers and changes that nate saw as read after a page action.
 
     The question state does not move. A newer answer or change keeps the item unread.
@@ -9301,14 +9301,14 @@ def mark_read_after_action(keeper: staff.StaffId, identity: str, cutoff: Timesta
     current = load(keeper, identity)
     if not isinstance(cutoff, datetime) or not (isinstance(current.unread_at, datetime) or unread_reply_times(current)
                                                 or ItemMark.NEW_ANSWER in current.marks):
-        return
+        return None
 
     def edit(item: ListItem, _moment: datetime) -> ListItem:
         newer = (any(time > cutoff for time in unread_reply_times(item).values())
                  or any(change.time > cutoff and not is_page_source(change.source) for change in _unread_changes(item)))
         return item if newer else _with_marks(_clear_unread(item), item.marks - {ItemMark.NEW_ANSWER})
 
-    _ = _change(keeper, identity, edit, MarkedRead(), PAGE_SOURCE, unread=False, reply_cutoff=lambda: cutoff)
+    return _change(keeper, identity, edit, MarkedRead(), PAGE_SOURCE, unread=False, reply_cutoff=lambda: cutoff).item
 
 
 def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
