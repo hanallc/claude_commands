@@ -7099,7 +7099,7 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
                         if key == "estimate_refresh_seconds":
                             self.assertEqual(repaired.config.policy.timing.estimate_refresh_seconds, 7)
                         elif key == "next_step_gap_seconds":
-                            self.assertEqual(repaired.config.policy.timing.next_step_gap_seconds, 7)
+                            self.assertEqual(repaired.config.policy.timing.slot_gap_seconds, 7)
                         elif key == "peak_history_share_percent":
                             self.assertEqual(repaired.peak_history_share_percent, 7)
                         elif key == "progress_profile_sweep_seconds":
@@ -7143,7 +7143,7 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
             config = admission_records.read_memory_config(registry=registry)
         reader.assert_called_once_with("build_admission")
         self.assertEqual(config.policy.timing.estimate_refresh_seconds, 321)
-        self.assertEqual(config.policy.timing.next_step_gap_seconds, 12)
+        self.assertEqual(config.policy.timing.slot_gap_seconds, 12)
         self.assertEqual(config.policy.timing.recovery_start_seconds, 7)
         self.assertEqual(config.policy.pressure.full_avg10_limit, 9)
         self.assertEqual(config.running_pass_seconds, 3)
