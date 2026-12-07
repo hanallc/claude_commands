@@ -27,7 +27,7 @@ from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable
 from scripts.lib import conf, conf_reads
 from scripts.review_links import page_frame, record_table
-from scripts.review_links.browser_test_support import chrome_page_dom, shared_chrome
+from scripts.review_links.browser_test_support import Chrome, chrome_page_dom
 
 
 class AwsPageQuotaHelpTests(ledger_test_support.CostFixture):
@@ -306,11 +306,11 @@ document.body.dataset.imageTest = String(monthly && annual && errors &&
             _ = (self.state / 'hana/image.json').write_text(json.dumps({'image': 'ami-hana-old'}))
             refreshed = aws_page.publish(self.state, now + 120, self.root / 'new', settings_path=self.settings,
                                          image_api=api, force_image_read=True)
-        browser = shared_chrome(self)
+        browser = Chrome(self.root)
+        self.addCleanup(browser.close)
         session = browser.session
         _ = browser.command('Network.enable', {}, session)
         _ = browser.command('Network.setBlockedURLs', {'urls': ['http://*', 'https://*']}, session)
-        self.addCleanup(browser.command, 'Network.setBlockedURLs', {'urls': []}, session)
         browser.navigate(page.as_uri())
         expression = r"""
 (async refreshed => {
