@@ -1140,8 +1140,8 @@ def _tree_anchor(tree: Path) -> Path:
 def _publication_root_in_fixture(root: Path, tree: Path, run: Path | None) -> bool:
     if root.is_relative_to(tree):
         if root != tree:
-            # A root can be a mount point, as the live build root is.
-            _ = _publication_name(PublicationName(tree, root), allow_leaf_mount=True)
+            # A sandbox can bind a fixture folder at its own path; a bind of another tree is refused.
+            _ = _publication_name(PublicationName(tree, root), allow_leaf_mount=_bound_at_own_path(root))
             if os.uname().sysname == "Darwin" and any(point != tree and _fixed_path_is_within(point, tree)
                                                and _fixed_path_is_within(root, point) for point in _mac_mount_points()):
                 raise ValueError(f"{root}: the publication root crosses a fixture mount")
@@ -1156,6 +1156,22 @@ def _publication_root_in_fixture(root: Path, tree: Path, run: Path | None) -> bo
     except (OSError, ValueError):
         return False
     return name.ancestor == projected and (name.device, name.inode) == (identity.st_dev, identity.st_ino)
+
+
+def _bound_at_own_path(path: Path) -> bool:
+    """Tell if the mount at a Linux path shows the same folder of its parent mount."""
+    if os.uname().sysname != "Linux":
+        return False
+    try:
+        mounts = linux_mounts()
+    except (OSError, ValueError):
+        return False
+    leaf = next((mount for mount in reversed(mounts) if mount.point == path), None)
+    parent = max((mount for mount in mounts if mount.point != path and path.is_relative_to(mount.point)),
+                 key=lambda mount: (len(mount.point.parts), mount.mount_id), default=None)
+    if leaf is None or parent is None:
+        return False
+    return leaf.device == parent.device and leaf.root == parent.root / path.relative_to(parent.point)
 
 
 def _publication_test_run() -> Path | None:
