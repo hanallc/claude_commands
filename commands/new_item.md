@@ -19,7 +19,7 @@ If Send loses its reply, reopen New item in the same tab. Select Retry to recove
 
 ## Title
 
-A Bug or Enhancement has no title line. Its List title is the first line of nate's words, cut to 120 characters after the send.
+A Bug or Enhancement has no title line. Its List title is the first line of nate's words, cut at its last full word to at most 120 characters, with an ellipsis, after the send.
 For the other types, a title states the work to do. Put results and details in the status.
 Use the first line for the title. The default limit is 200 characters.
 For a Scheduled item, use the instruction as the title.

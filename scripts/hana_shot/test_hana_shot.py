@@ -46,6 +46,8 @@ from scripts.production.staff_test_support import fixture_member, fixture_runtim
 LAUNCH_RECORDING_PURPOSE = "launch recovery"
 
 SCRIPT = Path(__file__).with_name("hana_shot.py")
+MAC_IOREG_UNLOCKED = SCRIPT.parent / "testdata" / "mac_ioreg_unlocked.plist"
+MAC_IOREG_NO_LOGIN = MAC_IOREG_UNLOCKED.with_name("mac_ioreg_no_login.plist")
 CAMERA_ENTITY = 5
 WINDOW_ENTITY = 3
 NAME = "bevy_ecs::name::Name"
@@ -1019,6 +1021,49 @@ class LaunchBuildWarningTests(BuildLogIsolatedTest):
             _ = hana_shot.launch(15797, str(self.root), str(self.executable), purpose="launch warning")
         self.assertIn(f"no Hana binary at {self.executable}; build it first (cargo build -p hana)", str(refused.exception))
         self.assertIn("uncommitted edits in crates/ or the root Cargo files will be included by a build: crates/hana/main.rs", str(refused.exception))
+
+    def test_launch_reads_a_binary_replaced_during_the_mac_wait(self) -> None:
+        self.modify_source(3_000_000_000)
+        rebuilt = self.executable.with_name("rebuilt-hana")
+        _ = rebuilt.write_text("#!/bin/sh\nprintf '%s\\n' 'rebuilt Hana'\n")
+        rebuilt.chmod(0o755)
+        os.utime(rebuilt, ns=(4_000_000_000, 4_000_000_000))
+        session = hana_shot.Session(hana_shot.Brp(15797))
+        session.macos = True
+        state_path = self.root / "launch.json"
+
+        with (
+            mock.patch.object(session, "wait_for_mac", side_effect=lambda: rebuilt.replace(self.executable)) as mac_wait,
+            mock.patch.object(hana_shot, "port_answers", return_value=False),
+            mock.patch.object(hana_shot, "wait_ready"),
+            mock.patch.object(hana_shot, "launch_state_path", return_value=state_path),
+            redirect_stderr(io.StringIO()) as diagnostics,
+        ):
+            state, process = hana_shot.launch(15797, str(self.root), str(self.executable), purpose="rebuilt binary",
+                                              capture_session=session)
+
+        mac_wait.assert_called_once_with()
+        self.assertEqual(process.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+        self.assertEqual(Path(state["log"]).read_text(), "rebuilt Hana\n")
+        self.assertIn("so this Hana runs that code: crates/hana/main.rs", diagnostics.getvalue())
+        saved = cast(hana_shot.LaunchState, json.loads(state_path.read_text()))
+        self.assertEqual(saved.get("uncommitted_paths"), ["crates/hana/main.rs"])
+
+    def test_launch_refuses_a_binary_removed_during_the_mac_wait(self) -> None:
+        session = hana_shot.Session(hana_shot.Brp(15797))
+        session.macos = True
+        with (
+            mock.patch.object(session, "wait_for_mac", side_effect=self.executable.unlink) as mac_wait,
+            mock.patch.object(hana_shot, "port_answers", return_value=False),
+            mock.patch.object(scratch_folders, "new") as make_scratch,
+            self.assertRaises(hana_shot.Refused) as refused,
+        ):
+            _ = hana_shot.launch(15797, str(self.root), str(self.executable), purpose="removed binary",
+                                 capture_session=session)
+
+        mac_wait.assert_called_once_with()
+        self.assertIn(f"no Hana binary at {self.executable}; build it first", str(refused.exception))
+        make_scratch.assert_not_called()
 
     def test_launch_warns_before_start_and_saves_all_uncommitted_paths_with_capped_text(self) -> None:
         paths: list[str] = []
@@ -2940,47 +2985,53 @@ class ShotTests(HanaShotTest):
         self.assertEqual(self.timing_lines()[0]["failure_reason"], "no_app")
 
 
-def console_plist(locked: bool = False, **session_fields: object) -> bytes:
-    session: dict[str, object] = {"CGSSessionOnConsoleKey": True, "CGSSessionLoginDoneKey": True}
-    return plistlib.dumps([{"IOConsoleLocked": locked, "IOConsoleUsers": [session | session_fields]}])
-
-
 class MacConsoleTests(BuildLogIsolatedTest):
-    def test_mac_console_requires_explicit_unlock_from_the_logged_in_session(self) -> None:
-        ready = hana_shot.MacConsole.UNLOCKED
-        locked = hana_shot.MacConsole.LOCKED
-        unavailable = hana_shot.MacConsole.UNAVAILABLE
-        for output, expected in (
-            (console_plist(), ready),
-            (console_plist(True), locked),
-            (console_plist(CGSSessionScreenIsLocked=True), locked),
-            (console_plist(CGSSessionOnConsoleKey=False), unavailable),
-            (console_plist(CGSSessionLoginDoneKey=False), unavailable),
-            (console_plist(CGSSessionScreenIsLocked="false"), unavailable),
-            (plistlib.dumps([{"IOConsoleUsers": [{"CGSSessionOnConsoleKey": True, "CGSSessionLoginDoneKey": True}]}]),
-             unavailable),
-            (b"<?xml broken", unavailable),
-            (b'<?xml version="1.0"?><plist><date>invalid</date></plist>', unavailable),
-            (b"Permission denied", unavailable),
-        ):
-            with self.subTest(expected=expected, output=output):
-                self.assertIs(hana_shot.mac_console_state(output), expected)
+    def test_mac_console_reads_the_unlocked_sample_and_derived_locked_state(self) -> None:
+        output = MAC_IOREG_UNLOCKED.read_bytes()
+        self.assertIs(hana_shot.mac_console_state(output), hana_shot.MacConsole.UNLOCKED)
+        properties = cast(dict[str, object], plistlib.loads(output))
+        # Derive the locked state until a locked Mac provides a sample.
+        locked = plistlib.dumps(properties | {"IOConsoleLocked": True})
+        self.assertIs(hana_shot.mac_console_state(locked), hana_shot.MacConsole.LOCKED)
 
-    def test_mac_console_does_not_treat_display_sleep_as_a_lock(self) -> None:
-        self.assertIs(hana_shot.mac_console_state(console_plist(DisplayAsleep=True)), hana_shot.MacConsole.UNLOCKED)
+    def test_mac_console_uses_only_ioconsolelocked_for_the_lock_state(self) -> None:
+        properties = cast(dict[str, object], plistlib.loads(MAC_IOREG_UNLOCKED.read_bytes()))
+        user, = cast(list[dict[str, object]], properties["IOConsoleUsers"])
+        extra_fields = user | {"DisplayAsleep": True, "CGSSessionScreenIsLocked": True}
+        output = plistlib.dumps(properties | {"IOConsoleUsers": [extra_fields]})
+        self.assertIs(hana_shot.mac_console_state(output), hana_shot.MacConsole.UNLOCKED)
 
-    def test_mac_probe_rejects_failed_ssh_and_checks_ioreg_locally(self) -> None:
-        unavailable = hana_shot.MacConsole.UNAVAILABLE
-        with mock.patch.object(subprocess, "run",
-                               return_value=subprocess.CompletedProcess([], 255, console_plist(), b"no connection")) as run:
-            self.assertIs(hana_shot.probe_mac_console(REMOTE_HOST, 0.5), unavailable)
-        run.assert_called_once_with([*REMOTE_PROBE, *IOREG], stdin=subprocess.DEVNULL,
-                                    capture_output=True, check=False, timeout=0.5)
-        for error in (OSError("ssh failed"), subprocess.TimeoutExpired("ssh", 0.5)):
-            with self.subTest(error=error), mock.patch.object(subprocess, "run", side_effect=error):
-                self.assertIs(hana_shot.probe_mac_console(REMOTE_HOST, 0.5), unavailable)
-        with mock.patch.object(subprocess, "run",
-                               return_value=subprocess.CompletedProcess([], 0, console_plist(), b"")) as run:
+    def test_mac_console_without_login_allows_a_missing_lock_property(self) -> None:
+        properties = cast(dict[str, object], plistlib.loads(MAC_IOREG_NO_LOGIN.read_bytes()))
+        del properties["IOConsoleLocked"]
+
+        self.assertIs(hana_shot.mac_console_state(plistlib.dumps(properties)), hana_shot.MacConsole.LOGIN_REQUIRED)
+
+    def test_mac_console_waits_after_a_failed_ssh_probe(self) -> None:
+        output = MAC_IOREG_UNLOCKED.read_bytes()
+        session = hana_shot.Session(hana_shot.Brp(15703), REMOTE_HOST)
+        session.macos = True
+        timeout = session.settings.number("call_timeout_seconds")
+        unlocked = subprocess.CompletedProcess([], 0, output, b"")
+        failed = subprocess.CompletedProcess([], 255, output, b"no connection")
+        probe = mock.call([*REMOTE_PROBE, *IOREG], stdin=subprocess.DEVNULL,
+                          capture_output=True, check=False, timeout=timeout)
+        for failure in (failed, OSError("ssh failed"), subprocess.TimeoutExpired("ssh", timeout)):
+            sleep = mock.Mock()
+            with (
+                self.subTest(failure=type(failure)),
+                mock.patch.object(subprocess, "run", side_effect=[failure, unlocked]) as run,
+                mock.patch.object(hana_shot, "time", mock.Mock(sleep=sleep)),
+                redirect_stderr(io.StringIO()) as stderr,
+            ):
+                session.wait_for_mac()
+                self.assertEqual(run.call_args_list, [probe, probe])
+                sleep.assert_called_once_with(session.settings.number("resend_seconds"))
+                self.assertEqual(stderr.getvalue(), f"hana_shot: waiting for {REMOTE_HOST} (unavailable)\n")
+
+    def test_mac_console_checks_ioreg_locally(self) -> None:
+        unlocked = subprocess.CompletedProcess([], 0, MAC_IOREG_UNLOCKED.read_bytes(), b"")
+        with mock.patch.object(subprocess, "run", return_value=unlocked) as run:
             self.assertIs(hana_shot.probe_mac_console(None, 0.5), hana_shot.MacConsole.UNLOCKED)
         run.assert_called_once_with(IOREG, stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=0.5)
 
@@ -3010,6 +3061,114 @@ class MacConsoleTests(BuildLogIsolatedTest):
                 else:
                     probe.assert_not_called()
 
+    def test_mac_alert_clear_command_reports_invalid_ioreg_output(self) -> None:
+        for output in (b"", b'<?xml version="1.0" encoding="unknown-encoding"?><plist><dict/></plist>'):
+            with (
+                self.subTest(output=output),
+                mock.patch.object(process_start, "process_start", return_value=process_start.Started("100")),
+                mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output, b"")),
+                redirect_stderr(io.StringIO()) as stderr,
+            ):
+                status = hana_shot.main(["--mac-lock-cleared", "123", "100", REMOTE_HOST])
+                self.assertEqual(status, 1)
+                self.assertEqual(stderr.getvalue(), "hana_shot: cannot read the Mac lock state: invalid ioreg property list\n")
+
+
+class MacLaunchTests(HanaShotTest):
+    def capture_after_login(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        console = MAC_IOREG_NO_LOGIN.read_bytes()
+        events: list[str] = []
+        (self.scratch / "crates" / "hana").mkdir(parents=True)
+        executable = self.scratch / "hana"
+        executable.touch()
+        start_process = subprocess.Popen
+
+        def read_console(_remote: str | None, _timeout: float) -> hana_shot.MacConsole:
+            return hana_shot.mac_console_state(console)
+
+        def send_alert(*_args: object, **_kwargs: object) -> bool:
+            events.append("alert")
+            return True
+
+        def login(_seconds: float) -> None:
+            nonlocal console
+            events.append("wait")
+            console = MAC_IOREG_UNLOCKED.read_bytes()
+
+        def launch(command: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+            if command[-1] != str(executable):
+                return start_process(command, **kwargs)  # pyright: ignore[reportCallIssue, reportArgumentType]
+            if hana_shot.mac_console_state(console) is hana_shot.MacConsole.LOGIN_REQUIRED:
+                raise hana_shot.Failure("Hana cannot start before console login")
+            events.append("launch")
+            self.assertEqual(self.fake.calls, [])
+            return cast(subprocess.Popen[bytes], mock.Mock(pid=424242))
+
+        with (
+            mock.patch.object(hana_shot, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable)),
+            mock.patch.object(hana_shot, "time", mock.Mock(wraps=time, sleep=login)),
+            mock.patch.object(hana_shot, "probe_mac_console", side_effect=read_console),
+            mock.patch.object(hana_shot, "port_answers", return_value=False),
+            mock.patch.object(hana_shot, "wait_ready"),
+            mock.patch.object(subprocess, "Popen", side_effect=launch),
+            mock.patch.object(shutil, "which", return_value=None),
+            mock.patch.object(push_texts, "send_user_push", side_effect=send_alert) as send,
+            mock.patch.object(push_texts, "user_retire_argv", return_value=[sys.executable, "-c", ""]) as retire,
+        ):
+            result = self.run_script(*arguments, "--port", str(self.port), "--launch",
+                                     "--purpose", "verify users can type text into the search field",
+                                     "--owner", "window-unit", "--worktree", str(self.scratch), "--binary", str(executable))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(events, ["alert", "wait", "launch"])
+        push = cast(push_texts.RenderedPush, send.call_args.args[0])
+        self.assertEqual(push.id, "hana_shot.mac_locked")
+        self.assertEqual(push.values, {"owner": "window-unit"})
+        retire.assert_called_once_with(send.call_args.kwargs["sender"], send.call_args.kwargs["key"])
+        self.assertEqual(len(self.fake.methods("brp_extras/screenshot")), 1)
+        return result
+
+    def test_shot_launch_waits_for_mac_console_login(self) -> None:
+        output = self.scratch / "shot.png"
+        _ = self.capture_after_login("shot", "--mode", "home", "--out", str(output))
+        self.assertTrue(output.is_file())
+
+    def test_views_check_launch_waits_for_mac_console_login(self) -> None:
+        views_path = self.scratch / "views.toml"
+        _ = views_path.write_text('[views.home]\nmode = "home"\n')
+        with mock.patch.object(hana_shot, "brightest", return_value=0.5):
+            result = self.capture_after_login("views", "check", "--views-file", str(views_path),
+                                               "--out", str(self.scratch / "check"))
+        self.assertIn("PASS home", result.stdout)
+
+    def assert_mac_launch_refused(self, *arguments: str, diagnostic: str) -> None:
+        with (
+            mock.patch.object(hana_shot, "sys", mock.Mock(wraps=sys, platform="darwin")),
+            mock.patch.object(hana_shot, "probe_mac_console", return_value=hana_shot.MacConsole.LOCKED) as probe,
+            mock.patch.object(hana_shot.Session, "send_mac_lock_alert") as alert,
+            mock.patch.object(hana_shot, "time", mock.Mock(wraps=time,
+                              sleep=mock.Mock(side_effect=AssertionError("Launch waited with invalid arguments")))),
+        ):
+            result = self.run_script(*arguments, "--port", str(self.port), "--launch")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(diagnostic, result.stderr)
+        probe.assert_not_called()
+        alert.assert_not_called()
+
+    def test_mac_launch_refuses_scene_before_waiting_or_alerting(self) -> None:
+        views_path = self.scratch / "views.toml"
+        _ = views_path.write_text('[views.home]\nmode = "home"\n')
+        for arguments in (
+            ("shot", "--mode", "home"),
+            ("views", "check", "--views-file", str(views_path), "--out", str(self.scratch / "check")),
+        ):
+            with self.subTest(command=arguments[0]):
+                self.assert_mac_launch_refused(*arguments, "--purpose", "invalid scene", "--scene",
+                                               str(self.scratch / "scene.hana.ron"), diagnostic="--scene needs Linux")
+
+    def test_mac_launch_refuses_missing_purpose_before_waiting(self) -> None:
+        self.assert_mac_launch_refused("shot", "--mode", "home", diagnostic="needs --purpose")
+
 
 class RemoteTests(HanaShotTest):
     def fake_remote(self, copies: bool, system: str = "Linux") -> Path:
@@ -3020,7 +3179,7 @@ class RemoteTests(HanaShotTest):
         bin_directory = self.scratch / "bin"
         bin_directory.mkdir()
         console = self.scratch / "mac-console.plist"
-        _ = console.write_bytes(console_plist())
+        _ = console.write_bytes(MAC_IOREG_UNLOCKED.read_bytes())
         source = FAKE_REMOTE.format(
             python=sys.executable, remote=str(remote), log=str(self.ssh_log), copies=copies, system=system,
             ioreg=IOREG, console=str(console),
@@ -3095,6 +3254,114 @@ class RemoteTests(HanaShotTest):
         self.assertTrue(awake[2].startswith("caffeinate -u "), awake)
         self.assertEqual(copy[0], "scp", "the display is awake before the shot")
         self.assertIn(["ended"], calls, "the keep-awake ends before the run exits")
+
+    def test_invalid_mac_console_stops_before_waiting_or_capture(self) -> None:
+        _ = self.fake_remote(copies=True, system="Darwin")
+        console = self.scratch / "mac-console.plist"
+        properties = cast(dict[str, object], plistlib.loads(console.read_bytes()))
+        user, = cast(list[dict[str, object]], properties["IOConsoleUsers"])
+        for output, cause in (
+            (b"<?xml broken", "invalid ioreg property list"),
+            (b'<?xml version="1.0"?><plist><date>invalid</date></plist>', "invalid ioreg property list"),
+            (b"Permission denied", "invalid ioreg property list"),
+            (plistlib.dumps([properties]), "the ioreg property list must have a top-level dictionary"),
+            (plistlib.dumps({"IOConsoleUsers": [user]}), "IOConsoleLocked is missing"),
+            (plistlib.dumps(properties | {"IOConsoleLocked": 1}), "IOConsoleLocked must be a boolean"),
+            (plistlib.dumps({"IOConsoleLocked": False}), "IOConsoleUsers must be an array"),
+            (plistlib.dumps(properties | {"IOConsoleUsers": {}}), "IOConsoleUsers must be an array"),
+            (plistlib.dumps(properties | {"IOConsoleUsers": ["user"]}), "IOConsoleUsers must contain dictionaries"),
+            (plistlib.dumps(properties | {"IOConsoleLocked": "false", "IOConsoleUsers": []}),
+             "IOConsoleLocked must be a boolean"),
+            (plistlib.dumps(properties | {"IOConsoleUsers": [user | {"kCGSSessionOnConsoleKey": 1}]}),
+             "kCGSSessionOnConsoleKey must be a boolean"),
+            (plistlib.dumps(properties | {"IOConsoleUsers": [user | {"kCGSessionLoginDoneKey": "true"}]}),
+             "kCGSessionLoginDoneKey must be a boolean"),
+            (plistlib.dumps(properties | {"IOConsoleUsers": [user, user]}),
+             "expected one logged-in console user in IOConsoleUsers, found 2"),
+        ):
+            with self.subTest(cause=cause):
+                _ = console.write_bytes(output)
+                probes = len(self.ssh_calls())
+                sleep = mock.Mock(side_effect=AssertionError("invalid ioreg output must not wait"))
+                with mock.patch.object(hana_shot, "time", mock.Mock(wraps=time, sleep=sleep)):
+                    result = self.shot("--mode", "home", "--remote", REMOTE_HOST)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr, f"hana_shot: cannot read the Mac lock state: {cause}\n")
+                self.assertEqual(self.ssh_calls()[probes:], [[*REMOTE_PROBE, "uname", "-s"], [*REMOTE_PROBE, *IOREG]])
+                self.assertEqual(self.fake.calls, [])
+                self.assertFalse((self.scratch / "shot.png").exists())
+                sleep.assert_not_called()
+
+    def test_shot_alerts_once_and_waits_for_console_login(self) -> None:
+        _ = self.fake_remote(copies=True, system="Darwin")
+        console = self.scratch / "mac-console.plist"
+        unlocked = MAC_IOREG_UNLOCKED.read_bytes()
+        properties = cast(dict[str, object], plistlib.loads(unlocked))
+        user, = cast(list[dict[str, object]], properties["IOConsoleUsers"])
+        for case, output in (
+            ("empty user list", plistlib.dumps(properties | {"IOConsoleUsers": []})),
+            ("user off console", plistlib.dumps(properties | {"IOConsoleUsers": [user | {"kCGSSessionOnConsoleKey": False}]})),
+            ("login not done", MAC_IOREG_NO_LOGIN.read_bytes()),
+        ):
+            self.fake.calls.clear()
+            _ = console.write_bytes(output)
+            after_wait = iter((output, unlocked))
+
+            def advance_console(_seconds: float) -> None:
+                self.assertEqual(self.fake.calls, [])
+                _ = console.write_bytes(next(after_wait))
+
+            sleep = mock.Mock(side_effect=advance_console)
+            with (
+                self.subTest(case=case),
+                mock.patch.object(hana_shot, "time", mock.Mock(wraps=time, sleep=sleep)),
+                mock.patch.object(push_texts, "send_user_push", return_value=True) as send,
+                mock.patch.object(push_texts, "user_retire_argv", return_value=[sys.executable, "-c", ""]) as retire,
+            ):
+                result = self.shot("--mode", "home", "--remote", REMOTE_HOST)
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                delay = conf.read("hana_shot").number("resend_seconds")
+                self.assertEqual(sleep.call_args_list, [mock.call(delay)] * 2)
+                send.assert_called_once()
+                alert = send.call_args
+                push = cast(push_texts.RenderedPush, alert.args[0])
+                self.assertEqual(push.id, "hana_shot.mac_locked")
+                self.assertEqual(push.values, {"owner": "unknown"})
+                retire.assert_called_once_with(alert.kwargs["sender"], alert.kwargs["key"])
+                self.assertEqual(len(self.fake.methods("brp_extras/screenshot")), 1)
+
+    def test_views_check_saves_passing_views_before_stopping_on_invalid_mac_console_output(self) -> None:
+        _ = self.fake_remote(copies=True, system="Darwin")
+        views_path = self.scratch / "views.toml"
+        _ = views_path.write_text(''.join(f'[views.{name}]\nmode = "home"\n' for name in ("first", "second", "third")))
+        read_console = hana_shot.probe_mac_console
+        successful_probes = 0
+
+        def probe(remote: str | None, timeout: float) -> hana_shot.MacConsole:
+            nonlocal successful_probes
+            state = read_console(remote, timeout)
+            successful_probes += 1
+            if successful_probes == 2:
+                _ = (self.scratch / "mac-console.plist").write_bytes(b"")
+            return state
+
+        sleep = mock.Mock(side_effect=AssertionError("invalid ioreg output must not wait"))
+        with (
+            mock.patch.object(hana_shot, "probe_mac_console", side_effect=probe) as checked,
+            mock.patch.object(hana_shot, "time", mock.Mock(wraps=time, sleep=sleep)),
+            mock.patch.object(hana_shot, "brightest", return_value=0.5),
+        ):
+            result = self.views("check", "--port", str(self.port), "--out", str(self.scratch / "check"), "--remote", REMOTE_HOST)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, "hana_shot: cannot read the Mac lock state: invalid ioreg property list\n")
+        self.assertIn("PASS first", result.stdout)
+        self.assertEqual(checked.call_count, 3)
+        self.assertEqual(len(self.fake.methods("brp_extras/screenshot")), 1)
+        views = cast(dict[str, dict[str, object]], tomllib.loads(views_path.read_text())["views"])
+        self.assertIn("verified", views["first"])
+        self.assertNotIn("verified", views["second"])
+        self.assertNotIn("verified", views["third"])
 
     def test_shot_waits_before_the_camera_read_and_each_capture_retry(self) -> None:
         _ = self.fake_remote(copies=True, system="Darwin")

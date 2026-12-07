@@ -2958,8 +2958,10 @@ def _submission_reply_target(path: Path, key: new_item_dialog.ScopedSubmissionKe
         raise record_store.SubmissionError("The selected Question changed.")
     new_item_dialog.require_reply_token(details, token)
     exchanges = current.item.get("followups", [])
+    # List 2495: a repeat of words that saved in a rewritten form matches that saved form.
+    saved = console_text.saved_form(words, reply_review_key(current, key.request_id))
     repeated = current.status == "open" and "followup" not in current.item and bool(
-        exchanges and exchanges[-1]["reply"] == words)
+        exchanges and exchanges[-1]["reply"] == saved)
     if not repeated and not pending_review_reply(current):
         raise record_store.SubmissionError("This item no longer accepts this reply.")
     return current, repeated
@@ -2976,7 +2978,8 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
     """Review the reply and return a function that checks and saves it."""
     selected, repeated = _submission_reply_target(path, key, words, token, owner)
     review_key = reply_review_key(selected, key.request_id)
-    unavailable = None if repeated else review_console_reply(selected, words, key.request_id, key=review_key)
+    settled = (console_text.Settled(words) if repeated
+               else review_console_reply(selected, words, key.request_id, key=review_key))
 
     def save() -> bool:
         with (outstanding_lock(state_root() / "outstanding" / (owner + ".json")),
@@ -2986,7 +2989,7 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
                 return False
             if current != selected:
                 raise record_store.SubmissionError("The selected Question changed.")
-            record_followup_reply(current.item, words, current.owner, review_unavailable=unavailable)
+            record_followup_reply(current.item, settled.words, current.owner, review_unavailable=settled.unavailable)
             write_question_record(current)
             console_text.clear_refusal(review_key)
             return True
@@ -3011,10 +3014,24 @@ def _native_reply_target(record: QuestionRecord, text: str, question_id: str
         raise RegistrationFailure("reply", "Use the scoped reply from the Review item.")
     exchange = change_routing.delivery_slots(delivery).question
     if question_id or isinstance(exchange, delivery_state.OpenQuestion):
-        _ = delivery_state.question_exchange_for_reply(exchange, question_id, text.strip())
+        saved = console_text.saved_form(text.strip(), reply_review_key(current, question_id))
+        _ = delivery_state.question_exchange_for_reply(exchange, question_id, saved)
     if "followup" not in current.item:
         raise RegistrationFailure("reply", f"{current.item['text']}: no open follow-up waits for a reply")
     return current, exchange
+
+
+def _repeated_native_reply(record: QuestionRecord, text: str, question_id: str) -> bool:
+    """Return True when the newest saved reply is these words or their saved simple form."""
+    identity = _numbered_question_id(record)
+    try:
+        current = read_question_record(record.path, record.owner) if identity else _current_legacy_question(record)
+    except (RegistrationFailure, OSError):
+        return False
+    exchanges = current.item.get("followups", [])
+    if current.status != "open" or "followup" in current.item or not exchanges:
+        return False
+    return exchanges[-1]["reply"] == console_text.saved_form(text.strip(), reply_review_key(current, question_id))
 
 
 def reply_record(record: QuestionRecord, text: str, who: str, *, identities: QuestionStaff, question_id: str = '') -> None:
@@ -3028,16 +3045,19 @@ def prepare_reply_record(record: QuestionRecord, text: str, who: str, *,
     if not text.strip():
         raise RegistrationFailure("reply", "the reply is empty")
     scope = question_scope(record.owner, identities.record)
+    if _repeated_native_reply(record, text, question_id):
+        # List 2495: a repeat with the same original words is a success with no second save.
+        return lambda: report("reply", "ok", f"{scope.name}: {record.item['text']}: the reply is already saved")
     selected, exchange = _native_reply_target(record, text, question_id)
     review_key = reply_review_key(selected, question_id)
-    unavailable = review_console_reply(selected, text, question_id, key=review_key)
+    settled = review_console_reply(selected, text, question_id, key=review_key)
 
     def save() -> None:
         with outstanding_lock(outstanding_path(scope)), _question_number_lock(record.owner):
             current, current_exchange = _native_reply_target(record, text, question_id)
             if (current, current_exchange) != (selected, exchange):
                 raise RegistrationFailure("reply", "The selected Question changed.")
-            record_followup_reply(current.item, text, who, review_unavailable=unavailable)
+            record_followup_reply(current.item, settled.words, who, review_unavailable=settled.unavailable)
             _ = _publish_question(current, allow_unnumbered_reply=True)
         console_text.clear_refusal(review_key)
         _file_list_exchange(current, identities.record)
@@ -3217,14 +3237,9 @@ def reply_review_key(record: QuestionRecord, exchange: str) -> review.QuestionKe
 
 
 def review_console_reply(record: QuestionRecord, text: str, exchange: str, *,
-                         key: review.QuestionKey | None = None) -> str | None:
-    """Hold a failed draft or return the reason the reviewer was unavailable."""
-    from scripts.notify import review
-
-    outcome = console_text.check(text, "reply", key=key or reply_review_key(record, exchange))
-    if isinstance(outcome, (review.QuestionAwaitingFacts, review.QuestionReviewFailed)):
-        raise RegistrationFailure("reply", "reply held for review: " + question_review_details(outcome))
-    return outcome.reason if isinstance(outcome, review.QuestionReviewUnavailable) else None
+                         key: review.QuestionKey | None = None) -> console_text.Settled:
+    """Return the reply words to save. A failed draft saves in its simple form, never refused (List 2495)."""
+    return console_text.settle(text, "reply", key=key or reply_review_key(record, exchange))
 
 
 def questions(production: Production, path: Path | None, *, identities: QuestionStaff | None = None) -> None:

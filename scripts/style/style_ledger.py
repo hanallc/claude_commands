@@ -3028,6 +3028,16 @@ MIGRATIONS = {
         );
     """ + f"INSERT OR IGNORE INTO ledger_revision VALUES (1, {LEDGER_REVISION_VALUE});\n"
         + _ledger_revision_triggers(LEDGER_REVISION_TABLES),
+    # A finding row keeps the digest of its proof, and each proof is stored once (List 203).
+    # A dirty mark then rewrites a small row, not its proof. The old rows are a memo, so the refill recalculates them.
+    53: """
+        CREATE TABLE IF NOT EXISTS refill_finding_results (
+            digest TEXT PRIMARY KEY, result TEXT NOT NULL
+        );
+        DELETE FROM refill_dependencies WHERE consumer_table='refill_findings';
+        DELETE FROM refill_findings;
+        CREATE INDEX IF NOT EXISTS refill_finding_result ON refill_findings(result);
+    """,
 }
 
 

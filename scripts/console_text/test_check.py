@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.console_text import check
+from scripts.console_text.test_support import rewriting_reader
 from scripts.notify import review
 
 
@@ -52,6 +53,38 @@ class ConsoleTextCheckTests(unittest.TestCase):
                     check.require("Read /tmp/proof.", "reply", identity=key)
             check.require("The display check passed.", "reply", identity=key)
             reader.assert_called_once()
+
+    def test_settle_saves_the_simple_form_and_never_refuses(self) -> None:
+        """List 2495: an answer saves at the first call; a failed answer saves in its simple form."""
+        key = check.draft_key("test-reply", "2495")
+        simple = "The display check passed."
+        with TemporaryDirectory() as folder, patch.object(review, "state_path", return_value=Path(folder)):
+            with rewriting_reader(simple) as seen:
+                self.assertEqual(check.settle("The check passed.", "reply", key=key), check.Settled(simple))
+                # The rewrite is checked once as a reply; a repeat reads the saved form with no reader call.
+                self.assertEqual(seen, ["The check passed.", simple])
+                self.assertEqual(check.settle("The check passed.", "reply", key=key), check.Settled(simple))
+                self.assertEqual(len(seen), 2)
+                self.assertEqual(check.saved_form("The check passed.", key), simple)
+                self.assertEqual(check.settle("Read /tmp/proof.", "reply", key=check.draft_key("test-reply", "2496")),
+                                 check.Settled(simple))
+            failed = review.QuestionReviewFailed("x", ("Name the check.",))
+            with (patch.object(review, "review_question", return_value=failed),
+                  patch.object(review, "rewrite_question", return_value="Read the proof file.")):
+                # A rewrite that fails the same check saves the words as given.
+                words = "The check is done."
+                self.assertEqual(check.settle(words, "reply", key=check.draft_key("test-reply", "2499")),
+                                 check.Settled(words))
+        refused = review.QuestionAwaitingFacts("x", ("Name the check.",))
+        with (patch.object(review, "review_question", return_value=refused),
+              patch.object(review, "rewrite_question", return_value="")):
+            words = "The check passed again."
+            self.assertEqual(check.settle(words, "reply", key=check.draft_key("test-reply", "2497")),
+                             check.Settled(words))
+        outage = review.QuestionReviewUnavailable("x", "timeout")
+        with patch.object(review, "review_question", return_value=outage):
+            self.assertEqual(check.settle("The run passed.", "reply", key=check.draft_key("test-reply", "2498")),
+                             check.Settled("The run passed.", "timeout"))
 
     def test_reviewer_outage_leaves_the_one_refusal_available(self) -> None:
         key = check.draft_key("test-reply", "8")

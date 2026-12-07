@@ -13,7 +13,7 @@ from scripts.lib.build_steps import (
 )
 from scripts.mac_test.claim_state import WHOLE_MAC
 
-PARENT_RESERVATION = "the gate uses its parent reservation"
+PARENT_RESERVATION = "runs on the machine of its main run"
 TARGET_NOT_CONFIGURED = "the target is not configured"
 
 

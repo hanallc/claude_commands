@@ -477,22 +477,36 @@ The queue syncs the ledger directory before it records closure.
 If AWS might have accepted a launch, the worker keeps its first token until it confirms the result.
 An open reservation or an unconfirmed launch keeps the assignment current until local records confirm its end.
 A confirmed Spot interruption before a final result starts another cloud attempt.
+A lost box or a result with the wrong attempt, commit, or tree uses the same retry budget.
+A result transfer fault or a deadline without a complete result uses the same retry budget.
+After the guest test deadline, the controller allows `result_margin_s` for the final log and result.
+At box expiry, the controller checks once for a final result before it records machine loss.
+A post-launch progress write fault uses the same retry budget.
 `spot_interruption_retries=2` permits two retries, which can reach another zone and then another region.
 The retry uses the next choice in the saved launch order.
 The route keeps its cloud slot across retries.
 The route saves the interruption count and the next choice in the claim state before each retry.
 Resume restores both values under the same claim.
-A repeat with a new claim can reset the retry budget until the recovery fix lands.
+A resume can use an unused retry after the ledger confirms the end of the previous box.
+A new AWS assignment gets its own retry budget.
 Each retry gets a new attempt ID and passes the existing spend and attempt checks.
-The worker confirms cleanup of the interrupted box and reservation before the retry.
+The worker confirms cleanup of the previous box and reservation before the retry.
+The ledger can confirm termination after finding the instance by its launch token.
+Only a Spot log tied to the run's launch and source can supply passed modules to the next box.
+The route checks the attempt, commit, and tree again before it restores saved passes.
 The final fallback row includes the interruption count when retries or capacity choices end.
 An assigned gate exits 79 when the journal confirms no launch.
-It exits 80 if a launch remains possible and no test verdict is available.
+It exits 75 when a known machine fault prevents a verdict and the AWS assignment cannot retry.
+A checkpoint without replacement placement stays blocked.
+It exits 80 when the route cannot classify the launch or the missing verdict. The route sends bob one alert per claim.
 A complete gate failure keeps its failed result and gets no retry.
 An uncertain launch or termination keeps its cost reservation until reconciliation confirms the end.
 The route reports pending settlement to the queue while the launch remains uncertain.
 A SIGTERM or SIGINT during permission or execution triggers settlement for the exact claim and holder.
 The route keeps a validated verdict for that claim before it imports the record or prints the log.
+The worker saves the verdict before it requests termination.
+After a termination timeout, the worker checks the instance state and repeats the stop within the cleanup deadline.
+If termination remains unconfirmed, the worker keeps the verdict and sends bob one alert for that attempt.
 If import or log output fails, the route prints the error and keeps the verdict.
 The route omits the fallback launch row when it has a validated verdict.
 The gate defers stop signals from the start of settlement through the report.
@@ -506,9 +520,12 @@ It continues cleanup for the other bookings.
 The queue reads settlement for the exact claim from its dispatch journal.
 The queue also checks deployment and Spot quota evidence from local files.
 The worker checks the current spending caps before each fresh assigned launch.
-A wrapper that owns the placement can request settlement after status 80.
-It keeps the episode for a replacement when the journal confirms no launch.
-The wrapper preserves status 80 if the settlement request or replacement fails.
+A wrapper that owns the placement can request settlement after status 75 or 80.
+It asks for replacement placement in the same episode.
+A prepared checkpoint requests replacement placement only after status 75.
+After a confirmed machine fault, the queue offers the next open target.
+The same AWS target can take a new assignment after the decline wait and a new availability reading.
+The wrapper preserves the status if the settlement request or replacement fails.
 When cleanup is due, the queue requests the reconcile service for an expired booking in the journal.
 The service uses the ledger directory and account settings from the assignment.
 The request returns before reconciliation completes.
@@ -1244,7 +1261,7 @@ AWS failures still print the AWS error code and allow the next region's request.
 It uses `spot_quota_request_vcpus` from `cloud_gate.conf`.
 The configured request is 136 Standard Spot vCPUs per gate region.
 `lanes.claude-aws.claude_commands=8` in `build_targets.conf` limits concurrent cloud gates.
-`slots=9` in `cloud_gate.conf` limits the module count for one paired trial.
+`trial_module_limit=9` in `cloud_gate.conf` limits the module count for one paired trial.
 The same command requests G and VT Spot quota (`L-3819A6DF`) in each gate region from `regions`.
 A region in `spot_candidate_regions` only has no gate stack and gets no quota request.
 The GPU quota request uses `gpu_spot_quota_request_vcpus=32` for one GPU box up to 8xlarge.

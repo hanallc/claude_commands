@@ -9,13 +9,113 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.for_you.action import ActionStore, WordDecision
+from scripts.for_you.action import ActionListItem, ActionStore, WordDecision
+from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.review_links import for_you, for_you_page
+from scripts.production import staff
+from scripts.review_links import for_you, for_you_page, item_links, page_frame
 from scripts.review_links.test_page_frame import window_probe_results
 
 
 class ForYouPageTests(unittest.TestCase):
+    def test_requester_chain_prefers_the_units_producer(self) -> None:
+        settings = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        unit_producer = staff.StaffRow(staff.StaffId("unit-producer"), "producer", "Unit producer",
+                                      staff.StaffRoot(), current_session=staff.StaffId("unit-producer-session"))
+        lead_producer = staff.StaffRow(staff.StaffId("lead-producer"), "producer", "Lead producer",
+                                      staff.StaffRoot(), current_session=staff.StaffId("lead-producer-session"))
+        lead = staff.StaffRow(staff.StaffId("lead"), "showrunner", "Release", staff.StaffRoot(),
+                              current_session=staff.StaffId("lead-session"))
+        unit = staff.StaffRow(staff.StaffId("unit"), "unit", "Console", staff.ReportsTo(lead.id),
+                              current_session=staff.StaffId("unit-session"))
+        members = staff.StaffSnapshot((unit, lead, unit_producer, lead_producer))
+        _ = write_config_fixture(settings / "producer_map.conf",
+                                 f"{unit.id}={unit_producer.id}\n{lead.id}={lead_producer.id}\n")
+        with patch.dict(os.environ, {"CONF_DIR": str(settings)}):
+            self.assertEqual([entry.id for entry in for_you.requester_chain(unit, members)],
+                             [unit.id, lead.id, unit_producer.id])
+            self.assertEqual([entry.id for entry in for_you.requester_chain(lead, members)],
+                             [lead.id, lead_producer.id])
+
+    def test_unavailable_colors_keep_cards_and_names(self) -> None:
+        settings = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(settings / "review_links.conf", "page_refresh_seconds=120\n")
+        _ = write_config_fixture(settings / "console.conf", "status.review.age_limit_seconds=120\n")
+        unit = staff.StaffRow(staff.StaffId("owner"), "unit", "Console & Studio", staff.StaffRoot(),
+                              current_session=staff.StaffId("owner-session"))
+        row = for_you.ForYouRow("action/fixture", "action", "Confirm the layout", "Go", "natedev", "",
+                               unit.id, "The card is ready.", "", "", "open", "manual", "")
+        snapshot = for_you.ForYouSnapshot((row,), (), members=staff.StaffSnapshot((unit,)))
+        with (patch.dict(os.environ, {"CONF_DIR": str(settings), "USER_ZONE": "America/New_York"}),
+              patch.object(for_you, "read_for_console", return_value=snapshot),
+              patch("scripts.accounts.accounts.role_colors", side_effect=conf.Unusable("Cannot read colors."))):
+            markup = for_you_page.render().decode()
+        self.assertIn('data-count="1" data-count-confirmed', markup)
+        self.assertIn("<h2>Confirm the layout</h2>", markup)
+        self.assertIn("<dt>Unit</dt><dd>Console &amp; Studio</dd>", markup)
+        self.assertIn('<p data-for-you-sources role="status">Unavailable sources · staff colors.</p>', markup)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_escape_restores_focus_to_the_refreshed_item_link_or_card(self) -> None:
+        settings = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(settings / "review_links.conf", "page_refresh_seconds=120\n")
+        _ = write_config_fixture(settings / "console.conf", "status.review.age_limit_seconds=120\n")
+        row = for_you.ForYouRow("action/fixture", "action", "Confirm the layout", "Go", "natedev", "",
+                               "fixture", "The card is ready.", "", "", "open", "manual", "",
+                               item=ActionListItem(2403))
+        target = item_links.ItemLinkTarget("fixture", 2403, "Confirm the layout", closed=False)
+        with (patch.dict(os.environ, {"CONF_DIR": str(settings), "USER_ZONE": "America/New_York"}),
+              patch.object(for_you, "read_for_console") as read,
+              patch("scripts.review_links.for_you_page._item_targets") as targets):
+            read.return_value = for_you.ForYouSnapshot((row,), ())
+            targets.return_value = {2403: target}
+            initial = for_you_page.render()
+            read.return_value = for_you.ForYouSnapshot((replace(row, reason="The card changed."),), ())
+            with_link = for_you_page.render()
+            targets.return_value = {}
+            without_link = for_you_page.render()
+
+        probe = br"""<script>
+(async()=>{
+ const errors=[];
+ const check=(ok,message)=>{if(!ok) throw new Error(message);};
+ const until=async(test,message)=>{
+  const end=performance.now()+5000;
+  while(!test()){
+   check(performance.now()<end,message);
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+ const findCard=()=>document.querySelector('[data-action="action/fixture"]');
+ const dialog=document.getElementById('review-bug-dialog'), frame=dialog.querySelector('iframe');
+ const realFetch=window.fetch.bind(window);
+ let fresh=location.pathname;
+ window.fetch=(url,options)=>realFetch(url===location.pathname ? fresh : url,options);
+ try{
+  for(const keepLink of [true,false]){
+   const card=findCard(), link=card.querySelector('[data-review-item-link]');
+   link.focus();
+   link.click();
+   await until(()=>dialog.open && frame.contentDocument?.querySelector('h1'),'The item dialog did not open.');
+   fresh=keepLink ? '/with-link' : '/without-link';
+   document.dispatchEvent(new Event('visibilitychange'));
+   await until(()=>findCard()!==card,'The page did not replace the card.');
+   check(dialog.open && !link.isConnected,'Refresh must keep the dialog open.');
+   frame.contentDocument.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));
+   const replacement=findCard();
+   const target=keepLink ? replacement.querySelector('[data-review-item-link]') : replacement;
+   await until(()=>!dialog.open && document.activeElement===target,'Escape did not restore focus.');
+  }
+ }catch(error){errors.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(errors)});
+})();
+</script>"""
+        page = initial.replace(b"</body>", probe + b"</body>", 1)
+        self.assertEqual(window_probe_results({
+            for_you_page.PAGE_PATH: page, "/with-link": with_link, "/without-link": without_link,
+            page_frame.STUDIO_PAGE_PATH: b"<!doctype html><h1>Item 2403</h1>",
+        }, for_you_page.PAGE_PATH, "firefox"), [[]])
+
     def test_refusal_cards_link_to_their_source(self) -> None:
         row = for_you.ForYouRow("question/fixture", "action", "How should the unit proceed?", "", "", "",
                                "fixture", "The permission check refused the action.", "", "", "open", "automatic", "")
