@@ -197,12 +197,14 @@ class CheckpointGateTests(unittest.TestCase):
             _ = checkout.rename(root / "original")
             checkout.mkdir()
 
-        admission = mock.Mock(handoff=handoff)
+        admission = first_step.FirstStepAdmission(CopyQueuePosition("episode", 1), first_step.HandedOff(),
+                                                   root / "assignment.json")
         with (mock.patch.dict(os.environ, {"SCRATCH_ROOT": str(root)}),
               build_folders.independent_publications(),
               mock.patch.object(copies, "gate_command_source_check", return_value=None),
               mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(("natedev",), ())),
               mock.patch.object(first_step, "admitted_run", return_value=nullcontext(admission)),
+              mock.patch.object(admission, "handoff", side_effect=handoff),
               mock.patch.object(copies, "run_prepared_gate") as launch,
               redirect_stderr(io.StringIO()) as errors):
             result = copies.main(["gate-step", "--repo", str(checkout), "--", *GATE])
@@ -922,7 +924,8 @@ class CheckpointGatePlacementTests(unittest.TestCase):
         command = ["env", "HERDR_BIN=/nonexistent/herdr", *GATE]
         step = checkpoint_gate.CheckpointTestStep("merge test 1", command, root)
 
-        with (mock.patch.object(subprocess, "run",
+        with (mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets((), ())),
+              mock.patch.object(subprocess, "run",
                                 return_value=subprocess.CompletedProcess(command, status, output, "")) as child,
               self.assertRaises(checkpoint_gate.Stop) as stopped):
             _ = checkpoint_gate.run_test_steps(production, [step], frozenset(), frozenset({"known_flake"}), log,
