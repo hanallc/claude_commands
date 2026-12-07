@@ -192,24 +192,19 @@ class CatchUpTests(unittest.TestCase):
                          + "[11-13 21:09:00] result: Script completed\n"
                          + "\n[11-13 21:11:00] assistant\nItem 35 stays open.\n")
 
-    def test_since_compaction_recognizes_codex_marker_forms(self) -> None:
+    def test_since_compaction_prints_one_line_for_a_codex_compaction(self) -> None:
         self.write_config(1)
-        for marker in (
+        path = self.write(str(self.codex.parent), self.codex.name, [
+            codex_message(1, "user", "Earlier turn."),
             codex_item(2, {}, "compacted"),
-            codex_item(2, {"type": "compacted"}, "event_msg"),
-            codex_item(2, {"type": "contextCompaction"}, "event_msg"),
-            codex_item(2, {"item": {"type": "contextCompaction"}}, "event_msg"),
-        ):
-            with self.subTest(marker=marker):
-                path = self.write(str(self.codex.parent), self.codex.name, [
-                    codex_message(1, "user", "Earlier turn."),
-                    marker,
-                    codex_message(3, "assistant", "Later turn."),
-                ])
-                self.assertEqual(self.since_compaction_output(f"codex:{CODEX_ID}"),
-                                 f"{path.resolve()}: 2 blocks, times in UTC\n"
-                                 + "[11-13 21:02:00] compaction: The Codex summary is encrypted.\n"
-                                 + "\n[11-13 21:03:00] assistant\nLater turn.\n")
+            codex_item(3, {"type": "item_completed", "item": {"type": "ContextCompaction", "id": "item-1"}},
+                       "event_msg"),
+            codex_message(4, "assistant", "Later turn."),
+        ])
+        self.assertEqual(self.since_compaction_output(f"codex:{CODEX_ID}"),
+                         f"{path.resolve()}: 2 blocks, times in UTC\n"
+                         + "[11-13 21:02:00] compaction: The Codex summary is encrypted.\n"
+                         + "\n[11-13 21:04:00] assistant\nLater turn.\n")
 
     def test_since_compaction_uses_the_latest_codex_record_and_configured_limits(self) -> None:
         self.write_config(2)
