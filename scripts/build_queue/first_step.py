@@ -404,7 +404,7 @@ def nightly_launch_command(command: Sequence[str]) -> bool:
 
 
 def gate_targets(command: Sequence[str], source: Path, requested: str = "", *,
-                 registry_default: bool = False) -> placement.GateTargets:
+                 registry_default: bool = False, aws_first: bool = True) -> placement.GateTargets:
     """Read the caller's gate targets or the source repository's default."""
     program = parse_command_program(command)
     if isinstance(program, OtherCommand) or program[0] not in GATE_SCRIPTS:
@@ -423,7 +423,8 @@ def gate_targets(command: Sequence[str], source: Path, requested: str = "", *,
         selected = caller_gate_targets(tuple(dict.fromkeys(name for value in names.split(',') if (name := value.strip()))))
     else:
         try:
-            eligible = eligible_gate_targets(source, arguments, keep_closed=pin is None or not pin.pinned)
+            eligible = eligible_gate_targets(source, arguments, aws_first=aws_first,
+                                             keep_closed=pin is None or not pin.pinned)
         except conf.Unusable as error:
             raise FirstStepRefused(str(error)) from error
         if isinstance(eligible, NoEnabledTarget):

@@ -15,6 +15,7 @@ from scripts.mac_test.claim_state import WHOLE_MAC
 
 PARENT_RESERVATION = "runs on the machine of its main run"
 TARGET_NOT_CONFIGURED = "the target is not configured"
+AWS_FIRST_REASON = "AWS is on; natedev and Mac Linux take Claude gates only while AWS is off"
 
 
 SSH_CONNECT_TIMEOUT_SECONDS = 8
@@ -95,8 +96,13 @@ def is_claude_gate_source(repo_root: Path) -> bool:
 
 
 def eligible_gate_targets(repo_root: Path, command: tuple[str, ...], *,
-                          keep_closed: bool = True) -> placement.GateTargets | NoEnabledTarget:
-    """Keep every configured target that can run this gate when its switch and lane open."""
+                          aws_first: bool = True, keep_closed: bool = True) -> placement.GateTargets | NoEnabledTarget:
+    """Select the candidates for a Claude gate.
+
+    With aws_first, only AWS can take the gate while AWS is on (List 2521).
+    A direct gate passes aws_first=False to keep the local candidates.
+    With keep_closed, closed targets stay on the candidate list so they can take the gate when they open.
+    """
     if (flag := natedev_only_flag(command)) is not None:
         return placement.GateTargets((), tuple((machine, home_only_reason(flag))
             for machine in placement.GATE_MACHINES if machine != "natedev"))
@@ -154,5 +160,9 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...], *,
                                                                                  candidate.eligibility.reason))
     if not names or (not eligible and configuration_errors):
         return NoEnabledTarget(". ".join(configuration_errors)) if configuration_errors else NoEnabledTarget()
+    if aws_first and "aws" in eligible:
+        names = [name for name in names if gate_target_kind(name) is None]
+        reasons.update((kind, AWS_FIRST_REASON) for kind in eligible - {"aws"})
+        eligible = {"aws"}
     return placement.GateTargets(tuple(names), tuple((machine, reason)
         for machine, reason in reasons.items() if machine not in eligible))
