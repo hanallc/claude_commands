@@ -1007,8 +1007,10 @@ def _publication_name(name: PublicationName, *, allow_leaf_mount: bool = False) 
             ancestor /= component
         components = relative if publication_case_sensitive(directory) else tuple(
             normalize("NFC", component).casefold() for component in relative)
-        return VerifiedPublicationName(PublicationKey(root, components), root_info.st_dev,
-                                       root_info.st_ino if existing_root == root else 0,
+        root_identity = (root_info.st_dev, root_info.st_ino if existing_root == root else 0)
+        if isinstance(guest, GuestRemovalRoot) and existing_root == root:
+            root_identity = guest.publication_root_identity(root, root_info)
+        return VerifiedPublicationName(PublicationKey(root, components), *root_identity,
                                        mount, ancestor, info.st_dev, info.st_ino)
 
 
@@ -5389,14 +5391,35 @@ def _removal_entry(path: Path, directory: int, mount: str, snapshot: RemovalMoun
 
 
 @dataclass(frozen=True)
+class HostGateRoot:
+    """The host gate root above the guest bind, with the identity that the host process saw."""
+
+    path: Path
+    identity: tuple[int, int]
+
+    def text(self) -> str:
+        device, inode = self.identity
+        return f"{device}:{inode}:{self.path}"
+
+    @classmethod
+    def parse(cls, text: str) -> HostGateRoot:
+        device, inode, path = text.split(":", 2)
+        return cls(Path(path), (int(device), int(inode)))
+
+
+@dataclass(frozen=True)
 class GuestRemovalRoot:
     path: Path
     identity: tuple[int, int]
     mount: str
+    host_root: HostGateRoot | None = None
 
     def environment(self) -> dict[str, str]:
         device, inode = self.identity
-        return {"GUEST_REMOVAL_ROOT": str(self.path), "GUEST_REMOVAL_IDENTITY": f"{device}:{inode}:{self.mount}"}
+        fields = {"GUEST_REMOVAL_ROOT": str(self.path), "GUEST_REMOVAL_IDENTITY": f"{device}:{inode}:{self.mount}"}
+        if self.host_root is not None:
+            fields["GUEST_REMOVAL_HOST_ROOT"] = self.host_root.text()
+        return fields
 
     @classmethod
     def from_environment(cls) -> GuestRemovalRoot | NoGuestRemovalRoot:
@@ -5404,7 +5427,15 @@ class GuestRemovalRoot:
         if path is None:
             return NoGuestRemovalRoot.UNSET
         device, inode, mount = os.environ["GUEST_REMOVAL_IDENTITY"].split(":")
-        return cls(Path(path), (int(device), int(inode)), mount)
+        host = os.environ.get("GUEST_REMOVAL_HOST_ROOT")
+        return cls(Path(path), (int(device), int(inode)), mount, HostGateRoot.parse(host) if host else None)
+
+    def publication_root_identity(self, root: Path, seen: os.stat_result) -> tuple[int, int]:
+        """The suite sandbox can mount its own file system at the host gate root; use the host identity there."""
+        host = self.host_root
+        if host is not None and root == host.path and self.path.is_relative_to(root) and seen.st_dev != self.identity[0]:
+            return host.identity
+        return seen.st_dev, seen.st_ino
 
 
 class NoGuestRemovalRoot(Enum):
@@ -5426,7 +5457,8 @@ def use_guest_removal_root(root: GuestRemovalRoot) -> Generator[None]:
 
 
 @contextmanager
-def verified_guest_removal_root(path: Path, identity: tuple[int, int]) -> Generator[None]:
+def verified_guest_removal_root(path: Path, identity: tuple[int, int], *,
+                                host_root: HostGateRoot | None = None) -> Generator[None]:
     """Verify the guest bind and publish its mount ID to module subprocesses."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     descriptor = os.open(path, flags)
@@ -5434,7 +5466,7 @@ def verified_guest_removal_root(path: Path, identity: tuple[int, int]) -> Genera
         info = os.fstat(descriptor)
         if (info.st_dev, info.st_ino) != identity:
             raise RemovalTreeChanged(f"{path}: the guest gate parent changed")
-        root = GuestRemovalRoot(path, identity, _removal_mount(descriptor))
+        root = GuestRemovalRoot(path, identity, _removal_mount(descriptor), host_root)
         fields = root.environment()
         previous = {name: os.environ[name] for name in fields if name in os.environ}
         os.environ.update(fields)

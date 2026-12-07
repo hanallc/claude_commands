@@ -3014,6 +3014,24 @@ with mock.patch.object(folders.pwd, "getpwuid", return_value=SimpleNamespace(pw_
             self.assertIs(folders.folder_lease_fields(path)["released"], True)
 
 
+    def test_a_sandbox_root_uses_the_host_identity_that_the_launcher_saved(self) -> None:
+        gate = self.root / "gate"
+        parent = gate / "test-runs/example"
+        parent.mkdir(parents=True)
+        seen, bound = gate.stat(), parent.stat()
+        host = folders.HostGateRoot(gate, (seen.st_dev + 1, 1))
+        guest = folders.GuestRemovalRoot(parent, (seen.st_dev + 1, bound.st_ino), "bind", host)
+        self.assertEqual(guest.publication_root_identity(gate, seen), host.identity)
+        # The same file system inside and outside the sandbox keeps the identity that the suite sees.
+        same = folders.GuestRemovalRoot(parent, (bound.st_dev, bound.st_ino), "bind", host)
+        self.assertEqual(same.publication_root_identity(gate, seen), (seen.st_dev, seen.st_ino))
+        self.assertEqual(guest.publication_root_identity(self.root, self.root.stat()),
+                         (self.root.stat().st_dev, self.root.stat().st_ino))
+        with mock.patch.dict(os.environ, guest.environment()):
+            self.assertEqual(folders.GuestRemovalRoot.from_environment(), guest)
+        self.assertEqual(folders.HostGateRoot.parse(folders.HostGateRoot(Path("/a:b"), (3, 4)).text()),
+                         folders.HostGateRoot(Path("/a:b"), (3, 4)))
+
     def test_a_build_root_inside_the_guest_root_supports_claims_and_removal(self) -> None:
         build = self.root / "build"
         copy = build / "repo/unit/1"
