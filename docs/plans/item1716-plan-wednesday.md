@@ -236,10 +236,23 @@ Phase 1 supplies the named profile. morticia phase 1 supplies permissions. pugsl
 
 **Acceptance gate:** Set the default producer to Claude and a named producer to Codex. Launch, publish, clone and resume through their normal entries. Observe one Codex fork and its own staff ID. Verify the expected native owner and an unrelated producer’s default. Check a preconfigured clone and a clone that inherits its default. Repeat with the families reversed. In a launch fixture, keep the Claude units account configured. Launch a named Codex unit on the numbered Codex workers account. Verify its native home. Refuse a wrong-family account before any write or native start. Open the normal Accounts status and Models readers in a private fixture. Keep the configured Claude accounts and their live controls. Place the two Codex directors on observed numbered accounts with distinct native profiles. Require each director once under `units` or `showrunners`, with its live status, model and effort. Require zero stopped Claude entries for the two Codex owners. Use ordinary workers for the per-session worker controls at `scripts/accounts/test_status_board.py:221–233`. Through the normal launcher, test a unique bare override, an ambiguous bare selector and both qualified namesake keys. Launch a second namesake without `--profile` and require it to inherit; force a rekey conflict and require a pending enrollment. After intent creation, cut the authority and, separately, change the selection; retry the same intent and require zero native starts until the bound selection returns. Capture native Codex arguments for an empty effort on configured and sandboxed starts and require no `model_reasoning_effort` argument. Run `./scripts/lib/py -m unittest scripts.lib.test_models_registry scripts.accounts.test_status_board scripts.agents.test_clone_session scripts.herdr.test_pane_launch scripts.production.test_add_unit scripts.production.test_add_unit_accounts scripts.agents.test_member_launch scripts.production.test_add_showrunner` and the affected gate.
 
-### Phase 6 — Publish the approved role configuration  · status: todo
+### Phase 6 — Publish the approved role configuration  · status: in progress (6a code step done; 6b publication open)
 
 **Depends on:** Phase 5
 **Waits for:** morticia phase 2 on `familyplan-worktree`.
+
+**Split (familyplan, 2026-12-07).**
+- Part B (specs 1, 6, 12, 13, 15, quota) and part A (specs 16, 17, `/default_models`) are built by pugsley on `pugsley-w6b` and `pugsley-w6a`.
+- Part F (the Phase 7 code) is built by morticia on `morticia-pf`.
+- 6a (this unit): specs 3, 4, 5, 7, 8, 9, 10, 11, 14 in code and private fixtures. No installed config changes. With no `[roles]` section, every reader runs main's path.
+- 6b: spec 2 and the two-host proofs. It needs nate's go. The Mac half waits for the Mac.
+
+**6b entry work.** Fix these closure-review findings before the migration preview runs on a live copy:
+1. The preview checks each worker only for its saved pass. It must check every pass a worker can run.
+2. The preview compares a Codex worker's saved home. The installed hold check uses the group account; compare that.
+3. The offline preview reads worker pins over SSH. Make it read local data only.
+
+**Follow-up (minor).** A fresh assignment with explicit options reads the registry again after a catalog refresh.
 
 Phase 5 supplies named launch and clone readers. morticia phase 2 protects named rows during rename and normal parent transfer. Both consume the compatibility reader from Phase 1.
 

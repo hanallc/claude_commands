@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 from copy import deepcopy
 import tempfile
 import unittest
@@ -9,8 +10,12 @@ from datetime import datetime, timedelta, timezone
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from scripts.lib.transcript_test_support import compressed_copy
+from scripts.lib import models_registry
+from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
+from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
-from typing import override
+from scripts.production import staff
+from typing import cast, override
 from unittest.mock import patch
 
 
@@ -32,6 +37,67 @@ NOW = datetime(2026, 10, 1, 17, 0, tzinfo=timezone.utc)
 
 def local(hours: float) -> str:
     return (NOW + timedelta(hours=hours)).astimezone().replace(tzinfo=None).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+class RegistryPacerTests(ScriptRepositoryTestCase):
+    def test_worker_default_is_recorded_with_a_different_tier_for_one_pass(self) -> None:
+        registry = self.repo / "config/models.conf"
+        cli = self.repo / "config/cli.conf"
+        native = self.home / ".codex/config.toml"
+        native.parent.mkdir()
+        self.environment.update(CONF_DIR=str(registry.parent), MODELS_CONFIG_FILE=str(registry),
+                                CODEX_CONFIG_FILE=str(native))
+        for key in models_registry.OPERATION_ENVIRONMENT:
+            _ = self.environment.pop(key, None)
+        tick = """
+import json, sys
+from contextlib import nullcontext
+from datetime import datetime
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+from scripts.whoami import codex_pacer as pacer
+with patch.object(pacer, "slot_tier", return_value="fast") if sys.argv[3] == "pace" else nullcontext():
+    plan = pacer.tick([], datetime.fromisoformat(sys.argv[2]))
+print(json.dumps((plan, pacer.describe(plan), pacer.load_state()["history"])))
+"""
+        for stored_tier, native_tier, launch_tier in (("fast", "default", "fast"), ("", "fast", ""),
+                                                    ("pace", "default", "fast")):
+            with self.subTest(registry_tier=stored_tier or "inherit"):
+                cli.unlink(missing_ok=True)
+                _ = write_registry(registry, {"producer_defaults": {"model": "claude:opus:high"},
+                    "direct.options": {"codex_service_tier": stored_tier or None, "codex_service_tier.impl": "flex"}})
+                _ = native.write_text(f'service_tier = "{native_tier}"\n')
+                state = self.root / (stored_tier or "inherit")
+                self.environment.update(CODEX_PACER_STATE_DIR=str(state), CODEX_PACER_TIER_FILE=str(state / "tier"))
+                _ = self.git("add", "-A", "config")
+                _ = self.git("commit", "-qm", "legacy pacer settings")
+                with (patch.dict(os.environ, self.environment, clear=True),
+                      patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+                      patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
+                    migration = models_registry.preview_role_migration(self.repo)
+                for index in range(4):
+                    if index == 2:
+                        _ = registry.write_text(migration.after.models)
+                        _ = cli.write_text(migration.after.cli)
+                    with self.subTest(approved=index >= 2, restart=index % 2 == 1):
+                        now = NOW + timedelta(hours=index)
+                        result = self.run_in_repo(sys.executable, "-c", tick, str(Path(__file__).resolve().parents[2]),
+                                                  now.isoformat(), stored_tier)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        plan, status, history = cast(tuple[pacer.Plan, list[str], list[list[str]]],
+                                                    json.loads(result.stdout))
+                        self.assertEqual(plan["registry_tier"], stored_tier)
+                        if stored_tier == "pace":
+                            self.assertEqual(status[0], "Tier now: fast")
+                        else:
+                            self.assertIn(f"registry tier is {stored_tier or 'inherit'}", status[0])
+                        self.assertEqual(history, [[NOW.isoformat(timespec="seconds"), "fast"]])
+                        with patch.dict(os.environ, self.environment, clear=True):
+                            configuration = models_registry.launch_snapshot()
+                            override = models_registry.worker_launch_settings("impl", configuration=configuration)
+                            inherited = models_registry.worker_launch_settings("test", configuration=configuration)
+                        self.assertEqual(override.service_tier, "flex")
+                        self.assertEqual(inherited.service_tier, launch_tier)
 
 
 class PlanTests(unittest.TestCase):

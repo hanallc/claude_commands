@@ -2442,29 +2442,46 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(staff.by_id(row.id), paused)
 
     def test_saved_codex_resume_uses_the_configured_workers_account(self) -> None:
-        _ = write_registry(self.root / "configuration/models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}}, update=True)
         identity = self.entry["session_id"]
-        row = staff.StaffRow(staff.StaffId("saved-codex-owner"), "producer", "alpha", staff.STAFF_ROOT,
-                             current_session=staff.StaffId(identity))
         home = self.root / ".codex2"
         target = self.root / ".codex1"
         self.entry.update(kind="codex", config_dir=str(home), model="")
         self.entry["environment"] = {"CLAUDE_CONFIG_DIR": str(home)}
         pane_record.write("agents", self.entry)
-        with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
-              patch.object(accounts, "role_account") as role,
-              patch.object(agent_accounts, "codex_home_role_label", return_value="codex2"),
-              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
-              patch.object(stop_resume, "heal_account_trust") as trust,
-              patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2"}),
-              patch.object(stop_resume, "_exec_in_own_pane", side_effect=SystemExit) as execute):
-            with self.assertRaises(SystemExit):
-                _ = stop_resume.resume("alpha", to="codex3")
-        role.assert_not_called()
-        trust.assert_not_called()
-        entry = cast(pane_launch.CurrentLaunch, execute.call_args.args[1])
-        self.assertNotIn("config_dir", entry)
-        self.assertEqual(entry["environment"]["CODEX_HOME"], str(target))
+        registry = self.root / "configuration/models.conf"
+        cases = (
+            ("alpha", "codex:gpt-test:high", "claude:opus:high", False),
+            ("i1716-resume-5-producer", "claude:opus:high", "codex:gpt-test:medium", True),
+        )
+        for name, default, named, bound in cases:
+            with self.subTest(producer=name):
+                _ = write_registry(registry, {"producer_defaults": {"model": default},
+                    "roles": {f"producer.{name}": named}}, update=True)
+                row = staff.StaffRow(staff.StaffId(f"{name}-owner"), "producer", name, staff.STAFF_ROOT,
+                                     current_session=staff.StaffId(identity))
+                self.tab_titles["w1:t9"] = name
+                with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
+                      patch.object(accounts, "role_account") as role,
+                      patch.object(agent_accounts, "codex_home_role_label", return_value="codex2"),
+                      patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+                      patch.object(stop_resume, "heal_account_trust") as trust,
+                      patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2"}),
+                      patch.object(stop_resume, "_exec_in_own_pane", side_effect=SystemExit) as execute):
+                    with self.assertRaises(SystemExit):
+                        _ = stop_resume.resume(name, to="codex3")
+                role.assert_not_called()
+                trust.assert_not_called()
+                entry = cast(pane_launch.CurrentLaunch, execute.call_args.args[1])
+                self.assertNotIn("config_dir", entry)
+                self.assertEqual(entry["environment"]["CODEX_HOME"], str(target))
+                request = cast(dict[str, object], json.loads(
+                    entry["environment"][pane_launch.producer_launch_request_key(row.id)]))
+                expected: dict[str, object] = {"member": row.id, "session": identity, "kind": "codex",
+                                              "folder": str(self.root), "home": str(target)}
+                if bound:
+                    expected["revision"] = models_registry.launch_snapshot().revision
+                    expected["settings"] = ["codex", "gpt-test", "medium", ""]
+                self.assertEqual(request, expected)
 
     def test_own_empty_pane_executes_the_saved_launch(self) -> None:
         self.entry["ended"] = True
@@ -7878,6 +7895,31 @@ class StopResumeTests(unittest.TestCase):
                     self.assertIn("move confirmation anomaly: deadline passed", errors.getvalue())
                 elif stay == "unknown":
                     self.assertIn("move confirmation anomaly: fixture process identity is unreadable", errors.getvalue())
+
+    def test_producer_move_source_uses_the_default_for_live_roles(self) -> None:
+        registry = self.root / "configuration/models.conf"
+        _ = write_registry(registry, {"producer_defaults": {"model": "claude:opus:high"}, "roles": {
+            "producer.fixture-move-producer": "codex:gpt-test:high",
+            "producer.i1716-move-5-producer": "codex:gpt-test:high",
+        }}, update=True)
+        for name, kind, probes in (("fixture-move-producer", "claude", 0), ("i1716-move-5-producer", "codex", 1)):
+            with self.subTest(producer=name):
+                identity = staff.StaffId(fixture_runtime_id(name))
+                row = fixture_member("producer", name=name, runtime_id=identity)
+                record = staff.initial_snapshot()
+                member = stop_resume.ResolvedMoveMember(pane_launch.StaffLaunchReference(row.id), name)
+                with (patch.object(stop_resume, "_producer_current_kind",
+                                   return_value=stop_resume.ProducerFamilyUnavailable()) as probe,
+                      patch.object(models_registry, "producer_launch_settings",
+                                   wraps=models_registry.producer_launch_settings) as settings,
+                      patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()) as running):
+                    source = stop_resume._read_move_source(  # pyright: ignore[reportPrivateUsage]
+                        member, identity, record, check_presence=True)
+                self.assertIsInstance(source, stop_resume.StoppedMoveSource)
+                running.assert_called_once_with(identity, "", kind=kind, capture_generation=True)
+                self.assertEqual(probe.call_count, probes)
+                if not probes:
+                    settings.assert_called_once_with()
 
     def test_move_refuses_a_failed_source_read_even_if_the_next_read_works(self) -> None:
         identity = self.entry["session_id"]

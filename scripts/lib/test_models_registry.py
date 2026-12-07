@@ -172,6 +172,134 @@ def claude_catalog_environment(directory: Path, targets: Mapping[str, str]) -> d
 
 
 class RegistryPublicationTests(ScriptRepositoryTestCase):
+    def test_role_migration_preserves_installed_director_and_both_cli_hosts(self) -> None:
+        registry = write_registry(self.repo / "config/models.conf", {
+            "producer_defaults": {"model": "claude:opus:high"},
+            "assignments": {"production.director": "codex", "cli": None,
+                            "cli.interactive": "codex", "cli.merge_branch": "codex"},
+            "production.codex": {"director": "gpt-test:medium"},
+        })
+        cli = self.write(self.repo / "config/cli.conf", """\
+# one of: claude, codex
+family.west=claude
+# agent: claude
+interactive.claude.model=opus:high
+# agent: codex
+interactive.codex.model=gpt-test:high
+# agent: codex
+merge_branch.codex.model=gpt-test:high
+# agent: claude
+merge_branch.claude.model=opus:high
+""")
+        self.seed()
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
+            preview = models_registry.preview_role_migration(self.repo)
+        self.assertEqual(preview.selections["unit"].profile.value(), "claude:opus:xhigh")
+        self.assertIn("+unit=claude:opus:xhigh", preview.diffs[models_registry.REGISTRY_PATH])
+        for label, pair in (("legacy", preview.before), ("approved", preview.after)):
+            configuration = models_registry.LaunchModelConfiguration(
+                registry, pair.models, registry_rows.configuration_rows(pair.models),
+                models_registry.CliConfiguration(cli, pair.cli), True)
+            for host, family in (("east", "codex"), ("west", "claude")):
+                with self.subTest(host=host, format=label):
+                    self.assertEqual(models_registry.cli_family("interactive", configuration, host_name=host), family)
+
+    def test_role_migration_refuses_worker_settings_that_change_hold_scope(self) -> None:
+        registry = write_registry(self.repo / "config/models.conf", {
+            "producer_defaults": {"model": "claude:opus:high"},
+            "roles": {"worker.implement": "claude:opus:high"},
+        })
+        self.seed()
+        before = registry.read_bytes()
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account"),
+              self.assertRaisesRegex(ValueError, "worker hold settings changed: worker.implement")):
+            _ = models_registry.preview_role_migration(self.repo)
+        self.assertEqual(registry.read_bytes(), before)
+
+    def test_role_migration_refuses_a_changed_worker_hold_account(self) -> None:
+        registry = write_registry(self.repo / "config/models.conf", {
+            "producer_defaults": {"model": "claude:opus:high"},
+            "assignments": {"direct.impl": "claude"},
+        })
+        self.seed()
+        worker_id = staff.StaffId("i1716-00e4a339-6-hold-worker")
+        unit_id = staff.StaffId("i1716-00e4a339-6-hold-unit")
+        record = staff.StaffSnapshot((
+            staff.StaffRow(unit_id, "unit", unit_id, staff.StaffRoot(), current_session=unit_id),
+            staff.StaffRow(worker_id, "worker", worker_id, staff.ReportsTo(unit_id), current_session=worker_id,
+                           role=staff.KnownWorkerRole("impl")),
+        ))
+
+        def hold_account(settings: models_registry.LaunchSettings, row: staff.StaffRow | None, *, canonical: bool) -> str:
+            if settings.kind == "codex":
+                return "codex1"
+            return "claude2" if canonical and row is not None else "claude1"
+
+        before = registry.read_bytes()
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(staff, "local_snapshot", return_value=record),
+              patch.object(models_registry, "_migration_worker_hold_account", side_effect=hold_account),
+              self.assertRaisesRegex(ValueError, f"worker hold settings changed: worker\\.{worker_id}")):
+            _ = models_registry.preview_role_migration(self.repo)
+        self.assertEqual(registry.read_bytes(), before)
+
+    def test_role_migration_uses_the_directors_claude_account_for_legacy_holds(self) -> None:
+        from scripts.accounts import moves, role_map
+
+        registry = write_registry(self.repo / "config/models.conf", {
+            "producer_defaults": {"model": "claude:opus:high"},
+            "assignments": {"direct": "claude"},
+        })
+        self.seed()
+        director_id = staff.StaffId("i1716-00e4a339-6-account-director")
+        worker_id = staff.StaffId("i1716-00e4a339-6-account-worker")
+        claude1, claude2 = self.home / ".claude1", self.home / ".claude2"
+        notes = self.root / "notes"
+        for home in (claude1, claude2):
+            label = home.name.removeprefix(".")
+            login = f"{label}@example.invalid"
+            _ = self.write(home / ".claude.json", json.dumps({"oauthAccount": {"emailAddress": login}}))
+            _ = self.write(notes / f"{label}.md", f"---\nlogin: {login}\n---\n")
+        director = staff.StaffRow(director_id, "unit", director_id, staff.StaffRoot(),
+                                  current_session=director_id, home=staff.SessionHome(claude2))
+        worker = staff.StaffRow(worker_id, "worker", worker_id, staff.ReportsTo(director_id),
+                                current_session=worker_id, role=staff.KnownWorkerRole("impl"))
+        routes = role_map.RoleMap({"showrunners": "claude2"}, "codex1")
+        environment = {**self.environment, "CLAUDE_CONFIG_DIR": str(claude2), "AGENT_NOTES_DIR": str(notes)}
+
+        before = registry.read_bytes()
+        with (patch.dict(os.environ, environment, clear=True),
+              patch.object(role_map, "is_role_map_host", return_value=True),
+              role_map.supplied_role_map(routes),
+              patch.object(moves, "member_pin", return_value=moves.FollowMemberGroup()),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((director, worker))) as record):
+            _ = models_registry.preview_role_migration(self.repo)
+            moved_director = replace(director, home=staff.SessionHome(claude1))
+            record.return_value = staff.StaffSnapshot((moved_director, worker))
+            with self.assertRaisesRegex(ValueError,
+                                        rf"worker hold settings changed: unit\.{director_id}\.worker\.implement"):
+                _ = models_registry.preview_role_migration(self.repo)
+        self.assertEqual(registry.read_bytes(), before)
+
+    def test_cli_tier_ignores_dormant_registry_rows(self) -> None:
+        path = write_registry(self.repo / "config/models.conf", {
+            "cli.options": {"codex_service_tier": "flex", "codex_service_tier.merge_branch": "fast"},
+        })
+        cli = self.write(path.with_name("cli.conf"), "# one of: claude, codex\nfamily=codex\n")
+        environment = {**self.environment, "CONF_DIR": str(path.parent), "MODELS_CONFIG_FILE": str(path)}
+        for cli_tier, active in (("", ""), ("# one of: default, flex, fast\nmerge_branch.codex.service_tier=flex\n", "flex")):
+            with self.subTest(active=active):
+                _ = self.write(cli, "# one of: claude, codex\nfamily=codex\n" + cli_tier)
+                for task, tier in (("interactive", ""), ("merge_branch", active)):
+                    result = invoke_cli(models_registry, models_registry.main, ["cli-tier", "--task", task],
+                                        environment, self.repo)
+                    self.assertEqual((result.returncode, result.stderr), (0, ""))
+                    self.assertEqual(result.stdout.strip(), tier)
+
     def test_role_store_refuses_a_named_row_for_a_live_role(self) -> None:
         path = write_registry(self.repo / "config/models.conf", {"roles": {"unit": "claude:opus:high"}})
         self.seed()

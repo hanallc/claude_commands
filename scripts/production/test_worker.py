@@ -9135,6 +9135,85 @@ class WorkerCommandTests(unittest.TestCase):
                     case.assertIn('"review"', output)
                     case.assertEqual(len(case.fixture.world.launches), launches + 1)
 
+    def test_named_worker_holds_use_the_member_family_and_account(self) -> None:
+        claude = self.fixture.worker("impl2")
+        codex = self.fixture.worker("i1716-00e4a339-6-codex")
+        _ = staff.set_worker_role(claude.id, staff.KnownWorkerRole("impl"))
+        _ = staff.set_worker_role(codex.id, staff.KnownWorkerRole("test"))
+        registry = self.fixture.root / "conf/models.conf"
+        roles = {f"worker.{claude.id}": "claude:opus:high", f"worker.{codex.id}": "codex:gpt-fixture:high"}
+        catalog = {"codex.agents": {"gpt-fixture": "high"}, "claude.agents": {"opus": "high"}}
+        until = datetime.now(timezone.utc) + timedelta(hours=1)
+        hold = test_holds.add_fixture_hold("codex", self.prompt, until)
+        self.assertEqual(hold.returncode, 0, hold.stdout + hold.stderr)
+        before = len(self.fixture.world.launches)
+        _ = write_registry(registry, catalog | {"assignments": {"direct": "codex", "direct.impl": None},
+                            "direct.codex": {"impl": "gpt-fixture:high"}}, update=True)
+        for row in (claude, codex):
+            with self.subTest(legacy_worker=row.name):
+                code, _, errors = self.command("add", "impl", "--name", row.name)
+                self.assertEqual(code, worker.ExitCode.REFUSED, errors)
+                self.assertIn(test_holds.WORKER_HOLD_QUOTE, errors)
+        self.assertEqual(len(self.fixture.world.launches), before)
+        _ = write_registry(registry, {"roles": roles | {"worker.implement": "codex:gpt-fixture:high"}}, update=True)
+        code, _, errors = self.command("add", "impl", "--name", claude.name)
+        self.assertEqual(code, worker.ExitCode.OK, errors)
+        self.assertEqual(len(self.fixture.world.launches), before + 1)
+        self.assertEqual(self.fixture.world.requests[-1][0], "claude")
+        _ = write_registry(registry, {"roles": roles | {"worker.implement": "claude:opus:high"}}, update=True)
+        state = self.run_dir / "progress_history_state.json"
+        command = ("assign", "impl", str(self.prompt), "--session-dir", str(self.run_dir), "--slot", codex.name,
+                   "--phase", "8", "--kind", "impl", "--launcher-command", '["assign.sh"]', "--to", codex.id)
+        before_dispatch = state.read_bytes()
+        code, _, errors = self.command(*command)
+        self.assertEqual(code, worker.ExitCode.REFUSED, errors)
+        self.assertIn(test_holds.WORKER_HOLD_QUOTE, errors)
+        removed = test_holds.end_fixture_hold(hold.stdout.strip(), self.prompt)
+        self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+        bound = worker_panes.bind_worker_launch(staff.snapshot(), self.fixture.parent,
+            staff.WorkerName.parse(codex.name), "impl")
+        self.assertIsInstance(bound, worker_panes.WorkerLaunchBinding)
+        assert isinstance(bound, worker_panes.WorkerLaunchBinding)
+        for scope in (f"account:{bound.configured.account.label}", "workers"):
+            with self.subTest(scope=scope):
+                held = test_holds.add_fixture_hold(scope, self.prompt, until)
+                self.assertEqual(held.returncode, 0, held.stdout + held.stderr)
+                code, _, errors = self.command(*command)
+                self.assertEqual(code, worker.ExitCode.REFUSED, errors)
+                self.assertIn(test_holds.WORKER_HOLD_QUOTE, errors)
+                removed = test_holds.end_fixture_hold(held.stdout.strip(), self.prompt)
+                self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+        self.assertEqual(state.read_bytes(), before_dispatch)
+        self.assertEqual(len(self.fixture.world.launches), before + 1)
+        self.assertEqual(self.agent.submitted, [])
+
+    def test_assign_binds_and_records_explicit_worker_model_and_effort(self) -> None:
+        name = "i1716-00e4a339-6-explicit-model"
+        row = self.fixture.worker(name, family="codex")
+        current = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
+        self.fixture.world.add(current, "w1:p1", family="codex", live=False)
+        _ = write_registry(self.fixture.root / "conf/models.conf", {
+            "roles": {"worker.implement": "claude:opus:high", f"worker.{current.id}": "codex:gpt-fixture:high"},
+            "codex.agents": {"gpt-fixture": "high", "gpt-explicit": "medium"},
+        }, update=True)
+        with patch.object(pane_record, "RECORD_DIR", pane_launch.record_directory()):
+            code, _, errors = self.command("assign", "impl", str(self.prompt), "--session-dir", str(self.run_dir),
+                "--slot", name, "--phase", "8", "--kind", "impl", "--launcher-command", '["assign.sh"]',
+                "--name", name, "--model", "gpt-explicit", "--effort", "medium")
+            self.assertEqual(code, worker.ExitCode.OK, errors)
+            row = staff.by_id(current.id)
+            assert row is not None
+            saved = pane_record.launch_for_session(str(row.current_session))
+        family, arguments, _ = self.fixture.world.requests[-1]
+        self.assertEqual(family, "codex")
+        self.assertEqual(arguments[arguments.index("--model") + 1], "gpt-explicit")
+        self.assertIn('model_reasoning_effort="medium"', arguments)
+        assert saved is not None
+        self.assertEqual(saved["model"], "gpt-explicit")
+        self.assertIn('model_reasoning_effort="medium"', saved.get("codex_policy", ()))
+        self.assertEqual(worker_panes.worker_pass(row, self.run_dir).get("called_agent"),
+                         {"model": "gpt-explicit", "effort": "medium"})
+
     def test_showrunner_native_identity_selects_only_its_own_children(self) -> None:
         other = fixture_member("showrunner", name="other")
         with patch.dict(os.environ, {"CODEX_THREAD_ID": str(other.current_session)}):
