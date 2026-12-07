@@ -1802,25 +1802,27 @@ def gate_module_tool_profile(repo: Path, location: GateSuiteLocation
 def keep_gate_module_keys(repo: Path, tested: CleanTestTree | UnrecordableTestTree,
                           profile: module_run.ModuleToolProfile | module_run.UnknownModuleInput,
                           executions: Sequence[GateJobResult], *,
-                          candidate: affected_modules.ModuleInputTree, watch: module_run.ChildReadWatch,
-                          red_only: bool = False) -> None:
+                          candidate: affected_modules.ModuleInputTree, watch: module_run.ChildReadWatch) -> None:
     if not isinstance(tested, CleanTestTree) or isinstance(profile, module_run.UnknownModuleInput):
         return
     try:
         watch.drain()
         if not watch.complete or clean_test_tree(repo) != tested:
             return
+        keys: list[tuple[gate_record.ModuleTimes, str]] = []
         with cancellation.deferred_stops():
             for job in executions:
                 cancellation.check()
                 if job.kind is not GateJobKind.TEST_MODULE or not isinstance(job.times, dict):
                     continue
-                if red_only and not job.returncode:
-                    continue
                 key = affected_modules.module_input_key(candidate, f"scripts/{job.name}", job.times.get("used_reads"),
                                                          job.times.get("config_reads"), profile)
                 if isinstance(key, affected_modules.ModuleInputKey):
-                    job.times["input_key"] = f"{key.version}:{key.digest}"
+                    keys.append((job.times, f"{key.version}:{key.digest}"))
+        watch.drain()
+        if watch.complete:
+            for times, key in keys:
+                times["input_key"] = key
     except (GateRefused, OSError, ValueError) as error:
         print(f"Module keys unavailable: {' '.join(str(error).split())}", file=sys.stderr, flush=True)
 
@@ -2417,7 +2419,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                 if isinstance(selection, AffectedSelection):
                     selected_paths = set(selection.modules)
                     modules = [(suite, path) for suite, path in modules if path in selected_paths]
-    record_attempts = sys.platform == "linux" and not reused and bool(modules) and (shared or record_box or record_guest)
+    record_attempts = sys.platform == "linux" and not reused and bool(modules) and (
+        record_box or (shared or record_guest) and not named)
     tool_profile: module_run.ModuleToolProfile | module_run.UnknownModuleInput = module_run.UnknownModuleInput.UNKNOWN
     input_tree: affected_modules.ModuleInputTree | module_run.UnknownModuleInput = module_run.UnknownModuleInput.UNKNOWN
     checkout_watch: module_run.ChildReadWatch | None = None
@@ -2507,14 +2510,12 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
 
     def keep_keys() -> None:
         if record_inputs and isinstance(input_tree, affected_modules.ModuleInputTree) and checkout_watch is not None:
-            keep_gate_module_keys(repo, tested_tree, tool_profile, executions, candidate=input_tree,
-                                  watch=checkout_watch, red_only=named)
+            keep_gate_module_keys(repo, tested_tree, tool_profile, executions, candidate=input_tree, watch=checkout_watch)
 
     def record(status: int, aborted: bool) -> None:
         with cancellation.defer_cleanup_signals():
             if named and shared:
-                keep_keys()
-                gate_record.write_pass_invalidations(job.execution_record() for job in executions)
+                gate_record.write_pass_invalidations((job.suite, job.module) for job in executions if job.ordinary_failure)
             end = gate_run_end(status)
             if ledger is None or admission is None or isinstance(selection, NamedModules) or (
                     aborted and not job_started and end != "sigterm"):
@@ -2564,8 +2565,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
             yield
             waited = hold.seconds if hold is not None else 0.0
             elapsed = time.monotonic() - began - (waited - initial_hold_seconds)
-            if not (named and shared):
-                keep_keys()
+            keep_keys()
             status = int(not suite_result().passed)
             record(status, aborted=False)
         except BaseException:
@@ -5079,7 +5079,8 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
         first_failures = {job.name: job for job in reversed(outcome.executions)
                           if job.kind is GateJobKind.TEST_MODULE and job.returncode and not job.restart}
         if named and isinstance(record, NoGateRecord):
-            gate_record.write_pass_invalidations(job.execution_record() for job in outcome.executions or outcome.jobs)
+            gate_record.write_pass_invalidations((job.suite, job.module) for job in outcome.executions or outcome.jobs
+                                                 if job.ordinary_failure)
         outcomes = outcome.module_outcomes()
         for job in outcome.jobs:
             if (outcomes.get(job.name) is ModuleOutcome.FLAKE

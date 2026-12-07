@@ -49,7 +49,7 @@ from scripts.build_targets.gate_targets import (
     SSH_CONNECT_TIMEOUT_SECONDS as SSH_CONNECT_TIMEOUT_SECONDS, SSH_OPTIONS as SSH_OPTIONS,
 )
 from scripts.buildlog import machine_facts, sample as machine_sample, store
-from scripts.lib import atomic_file, build_copies, build_folders, conf, git_exclude, process_group, process_start
+from scripts.lib import atomic_file, build_copies, build_folders, cancellation, conf, git_exclude, process_group, process_start
 from scripts.lib.process_stat import PROC_ROOT
 from scripts.mac_test import claim_state, eligibility
 from scripts.mac_test.claim_state import (
@@ -66,6 +66,7 @@ from scripts.test_times import gate_record
 from scripts.test_times.gate_record import TYPE_CHECK_JOB
 
 if TYPE_CHECKING:
+    from scripts.aws_target.cloud_gate import ModuleProgress
     from scripts.build_queue.admission_protocol import DispatchStatus, ExecutionReport, Reply
     from scripts.build_queue.admission_wire import PlacementStatusRequest
     from scripts.build_queue.placement import AttemptCompleted, NoTerminalReport, Pending, PlacementAssignment, ProviderClaimReference, Settled
@@ -444,6 +445,7 @@ class GuestGateDispatch:
     folder_start_reports: ExitStack = field(default_factory=ExitStack, repr=False, compare=False)
     samples: GuestGateSamples | GuestGateSamplesUnavailable = GuestGateSamplesUnavailable()
     end_unproven: GuestEndUnproven | None = None
+    module_progress: ModuleProgress | None = None
 
 
 class GuestRunRequest(TypedDict):
@@ -2831,6 +2833,7 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
     stdout, stderr = bytearray(), bytearray()
     reply_line = bytearray()
     progress = cloud_gate.ModuleProgress()
+    dispatch.module_progress = progress
     last_counter: progress_profile.ProgressCounter | progress_profile.NoCounter = progress_profile.NoCounter()
     start_sample: GuestGateSample | None = None
 
@@ -2885,12 +2888,12 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
                 with suppress(ValueError, RecursionError):
                     record = cast(object, json.loads(reply_line[len(progress_prefix):]))
                     if isinstance(record, str):
+                        progress.observe(record)
                         with suppress(OSError):
                             print(GUEST_LOG_PREFIX + ' '.join(record.splitlines()), flush=True)
                     if sidecar:
                         with suppress(OSError, ValueError, RecursionError):
                             if isinstance(record, str):
-                                progress.observe(record)
                                 counter = progress.counter()
                                 if isinstance(counter, progress_profile.ProgressCounter) and counter != last_counter:
                                     progress_profile.publish_counter(Path(sidecar), counter)
@@ -3109,6 +3112,14 @@ def run_remote(repo: Path, settings: GuestSettings, source: CandidateSource, req
     assert end is not None
     if end.proven:
         dispatch.settled = True
+    progress = dispatch.module_progress
+    if (isinstance(first_error, (KeyboardInterrupt, SystemExit)) and request.get('named_modules')
+            and (dispatch.started == armed or (progress is not None and progress.finished))):
+        passed = progress.passed if progress is not None else {}
+        with cancellation.defer_cleanup_signals():
+            gate_record.write_pass_invalidations(
+                (suite, name) for _, suite, name in (path.split('/', 2) for path in source.modules)
+                if f'{suite}/{name}' not in passed)
     if isinstance(verdict, MacLinuxGateRun) and (first_error is None or isinstance(first_error, Exception)):
         if not end.proven:
             dispatch.end_unproven = end.unreachable()

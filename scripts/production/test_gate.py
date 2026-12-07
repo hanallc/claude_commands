@@ -975,16 +975,13 @@ class DirectGatePlacementTests(unittest.TestCase):
                             "commit", "-qm", "Fixture", "--allow-empty"], check=True)
         return source
 
-    def test_named_mac_linux_red_records_only_pass_invalidations(self) -> None:
-        source = Path(self.enterContext(tempfile.TemporaryDirectory()))
+    def test_named_mac_linux_rerun_invalidates_the_module_after_a_pass(self) -> None:
+        source = self.checkout(self.enterContext(tempfile.TemporaryDirectory()))
         assignment = placed("mac-linux").assignment
-        times: gate_record.ModuleTimes = {
-            "wall_s": 1, "cpu_s": 1, "tests_s": 0, "tests_run": 0, "failures": 1, "errors": 0, "skipped": 0,
-            "tests": [], "input_key": "5:" + "a" * 64,
-        }
-        job = gate.GateJobResult("fixture", "test_example.py", 1, 1, "red", times=times)
-        run = gate.GateRun((job,), 1, 0, executions=(job,))
-        invalidated: list[gate_record.Execution] = []
+        job = gate.GateJobResult("fixture", "test_example.py", 1, 1, "red")
+        passed = replace(job, returncode=0)
+        run = gate.GateRun((passed,), 1, 0, executions=(job, passed))
+        invalidated: list[tuple[str, str]] = []
         with (mock.patch.object(conf, "read", return_value=mock.Mock(value=mock.Mock(return_value=True))),
               mock.patch.object(gate, "read_gate_checkout", return_value=("fixture-tree", set())),
               mock.patch.object(mac_linux, "route", return_value=run) as route,
@@ -992,9 +989,9 @@ class DirectGatePlacementTests(unittest.TestCase):
               mock.patch.object(gate_record, "write_gate_run") as write_run,
               redirect_stderr(io.StringIO())):
             result = gate.run_gate_suites(source, target=gate.MacLinuxAssignment(assignment), named=(job.name,))
-        self.assertFalse(result.passed)
+        self.assertTrue(result.passed)
         self.assertIsInstance(cast(object, route.call_args.kwargs["record"]), NoGateRecord)
-        self.assertEqual(invalidated, [job.execution_record()])
+        self.assertEqual(invalidated, [(job.suite, job.module)])
         write_run.assert_not_called()
 
     def admission(self, source: Path, command: tuple[str, ...], *, target: str = "mac-linux"
@@ -2624,9 +2621,6 @@ class GateRecoveryTests(MergeGateFixture):
     def test_cancelled_named_gate_records_a_completed_red(self) -> None:
         self.write(self.state / "fail-first-hooks", "fail")
         finish = gate.finish_gate_job
-        digest = "a" * 64
-        profile = module_run.ModuleToolProfile(
-            module_run.ModuleHostKind.LOCAL, module_run.ModuleToolVersions("3.13", "2.51", "22", "141"))
 
         def finish_and_cancel(job: gate.RunningGateJob, status: int) -> gate.GateJobResult:
             result = finish(job, status)
@@ -2636,9 +2630,6 @@ class GateRecoveryTests(MergeGateFixture):
 
         modules = gate.NamedModules(("scripts/hooks/test_first.py", "scripts/lib/test_first.py"))
         with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(gate, "gate_module_tool_profile", return_value=profile),
-              mock.patch.object(affected_modules, "module_input_key",
-                                return_value=affected_modules.ModuleInputKey(5, digest)),
               mock.patch.object(gate, "finish_gate_job", side_effect=finish_and_cancel),
               self.assertRaises(KeyboardInterrupt)):
             _ = gate.run_suites(self.checkout, selected=modules, max_running_jobs=1,
@@ -2647,7 +2638,20 @@ class GateRecoveryTests(MergeGateFixture):
         paths = Path(self.environment["BUILDLOG_DIR"]).glob("*/*.jsonl")
         invalidations = [row["modules"] for path in paths for row in store.locked_rows(path)
                          if row.get("kind") == "module_pass_invalidation"]
-        self.assertEqual(invalidations, [[{"suite": "hooks", "module": "test_first.py", "input_key": "5:" + digest}]])
+        self.assertEqual(invalidations, [[{"suite": "hooks", "module": "test_first.py"}]])
+        self.assertEqual(self.gate_run_records(), [])
+
+    @gate_suites("hooks")
+    def test_local_named_rerun_invalidates_the_module_after_a_pass(self) -> None:
+        self.write(self.state / "fail-first-hooks", "once")
+        result = self.run_gate("--tests-only", "--module", "hooks/test_first.py")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Rerun alone: hooks/test_first.py passed", result.stdout)
+
+        paths = Path(self.environment["BUILDLOG_DIR"]).glob("*/*.jsonl")
+        invalidations = [row["modules"] for path in paths for row in store.locked_rows(path)
+                         if row.get("kind") == "module_pass_invalidation"]
+        self.assertEqual(invalidations, [[{"suite": "hooks", "module": "test_first.py"}]])
         self.assertEqual(self.gate_run_records(), [])
 
     @gate_suites("hooks", "lib")

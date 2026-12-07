@@ -82,6 +82,7 @@ class GateBoxTests(unittest.TestCase):
         _ = (folder / "python3-3.12").write_text(str(interpreter) + "\n")
         environment = {"GATE_CONTROLLER_INPUTS": " ".join(controller), "PATH": os.defpath}
         with (mock.patch.dict(os.environ, {**environment, "GATE_NIX_TOOL_PROFILE": "  ".join(profile)}, clear=True),
+              mock.patch("shutil.which", return_value=None) as lookup,
               mock.patch.object(subprocess, "run", side_effect=[
                   subprocess.CompletedProcess([], 0, f"{folder}\n", ""),
                   subprocess.CompletedProcess([], 0, f"{interpreter}\n3.13\n", ""),
@@ -92,6 +93,7 @@ class GateBoxTests(unittest.TestCase):
             self.assertEqual(actual, expected)
             self.assertEqual(probe.call_count, 6)
             self.assertEqual(probe.call_args.args[0], ["basedpyright", "--version"])
+            lookup.assert_called_once_with("basedpyright")
         tree = affected_modules.ModuleInputTree.read(repo, "HEAD", repo / "config")
         key = affected_modules.module_input_key(tree, "scripts/aws_target/test_gate_box.py", [], [], actual)
         self.assertIsInstance(key, affected_modules.ModuleInputKey)

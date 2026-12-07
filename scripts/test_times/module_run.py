@@ -778,15 +778,22 @@ def add_used_reads(times: Path, log: Path, watch: ChildReadWatch, repository: Pa
                 or any("\r" in path or "\n" in path for path in watch.reads)):
             return
         record = cast_record(cast(dict[object, object], decoded))
+        repository_root = os.path.realpath(repository)
+        temporary_root = os.path.realpath(watch.root)
         if config_log is not None:
             if not config_log.is_file():
                 return
             config_reads = set(config_log.read_text(encoding="utf-8").splitlines())
             if any(line.startswith("i\t") for line in entries):
                 config_reads.add("@implicit_fixture")
+            # A listing in a copy can differ from the checkout listing.
+            if any(kind in {"d", "r"} and path.startswith(temporary_root + "/")
+                   and not path.startswith(repository_root + "/")
+                   and repository_path(path, repository_root, temporary_root, folder=True) is not None
+                   for kind, _, path in (line.partition("\t") for line in entries)):
+                config_reads.add("@unverified_folder_listing")
             record["config_reads"] = sorted(config_reads)
-        record[TIMES_KEY] = used_paths(entries, watch.reads, os.path.realpath(repository),
-                                       os.path.realpath(watch.root))
+        record[TIMES_KEY] = used_paths(entries, watch.reads, repository_root, temporary_root)
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=times.parent,
                                          prefix=f".{times.name}.", delete=False) as handle:
             temporary = handle.name

@@ -655,13 +655,9 @@ def write_gate_run(run: GateRun, executions: Sequence[Execution]) -> None:
             write_gate_folder_event(end, report_failure=False)
 
 
-def write_pass_invalidations(executions: Iterable[Execution]) -> None:
-    """Record red module keys from a run without a timing record."""
-    failures: set[tuple[str, str, str]] = set()
-    for job in executions:
-        if (job.status and not job.stop_reason and not job.restart and isinstance(job.times, dict)
-                and (key := job.times.get("input_key")) is not None and valid_module_key(key)):
-            failures.add((job.suite, job.module, key))
+def write_pass_invalidations(modules: Iterable[tuple[str, str]]) -> None:
+    """Record failed or incomplete modules that have no timing record."""
+    failures = sorted(set(modules))
     if not failures:
         return
     try:
@@ -671,8 +667,7 @@ def write_pass_invalidations(executions: Iterable[Execution]) -> None:
         host = store.host_name()
         store.append_line(store.host_file(host, epoch), {
             "kind": "module_pass_invalidation", "v": record.RECORD_VERSION, "id": record.new_id(host, epoch),
-            "modules": [{"suite": suite, "module": module, "input_key": key}
-                        for suite, module, key in sorted(failures)],
+            "modules": [{"suite": suite, "module": module} for suite, module in failures],
         })
     except Exception as error:
         report_not_written(error, record_name="module pass invalidation")

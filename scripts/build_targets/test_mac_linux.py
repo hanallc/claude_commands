@@ -599,6 +599,10 @@ def run_suites(repo, *, type_dirs, full, mode, machine, selected, module_time_li
     paths = [(suite, path) for suite, path in discover_test_modules(repo)
              if not isinstance(selected, SelectedModules) or str(path.relative_to(repo)) in selected.paths]
     machine.module_progress('Runner: 3 modules, whole machine, 2 CPUs')
+    if scenario == 'named-cancel':
+        machine.module_progress('fixture/test_first.py exit=0 seconds=1.3')
+        machine.module_progress('fixture/test_second.py exit=1 seconds=1.3')
+        signal.pause()
     for suite, path in paths:
         machine.module_progress(f'{suite}/{path.name} exit=0 seconds=1.3')
     jobs = tuple(GateJobResult(suite, path.name, int(scenario == 'red'), 1.3, 'fixture module output',
@@ -2930,6 +2934,28 @@ fi
             self.assertEqual(os.environ.get('BUILDLOG_PLACEMENT_SIDECAR'), str(sidecar))
         self.assertIsInstance(result, GateRun, result)
         self.assertEqual(progress_profile.read_counter(sidecar), progress_profile.ProgressCounter('modules', 2, 3))
+
+    def test_cancelled_named_guest_invalidates_modules_without_a_complete_pass(self) -> None:
+        third = self.repo / 'scripts/fixture/test_waiting.py'
+        third.touch()
+        _ = self.git('add', 'scripts/fixture/test_waiting.py')
+        _ = self.git('commit', '-qm', 'Add a waiting test')
+        modules = TreeSelection(tuple(f'scripts/fixture/test_{name}.py' for name in ('first', 'second', 'waiting')),
+                                self.git('rev-parse', 'HEAD^{tree}'))
+
+        def cancel_after_red(line: str = '', **_kwargs: object) -> None:
+            if line == mac_linux.GUEST_LOG_PREFIX + 'fixture/test_second.py exit=1 seconds=1.3':
+                raise KeyboardInterrupt
+
+        with (patch.dict(os.environ, {'BUILDLOG_PLACEMENT_SIDECAR': ''}),
+              patch('builtins.print', cancel_after_red), self.assertRaises(KeyboardInterrupt)):
+            _ = self.route('named-cancel', selected=modules)
+
+        rows = [row for path in Path(os.environ['BUILDLOG_DIR']).glob('*/*.jsonl') for row in store.locked_rows(path)]
+        invalidation, = [row for row in rows if row.get('kind') == 'module_pass_invalidation']
+        self.assertEqual(invalidation['modules'], [{'suite': 'fixture', 'module': 'test_second.py'},
+                                                  {'suite': 'fixture', 'module': 'test_waiting.py'}])
+        self.assertFalse(any(row.get('kind') == 'gate_run' for row in rows))
 
     def guest_dispatch(self) -> mac_linux.GuestGateDispatch:
         destination = self.placed.destination

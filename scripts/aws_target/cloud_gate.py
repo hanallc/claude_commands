@@ -508,11 +508,14 @@ def safe_launch_reason(reason: str, links: dict[str, str]) -> str:
 class ModuleProgress:
     """Keep the module total and the names of completed test modules."""
     _header = re.compile(r'Runner: ([0-9]{1,9}) modules, whole machine, [0-9]{1,9} CPUs')
-    _result = re.compile(r'(.+) exit=-?[0-9]{1,9} seconds=[0-9]{1,12}\.[0-9]{1,9}(?: stopped)?')
+    _result = re.compile(r'(.+) exit=(-?[0-9]{1,9}) seconds=([0-9]{1,12}\.[0-9]{1,9})( stopped)?')
 
     def __init__(self) -> None:
         self.total = 0
         self.finished: set[str] = set()
+        self.passed: dict[str, float] = {}
+        self.failed: set[str] = set()
+        self.stopped: set[str] = set()
 
     def observe(self, line: str) -> None:
         start = self._header.fullmatch(line)
@@ -521,7 +524,13 @@ class ModuleProgress:
         else:
             result = self._result.fullmatch(line)
             if result and result[1] != '/'.join(gate_record.TYPE_CHECK_JOB):
-                self.finished.add(result[1])
+                name, status, seconds, stopped = result.groups()
+                self.finished.add(name)
+                if stopped or int(status):
+                    _ = self.passed.pop(name, None)
+                    (self.stopped if stopped else self.failed).add(name)
+                elif name not in self.failed and name not in self.stopped:
+                    self.passed[name] = float(seconds)
 
     def counter(self) -> progress_profile.ProgressCounter | progress_profile.NoCounter:
         if not self.total:
@@ -2268,26 +2277,6 @@ def request_test_modules(repo: Path, tree: str, selected: gate.AllModules | gate
 LOST_BOXES = 'lost_boxes'
 
 
-def lost_box_passes(text: str, modules: Sequence[str]) -> dict[str, float]:
-    """Return the seconds of each requested module that passed on a box that AWS ended.
-
-    A module with a red or stopped result on that box runs again on the next box with the first-run rules.
-    """
-    requested = set(modules)
-    passed: dict[str, float] = {}
-    red: set[str] = set()
-    for line in text.splitlines():
-        result = re.fullmatch(r'(\S+) exit=(-?\d+) seconds=(\d+\.\d+)( stopped)?', line)
-        if result is None or 'scripts/' + result[1] not in requested:
-            continue
-        module = 'scripts/' + result[1]
-        if int(result[2]) or result[4]:
-            red.add(module)
-        else:
-            passed[module] = float(result[3])
-    return {module: seconds for module, seconds in passed.items() if module not in red}
-
-
 def lost_box(folder: Path, *, aws_ended: bool) -> dict[str, object]:
     """Describe a box that ended with no gate result.
 
@@ -2299,14 +2288,21 @@ def lost_box(folder: Path, *, aws_ended: bool) -> dict[str, object]:
     outcome = folder / 'outcome.json'
     saved = read(launch)
     request = read(folder / 'request.json')
-    passes = (lost_box_passes(log.read_text() if log.exists() else '', cast(list[str], request['modules']))
-              if aws_ended else {})
+    progress = ModuleProgress()
+    if log.exists():
+        for line in log.read_text().splitlines():
+            progress.observe(line)
+    modules = cast(list[str], request['modules'])
+    gate_record.write_pass_invalidations((suite, name) for _, suite, name in (path.split('/', 2) for path in modules)
+                                         if f'{suite}/{name}' in progress.failed)
+    kept = [{'module': module, 'seconds': progress.passed[module.removeprefix('scripts/')]}
+            for module in sorted(modules) if aws_ended and module.removeprefix('scripts/') in progress.passed]
     # The worker writes launch.json when AWS accepts the box, and gate.log when it reads a new push.
     ended = log if log.exists() else outcome
     return {'attempt': folder.name, 'region': saved.get('region', ''), 'zone': saved.get('zone', ''),
             'launched_at': int(launch.stat().st_mtime) if launch.exists() else 0,
             'ended_at': int(ended.stat().st_mtime) if ended.exists() else 0, 'aws_ended': aws_ended,
-            'kept': [{'module': module, 'seconds': seconds} for module, seconds in sorted(passes.items())]}
+            'kept': kept}
 
 
 def kept_passes(request: dict[str, object]) -> dict[str, tuple[str, float]]:
@@ -2365,7 +2361,8 @@ def join_kept_passes(request: dict[str, object], run: gate.GateRun,
         saved = module.copy()
         if saved['status'] == 0:
             _ = saved.pop('input_key', None)
-            _ = saved.pop('reuse_evidence', None)
+            if saved.get('reuse_evidence') == 'clean':
+                _ = saved.pop('reuse_evidence')
         modules.append(saved)
     record = {**record, 'modules': modules}
     run = replace(run, jobs=tuple(map(forget_pass_key, run.jobs)), executions=tuple(map(forget_pass_key, run.executions)))

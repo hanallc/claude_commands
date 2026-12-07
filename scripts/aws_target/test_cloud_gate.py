@@ -3493,7 +3493,14 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 + 'fixture/test_b.py exit=0 seconds=2.00\nfixture/test_c.py exit=0 seconds=3.00 stopped\n'
                 + 'other/test_d.py exit=0 seconds=4.00\n')
         modules = ['scripts/fixture/test_a.py', 'scripts/fixture/test_b.py', 'scripts/fixture/test_c.py']
-        self.assertEqual(cloud_gate.lost_box_passes(text, modules), {'scripts/fixture/test_a.py': 1.5})
+        _ = (self.folder / 'gate.log').write_text(text)
+        cloud_gate.save(self.folder / 'launch.json', {})
+        cloud_gate.save(self.folder / 'request.json', {'modules': modules})
+        invalidated: list[tuple[str, str]] = []
+        with mock.patch.object(gate_record, 'write_pass_invalidations', side_effect=invalidated.extend):
+            lost = cloud_gate.lost_box(self.folder, aws_ended=True)
+        self.assertEqual(lost['kept'], [{'module': 'scripts/fixture/test_a.py', 'seconds': 1.5}])
+        self.assertEqual(invalidated, [('fixture', 'test_b.py')])
 
     def test_a_request_keeps_lost_passes_but_never_drops_every_module(self) -> None:
         box: dict[str, object] = {'attempt': 'lost', 'kept': [{'module': 'scripts/a/test_a.py', 'seconds': 1.5}]}
@@ -4613,6 +4620,60 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertEqual(database.execute('SELECT input_key FROM gate_clean_passes').fetchall(), [])
             self.assertEqual(database.execute(
                 "SELECT input_key FROM gate_modules WHERE reuse_evidence = 'unstable'").fetchall(), [(key,)])
+
+    def test_a_lost_box_red_invalidates_passes_even_if_the_replacement_passes(self) -> None:
+        key = '6:' + 'a' * 64
+        times: gate_record.ModuleTimes = {
+            'wall_s': 1, 'cpu_s': 1, 'tests_s': 0, 'tests_run': 0, 'failures': 0, 'errors': 0, 'skipped': 0,
+            'tests': [], 'config_reads': [], 'used_reads': [], 'input_key': key,
+        }
+        passed = gate.GateJobResult('fixture', 'test_ok.py', 0, 1, '', times=times,
+                                    wall_clock=gate_record.WallClockSpan(self.now, self.now + 1))
+        run = gate.GateRun((passed,), 1, 0)
+        destination = store.host_file('aws', self.now)
+        earlier = gate_box.completion_record(run, 'earlier', 'commit', 'tree', 'fixture-guest',
+                                             self.now - 2, self.now - 1, 'gate')
+        store.append_line(destination, earlier)
+        _ = index.update()
+        with closing(index.read_only()) as database:
+            self.assertEqual(database.execute('SELECT input_key FROM gate_clean_passes').fetchall(), [(key,)])
+
+        request: dict[str, object] = {'modules': ['scripts/fixture/test_ok.py']}
+        cloud_gate.save(self.folder / 'launch.json', {})
+        cloud_gate.save(self.folder / 'request.json', request)
+        _ = (self.folder / 'gate.log').write_text('fixture/test_ok.py exit=1 seconds=1.00\n')
+        request[cloud_gate.LOST_BOXES] = [cloud_gate.lost_box(self.folder, aws_ended=True)]
+        record = gate_box.completion_record(run, 'attempt', 'commit', 'tree', 'fixture-guest',
+                                            self.now, self.now + 1, 'gate')
+        run, record = cloud_gate.join_kept_passes(request, run, record)
+        row = self.result()
+        row.update(gate=gate_box.encode_run(run), record=record)
+        cloud_gate.import_record(self.folder, row)
+
+        _ = index.update()
+        with closing(index.read_only()) as database:
+            self.assertEqual(database.execute('SELECT input_key FROM gate_clean_passes').fetchall(), [])
+            self.assertEqual(database.execute(
+                'SELECT suite, module FROM module_pass_invalidations').fetchall(), [('fixture', 'test_ok.py')])
+
+    def test_spot_replacement_keeps_an_incomplete_pass_unstable(self) -> None:
+        passed = gate.GateJobResult('fixture', 'test_ok.py', 0, 1, '', times=gate_record.NoModuleTimes('incomplete'),
+                                    wall_clock=gate_record.WallClockSpan(self.now, self.now + 1))
+        run = gate.GateRun((passed,), 1, 0)
+        record = gate_box.completion_record(run, 'attempt', 'commit', 'tree', 'fixture-guest',
+                                            self.now, self.now + 1, 'gate')
+        request: dict[str, object] = {'modules': ['scripts/fixture/test_ok.py'], cloud_gate.LOST_BOXES: [
+            {'attempt': 'lost', 'kept': []}]}
+        run, record = cloud_gate.join_kept_passes(request, run, record)
+        row = self.result()
+        row.update(gate=gate_box.encode_run(run), record=record)
+        cloud_gate.import_record(self.folder, row)
+
+        _ = index.update()
+        with closing(index.read_only()) as database:
+            self.assertEqual(database.execute(
+                'SELECT reuse_evidence, input_key FROM gate_modules').fetchall(), [('unstable', None)])
+            self.assertEqual(database.execute('SELECT input_key FROM gate_clean_passes').fetchall(), [])
 
     def test_import_omits_legacy_deadline_rows_for_unstarted_modules(self) -> None:
         report = 'time limit: limit 3 s; elapsed 4.000 s; running modules: fixture/test_busy.py'

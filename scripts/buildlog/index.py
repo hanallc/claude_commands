@@ -35,7 +35,7 @@ from scripts.lib import conf
 if TYPE_CHECKING:
     from scripts.test_times.gate_record import ReadSetField
 
-SCHEMA_VERSION = 47
+SCHEMA_VERSION = 48
 
 
 # These indexes support repeated queries over the current schema.
@@ -550,9 +550,8 @@ TABLES: dict[str, tuple[list[Column], str, str]] = {
         "per-test rows of a gate module, kept only for tests that failed or took at least slow_test_s (config/test_times.conf)",
     ),
     "module_pass_invalidations": (
-        [("suite", "TEXT", "test suite"), ("module", "TEXT", "test module"),
-         ("input_key", "TEXT", "key of the failed inputs"), ("src", "TEXT", "source file")],
-        "PRIMARY KEY (suite, module, input_key, src)", "module keys that failed outside a gate timing record",
+        [("suite", "TEXT", "test suite"), ("module", "TEXT", "test module"), ("src", "TEXT", "source file")],
+        "PRIMARY KEY (suite, module, src)", "modules that failed outside a gate timing record",
     ),
     "ssh_attempts": (SSH_ATTEMPT_COLUMNS, "", "SSH attempts, including retained capacity after completion"),
     "queue_bumps": (QUEUE_BUMP_COLUMNS, "", "one row per user or session move to the head of the memory queue"),
@@ -588,7 +587,7 @@ FROM gate_modules AS m
 WHERE m.reuse_evidence = 'clean'
 AND NOT EXISTS (
     SELECT 1 FROM module_pass_invalidations AS bad
-    WHERE bad.suite = m.suite AND bad.module = m.module AND bad.input_key = m.input_key)
+    WHERE bad.suite = m.suite AND bad.module = m.module)
 AND NOT EXISTS (
     SELECT 1 FROM gate_modules AS bad
     WHERE bad.suite = m.suite AND bad.module = m.module AND bad.reuse_evidence = 'unstable')
@@ -1156,12 +1155,10 @@ def nextest_gpu_class(connection: sqlite3.Connection, step_id: str,
 
 
 def add_module_pass_invalidation(connection: sqlite3.Connection, record: dict[str, object], src: str) -> None:
-    from scripts.test_times.gate_record import valid_module_key
-
     for module in entries(record, "modules"):
-        suite, name, key = (module.get(field) for field in ("suite", "module", "input_key"))
-        if isinstance(suite, str) and suite and isinstance(name, str) and name and valid_module_key(key):
-            insert(connection, "module_pass_invalidations", {"suite": suite, "module": name, "input_key": key, "src": src})
+        suite, name = module.get("suite"), module.get("module")
+        if isinstance(suite, str) and suite and isinstance(name, str) and name:
+            insert(connection, "module_pass_invalidations", {"suite": suite, "module": name, "src": src})
 
 
 def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src: str, host_folder: Path,

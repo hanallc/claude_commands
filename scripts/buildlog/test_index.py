@@ -15,7 +15,6 @@ import time
 import unittest
 from collections.abc import Generator
 from contextlib import closing, contextmanager
-from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast, override
@@ -594,27 +593,23 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(self.rows("SELECT run_id FROM gate_clean_passes"), [])
         self.assertEqual(self.rows("SELECT reuse_evidence FROM gate_modules"), [("unstable",)])
 
-    def test_a_named_red_invalidates_only_the_matching_key_without_gate_history(self) -> None:
+    def test_a_named_red_invalidates_every_key_for_that_module(self) -> None:
         first, second = ("5:" + char * 64 for char in "ab")
         clean: Record = {**gate_run()["modules"][0], "status": 0, "restart": "", "failures": 0, "tests": [],
                          "config_reads": [], "used_reads": [], "reuse_evidence": "clean"}
         run: Record = {**gate_run(), "kind": "gate_run", "v": 1, "id": "first",
                        "modules": [{**clean, "input_key": first}]}
-        self.write(self.host_file, run, {**run, "id": "second", "modules": [{**clean, "input_key": second}]})
+        other = {**clean, "module": "test_other.py", "input_key": first}
+        self.write(self.host_file, run, {**run, "id": "second", "modules": [{**clean, "input_key": second}, other]})
         self.assertEqual(index.update(), 2)
-        times: gate_record.ModuleTimes = {
-            "wall_s": 1, "cpu_s": 1, "tests_s": 0, "tests_run": 0, "failures": 1, "errors": 0, "skipped": 0,
-            "tests": [], "input_key": first,
-        }
-        red = gate_record.Execution(str(clean["suite"]), str(clean["module"]), 1, 1, 0, 1, "", times, "")
-        passed = replace(red, status=0, times={**times, "input_key": second})
+        self.assertEqual(self.rows("SELECT count(*) FROM gate_clean_passes"), [(3,)])
         with mock.patch.object(store, "host_file", return_value=self.host_file):
-            gate_record.write_pass_invalidations([red, passed])
+            gate_record.write_pass_invalidations([(str(clean["suite"]), str(clean["module"]))])
 
         self.assertEqual(index.update(), 1)
-        self.assertEqual(self.rows("SELECT run_id, input_key FROM gate_clean_passes"), [("second", second)])
+        self.assertEqual(self.rows("SELECT module, input_key FROM gate_clean_passes"), [("test_other.py", first)])
         self.assertEqual(self.rows("SELECT count(*) FROM gate_runs"), [(2,)])
-        self.assertEqual(self.rows("SELECT count(*) FROM gate_modules"), [(2,)])
+        self.assertEqual(self.rows("SELECT count(*) FROM gate_modules"), [(3,)])
 
     def test_update_enables_the_configured_spill_threshold(self) -> None:
         spill_pages = conf.read("buildlog").whole("index_spill_pages")

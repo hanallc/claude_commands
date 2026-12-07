@@ -224,19 +224,36 @@ module_run.add_used_reads(times, reads, watch, repo, log)
         self.commit()
         direct = self.key(["data/listed/"])
         recursive = self.key(["data/listed/**"])
-        root = self.key(["/"])
-        root_recursive = self.key(["/**"])
-        for key in (direct, recursive, root, root_recursive):
+        for key in (direct, recursive):
             self.assertIsInstance(key, affected.ModuleInputKey)
+        for listing in ("/", "/**"):
+            self.assertIs(self.key([listing]), module_run.UnknownModuleInput.UNKNOWN)
         self.write("data/listed/nested/another.txt", "added\n")
         self.commit()
         self.assertEqual(self.key(["data/listed/"]), direct)
         self.assertNotEqual(self.key(["data/listed/**"]), recursive)
-        self.assertEqual(self.key(["/"]), root)
-        self.assertNotEqual(self.key(["/**"]), root_recursive)
         self.write("data/listed/another.txt", "added\n")
         self.commit()
         self.assertNotEqual(self.key(["data/listed/"]), direct)
+
+    def test_ignored_entries_refuse_the_key_for_the_listed_directory(self) -> None:
+        ignored = "data/listed/nested/ignored.txt"
+        self.write(".gitignore", f"/{ignored}\n")
+        self.commit()
+        direct = ["data/listed/nested/"]
+        recursive = ["data/listed/**"]
+        before = self.key(direct)
+        self.assertIsInstance(before, affected.ModuleInputKey)
+        self.assertIsInstance(self.key(recursive), affected.ModuleInputKey)
+
+        self.write(ignored, "visible in the listing\n")
+        self.assertFalse(affected.dirty_paths(self.repo))
+        for reads in (direct, recursive):
+            self.assertIs(self.key(reads), module_run.UnknownModuleInput.UNKNOWN)
+        self.assertIsInstance(self.key(["data/listed/"]), affected.ModuleInputKey)
+
+        (self.repo / ignored).unlink()
+        self.assertEqual(self.key(direct), before)
 
     def test_git_listing_keeps_carriage_returns_and_non_utf8_bytes(self) -> None:
         path = os.fsdecode(b"data/listed/a\rb\xff")
@@ -246,6 +263,7 @@ module_run.add_used_reads(times, reads, watch, repo, log)
         before = self.key(reads)
         self.assertIsInstance(before, affected.ModuleInputKey)
         _ = (self.repo / path).rename(self.repo / path.replace("\r", "\n"))
+        self.assertIs(self.key(reads), module_run.UnknownModuleInput.UNKNOWN)
         self.commit()
         after = self.key(reads)
         self.assertIsInstance(after, affected.ModuleInputKey)
