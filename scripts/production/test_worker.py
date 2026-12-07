@@ -7567,13 +7567,11 @@ class WorkerCommandTests(unittest.TestCase):
                 self.assertEqual(arguments[arguments.index("--model") + 1], "claude-sonnet-role-fixture")
                 self.assertEqual(self.finish(name), turn_end.TurnOutcome.DONE)
 
-    def test_enrolled_showrunner_receives_both_design_verdicts(self) -> None:
+    def enrolled_showrunner(self) -> tuple[staff.StaffRow, EnrolledPaths]:
         main = self.fixture.root / "main"
         integration = self.fixture.root / "integration"
         main.mkdir()
         integration.mkdir()
-        source = main / "design.txt"
-        _ = source.write_text("Confirm the selected panel.")
         paths = EnrolledPaths(main, main / "production-live.md", main / "LOG.md", main / "notes", integration)
         owner = fixture_member("showrunner", name="design-showrunner",
                                doc=staff.LiveDoc("natedev", paths.live_doc))
@@ -7585,6 +7583,65 @@ class WorkerCommandTests(unittest.TestCase):
         state = cast(dict[str, object], json.loads(state_path.read_text()))
         state["owner_staff_id"] = owner.id
         atomic_file.write_text_atomic(state_path, json.dumps(state))
+        return owner, paths
+
+    def test_restart_restores_an_active_astra_review_and_keeps_the_closed_legacy_worker(self) -> None:
+        from scripts.agents import restart, shutdown_record
+
+        owner, paths = self.enrolled_showrunner()
+        world = self.fixture.world
+        legacy = self.fixture.worker(f"{owner.name}-astra-reviewer", family="codex")
+        self.assertIsInstance(legacy.role, staff.WorkerRoleUnknown)
+        settings = models_registry.LaunchSettings("codex", "gpt-test", "high", "")
+        policy = worker_panes.LaunchPolicy(settings, "read-only", "plan")
+        with (patch.dict(os.environ, {"CODEX_THREAD_ID": owner.current_session}),
+              patch.object(worker_panes, "resolve_production_paths", return_value=paths),
+              patch.object(worker_panes, "launch_policy", return_value=policy)):
+            self.agent.without_done = True
+            code, output, errors = self.command("assign", "astra-reviewer", str(self.prompt), "--to", "active-review",
+                "--session-dir", str(self.run_dir), "--slot", "review", "--phase", "8", "--kind", "review",
+                "--reply", str(self.reply), "--launcher-command", json.dumps(["assign.sh", "--role", "review"]))
+            self.assertEqual((code, output), (0, "submitted\n"), errors)
+            pane, _ = self.agent.submitted[-1]
+            active = self.agent.row(pane)
+            dispatch = progress_history.active_dispatch(active.id, self.run_dir)
+            assert isinstance(dispatch, progress_history.ActiveDispatch)
+            _ = world.stop(active, world)
+            _ = world.stop(owner, world)
+
+            def launch(name: str, destination: herdr.NewTab | herdr.SplitPane | herdr.ExistingPane,
+                       prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
+                       opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout: int, *, agent: str,
+                       **_options: object) -> herdr.AgentLaunched:
+                if agent == owner.name:
+                    self.assertEqual(arguments[:2], ["--resume", owner.current_session])
+                    world.activate(owner.current_session, "w2:p0", "claude")
+                    return herdr.AgentLaunched("w2:p0", herdr.PromptSubmissionNotRequired())
+                return world.launch(name, destination, prepared, kind, arguments, opening, timeout, agent=agent)
+
+            with (patch.object(shutdown_record, "launch_folder", return_value=("natedev", paths.main)),
+                  patch.object(restart, "session_launch", return_value=("claude", {}, ["--resume", owner.current_session])),
+                  patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+                  patch.object(herdr, "launch_prepared_agent", side_effect=launch),
+                  patch.object(world, "remember_row_tab"),
+                  patch.object(accounts, "check_claude_launch_credit"),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(restart.start_row(owner, staff.snapshot(), world), "w2:p0")
+            self.assertEqual(errors.getvalue(), "")
+            self.assertIn(f"{owner.name}: 1 worker restored", output.getvalue().splitlines())
+            states = {state.row.id: state for state in worker_panes.observe(owner.id, staff.snapshot())}
+            self.assertIsInstance(states[legacy.id], worker_panes.ClosedWorker)
+            restored = states[active.id]
+            assert isinstance(restored, worker_panes.OpenWorker)
+            self.assertEqual(restored.row.current_session, active.current_session)
+            self.assertIn(f"Continue pass {dispatch.instance_id} in this conversation.", self.fixture.prompts()[-1][3])
+
+    def test_enrolled_showrunner_receives_both_design_verdicts(self) -> None:
+        owner, paths = self.enrolled_showrunner()
+        main, integration = paths.main, paths.integration
+        state_path = self.run_dir / unit_runs.STATE_FILE
+        source = main / "design.txt"
+        _ = source.write_text("Confirm the selected panel.")
         _ = self.prompt.write_text(f"Read {source.name} in main and return the design verdict.")
         self.agent.finish_after = 1
         families: dict[staff.WorkerRole, Literal["claude", "codex"]] = {"review": "claude", "astra-reviewer": "codex"}

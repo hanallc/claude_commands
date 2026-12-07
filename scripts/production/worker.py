@@ -3532,7 +3532,9 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         failed(state.row, state.reason)
                         continue
                     if isinstance(worker_panes.enrolled_worker_owner(current_holder), EnrolledPaths):
-                        _require_review_delivery(current_holder, current, run, passed)
+                        # A closed worker without a pass has no review delivery to validate.
+                        if passed or isinstance(state, worker_panes.OpenWorker):
+                            _require_review_delivery(current_holder, current, run, passed)
                         if isinstance(state, worker_panes.OpenWorker):
                             _require_running_review(current_holder, _client(), state)
                     evidence = detached_runs.restore_result_evidence(run, state, passed, current_record)
