@@ -22,7 +22,9 @@ from unittest.mock import patch
 
 
 from scripts.lib import conf
+from scripts.lib.in_process_test_support import call_main
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
+from scripts.production.cli_fixture import process_boundary, process_boundary_for_case
 from scripts.review_links import review_link, serve
 from scripts.review_links.server_test_support import started_review_server
 
@@ -157,10 +159,12 @@ class ReviewLinkTests(unittest.TestCase):
         return path
 
     def run_link(self, *arguments: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["/bin/bash", str(SCRIPT.parents[1] / "lib/py"), str(SCRIPT), *arguments], env=self.env,
-            text=True, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS,
-        )
+        if process_boundary_for_case(self):
+            return subprocess.run(
+                ["/bin/bash", str(SCRIPT.parents[1] / "lib/py"), str(SCRIPT), *arguments], env=self.env,
+                text=True, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS,
+            )
+        return call_main(lambda: review_link.main(list(arguments)), [SCRIPT, *arguments], env=self.env)
 
     def test_standalone_help_runs_without_pythonpath_from_another_directory(self) -> None:
         environment = dict(self.env)
@@ -290,6 +294,7 @@ class ReviewLinkTests(unittest.TestCase):
                 self.assertTrue(result.stderr.strip())
                 self.assertFalse(self.snapshots.exists())
 
+    @process_boundary
     def test_a_second_call_keeps_the_url_and_serves_the_edited_content(self) -> None:
         source = self.source("draft.txt", "first version")
         first = self.run_link(str(source), "--name", "draft")
@@ -368,6 +373,7 @@ class ReviewLinkTests(unittest.TestCase):
         self.assertNotEqual(initial.stdout, repeated.stdout)
         self.assertEqual(self.linked_snapshot(repeated.stdout.strip()).read_bytes(), expired_source.read_bytes())
 
+    @process_boundary
     def test_differently_named_source_alias_keeps_both_links_working(self) -> None:
         original = self.source("original.txt", "one source, two published names")
         alias = self.root / "alias.txt"
