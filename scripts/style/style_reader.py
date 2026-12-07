@@ -415,6 +415,20 @@ class ReaderClient:
         except (KeyError, ValueError) as error:
             raise ReaderError(f"the reader returned invalid blob facts: {error}") from error
 
+    def read_code_identity(self, repository: Path, blob: str) -> CodeIdentity | UnreadableFact:
+        """Request only the code identity of one blob."""
+        try:
+            with self._request(repository, blobs=[blob], facts=["rust_code"]) as reply:
+                rows = tuple(reply)
+            if len(rows) != 1 or rows[0].get("blob") != blob or rows[0].get("fact") != "rust_code":
+                raise ReaderError(f"the reader did not return the code identity for {blob}")
+            row = rows[0]
+            if "unreadable" in row:
+                return UnreadableFact(UnreadableReason(json_text(row["unreadable"])))
+            return CodeIdentity(bytes.fromhex(json_text(row["value"])))
+        except (KeyError, ValueError) as error:
+            raise ReaderError(f"the reader returned an invalid code identity for {blob}: {error}") from error
+
     def read_module_sites(self, repository: Path, queries: Sequence[ModuleQuery]
                           ) -> dict[tuple[str, str], tuple[bool | ModuleSiteRefusal, ...] | UnreadableFact]:
         """Read every module query through one process."""
@@ -604,6 +618,13 @@ def read_blob_facts(repository: Path, blobs: Sequence[str], *,
     selected = _client.get()
     client = selected if isinstance(selected, ReaderClient) else ReaderClient(reader_binary())
     return client.read_blob_facts(repository, blobs, commits=commits)
+
+
+def read_code_identity(repository: Path, blob: str) -> CodeIdentity | UnreadableFact:
+    """Read only the code identity of one blob with the selected client."""
+    selected = _client.get()
+    client = selected if isinstance(selected, ReaderClient) else ReaderClient(reader_binary())
+    return client.read_code_identity(repository, blob)
 
 
 def read_module_sites(repository: Path, queries: Sequence[ModuleQuery]

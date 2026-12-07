@@ -98,7 +98,7 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 .regions ~ section[id], .regions ~ section [id] { scroll-margin-top: var(--region-filter-height, 0px); }
 .regions, #prices-quotas { margin-inline: min(0px, calc((1124px - 100cqw) / 2)); }
 .regions-label { color: var(--ink-2); font-size: 0.86rem; font-weight: 600; }
-/* All, the 11 regions and None fit one row at a 1920 px window. */
+/* The Regions row fits All, the 11 regions and None at a 1920 px window. */
 .chips { display: flex; flex-wrap: wrap; gap: 4px; }
 .chips button { font: inherit; font-size: 0.84rem; color: var(--ink-2); background: var(--card); border: 1px solid var(--line);
   border-radius: 999px; padding: 3px 5px; cursor: pointer; }
@@ -646,9 +646,12 @@ function editAmounts() {
 }
 
 async function saveAmounts() {
-  const group = {};
+  const group = {...data.quota_amounts?.[types]};
   for (const [region, text] of amountDrafts) {
-    if (!text) continue;
+    if (!text) {
+      delete group[region];
+      continue;
+    }
     const vcpus = Number(text);
     if (!Number.isInteger(vcpus) || vcpus < 1) {
       showAmountStatus(`Use a whole number of 1 or more for ${region}.`);
@@ -817,7 +820,7 @@ function drawPrices() {
   if (!rows.length) {
     const labels = [];
     if (shown.size !== data.regions.length) {
-      const geography = [...document.querySelectorAll("#geographies button:not(.all)[aria-pressed='true']")]
+      const geography = [...document.querySelectorAll("#geographies button[aria-pressed='true']")]
         .map(chip => chip.textContent);
       const regions = data.regions.filter(region => shown.has(region) && !geography.includes(geographyOf(region)));
       if (geography.length) labels.push("Geography: " + geography.join(", "));
@@ -838,7 +841,7 @@ function drawPrices() {
         scope = null;
         showRegions(new Set(data.regions));
         keepInUrl();
-        document.querySelector("#geographies button").focus({preventScroll: true});
+        document.querySelector("#geographies button")?.focus({preventScroll: true});
       },
     });
     if (!filtered) content = element("p", shown.size ? NOTHING_SHOWN : NO_REGION, "note");
@@ -998,18 +1001,13 @@ for (const group of scopeFilters) {
 // The region filter: all regions by default, any combination. "none" clears every region, so one click then shows only that one.
 // The geography row above it groups the regions by the first word of their names, in the order of the region list.
 function chipRow(id, labels) {
-  const row = document.getElementById(id);
-  row.replaceChildren();
-  const chip = (label, className) => {
-    const button = element("button", label, className);
+  const chips = labels.map(label => {
+    const button = element("button", label);
     button.type = "button";
-    row.appendChild(button);
     return button;
-  };
-  const all = chip("all", "all");
-  const each = labels.map(label => chip(label));
-  const none = chip("none", "all");
-  return {all, each, none};
+  });
+  document.getElementById(id).replaceChildren(...chips);
+  return chips;
 }
 const geographyOf = region => region.split("-", 1)[0];
 // A geography is pressed when all its regions are chosen, and mixed when some are.
@@ -1029,20 +1027,21 @@ function showRegions(next) {
 }
 function configureRegionFilter() {
   const geographies = [...new Set(data.regions.map(geographyOf))];
-  const geographyRow = chipRow("geographies", geographies);
-  const regionRow = chipRow("regions", data.regions);
-  for (const row of [geographyRow, regionRow]) {
-    row.all.addEventListener("click", () => showRegions(new Set(data.regions)));
-    row.none.addEventListener("click", () => showRegions(new Set()));
-  }
-  geographyRow.each.forEach((chip, index) => chip.addEventListener("click", () => {
+  const geographyChips = chipRow("geographies", geographies);
+  const [all, ...regionChips] = chipRow("regions", ["all", ...data.regions, "none"]);
+  const none = regionChips.pop();
+  all.classList.add("all");
+  none.classList.add("all");
+  all.addEventListener("click", () => showRegions(new Set(data.regions)));
+  none.addEventListener("click", () => showRegions(new Set()));
+  geographyChips.forEach((chip, index) => chip.addEventListener("click", () => {
     const geography = geographies[index];
     const next = new Set(shown);
     const choose = geographyState(geography) !== "true";
     for (const region of data.regions) if (geographyOf(region) === geography) { if (choose) next.add(region); else next.delete(region); }
     showRegions(next);
   }));
-  regionRow.each.forEach((chip, index) => {
+  regionChips.forEach((chip, index) => {
     const region = data.regions[index];
     chip.dataset.region = region;
     chip.addEventListener("click", () => {
@@ -1052,12 +1051,10 @@ function configureRegionFilter() {
     });
   });
   return () => {
-    for (const row of [geographyRow, regionRow]) {
-      row.all.setAttribute("aria-pressed", String(shown.size === data.regions.length));
-      row.none.setAttribute("aria-pressed", String(shown.size === 0));
-    }
-    geographyRow.each.forEach((chip, index) => chip.setAttribute("aria-pressed", geographyState(geographies[index])));
-    for (const chip of regionRow.each) chip.setAttribute("aria-pressed", String(shown.has(chip.dataset.region)));
+    all.setAttribute("aria-pressed", String(shown.size === data.regions.length));
+    none.setAttribute("aria-pressed", String(shown.size === 0));
+    geographyChips.forEach((chip, index) => chip.setAttribute("aria-pressed", geographyState(geographies[index])));
+    for (const chip of regionChips) chip.setAttribute("aria-pressed", String(shown.has(chip.dataset.region)));
   };
 }
 
@@ -1076,6 +1073,12 @@ async function loadAws(supersede = false, current = () => true) {
   const regionsChanged = next.regions.join() !== data.regions.join();
   data = next;
   if (regionsChanged) {
+    for (const region of amountDrafts?.keys() ?? []) {
+      if (!data.regions.includes(region)) {
+        amountDrafts.delete(region);
+        showAmountStatus("");
+      }
+    }
     shown = new Set(allShown ? data.regions : data.regions.filter(region => shown.has(region)));
     markRegions = configureRegionFilter();
     markRegions();

@@ -83,7 +83,8 @@ class HanaGpuSnapshotTests(CostFixture):
         self.assertEqual(reads.count('g4dn.2xlarge'), 1)
         prices = ledger.read_spot_prices(self.state)
         self.assertEqual({price.usd_per_hour for price in prices if price.instance_type == 'g4dn.2xlarge'}, {Decimal('.52')})
-        _, gpu = spot_table.spot_tables(self.state, now, settings_path=self.settings).prices
+        _, gpu = spot_table.spot_tables(self.state, now, conf.read_or_repository('cloud_gate'),
+            settings_path=self.settings).prices
         self.assertEqual(gpu.rows[0][gpu.headers.index('g4dn.2xlarge')], '0.5200')
 
 

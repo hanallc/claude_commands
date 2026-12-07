@@ -1047,6 +1047,62 @@ test_inherited_editor_writes_without_catalog_sync
 test_spaced_keys_and_shell_quoting
 test_editor_uses_matching_text_and_values_after_a_concurrent_edit
 
+test_canonical_profiles() (
+    CONF_DIR="$TEST_DIR/canonical"
+    mkdir -p "$CONF_DIR"
+    write_test_registry "$CONF_DIR/models.conf" --replace-section assignments
+    cat >> "$CONF_DIR/models.conf" <<'EOF'
+
+[roles]
+unit=claude:opus:high
+unit.ops%231/na%2Eme%20%3D%20caf%C3%A9%25=codex:gpt-test:medium
+unit.na%2Eme%20%3D%20caf%C3%A9%25=claude:sonnet:max
+unit.single=claude:sonnet:high
+showrunner.ops%231=claude:opus:high
+showrunner.ops%25231=claude:sonnet:max
+worker.implement=codex:gpt-test:
+worker.test=codex:gpt-test:high
+
+[role_service_tiers]
+worker=flex
+worker.implement=fast
+EOF
+    cat > "$CONF_DIR/cli.conf" <<'EOF'
+family=claude
+interactive.claude.model=sonnet:high
+merge_branch.family=codex
+merge_branch.codex.model=gpt-test:medium
+merge_branch.codex.service_tier=default
+EOF
+    agents_resolve_profile 'unit.ops%231/na%2Eme%20%3D%20caf%C3%A9%25' unit 1
+    [[ "$AGENT_FAMILY:$AGENT_MODEL:$AGENT_EFFORT" == codex:gpt-test:medium ]] \
+        || fail "encoded unit profile did not resolve"
+    while read -r unique_name expected; do
+        agents_resolve_profile unit.east/single unit "$unique_name"
+        [[ "$AGENT_FAMILY:$AGENT_MODEL:$AGENT_EFFORT" == "$expected" ]] \
+            || fail "bare unit fallback did not match verified uniqueness"
+    done <<'EOF'
+1 claude:sonnet:high
+0 claude:opus:high
+EOF
+    agents_resolve_profile showrunner.ops%231
+    [[ "$AGENT_MODEL:$AGENT_EFFORT" == opus:high ]] || fail "literal hash profile did not resolve"
+    agents_resolve_profile showrunner.ops%25231
+    [[ "$AGENT_MODEL:$AGENT_EFFORT" == sonnet:max ]] || fail "literal percent profile collided with the hash profile"
+    agents_resolve direct.impl
+    [[ "$(agents_codex_args)" == '-m gpt-test -c service_tier="fast"' ]] \
+        || fail "implement did not preserve native effort or its pass tier"
+    agents_resolve direct.test
+    [[ "$AGENT_SERVICE_TIER" == flex ]] || fail "test did not inherit the worker tier"
+    output="$(agents_list_assignments)"
+    [[ "$output" == *'task=cli.merge_branch family=codex agent=gpt-test effort=medium tier=default'* ]] \
+        || fail "canonical CLI selection did not appear in assignment status"
+    output="$(agents_list_function production)"
+    [[ "$output" == *'task=production.director family=claude agent=opus effort=high'* ]] \
+        || fail "canonical unit default did not appear in function status"
+)
+test_canonical_profiles
+
 write_test_registry "$CONF_DIR/models.conf" --update assignments/cli=codex
 cat > "$CONF_DIR/cli.conf" <<'EOF'
 # agent: codex

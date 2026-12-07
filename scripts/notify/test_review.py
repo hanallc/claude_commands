@@ -1432,9 +1432,10 @@ class LocalReviewTests(unittest.TestCase):
         since = datetime.fromisoformat("2026-10-12T00:00:00+00:00")
         expected = review.transcript_replies(path, since)
 
-        def codec(command: list[str], *, stdout: BinaryIO, stderr: int, check: bool) -> subprocess.CompletedProcess[bytes]:
+        def codec(command: list[str], *, stdout: BinaryIO, stderr: int, check: bool,
+                  stdin: BinaryIO | None = None, timeout: float | None = None) -> subprocess.CompletedProcess[bytes]:
             self.assertEqual(command[0], "zstd")
-            return run_fixture_zstd(command, stdout=stdout, stderr=stderr, check=check)
+            return run_fixture_zstd(command, stdin=stdin, stdout=stdout, stderr=stderr, check=check, timeout=timeout)
 
         with mock.patch.object(subprocess, "run", side_effect=codec):
             self.assertEqual(review.transcript_replies(compressed_copy(path), since), expected)

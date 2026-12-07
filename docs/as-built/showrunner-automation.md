@@ -1,7 +1,6 @@
 # Showrunner automation: unit start, checkpoint merge, lifecycle, questions and waits
 
 Codex code reviews use the unit's persistent `review` and `review2` workers through `assign.sh --role review`.
-The [daily simplify run](simplify-lens.md) uses a fresh Claude review.
 Pool maintenance paths do not dispatch new reviews.
 
 ## What it is
@@ -63,11 +62,6 @@ The command keeps Git refs and folders.
   It copies missing state from `/tmp/claude-*/*/<session id>/scratchpad` and writes no prompt file.
   Registration and the log and question commands call it before their work.
   Scheduled prompt delivery reads the current owner and document schedule without adopting state.
-
-### Showrunner write guard
-
-`max_shell_target_scopes` in `config/showrunner_write_guard.conf` defaults to 32.
-The guard merges alternative shell states when their count exceeds this limit.
 
 ### Unit start: `add_unit.py` and `/showrunner:add_unit`
 
@@ -334,8 +328,6 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
 - **Review numbers.** The unit obtains `--review-trial` from `progress_history.py review-trial`.
   The checkpoint command passes `--phase-id <phase id>` for the phase it checkpoints.
   [Review regime records](review-regime-trial.md) define the counts, times, types, and checkpoint parser.
-- **Held simplify items.** The checkpoint notice carries each held item and its ledger reference.
-  The [simplify lens](simplify-lens.md#findings-and-decisions) defines which items require user questions and which items the director settles.
 - **Merge tests** are the backticked spans before the first unquoted `(`. A missing field is refused. An empty field means no commands. The nightly run checks types.
 - **Steps:**
   1. *ancestry*: the checkpoint exists on an origin branch. Git ancestry identifies a checkpoint that already reached the merge branch. An already merged hash skips steps 2–7.
@@ -389,7 +381,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      If every nextest `FAIL` row names a Known flaky test, run only those tests again.
      Use `verify.sh test [<package>] --filter <name>` per test, or `-E test(=<name>)` for other nextest commands.
      A pass alone continues with a LOG note in this case, or when Known flakes lists the package.
-     Otherwise, stop publication. Restore the private gate to the tip before the checkpoint merge for the base check.
+     For a remaining red, restore the private gate to the tip before the checkpoint merge for the base check.
      A failure names the failed nextest tests or the failed gate modules (`--- <suite>/<module> exit=<rc> ---`).
      A module green on its rerun alone is not a red name. The rerun's names replace the first run's names when it names any.
   8. *base check*: merge the same `origin/main` into the restored tip, and run each red command there once.
@@ -400,7 +392,12 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
       A green checkpoint runs no base check.
      A name red on the base too goes to the merge director. The run prints `merge director: <commands and names> red on base <commit> without the checkpoint; repair the base, then run the checkpoint again; test log: <log>`.
      The unit gets a repair line only for its own red names.
-     When every red name is also red on the base, the stop is `red: held`, and the unit's line tells it to send nothing.
+     If every red also occurs on the base and all red runs use the Mac Linux guest, restore the tested merge commit.
+     The check reads `Mac Linux guest gate failed` and named test failures from the checkpoint runs and the base run.
+     File one Bug per failed module for the production's showrunner. Print the Bug and module.
+     If the filing fails, print the error. Continue to push and promote the tested merge commit.
+     For other base-only reds, the stop is `red: held`. The unit's line tells it to send nothing.
+     A gate that could not start holds publication.
      A command with no red names is the base's red only when the whole command is red on the base.
      A command that the base does not select, such as a package the checkpoint adds or renames, stays the unit's red without a run.
      A command that cannot start on the base, and a main conflict, also leave the red with the unit.
@@ -866,7 +863,7 @@ Other producers can list only their own items, including with `--all`.
 If the directory or a record is unreadable, the producer's list reports an incomplete result and exits nonzero.
 The command shows any readable items in scope and omits details of the read error.
 Producers can use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, and `--next-check` on their own items.
-They can also use `--owner`, `--related-to`, `--blocked-by`, `--evidence`, `--add-evidence`, and `--description`.
+They can also use `--owner`, `--producer`, `--related-to`, `--blocked-by`, `--evidence`, `--add-evidence`, and `--description`.
 Their updates use the caller's staff name as the log source.
 Their `add` can set `--producer` to their own name or staff ID. The item goes to the caller by default.
 The CLI refuses another producer and `--number` on their `add`.
@@ -1564,7 +1561,8 @@ Copied pane marks do not select rows.
 
 - Every refusal comes before any write: `add_unit.py` refuses in `launch_request`, the shutdown-state check (before `preflight`), `preflight` or the live herdr session name check before the stub, row or commit, and a shutdown refusal ends no session. The director resolves in `preflight`, so promotion never stops a session it cannot relaunch.
 
-- `merge_checkpoint.py` restores the tip before the checkpoint merge on red when origin still has its old tip.
+- On red, `merge_checkpoint.py` restores the tip before the checkpoint merge when origin still has its old tip.
+  After the Mac-only base check accepts the red, the merge uses the original tested tip.
   Rollback includes main merges from this run and preserves earlier unpublished work.
   Promotion targets the pushed merge-branch tip.
   Main is pushed only when it holds no commits outside `origin/main` and `origin/<merge branch>`.
