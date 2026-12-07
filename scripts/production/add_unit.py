@@ -26,7 +26,7 @@ from scripts.production import production_log, staff, unit_lookup, staff_sources
 from scripts.herdr import herdr_types
 from scripts.herdr import pane_launch
 from scripts.herdr import herdr
-from scripts.agents import pane_record, remote
+from scripts.agents import code_mode, pane_record, remote
 from scripts.lib import autocompact, build_folders, git_exclude, git_files, models_registry
 from scripts.worktree import worktree_records, worktrees
 
@@ -877,9 +877,11 @@ def launch_session(
     environment = configuration.environment(environment)
     saved_name = request.identity.session
     session_name = LaunchNames.read().name(session_id, saved_name)
-    if isinstance(request.code_mode, staff.CodeMode):
-        # Code Mode has no remote control, so the session keeps only its name.
-        environment["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] = "1"
+    mode = (code_mode.role_mode("unit", configuration, legacy=request.code_mode)
+            if isinstance(request.session, NewSession) else request.code_mode)
+    if isinstance(mode, staff.CodeMode):
+        environment = code_mode.launch_environment(mode, environment)
+        code_mode.ensure_launch(environment)
     else:
         arguments.extend(["--remote-control", session_name])
     arguments.extend(["-n", session_name, "--settings", '{"disableAgentView": true}'])
@@ -1525,7 +1527,12 @@ def _main(argv: list[str]) -> int:
                 record(request)
                 print(f"attached {handoff.session_id} as {request.identity.unit}: one process, pid {pid}")
                 return 0
-            if isinstance(request.code_mode, staff.NoCodeMode):
+            configuration = ready.director.configuration
+            if isinstance(configuration, models_registry.FreshLaunchConfiguration):
+                configuration = models_registry.optional_launch_snapshot()
+            mode = (code_mode.role_mode("unit", configuration, legacy=request.code_mode)
+                    if isinstance(request.session, NewSession) else request.code_mode)
+            if isinstance(mode, staff.NoCodeMode):
                 _ = wait_for_remote_control(request)
             record(request)
             print(f"{request.identity.unit} started: {attach_hint(request)}")

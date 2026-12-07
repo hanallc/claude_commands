@@ -6266,6 +6266,31 @@ class StopResumeTests(unittest.TestCase):
                          {**original, "codeModeCaveatsAcceptedV1": True,
                           "codeModeAutoModeCaveatAcceptedV1": True})
 
+    def test_resume_keeps_the_id_for_a_showrunner_already_in_code_mode(self) -> None:
+        identity = self.entry["session_id"]
+        account_home = self.root / ".claude3"
+        transcript = account_home / "projects" / "fixture" / f"{identity}.jsonl"
+        _ = transcript.write_text('{"type":"repl-mode","replMode":true}\n', encoding="utf-8")
+        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
+        document = self.root / "production.md"
+        _ = document.write_text("# Fixture production\n")
+        row = fixture_member("showrunner", name="alpha", runtime_id=identity,
+                             doc=staff.LiveDoc(remote.local_machine(), document))
+        _ = staff.set_home(row.id, staff.SessionHome(account_home))
+        registry = models_registry.registry_path()
+        with registry.open("a", encoding="utf-8") as config:
+            _ = config.write("\n[roles]\nshowrunner=claude:opus:high # code_mode=on\n")
+        self.entry["environment"][code_mode.CODE_MODE_ENV] = "0"
+        pane_record.write("agents", self.entry)
+        with patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""}):
+            result = stop_resume.resume("alpha", why="maintenance")
+        self.assertEqual(result, stop_resume.ClaudeUp(identity, "w1:p2", "claude3"), repr(result))
+        self.start.assert_called_once()
+        command = self._typed(cast(tuple[str, ...], self.start.call_args.args))
+        self.assertIn(f"{code_mode.CODE_MODE_ENV}=1", command)
+        self.assertEqual(command[command.index("--resume") + 1], identity)
+        self.assertNotIn("--remote-control", command)
+
     def test_resume_checks_the_new_session_after_a_code_mode_takeover(self) -> None:
         source = self.entry["session_id"]
         fresh = staff.native_id(fixture_runtime_id("resumed-code-mode-takeover"))

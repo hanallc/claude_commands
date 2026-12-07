@@ -125,7 +125,7 @@ def _director_opening_path(row: StaffRow) -> Path:
 
 
 def pending_director_opening(row: StaffRow) -> code_mode.PendingDirectorOpening | code_mode.DirectorOpeningDelivery:
-    if not isinstance(row.code_mode, staff.CodeMode):
+    if row.kind not in ("unit", "showrunner"):
         return code_mode.DirectorOpeningDelivery.COMPLETE
     path = _director_opening_path(row)
     try:
@@ -1674,7 +1674,8 @@ def resume_arguments(entry: pane_launch.NativePaneLaunch, *,
     return pane_record.resume_arguments(current, record=names.tab_record, configuration=configuration, mode=mode)
 
 
-def _pane_environment(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
+def _pane_environment(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, *,
+                      configuration: models_registry.LaunchModelConfiguration | None = None
                       ) -> tuple[list[str], dict[str, str], staff.CodeMode | staff.NoCodeMode]:
     """Read the pane environment and remove inherited launch proofs."""
     client = herdr.Herdr(herdr.shared_session())
@@ -1688,7 +1689,12 @@ def _pane_environment(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
     if pane_launch.saved_kind(entry) == "claude":
         names = _resume_names.get()
         record = (LaunchNames.read() if isinstance(names, LaunchNamesNotRead) else names).tab_record
-        mode = pane_record.claude_resume_mode(entry, record)
+        row = record.by_member_reference(pane_launch.reference_id(entry))
+        if (isinstance(_move_resume.get(), ResumeOutsideMove) and configuration is not None
+                and row is not None and row.kind in ("unit", "showrunner")):
+            mode = code_mode.role_mode(row.kind, configuration, legacy=row.code_mode)
+        if isinstance(mode, staff.NoCodeMode):
+            mode = pane_record.claude_resume_mode(entry, record)
         environment = code_mode.launch_environment(mode, environment)
         if isinstance(mode, staff.NoCodeMode):
             unset.append(code_mode.CODE_MODE_ENV)
@@ -1716,7 +1722,7 @@ def _launch_home(entry: pane_launch.NativePaneLaunch) -> staff.SessionHome:
 def _pane_command(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, account: str, *,
                   configuration: models_registry.LaunchModelConfiguration | None = None) -> list[str]:
     """Build the account command for a shell in another pane."""
-    unset, environment, mode = _pane_environment(tab, entry)
+    unset, environment, mode = _pane_environment(tab, entry, configuration=configuration)
     kind = pane_launch.saved_kind(entry)
     implicit = pane_launch.implicit_claude_home(entry)
     if kind == "claude":
@@ -1754,7 +1760,7 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
     """Replace the foreground command with the saved account launch."""
     kind = pane_launch.saved_kind(entry)
     environment = accounts.launch_shell_environment(Path(entry["cwd"]))
-    unset, pane_environment, mode = _pane_environment(tab, entry)
+    unset, pane_environment, mode = _pane_environment(tab, entry, configuration=configuration)
     environment.update(pane_environment)
     for key in unset:
         _ = environment.pop(key, None)
@@ -2335,9 +2341,10 @@ def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_la
     identity = row.current_session
     switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT
     if (isinstance(_move_resume.get(), ResumeOutsideMove) and kind == "claude"
-            and isinstance(row.code_mode, staff.CodeMode) and not pending):
+            and configuration is not None and row.kind in ("unit", "showrunner") and not pending):
         home = pane_launch.config_home(entry, record=record) if entry is not None else row.home
-        reading = code_mode.switch_for(row, home)
+        mode = code_mode.role_mode(row.kind, configuration, legacy=row.code_mode)
+        reading = code_mode.switch_for(row, home, mode)
         if isinstance(reading, code_mode.TranscriptUnavailable):
             return ResumeFailed(identity, " ".join(reading.reason.splitlines()))
         switch = reading
@@ -2545,6 +2552,9 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             kind = pane_launch.saved_kind(entry)
         else:
             kind = pane_launch.current_kind(row) if row is not None else "claude"
+        if (isinstance(move, ResumeOutsideMove) and kind == "claude"
+                and row is not None and row.kind in ("unit", "showrunner")):
+            configuration = models_registry.optional_launch_snapshot()
         codex_launch = _paused_codex_move_launch(row, kind, (to or "") if paused_move else "")
         if entry is None and row is not None and not pending and isinstance(codex_launch, member_launch.ConfiguredLaunch):
             from scripts.agents import restart

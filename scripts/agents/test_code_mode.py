@@ -12,6 +12,7 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.agents import code_mode
+from scripts.lib import models_registry
 from scripts.production import staff
 
 
@@ -31,6 +32,24 @@ class CodeModeTests(unittest.TestCase):
 
     def write_transcript(self, *entries: dict[str, object]) -> None:
         _ = self.transcript.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
+
+    def test_role_mode_reads_the_role_field_only_for_claude(self) -> None:
+        path = self.home / "models.conf"
+        _ = path.write_text(
+            "[roles]\nunit=claude:opus:high # code_mode=on\n"
+            + "showrunner=codex:sol:high # code_mode=on\nproducer=claude:fable:medium # code_mode=off\n",
+            encoding="utf-8",
+        )
+        environment = {"MODELS_CONFIG_FILE": str(path), "HOME": str(self.home)}
+        configuration = models_registry.launch_snapshot(environment)
+        self.assertEqual(code_mode.role_mode("unit", configuration), staff.CodeMode())
+        for role in ("showrunner", "producer", "reviewer"):
+            with self.subTest(role=role):
+                self.assertEqual(code_mode.role_mode(role, configuration, legacy=staff.CodeMode()), staff.NoCodeMode())
+        _ = path.write_text("[assignments]\nproduction=claude\n", encoding="utf-8")
+        configuration = models_registry.launch_snapshot(environment)
+        self.assertEqual(code_mode.role_mode("unit", configuration), staff.NoCodeMode())
+        self.assertEqual(code_mode.role_mode("unit", configuration, legacy=staff.CodeMode()), staff.CodeMode())
 
     def test_last_mode_entry_wins_over_the_last_tool(self) -> None:
         for enabled in (True, False):

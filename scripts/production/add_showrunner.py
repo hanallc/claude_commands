@@ -202,7 +202,7 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
            before_prompt: Callable[[herdr.SessionTranscript], object] | None = None,
            configuration: models_registry.LaunchModelConfiguration | None = None) -> herdr.PromptSubmitOutcome:
     """Start once and prove the opening prompt reached this showrunner's transcript."""
-    from scripts.agents import member_launch
+    from scripts.agents import code_mode, member_launch
     from scripts.message import sessions
     from scripts.whoami.account import named_account_environment
 
@@ -226,11 +226,17 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
 
     name = LaunchNames.read().name(session_id, child.name)
     configuration = models_registry.optional_launch_snapshot() if configuration is None else configuration
-    arguments.extend(["--remote-control", name, "-n", name,
+    mode = staff.NoCodeMode() if resuming else code_mode.role_mode("showrunner", configuration)
+    if isinstance(mode, staff.NoCodeMode):
+        arguments.extend(["--remote-control", name])
+    arguments.extend(["-n", name,
                       *models_registry.compact_window_arguments("showrunner", configuration=configuration),
                       "--settings", '{"disableAgentView": true}'])
     environment = {"ENABLE_TOOL_SEARCH": "true"}
     environment.update(named_account_environment(selected.dir))
+    if isinstance(mode, staff.CodeMode):
+        environment = code_mode.launch_environment(mode, environment)
+        code_mode.ensure_launch(environment)
     host = herdr.shared_session()
     _ = herdr.start_server(host, 90_000)
     launched = herdr.launch_agent(host, child.name, name, str(cwd),

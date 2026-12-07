@@ -9,14 +9,34 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from scripts.herdr.pane_launch import CODE_MODE_ENV as CODE_MODE_ENV
 from scripts.lib import atomic_file, file_lock
 from scripts.lib.transcripts import config_dirs, transcript_lines, transcript_paths
 from scripts.production import staff
 
+if TYPE_CHECKING:
+    from scripts.lib.models_registry import LaunchModelConfiguration
+
 START_SCREEN_KEYS = ("codeModeCaveatsAcceptedV1", "codeModeAutoModeCaveatAcceptedV1")
+DEFAULT_MODE = staff.NoCodeMode()
+
+
+def role_mode(role: str, configuration: LaunchModelConfiguration, *,
+              legacy: staff.CodeMode | staff.NoCodeMode = DEFAULT_MODE) -> staff.CodeMode | staff.NoCodeMode:
+    """Read the Code Mode field of a role from the launch snapshot."""
+    configured_roles = False
+    for row in reversed(configuration.rows):
+        if row.section != "roles":
+            continue
+        configured_roles = True
+        if row.key == role:
+            _, _, fields = row.line.partition("#")
+            if row.value.startswith("claude:") and fields.split(maxsplit=1)[:1] == ["code_mode=on"]:
+                return staff.CodeMode()
+            return staff.NoCodeMode()
+    return staff.NoCodeMode() if configured_roles else legacy
 
 
 @dataclass(frozen=True)
@@ -113,10 +133,11 @@ def _saved_transcript(session: str, homes: Sequence[Path]) -> Path | None:
     return None
 
 
-def switch_for(row: staff.StaffRow, home: staff.SessionHome | staff.HomeUnknown
+def switch_for(row: staff.StaffRow, home: staff.SessionHome | staff.HomeUnknown,
+               mode: staff.CodeMode | staff.NoCodeMode
                ) -> CodeModeSwitch | ResumeConversation | TranscriptUnavailable:
-    """Convert only a marked director with a proved ordinary transcript."""
-    if not isinstance(row.code_mode, staff.CodeMode) or row.kind not in ("unit", "showrunner"):
+    """Convert a director in Code Mode with a proved ordinary transcript."""
+    if not isinstance(mode, staff.CodeMode) or row.kind not in ("unit", "showrunner"):
         return ResumeConversation.CURRENT
     try:
         path = _saved_transcript(row.current_session, (home.path,) if isinstance(home, staff.SessionHome) else ())
@@ -124,10 +145,10 @@ def switch_for(row: staff.StaffRow, home: staff.SessionHome | staff.HomeUnknown
         return TranscriptUnavailable(str(error))
     if path is None:
         return TranscriptUnavailable(f"no transcript for {row.current_session}")
-    mode = transcript_mode(path)
-    if isinstance(mode, TranscriptUnavailable):
-        return TranscriptUnavailable(f"{path}: {mode.reason}")
-    return CodeModeSwitch(path) if isinstance(mode, staff.NoCodeMode) else ResumeConversation.CURRENT
+    saved = transcript_mode(path)
+    if isinstance(saved, TranscriptUnavailable):
+        return TranscriptUnavailable(f"{path}: {saved.reason}")
+    return CodeModeSwitch(path) if isinstance(saved, staff.NoCodeMode) else ResumeConversation.CURRENT
 
 
 def fresh_arguments(arguments: Sequence[str]) -> list[str]:
@@ -151,9 +172,13 @@ def fresh_arguments(arguments: Sequence[str]) -> list[str]:
 
 def resume_mode(row: staff.StaffRow | None, session: str, saved: Mapping[str, str], *homes: Path
                 ) -> staff.CodeMode | staff.NoCodeMode:
-    """Use the staff setting, the saved environment, or the transcript."""
+    """Use the legacy setting, saved environment, or transcript."""
     if row is not None and isinstance(row.code_mode, staff.CodeMode):
-        return row.code_mode
+        from scripts.lib import models_registry
+
+        selected = role_mode(row.kind, models_registry.optional_launch_snapshot(), legacy=row.code_mode)
+        if isinstance(selected, staff.CodeMode):
+            return selected
     if CODE_MODE_ENV in saved:
         return staff.CodeMode() if saved[CODE_MODE_ENV] == "1" else staff.NoCodeMode()
     staff_home = (row.home.path,) if row is not None and isinstance(row.home, staff.SessionHome) else ()

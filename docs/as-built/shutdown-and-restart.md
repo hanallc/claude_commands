@@ -1165,7 +1165,8 @@ The record holds only rows that a restart starts:
 - `stop --all` and scoped `held-sessions` save no worker that `worker.restore` would not start.
 - `worker.not_restored` names that worker: a Codex worker in no-worker mode, or a worker with no active dispatch and no detached run.
 - `restart` removes a saved id with no staff row or a saved worker that `worker.not_restored` names.
-- A director row marked `code_mode` converts on its first `agents restart` or `agents resume` if its saved conversation uses ordinary tools. The launcher binds a new Code Mode session to the same row. The opening prompt names the old session, its transcript, and the run folder. A conversation already in Code Mode resumes normally. An unavailable transcript prevents the takeover. The `accounts.py exec` command and terminal relaunch use plain resume.
+- The `code_mode` field on a `[roles]` row in `models.conf` selects Code Mode for new Claude units and showrunners. These starts omit Remote Control. The installed configuration uses the staff mark until it has a `[roles]` section.
+- Restart, resume, reboot, watchdog recovery and manual Herdr resume use the role setting. A Code Mode conversation keeps its session ID. An ordinary conversation starts a new Code Mode session and binds it to the same staff row. The opening prompt names the old session, its transcript, and the run folder. An unavailable transcript delays the takeover and the command reports the reason.
   The `set-code-mode` and `clear-code-mode` verbs of `staff.py` set and remove the mark.
 - The report names the removed entry and gives the reason.
 - `restart --dry-run` prints the same line with `would leave the restart record` and changes nothing.

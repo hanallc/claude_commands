@@ -24,7 +24,7 @@ from uuid import UUID
 
 
 from scripts.accounts import accounts
-from scripts.agents import worker_lifecycle
+from scripts.agents import code_mode, worker_lifecycle
 from scripts.production import add_showrunner
 from scripts.production.production_doc import ProductionDocument, read_new_production, read_production
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
@@ -36,7 +36,7 @@ from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.herdr.fake_herdr import CommandResponse
 
 from scripts.production.add_showrunner_test_support import AddShowrunnerFixture, SCRIPT
-from scripts.production.add_unit_test_support import LINUX_LAUNCHER_CLI, fixture_claude_pane_launch
+from scripts.production.add_unit_test_support import AddUnitTestCase, LINUX_LAUNCHER_CLI, fixture_claude_pane_launch
 
 
 from scripts.production import staff
@@ -48,7 +48,21 @@ from scripts.lib.test_models_registry import write_registry
 from scripts.message import sessions
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import write_config_fixture, write_main_checkout_fixture
+
+
+class RoleCodeModeUnitTests(AddUnitTestCase):
+    def test_a_new_unit_uses_its_role_setting_without_a_staff_mark(self) -> None:
+        write_main_checkout_fixture(Path(self.env["CONF_DIR"]), "origin", self.checkout)
+        with self.agent_config.open("a", encoding="utf-8") as registry:
+            _ = registry.write("\n[roles]\nunit=claude:opus:xhigh # code_mode=on\n")
+        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
+        self.assertNotIn("--remote-control", self.agent_arguments())
+        self.assertEqual(self.pane_environment()[code_mode.CODE_MODE_ENV], "1")
+        with patch.dict(os.environ, self.env):
+            row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
+        self.assertEqual(row.code_mode, staff.NoCodeMode())
+
 
 class NativeClaudeShowrunnerTests(StaffTestCase):
     def test_resume_uses_the_row_name_after_rename_and_conversation_change(self) -> None:
@@ -86,7 +100,11 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
         self.assertIsNone(staff.initial_snapshot().by_path("demo"))
         identity = fixture_runtime_id("fresh-Claude-showrunner")
         backend = ClaudeBackendFixture(identity, self.root / "claude-account")
+        backend.configuration.mkdir(exist_ok=True)
+        write_text_atomic(backend.configuration / ".claude.json", "{}\n")
         models = write_registry(self.root / "models.conf", {"compact_windows": {"showrunner": "250k"}})
+        with models.open("a", encoding="utf-8") as registry:
+            _ = registry.write("\n[roles]\nshowrunner=claude:opus:high # code_mode=on\n")
         with (patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", side_effect=backend.launch)):
             with patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models), "MODELS_LAUNCH_CONFIGURATION": ""}):
                 outcome = add_showrunner.launch(child, "fixture", "high", None, self.root,
@@ -98,6 +116,9 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
         self.assertEqual(row.showrunner_log, staff.ShowrunnerLog(Path("demo-log.md")))
         self.assertNotIn("--session-id", backend.arguments)
         self.assertNotIn("--resume", backend.arguments)
+        self.assertNotIn("--remote-control", backend.arguments)
+        self.assertEqual(backend.environment[code_mode.CODE_MODE_ENV], "1")
+        self.assertEqual(row.code_mode, staff.NoCodeMode())
         self.assertEqual(backend.arguments.count("--autocompact"), 1)
         self.assertEqual(backend.arguments[backend.arguments.index("--autocompact") + 1], "250k")
         self.assertNotIn("STAFF_ID", backend.environment)

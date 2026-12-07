@@ -1303,10 +1303,14 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         publication = pane_record.publication_for_session(str(row.current_session), record=record)
         original = publication.entry if publication is not None else None
         projected = names.resume(original) if original is not None else None
+        role_mode: staff.CodeMode | staff.NoCodeMode = staff.NoCodeMode()
+        if row.kind in ("unit", "showrunner") and (projected is None or pane_launch.saved_kind(projected) == "claude"):
+            configuration = models_registry.optional_launch_snapshot() if configuration is None else configuration
+            role_mode = code_mode.role_mode(row.kind, configuration, legacy=row.code_mode)
         switch = source_switch
         if isinstance(pending, code_mode.DirectorOpeningDelivery) and isinstance(switch, code_mode.ResumeConversation):
             home = pane_launch.config_home(projected, record=record) if projected is not None else row.home
-            reading = code_mode.switch_for(row, home)
+            reading = code_mode.switch_for(row, home, role_mode)
             if isinstance(reading, code_mode.TranscriptUnavailable):
                 raise OSError(" ".join(reading.reason.splitlines()))
             switch = reading
@@ -1315,22 +1319,28 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 if original is not None else producer_launch(row, configuration=configuration))
         elif isinstance(pending, code_mode.PendingDirectorOpening) and original is None:
             kind = "claude"
-            environment = code_mode.launch_environment(row.code_mode, {})
-            arguments = code_mode.launch_form(row.code_mode, row.name, remote_control=False)
+            environment = {}
+            arguments = []
         else:
             kind, environment, arguments = (_saved_launch(original, str(row.current_session), row.name, record=record,
                                                             configuration=configuration)
                 if original is not None else session_launch(str(row.current_session), row.name))
             if original is None and kind == "claude":
-                configuration = models_registry.optional_launch_snapshot()
+                configuration = models_registry.optional_launch_snapshot() if configuration is None else configuration
                 environment = configuration.environment(environment)
                 if row.kind != "session":
                     arguments = [*arguments, *models_registry.compact_window_arguments(
                         row.kind, session_id=row.current_session, configuration=configuration)]
         if kind == "claude" and isinstance(switch, code_mode.ResumeConversation) and isinstance(pending, code_mode.DirectorOpeningDelivery):
             _place_conversation(row, Path(folder))
-        mode = (row.code_mode if isinstance(switch, code_mode.CodeModeSwitch) or isinstance(pending, code_mode.PendingDirectorOpening)
-                else staff.CodeMode() if environment.get(code_mode.CODE_MODE_ENV) == "1" else staff.NoCodeMode())
+        mode = (staff.CodeMode() if isinstance(switch, code_mode.CodeModeSwitch)
+                or isinstance(pending, code_mode.PendingDirectorOpening)
+                or (kind == "claude" and isinstance(role_mode, staff.CodeMode))
+                or environment.get(code_mode.CODE_MODE_ENV) == "1" else staff.NoCodeMode())
+        if (kind == "claude" and isinstance(role_mode, staff.CodeMode) and isinstance(switch, code_mode.ResumeConversation)
+                and isinstance(pending, code_mode.DirectorOpeningDelivery)):
+            arguments = ["--resume", row.current_session, *code_mode.launch_form(mode, row.name, remote_control=False),
+                         *code_mode.fresh_arguments(arguments)]
         configured = (member_launch.LaunchWithoutStaff() if row.kind == "session"
                       else member_launch.configured_launch(row.id))
         if isinstance(configured, member_launch.ConfiguredLaunch):
@@ -1373,14 +1383,14 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         if isinstance(switch, code_mode.CodeModeSwitch):
             if kind != "claude":
                 raise ValueError(f"{row.name}: the Code Mode takeover requires Claude")
-            arguments = [*code_mode.fresh_arguments(arguments), *code_mode.launch_form(row.code_mode, row.name, remote_control=False)]
+            arguments = [*code_mode.fresh_arguments(arguments), *code_mode.launch_form(mode, row.name, remote_control=False)]
             source_pane_proof = stop_resume.takeover_source_pane(publication)
             opening = stop_resume.code_mode_opening(row, record, Path(folder), selected_home, switch, source_pane=source_pane_proof)
         elif isinstance(pending, code_mode.PendingDirectorOpening):
             saved_transcript = transcript_paths(pending.home / "projects", f"*/{pending.session}.jsonl")
             selector = "--resume" if saved_transcript else "--session-id"
             arguments = [selector, pending.session, *code_mode.fresh_arguments(arguments),
-                         *code_mode.launch_form(row.code_mode, row.name, remote_control=False)]
+                         *code_mode.launch_form(mode, row.name, remote_control=False)]
             opening = NO_RESTART_MESSAGE
         elif isinstance(opening, PausedRestartNotice):
             opening = opening.for_backend(kind)

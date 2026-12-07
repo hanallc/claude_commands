@@ -199,22 +199,28 @@ def _launch(verb: str, arguments: list[str]) -> int:
         if isinstance(prepared, herdr.nix_env.Refused):
             raise herdr_types.HerdrFailure(prepared.reason)
         member = owner if "--autocompact" not in values else None
-        if member is not None or values.keys() & pane_launch.MODEL_FLAGS:
+        is_director = owner is not None and owner.kind in ("unit", "showrunner")
+        mode: staff.CodeMode | staff.NoCodeMode = staff.NoCodeMode()
+        if is_director or member is not None or values.keys() & pane_launch.MODEL_FLAGS:
             configuration = models_registry.optional_launch_snapshot(prepared.env)
             prepared = replace(prepared, model_configuration=configuration)
+            if owner is not None and is_director:
+                mode = code_mode.role_mode(owner.kind, configuration, legacy=owner.code_mode)
             if member is not None and member.kind != "session":
                 claude_arguments.extend(models_registry.compact_window_arguments(
                     member.kind, session_id=options.session_id, configuration=configuration))
         with ExitStack() as locks:
             switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT
-            if owner is not None and isinstance(owner.code_mode, staff.CodeMode):
+            if owner is not None and is_director:
                 from scripts.agents import stop_resume
 
-                _ = locks.enter_context(herdr.reboot_lock())
-                _ = locks.enter_context(staff.row_operation(owner.id))
-                if staff.by_id(owner.id) != owner:
-                    raise ValueError(f"{owner.name}: the staff row changed before launch")
                 pending = stop_resume.pending_director_opening(owner)
+                if isinstance(mode, staff.CodeMode) or isinstance(pending, code_mode.PendingDirectorOpening):
+                    _ = locks.enter_context(herdr.reboot_lock())
+                    _ = locks.enter_context(staff.row_operation(owner.id))
+                    if staff.by_id(owner.id) != owner:
+                        raise ValueError(f"{owner.name}: the staff row changed before launch")
+                    pending = stop_resume.pending_director_opening(owner)
                 if isinstance(pending, code_mode.PendingDirectorOpening):
                     resumed = stop_resume.resume(owner.id, client=herdr.Herdr(shared))
                     if not isinstance(resumed, stop_resume.ClaudeUp):
@@ -222,16 +228,17 @@ def _launch(verb: str, arguments: list[str]) -> int:
                     if options.attach:
                         _attach(resumed.pane_id)
                     return 0
-                home = owner.home if isinstance(owner.home, staff.SessionHome) else staff.SessionHome(config_dir)
-                reading = code_mode.switch_for(owner, home)
-                if isinstance(reading, code_mode.TranscriptUnavailable):
-                    raise OSError(" ".join(reading.reason.splitlines()))
-                switch = reading
-                environment = code_mode.launch_environment(owner.code_mode, prepared.env)
-                prepared = replace(prepared, env=environment, unset_environment=prepared.unset_environment - {code_mode.CODE_MODE_ENV})
-                code_mode.ensure_launch(environment)
-                claude_arguments = code_mode.fresh_arguments(claude_arguments)
-                name = owner.name
+                if isinstance(mode, staff.CodeMode):
+                    home = owner.home if isinstance(owner.home, staff.SessionHome) else staff.SessionHome(config_dir)
+                    reading = code_mode.switch_for(owner, home, mode)
+                    if isinstance(reading, code_mode.TranscriptUnavailable):
+                        raise OSError(" ".join(reading.reason.splitlines()))
+                    switch = reading
+                    environment = code_mode.launch_environment(mode, prepared.env)
+                    prepared = replace(prepared, env=environment, unset_environment=prepared.unset_environment - {code_mode.CODE_MODE_ENV})
+                    code_mode.ensure_launch(environment)
+                    claude_arguments = code_mode.fresh_arguments(claude_arguments)
+                    name = owner.name
             if owner is not None and isinstance(switch, code_mode.CodeModeSwitch):
                 from scripts.agents import pane_record, stop_resume
 
@@ -242,7 +249,7 @@ def _launch(verb: str, arguments: list[str]) -> int:
                 publication = pane_record.publication_for_session(owner.current_session, record=record)
                 source = stop_resume.takeover_source_pane(publication)
                 opening = stop_resume.code_mode_opening(owner, record, folder, config_dir, switch, source_pane=source)
-                claude_arguments.extend(code_mode.launch_form(owner.code_mode, name, remote_control=False))
+                claude_arguments.extend(code_mode.launch_form(mode, name, remote_control=False))
                 destination = herdr.NewTab(herdr.row_workspace(owner, record, name), name)
                 launched = herdr.launch_prepared_agent(shared, destination, prepared, "claude", claude_arguments,
                     opening, 90_000, agent=owner.current_session, agent_name=name, configured=configured)
@@ -256,7 +263,7 @@ def _launch(verb: str, arguments: list[str]) -> int:
                     raise OSError(f"{owner.name}: the takeover session binding is unavailable")
                 pending.confirm()
             else:
-                identity = owner.current_session if owner is not None and isinstance(owner.code_mode, staff.CodeMode) else options.session_id
+                identity = owner.current_session if owner is not None and isinstance(mode, staff.CodeMode) else options.session_id
                 claude_arguments.extend(["--resume", identity, "-n", name])
                 launched = herdr.launch_prepared_agent(shared, herdr.NewTab(name, name), prepared,
                     kind="claude", agent=name, agent_arguments=claude_arguments, opening=opening, timeout_ms=90_000,
