@@ -1,6 +1,9 @@
 """Select the default build targets for an unassigned gate."""
 from dataclasses import dataclass
+from functools import cache
+from inspect import signature
 from pathlib import Path
+from typing import cast
 
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import execution_identity, placement
@@ -9,7 +12,7 @@ from scripts.build_targets import target_config
 from scripts.direct.step_selection import Pinned
 from scripts.lib import build_folders, conf
 from scripts.lib.build_steps import (
-    OtherCommand, StepJob, command_job, gate_natedev_only_flag, gate_target_kind, parse_command_program,
+    OtherCommand, StepJob, command_job, gate_local_only_flag, parse_command_program,
 )
 from scripts.mac_test.claim_state import WHOLE_MAC
 
@@ -35,10 +38,27 @@ def uses_parent_reservation(command: tuple[str, ...]) -> bool:
             and isinstance(outer_reservation(match_cpu_pool=True), OuterReservation))
 
 
+@cache
+def aws_gate_target_name() -> str:
+    """Read the target used by the AWS gate worker's launch switch."""
+    from scripts.aws_target.config import cloud_gate_launch_switch
+
+    name = cast(object, signature(cloud_gate_launch_switch).parameters["target"].default)
+    if not isinstance(name, str):
+        raise RuntimeError("The AWS gate launch switch has no default target")
+    return name
+
+
+def is_gate_scaler(target: target_config.RegisteredTarget) -> bool:
+    return isinstance(target, target_config.ScalerTarget) and target.name == aws_gate_target_name()
+
+
 def scaler_gate_exclusion(registry: conf.ConfigRead, target: target_config.ScalerTarget) -> str:
     """Read the reason when a scaler cannot start a gate."""
     from scripts.aws_target.config import AwsOn, cloud_gate_launch_switch, cloud_gate_off_reason
 
+    if not is_gate_scaler(target):
+        return f"The AWS gate provider does not own the {target.name} target"
     try:
         if not target_config.target_enabled(registry, target.name, missing=conf.UseConfiguredValue.CURRENT):
             return target_config.CLOUD_GATE_OFF_REASON
@@ -65,26 +85,52 @@ def configured_scaler_gate(registry: conf.ConfigRead, name: str) -> placement.Pl
     raise conf.Unusable(f"The scaler {name} is absent from the target registry")
 
 
-def natedev_only_flag(command: tuple[str, ...]) -> str | None:
+def local_only_flag(command: tuple[str, ...]) -> str | None:
     program = parse_command_program(command)
-    return None if isinstance(program, OtherCommand) else gate_natedev_only_flag(program[1])
+    return None if isinstance(program, OtherCommand) else gate_local_only_flag(program[1])
 
 
-def home_only_reason(flag: str) -> str:
-    return f"gate.py {flag} runs only on natedev"
+def local_gate_name() -> str:
+    """Name the configured local provider for a gate that runs here."""
+    registry = target_config.read_registry(repository_if_fixture_missing=True)
+    return target_config.local_gate_target(registry).name
+
+
+def local_only_reason(flag: str, local_name: str) -> str:
+    return f"gate.py {flag} runs only on {local_name}"
+
+
+def gate_reason_label(target: target_config.RegisteredTarget) -> str | None:
+    """Label each provider that can run a gate in saved records."""
+    match target:
+        case target_config.LocalTarget():
+            return placement.LOCAL_GATE_REASON_LABEL
+        case target_config.ScalerTarget():
+            return placement.SCALER_GATE_REASON_LABEL if is_gate_scaler(target) else None
+        # Other SSH targets do not implement the guest launch and settlement protocol.
+        case target_config.SshTarget():
+            return placement.GUEST_GATE_REASON_LABEL if target_config.is_gate_guest(target) else None
+
+
+def caller_gate_registry() -> tuple[target_config.RegisteredTarget, ...]:
+    """Read the provider types for a caller's target names."""
+    registry = target_config.read_registry(repository_if_fixture_missing=True)
+    try:
+        return target_config.read_registered_targets(purpose=target_config.RegistryRead.PLACEMENT,
+                                                     configuration=registry)
+    except (OSError, conf.Unusable):
+        return ()
+
+
+def gate_reason_labels(names: tuple[str, ...]) -> frozenset[str]:
+    """Return the reason labels for the named targets in the registry."""
+    return frozenset(label for target in caller_gate_registry() if target.name in names
+                     if (label := gate_reason_label(target)) is not None)
 
 
 def caller_gate_targets(names: tuple[str, ...]) -> placement.GateTargets:
-    machines = set(names)
-    if "aws" not in machines and machines.difference(placement.GATE_MACHINES):
-        try:
-            configured = target_config.read_registered_targets(purpose=target_config.RegistryRead.PLACEMENT)
-        except (OSError, conf.Unusable):
-            configured = ()
-        if any(isinstance(target, target_config.ScalerTarget) and target.name in machines for target in configured):
-            machines.add("aws")
-    return placement.GateTargets(names, tuple((machine, placement.GATE_CALLER_EXCLUSION)
-        for machine in placement.GATE_MACHINES if machine not in machines), caller_supplied=True)
+    return placement.GateTargets((), (), caller_supplied=True).restrict(names, placement.GATE_CALLER_EXCLUSION,
+                                                                       retained_labels=gate_reason_labels(names))
 
 
 def is_claude_gate_source(repo_root: Path) -> bool:
@@ -97,11 +143,11 @@ def is_claude_gate_source(repo_root: Path) -> bool:
 def eligible_gate_targets(repo_root: Path, command: tuple[str, ...], *,
                           keep_closed: bool = True) -> placement.GateTargets | NoEnabledTarget:
     """Keep every configured target that can run this gate when its switch and lane open."""
-    if (flag := natedev_only_flag(command)) is not None:
-        return placement.GateTargets((), tuple((machine, home_only_reason(flag))
-            for machine in placement.GATE_MACHINES if machine != "natedev"))
+    if (flag := local_only_flag(command)) is not None:
+        return placement.GateTargets((), ()).restrict((), local_only_reason(flag, local_gate_name()),
+            retained_labels=frozenset({placement.LOCAL_GATE_REASON_LABEL}))
     if not is_claude_gate_source(repo_root):
-        return placement.GateTargets((), tuple((machine, "repo") for machine in placement.GATE_MACHINES))
+        return placement.GateTargets((), ()).restrict((), "repo", retained_labels=frozenset())
     registry = conf.read("build_targets")
     builder = placement_constraint_builder()
     names: list[str] = []
@@ -109,32 +155,32 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...], *,
     eligible: set[str] = set()
     configured = target_config.read_registered_targets(purpose=target_config.RegistryRead.STRICT_PLACEMENT,
                                                        configuration=registry)
-    entries = {target.name for target in configured}
-    reasons = {machine: placement.TARGET_READING_UNAVAILABLE if machine in entries else TARGET_NOT_CONFIGURED
-               for machine in placement.GATE_MACHINES}
+    labels = {label for target in configured if (label := gate_reason_label(target)) is not None}
+    reasons = {label: placement.TARGET_READING_UNAVAILABLE if label in labels else TARGET_NOT_CONFIGURED
+               for label in placement.GATE_REASON_LABELS}
     for target in configured:
+        label = gate_reason_label(target)
+        if label is None:
+            continue
         if isinstance(target, target_config.ScalerTarget):
             if reason := scaler_gate_exclusion(registry, target):
-                reasons["aws"] = reason
+                reasons[placement.SCALER_GATE_REASON_LABEL] = reason
                 if reason not in ("off", placement.CLOUD_GATE_OFF_REASON):
                     configuration_errors.append(reason)
                     continue
             else:
-                eligible.add("aws")
+                eligible.add(placement.SCALER_GATE_REASON_LABEL)
             if not reason or keep_closed:
                 names.append(target.name)
-            continue
-        kind = gate_target_kind(target.name)
-        if kind is None:
             continue
         try:
             limit = target_config.enabled_lane_limit(registry, target.name, "claude_commands", required=True)
         except conf.Unusable as error:
-            reasons[kind] = str(error)
+            reasons[label] = str(error)
             configuration_errors.append(str(error))
             continue
         if isinstance(limit, target_config.ClosedLane):
-            reasons[kind] = "off"
+            reasons[label] = "off"
             if not keep_closed:
                 continue
         fixed = builder(repo_root, "", "final", command, NoOwningSession(),
@@ -145,14 +191,14 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...], *,
                 continue
             if isinstance(candidate.eligibility, placement.AllowedHost):
                 names.append(target.name)
-                if kind != "aws" and not isinstance(limit, target_config.ClosedLane):
-                    eligible.add(kind)
+                if not isinstance(limit, target_config.ClosedLane):
+                    eligible.add(label)
                 break
-            reasons[kind] = candidate.eligibility.reason
+            reasons[label] = candidate.eligibility.reason
             if candidate.eligibility.reason in ("mac_linux_settings_unreadable", "state unreadable"):
                 configuration_errors.append(placement.PLACEMENT_REASON_TEXT.get(candidate.eligibility.reason,
                                                                                  candidate.eligibility.reason))
     if not names or (not eligible and configuration_errors):
         return NoEnabledTarget(". ".join(configuration_errors)) if configuration_errors else NoEnabledTarget()
-    return placement.GateTargets(tuple(names), tuple((machine, reason)
-        for machine, reason in reasons.items() if machine not in eligible))
+    return placement.GateTargets(tuple(names), tuple((label, reason)
+        for label, reason in reasons.items() if label not in eligible))

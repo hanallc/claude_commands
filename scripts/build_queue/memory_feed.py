@@ -62,7 +62,7 @@ from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import remote_use, rustc_cpu
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue import cloud_progress, limits_view, person_actions, placement, program_memory_feed, queue_snapshot
-from scripts.build_targets import build_targets, targets
+from scripts.build_targets import build_targets, gate_targets, targets
 from scripts.build_targets.mac_linux import TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_service, head_facts, kill_action, queue_view
@@ -95,7 +95,6 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.user_zone import user_zone
 from scripts.mac_test import claim_state
-from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.review_links import console_theme, page_frame, review_link, setting_controls
 from scripts.review_links import staff_names
 
@@ -743,6 +742,7 @@ class RowQueueNotes(CallNotes):
     because: NotRequired[str]
     mac_text: NotRequired[str]
     targets: NotRequired[list[str]]
+    target_providers: NotRequired[dict[str, placement.PlacementProvider]]
     guest_run: NotRequired[ConfirmedGuestRun]
     # The gate consumed its permission and the queue has no matching start report.
     guest_unconfirmed: NotRequired[Literal["starting", "not confirmed"]]
@@ -1335,6 +1335,7 @@ class TargetNotes(TypedDict):
     mac_text: str
     runs_on: str
     targets: list[str]
+    target_providers: NotRequired[dict[str, placement.PlacementProvider]]
     because: NotRequired[str]
     mac_state: NotRequired[str]
     because_parts: NotRequired[list[staff_names.NamePart]]
@@ -1406,15 +1407,41 @@ def old_claude_gate(step: str, folder: str, project: str = "") -> bool:
 
 
 def gate_machine(destination: placement.PlacementDestination) -> str:
-    return "aws" if destination.provider == "scaler" else destination.target if destination.target != "aws" else ""
+    if destination.provider == "scaler":
+        return placement.SCALER_GATE_REASON_LABEL
+    if destination.provider == "local":
+        return placement.LOCAL_GATE_REASON_LABEL
+    if admission_service.is_mac_linux_guest(destination):
+        return placement.GUEST_GATE_REASON_LABEL
+    return destination.target if destination.target != placement.SCALER_GATE_REASON_LABEL else ""
+
+
+GATE_REASON_PROVIDERS: dict[str, placement.PlacementProvider] = {
+    placement.LOCAL_GATE_REASON_LABEL: "local",
+    placement.GUEST_GATE_REASON_LABEL: "ssh",
+    placement.SCALER_GATE_REASON_LABEL: "scaler",
+}
+
+
+def saved_gate_reason_label(selection: placement.GateTargets | None, named: tuple[str, ...]) -> str:
+    """Recover the provider of a saved single target from its exclusions."""
+    if selection is None or len(named) != 1 or named != selection.names:
+        return ""
+    excluded = {label for label, _ in selection.exclusions}
+    remaining = tuple(label for label in placement.GATE_REASON_LABELS if label not in excluded)
+    return remaining[0] if len(remaining) == 1 else ""
 
 
 def gate_target_reasons(selection: placement.GateTargets | None,
                         candidates: tuple[placement.CandidateEligibility, ...],
                         named: tuple[str, ...], *, running: str = "",
-                        machines: tuple[str, ...] = placement.GATE_MACHINES) -> str:
+                        machines: tuple[str, ...] = placement.GATE_REASON_LABELS) -> str:
     """Give each excluded machine one reason in machine order."""
     excluded = dict(selection.exclusions) if selection is not None else {}
+    named_labels: frozenset[str] = frozenset()
+    if selection is not None and not candidates:
+        saved_label = saved_gate_reason_label(selection, named)
+        named_labels = frozenset({saved_label}) if saved_label else gate_targets.gate_reason_labels(named)
     reasons: list[str] = []
     for machine in machines:
         matching = tuple(row for row in candidates if gate_machine(row.destination) == machine)
@@ -1426,7 +1453,7 @@ def gate_target_reasons(selection: placement.GateTargets | None,
         reason = next((row.eligibility.reason for row in matching
             if not isinstance(row.eligibility, placement.AllowedHost) and row.eligibility.reason), "")
         reason = reason or excluded.get(machine, "")
-        if not reason and machine in named:
+        if not reason and (machine in named or machine in named_labels):
             continue
         words = candidate_reason_words(reason)
         reasons.append(f"{machine}: {route_reason(words) or GATE_REASON_NOT_RECORDED}")
@@ -1454,12 +1481,15 @@ def gate_placement_route(step: admission_records.WaitingStep | admission_records
                                if not isinstance(item.eligibility, placement.FixedExclusion)))
     selection = step.gate_targets
     if selection is None and not old_claude_gate(step.step, step.folder, step.project):
-        return GatePlacementRoute(names, (MAC_LINUX_TARGET,)) if MAC_LINUX_TARGET in names else NoGatePlacementRoute()
+        if any(admission_service.is_mac_linux_guest(item.destination) and item.destination.target in names
+               for item in candidates):
+            return GatePlacementRoute(names, (placement.GUEST_GATE_REASON_LABEL,))
+        return NoGatePlacementRoute()
     if isinstance(step, admission_records.WaitingStep) and step.placement_targets:
         names = step.placement_targets
     elif not candidates:
         names = selection.names if selection is not None and selection.names else (gate_running_target(step) or LOCAL_TARGET,)
-    return GatePlacementRoute(names, placement.GATE_MACHINES)
+    return GatePlacementRoute(names, placement.GATE_REASON_LABELS)
 
 
 def gate_running_target(step: admission_records.WaitingStep | admission_records.RunningStep) -> str:
@@ -1473,9 +1503,17 @@ def gate_placement_notes(step: admission_records.WaitingStep | admission_records
     route = gate_placement_route(step)
     if isinstance(route, NoGatePlacementRoute):
         return None
-    return {"runs_on": RunsOn(route.targets).text(), "targets": list(route.targets), "mac_text": "",
-            "because": gate_target_reasons(step.gate_targets, step.placement_candidates, route.targets,
-                                           running=gate_running_target(step), machines=route.reason_machines)}
+    notes: TargetNotes = {"runs_on": RunsOn(route.targets).text(), "targets": list(route.targets), "mac_text": "",
+        "because": gate_target_reasons(step.gate_targets, step.placement_candidates, route.targets,
+                                       running=gate_running_target(step), machines=route.reason_machines)}
+    providers: dict[str, placement.PlacementProvider] = {
+        item.destination.target: item.destination.provider for item in step.placement_candidates
+    }
+    if not providers and (label := saved_gate_reason_label(step.gate_targets, route.targets)):
+        providers[route.targets[0]] = GATE_REASON_PROVIDERS[label]
+    if providers:
+        notes["target_providers"] = providers
+    return notes
 
 
 def step_target_notes(step: admission_records.WaitingStep | admission_records.RunningStep,
@@ -1795,7 +1833,7 @@ def step_key(row: RunRow | WaitRow | MacBuildRow | MacReadingUnavailableRow | Cl
     elif row.get("guest_run") or row.get("guest_unconfirmed"):
         # The consume time names the guest run. The pid and attempt come with the confirmation,
         # so they stay out of the key, and an open hover stays when the queue confirms the run.
-        identity = [MAC_LINUX_TARGET, row.get("started_at", 0)]
+        identity = [placement.GUEST_GATE_REASON_LABEL, row.get("started_at", 0)]
     return hashlib.sha256(json.dumps(codec.snapshot_value(identity)).encode()).hexdigest()[:24]
 
 
@@ -2219,6 +2257,7 @@ class MemoryPage(TypedDict):
     unmatched_priority_lines: list[str]
     mac_idle_alert: str
     targets: list[target_availability.TargetRow]
+    local_targets: NotRequired[list[str]]
     cloud_slots_used: int
     cloud_slots: int | None
     tokens: TokenPool | TokenPoolUnavailable
@@ -2805,7 +2844,12 @@ def machine_wait_reasons(waiter: admission_records.WaitingStep, notes: TargetNot
         candidates = [candidate.eligibility for candidate in waiter.placement_candidates
                       if candidate.destination.target == machine
                       and not isinstance(candidate.eligibility, placement.FixedExclusion)]
-        reason = admission_reason if machine == LOCAL_TARGET else ""
+        provider = notes.get("target_providers", {}).get(machine)
+        if provider is None:
+            provider = next((row.destination.provider for row in waiter.placement_candidates
+                             if row.destination.target == machine), None)
+        local = provider == "local" if provider is not None else machine == LOCAL_TARGET
+        reason = admission_reason if local else ""
         if reason in ("", "its turn") and candidates and not any(isinstance(state, placement.AllowedHost) for state in candidates):
             recorded = next((state.reason for state in candidates
                              if not isinstance(state, placement.AllowedHost) and state.reason), "")
@@ -4942,6 +4986,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                      **(local_call_notes(step) if step is not None else CallNotes()),
                      **(job_notes(job, names, step=step.step, verify=step.verify, ci=bool(ci_label))
                         if step is not None else job_notes(job, names, kind="between-steps"))})
+        walk[-1].setdefault("target_providers", {})[machine] = "local"
         if isinstance(plan, admission_records.StepPlan):
             walk[-1]["next_step"] = min(plan.number + 1, plan.count)
             walk[-1]["step_count"] = plan.count
@@ -5011,11 +5056,16 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         state = ""
         if isinstance(memory, admission_records.RemoteMemoryUnavailable):
             guest = step.confirmed_guest
-            unconfirmed = guest is None and step.assignment_target == MAC_LINUX_TARGET and step.started_at > 0
+            assigned_destination = next((row.destination for row in step.placement_candidates
+                                         if row.destination.target == step.assignment_target), None)
+            assigned_guest = (admission_service.is_mac_linux_guest(assigned_destination)
+                              if assigned_destination is not None and assigned_destination.provider != "mac"
+                              else placement.is_legacy_gate_guest_target(step.assignment_target))
+            unconfirmed = guest is None and assigned_guest and step.started_at > 0
             guest_gate = guest is not None or unconfirmed
             scaler = None if guest_gate else assigned_scaler_run(step)
             hana_gpu = (step.assignment_target or step.assignment_host) == "hana-gpu"
-            key = f"{MAC_LINUX_TARGET}:{guest.attempt}" if guest else admission_records.execution_group(step, entry.owner)
+            key = f"{placement.GUEST_GATE_REASON_LABEL}:{guest.attempt}" if guest else admission_records.execution_group(step, entry.owner)
             if key in remote_groups:
                 continue
             job = NotGateStep() if guest_gate and not isinstance(step.job, StepJob) else local_job(step)
@@ -5059,14 +5109,14 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 "progress": (cloud_row_progress(step.counter) if guest_gate or scaler is not None or hana_gpu
                              else row_progress((step,), progress.TOKEN_WAIT_REASON)),
                 "queued": False, "keep_text": memory.reason, "group": "", "parts": [],
-                "machine": MAC_LINUX_TARGET if guest_gate else admission_records.execution_host(step, machine),
+                "machine": placement.GUEST_GATE_REASON_LABEL if guest_gate else admission_records.execution_host(step, machine),
                 "vcpus": row_vcpus,
                 **call,
                 **job_notes(job, names, step=step.step, verify=step.verify,
                             ci=step.unit in ci_runners)}
             if step.assignment_key:
                 remote_row["key"] = step_key(remote_row, assignment_key=step.assignment_key)
-            if step.step != HAND_MADE.step or step.assignment_target != MAC_LINUX_TARGET:
+            if step.step != HAND_MADE.step or not assigned_guest:
                 remote_row["run_folder"] = folder
             if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.region, str):
                 remote_row["aws_region"] = step.remote_use.region
@@ -5079,6 +5129,10 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["runs_on"] = placed["runs_on"]
                 remote_row["targets"] = placed["targets"]
                 remote_row["because"] = placed.get("because", "")
+                if providers := placed.get("target_providers"):
+                    remote_row["target_providers"] = providers
+            if assigned_destination is not None:
+                remote_row.setdefault("target_providers", {})[remote_row.get("machine", machine)] = assigned_destination.provider
             cleanup_unconfirmed = (guest_gate and isinstance(evidence, execution_identity.ExecutionEvidenceUnavailable)
                                    and evidence.reason == admission_service.GUEST_CLEANUP_UNCONFIRMED)
             if (guest or cleanup_unconfirmed) and step.mac_placement:
@@ -5088,7 +5142,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 replace_hold_with_remote_row(step.owner_run, remote_row)
                 continue
             if guest:
-                remote_row["guest_run"] = {"target": MAC_LINUX_TARGET, "attempt": guest.attempt}
+                remote_row["guest_run"] = {"target": placement.GUEST_GATE_REASON_LABEL, "attempt": guest.attempt}
                 sample = guest.memory
                 if (isinstance(sample, admission_records.ConfirmedGuestMemory)
                         and admission_records.guest_memory_fresh(sample.read_at, memory_now)):
@@ -5573,6 +5627,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             *guest_cleanup,
             *(f"Mac unplaced run: pid {run.pid}; {run.command}" for run in mac_reading.unplaced_runs)) if text),
         "targets": target_availability.availability_rows(snapshots, labels, zone),
+        "local_targets": [target.name for target in gate_targets.caller_gate_registry()
+                          if isinstance(target, target_config.LocalTarget)],
         "cloud_slots_used": cloud_slots_used, "cloud_slots": cloud_slots,
         "tokens": tokens,
         "token_counts": holders.reason if isinstance(holders, TokenHoldersUnknown) else "",

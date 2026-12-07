@@ -2592,6 +2592,37 @@ class GuestPlacementProbeTests(unittest.TestCase):
                 assert isinstance(ended, wire.ViewReply)
                 self.assertFalse(any(step.assignment_target == "mac-linux" for step in ended.reading.view.running))
 
+    def test_renamed_guest_reaches_dispatch_with_its_registered_settings(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, mac_linux_candidate, mac_linux_fixture, placement_request,
+        )
+        from scripts.build_targets import mac_linux
+
+        with PlacementFixture() as fixture:
+            _ = mac_linux_fixture(fixture)
+            registry = fixture.root / "build_targets.conf"
+            _ = registry.write_text(registry.read_text().replace("mac-linux", "other-guest")
+                                    + "lanes.other-guest.claude_commands=1\n")
+            candidate = mac_linux_candidate()
+            destination = replace(candidate.destination, target="other-guest")
+            request = placement_request(fixture)
+            request = replace(request, constraints=replace(request.constraints,
+                candidates=(replace(candidate, destination=destination),)))
+            key = fixture.server.host_evidence_key(request, destination)
+            fixture.server.host_requests[key] = request
+
+            with mock.patch.object(mac_linux, "read_guest_main", return_value="a" * 40) as probe:
+                reading = fixture.server.read_provider_evidence(key)
+            assert isinstance(reading, service.MacLinuxProbeEvidence), reading
+            self.assertEqual(reading.eligibility, placement.AllowedHost())
+            probe.assert_called_once()
+            settings = cast(mac_linux.GuestSettings, probe.call_args.args[0])
+            self.assertEqual(settings.ssh_hops, ("fixture-mac", "fixture-guest"))
+            fixture.server.publish_host_evidence(reading)
+            granted, = fixture.connect(request).replies()
+            assert isinstance(granted, wire.Assignment), granted
+            self.assertEqual(granted.assignment.destination, destination)
+
     def waiting_guest(self, *, enabled: str = "on"
                       ) -> tuple[PlacementFixture, wire.PlacementRequest]:
         from scripts.build_queue.placement_test_support import (
@@ -8268,7 +8299,7 @@ class PlacementRestartTests(unittest.TestCase):
                 pending = placement_request(fixture, since=fixture.clock.now() - 25)
                 consumed = placement_request(fixture, since=fixture.clock.now() - 10, scope=RepositoryScope("other"))
                 targets = placement.GateTargets(("mac",), tuple((machine, placement.GATE_CALLER_EXCLUSION)
-                    for machine in placement.GATE_MACHINES), caller_supplied=True)
+                    for machine in placement.GATE_REASON_LABELS), caller_supplied=True)
                 consumed = replace(consumed, identity=replace(consumed.identity, gate_targets=targets))
                 _ = publish_candidate(fixture, pending)
                 pending_assignment = assignment_for(fixture, pending)

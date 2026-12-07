@@ -45,6 +45,7 @@ CONFIGURED_PROVIDER_SETTINGS = ConfiguredProviderSettings()
 
 
 if TYPE_CHECKING:
+    from scripts.build_targets import mac_linux
     from scripts.mac_test import offload
     from scripts.build_hold import build_hold
     from scripts.build_queue.placement import SubmittingSession
@@ -526,7 +527,7 @@ def fixed_remote_candidates(
     from scripts.build_targets import target_config
     from scripts.mac_test import eligibility
 
-    if target.name == eligibility.MAC_LINUX_TARGET:
+    if target_config.is_gate_guest(target):
         return (fixed_mac_linux_candidate(target, settings, repo_root, kind, command, rule),)
 
     provider: Literal["mac", "ssh"] = "mac" if target.platform == "macos" else "ssh"
@@ -599,6 +600,21 @@ def fixed_remote_candidates(
     return (placement.PlacementCandidate(destination, policy, settings),)
 
 
+def read_gate_guest_settings(target: SshTarget, registry: conf.ConfigRead) -> mac_linux.GuestSettings:
+    """Validate the guest settings for the selected registration."""
+    from scripts.build_targets import mac_linux, target_config
+
+    settings = conf.read(target.settings)
+    identity = mac_linux.read_ssh_identity(settings)
+    jobs = settings.value("test.jobs", int, recover_invalid=False)
+    limit = settings.value("run.time_limit_seconds", int, recover_invalid=False)
+    proof_wait = target_config.unreachable_wait_seconds(registry)
+    connect_attempt_limit = settings.whole("ssh.connect_attempts")
+    if jobs < 1 or limit < 1:
+        raise mac_linux.GuestUnavailable("test.jobs and run.time_limit_seconds must be positive")
+    return mac_linux.GuestSettings(identity.ssh_hops, identity.account, jobs, limit, proof_wait, connect_attempt_limit)
+
+
 def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, repo_root: Path, kind: CommandKind,
                                command: tuple[str, ...], rule: AnyTarget | NatedevOnly
                                ) -> placement.PlacementCandidate:
@@ -617,12 +633,12 @@ def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, rep
         policy = placement.FixedExclusion("command")
     else:
         # Only an accepted guest step reads the guest settings.
-        from scripts.build_targets import mac_linux
+        from scripts.build_targets import mac_linux, target_config
         from scripts.lib import build_folders
 
         try:
             if build_folders.repo_word(repo_root) == "claude":
-                host = mac_linux.read_settings(conf.read("build_targets")).ssh_hops[1]
+                host = read_gate_guest_settings(target, target_config.read_registry()).ssh_hops[1]
                 policy = placement.AllowedHost()
             else:
                 policy = placement.FixedExclusion("repo")
@@ -930,7 +946,7 @@ def command_probe_backoff(name: str, *, probe: bool) -> int:
         return 1
     target = target_config.configured_ssh_target(name)
     if target.platform == "linux":
-        if target.name != eligibility.MAC_LINUX_TARGET:
+        if not target_config.is_gate_guest(target):
             print(eligibility.LINUX_SSH_OFFLOAD_REFUSED, file=sys.stderr)
         return 1
     config = ssh_target_config(target)
@@ -1169,8 +1185,9 @@ def ssh_target_config(target: SshTarget) -> eligibility.OffloadConfig | Excluded
     """Read execution settings for a registered SSH target."""
     from scripts.mac_test import eligibility
     from scripts.aws_target import hana_placement
+    from scripts.build_targets import target_config
 
-    if target.name == eligibility.MAC_LINUX_TARGET:
+    if target_config.is_gate_guest(target):
         return ExcludedTarget(target, 'The Mac Linux guest requires an exact queue assignment')
     if isinstance(hana_placement.read_execution_transport(target), (hana_placement.HanaControlTransport, HanaGpuNextestTransport)):
         return ExcludedTarget(target, 'Hana requires an exact queue assignment')
@@ -1398,7 +1415,7 @@ def reserve_assigned(args: CliArguments) -> int:
     assignment = saved.assignment
     target = target_config.configured_ssh_target(assignment.destination.target)
     transport = target_config.read_execution_transport(target)
-    if (target.platform == "linux" and target.name != eligibility.MAC_LINUX_TARGET
+    if (target.platform == "linux" and not target_config.is_gate_guest(target)
             and isinstance(transport, SshCommandTransport)):
         print(eligibility.LINUX_SSH_OFFLOAD_REFUSED, file=sys.stderr)
         return 1

@@ -1587,9 +1587,13 @@ class GateDefaultPlacementTests(unittest.TestCase):
             aws.assert_not_called()
 
     def test_promote_only_skips_placement(self) -> None:
-        with (mock.patch.dict(os.environ, clear=True),
-              mock.patch.object(first_step, 'admitted_run') as admit,
-              mock.patch.object(gate, 'run_gate_command', return_value=0) as run):
-            self.assertEqual(gate.main(['--promote-only', '--merge-branch', 'main']), 0)
-        self.assertEqual(run.call_args.args[-1], 'natedev')
-        admit.assert_not_called()
+        for name in ('natedev', 'fixture-home'):
+            with self.subTest(name=name), TemporaryDirectory() as directory:
+                registry = Path(directory) / 'build_targets.conf'
+                _ = registry.write_text(f'targets={name}\nkind.{name}=local\nplatform.{name}=linux\n')
+                with (mock.patch.dict(os.environ, {'CONF_DIR': directory}, clear=True),
+                      mock.patch.object(first_step, 'admitted_run') as admit,
+                      mock.patch.object(gate, 'run_gate_command', return_value=0) as run):
+                    self.assertEqual(gate.main(['--promote-only', '--merge-branch', 'main']), 0)
+                self.assertEqual(run.call_args.args[-1], name)
+                admit.assert_not_called()

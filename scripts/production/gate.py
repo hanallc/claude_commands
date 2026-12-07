@@ -92,8 +92,7 @@ from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lib import build_folders, cancellation, conf, git_files, land_main, unit_runs, waiting_rows
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.build_steps import (
-    CLAIM_FAILURE_SUFFIX, gate_job_for_command, gate_job_from_process, gate_natedev_only_flag,
-    gate_target_kind, read_step_names,
+    CLAIM_FAILURE_SUFFIX, gate_job_for_command, gate_job_from_process, gate_local_only_flag, read_step_names,
 )
 from scripts.lint import memory_admit
 from scripts.production import affected_modules, showrunners, staff  # noqa: E402
@@ -4649,6 +4648,10 @@ class NoGateAssignment:
 NO_GATE_ASSIGNMENT = NoGateAssignment()
 
 
+class LocalGateTarget(str):
+    """Run here under existing admission and retain the displayed target name."""
+
+
 @dataclass(frozen=True)
 class MacLinuxAssignment:
     """A checked Mac Linux guest assignment. The guest route consumes its launch permission."""
@@ -4708,20 +4711,15 @@ def run_on_gate_target[T: (int, GateRun)](target: GateTarget | DirectGatePlaceme
 def gate_placement_targets(args: GateArguments, source: Path) -> placement.GateTargets:
     """Use the queue's eligible targets for this gate."""
     from scripts.build_queue import first_step
-    from scripts.build_targets.gate_targets import home_only_reason, is_claude_gate_source, uses_parent_reservation
+    from scripts.build_targets.gate_targets import is_claude_gate_source, uses_parent_reservation
 
     requested = first_step.gate_targets(args.command, source)
-    flag = gate_natedev_only_flag(args.command)
+    flag = gate_local_only_flag(args.command)
     if not requested.names:
         if flag is None and not uses_parent_reservation(args.command) and is_claude_gate_source(source):
             raise GateAssignmentRefused("The Claude gate has no queue targets")
         return requested
-    if flag is not None:
-        reason = home_only_reason(flag)
-        if "natedev" not in requested.names:
-            raise GateAssignmentRefused(reason)
-        return requested.restrict(("natedev",), reason)
-    return requested
+    return first_step.restrict_local_gate_targets(requested, flag) if flag is not None else requested
 
 
 @contextmanager
@@ -4733,7 +4731,7 @@ def gate_suite_target(args: GateArguments, source: Path, target: GateTarget) -> 
         return
     targets = gate_placement_targets(args, source)
     if not targets.names:
-        yield "natedev"
+        yield LocalGateTarget(placement.LOCAL_GATE_REASON_LABEL)
         return
     with gate_target_from_admission(args, source, targets,
                                     first_step.admitted_run(args.command, source, targets=targets)) as assigned:
@@ -4778,9 +4776,12 @@ def gate_target_from_admission(args: GateArguments, source: Path, targets: place
 def checked_gate_target(args: GateArguments) -> GateTarget:
     """Check the assignment once, when the gate starts, before any merge, hold wait or run.
 
-    A mode that cannot route takes only a natedev assignment.
+    A mode that cannot route takes only a local assignment.
     Keep the local grant through the handoff and the suite run.
     """
+    from scripts.build_queue import first_step
+    from scripts.build_targets.gate_targets import local_only_reason
+
     source = (Path(__file__).resolve().parents[2] if args.nightly_copy_commit is not None
               else Path(args.repo).expanduser().resolve() if args.affected or args.tests_only or args.types_only
               else None)
@@ -4788,10 +4789,10 @@ def checked_gate_target(args: GateArguments) -> GateTarget:
     target = placement_target(placed)
     if isinstance(target, AwsGateAssignment) and not args.prepared_copy:
         raise GateAssignmentRefused("A direct gate cannot take an AWS assignment")
-    flag = gate_natedev_only_flag(args.command)
-    if flag is not None and not isinstance(placed, NoGateAssignment) and placed.assignment.destination.target != "natedev":
-        raise GateAssignmentRefused(
-            f"gate.py {flag} runs only on natedev and cannot take the {placed.assignment.destination.target} assignment")
+    flag = gate_local_only_flag(args.command)
+    if flag is not None and not isinstance(placed, NoGateAssignment) and placed.assignment.destination.provider != "local":
+        reason = local_only_reason(flag, first_step.local_gate_name())
+        raise GateAssignmentRefused(f"{reason} and cannot take the {placed.assignment.destination.target} assignment")
     return target
 
 
@@ -4801,16 +4802,19 @@ def placement_target(
     """Return the target of a checked placement."""
     if isinstance(placed, NoGateAssignment):
         return placed
-    if placed.assignment.destination.target == "mac-linux":
+    destination = placed.assignment.destination
+    if placement.is_saved_gate_guest_destination(destination):
         return MacLinuxAssignment(placed.assignment)
-    if placed.assignment.destination.provider == "scaler":
+    if destination.provider == "scaler":
         return AwsGateAssignment(placed.assignment)
-    if isinstance(placed, admission_wire.LocalPlacementGranted) and placed.assignment.destination.target == "natedev":
-        sidecar = os.environ.get("BUILDLOG_PLACEMENT_SIDECAR")
-        if not sidecar:
-            raise GateAssignmentRefused("The local gate placement has no progress sidecar")
-        return LocalGateAssignment(placed.grant, placed.assignment.owner, Path(sidecar))
-    return placed.assignment.destination.target
+    if destination.provider == "local":
+        if isinstance(placed, admission_wire.LocalPlacementGranted):
+            sidecar = os.environ.get("BUILDLOG_PLACEMENT_SIDECAR")
+            if not sidecar:
+                raise GateAssignmentRefused("The local gate placement has no progress sidecar")
+            return LocalGateAssignment(placed.grant, placed.assignment.owner, Path(sidecar))
+        return LocalGateTarget(destination.target)
+    raise GateAssignmentRefused(f"The gate does not support the assigned provider {destination.provider}")
 
 
 def release_local_gate(assignment: LocalGateAssignment, status: int) -> None:
@@ -4990,6 +4994,7 @@ def run_queued_nightly_types(repo: Path, type_dirs: Sequence[str], module_time_l
                              gate_job: StepJob | GateJobNotRecorded, daily_limit: DailyLimitScope) -> GateRun:
     """Place a type check after the remote test run ends without one."""
     from scripts.build_queue import first_step
+    from scripts.build_targets.gate_targets import gate_reason_labels
 
     branch = gate_job.branch if isinstance(gate_job, StepJob) else ""
     command = ("gate.py", "--types-only", "--merge-branch", branch)
@@ -5016,7 +5021,8 @@ def run_queued_nightly_types(repo: Path, type_dirs: Sequence[str], module_time_l
         remaining = tuple(name for name in targets.names if name not in tried)
         if remaining == targets.names:
             break
-        targets = targets.restrict(remaining, "the target returned no type check")
+        targets = targets.restrict(remaining, "the target returned no type check",
+                                   retained_labels=gate_reason_labels(remaining))
     raise NightlyTypeCheckNotRun("No target returned a nightly type check result")
 
 
@@ -5035,6 +5041,11 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
     """
     if pin.pinned and not isinstance(target, AwsGateAssignment):
         raise GateRefused(f"gate.py {pin.words()} runs only on AWS, and the queue gave this run no AWS assignment")
+    if isinstance(target, str) and not isinstance(target, LocalGateTarget):
+        from scripts.build_queue.first_step import local_gate_name
+
+        if target == local_gate_name():
+            target = NO_GATE_ASSIGNMENT
     def run_local(types: Sequence[str]) -> GateRun:
         return run_suites(repo, types, module_time_limit_s, source=source, full=full, mode=mode)
 
@@ -5174,7 +5185,7 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
         finally:
             ACTIVE_ROUTED_GATE_TREE.reset(token)
 
-    match gate_target_kind(target) if isinstance(target, str) else target:
+    match target:
         case LocalGateAssignment() as local_assignment:
             status = 1
             try:
@@ -5186,14 +5197,14 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                 return run
             finally:
                 release_local_gate(local_assignment, status)
-        case "natedev" | NoGateAssignment():
+        case NoGateAssignment() | LocalGateTarget():
             if named:
                 return run_named_modules(repo, named, mode)
-            # A gate assigned to natedev checks its checkout at the end, like every other gate.
+            # A local gate checks its checkout at the end.
             return run_routed(lambda _routed, _dirty: run_local_subset((), type_dirs) if types_only
                               else run_local(type_dirs))
         case MacLinuxAssignment(assignment=guest_assignment):
-            key = "enabled.mac-linux"
+            key = f"enabled.{guest_assignment.destination.target}"
             try:
                 enabled = conf.read("build_targets").value(key, conf.on_off, default=False, recover_invalid=False)
             except conf.Unusable as error:
@@ -5351,25 +5362,28 @@ def _sweep_nightly_build_folders() -> None:
     from scripts.lint import sweep
     from scripts.message import send_budget, session_send
     from scripts.worktree import worktree_records
-    for machine in ("natedev", "Mac"):
+    def sweep_local() -> None:
+        if sweep.main(["--unused-folders"]):
+            raise RuntimeError("the build folder sweep failed")
+
+    def sweep_mac() -> None:
+        scripts = Path(__file__).resolve().parents[1]
+        # The queue checks the installed script path.
+        mac_queue_run = worktree_records.main_checkout_path("claude") / "scripts/mac_test/mac_queue_run.py"
+        caller, lifetime = os.pipe()
+        with os.fdopen(caller, "rb"), os.fdopen(lifetime, "wb"):
+            _ = subprocess.run([sys.executable, str(scripts / "lib/nix_env.py"), "exec",
+                                sys.executable, str(mac_queue_run),
+                                "--kind", "run", "--what", "Sweep unused Mac build folders", "--package", "claude",
+                                # The queue requires a repository. Nightly runs from the home directory.
+                                "--worktree", str(scripts.parent), "--caller-fd", str(caller), "--", "/bin/zsh", "-c",
+                                '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lint/sweep.py" --unused-folders'],
+                               check=True, capture_output=True, text=True,
+                               pass_fds=(caller,), start_new_session=True)
+
+    for machine, run in ((placement.LOCAL_GATE_REASON_LABEL, sweep_local), ("Mac", sweep_mac)):
         try:
-            if machine == "natedev":
-                if sweep.main(["--unused-folders"]):
-                    raise RuntimeError("the build folder sweep failed")
-            else:
-                scripts = Path(__file__).resolve().parents[1]
-                # The queue checks the installed script path.
-                mac_queue_run = worktree_records.main_checkout_path("claude") / "scripts/mac_test/mac_queue_run.py"
-                caller, lifetime = os.pipe()
-                with os.fdopen(caller, "rb"), os.fdopen(lifetime, "wb"):
-                    _ = subprocess.run([sys.executable, str(scripts / "lib/nix_env.py"), "exec",
-                                        sys.executable, str(mac_queue_run),
-                                        "--kind", "run", "--what", "Sweep unused Mac build folders", "--package", "claude",
-                                        # The queue requires a repository. Nightly runs from the home directory.
-                                        "--worktree", str(scripts.parent), "--caller-fd", str(caller), "--", "/bin/zsh", "-c",
-                                        '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lint/sweep.py" --unused-folders'],
-                                       check=True, capture_output=True, text=True,
-                                       pass_fds=(caller,), start_new_session=True)
+            run()
         except (Exception, KeyboardInterrupt) as error:
             reason = "interrupted by SIGINT" if isinstance(error, KeyboardInterrupt) else " ".join(str(error).splitlines())
             detail = f"Nightly build folder sweep on {machine} failed: {reason}"
@@ -5562,10 +5576,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         with ExitStack() as scope:
             if isinstance(target, NoGateAssignment):
                 if args.promote_only:
-                    target = "natedev"
+                    target = first_step.local_gate_name()
                 elif args.modules and isinstance(parent := outer_reservation(match_cpu_pool=True), OuterReservation):
                     scope.enter_context(first_step.report_parent_gate_targets(parent))
-                    target = "natedev"
+                    target = LocalGateTarget(placement.LOCAL_GATE_REASON_LABEL)
             checkpoint = not (args.affected or args.tests_only or args.nightly or args.promote_only)
             with unwind_gate_on_sigterm(settle_sigint=args.nightly) if not checkpoint else nullcontext():
                 return run_gate_command(args, target)

@@ -939,6 +939,9 @@ The gate ranks deployed types and public zones by the Spot USD per hour before l
 Equal prices retain the configured region, type, and zone order.
 Capacity refusals and unsupported types select the next variant.
 The queue sends a `claude_commands` gate or the nightly job to a configured target that is on and can take it.
+The registry supplies each target's provider (`local`, `ssh`, or `scaler`).
+The SSH gate uses the Mac Linux guest protocol.
+`--promote-only` uses the configured local provider to write the live checkout.
 The registry order decides between targets that can start in the same pass.
 An unanswered AWS reading does not hold a free target.
 If no target can start, the run keeps its place while the queue checks the switches and lanes again.

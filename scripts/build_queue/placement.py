@@ -10,11 +10,15 @@ from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, GatePin, Pinned, Unpin
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_targets.target_config import CLOUD_GATE_OFF_REASON as CLOUD_GATE_OFF_REASON, MacSwitchCheck
-from scripts.mac_test.claim_state import ClaimScope
+from scripts.mac_test.claim_state import ClaimScope, RepositoryScope
 
 SubmittingSession = OwningSession | NoOwningSession
 
-GATE_MACHINES = ("natedev", "mac-linux", "aws")
+# These labels are part of saved gate records and the Builds page.
+LOCAL_GATE_REASON_LABEL = "natedev"
+GUEST_GATE_REASON_LABEL = "mac-linux"
+SCALER_GATE_REASON_LABEL = "aws"
+GATE_REASON_LABELS = (LOCAL_GATE_REASON_LABEL, GUEST_GATE_REASON_LABEL, SCALER_GATE_REASON_LABEL)
 GATE_CALLER_EXCLUSION = "the run asks for it"
 HANA_GPU_RUN_LIMIT_WAIT = "All Hana GPU claims are in use"
 TARGET_READING_UNAVAILABLE = "the target reading is unavailable"
@@ -28,11 +32,11 @@ class GateTargets:
     exclusions: tuple[tuple[str, str], ...]
     caller_supplied: bool = False
 
-    def restrict(self, names: tuple[str, ...], reason: str) -> GateTargets:
+    def restrict(self, names: tuple[str, ...], reason: str, *, retained_labels: frozenset[str]) -> GateTargets:
         """Keep prior reasons and record the reason for each new exclusion."""
         previous = dict(self.exclusions)
-        return GateTargets(names, tuple((machine, previous.get(machine, reason))
-            for machine in GATE_MACHINES if machine not in names), self.caller_supplied)
+        return GateTargets(names, tuple((label, previous.get(label, reason))
+            for label in GATE_REASON_LABELS if label not in retained_labels), self.caller_supplied)
 
 
 @dataclass(frozen=True)
@@ -306,14 +310,34 @@ class EvidenceNeeded:
 HostEligibility = AllowedHost | FixedExclusion | TemporaryExclusion | EvidenceNeeded
 
 
+PlacementProvider = Literal["local", "mac", "ssh", "scaler"]
+
+
 @dataclass(frozen=True)
 class PlacementDestination:
     """The destination holds its provider, target, host, claim scope, and slot."""
-    provider: Literal["local", "mac", "ssh", "scaler"]
+    provider: PlacementProvider
     target: str
     host: str
     scope: ClaimScope
     slot: int = 0
+
+
+def is_gate_guest_destination(destination: PlacementDestination) -> bool:
+    """Recognize the fixed Claude guest slot in an SSH assignment."""
+    return destination.provider == "ssh" and destination.scope == RepositoryScope("claude") and destination.slot == 1
+
+
+def is_saved_gate_guest_destination(destination: PlacementDestination) -> bool:
+    """Recognize the guest scope and the older unscoped guest assignment."""
+    return (is_gate_guest_destination(destination)
+            or (destination.provider == "ssh" and destination.slot == 0
+                and is_legacy_gate_guest_target(destination.target)))
+
+
+def is_legacy_gate_guest_target(name: str) -> bool:
+    """Read the old guest name in a saved row without a guest scope."""
+    return name == "mac-linux"
 
 
 @dataclass(frozen=True)

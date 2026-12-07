@@ -4566,7 +4566,8 @@ function showRunningDisplays() {
 }
 
 function renderWalk(d) {
-  const ordered = d.walk.filter(row => shownInRunningTable(row) && machineMatches(row.machine));
+  const ordered = d.walk.filter(row => shownInRunningTable(row)
+    && machineMatches(row.machine, d, row.target_providers?.[row.machine]));
   const scale = d.total;
   const pct = (v) => `${v / scale * 100}%`;
   const tableRows = [];
@@ -4697,15 +4698,19 @@ const machineFilterTargets = {
   mac: new Set(["mac", "mac-linux"]),
 };
 let machineFilter = "all";
-function machineMatches(machine) {
+function machineMatches(machine, reading, provider) {
   if (machineFilter === "all") return true;
   if (machineFilter === "cloud") return machineIconStyle(machine)?.symbol === "cloud";
+  if (machineFilter === "linux") {
+    if (provider) return provider === "local";
+    if (reading?.local_targets?.includes(machine)) return true;
+  }
   return machineFilterTargets[machineFilter].has(machine);
 }
 
-function queueRowMatches(row) {
+function queueRowMatches(row, reading) {
   const targets = row.targets?.length ? row.targets : [row.machine];
-  return targets.some(machineMatches);
+  return targets.some(machine => machineMatches(machine, reading, row.target_providers?.[machine]));
 }
 
 function visibleQueueRows(reading) {
@@ -4715,7 +4720,7 @@ function visibleQueueRows(reading) {
     if (row.kind === "held") position = row.position;
     else if (isNumberedWaiter(row)) position = row.place ?? position + 1;
     const place = row.kind === "cloud" ? "cloud" : row.place === 0 ? "—" : String(position);
-    return queueRowMatches(row) ? [{row, place}] : [];
+    return queueRowMatches(row, reading) ? [{row, place}] : [];
   });
 }
 // The taken bar under the memory bar: the part inside the cap, then the part over it, past the dashed cap line.

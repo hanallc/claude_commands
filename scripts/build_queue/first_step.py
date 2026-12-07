@@ -289,7 +289,9 @@ def run_gate_with_placement(
             if not assignment_matches_request(previous, request):
                 raise wire.AdmissionUnavailable('the gate assignment does not match the request')
             destination = previous.destination
-            mac_linux = destination.provider == 'ssh' and destination.target == 'mac-linux'
+            mac_linux = placement.is_saved_gate_guest_destination(destination)
+            if destination.provider == "ssh" and not mac_linux:
+                return result
             retry_notice = ''
             if result.returncode == GATE_PRELAUNCH_REFUSED_STATUS:
                 refusal = read_gate_claim_failure(assignment_file, request)
@@ -426,17 +428,38 @@ def gate_targets(command: Sequence[str], source: Path, requested: str = "", *,
 
 def pinned_gate_targets(selected: placement.GateTargets, pin: RunPin) -> placement.GateTargets:
     """Keep only the AWS targets for a pinned run, or refuse a pin that no AWS target can take (List 931)."""
-    from scripts.lib.build_steps import gate_target_kind
+    from scripts.build_targets.gate_targets import caller_gate_registry, is_gate_scaler
 
     if (refusal := _gate_pin_module().read_pin_refusal(pin)) is not None:
         raise FirstStepRefused(refusal)
     reason = f'gate.py {pin.words()} runs only on AWS'
-    previous = dict(selected.exclusions)
-    names = tuple(name for name in selected.names if gate_target_kind(name) not in ('natedev', 'mac-linux'))
+    scaler_names = {target.name for target in caller_gate_registry() if is_gate_scaler(target)}
+    names = tuple(name for name in selected.names if name in scaler_names)
     if not names:
-        raise FirstStepRefused(f"{reason}: {previous.get('aws', 'AWS is not a target of this run')}")
-    return placement.GateTargets(names, tuple((machine, previous.get(machine, reason))
-        for machine in placement.GATE_MACHINES if machine != 'aws'), selected.caller_supplied)
+        detail = dict(selected.exclusions).get(placement.SCALER_GATE_REASON_LABEL, 'AWS is not a target of this run')
+        raise FirstStepRefused(f"{reason}: {detail}")
+    return selected.restrict(names, reason, retained_labels=frozenset({placement.SCALER_GATE_REASON_LABEL}))
+
+
+def local_gate_name() -> str:
+    """Read the local provider or refuse the gate with the registry error."""
+    from scripts.build_targets import gate_targets as gate_selection
+
+    try:
+        return gate_selection.local_gate_name()
+    except conf.Unusable as error:
+        raise FirstStepRefused(str(error)) from error
+
+
+def restrict_local_gate_targets(targets: placement.GateTargets, flag: str) -> placement.GateTargets:
+    """Require the configured local provider for a local-only gate."""
+    from scripts.build_targets.gate_targets import local_only_reason
+
+    local = local_gate_name()
+    reason = local_only_reason(flag, local)
+    if local not in targets.names:
+        raise FirstStepRefused(reason)
+    return targets.restrict((local,), reason, retained_labels=frozenset({placement.LOCAL_GATE_REASON_LABEL}))
 
 
 @contextmanager
@@ -454,13 +477,18 @@ def report_parent_gate_targets(parent: client.OuterReservation) -> Generator[Non
                 connection = scope.enter_context(socket(AF_UNIX, SOCK_STREAM))
                 connection.settimeout(records.read_memory_config(report=False).query_timeout_seconds)
                 connection.connect(str(path))
-                targets = placement.GateTargets((), ()).restrict(("natedev",), PARENT_RESERVATION)
+                try:
+                    local = local_gate_name()
+                except FirstStepRefused:
+                    local = placement.LOCAL_GATE_REASON_LABEL
+                targets = placement.GateTargets((), ()).restrict((local,), PARENT_RESERVATION,
+                    retained_labels=frozenset({placement.LOCAL_GATE_REASON_LABEL}))
                 request = ParentGateTargets(parent.reservation, targets)
                 connection.sendall(wire.encode_request(request).encode())
                 with connection.makefile("rb") as stream:
                     if not isinstance(wire.parse_reply(stream.readline()), wire.Ok):
                         scope.close()
-            except (OSError, ValueError, conf.Unusable):
+            except (OSError, ValueError):
                 scope.close()
         yield
 
@@ -487,15 +515,11 @@ def _gate_placement_command(command: Sequence[str]) -> tuple[str, ...]:
 def _gate_request(command: Sequence[str], source: Path, targets: placement.GateTargets,
                   owner: wire.Owner, position: CopyQueuePosition, run: wire.RunIdentity,
                   sidecar: Path, replaces: tuple[wire.RunIdentity, ...] = ()) -> wire.PlacementRequest:
-    from scripts.build_targets.gate_targets import natedev_only_flag, home_only_reason, scaler_candidate
+    from scripts.build_targets.gate_targets import is_gate_scaler, local_only_flag, scaler_candidate
 
     arguments = _gate_placement_command(command)
-    flag = natedev_only_flag(arguments)
-    if flag is not None:
-        reason = home_only_reason(flag)
-        if "natedev" not in targets.names:
-            raise FirstStepRefused(reason)
-        targets = targets.restrict(("natedev",), reason)
+    if (flag := local_only_flag(arguments)) is not None:
+        targets = restrict_local_gate_targets(targets, flag)
     local = replace(_program_request(command, source, owner, position, run, replaces=replaces).refresh(), sidecar=str(sidecar),
                     trace_sampling=wire.ProcessTreeTraceSampling())
     tree_key = treekey.tree_key(str(source))
@@ -522,8 +546,9 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
         candidates.extend(named)
     constraints = placement.PlacementConstraints(source_key, arguments, str(source), '', session,
         tuple(candidates), command_kind='final')
-    has_scaler = any(candidate.destination.provider == "scaler" for candidate in candidates)
-    exclusions = tuple((machine, reason) for machine, reason in targets.exclusions if machine != "aws" or not has_scaler)
+    has_scaler = any(is_gate_scaler(scalers[name]) for name in ordered_names if name in scalers)
+    exclusions = tuple((label, reason) for label, reason in targets.exclusions
+                       if label != placement.SCALER_GATE_REASON_LABEL or not has_scaler)
     identity = replace(local.identity, gate_targets=replace(targets, names=tuple(ordered_names), exclusions=exclusions))
     route = (target_config.PinnedTarget(targets.names[0]) if len(targets.names) == 1
              else target_config.ANY_ELIGIBLE_TARGET)
@@ -586,7 +611,7 @@ def admitted_run(command: Sequence[str], source: Path, *,
     replaces names waiting runs of the caller's unit; this run takes the earliest of their places (List 590).
     """
     gate = command_program(command) in GATE_SCRIPTS
-    from scripts.build_targets.gate_targets import caller_gate_targets, is_claude_gate_source, natedev_only_flag
+    from scripts.build_targets.gate_targets import caller_gate_targets, is_claude_gate_source, local_only_flag
 
     selection = caller_gate_targets(targets) if isinstance(targets, tuple) else targets
     names = selection.names if selection is not None else ()
@@ -607,8 +632,8 @@ def admitted_run(command: Sequence[str], source: Path, *,
         return
     if gate and place_unnamed_gate and not names:
         selection = gate_targets(command, source)
-        if not selection.names and natedev_only_flag(tuple(command)) is not None and is_claude_gate_source(source):
-            selection = replace(selection, names=("natedev",))
+        if not selection.names and local_only_flag(tuple(command)) is not None and is_claude_gate_source(source):
+            selection = replace(selection, names=(local_gate_name(),))
     start = records.process_start_time(os.getpid())
     if start is None:
         raise FirstStepRefused('the command has no live process identity')

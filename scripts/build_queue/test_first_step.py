@@ -31,7 +31,7 @@ from scripts.production import gate
 from scripts.lib import build_folders, conf
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.build_steps import (
-    CLAIM_FAILURE_SUFFIX, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, command_job, gate_target_kind,
+    CLAIM_FAILURE_SUFFIX, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, command_job,
 )
 from scripts.mac_test import claim_state
 from scripts.message.session_send_test_support import forbid_real_sender
@@ -411,6 +411,7 @@ class FirstStepTests(unittest.TestCase):
         command = (*GATE_COMMAND, "--box-type", "c7a.8xlarge")
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
+            _ = register_scaler(fixture)
             with mock.patch("scripts.aws_target.gate_pin.read_pin_refusal", return_value=None):
                 with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev,claude-aws"}):
                     pinned = first_step.gate_targets(command, source=source)
@@ -534,7 +535,8 @@ class FirstStepTests(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}):
                     selected = gate.gate_placement_targets(args, source)
                 excluded = dict(selected.exclusions)
-                startable = tuple(name for name in selected.names if (gate_target_kind(name) or "aws") not in excluded)
+                labels = {"natedev": "natedev", "mac-linux": "mac-linux", "claude-aws": "aws"}
+                startable = tuple(name for name in selected.names if labels[name] not in excluded)
                 self.assertEqual(startable, expected)
 
     def test_nightly_uses_the_registry_even_with_caller_targets(self) -> None:

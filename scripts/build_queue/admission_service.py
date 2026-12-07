@@ -387,8 +387,8 @@ def confirms_guest_run(assignment: placement.PlacementAssignment,
                        evidence: execution_identity.ExecutionEvidence) -> bool:
     """Use execution evidence that matches the assigned guest and attempt."""
     destination = assignment.destination
-    if (destination.target != "mac-linux" or destination.provider != "ssh"
-            or not assignment.attempt or not isinstance(evidence, execution_identity.ObservedExecution)):
+    if (not is_mac_linux_guest(destination) or not assignment.attempt
+            or not isinstance(evidence, execution_identity.ObservedExecution)):
         return False
     identity = evidence.identity
     return (identity.host == destination.host and identity.pid > 0 and bool(identity.start_time)
@@ -401,38 +401,48 @@ class MacLinuxReadyForProbe:
     """The guest is enabled and its backoff permits a reading."""
 
     registry: conf.ConfigRead
+    target: target_config.SshTarget
     failed_at: float
 
 
-def mac_linux_backoff(now: float) -> MacLinuxReadyForProbe | placement.TemporaryExclusion:
+def mac_linux_backoff(now: float, *, key: placement.HostEvidenceKey | None = None
+                      ) -> MacLinuxReadyForProbe | placement.TemporaryExclusion:
     from scripts.mac_test import eligibility
 
     try:
-        registry = _provider_configuration().read("build_targets")
-        target = records.effective_target(eligibility.MAC_LINUX_TARGET,
-            placement.ConfiguredProviderSettings(), configuration=registry)
+        configuration = _provider_configuration()
+        registry = configuration.read("build_targets")
+        if key is None:
+            registered = target_config.read_targets(purpose=target_config.RegistryRead.PLACEMENT, configuration=registry)
+            guests = tuple(target for target in registered if target_config.is_gate_guest(target))
+            target = guests[0] if len(guests) == 1 else None
+        else:
+            target = configuration.target(key.destination.target, key.settings)
         if not isinstance(target, target_config.SshTarget):
             return placement.TemporaryExclusion("mac_linux_unregistered")
         if target.platform != "linux":
             return placement.TemporaryExclusion("mac_linux_settings_unreadable")
-        if not eligibility.mac_linux_enabled(registry):
+        if isinstance(target_config.enabled_lane_limit(registry, target.name, "claude_commands"),
+                      target_config.ClosedLane):
             return placement.TemporaryExclusion("mac_linux_off")
     except (OSError, ValueError):
         return placement.TemporaryExclusion("mac_linux_settings_unreadable")
+    # The SSH adapter keeps guest backoff in its original state directory.
+    state_target = eligibility.MAC_LINUX_TARGET
     try:
-        backoff = eligibility.read_backoff(now, eligibility.MAC_LINUX_TARGET, strict=True)
+        backoff = eligibility.read_backoff(now, state_target, strict=True)
         if isinstance(backoff, eligibility.ActiveBackoff):
             return placement.TemporaryExclusion("mac_linux_backoff")
         if isinstance(backoff, eligibility.UnreadableBackoff):
             return placement.TemporaryExclusion("mac_linux_backoff_unreadable")
-        failed_at = eligibility.backoff_path(eligibility.MAC_LINUX_TARGET).stat().st_mtime
+        failed_at = eligibility.backoff_path(state_target).stat().st_mtime
     except target_config.ConfigError:
         return placement.TemporaryExclusion("mac_linux_unregistered")
     except FileNotFoundError:
         failed_at = float("-inf")
     except OSError:
         return placement.TemporaryExclusion("mac_linux_backoff_unreadable")
-    return MacLinuxReadyForProbe(registry, failed_at)
+    return MacLinuxReadyForProbe(registry, target, failed_at)
 
 
 @dataclass(frozen=True)
@@ -2709,7 +2719,7 @@ CLOUD_SLOTS_FULL = placement.TemporaryExclusion("cloud slots full")
 
 
 def is_mac_linux_guest(destination: placement.PlacementDestination) -> bool:
-    return destination.provider == "ssh" and destination.target == "mac-linux"
+    return placement.is_saved_gate_guest_destination(destination)
 
 
 @dataclass(frozen=True)
@@ -4022,7 +4032,7 @@ class AdmissionServer:
         running = self._scaler_fallback_waits()
         return [(path, row) for path, row in ordered if row.get("move_id") not in running
                 and (row.get("move_id") not in hidden
-                     or any(candidate.destination.target == "mac-linux"
+                     or any(is_mac_linux_guest(candidate.destination)
                             for candidate in candidates.get(records.waiter_owner(row), ())))]
 
     @property
@@ -5513,7 +5523,8 @@ class AdmissionServer:
         eligible = {item.destination.target for item in candidates
                     if not isinstance(item.eligibility, placement.FixedExclusion) or item.eligibility.reason in off}
         # A saved refusal explains the original route. Report the current lane state.
-        omitted = not candidates and targets is not None and dict(targets.exclusions).get("aws") in off
+        omitted = (not candidates and targets is not None
+                   and dict(targets.exclusions).get(placement.SCALER_GATE_REASON_LABEL) in off)
         if not eligible and not omitted:
             return records.NoAwsGateRefusal()
         lanes = {name: open_lane for name, open_lane in providers.scaler_lanes_open.items() if omitted or name in eligible}
@@ -5696,7 +5707,9 @@ class AdmissionServer:
                 remote.append(records.RunningStep("", "", "gate", "", 0,
                     records.RemoteMemoryUnavailable("remote memory is unavailable"), pid=records.PidNotRecorded(),
                     started_at=saved.permission.consumed_at, assignment_host=assignment.destination.host,
-                    assignment_target="mac-linux",
+                    assignment_target=assignment.destination.target,
+                    placement_candidates=(placement.CandidateEligibility(assignment.destination,
+                        placement.TemporaryExclusion(GUEST_CLEANUP_UNCONFIRMED)),),
                     execution=execution_identity.ExecutionEvidenceUnavailable(GUEST_CLEANUP_UNCONFIRMED, now),
                     mac_placement=f"{assignment.episode}/{assignment.attempt}",
                     what=_guest_slot_name(assignment, request)))
@@ -5719,7 +5732,7 @@ class AdmissionServer:
             current = isinstance(saved.state, placement.CurrentAssignment)
             if not current and not retained:
                 continue
-            guest = assignment.destination.target == "mac-linux"
+            guest = is_mac_linux_guest(assignment.destination)
             holder = saved.holder
             identity = self._placement_identity(request)
             job = identity.job
@@ -6491,7 +6504,7 @@ class AdmissionServer:
         if key.destination.provider == "scaler":
             # The AWS reading reads the spend ledger and can call AWS, so it lives for the AWS call limit.
             return _aws_call_limit()
-        if key.destination.provider == "ssh" and key.destination.target == "mac-linux":
+        if is_mac_linux_guest(key.destination):
             from scripts.build_targets.mac_linux import GUEST_REF_TIMEOUT_SECONDS
 
             return GUEST_REF_TIMEOUT_SECONDS
@@ -6639,14 +6652,14 @@ class AdmissionServer:
     def _request_mac_linux_evidence(self, request: wire.PlacementRequest,
                                     key: placement.HostEvidenceKey) -> placement.HostEvidence:
         from scripts.build_targets import mac_linux
-        from scripts.mac_test import claim_state, eligibility, mac_test
+        from scripts.mac_test import claim_state, mac_test
 
         now = self.clock.now()
         if (any(_holds_consumed_guest_slot(saved) for saved in self.assignments.values())
                 or any(is_mac_linux_guest(self.assignments[attempt].assignment.destination)
                        for episode, attempt in self.current_assignments.items() if episode != request.episode)):
             return placement.FreshHostEvidence(key, now, "", placement.TemporaryExclusion("busy"))
-        backoff = mac_linux_backoff(now)
+        backoff = mac_linux_backoff(now, key=key)
         if isinstance(backoff, placement.TemporaryExclusion):
             return placement.FreshHostEvidence(key, now, "", backoff)
         try:
@@ -6677,7 +6690,7 @@ class AdmissionServer:
         if isinstance(self.last_usable_configuration, records.MemoryConfig):
             reader = self._host_evidence_reader(key, self.last_usable_configuration.waiting_pass_seconds)
             try:
-                guest = mac_linux.read_ssh_identity(conf.read(eligibility.mac_linux_target(backoff.registry).settings))
+                guest = mac_linux.read_ssh_identity(conf.read(backoff.target.settings))
             except (mac_linux.GuestUnavailable, OSError, ValueError):
                 return current
             latest, result = reader.worker.guest_evidence(key, guest, check)
@@ -7173,11 +7186,11 @@ class AdmissionServer:
         return placement.FreshHostEvidence(*evidence, probe_answered=probe_answered)
 
     def _read_mac_linux_guest(self, key: placement.HostEvidenceKey) -> placement.HostEvidence:
-        from scripts.build_targets import mac_linux
+        from scripts.build_targets import build_targets, mac_linux
         from scripts.mac_test import mac_test, offload
 
         started_at = self.clock.now()
-        backoff = mac_linux_backoff(started_at)
+        backoff = mac_linux_backoff(started_at, key=key)
         if isinstance(backoff, placement.TemporaryExclusion):
             return placement.FreshHostEvidence(key, started_at, "", backoff)
         block = mac_test.blocking_claim_block(mac_test.state_paths(), key.session)
@@ -7185,7 +7198,11 @@ class AdmissionServer:
             return placement.FreshHostEvidence(key, started_at, "", placement.TemporaryExclusion("blocked"))
         declined = placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER)
         try:
-            settings = mac_linux.read_settings(backoff.registry)
+            if (placement.is_legacy_gate_guest_target(backoff.target.name)
+                    and isinstance(key.settings, placement.ConfiguredProviderSettings)):
+                settings = mac_linux.read_settings(backoff.registry)
+            else:
+                settings = build_targets.read_gate_guest_settings(backoff.target, backoff.registry)
         except (mac_linux.GuestUnavailable, OSError, ValueError) as error:
             return placement.HostEvidenceUnavailable(key, started_at, str(error))
         if settings.ssh_hops[1] != key.destination.host:
@@ -9983,10 +10000,10 @@ done
                     and isinstance(evidence.identity, execution_identity.GuestExecution)):
                 if confirmed:
                     saved = replace(saved, guest_start=evidence.identity, guest_execution_observed=True)
-            elif (assignment.destination.target != "mac-linux" or isinstance(saved.permission, placement.PermissionConsumed)
+            elif (not is_mac_linux_guest(assignment.destination) or isinstance(saved.permission, placement.PermissionConsumed)
                     or not isinstance(evidence, execution_identity.ObservedExecution)):
                 self.execution_evidence[key] = evidence
-                if assignment.destination.target == "mac-linux" and isinstance(evidence, execution_identity.ObservedExecution):
+                if is_mac_linux_guest(assignment.destination) and isinstance(evidence, execution_identity.ObservedExecution):
                     saved = replace(saved, guest_execution_observed=True)
             if confirmed and isinstance(saved.confirmed_guest_start, records.GuestStartNotRecorded):
                 saved = replace(saved, confirmed_guest_start=records.ConfirmedGuestStart(self.clock.now()))
@@ -11409,9 +11426,9 @@ done
         # A hung Mac or local worker must not block the reload past the systemd watchdog (List 1066).
         # The threads are daemon threads, so the exec or the exit ends a thread that is still alive.
         joins = [recovery.thread for recovery in recoveries]
-        joins.extend(worker.thread for (provider, target), worker in self.host_targets.items()
+        joins.extend(worker.thread for worker in self.host_targets.values()
                      # Other SSH and scaler workers can wait on locks outside this service.
-                     if provider == "local" or provider == "mac" or target == "mac-linux")
+                     if worker.key.destination.provider in ("local", "mac") or is_mac_linux_guest(worker.key.destination))
         _join_within_watchdog(joins)
         if not isinstance(self.system_reader, NoSystemReader):
             self.system_reader.close()
