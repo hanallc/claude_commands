@@ -3343,7 +3343,8 @@ class AnswerSourceTests(unittest.TestCase):
             status=change_page.DeliveryStatus(self.review), review_records=list_page.LinkedReviewRead.FROM_DISK)
         self.assertIn(b'value="read">Mark read</button>', detail)
         read = the_list.mark_read(KEEPER.id, item.id, source=the_list.PAGE_SOURCE)
-        self.assertIs(read.state, the_list.ItemState.WORKING)
+        # List 2495: Mark read on the last answer closes the question.
+        self.assertIs(read.state, the_list.ItemState.CLOSED)
         self.assertEqual(the_list.unread_answer_ids(read), frozenset())
 
     def test_filed_reply_round_trips_its_verified_origins(self) -> None:
