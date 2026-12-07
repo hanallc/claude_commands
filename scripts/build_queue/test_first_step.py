@@ -54,11 +54,10 @@ def forbid_admission_calls() -> AbstractContextManager[object]:
 def gate_source(fixture: PlacementFixture, repository: str, *, enabled: str = "on") -> Path:
     """Give the gate a private registry and repository origin."""
     _ = write_config_fixture(fixture.root / "build_targets.conf",
-        "targets=mac-linux,natedev,mac,hana-aws\n"
+        "targets=mac-linux,natedev,mac\n"
         + f"enabled.mac-linux={enabled}\n")
     _ = write_config_fixture(fixture.root / "mac_linux.conf",
         "ssh.hops=fixture-mac fixture-guest\nguest.user=fixture\n")
-    _ = write_config_fixture(fixture.root / "hana_aws.conf")
     source = fixture.root / (".claude" if repository == "claude_commands" else repository)
     source.mkdir()
     for command in (("init", "-q"), ("remote", "add", "origin", f"https://example.invalid/{repository}.git"),
@@ -802,7 +801,7 @@ class FirstStepTests(unittest.TestCase):
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
             configured = conf.read("build_targets").text("targets").split(",")
-            expected = tuple(name for name in configured if name not in ("mac", "hana-aws"))
+            expected = tuple(name for name in configured if name != "mac")
             with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "", client.RESERVED_STEP_ENV: ""}):
                 if use_default:
                     targets = first_step.gate_targets(command, source=source)
@@ -816,7 +815,7 @@ class FirstStepTests(unittest.TestCase):
                     for explicit in (modules, promote):
                         self.assertEqual(first_step.gate_targets(explicit, source=source, requested="natedev").names,
                                          ("natedev",))
-                    _ = write_config_fixture(fixture.root / "build_targets.conf", "targets=natedev,mac,hana-aws\n")
+                    _ = write_config_fixture(fixture.root / "build_targets.conf", "targets=natedev,mac\n")
                     self.assertEqual(first_step.gate_targets(GATE_COMMAND, source=source).names, ("natedev",))
                     _ = write_config_fixture(fixture.root / "build_targets.conf", "targets=" + ",".join(configured) + "\n")
                 else:
