@@ -29,7 +29,7 @@ from scripts.production import unit_lookup
 from scripts.herdr.herdr import HerdrPlace
 from scripts.direct import plan_history
 from scripts.production import staff
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file, unit_membership
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file, private_publication_peer, unit_membership
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
@@ -63,6 +63,7 @@ class StyleUnitsTests(unittest.TestCase):
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         self.database = self.root / "ledger.sqlite"
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        _ = self.enterContext(private_publication_peer(self.root))
         self.enterContext(patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN}))
         self.doc = self.root / "style-production.md"
         _ = self.doc.write_text("# Production\n- **Merge branch:** main\n")
