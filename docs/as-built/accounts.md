@@ -268,7 +268,8 @@ The pencil opens the max context editor.
 The stepper moves in 25k steps from 200k to 950k.
 The edit tooltip shows the window and compaction point for the draft.
 Default sits beside Save and shows the role's default compaction point.
-Default changes the draft to the role default and stays disabled when the draft equals that default.
+Default sets the draft to automatic and disables the button.
+An explicit draft keeps Default enabled, even if both show the same number.
 Save writes `auto` for a default draft, which lets Claude choose the window at launch.
 For an explicit draft, Save adds the token reserve to the displayed value and writes the window to the model registry.
 Save validates the complete section before it writes.

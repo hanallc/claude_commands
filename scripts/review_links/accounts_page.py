@@ -534,8 +534,6 @@ CLAUDE_DEFAULT_CONTEXT_WINDOW = 400_000
 CONTEXT_DEFAULT_TRIGGER = context_usage.trigger_tokens(CLAUDE_DEFAULT_CONTEXT_WINDOW)
 CONTEXT_DEFAULT_TIP = (f"Claude default: no saved value. Claude's {CLAUDE_DEFAULT_CONTEXT_WINDOW:,} window "
                        f"compacts at about {CONTEXT_DEFAULT_TRIGGER:,}")
-# The save reply uses zero for the default. Explicit windows are positive.
-CONTEXT_DEFAULT_RECEIPT = 0
 CONTEXT_MAX = CONTEXT_MIN + (autocompact.HIGHEST - CONTEXT_RESERVE - CONTEXT_MIN) // CONTEXT_STEP * CONTEXT_STEP
 
 
@@ -562,43 +560,28 @@ class RoleCountsOnly(StrEnum):
 @dataclass(frozen=True)
 class ContextWindowSaved:
     role: models_registry.CompactRole
-    window: int
+    window: models_registry.CompactWindow
     notice: str = ""
-
-
-def _save_context_default(role: models_registry.CompactRole) -> models_registry.SavedRegistry:
-    path = models_registry.registry_path()
-    before = models_registry.registry_text(path)
-    changes = [registry_rows.RowChange(models_registry.COMPACT_WINDOWS, role, f"{role}={autocompact.AUTO}")]
-
-    def edit(text: str) -> str:
-        windows = models_registry.checked_compact_windows(text)
-        if windows.get(role, autocompact.AUTO) == autocompact.AUTO:
-            return text
-        return registry_rows.replay(text, changes, False)
-
-    return models_registry.save_registry(path, before, edit(before), f"restore the default {role} auto-compact window",
-                                         edit_latest=edit, read_after_failed_publish=True)
 
 
 def save_context(role: str, tokens: str) -> ContextWindowSaved | Refused | SaveFailed:
     if role not in models_registry.COMPACT_ROLES:
         return Refused("Choose a role for max context.")
     try:
+        requested: models_registry.CompactWindow
         if tokens == autocompact.AUTO:
-            saved = _save_context_default(role)
+            requested = models_registry.AutomaticWindow.AUTO
         else:
             if re.fullmatch(r"[0-9]{6}", tokens) is None:
                 return Refused("Choose a max context in whole thousands.")
             trigger = int(tokens)
             if not CONTEXT_MIN <= trigger <= CONTEXT_MAX or trigger % 1_000:
                 return Refused(f"Choose a max context from {CONTEXT_MIN // 1_000}k to {CONTEXT_MAX // 1_000}k in whole thousands.")
-            saved = models_registry.save_compact_window(role, trigger + CONTEXT_RESERVE)
-        window = RoleContextWindows.from_registry(saved.text).windows.get(role)
-        if window is None:
-            if tokens != autocompact.AUTO:
-                raise ValueError(f"The registry has no saved max context for {role}.")
-            window = CONTEXT_DEFAULT_RECEIPT
+            requested = trigger + CONTEXT_RESERVE
+        saved = models_registry.save_compact_window(role, requested)
+        window = RoleContextWindows.from_registry(saved.text).windows.get(role, models_registry.AutomaticWindow.AUTO)
+        if window is models_registry.AutomaticWindow.AUTO and requested is not models_registry.AutomaticWindow.AUTO:
+            raise ValueError(f"The registry has no saved max context for {role}.")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return SaveFailed(f"Max context could not be saved. {error}")
     if saved.publication is models_registry.RegistryPublication.UNCONFIRMED:
@@ -1255,7 +1238,7 @@ def _context_cell_markup(role: models_registry.CompactRole, current: int | None)
                         f' data-context-draft="{draft_tokens}" aria-live="polite"', text, draft_tip)
     at_min = " disabled" if value <= CONTEXT_MIN else ""
     at_max = " disabled" if value >= CONTEXT_MAX else ""
-    default_disabled = " disabled" if value == CONTEXT_DEFAULT_TRIGGER else ""
+    default_disabled = " disabled" if current is None else ""
     save_disabled = " disabled" if current is not None and not CONTEXT_MIN <= draft_value <= CONTEXT_MAX else ""
     return (f'<td class="right" data-context-cell="{role}">' + saved + f'<div data-context-editor="{role}">'
                  + f'<button type="button" class="mv-action" data-context-step="-1"'
@@ -1268,12 +1251,12 @@ def _context_cell_markup(role: models_registry.CompactRole, current: int | None)
                  + f'<button type="button" class="mv-action" data-context-save{save_disabled}>Save</button></div></td>')
 
 
-def with_saved_context(page: bytes, role: models_registry.CompactRole, window: int) -> bytes:
+def with_saved_context(page: bytes, role: models_registry.CompactRole, window: models_registry.CompactWindow) -> bytes:
     """Update the cached cell for one confirmed save."""
     before, cell, remainder = page.partition(f'<td class="right" data-context-cell="{role}">'.encode())
     if not cell:
         return page
-    current = None if window == CONTEXT_DEFAULT_RECEIPT else window
+    current = None if window is models_registry.AutomaticWindow.AUTO else window
     return before + _context_cell_markup(role, current).encode() + remainder.partition(b"</td>")[2]
 
 
@@ -2601,7 +2584,8 @@ QUOTA_PANEL = ('<div class="quota-panel" id="quota-panel" role="dialog" aria-lab
 
 SCRIPT = page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + "(() => {\n" + (
     f"const contextMin={CONTEXT_MIN}, contextMax={CONTEXT_MAX}, contextStep={CONTEXT_STEP}, contextReserve={CONTEXT_RESERVE};\n"
-    + f"const contextDefaultTrigger={CONTEXT_DEFAULT_TRIGGER}, contextDefaultReceipt={CONTEXT_DEFAULT_RECEIPT};\n"
+    + f"const contextDefaultTrigger={CONTEXT_DEFAULT_TRIGGER};\n"
+    + f"const contextDefaultReceipt={json.dumps(models_registry.AutomaticWindow.AUTO)};\n"
     + f"const contextAuto={json.dumps(autocompact.AUTO)}, contextDefaultTip={json.dumps(CONTEXT_DEFAULT_TIP)};\n"
 ) + r"""
 let view = document.querySelector('[data-accounts]');
@@ -2622,14 +2606,14 @@ function setContextDraft(editor,tokens){
  draft.nextElementSibling.textContent=automatic ? contextDefaultTip : contextSaveTip(shown);
  editor.querySelector('[data-context-step="-1"]').disabled=value<=contextMin;
  editor.querySelector('[data-context-step="1"]').disabled=value>=contextMax;
- editor.querySelector('[data-context-default]').disabled=value===contextDefaultTrigger;
+ editor.querySelector('[data-context-default]').disabled=automatic;
  editor.querySelector('[data-context-save]').disabled=!automatic && (shown<contextMin || shown>contextMax);
  showCountTooltip(hoveredCountCell ?? countCell(document.activeElement));
 }
 function restoreContextDraft(editor){
  const saved=editor.closest('td').querySelector('[data-context-value]');
- const window=Number(saved.dataset.contextValue);
- setContextDraft(editor,window ? window-contextReserve : contextAuto);
+ const window=saved.dataset.contextValue;
+ setContextDraft(editor,window==='' ? contextAuto : Number(window)-contextReserve);
 }
 async function saveContext(editor,button,tokens){
  const fallback='Max context could not be saved.';

@@ -2576,7 +2576,7 @@ window.fetch=(url,options)=>{
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_max_context_default_changes_the_draft_until_save(self) -> None:
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
-        _ = registry.write_text("[compact_windows]\nproducer=383000\nunit=auto\n", encoding="utf-8")
+        _ = registry.write_text("[compact_windows]\nproducer=400000\nunit=auto\n", encoding="utf-8")
         with patch.object(accounts, "read_status", return_value=sort_reading()):
             markup = accounts_page.page()
         posts: list[bytes] = []
@@ -2590,7 +2590,7 @@ window.fetch=(url,options)=>{
  const errors=[];
  const check=(ok,label)=>{if(!ok) throw Error(label);};
  try{
-  document.querySelector('[data-context-edit]').click();
+  const pencil=document.querySelector('[data-context-edit]');
   const units=document.querySelector('[data-context-editor="unit"]');
   const producers=document.querySelector('[data-context-editor="producer"]');
   const unitDefault=units.querySelector('[data-context-default]');
@@ -2599,11 +2599,16 @@ window.fetch=(url,options)=>{
   const saved=document.querySelector('#context-value-producers');
   const save=producers.querySelector('[data-context-save]');
   check(unitDefault.textContent==='Default (367k)' && unitDefault.disabled,'The inherited value disables Default.');
-  check(!useDefault.disabled && draft.textContent==='350k','The override enables Default.');
+  check(!useDefault.disabled && draft.textContent==='367k','The explicit 400k window enables Default on load.');
   check(useDefault.nextElementSibling===save,'Default sits beside Save.');
+  pencil.click();
   useDefault.click();
   check(draft.textContent==='367k' && useDefault.disabled,'Default sets the draft and disables its button.');
-  check(saved.textContent==='350k' && !save.disabled,'Default leaves the saved value until Save.');
+  check(saved.dataset.contextValue==='400000' && !save.disabled,'Default leaves the saved window until Save.');
+  pencil.click();
+  pencil.click();
+  check(!useDefault.disabled && draft.dataset.contextDraft==='367000','Reopening restores the explicit draft and enables Default.');
+  useDefault.click();
   producers.querySelector('[data-context-step="1"]').click();
   check(draft.textContent==='375k' && !useDefault.disabled,'A step away from Default enables it.');
   useDefault.click();
@@ -2628,8 +2633,10 @@ window.fetch=(url,options)=>{
         cache = serve.AccountsPageCache()
         with patch.object(accounts, "read_status", return_value=sort_reading()):
             cache.page = accounts_page.page()
-            self.assertEqual(cache.save_context("producer", "auto"),
-                             accounts_page.ContextWindowSaved("producer", accounts_page.CONTEXT_DEFAULT_RECEIPT))
+            saved = cache.save_context("producer", "auto")
+            assert isinstance(saved, accounts_page.ContextWindowSaved)
+            self.assertIs(saved.window, models_registry.AutomaticWindow.AUTO)
+            self.assertEqual(json.dumps({"window": saved.window}), '{"window": 0}')
             fresh = accounts_page.page()
 
         self.assertEqual(models_registry.checked_compact_windows(registry.read_text(encoding="utf-8")),
