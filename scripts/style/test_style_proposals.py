@@ -29,6 +29,7 @@ from typing import cast, final, override
 from unittest import mock
 
 
+from scripts.prioritize import renumber as ranking
 from scripts.style import rules
 from scripts.style import coverage_report
 from scripts.style import style_ledger
@@ -44,7 +45,7 @@ from scripts.production import proposal_issue
 from scripts.production import proposals_table
 from scripts.production.issues import Issue, frontmatter, open_issues
 from scripts.style.ledger_test_support import style_staff_fixture, style_unit_id
-from scripts.style.style_proposals import FilingResult
+from scripts.style.style_proposals import FilingResult, proposal_command, renumber as renumber_issues
 from scripts.production.staff_test_support import isolated_staff_file, recorded_unit, fixture_member, fixture_runtime_id
 from scripts.production import record_store, staff, unit_names
 
@@ -212,6 +213,18 @@ class StyleProposalsTests(unittest.TestCase):
                     self.assertEqual(reader.sources, {})
             self.assertEqual(reader.source("src/missing.rs"), "")
             self.assertEqual(reader.sources, {"src/missing.rs": ""})
+
+    def test_start_uses_the_issue_writer_without_a_subprocess(self) -> None:
+        issue = self.root / "started.md"
+        _ = issue.write_text("---\nstatus: open\nstage: backlog\nreview_state: waiting\n---\n# Decision\n")
+        with mock.patch.object(subprocess, "run", side_effect=AssertionError("start launched a subprocess")):
+            proposal_command("start", str(issue))
+            before = record_store.file_stamp(issue)
+            proposal_command("start", str(issue))
+            self.assertEqual(record_store.file_stamp(issue), before)
+        fields = frontmatter(issue)
+        self.assertEqual(fields["stage"], ["active"])
+        self.assertNotIn("review_state", fields)
 
     def test_proposal_blob_git_failures_are_not_absence(self) -> None:
         with self.ledger() as ledger:
@@ -1063,6 +1076,10 @@ class StyleProposalsTests(unittest.TestCase):
             _ = ledger.ticket_merge("1")
             style_proposals.complete(ledger)
             self.assertEqual(frontmatter(issue)["status"], ["open"])
+            with self.subTest(proposal="unchanged"), mock.patch.object(
+                    style_proposals, "close_finished_decision", wraps=style_proposals.close_finished_decision) as close:
+                style_proposals.complete(ledger)
+                close.assert_not_called()
             _ = ledger.decline_findings((second.finding_id,), "Keep the second", style_ledger.WaiveByPerson("user"))
             style_proposals.complete(ledger)
             self.assertEqual(frontmatter(issue)["status"], ["closed"])
@@ -1215,7 +1232,7 @@ class StyleProposalsTests(unittest.TestCase):
             _ = recorded_unit(actor, unit_name or f"sample-style-{family}", self.root / actor / family, doc,
                               plan=f"docs/style-production/units/{family}-unit.md")
         standing = add_style.StandingStyleProduction(self.repo, actor, doc.parent.parent, doc, "main")
-        _ = self.enterContext(mock.patch.object(style_proposals, "configured_style_production", return_value=standing))
+        _ = self.enterContext(mock.patch.object(add_style, "configured_style_production", return_value=standing))
         _ = self.enterContext(mock.patch.object(style_proposals, "unit_file_holders", return_value={}))
         scopes: dict[str, unit_plans.PilotScope] = {family: unit_plans.AllCrates() for family in families}
         _ = self.enterContext(mock.patch.object(style_proposals, "family_pilot_scopes", return_value=scopes))
@@ -2347,7 +2364,7 @@ class StyleProposalsTests(unittest.TestCase):
             def record(path: Path, text: str) -> None:
                 written.append(path)
                 original(path, text)
-            with (mock.patch.object(style_proposals, "configured_style_production", return_value=standing),
+            with (mock.patch.object(add_style, "configured_style_production", return_value=standing),
                   mock.patch.object(style_proposals, "unit_file_holders", return_value=holders),
                   mock.patch.object(style_proposals, "family_pilot_scopes", return_value={}),
                   mock.patch.object(style_proposals, "family_units", return_value={}),
@@ -2754,7 +2771,7 @@ class StyleProposalsTests(unittest.TestCase):
                                                       self.root / "sample-style/docs/production.md", "main")
         with self.ledger() as ledger:
             finding = self.hold(ledger)
-            with (mock.patch.object(style_proposals, "configured_style_production", return_value=standing),
+            with (mock.patch.object(add_style, "configured_style_production", return_value=standing),
                   mock.patch.object(style_proposals, "family_pilot_scopes", return_value={}),
                   mock.patch.object(style_proposals, "family_units", return_value={}),
                   mock.patch.object(style_proposals, "unit_file_holders", return_value={"product": frozenset({finding.path})}) as holders):
@@ -2780,6 +2797,53 @@ class StyleProposalsTests(unittest.TestCase):
                 style_proposals.complete(ledger)
                 self.assertEqual(renumber.call_count, 2)
                 self.assertEqual(len(self.calls), calls)
+            with self.subTest(renumber="current"):
+                vault = self.root / "rust/hanadocs"
+                (vault / "issues").mkdir(parents=True, exist_ok=True)
+                _ = (vault / "prioritization goals.md").write_text("## Current goals\n\n1. `1 - Ship Hana`\n")
+                export = vault / "backlog-rankings.jsonl"
+                _ = export.write_bytes(b"")
+                before = record_store.file_stamp(export)
+                with mock.patch.object(subprocess, "run", wraps=subprocess.run) as run:
+                    renumber_issues()
+                self.assertEqual([call.args[0][-1] for call in run.call_args_list], ["--check"])
+                self.assertEqual(record_store.file_stamp(export), before)
+                self.assertEqual(export.read_bytes(), b"")
+
+    def test_complete_reuses_unchanged_issue_and_ranking_checks(self) -> None:
+        vault = self.root / "rust/hanadocs"
+        (vault / "issues").mkdir(parents=True, exist_ok=True)
+        goals = vault / "prioritization goals.md"
+        _ = goals.write_text("## Current goals\n\n1. `1 - Ship Hana`\n")
+        _ = self.enterContext(mock.patch.object(ranking, "VAULT_PATH", vault))
+        _ = self.enterContext(mock.patch.object(ranking, "ISSUES_PATH", vault / "issues"))
+        _ = self.enterContext(mock.patch.object(ranking, "GOALS_PATH", goals))
+        with self.ledger() as ledger:
+            finding = self.hold(ledger)
+            issue = self.approved_decision(ledger, finding)
+            _ = self.merge_ticket(ledger, "1", issue, finding)
+            with mock.patch.object(style_proposals, "renumber", wraps=renumber_issues):
+                style_proposals.complete(ledger)
+            self.assertEqual(frontmatter(issue)["status"], ["closed"])
+
+        with (self.ledger() as ledger,
+              mock.patch.object(style_proposals, "renumber", wraps=renumber_issues) as rank,
+              mock.patch.object(style_proposals, "frontmatter", wraps=frontmatter) as read):
+            style_proposals.complete(ledger)
+            read.assert_not_called()
+            rank.assert_not_called()
+
+            _ = goals.write_text(goals.read_text() + "\n")
+            style_proposals.complete(ledger)
+            rank.assert_called_once()
+            read.assert_not_called()
+
+            rank.reset_mock()
+            _ = issue.write_text(issue.read_text().replace("status: closed", "status: open"))
+            style_proposals.complete(ledger)
+            self.assertEqual(frontmatter(issue)["status"], ["closed"])
+            read.assert_called()
+            rank.assert_called_once()
 
     def test_decline_retries_renumber_after_the_issue_was_closed(self) -> None:
         with self.ledger() as ledger:

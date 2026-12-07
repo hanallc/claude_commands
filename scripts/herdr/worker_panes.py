@@ -45,6 +45,7 @@ from scripts.production import hold_registry, session_staff, staff, worker_admis
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, resolve_production_paths
 from scripts.production.staff import serving_merge_unit
 from scripts.agents import detached_run_process, member_launch, pane_record, shutdown_record, worker_lifecycle
+from scripts.agents.codex_trust import trust_config
 from scripts.direct import phase_reservation, progress_history, recorder_state
 from scripts.usage import rollouts
 
@@ -1550,23 +1551,18 @@ def _turn_end_arguments(kind: Literal["codex", "claude"]) -> list[str]:
 def _policy_arguments(policy: LaunchPolicy) -> list[str]:
     settings = policy.settings
     if settings.kind == "codex":
-        arguments = ["--model", settings.model, "--sandbox", policy.sandbox, "--ask-for-approval", "never",
-                      "-c", f'model_reasoning_effort="{settings.effort}"',
-                      "-c", "notice.hide_rate_limit_model_nudge=true"]
-        if settings.service_tier:
-            arguments += ["-c", f'service_tier="{settings.service_tier}"']
-    else:
-        arguments = ["--model", settings.model, "--permission-mode", policy.permission]
-        if not settings.effort or settings.effort == "unset":
-            raise ValueError("a Claude worker launch requires effort")
-        arguments += ["--effort", settings.effort]
-        arguments += policy.compact_window
-        if policy.tools is ToolAccess.SHOWRUNNER_REVIEW:
-            arguments += CLAUDE_REVIEW_ARGUMENTS
-        elif policy.tools is ToolAccess.DOCUMENT_REVIEW:
-            return arguments + _turn_end_arguments(settings.kind) + list(CLAUDE_REVIEW_ARGUMENTS)
-        elif policy.tools is ToolAccess.BOUND_DESIGN:
-            return arguments + _turn_end_arguments(settings.kind) + list(CLAUDE_DESIGN_ARGUMENTS)
+        return member_launch.codex_command(settings=settings, sandbox=policy.sandbox).arguments[1:]
+    arguments = ["--model", settings.model, "--permission-mode", policy.permission]
+    if not settings.effort or settings.effort == "unset":
+        raise ValueError("a Claude worker launch requires effort")
+    arguments += ["--effort", settings.effort]
+    arguments += policy.compact_window
+    if policy.tools is ToolAccess.SHOWRUNNER_REVIEW:
+        arguments += CLAUDE_REVIEW_ARGUMENTS
+    elif policy.tools is ToolAccess.DOCUMENT_REVIEW:
+        return arguments + _turn_end_arguments(settings.kind) + list(CLAUDE_REVIEW_ARGUMENTS)
+    elif policy.tools is ToolAccess.BOUND_DESIGN:
+        return arguments + _turn_end_arguments(settings.kind) + list(CLAUDE_DESIGN_ARGUMENTS)
     return arguments + _turn_end_arguments(settings.kind)
 
 
@@ -1607,11 +1603,9 @@ def kept_settings(settings: models_registry.LaunchSettings, arguments: Sequence[
 
 def launch_arguments(policy: LaunchPolicy, identity: str, directory: Path | str) -> list[str]:
     if policy.settings.kind == "codex":
-        launch = (["resume", identity] if identity else []) + ["--no-daemon"]
-        if identity:
-            launch += ["--cd", str(directory)]
-    else:
-        launch = ["--resume", identity] if identity else []
+        return member_launch.codex_command(operation="resume" if identity else "start", identity=identity,
+            settings=policy.settings, sandbox=policy.sandbox, trust_folder=directory).arguments
+    launch = ["--resume", identity] if identity else []
     return launch + _policy_arguments(policy)
 
 
@@ -1692,7 +1686,7 @@ def launch_environment(policy: LaunchPolicy, account: ConfiguredWorkerAccount | 
     try:
         if policy.settings.kind == "codex":
             if isinstance(account, accounts.CodexWorkersAccount):
-                return {"CODEX_HOME": str(account.home)}
+                return member_launch.codex_command(codex_home=account.home).environment
         elif isinstance(account, accounts.NamedAccount):
             return account_reader.named_account_environment(account.dir)
         if isinstance(account, (accounts.CodexWorkersAccount, accounts.NamedAccount)):
@@ -1705,7 +1699,7 @@ def launch_environment(policy: LaunchPolicy, account: ConfiguredWorkerAccount | 
                         else accounts.role_account("workers"))
             if isinstance(selected, agent_accounts.CodexSetupHome):
                 return StartRefused(StartRefusal.ACCOUNT_UNAVAILABLE, f"{selected.label}: account is not ready")
-            return {"CODEX_HOME": str(selected.home)}
+            return member_launch.codex_command(codex_home=selected.home).environment
         if isinstance(account, DestinationWorkerAccount):
             readiness = accounts.account_directory_readiness(account.label)
             if not isinstance(readiness, accounts.AccountDirectoryReady):
@@ -1788,7 +1782,7 @@ def _claude_read_only(arguments: Sequence[str]) -> bool:
             and "--strict-mcp-config" in arguments)
 
 
-def _codex_read_only(arguments: Sequence[str]) -> bool:
+def _codex_read_only(arguments: Sequence[str], *, directory: Path | None = None) -> bool:
     if any(arg.partition("=")[0] in ("--yolo", "--dangerously-bypass-approvals-and-sandbox", "--full-auto")
            for arg in arguments):
         return False
@@ -1796,9 +1790,10 @@ def _codex_read_only(arguments: Sequence[str]) -> bool:
         return False
     if _argument_values(arguments, frozenset({"--ask-for-approval", "-a"})) != ["never"]:
         return False
-    return all(setting.partition("=")[0].strip() in
-               ("model_reasoning_effort", "notice.hide_rate_limit_model_nudge", "service_tier")
-               for setting in _argument_values(arguments, frozenset({"-c", "--config"})))
+    other_settings = [setting for setting in _argument_values(arguments, frozenset({"-c", "--config"}))
+                      if setting.partition("=")[0].strip() not in
+                      ("model_reasoning_effort", "notice.hide_rate_limit_model_nudge", "service_tier")]
+    return not other_settings or (directory is not None and other_settings == [trust_config(directory)])
 
 
 def require_review_process(client: herdr.Herdr, pane: str, paths: EnrolledPaths) -> None:
@@ -1811,7 +1806,7 @@ def require_review_process(client: herdr.Herdr, pane: str, paths: EnrolledPaths)
         raise ValueError("the retained showrunner worker does not run in main")
     actual = owner.arguments
     if isinstance(owner, herdr.ProvedCodexForeground):
-        if _codex_read_only(actual):
+        if _codex_read_only(actual, directory=paths.main):
             return
     elif _claude_read_only(actual):
         return
@@ -1833,7 +1828,9 @@ def _live_policy(worker: OpenWorker, policy: LaunchPolicy, client: herdr.Herdr, 
         expected = _policy_arguments(policy)
         actual = owner.arguments
         if policy.tools is ToolAccess.DOCUMENT_REVIEW:
-            if not (_codex_read_only(actual) if policy.settings.kind == "codex" else _claude_read_only(actual)):
+            directory = Path(owner.cwd) if isinstance(owner.cwd, str) and Path(owner.cwd).is_absolute() else None
+            if not (_codex_read_only(actual, directory=directory) if policy.settings.kind == "codex"
+                    else _claude_read_only(actual)):
                 return False
         required = ("--model", "--sandbox", "--ask-for-approval") if policy.settings.kind == "codex" else ("--model", "--permission-mode")
         if any(flag not in actual for flag in required):
@@ -1925,7 +1922,8 @@ def check_private_codex_workspace(binary: str) -> None:
 
     account = Path(os.environ["CODEX_HOME"])
     hook = next(hook for hook in PRIVATE_ROLE_HOOKS if hook.name == "role-tool")
-    server = AppServer(binary, str(account))
+    command = member_launch.codex_command(program=binary, trust_folder=Path.cwd())
+    server = AppServer(command.program, str(account), arguments=command.arguments)
     try:
         _ = server.call("initialize", {"clientInfo": {"name": "worker_panes", "version": "1.0"},
                                        "capabilities": {"experimentalApi": True}})
@@ -1969,7 +1967,7 @@ def _design_launch_capabilities(policy: LaunchPolicy, environment: dict[str, str
         if not reviewer and _argument_values(arguments, frozenset({"--tools"})) != ["Read,Grep,Glob,Edit,Write"]:
             raise ValueError("the launch does not give the designer the required tools")
     else:
-        if reviewer and not _codex_read_only(arguments):
+        if reviewer and not _codex_read_only(arguments, directory=cwd):
             raise ValueError("the launch does not give the reviewer a read-only sandbox")
         binary = shutil.which("codex", path=environment["PATH"])
         if binary is None:
@@ -2604,8 +2602,9 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             if isinstance(launched.outcome, herdr.PromptNotSubmitted):
                 raise herdr_types.HerdrFailure(launched.outcome.reason)
             native = _codex_start_session(client, launched.pane)
+            command = member_launch.codex_command(arguments, environment=prepared.env)
             entry = pane_launch.launch(launched.pane, native, str(prepared.directory),
-                prepared.env, ["codex", *arguments], kind="codex")
+                command.environment, command.argv, kind="codex")
             entry["name"] = name.value
             pane_launch.write(pane_launch.record_directory() / f"{client.session}.json", entry)
             first_turn_launches[launched.pane] = entry

@@ -45,7 +45,7 @@ from scripts.review_links import answer_sources, change_browser, change_page, im
 from scripts.review_links import review_actions, review_events, review_items, review_link, review_page, review_submissions
 from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results
 from scripts.review_links.server_test_support import started_review_server
-from scripts.review_links.test_setting_controls import assert_shared_switches
+from scripts.review_links.setting_controls_test_support import assert_shared_switches
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW,
                                                          STATE_CHIPS, LAYOUT_PROOF_FONT, without_scripts,
@@ -4728,8 +4728,12 @@ window.fetch=()=>new Promise(resolve=>{
   window.fetch=async(url,options)=>{
    const response=await fetchPage(url,options);
    if(url===reviewSaveFailurePath && options.body.get('row')==='sdlc/C'+number){
-    receiveReceipt(await response.clone().json());
-    await delayReceipt;
+    // Under load the first check can reach the server before the save is recorded; the page checks again.
+    const receipt=await response.clone().json();
+    if(['saved','refused','missing','undone'].includes(receipt?.outcome)){
+     receiveReceipt(receipt);
+     await delayReceipt;
+    }
    }else if((url===reviewPagePath || url.startsWith(SEND_HOLD_PATH+'/')) && response.ok &&
             (await response.clone().json()).words_saved===true){
     return Response.json(null);
@@ -5019,7 +5023,7 @@ window.fetch=()=>new Promise(resolve=>{
   document.body.style.paddingBottom=savedPadding;
   scrollTo({top:savedScroll,behavior:'instant'});
  }
- check(ask.disabled && !submit.disabled,'Only Ask a follow-up needs words.');
+ check(ask.disabled && !submit.disabled,'Mark read can save without words.');
  check(ask.textContent==='Ask a follow-up' && sendReceiver(ask)==='morty','Ask a follow-up names the keeper.');
  document.querySelector('[data-list]').dataset.undoSeconds='0';
  const originalFetch=window.fetch.bind(window);
@@ -5153,6 +5157,140 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIn('>Your words</label>', detail)
         self.assertIn('value="read">Mark read</button>', detail)
         self.assertNotIn('data-waiting-actions', detail)
+
+    def cut_question_form(self, item: the_list.ListItem, status: change_page.DeliveryStatus) -> tuple[str, dict[str, str]]:
+        detail = list_page.render_item_detail(status.root, list_page.ListRecord(MORTY.id, item),
+                                             status=status, review_records={}).decode()
+        form = detail.split("data-feedback-form", 1)[1].split("</form>", 1)[0]
+        signed = {match[1]: html.unescape(match[2]) for match in
+                  re.finditer(r'name="(keeper|id|request|token|change_read)" value="([^"]*)"', form)}
+        return form, signed
+
+    def test_question_words_and_followup_share_the_owner_or_keeper(self) -> None:
+        item = self.answered_team_question()
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        with (patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=True),
+              patch.object(change_page, "send_question", return_value=question_outcome()) as send):
+            form, fields = self.cut_question_form(item, status)
+            self.assertEqual(form.count(f'data-send-receiver="{OWNER.name}"'), 2)
+            list_page.deliver(list_page.submit(status.root, urlencode({
+                **{name: value for name, value in fields.items() if name != "change_read"}, "action": "question", "words": "Does the layout fit?", "until": "",
+            }), status))
+        self.assertEqual(send.call_args.args[0], OWNER.id)
+        item = the_list.load(MORTY.id, item.id)
+        self.assertIs(item.state, the_list.ItemState.WORKING)
+        with (patch.object(staff, "caller_identity", return_value=OWNER.current_session), redirect_stdout(io.StringIO())):
+            self.assertEqual(the_list.main(["answer", item.id, "--keeper", MORTY.id, "--question", "Q1",
+                                           "--text", "Yes, the layout fits."]), 0)
+        item = the_list.load(MORTY.id, item.id)
+        self.assertIs(item.state, the_list.ItemState.ANSWERED)
+
+        with (patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=False),
+              patch.object(change_page, "send_question", return_value=question_outcome()) as send):
+            form, fields = self.cut_question_form(item, status)
+            self.assertEqual(form.count(f'data-send-receiver="{MORTY.name}"'), 2)
+            _ = list_page.submit(status.root, urlencode({
+                **fields, "action": "read", "words": "Use that layout.", "until": "",
+            }), status)
+            item = the_list.load(MORTY.id, item.id)
+            _, fields = self.cut_question_form(item, status)
+            _ = list_page.submit(status.root, urlencode({
+                **{name: value for name, value in fields.items() if name != "change_read"}, "action": "tell", "words": "Keep the spacing.", "until": "",
+            }), status)
+            item = the_list.load(MORTY.id, item.id)
+            _, fields = self.cut_question_form(item, status)
+            list_page.deliver(list_page.submit(status.root, urlencode({
+                **{name: value for name, value in fields.items() if name != "change_read"}, "action": "question", "words": "Does the menu fit too?", "until": "",
+            }), status))
+        item = the_list.load(MORTY.id, item.id)
+        notices = {notice.action: notice.recipient_id(MORTY.id)
+                   for notice in the_list.feedback_requests(item).values() if notice.words in (
+                       "Use that layout.", "Keep the spacing.")}
+        self.assertEqual(notices, {"read": MORTY.id, "tell": MORTY.id})
+        self.assertEqual(send.call_args.args[0], MORTY.id)
+        self.assertIs(item.state, the_list.ItemState.WORKING)
+
+    def test_question_and_reply_times_appear_once_in_the_list(self) -> None:
+        item = self.answered_team_question()
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        detail = list_page.render_item_detail(status.root, list_page.ListRecord(MORTY.id, item),
+                                             status=status, review_records={}).decode()
+        for duration in (9, 5):
+            stamp = (NOW - timedelta(minutes=duration)).isoformat()
+            self.assertEqual(detail.count(f'<time datetime="{stamp}"'), 1)
+        self.assertEqual(detail.count("Will the controls fit?"), 1)
+        self.assertEqual(detail.count("Yes, with the new spacing."), 1)
+
+    def test_question_from_nate_shows_each_reply_and_time_once(self) -> None:
+        key = "submission/question/two-exchanges"
+        words, reply = "Will the first screen fit?", "The first screen fits."
+        prompt = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, words, NOW - timedelta(minutes=9), list_exchange.Nate.USER,
+            OWNER.id, list_exchange.ExchangeAnswer(reply, NOW - timedelta(minutes=5), list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(key) as source:
+            row = the_list.file_exchanges(source, (prompt,), "Check the screens", linked=the_list.NextNumber.AVAILABLE,
+                                          owner=OWNER.id, members=staff.snapshot())
+        item = the_list.load(row.keeper, f"L{row.number}")
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        _, fields = self.cut_question_form(item, status)
+        _ = fields.pop("change_read", None)
+        with patch.object(change_page, "send_question", return_value=question_outcome()):
+            list_page.deliver(list_page.submit(status.root, urlencode({
+                **fields, "action": "question", "words": "Will the next screen fit?", "until": "",
+            }), status))
+        with patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO()):
+            self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "The next screen fits."]), 0)
+        item = the_list.load(row.keeper, item.id)
+        question, = item.questions
+        assert question.answer is not None
+        detail = list_page.render_item_detail(status.root, list_page.ListRecord(row.keeper, item),
+                                             status=status, review_records={}).decode()
+        for value in (words, reply, question.words, question.answer.text):
+            with self.subTest(text=value):
+                self.assertEqual(detail.count(value), 1)
+        for stamp in (NOW - timedelta(minutes=9), NOW - timedelta(minutes=5),
+                      datetime.fromisoformat(question.asked_at), datetime.fromisoformat(question.answer.answered_at)):
+            with self.subTest(time=stamp):
+                self.assertEqual(detail.count(f'<time datetime="{stamp.isoformat()}"'), 1)
+
+    def test_followup_keeps_nates_heading_and_time_after_answer(self) -> None:
+        item = self.answered_team_question()
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        words = "Does the layout fit?"
+        with (patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=True),
+              patch.object(change_page, "send_question", return_value=question_outcome())):
+            _, fields = self.cut_question_form(item, status)
+            _ = fields.pop("change_read", None)
+            list_page.deliver(list_page.submit(status.root, urlencode({
+                **fields, "action": "question", "words": words, "until": "",
+            }), status))
+        item = the_list.load(MORTY.id, item.id)
+        question, = item.questions
+        time = datetime.fromisoformat(question.asked_at).isoformat()
+        for answered in (False, True):
+            with self.subTest(answered=answered):
+                if answered:
+                    with patch.object(staff, "caller_identity", return_value=OWNER.current_session), redirect_stdout(io.StringIO()):
+                        self.assertEqual(the_list.main(["answer", item.id, "--keeper", MORTY.id, "--question",
+                                                       question.question_id, "--text", "Yes, it fits."]), 0)
+                current = the_list.load(MORTY.id, item.id)
+                detail = list_page.render_item_detail(status.root, list_page.ListRecord(MORTY.id, current),
+                                                     status=status, review_records={}).decode()
+                card = detail.split(f'data-question="{question.question_id}">', 1)[1].split("</section>", 1)[0]
+                self.assertIn(f'<h3>Question from nate · <time datetime="{time}">', card)
+                self.assertEqual(detail.count(f'<time datetime="{time}">'), 1)
+
+    def test_followup_button_stays_in_the_row_after_mark_read(self) -> None:
+        item = self.answered_team_question()
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        read = the_list.mark_read(MORTY.id, item.id, source=the_list.PAGE_SOURCE)
+        for current in (item, read):
+            with self.subTest(state=current.state):
+                form, _ = self.cut_question_form(current, status)
+                row = form.split('class="list-composer-bar"', 1)[1]
+                self.assertIn("Ask a follow-up", row)
+                self.assertIn('value="question"', row)
+                self.assertEqual(form.count('name="words"'), 1)
 
     def test_mark_read_of_a_question_to_nate_returns_to_working_without_a_tooltip(self) -> None:
         item = self.studio_team_question()
@@ -5369,16 +5507,25 @@ window.fetch=()=>new Promise(resolve=>{
             self.browser_studio_retries_followup_after_answer(item)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_ask_followup_names_the_producer(self) -> None:
+    def test_browser_studio_keeps_a_followup_draft_if_the_updated_form_has_no_ask(self) -> None:
+        item = self.studio_question_with_followup()
+        root = self.root / "reviews"
+        initial = self.render_card_fixture(root, include_counts=False).decode()
+        self.answer_studio_followup(item)
+        updated = self.render_card_fixture(root, include_counts=False).decode()
+        self.browser_studio_asks_after_update(initial, updated, ask_available=False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_ask_followup_names_the_owner(self) -> None:
         self.file_answered_studio_question()
         _ = the_list.update(MORTY.id, "L1", {"producer": DWIGHT.id}, source="fixture")
-        with (patch.object(the_list.ListQuestionRouting, "_available", return_value=True),
+        with (patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=True),
               self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const item=row(1);
  const ask=(await openRow(item)).querySelector('[data-question-read] [value="question"]');
- check(sendReceiver(ask)==='dwight','Ask a follow-up names the item producer.');
+ check(sendReceiver(ask)==='sdlc','Ask a follow-up names the item owner.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -5407,8 +5554,8 @@ window.fetch=()=>new Promise(resolve=>{
  await paint();
  check(count('answered')==='1','The unread reply keeps the row in Answered.');
  check(count('answering')==='1','The open follow-up puts the row in Answering.');
- check(item.querySelector('[data-open-question-note]')?.textContent==='Producer answering',
-  'Show the Producer answering note after the save.');
+ check(item.querySelector('[data-open-question-note]')?.textContent==='morty answering',
+  'Show the saved recipient after the follow-up.');
  show('answering').click();
  await paint();
  check(!item.hidden && item.querySelector('[data-new-answer]'),'Answering shows the row and the mark.');
@@ -7587,6 +7734,56 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
         self.assertIn("(controls.querySelector('[data-feedback-form]') ?? form).syncRepair?.();", list_page.SCRIPT)
         self.assertIn('rows="4"', words)
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_bug_and_enhancement_button_rows_match_list_1235(self) -> None:
+        states, kinds = the_list.ItemState, the_list.ItemType
+        bug_actions = ("Works", "Not fixed", "Mark read", "Make top priority", "Park ▾")
+        other_actions = ("Close item", "Mark read", "Make top priority", "Park ▾")
+        cases = (
+            (self.add("Delivered bug", states.DELIVERED, item_type=kinds.BUG), bug_actions, "Works", "Tell morty", ()),
+            (self.add("Working bug", states.WORKING, item_type=kinds.BUG), bug_actions, "Mark read", "Tell morty", ()),
+            (self.add("Bug: The old menu hides choices", item_type=the_list.NoItemType.ABSENT),
+             bug_actions, "Mark read", "Tell morty", ()),
+            (self.add("Delivered enhancement", states.DELIVERED, item_type=kinds.ENHANCEMENT),
+             other_actions, "Mark read", "Tell morty", ()),
+            (self.file_repaired_report("Enhancement with a report", kind=the_list.ReportKind.ENHANCEMENT),
+             other_actions, "Works", "Tell dwight", ("Works", "Not fixed")),
+        )
+        members = staff.snapshot()
+        forms = [
+            list_page.feedback_form(
+                list_page.ListRecord(MORTY.id, item), "fixture-secret", members=members, parking_label="",
+                schedule=the_list.NoSchedule.UNSET, today=NOW, routing=the_list.ListQuestionRouting(members),
+                unread_answers=frozenset(), mark=list_page.TopPriorityMark.MAKE_TOP)
+            for item, *_ in cases
+        ]
+        expected = [(item.title, actions, suggested, tell, repair) for item, actions, suggested, tell, repair in cases]
+        probe = """<script>
+const failures=[];
+const labels=buttons=>[...buttons].filter(button=>!button.closest('[hidden]'))
+ .map(button=>button.textContent.trim());
+const cases=CASES;
+const forms=[...document.querySelectorAll('[data-feedback-form]')];
+const check=(actual,expected,label)=>{
+ if(JSON.stringify(actual)!==JSON.stringify(expected))
+  failures.push(label+' has '+JSON.stringify(actual)+'. Expected '+JSON.stringify(expected)+'.');
+};
+for(const [index,[title,actions,suggested,tell,repair]] of cases.entries()){
+ const form=forms[index];
+ check(labels(form.querySelectorAll('.list-composer-bar .list-actions button')),actions,title+' main row');
+ check(labels(form.querySelectorAll('.list-tell button')),['Ask question',tell],title+' send row');
+ check(labels(form.querySelectorAll('button[data-suggested]')),[suggested],title+' suggested button');
+ check(labels(form.querySelectorAll('.list-repair-actions button')),repair,title+' repair row');
+ const verdicts=labels(form.querySelectorAll('button')).filter(label=>label==='Works'||label==='Not fixed');
+ check(verdicts,actions[0]==='Works' ? ['Works','Not fixed'] : repair,title+' verdict buttons');
+}
+const result=document.createElement('p');
+result.id='probe-results';
+result.textContent=JSON.stringify(failures);
+document.body.append(result);
+</script>""".replace("CASES", json.dumps(expected))
+        self.browser_actions("<!doctype html><html><head></head><body>" + "".join(forms) + "</body></html>", "", probe)
+
     def test_suggested_action_prefers_works_then_mark_read(self) -> None:
         state = the_list.ItemState
         action = list_page.SuggestedAction
@@ -7595,6 +7792,8 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
             (state.DELIVERED, True, True, action.WORKS),
             (state.DELIVERED, False, False, action.NONE),
             (state.DELIVERED, False, True, action.MARK_READ),
+            (state.WORKING, True, True, action.MARK_READ),
+            (state.WORKING, True, False, action.NONE),
             (state.WORKING, False, True, action.MARK_READ),
             (state.ANSWERED, False, True, action.MARK_READ),
             (state.WORKING, False, False, action.NONE),
@@ -11475,7 +11674,8 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
 
         with self.subTest(change="owner"):
             question = self.answered_list_question()
-            shown = self.rendered_list_read(question, status)
+            with patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=True):
+                shown = self.rendered_list_read(question, status)
             with patch.object(staff, "caller_identity", return_value=MORTY.current_session):
                 self.assertEqual(the_list.main(["update", "--id", question.id, "--source", "morty",
                                                 "--owner", OWNER.id]), 0)
@@ -13267,13 +13467,24 @@ document.body.append(result);
         """Each held action moves the row out of its chip once; it stays gone while the server delivers (L853/I211)."""
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
         park = "form.querySelector('[data-later-toggle]').click();form.querySelector('[data-later-choose]').click();"
-        for action, words, before in (("not works", "Two choices are still missing.", ""), ("works", "", ""),
-                                      ("read", "", ""), ("park", "", park), ("remove", "", "")):
-            with self.subTest(action=action):
+        for action, words, before, show in (
+            ("not works", "Two choices are still missing.", "", "delivered"),
+            ("works", "", "", "delivered"),
+            ("works", "The menu works.", "", "working"),
+            ("read", "", "", "answered"),
+            ("park", "", park, "delivered"),
+            ("remove", "", "", "delivered"),
+        ):
+            with self.subTest(action=action, show=show):
                 title = f"The menu hides choices for {action}"
-                # Mark read removes the item from Answered. The verdict stays under Delivered.
-                item = self.answered_item(title) if action == "read" else self.file_repaired_report(title)
-                show = "answered" if action == "read" else "delivered"
+                if action == "read":
+                    item = self.answered_item(title)
+                elif action == "remove":
+                    item = self.file_repaired_report(title, kind=the_list.ReportKind.ENHANCEMENT)
+                elif show == "working":
+                    item = self.add(title, item_type=the_list.ItemType.BUG)
+                else:
+                    item = self.file_repaired_report(title)
                 self.assertEqual(self.held_action_steps(item, action, words, before, show), [])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")

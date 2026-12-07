@@ -98,14 +98,6 @@ class CodexHook:
         if self.name == "scratch-guard":
             from scripts.copies.copy_guard import hook_timeout
             return math.ceil(hook_timeout())
-        if self.name == "showrunner-guard":
-            from scripts.hooks.showrunner_guard import hook_timeout
-
-            return math.ceil(hook_timeout())
-        if self.name == "showrunner-guard-post":
-            from scripts.hooks.showrunner_guard import post_hook_timeout
-
-            return math.ceil(post_hook_timeout())
         return self._timeout
 
     def handler(self) -> dict[str, object]:
@@ -114,16 +106,6 @@ class CodexHook:
     def listed_event(self) -> str:
         """The event name `hooks/list` reports: `PreToolUse` lists as `preToolUse`."""
         return self.event[:1].lower() + self.event[1:]
-
-
-SHOWRUNNER_GUARD = CodexHook(
-    "showrunner-guard", PythonHookScript("pre-tool-use-showrunner-guard-codex.py"),
-    "PreToolUse", matcher="Bash|apply_patch",
-)
-SHOWRUNNER_GUARD_POST = CodexHook(
-    "showrunner-guard-post", PythonHookScript("post-tool-use-showrunner-guard-codex.py"),
-    "PostToolUse", matcher="Bash|apply_patch",
-)
 
 
 HOOKS: tuple[CodexHook, ...] = (
@@ -144,8 +126,6 @@ HOOKS: tuple[CodexHook, ...] = (
     CodexHook("compaction-clear-end", PythonHookScript("compaction-marker-clear.py"),
               "PostCompact", matcher="*"),
     CodexHook("turn-end", PythonHookScript("../herdr/turn_end.py"), "Stop", matcher="*"),
-    SHOWRUNNER_GUARD,
-    SHOWRUNNER_GUARD_POST,
 )
 
 PRIVATE_ROLE_HOOKS: tuple[CodexHook, ...] = (
@@ -406,9 +386,9 @@ def _complete_install(
     if not repairs.moves and not pending:
         _write_installed_registry(destination, registry)
         return
-    journal = _prepare_registry_change(homes, original, registry, repairs.moves, binary, install=True)
+    journal = _prepare_registry_change(homes, original, registry, repairs.moves, binary)
     _publish_registry_journal(marker, journal)
-    _finish_registry_change(destination, marker, original, journal, binary, install=True)
+    _finish_registry_change(destination, marker, original, journal, binary)
 
 
 class AppServer:
@@ -416,13 +396,13 @@ class AppServer:
 
     __slots__: tuple[str, ...] = ("process", "deadline", "buffer", "next_id", "selector")
 
-    def __init__(self, binary: str, codex_home: str) -> None:
+    def __init__(self, binary: str, codex_home: str, *, arguments: Sequence[str] = ()) -> None:
         self.deadline: float = time.monotonic() + 30
         self.buffer: bytes = b""
         self.next_id: int = 0
         environment = {**os.environ, "CODEX_HOME": codex_home}
         self.process: subprocess.Popen[bytes] = subprocess.Popen(
-            [binary, "app-server"], cwd=_home(), env=environment,
+            [binary, *arguments, "app-server"], cwd=_home(), env=environment,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         if self.process.stdin is None or self.process.stdout is None:
@@ -590,75 +570,6 @@ def _failure(entry: LocatedHook | MissingHook, listed: list[dict[str, object]]) 
     differences = [f"{field}: expected {wanted!r}, got {closest.get(field)!r}"
                    for field, wanted in expected.items() if closest.get(field) != wanted]
     return f"{entry.hook.name}: hooks/list " + "; ".join(differences)
-
-
-def check_showrunner_guard(home: Path, registrations: Sequence[tuple[str, str, str, int]]) -> list[str]:
-    """Check that Codex can run the registered showrunner guard handlers."""
-    hooks: list[CodexHook] = []
-    for event, matcher, command, timeout in dict.fromkeys(registrations):
-        hooks.append(CodexHook(f"showrunner guard {event} ({matcher})", command, event, timeout, matcher))
-    path = str(home / "hooks.json")
-    try:
-        server = AppServer(_command_binary(), str(home))
-        try:
-            _initialize(server)
-            listed = _listed_hook_entries(server, path)
-            entries = _select_hooks(listed, hooks)
-        finally:
-            server.close()
-    except (HookError, OSError) as error:
-        return [f"{path}: {error}"]
-    return [f"{path}: {_failure(entry, listed)}" for entry in entries.values() if not _active_hook(entry)]
-
-
-def _guard_handler(handler: object, script: str) -> bool:
-    if not isinstance(handler, dict):
-        return False
-    entry = cast(dict[str, object], handler)
-    command = entry.get("command")
-    if entry.get("type") != "command" or not isinstance(command, str):
-        return False
-    try:
-        words = shlex.split(command)
-    except ValueError:
-        return False
-    checkout = Path(_home()) / ".claude"
-    paths = [Path(os.path.expandvars(word)).expanduser() for word in words]
-    return len(paths) == 2 and all(path.is_absolute() for path in paths) and (
-        tuple(path.resolve() for path in paths) ==
-        ((checkout / "scripts/lib/py").resolve(), (checkout / "scripts/hooks" / script).resolve())
-    )
-
-
-def _remove_guard_handlers(document: dict[str, object], path: Path) -> RegistryEntryMoves:
-    hooks = _object(document.get("hooks", {}), f"{path} hooks")
-    moves: RegistryEntryMoves = {}
-    for event, prefix in (("PreToolUse", "pre"), ("PostToolUse", "post")):
-        groups = hooks.get(event, [])
-        if not isinstance(groups, list):
-            raise HookError(f"{path}: invalid {event} groups")
-        script = f"{prefix}-tool-use-showrunner-guard-codex.py"
-        kept_groups: list[object] = []
-        for group_index, group in enumerate(cast(list[object], groups)):
-            fields = _object(group, f"{path} {event} group")
-            handlers = fields.get("hooks")
-            if not isinstance(handlers, list):
-                raise HookError(f"{path}: invalid {event} handlers")
-            kept_handlers: list[object] = []
-            for index, handler in enumerate(cast(list[object], handlers)):
-                old = f"{prefix}_tool_use:{group_index}:{index}"
-                if _guard_handler(handler, script):
-                    moves[old] = RemovedRegistryEntry.REMOVED
-                    continue
-                new = f"{prefix}_tool_use:{len(kept_groups)}:{len(kept_handlers)}"
-                if new != old:
-                    moves[old] = new
-                kept_handlers.append(handler)
-            if kept_handlers or not handlers:
-                kept_groups.append({**fields, "hooks": kept_handlers})
-        if event in hooks:
-            hooks[event] = kept_groups
-    return moves
 
 
 def _user_hook_state(server: AppServer, expected_config: str) -> dict[str, object]:
@@ -830,7 +741,7 @@ def _registry_occurrences(registry: bytes | str) -> dict[str, tuple[dict[str, ob
 
 def _prepare_registry_change(
     homes: dict[str, RegistryTrustGroup], original: bytes, registry: str, moves: RegistryEntryMoves,
-    binary: str, *, install: bool,
+    binary: str,
 ) -> RegistryChangeJournal:
     live_slots = _registry_occurrences(original).keys() | _registry_occurrences(registry).keys()
     configs: dict[str, ConfigTrustPlan] = {}
@@ -863,7 +774,7 @@ def _prepare_registry_change(
                     raise HookError(f"{source}: retained hook is missing or has no identity before registry change")
                 target = f"{spelling}:{destination}"
                 staged.add(target)
-                if install and value.get("enabled") is not False and listed.get(source, {}).get("enabled") is False:
+                if value.get("enabled") is not False and listed.get(source, {}).get("enabled") is False:
                     destinations[target] = _disabled_without_trust(value)
                 else:
                     destinations[target] = value or None
@@ -1056,7 +967,7 @@ def _check_registry_update(path: Path, marker: Path, journal: RegistryChangeJour
 
 def _apply_registry_settings(
     path: Path, marker: Path, original: bytes, journal: RegistryChangeJournal, binary: str, *,
-    replaced: bool, allowed: tuple[TrustStage, ...], target: TrustStage, install: bool,
+    replaced: bool, allowed: tuple[TrustStage, ...], target: TrustStage,
 ) -> None:
     needs_write = _check_registry_settings(path, journal, binary, replaced=replaced, allowed=allowed, target=target)
     for config, plan in journal["configs"].items():
@@ -1067,25 +978,23 @@ def _apply_registry_settings(
             state = _user_hook_state(server, config)
             pending = _check_config_plan(path, config, plan, state, allowed=allowed, target=target)
             _check_registry_update(path, marker, journal, original)
-            _write_trust_migration(server, state, pending, install=install and target == "after")
+            _write_trust_migration(server, state, pending, install=target == "after")
     _ = _check_registry_settings(path, journal, binary, replaced=replaced, allowed=(), target=target)
     _check_registry_update(path, marker, journal, original)
 
 
 def _finish_registry_change(
     path: Path, marker: Path, original: bytes, journal: RegistryChangeJournal, binary: str, *,
-    install: bool, upgrade: bool = False,
+    upgrade: bool = False,
 ) -> None:
-    from scripts.lib.atomic_file import write_text_atomic
-
     registry = journal["registry"]
     replacement = registry.encode("utf-8")
     replaced = _check_registry_revision(path, original, journal["original_hash"], registry)
     _check_registry_update(path, marker, journal, original)
     if upgrade or not replaced:
-        allowed: tuple[TrustStage, ...] = ("before", "after") if upgrade and (replaced or not install) else ("before",)
+        allowed: tuple[TrustStage, ...] = ("before", "after") if upgrade and replaced else ("before",)
         _apply_registry_settings(path, marker, original, journal, binary,
-                                 replaced=replaced, allowed=allowed, target="staged", install=install)
+                                 replaced=replaced, allowed=allowed, target="staged")
     if upgrade:
         for plan in journal["configs"].values():
             sources = {move["source_key"] for move in plan["retained"].values()}
@@ -1093,12 +1002,9 @@ def _finish_registry_change(
                 plan["settings"][key]["after"] = None
         _publish_registry_journal(marker, journal)
     if not replaced:
-        if install:
-            _write_installed_registry(path, registry)
-        else:
-            write_text_atomic(path, registry)
+        _write_installed_registry(path, registry)
     _apply_registry_settings(path, marker, replacement, journal, binary,
-                             replaced=True, allowed=("staged",), target="after", install=install)
+                             replaced=True, allowed=("staged",), target="after")
     _clear_journal(marker)
 
 
@@ -1121,12 +1027,12 @@ def _finish_timeout_normalization(
 
 
 def _legacy_ownership(
-    record: dict[str, object], marker: Path, *, install: bool,
+    record: dict[str, object], marker: Path,
 ) -> tuple[dict[str, str], dict[str, set[str]]]:
     homes: dict[str, str] = {}
     keys: dict[str, set[str]] = {}
     version = record.get("version")
-    if version == 1 and install:
+    if version == 1:
         home = _journal_text(record, "home", marker)
         config = _journal_text(record, "config", marker)
         keys[config] = {_journal_text(_object(item, str(marker)), "key", marker)
@@ -1187,19 +1093,14 @@ def _legacy_groups(
 
 
 def _unchanged_legacy_slots(
-    path: Path, original: bytes, revision: str, replacement: str, *, install: bool,
+    path: Path, original: bytes, revision: str, replacement: str,
 ) -> set[str]:
     current = _registry_occurrences(original)
     if hashlib.sha256(original).hexdigest() != revision:
-        # Guard removal changes only the two tool events.
-        return {slot for slot in current if not install and
-                not slot.startswith(("pre_tool_use:", "post_tool_use:"))}
+        return set()
     document = _object(cast(object, json.loads(original)), str(path))
-    if install:
-        hooks = _object(document.get("hooks", {}), "hooks")
-        moves = _remove_retired_handlers(hooks, str(path), report=False).moves
-    else:
-        moves = _remove_guard_handlers(document, path)
+    hooks = _object(document.get("hooks", {}), "hooks")
+    moves = _remove_retired_handlers(hooks, str(path), report=False).moves
     changed = moves.keys() | {target for target in moves.values() if isinstance(target, str)}
     if replacement:
         final = _registry_occurrences(replacement)
@@ -1269,12 +1170,12 @@ def _verify_legacy_revocation(plan: LegacyTrustRevocation, binary: str) -> None:
 
 
 def _refuse_legacy_recovery(
-    path: Path, marker: Path, original: bytes, record: dict[str, object], binary: str, *, install: bool,
+    path: Path, marker: Path, original: bytes, record: dict[str, object], binary: str,
 ) -> NoReturn:
     from scripts.lib.atomic_file import write_text_atomic
 
     revision = _journal_text(record, "original_hash", marker)
-    snapshot_only = record.get("version") == 1 and install
+    snapshot_only = record.get("version") == 1
     if snapshot_only:
         replacement = ""
         replacement_hash = _journal_text(record, "registry_hash", marker)
@@ -1283,8 +1184,8 @@ def _refuse_legacy_recovery(
     else:
         replacement = _journal_text(record, "registry", marker)
         _ = _check_registry_revision(path, original, revision, replacement)
-    unchanged = frozenset(_unchanged_legacy_slots(path, original, revision, replacement, install=install))
-    homes, keys = _legacy_ownership(record, marker, install=install)
+    unchanged = frozenset(_unchanged_legacy_slots(path, original, revision, replacement))
+    homes, keys = _legacy_ownership(record, marker)
     identity = json.dumps([marker.name, record], sort_keys=True).encode("utf-8")
     digest = hashlib.sha256(identity).hexdigest()
     archive = path.with_name(f".codex-hooks-install-recovery-legacy-{digest}.json")
@@ -1333,13 +1234,13 @@ def _refuse_legacy_recovery(
     raise HookError(f"{marker}: legacy journal lacks complete before and after values. Manual repair is required.")
 
 
-def _resume_registry_change(path: Path, marker: Path, binary: str, *, install: bool) -> bool:
+def _resume_registry_change(path: Path, marker: Path, binary: str, *, selected: Sequence[CodexHook]) -> bool:
     try:
         record = _object(cast(object, json.loads(_read_regular_bytes(marker))), str(marker))
     except FileNotFoundError:
         return False
     original = _read_regular_bytes(path)
-    if install and record.get("version") == 3:
+    if record.get("version") == 3:
         listed_homes = _journal_list(record, "homes", marker)
         if not all(isinstance(home, str) for home in listed_homes):
             raise HookError(f"{marker}: invalid homes for timeout normalization")
@@ -1351,11 +1252,11 @@ def _resume_registry_change(path: Path, marker: Path, binary: str, *, install: b
             "registry": _journal_text(record, "registry", marker),
             "path": _journal_text(record, "path", marker), "homes": homes, "configs": configs,
         }
-        _finish_timeout_normalization(path, marker, original, normalized, binary)
+        _finish_timeout_normalization(path, marker, original, normalized, binary, selected=selected)
         return True
     version = record.get("version")
     if version in (1, 2, 4, 5):
-        _refuse_legacy_recovery(path, marker, original, record, binary, install=install)
+        _refuse_legacy_recovery(path, marker, original, record, binary)
     if version not in (6, 7):
         raise HookError(f"{marker}: invalid registry journal version")
     upgrade = version == 6
@@ -1365,48 +1266,8 @@ def _resume_registry_change(path: Path, marker: Path, binary: str, *, install: b
         "registry": _journal_text(record, "registry", marker),
         "configs": {config: _journal_config(item, marker, upgrade=upgrade) for config, item in configs.items()},
     }
-    _finish_registry_change(path, marker, original, journal, binary, install=install, upgrade=upgrade)
+    _finish_registry_change(path, marker, original, journal, binary, upgrade=upgrade)
     return True
-
-
-def _remove_guard_registry(path: Path, aliases: list[Path]) -> None:
-    marker = path.with_name(".showrunner-guard-removal.json")
-    install_marker = path.with_name(".codex-hooks-install.json")
-    binary = _command_binary()
-    with _registry_lock(path):
-        if not _resume_registry_change(path, marker, binary, install=False):
-            _ = _resume_registry_change(path, install_marker, binary, install=True)
-            original = _read_regular_bytes(path)
-            document = _object(cast(object, json.loads(original)), str(path))
-            moves = _remove_guard_handlers(document, path)
-            if not moves:
-                return
-            registry = json.dumps(document, indent=2) + "\n"
-            homes = _recovery_homes(path, {str(alias): _config_path(str(alias)) for alias in aliases})
-            journal = _prepare_registry_change(homes, original, registry, moves, binary, install=False)
-            _publish_registry_journal(marker, journal)
-            _finish_registry_change(path, marker, original, journal, binary, install=False)
-    print(f"{path}: removed showrunner guard hooks")
-
-
-def remove_showrunner_guard(homes: Sequence[Path]) -> int:
-    registries: dict[Path, list[Path]] = {}
-    failed = False
-    for home in homes:
-        path = home / "hooks.json"
-        try:
-            if os.path.lexists(path):
-                registries.setdefault(path.resolve(), []).append(home)
-        except (OSError, RuntimeError, ValueError) as error:
-            print(f"codex hooks: {path}: {' '.join(str(error).splitlines())}", file=sys.stderr)
-            failed = True
-    for path, aliases in registries.items():
-        try:
-            _remove_guard_registry(path, aliases)
-        except (HookError, OSError, RuntimeError, ValueError) as error:
-            print(f"codex hooks: {path}: {' '.join(str(error).splitlines())}", file=sys.stderr)
-            failed = True
-    return int(failed)
 
 
 def _run_hooks(action: str, codex_home: str, binary: str, path: str, selected: Sequence[CodexHook]) -> int:
@@ -1506,8 +1367,6 @@ def _refuse_live_role_home(destination: Path) -> None:
 
 
 def _run(action: str, private_home: Path | None = None) -> int:
-    if action == "remove-showrunner-guard":
-        return remove_showrunner_guard(known_codex_homes())
     if private_home is not None:
         _refuse_live_role_home(private_home)
         paths = ("settings.json",) if action == "install-claude" else ("hooks.json", "config.toml", "AGENTS.md")
@@ -1527,14 +1386,8 @@ def _run(action: str, private_home: Path | None = None) -> int:
     destination = path.resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
     with _registry_lock(destination):
-        marker = destination.with_name(".showrunner-guard-removal.json")
         install_marker = destination.with_name(".codex-hooks-install.json")
-        try:
-            _ = _resume_registry_change(destination, marker, binary, install=False)
-        except (HookError, OSError, RuntimeError, ValueError) as error:
-            reason = " ".join(str(error).splitlines())
-            raise HookError(f"{marker}: run remove-showrunner-guard to finish the pending removal. {reason}") from error
-        _ = _resume_registry_change(destination, install_marker, binary, install=True)
+        _ = _resume_registry_change(destination, install_marker, binary, selected=selected)
         _install_file(str(path), binary, destination, install_marker, selected)
         result = _run_hooks(action, codex_home, binary, str(path), selected)
         if result == 0 and private_home is not None:
@@ -1565,8 +1418,8 @@ def main() -> int:
     if (len(args) == 3 and args[0] in {"install", "check", "install-claude"}
             and args[1] == "--private-role-home"):
         private_home = Path(args[2]).absolute()
-    elif len(args) != 1 or args[0] not in {"install", "check", "remove-showrunner-guard"}:
-        print("usage: codex_hooks.py <install|check|remove-showrunner-guard>", file=sys.stderr)
+    elif len(args) != 1 or args[0] not in {"install", "check"}:
+        print("usage: codex_hooks.py <install|check>", file=sys.stderr)
         print("       codex_hooks.py <install|check|install-claude> --private-role-home PATH", file=sys.stderr)
         return 1
     try:

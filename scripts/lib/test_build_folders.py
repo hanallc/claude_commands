@@ -30,7 +30,7 @@ from scripts.lib.sigint_test_support import with_default_sigint
 from scripts.buildlog.store import host_name
 from scripts.lib import (build_folder_lock, build_folders as folders, conf, conf_reads, copy_record, git_files,
                          process_group, removal_guard, scratch, testing_folders, unit_runs)
-from scripts.lib.build_copies_test_support import write_private_build_roots
+from scripts.lib.build_copies_test_support import fixture_live_build_root, write_private_build_roots
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.process_start import Started, process_start
 from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE, FixtureConfigValues, config_environment, write_config_fixture
@@ -3542,6 +3542,7 @@ assert not loaded, loaded
         self.assertEqual(folders.repository_key(first), folders.repository_key(alias))
 
     def test_private_config_without_folder_rules_uses_repository_without_git(self) -> None:
+        _ = fixture_live_build_root(self, self.root)
         config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
         original = config.read_text()
         fallback = self.root / "fallback/build_folders.conf"
@@ -3575,35 +3576,31 @@ assert not loaded, loaded
         self.assertEqual(folders.FOLDER_PREFIXES["verify-hold"], "private.{owner}.")
 
     def test_fixture_build_root_that_keeps_the_live_value_uses_the_run_folder(self) -> None:
-        template = self.root / "template"
-        _ = write_config_fixture(template / "build_folders.conf")
-        settings = conf.read(template / "build_folders.conf")
-        live = Path(settings.text("roots.build")).expanduser()
+        live = fixture_live_build_root(self, self.root)
         run = live / folders.TEST_RUNS_NAME / "r1"
         outside = Path(os.sep) / "outside-test-run"
-        with mock.patch.dict(os.environ, {"CONF_DIR": str(template)}):
-            for form in (folders.PerUnitBuildFolders(), folders.FixedRepositoryBuildFolders("mac")):
-                with self.subTest(form=form, mark="process"), folders.mark_test_run_folder(run):
-                    self.assertEqual(folders.build_root(form=form), run / "build")
-                with (self.subTest(form=form, mark="environment"),
-                      mock.patch.object(folders, "_test_run_folder", None),
-                      mock.patch.dict(os.environ, {folders.TEST_RUN_FOLDER_ENV: str(run)})):
-                    self.assertEqual(folders.build_root(form=form), run / "build")
-                with self.subTest(form=form, mark="outside"), folders.mark_test_run_folder(outside):
-                    self.assertEqual(folders.build_root(form=form), outside / "build")
+        for form in (folders.PerUnitBuildFolders(), folders.FixedRepositoryBuildFolders("mac")):
+            with self.subTest(form=form, mark="process"), folders.mark_test_run_folder(run):
+                self.assertEqual(folders.build_root(form=form), run / "build")
+            with (self.subTest(form=form, mark="environment"),
+                  mock.patch.object(folders, "_test_run_folder", None),
+                  mock.patch.dict(os.environ, {folders.TEST_RUN_FOLDER_ENV: str(run)})):
+                self.assertEqual(folders.build_root(form=form), run / "build")
+            with self.subTest(form=form, mark="outside"), folders.mark_test_run_folder(outside):
+                self.assertEqual(folders.build_root(form=form), outside / "build")
 
-            checkout = self.root / "checkout"
-            (checkout / ".git").mkdir(parents=True)
-            target = checkout / "target"
-            direct_run = target / folders.TEST_RUNS_NAME / "r1"
-            gate_root = self.root / "gate"
-            gate_run = gate_root / "run"
-            fixed = folders.FixedRepositoryBuildFolders("mac")
-            for marked_run in (direct_run, gate_run):
-                with (self.subTest(run=marked_run),
-                      mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target), "GATE_STATE_DIR": str(gate_root)}),
-                      folders.mark_test_run_folder(marked_run)):
-                    self.assertEqual(folders.build_root(form=fixed), marked_run / "build")
+        checkout = self.root / "checkout"
+        (checkout / ".git").mkdir(parents=True)
+        target = checkout / "target"
+        direct_run = target / folders.TEST_RUNS_NAME / "r1"
+        gate_root = self.root / "gate"
+        gate_run = gate_root / "run"
+        fixed = folders.FixedRepositoryBuildFolders("mac")
+        for marked_run in (direct_run, gate_run):
+            with (self.subTest(run=marked_run),
+                  mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target), "GATE_STATE_DIR": str(gate_root)}),
+                  folders.mark_test_run_folder(marked_run)):
+                self.assertEqual(folders.build_root(form=fixed), marked_run / "build")
 
     def test_fixture_with_the_live_root_may_use_a_folder_outside_it(self) -> None:
         # A test socket folder sits under roots.system, outside the build root (List 431 base red on natedev).
