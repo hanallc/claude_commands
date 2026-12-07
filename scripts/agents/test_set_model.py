@@ -666,9 +666,12 @@ class SetModelTests(unittest.TestCase):
         with (patch.dict(os.environ, {"HOME": str(self.root), "MODELS_CONFIG_PUBLISH": "1"}),
               patch.object(models_registry, "DEFAULT_PATH", self.registry)):
             accounts_file = worker_names.accounts_config_file()
-            self.protect_profile_fixture(members, accounts_file, cli, index, marker, remote_repo)
+            groups_file = role_map.groups_file()
+            self.protect_profile_fixture(members, accounts_file, groups_file, cli, index, marker, remote_repo)
             accounts_file.parent.mkdir(parents=True)
             _ = accounts_file.write_text('{"workers":"codex2"}\n')
+            groups_file.parent.mkdir(parents=True, exist_ok=True)
+            _ = groups_file.write_text('{"producers":"claude2"}\n')
             self.write_cache("gpt-6.3-sol")
             marker.unlink()
             _ = self.profile_fixture_git("init", "-b", "main")
@@ -678,8 +681,9 @@ class SetModelTests(unittest.TestCase):
             _ = self.profile_fixture_git("commit", "-m", "Save the fixture configuration")
             _ = self.profile_fixture_git("push", "origin", "main")
 
-            def saved_state() -> tuple[bytes, bytes, bytes, str, str, bool]:
+            def saved_state() -> tuple[bytes, bytes, bytes, bytes, bytes, str, str, bool]:
                 return (self.registry.read_bytes(), cli.read_bytes(), index.read_bytes(),
+                        accounts_file.read_bytes(), groups_file.read_bytes(),
                         self.profile_fixture_git("show-ref"), self.profile_fixture_git("ls-remote", "origin"),
                         marker.exists())
 
@@ -694,6 +698,10 @@ class SetModelTests(unittest.TestCase):
                 dry = self.profile_preview("units", "sol", "--dry-run", members=members)
                 self.assertEqual(dry["profile"], {"family": "codex", "model": "gpt-6.1-sol", "effort": "high"})
                 self.assertEqual(saved_state(), before)
+                producer = self.profile_preview("producers", "fable", "high", "--account", "claude2", "--dry-run",
+                                                members=members)
+                self.assertEqual((producer["account"], producer["eligible"]), ("claude2", True))
+                self.assertEqual(saved_state(), before)
                 arguments = ("units", "sol", "high", "--account", "codex2")
                 request = (*arguments, "--request-id", PROFILE_FIXTURE + "request", "--dry-run")
                 preview = self.profile_preview(*request, members=members)
@@ -705,7 +713,7 @@ class SetModelTests(unittest.TestCase):
                 self.assertEqual(replay, preview)
                 self.assertEqual(saved_state(), before)
                 changed = (*arguments, "--request-id", PROFILE_FIXTURE + "other-request",
-                           "--preview-id", preview["preview_id"])
+                           "--preview-id", preview["preview_id"], "--dry-run")
                 code, out, error = self.invoke(*changed, absent=members)
                 self.assertEqual((code, out), (2, ""))
                 self.assertIn("the preview is stale", error)
@@ -758,6 +766,7 @@ class SetModelTests(unittest.TestCase):
                         self.assertEqual(cached_state(), before)
                         if reason:
                             self.assertIn(reason, preview["reason"])
+                        if reason and not requested:
                             code, out, error = self.invoke(
                                 *arguments, "--preview-id", preview["preview_id"], absent=members)
                             self.assertEqual((code, out), (2, ""))
@@ -813,7 +822,7 @@ class SetModelTests(unittest.TestCase):
         self.assertEqual(self.registry.read_text(), concurrent)
         self.assertEqual(FakeHerdr.calls, [])
 
-    def test_designer_profiles_save_before_a_job_has_staff(self) -> None:
+    def test_plain_design_role_commands_save_and_update_live_sessions(self) -> None:
         legacy = (REGISTRY.replace("direct=codex", "direct=codex\ndesign_roles=codex")
                   + "[design_roles.codex]\ndesigner=astra:high\nreviewer=astra:high\n")
         approved = legacy + conf_fixture.APPROVED_MODEL_PROFILES.replace(":xhigh", ":high")
@@ -823,13 +832,13 @@ class SetModelTests(unittest.TestCase):
         _ = self.profile_fixture_git("commit", "-m", "Save the legacy design profiles")
         head = self.profile_fixture_git("rev-parse", "HEAD")
         self.write_cache("gpt-6.3-astra")
-        for role, key, before, section, value, publish, options in (
-            ("astra-designer", "designer", legacy, "design_roles.codex", "astra:xhigh", "", ()),
-            ("astra-reviewer", "reviewer", legacy, "design_roles.codex", "astra:xhigh", "", ()),
-            ("designer", "designer", legacy, "design_roles.codex", "astra:xhigh", "", ()),
-            ("designer", "designer", approved, "roles", "codex:astra:xhigh", "", ()),
-            ("astra-designer", "designer", legacy, "design_roles.codex", "astra:xhigh", "later", ()),
-            ("designer", "designer", legacy, "design_roles.codex", "astra:xhigh", "0", ("--account", "codex2")),
+        for role, key, before, section, value, publish in (
+            ("astra-designer", "designer", legacy, "design_roles.codex", "astra:xhigh", ""),
+            ("astra-reviewer", "reviewer", legacy, "design_roles.codex", "astra:xhigh", ""),
+            ("designer", "designer", legacy, "design_roles.codex", "astra:xhigh", ""),
+            ("designer", "designer", approved, "roles", "codex:astra:xhigh", ""),
+            ("astra-designer", "designer", legacy, "design_roles.codex", "astra:xhigh", "later"),
+            ("workers", "designer", legacy, "design_roles.codex", "astra:xhigh", ""),
         ):
             shared = patch.object(models_registry, "DEFAULT_PATH", self.registry) if publish else nullcontext()
             receipt = "deferred" if publish == "later" else "disabled"
@@ -837,11 +846,12 @@ class SetModelTests(unittest.TestCase):
                   patch.dict(os.environ, {"HOME": str(self.root), "MODELS_CONFIG_PUBLISH": publish or "0"})):
                 _ = self.registry.write_text(before)
                 (self.root / "last_success").unlink(missing_ok=True)
-                name = PROFILE_FIXTURE + key
+                FakeHerdr.calls.clear()
+                name = "i1716-00e4a339-4-" + key
                 member = replace(self.member(name, "worker"), role=staff.KnownWorkerRole(
                     "astra-designer" if key == "designer" else "astra-reviewer"))
                 pane = self.row(name, FakePane("codex", "Fixture history"), member=member)
-                self.assertEqual(self.invoke(role, "astra", "xhigh", *options, panes=(pane,)),
+                self.assertEqual(self.invoke(role, "astra", "xhigh", panes=(pane,)),
                                  (0, "100 percent\n", f"role default: saved locally\nrole default: publication {receipt}\n"))
                 snapshot = models_registry.preview_snapshot()
                 selected = models_registry.resolve_profile(key, "", "", "", "", snapshot)
@@ -851,7 +861,7 @@ class SetModelTests(unittest.TestCase):
                 self.assertEqual(rows[section][key], value)
                 if section == "design_roles.codex":
                     self.assertNotIn("roles", rows)
-                self.assertEqual(FakeHerdr.calls, [])
+                self.assertEqual(FakeHerdr.calls, [(name, member.current_session, "/model gpt-6.3-astra --reasoning=xhigh")])
                 self.assertEqual(self.profile_fixture_git("rev-parse", "HEAD"), head)
 
     def test_ad_hoc_preview_keeps_account_selection_for_the_job_start(self) -> None:

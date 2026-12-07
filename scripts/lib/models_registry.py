@@ -518,19 +518,6 @@ def _resolve_profile_keys(role: str, keys: tuple[str, ...],
     return ResolvedProfile(profile, key, expanded, snapshot.revision, settings)
 
 
-class SelectProfileOverride(NamedTuple):
-    """Select the first named profile for removal."""
-
-
-REMOVE_PROFILE_OVERRIDE = SelectProfileOverride()
-
-
-class RemoveProfileOverride(NamedTuple):
-    """Remove the exact key selected during preview."""
-
-    key: str
-
-
 class ProfileEditScope(NamedTuple):
     keys: tuple[str, ...]
     launch_tasks: tuple[str, ...]
@@ -582,26 +569,16 @@ def _edit_profiles(text: str, changes: tuple[registry_rows.RowChange, ...]) -> s
 
 def prepare_profile_edit(role: str, owner: ProfileOwner, task: str,
                          snapshot: LaunchModelConfiguration | RegistryEditBase,
-                         replacement: ProducerProfile | SelectProfileOverride | RemoveProfileOverride
-                         ) -> ConditionalProfileEdit:
-    """Prepare one named row edit and save its row and ownership preconditions."""
+                         replacement: ProducerProfile) -> ConditionalProfileEdit:
+    """Prepare a row edit with its registry and ownership preconditions."""
     role, task = _role_task(role, task)
     keys = _owner_profile_keys(role, task, owner)
     launch_task = ROLE_LAUNCH_TASKS[keys[-1]]
     rows = registry_rows.values(snapshot.text)
-    key = (replacement.key if isinstance(replacement, RemoveProfileOverride)
-           else next((key for key in keys[:-1] if ("roles", key) in rows), owner.key))
-    checks = keys
+    key = next((key for key in keys[:-1] if ("roles", key) in rows), owner.key)
     if key not in keys:
-        if (isinstance(replacement, RemoveProfileOverride) and isinstance(owner, EnrolledProfileOwner)
-                and role == "unit" and key == f"unit.{registry_rows.encode_component(owner.name)}"
-                and ("roles", key) not in rows):
-            # A namesake can make a removed bare key ineligible for new edits.
-            checks = (*checks, key)
-        else:
-            raise ValueError(f"profile owner does not own {key!r}")
-    if not isinstance(replacement, ProducerProfile) and key == keys[-1]:
-        raise ValueError("removing an override requires a named profile")
+        raise ValueError(f"profile owner does not own {key!r}")
+    checks = keys
     changes: list[registry_rows.RowChange] = []
     if role == "worker":
         checks = (*checks, "worker")
@@ -615,8 +592,7 @@ def prepare_profile_edit(role: str, owner: ProfileOwner, task: str,
             checks = (*checks, existing)
             changes.extend(registry_rows.move_role_rows(snapshot.text, registry_rows.parse_role_key(bare),
                                                         registry_rows.parse_role_key(existing)))
-    line = f"{key}={replacement.value()}" if isinstance(replacement, ProducerProfile) else ""
-    changes.append(registry_rows.RowChange("roles", key, line))
+    changes.append(registry_rows.RowChange("roles", key, f"{key}={replacement.value()}"))
     edits = tuple(changes)
     text = _edit_profiles(snapshot.text, edits)
     edited = RegistryEditBase(snapshot.path, text, registry_rows.configuration_rows(text), snapshot.cli,
@@ -627,12 +603,10 @@ def prepare_profile_edit(role: str, owner: ProfileOwner, task: str,
                                   result)
 
 
-def apply_profile_edit(edit: ConditionalProfileEdit,
-                       current_owner: ProfileOwner | Callable[[], ProfileOwner]) -> SavedRegistry:
+def apply_profile_edit(edit: ConditionalProfileEdit, current_owner: ProfileOwner) -> SavedRegistry:
     """Check the frozen target under the registry lock before applying its edit."""
     def verify_owner() -> None:
-        verified = current_owner() if callable(current_owner) else current_owner
-        if edit.owner != verified:
+        if edit.owner != current_owner:
             raise ValueError(f"ownership of {edit.key} changed after preview")
 
     return _apply_profile_rows(edit.rows, edit.key, verify_owner)
@@ -652,17 +626,6 @@ def prepare_group_profile_edit(targets: tuple[RoleDefaultOwner, ...], snapshot: 
 def apply_group_profile_edit(edit: ConditionalGroupProfileEdit) -> SavedRegistry:
     """Check and save all changes to the group defaults together."""
     return _apply_profile_rows(edit.rows, "group defaults")
-
-
-def _store_role_profile(key: registry_rows.RoleKey, profile: ProducerProfile, base: RegistryEditBase) -> SavedRegistry:
-    """Save the exact role key from the shell command."""
-    encoded = key.encoded()
-    if encoded in ROLE_DEFAULT_KEYS:
-        task = key.components[0] if key.role == "worker" else ""
-        owner = RoleDefaultOwner(encoded, task)
-        return apply_profile_edit(prepare_profile_edit(key.role, owner, task, base, profile), owner)
-    change = registry_rows.RowChange("roles", encoded, f"{encoded}={profile.value()}")
-    return _apply_profile_rows(ConditionalProfileRows(base, ProfileEditScope((encoded,), (), ()), (change,)), encoded)
 
 
 def _apply_profile_rows(edit: ConditionalProfileRows, label: str,
@@ -1397,9 +1360,12 @@ def main() -> int:
                 _cli_launch_catalog.reset(catalog)
         if arguments.command == "role-store":
             key = registry_rows.parse_role_key(arguments.task)
+            task = key.components[0] if key.role == "worker" and key.components else ""
+            owner = RoleDefaultOwner(key.encoded(), task)
             base = RegistryEditBase(*_snapshot(os.environ, OPERATION_ENVIRONMENT[0], arguments.registry,
                                                synchronize=True))
-            receipt = _store_role_profile(key, parse_role_profile(arguments.value), base)
+            edit = prepare_profile_edit(key.role, owner, task, base, parse_role_profile(arguments.value))
+            receipt = apply_profile_edit(edit, owner)
             if receipt.publication == RegistryPublication.UNCONFIRMED:
                 raise OSError(f"role profile publication unconfirmed: {receipt.detail}")
             updated = RegistryEditBase(base.path, receipt.text, registry_rows.configuration_rows(receipt.text), base.cli,

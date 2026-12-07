@@ -639,12 +639,6 @@ def run(role_name: str, model: str, effort: str, *, account: str = "", request_i
     if not (request_id or preview_id or dry_run):
         configuration = models_registry.edit_base(environment)
         target = models_registry.requested_model(model, effort, configuration)
-        if ad_hoc_role:
-            _, changes = _default_edit(role, model, target, configuration)
-            if not _save(configuration, changes, f"Set {role_name} to {model} {target.effort}"):
-                return 1
-            print("100 percent")
-            return 0
         return _apply_default(role_name, role, model, target, configuration, staff.initial_snapshot())
 
     configuration = models_registry.preview_snapshot(environment)
@@ -662,8 +656,6 @@ def run(role_name: str, model: str, effort: str, *, account: str = "", request_i
         return 0
     if not preview["eligible"]:
         raise ValueError(preview["reason"])
-    if account:
-        raise ValueError("combined model and account submission is unavailable")
     if ad_hoc_role:
         owners, changes = _default_edit(role, model, target, configuration)
         if not configuration.approved_roles:

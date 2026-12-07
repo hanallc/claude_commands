@@ -172,22 +172,19 @@ def claude_catalog_environment(directory: Path, targets: Mapping[str, str]) -> d
 
 
 class RegistryPublicationTests(ScriptRepositoryTestCase):
-    def test_role_store_saves_the_selected_key_with_local_or_deferred_publication(self) -> None:
-        named = "designer.i1716-00e4a339-3-layout"
+    def test_role_store_saves_the_default_with_local_or_deferred_publication(self) -> None:
         path = write_registry(self.repo / "config/models.conf", {"roles": {"designer": "codex:gpt-test:medium"}})
         self.seed()
         initial_tip = self.git("rev-parse", "origin/main").stdout
-        expected = {"designer": "codex:gpt-test:medium"}
-        for publish, key, value in (("0", "designer", "codex:gpt-test:high"), ("later", named, "claude:opus:high")):
-            with self.subTest(publish=publish, key=key), patch.object(models_registry, "DEFAULT_PATH", path):
+        for publish, value in (("0", "codex:gpt-test:high"), ("later", "codex:gpt-test:medium")):
+            with self.subTest(publish=publish), patch.object(models_registry, "DEFAULT_PATH", path):
                 environment = {**self.environment, "CONF_DIR": str(path.parent),
                                "XDG_STATE_HOME": str(self.root / "state"),
                                "MODELS_CONFIG_PUBLISH": publish, "MODELS_CONFIG_TIER_ONLY": "1"}
                 result = invoke_cli(models_registry, models_registry.main,
-                                    ["role-store", "--task", key, "--value", value], environment, self.repo)
+                                    ["role-store", "--task", "designer", "--value", value], environment, self.repo)
                 self.assertEqual((result.returncode, result.stderr), (0, ""))
-                expected[key] = value
-                self.assertEqual(models_registry.parse_registry(path.read_text())["roles"], expected)
+                self.assertEqual(models_registry.parse_registry(path.read_text())["roles"], {"designer": value})
                 self.assertEqual(self.git("rev-parse", "origin/main").stdout, initial_tip)
 
     def test_profile_edit_preserves_a_changed_remote_fallback(self) -> None:
@@ -691,7 +688,7 @@ class LaunchSettingsTests(unittest.TestCase):
     def unit_profile(owner: models_registry.ProfileOwner) -> models_registry.ResolvedProfile:
         return models_registry.resolve_owned_profile(owner, models_registry.preview_snapshot())
 
-    def test_conditional_unit_edit_and_removal_keep_namesake_profiles_separate(self) -> None:
+    def test_conditional_unit_edit_keeps_namesake_profiles_separate(self) -> None:
         name = "long.name #1=on % café"
         bare = f"unit.{registry_rows.encode_component(name)}"
         _ = write_registry(self.path, {"roles": {bare: "claude:sonnet:high"}})
@@ -712,24 +709,6 @@ class LaunchSettingsTests(unittest.TestCase):
         self.assertEqual(registry_rows.parse_role_key(self.unit_profile(east).key).components, ("east#1", name))
         self.assertEqual(self.unit_profile(east).triple, profile)
         self.assertEqual(self.unit_profile(west).settings, before.settings)
-        current = models_registry.preview_snapshot()
-        remove = models_registry.prepare_profile_edit("unit", east, "", current,
-                                                       models_registry.REMOVE_PROFILE_OVERRIDE)
-        _ = models_registry.apply_profile_edit(remove, east)
-        unique = staff.StaffSnapshot(record.rows[:3])
-        owner = models_registry.resolve_profile_owner("unit", record.rows[2].id, unique)
-        _ = write_registry(self.path, {"roles": {east.key: profile.value(), bare: "claude:sonnet:high"}}, update=True)
-        remove = models_registry.prepare_profile_edit("unit", owner, "", models_registry.preview_snapshot(),
-                                                       models_registry.REMOVE_PROFILE_OVERRIDE)
-        _ = models_registry.apply_profile_edit(remove, owner)
-        _ = models_registry.apply_profile_edit(remove, owner)
-        retry = models_registry.prepare_profile_edit("unit", owner, "", models_registry.preview_snapshot(),
-                                                      models_registry.RemoveProfileOverride(remove.key))
-        _ = models_registry.apply_profile_edit(retry, owner)
-        self.assertEqual(self.unit_profile(owner).key, bare)
-        self.assertEqual(self.unit_profile(owner).triple.value(), "claude:sonnet:high")
-        _ = write_registry(self.path, {"production.claude": {"director": "sonnet:max"}}, update=True)
-        self.assertEqual(self.unit_profile(east).triple, models_registry.ProducerProfile("claude", "sonnet", "max"))
 
     def test_snapshot_refuses_a_malformed_role_key_in_an_incomplete_registry(self) -> None:
         _ = write_registry(self.path, {"roles": ExactRows({"unit%2Epilot": "claude:opus:high"})})

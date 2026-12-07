@@ -99,8 +99,9 @@ A repeated command prints `unchanged` when no cleanup record or selected resourc
 
 `agents set-model units sol high` sets the group default. Add `--dry-run` to preview the change.
 
-`astra-designer` and `astra-reviewer` set the default for the next job.
-`--account` checks the selected numbered account in a group preview.
+`astra-designer` and `astra-reviewer` save the role default and update live sessions for that role.
+The command reports each session that it cannot update.
+Use `--account` with `--dry-run` to check the selected numbered account in a group preview.
 `--request-id` identifies the request.
 Use the same request ID with `--preview-id` to submit or retry a model change.
 Use `agents move` for an account change.
