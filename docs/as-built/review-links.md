@@ -1213,7 +1213,8 @@ The console unavailable view omits the owner controls and the dialog.
 Review and Accounts reuse gzip bytes for an unchanged page with its current owner control.
 A New item dialog is 700 px wide when space permits and keeps a 16 px margin on narrow screens.
 **Type** shows seven icons in alphabetical order at the left with 8 px gaps.
-Each type name is the browser tooltip and the accessible name for its radio button.
+Each type name appears in a tooltip on hover and keyboard focus.
+The type name is also the accessible name for its radio button.
 A Bug with a screenshot also includes the viewport.
 A new draft selects the page's default assignee when one is available.
 **Where it goes** shows one arrow from **You** to the assignment.

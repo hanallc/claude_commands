@@ -180,6 +180,13 @@ async function sendSaved() {
          box.left - boxes[index - 1].right === 8), 'The type icons use 8 px gaps.');
    check(innerWidth < 700 || boxes.every(box => box.top === boxes[0].top),
          'The desktop dialog shows the type icons on one row.');
+   const typeTip = chip => getComputedStyle(chip, '::after').content;
+   const bug = chips[0].querySelector('input');
+   bug.focus();
+   check(bug.matches(':focus-visible') && typeTip(chips[0]).startsWith('"Bug"'),
+         'Keyboard focus shows the type name.');
+   textarea.focus();
+   check(typeTip(chips[0]) === 'none', 'The type name hides when focus moves away.');
    const details = dialog.querySelector('[data-sent-details]');
    check(details.getBoundingClientRect().top > textarea.getBoundingClientRect().bottom,
          'The page details follow the words.');
@@ -367,8 +374,9 @@ async function sendSaved() {
     check(to().length === 9 && to()[0].checked && to()[0].value === 'builds-staff', 'The page owner is selected.');
     check(morty() && !morty().checked, 'The page dialog also offers morty.');
     check(to()[0].nextElementSibling.hasAttribute('data-button-face'), 'The owner chip uses the shared button style.');
-    const shown = [...dialog.querySelectorAll('[data-kind]:not([hidden])')].map(chip=>chip.textContent.trim());
-    check(shown.join(',') === 'Bug,Question,Proposal,Investigation,Enhancement,Task,Scheduled', 'The dialog has all seven types.');
+    const shown = [...dialog.querySelectorAll('.new-item-chip[data-kind]:not([hidden])')].map(chip => chip.title);
+    check(shown.join(',') === 'Bug,Enhancement,Investigation,Proposal,Question,Scheduled,Task',
+          'The dialog shows all seven types in alphabetical order.');
    }
    async function sendOwner() {
     selectType('investigation');

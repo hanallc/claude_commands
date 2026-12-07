@@ -1263,7 +1263,7 @@ PASTE_IMAGE_PREVIEW_STYLE = '''
 STYLE = '''
 /* Keep the page at the same scroll position when a save adds a row. */
 :root[data-new-item-open] { overflow-anchor: none; }
-:is(#review-new-item,[data-new-item-draft]) { width: min(700px, calc(100vw - 32px)); }
+:is(#review-new-item,[data-new-item-draft]) { --console-dialog-width-limit: 700px; }
 :is(#review-new-item,[data-new-item-draft]) button:where(:not([data-close], .paste-image-remove)) { margin: 0; min-height: 0; font: inherit; cursor: pointer; }
 :is(#review-new-item,[data-new-item-draft]) button:disabled { opacity: .55; cursor: default; }
 :is(#review-new-item,[data-new-item-draft]) button:where(:not(.paste-image-remove)):focus-visible,
@@ -1289,6 +1289,12 @@ STYLE = '''
  font-size: 14px; overflow-wrap: anywhere; cursor: pointer;
 }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind] > span { min-height: 36px; }
+:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind]:has(input:focus-visible)::after {
+ content: attr(title) / ""; position: absolute; z-index: 1; inset-block-start: calc(100% + 3px);
+ inset-inline-start: 50%; transform: translateX(-50%); pointer-events: none;
+ padding: 6px 10px; border: 1px solid #a0a0a0; white-space: nowrap;
+ background: light-dark(#fff, #000); color: light-dark(#000, #fff); font: 13px/19px system-ui, sans-serif;
+}
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip input:checked + span,
 :is(#review-new-item,[data-new-item-draft]) button[type="submit"] {
  background: #2670c5; color: white; border-color: transparent;
