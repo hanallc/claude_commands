@@ -9,7 +9,7 @@ except FileNotFoundError:
 import argparse
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing, nullcontext
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import os
@@ -20,10 +20,9 @@ import sys
 import tempfile
 from typing import Literal
 
-from scripts.agents.catch_up import check_remote_history_source
 from scripts.lib import conf
 from scripts.lib.atomic_file import sync_folder
-from scripts.lib.transcripts import HistoryStore, compress_transcript, uncompressed_path
+from scripts.lib.transcripts import compress_transcript, uncompressed_path
 from scripts.production import staff
 from scripts.usage.context_economy_cache import TranscriptCache
 
@@ -73,7 +72,6 @@ class RetentionTotals:
     skipped: int = 0
     freed: int = 0
     kept: Counter[RetainedKind] = field(default_factory=Counter, kw_only=True)
-    lineage_skipped: int = field(default=0, kw_only=True)
 
 
 def read_policy() -> RetentionPolicy:
@@ -163,29 +161,13 @@ def retain_root(root: Path, policy: RetentionPolicy, retained: Mapping[str, Staf
                 dry_run: bool, finalize: Callable[[Path], None], files: bool = False) -> RetentionTotals:
     totals = RetentionTotals(root)
     candidates = retention_candidates(root, policy, retained, now, totals)
-    if not candidates:
-        if not dry_run:
-            print(f"{root}: compressing 0 files, deleting 0 files", flush=True)
-        return totals
-    history = HistoryStore(HistoryStore.account_root())
-    with nullcontext() if dry_run else history.cleanup_lock():
-        return _apply_candidates(candidates, history.retained_sources(), policy, totals,
-                                 dry_run=dry_run, finalize=finalize, files=files)
-
-
-def _apply_candidates(candidates: Sequence[DeletionCandidate | CompressionCandidate], retained_sources: set[Path],
-                      policy: RetentionPolicy, totals: RetentionTotals, *, dry_run: bool,
-                      finalize: Callable[[Path], None], files: bool) -> RetentionTotals:
-    """Apply age rules after the lineage check."""
-    eligible = [item for item in candidates if uncompressed_path(item.path).resolve() not in retained_sources]
-    totals.lineage_skipped = len(candidates) - len(eligible)
     if not dry_run:
-        compressions = sum(isinstance(item, CompressionCandidate) for item in eligible)
-        deletions = len(eligible) - compressions
-        print(f"{totals.root}: compressing {compressions} files, deleting {deletions} files", flush=True)
-    ratio = (compression_ratio([item for item in eligible if isinstance(item, CompressionCandidate)], policy)
+        compressions = sum(isinstance(item, CompressionCandidate) for item in candidates)
+        deletions = len(candidates) - compressions
+        print(f"{root}: compressing {compressions} files, deleting {deletions} files", flush=True)
+    ratio = (compression_ratio([item for item in candidates if isinstance(item, CompressionCandidate)], policy)
              if dry_run else 1.0)
-    for candidate in eligible:
+    for candidate in candidates:
         path, saved = candidate.path, candidate.saved
         if not dry_run:
             try:
@@ -244,18 +226,14 @@ def summary_line(totals: RetentionTotals, *, dry_run: bool) -> str:
     compressed = "would compress" if dry_run else "compressed"
     deleted = "would delete" if dry_run else "deleted"
     freed = "would free about" if dry_run else "freed"
-    lineage = f"{totals.lineage_skipped} lineage files skipped; " if totals.lineage_skipped else ""
     return (f"{totals.root}: {compressed} {totals.compressed} files; {deleted} {totals.deleted} files; "
-            + f"{totals.skipped} staff files skipped; {lineage}{freed} {totals.freed / 10**9:.2f} GB")
+            + f"{totals.skipped} staff files skipped; {freed} {totals.freed / 10**9:.2f} GB")
 
 
 def run(*, dry_run: bool, files: bool = False) -> list[RetentionTotals]:
     policy = read_policy()
     retained = retained_sessions()
     now = datetime.now(timezone.utc)
-    if not dry_run:
-        history = HistoryStore(HistoryStore.account_root())
-        history.reconcile_deleted_views(check_remote_history_source)
 
     def process(finalize: Callable[[Path], None]) -> list[RetentionTotals]:
         totals: list[RetentionTotals] = []
@@ -273,8 +251,7 @@ def run(*, dry_run: bool, files: bool = False) -> list[RetentionTotals]:
         totals = process(unchanged_summary)
     combined = RetentionTotals(Path("total"), sum(item.compressed for item in totals),
                                sum(item.deleted for item in totals), sum(item.skipped for item in totals),
-                               sum(item.freed for item in totals),
-                               lineage_skipped=sum(item.lineage_skipped for item in totals))
+                               sum(item.freed for item in totals))
     print(summary_line(combined, dry_run=dry_run))
     kept = sum((item.kept for item in totals), Counter[RetainedKind]())
     print(f"kept plain: {kept['showrunner']} showrunner, {kept['producer']} producer, {kept['unit']} unit")
@@ -293,7 +270,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     options = parser.parse_args(arguments, namespace=RetentionArguments())
     try:
         _ = run(dry_run=options.dry_run, files=options.files)
-    except (OSError, TypeError, ValueError, subprocess.SubprocessError, staff.StaffUnreadable) as error:
+    except (OSError, ValueError, subprocess.SubprocessError, staff.StaffUnreadable) as error:
         print(f"transcript retention: {error}", file=sys.stderr)
         return 1
     return 0

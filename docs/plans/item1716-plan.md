@@ -159,25 +159,15 @@ wednesday phase 1 supplies the encoded row writer and public CLI. pugsley phase 
 
 **Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.agents.test_shutdown_cli scripts.production.test_transfer_unit scripts.production.test_demote_showrunner` and the affected gate. Require each saved triple under its expected key after each retry. Verify both retained children after demotion and restoration. Check zero stale rows, unchanged neighbors and one transfer notice. Test named and inherited units, worker ID keys and a refused producer rename. A failed rename must preserve the original profile.
 
-### Phase 3 — Read and retain full cross-family history  · status: done
+### Phase 3 — Read since the last compaction  · status: todo
 
-#### As-built
+**Depends on:** none
 
-- `HistoryStore` in `scripts/lib/transcripts.py` indexes immutable transcript extents into a linked `HistoryManifest` chain by host, family, native ID, offset and digest. It indexes a growing prefix while the source runs and seals the tail after stop.
-- `NativeHistoryPage` and `StagedHistory` give an immutable page view with original byte offsets. `HistoryStore.stage` copies remote pages through the host transport before a read-only worker resumes. `HistoryPageLimits` reads `history_page_bytes` and `native_line_chars` from `config/transcript_retention.conf`.
-- `catch_up.py --history` gives the takeover packet and `verify`. `verify` accepts native `Read` and `read_file` records of the first, middle and final pages, and only from the current staff owner of the destination session.
-- `transcript_retention.py` keeps every predecessor that a continuing member or a recoverable switch references, and rechecks the final reference under the cleanup lock.
+#### Work Order
 
-**Files:**
-- `scripts/lib/transcripts.py` — history index, manifests, pages, immutable view and page limits.
-- `scripts/agents/catch_up.py` — takeover packet and read verification.
-- `scripts/usage/transcript_retention.py` — lineage references under the cleanup lock.
-- `config/transcript_retention.conf` — page limits and lineage retention.
-- `scripts/lib/test_transcripts.py`, `scripts/usage/test_transcript_retention.py` — regression coverage.
+**Goal:** A member that changes model family reads what its session holds after a compaction: the summary and the turns since the last compaction. It uses the catch-up tool that each restart uses.
 
-**Binds later work:** `HistoryGap` makes `catch_up.py` exit 1 and `HistorySourceDeleted` makes it exit 4; both block takeover. A Codex reader reads pages through shell commands, so `catch_up.py verify` cannot prove its reads.
-
-**Gotchas:** `transcripts.py` imports conf, file_lock and atomic_file only inside history operations, because the usage payloads ship it without production modules.
+The Spec follows brain's review of the design for a move from Codex to Claude.
 
 ### Phase 4 — Use one Accounts move form  · status: todo
 

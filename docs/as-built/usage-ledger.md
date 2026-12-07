@@ -557,27 +557,22 @@ The hourly pass lives outside this repository, in `/etc/nixos/modules/linux/usag
 
 ## Transcript retention
 
-`scripts/usage/transcript_retention.py` compresses and deletes transcripts on this machine.
+`scripts/usage/transcript_retention.py` acts only on this machine.
 `config/transcript_retention.conf` sets `compress_after_days` to 14 and `delete_after_days` to 60.
 The command uses file mtime for the age rules.
-The staff keep rule applies to the main transcripts of local `showrunner`, `producer`, and `unit` rows.
+Only main transcripts of local staff rows of kind `showrunner`, `producer`, or `unit` have a keep rule.
 Live and retired rows keep their main transcript, regardless of its age.
 The staff record has no retirement timestamp.
 A retired row's main transcript stays plain while the row stays in the record.
 A cut for rows retired more than four weeks waits for a retirement time in the staff record.
-When the staff record no longer holds the row, its transcripts follow the age rule unless a lineage reference protects them.
+When the staff record no longer holds the row, its transcripts follow the age rule.
 A main transcript is `<current_session>.jsonl`, its `.zst` form, or a Codex rollout whose name ends with that session id.
-Subagent and worker transcripts follow the age rule unless a lineage reference protects them.
-An active lineage reference protects every local source in the lineage from compression and deletion.
-The reference can belong to a continuing member or a recoverable switch.
-Retention checks the references under the same lock that protects publication and release.
-After the final reference ends, the sources follow the age rule.
+Subagent files under a session folder and worker transcripts follow the age rule.
 Compression writes a neighboring `.jsonl.zst`, preserves mtime and permissions, then removes the plain file.
 Deletion removes either form after the second age limit.
 A real run prints a flushed start line for each root with its compression and deletion counts.
 Each run prints one summary per transcript root and one total line.
-Each summary gives compression, deletion, and `staff files skipped` counts, plus freed GB with two decimals.
-A summary includes `lineage files skipped` when a lineage reference protects age candidates.
+Each summary gives compression, deletion, and staff skip counts, plus freed GB with two decimals.
 Dry runs and real runs also print `kept plain` counts by staff kind.
 `--files` also prints each file action.
 `--dry-run` reports "would compress", "would delete", and "would free about" without changing transcripts or the summary cache.
@@ -585,18 +580,6 @@ The dry run estimates compression savings from bounded samples instead of compre
 `sample_files` and `sample_bytes` in `config/transcript_retention.conf` limit each root to 20 samples of at most 1 MiB each.
 Deletion sizes remain exact, and a real run measures compression savings exactly.
 No job runs the command on a schedule. nixos 03c7c81 removed `modules/common/transcript-retention.nix` on 2026-11-21. Run the command by hand.
-
-### Cross-family transcript history
-
-The history store uses `~/.local/state/transcript-history` in the login account's home folder.
-It holds manifests, references, staged pages, and gap records.
-`history_page_bytes` sets the maximum size of new pages. The default is 65,536 bytes.
-`native_line_chars` sets the maximum line length for staged pages. The default is 1,000 characters.
-Both keys are in `config/transcript_retention.conf`.
-Use `scripts/agents/catch_up.py --history` to index, pin, stage, verify, or release history.
-The takeover packet records which staged pages the current session read and can include relevant passages.
-Retention checks remote source presence when it reconciles local staged pages.
-When an explicit deletion removes required bytes, reconciliation removes the staged copies and records a gap.
 
 `scripts/lib/transcripts.py` owns the seekable binary reader for both forms.
 Decompression uses zstd and temporary disk storage rather than holding the transcript in memory.
