@@ -263,6 +263,38 @@ class MergeGateHoldTests(TemporaryHoldTest):
         self.assertEqual([event["event"] for event in self.gate.module_events()], ["start", "start"])
         self.assertNotIn("queued again", output.getvalue())
 
+    @gate_suites("hooks", "lib")
+    def test_hold_restart_precedes_a_confirmed_red_and_never_counts_as_red(self) -> None:
+        self.gate.write(self.gate.state / "signal-hooks", "once")
+        self.gate.write(self.gate.state / "red-lib", "red")
+        start = gate.start_gate_job
+        starts: list[str] = []
+
+        def start_job(suite: str, path: Path, argv: list[str], repo: Path,
+                      environment: dict[str, str], log: Path) -> gate.RunningGateJob:
+            if not starts:
+                self.hold()
+            starts.append(f"{suite}/{path.name}")
+            return start(suite, path, argv, repo, environment, log)
+
+        def release(_seconds: float) -> None:
+            (self.holders / "other").unlink()
+
+        events = IntervalReleasePolling()
+        output = io.StringIO()
+        with (mock.patch.object(gate, "start_gate_job", side_effect=start_job),
+              mock.patch.object(gate, "local_release_waiter", return_value=events),
+              mock.patch.object(events, "wait", side_effect=release),
+              redirect_stdout(output)):
+            run = gate.run_suites(self.gate.checkout, full=True, max_running_jobs=1)
+        log = output.getvalue()
+        self.assertFalse(run.passed, log)
+        self.assertEqual(starts, ["hooks/test_first.py"] * 2 + ["lib/test_first.py"] * 2)
+        self.assertEqual([job.restart for job in run.executions], ["hold", "", "", ""])
+        self.assertIn("stopped during a natedev hold; queued again", log)
+        self.assertIn("Red module: lib/test_first.py\n1 modules did not run", log)
+        self.assertNotIn("Red module: hooks", log)
+
     def test_unreadable_hold_state_refuses_before_any_job(self) -> None:
         self.unreadable()
         with self.assertRaisesRegex(GateRefused, "natedev hold state cannot be read"):

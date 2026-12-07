@@ -59,6 +59,7 @@ from scripts.lib.file_lock import LockResult, exclusive
 from scripts.build_queue import admission_records
 from scripts.production import affected_modules
 from scripts.production.gate_modules import GateRefused, is_test_module
+from scripts.production.gate_routes import GateStoppedOnRed
 from scripts.production import gate
 from scripts.style.git_process import parse_tree_listing
 from scripts.test_times import gate_record
@@ -1967,7 +1968,7 @@ def validate_run_modules(run: gate.GateRun, request: dict[str, object]) -> None:
     """Accept each requested module once, and one type check only when the request names type_dirs."""
     tests = [job for job in run.jobs if job.kind is gate.GateJobKind.TEST_MODULE]
     checks = [job for job in run.jobs if job.kind is gate.GateJobKind.TYPE_CHECK]
-    modules = ['scripts/' + job.suite + '/' + job.module for job in tests]
+    modules = run.test_module_paths()
     if (len(tests) + len(checks) != len(run.jobs) or len(checks) > (1 if request.get('type_dirs') else 0)
             or len(modules) != len(set(modules)) or set(modules) != set(cast(list[str], request['modules']))):
         raise ValueError('The result has a different module list')
@@ -1989,6 +1990,10 @@ def validate_result(row: dict[str, object], request: dict[str, object], *, insta
             or record.get('sha') != request['commit'] or record.get('host') != row.get('host')
             or record.get('kind') != 'gate_run' or record.get('status') != int(not run.passed)):
         raise ValueError('The buildlog record differs from the result')
+    if isinstance(run.red_stop, GateStoppedOnRed):
+        waiting = {module.name for module in run.red_stop.did_not_run}
+        if any(f"{module.get('suite')}/{module.get('module')}" in waiting for module in ledger.rows(record, 'modules')):
+            raise ValueError('The buildlog record includes a module that did not run')
 
 
 def _import_already_appended(marker: Path, handle: BinaryIO, destination: Path, record_id: str) -> bool:

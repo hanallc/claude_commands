@@ -18,7 +18,9 @@ import subprocess
 
 from scripts.lib.process_group import process_group_signal_source
 from scripts.lib.python_startup import sitecustomize as python_startup
-from scripts.production.gate_routes import GateJobKind, GateJobResult, GateRun, SuiteMode
+from scripts.production.gate_routes import (
+    GateJobKind, GateJobResult, GateRun, GateStop, GateStoppedOnRed, ModuleDidNotRun, SuiteMode,
+)
 
 if TYPE_CHECKING:
     from scripts.test_times import gate_record
@@ -365,13 +367,16 @@ try:
             if recording:
                 from scripts.test_times.module_run import RECORD_USED_READS
                 os.environ[RECORD_USED_READS] = '1'
+            paths = tuple(gate_request['modules'])
+            selected = (gate_runner.NamedModules(paths) if gate_request.get('named_modules') is True
+                        else gate_runner.SelectedModules(paths))
             gate = gate_runner.run_suites(repo, gate_runner.box_type_dirs(gate_request.get('type_dirs', ()),
                                                                           gate_request.get('type_checker', '')),
                                         full=gate_request.get('full', False), machine=machine,
                                         suite_location=suite_location,
                                         time_limit=gate_runner.gate_record.GateTimeLimit(deadline_s),
                                         module_time_limit_s=links['module_time_limit_s'],
-                                        selected=gate_runner.SelectedModules(tuple(gate_request['modules'])),
+                                        selected=selected,
                                         mode=gate_runner.SuiteMode(links['mode']))
             result['history_limit_stopped'] = history_sets_deadline and bool(gate.time_limit_report)
             if recording:
@@ -1158,7 +1163,8 @@ def encode_run(run: object) -> dict[str, object]:
     jobs = [encode_job(job) for job in run.jobs]
     # A missing executions list means the executions are the jobs: no module ran twice.
     executions = {} if run.executions == run.jobs else {'executions': [encode_job(job) for job in run.executions]}
-    return {'jobs': jobs, **executions,
+    red_stop = {'stopped_on_red': run.red_stop.record()} if isinstance(run.red_stop, GateStoppedOnRed) else {}
+    return {'jobs': jobs, **executions, **red_stop,
             'seconds': run.seconds, 'peak_memory_mib': run.peak_memory_mib,
             'tests_reused': run.tests_reused, 'selection_certified': run.selection_certified,
             'time_limit_report': run.time_limit_report}
@@ -1204,17 +1210,47 @@ def decode_run(value: object) -> GateRun:
         return GateJobResult(text(row, 'suite'), text(row, 'module'), status, number(row, 'seconds'),
                              str(row['output']), str(row['killed_for']), row['tripwire_tripped'] is True,
                              GateJobKind[text(row, 'kind')], number(row, 'cpu_seconds'), measured,
-                             number(row, 'peak_mib'), restart, wall_clock=wall_clock)
+                             number(row, 'peak_mib'), restart, memory_stopped=row.get('memory_stopped') is True,
+                             wall_clock=wall_clock)
+
+    def module_names(row: dict[str, object], key: str) -> tuple[str, ...]:
+        values = row[key]
+        if not isinstance(values, list):
+            raise ValueError(f'{key}: expected module names')
+        names: list[str] = []
+        for name in cast(list[object], values):
+            if not isinstance(name, str) or not name or any(char.isspace() for char in name):
+                raise ValueError(f'{key}: expected module names')
+            names.append(name)
+        if len(names) != len(set(names)):
+            raise ValueError(f'{key}: repeated module name')
+        return tuple(names)
 
     row = mapping(value)
     # A newer box leaves out the executions list when it equals the jobs list.
     for key in ('tests_reused', 'selection_certified'):
         if type(row[key]) is not bool:
             raise ValueError(f'{key}: expected a boolean')
-    return GateRun(tuple(job(item) for item in rows(row, 'jobs')), number(row, 'seconds'),
+    jobs = tuple(job(item) for item in rows(row, 'jobs'))
+    executions = tuple(job(item) for item in rows(row, 'executions')) if 'executions' in row else jobs
+    red_stop: GateStop | GateStoppedOnRed = GateStop.NO_CONFIRMED_RED
+    if 'stopped_on_red' in row:
+        stopped = mapping(row['stopped_on_red'])
+        red = module_names(stopped, 'red')
+        skipped = module_names(stopped, 'did_not_run')
+        failures = {job.name for job in jobs if job.ordinary_failure}
+        attempts: dict[str, int] = {}
+        for result in executions:
+            if result.ordinary_failure:
+                attempts[result.name] = attempts.get(result.name, 0) + 1
+        if (not red or not set(red) <= failures or any(attempts.get(name, 0) < 2 for name in red)
+                or set(skipped).intersection(result.name for result in (*jobs, *executions))):
+            raise ValueError('The result has an invalid stop on red')
+        red_stop = GateStoppedOnRed(red, tuple(ModuleDidNotRun(name) for name in skipped))
+    return GateRun(jobs, number(row, 'seconds'),
                    number(row, 'peak_memory_mib'), row['tests_reused'] is True,
-                   row['selection_certified'] is True, tuple(job(item) for item in rows(row, 'executions' if 'executions' in row else 'jobs')),
-                   str(row.get('time_limit_report', '')))
+                   row['selection_certified'] is True, executions,
+                   str(row.get('time_limit_report', '')), red_stop=red_stop)
 
 
 def execution_records(value: GateRun) -> list[gate_record.Execution]:
@@ -1246,7 +1282,7 @@ def completion_record(value: object, attempt: str, commit: str, tree: str, host:
     suites = [{'suite': suite, 'wall_s': max((job.seconds for job in value.jobs if job.suite == suite), default=0),
                'status': int(any(job.returncode for job in value.jobs if job.suite == suite))}
               for suite in sorted({job.suite for job in value.jobs})]
-    return {'kind': 'gate_run', 'v': record.RECORD_VERSION, 'id': 'gate-' + attempt, 'host': host,
+    entry: dict[str, object] = {'kind': 'gate_run', 'v': record.RECORD_VERSION, 'id': 'gate-' + attempt, 'host': host,
             'started_at': datetime.fromtimestamp(started, UTC).isoformat(),
             'ended_at': datetime.fromtimestamp(ended, UTC).isoformat(), 'wall_s': value.seconds,
             'hold_wait_s': 0, 'selection': completion_selection(mode, split=split),
@@ -1257,3 +1293,8 @@ def completion_record(value: object, attempt: str, commit: str, tree: str, host:
             'aborted': False, 'dirty': False, 'dirty_paths': [], 'dirty_path_count': 0,
             'suites': suites, 'modules': modules, 'slow_test_s': gate_record.slow_test_s(),
             'tests_run': sum(module['tests_run'] for module in modules)}
+    if isinstance(value.red_stop, GateStoppedOnRed):
+        entry['stopped_on_red'] = value.red_stop.record()
+        if not value.time_limit_report:
+            entry['reason'] = gate_record.STOPPED_ON_RED_REASON
+    return entry

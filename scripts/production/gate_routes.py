@@ -110,6 +110,38 @@ class GateJobResult:
     wall_clock: gate_record.WallClockSpan | gate_record.WallClockNotRecorded = field(
         default=gate_record.WallClockNotRecorded("job did not run"), kw_only=True)
 
+    @property
+    def name(self) -> str:
+        return f"{self.suite}/{self.module}"
+
+    @property
+    def ordinary_failure(self) -> bool:
+        return (self.kind is GateJobKind.TEST_MODULE and self.returncode != 0
+                and not self.killed_for and not self.tripwire_tripped
+                and not self.memory_stopped and not self.restart)
+
+
+class GateStop(Enum):
+    NO_CONFIRMED_RED = auto()
+
+
+@dataclass(frozen=True)
+class ModuleDidNotRun:
+    name: str
+
+
+@dataclass(frozen=True)
+class GateStoppedOnRed:
+    red: tuple[str, ...]
+    did_not_run: tuple[ModuleDidNotRun, ...]
+
+    def report(self) -> str:
+        return "\n".join([*(f"Red module: {name}" for name in self.red),
+                          f"{len(self.did_not_run)} modules did not run"])
+
+    def record(self) -> gate_record.StoppedOnRedRecord:
+        return {"red": list(self.red), "did_not_run": [module.name for module in self.did_not_run]}
+
 
 @dataclass(frozen=True)
 class GateRun:
@@ -122,10 +154,18 @@ class GateRun:
     executions: tuple[GateJobResult, ...] = ()
     time_limit_report: str = ""
     coverage: ModuleCoverage = field(default=ModuleCoverage.COMPLETE, kw_only=True)
+    red_stop: GateStoppedOnRed | GateStop = field(default=GateStop.NO_CONFIRMED_RED, kw_only=True)
+
+    def test_module_paths(self) -> tuple[str, ...]:
+        names = tuple(job.name for job in self.jobs if job.kind is GateJobKind.TEST_MODULE)
+        if isinstance(self.red_stop, GateStoppedOnRed):
+            names += tuple(module.name for module in self.red_stop.did_not_run)
+        return tuple(f"scripts/{name}" for name in names)
 
     @property
     def passed(self) -> bool:
         return ((bool(self.jobs) or self.tests_reused or self.selection_certified)
+                and self.red_stop is GateStop.NO_CONFIRMED_RED
                 and not self.time_limit_report and all(job.returncode == 0 for job in self.jobs))
 
 

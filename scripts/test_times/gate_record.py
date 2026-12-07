@@ -112,6 +112,14 @@ class GateFolderEnd(GateFolderOwner):
     end: GateEnd
 
 
+STOPPED_ON_RED_REASON = "stopped at a red module"
+
+
+class StoppedOnRedRecord(TypedDict):
+    red: list[str]
+    did_not_run: list[str]
+
+
 class GateRun(TypedDict):
     vcpus: NotRequired[int]
     pid: NotRequired[int]
@@ -119,6 +127,7 @@ class GateRun(TypedDict):
     boot_id: NotRequired[str]
     suite_folders: NotRequired[list[str]]
     end: NotRequired[GateEnd]
+    stopped_on_red: NotRequired[StoppedOnRedRecord]
     step: str
     dirty_paths: list[str]
     dirty_path_count: int

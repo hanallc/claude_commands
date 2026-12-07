@@ -48,6 +48,19 @@ def unpack_boot_script(script: str) -> tuple[str, str]:
 
 
 class GateBoxTests(unittest.TestCase):
+    def test_stopped_gate_keeps_waiting_modules_out_of_attempt_records(self) -> None:
+        failed = gate.GateJobResult('fixture', 'test_red.py', 1, 1.0, 'failed')
+        wire = gate_box.encode_run(gate.GateRun((failed,), 2.0, 0.0, executions=(failed, failed)))
+        wire['stopped_on_red'] = {'red': ['fixture/test_red.py'], 'did_not_run': ['fixture/test_waiting.py']}
+        run = gate_box.decode_run(wire)
+        request: dict[str, object] = {'modules': ['scripts/fixture/test_red.py', 'scripts/fixture/test_waiting.py']}
+        cloud_gate.validate_run_modules(run, request)
+        self.assertFalse(run.passed)
+        self.assertEqual(gate_box.encode_run(run)['stopped_on_red'], wire['stopped_on_red'])
+        self.assertEqual([execution.module for execution in gate_box.execution_records(run)], ['test_red.py'] * 2)
+        with self.assertRaisesRegex(ValueError, 'different module list'):
+            cloud_gate.validate_run_modules(run, {'modules': ['scripts/fixture/test_red.py']})
+
     def test_paired_guest_uploads_warm_up_round_and_finish_stages_in_run_order(self) -> None:
         fixture = trial_tests.PairedTrialTests()
         self.addCleanup(fixture.doCleanups)

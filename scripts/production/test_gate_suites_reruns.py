@@ -7,12 +7,12 @@ import unittest
 import io
 import os
 import subprocess
-from typing import final
+from typing import cast, final
 from contextlib import redirect_stdout
 from unittest import mock
 from scripts.production import gate
-from scripts.production.gate_modules import GateRefused
-from scripts.production.gate_test_support import FIXTURE_FOLDERS, gate_suites
+from scripts.production.gate_modules import GateRefused, discover_test_modules
+from scripts.production.gate_test_support import FIXTURE_FOLDERS, gate_suites, wait_for_file
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.test_times import gate_record
@@ -48,6 +48,80 @@ def timed_tests(result: gate.GateJobResult) -> list[str]:
 
 @final
 class MergeGateRerunsTests(GateSuitesFixture):
+    @gate_suites("hooks", "lib")
+    def test_confirmed_red_finishes_running_modules_and_omits_waiting_modules(self) -> None:
+        self.write(self.state / "red-hooks", "red")
+        self.write(self.state / "concurrency-barrier", "held")
+        start = gate.start_gate_job
+        finish = gate.finish_gate_job
+        other: list[Path] = []
+
+        def start_module(suite: str, path: Path, argv: list[str], repo: Path,
+                         environment: dict[str, str], log: Path) -> gate.RunningGateJob:
+            job = start(suite, path, argv, repo, environment, log)
+            wait_for_file(self.state / f"{job.process.pid}.started")
+            release = self.state / f"{job.process.pid}.released"
+            if suite == "lib" and not other:
+                other.append(release)
+            else:
+                release.touch()
+            return job
+
+        def finish_module(job: gate.RunningGateJob, status: int) -> gate.GateJobResult:
+            if job.suite == "hooks" and other:
+                other[0].touch()
+            return finish(job, status)
+
+        output = io.StringIO()
+        with (mock.patch.dict(os.environ, self.environment), redirect_stdout(output),
+              mock.patch.object(gate, "start_gate_job", side_effect=start_module),
+              mock.patch.object(gate, "finish_gate_job", side_effect=finish_module),
+              mock.patch.object(gate_record, "write_gate_run", wraps=gate_record.write_gate_run) as record):
+            run = gate.run_suites(self.checkout, full=True, max_running_jobs=2)
+        log = output.getvalue()
+        self.assertFalse(run.passed, log)
+        self.assertEqual(log.splitlines().count("1 modules did not run"), 1, log)
+        self.assertIn("Red module: hooks/test_first.py", log)
+        self.assertCountEqual([(job.suite, job.module, job.returncode) for job in run.jobs],
+                              [("hooks", "test_first.py", 1), ("lib", "test_first.py", 0)])
+        executions = [f"{job.suite}/{job.module}" for job in run.executions]
+        self.assertCountEqual(executions, ["hooks/test_first.py", "hooks/test_first.py", "lib/test_first.py"])
+        self.assertNotIn("lib/test_second.py", gate.read_measures(self.state / "runner/module_seconds.json"))
+        record.assert_called_once()
+        saved = cast(gate_record.GateRun, record.call_args.args[0])
+        self.assertNotIn("test_second.py", [module["module"] for module in saved["modules"]])
+
+    @gate_suites("hooks", "lib")
+    def test_a_flake_reruns_alone_before_waiting_modules_start(self) -> None:
+        self.write(self.state / "fail-first-hooks", "once")
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, self.environment), redirect_stdout(output):
+            run = gate.run_suites(self.checkout, full=True, max_running_jobs=1)
+        log = output.getvalue()
+        self.assertTrue(run.passed, log)
+        self.assertIn("Rerun alone: hooks/test_first.py passed", log)
+        self.assertNotIn("modules did not run", log)
+        starts = [f"{row['suite']}/{row['module']}" for row in self.module_events() if row["event"] == "start"]
+        self.assertEqual(starts, ["hooks/test_first.py", "hooks/test_first.py", "lib/test_first.py", "lib/test_second.py"])
+
+    @gate_suites("hooks", "lib")
+    def test_memory_stop_does_not_count_as_a_red_module(self) -> None:
+        self.configure_gate("gate_memory_limit_gib=4")
+        self.write(self.state / "red-lib", "red")
+        output = io.StringIO()
+        with (mock.patch.dict(os.environ, self.environment), redirect_stdout(output),
+              self.sampling_module_memory({"hooks/test_first.py": (5120.0, 32.0)})):
+            run = gate.run_suites(self.checkout, full=True, max_running_jobs=1)
+        log = output.getvalue()
+        self.assertFalse(run.passed, log)
+        self.assertIn("1 modules did not run", log)
+        self.assertIn("Red module: lib/test_first.py", log)
+        self.assertNotIn("Red module: hooks/test_first.py", log)
+        attempts = [job for job in run.executions if job.suite == "hooks"]
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(attempts[0].memory_stopped)
+        self.assertEqual(attempts[1].returncode, 0)
+
     def test_memory_stop_with_a_tripwire_reports_failure_without_a_rerun(self) -> None:
         module = self.checkout / "scripts/hooks/test_first.py"
         self.write(module, module.read_text().replace(
@@ -147,6 +221,8 @@ class MergeGateRerunsTests(GateSuitesFixture):
         self.write(self.checkout / "scripts/lib/test_third.py",
                    (self.checkout / "scripts/lib/test_first.py").read_text())
         self.configure_gate("gate_memory_limit_gib=4")
+        self.record_module_peaks({f"{suite}/{path.name}": 48.0
+                                  for suite, path in discover_test_modules(self.checkout)})
         output = io.StringIO()
         with mock.patch.dict(os.environ, self.environment), \
                 self.sampling_module_memory({"hooks/test_first.py": (5120.0, 32.0)}), redirect_stdout(output):
@@ -179,12 +255,15 @@ class MergeGateRerunsTests(GateSuitesFixture):
     def test_red_modules_fail_again_print_both_outputs_and_reset(self) -> None:
         self.write(self.state / "red-lib", "red")
         self.write(self.state / "red-hooks", "red")
+        self.record_module_peaks({f"{suite}/{path.name}": 48.0
+                                  for suite, path in discover_test_modules(self.checkout)})
         result = self.run_gate()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assert_not_pushed()
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.base)
         self.assertEqual(self.git(self.checkout, "status", "--porcelain"), "")
         for suite, module in (("lib", "test_first.py"), ("lib", "test_second.py"), ("hooks", "test_first.py")):
+            self.assertIn(f"Red module: {suite}/{module}", result.stdout)
             self.assertIn(f"fixture failure in {suite}/{module}", result.stdout + result.stderr)
             first = result.stdout.index(f"--- {suite}/{module} first run exit=1 ---")
             second = result.stdout.index(f"--- {suite}/{module} rerun alone exit=1 ---")
@@ -193,6 +272,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
             self.assertIn(f"fixture rerun in {suite}/{module}", result.stdout[second:])
         starts = [row for row in self.module_events() if row["event"] == "start"]
         self.assertEqual(len(starts), self.module_count + 3)
+        self.assertEqual(result.stdout.splitlines().count("0 modules did not run"), 1)
 
     @gate_suites("lib", "hooks")
     def test_failed_modules_pass_alone_and_keep_first_output_and_times(self) -> None:
@@ -337,6 +417,8 @@ class MergeGateRerunsTests(GateSuitesFixture):
     def test_more_than_the_rerun_limit_keeps_all_first_failures(self) -> None:
         for suite in self.suites:
             self.write(self.state / ("red-" + suite), "red")
+        self.record_module_peaks({f"{suite}/{path.name}": 48.0
+                                  for suite, path in discover_test_modules(self.checkout)})
         result = self.run_gate("--tests-only")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("9 modules failed; this is a real breakage, not load", result.stdout)

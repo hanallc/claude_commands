@@ -30,7 +30,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 from uuid import uuid4
 
-from scripts.aws_target import cloud_gate
+from scripts.aws_target import cloud_gate, gate_box
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, admission_service, admission_wire, execution_identity, first_step, mac_run, placement, progress_profile, queue_place, remote_use
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
@@ -829,6 +829,25 @@ class GuestCheckoutTests(unittest.TestCase):
 
 
 class GuestEntryTests(unittest.TestCase):
+    def test_stopped_guest_gate_accepts_waiting_modules_and_preserves_the_result(self) -> None:
+        failed = gate.GateJobResult('fixture', 'test_red.py', 1, 1.0, 'failed')
+        wire_run = gate_box.encode_run(GateRun((failed,), 2.0, 0.0, executions=(failed, failed)))
+        wire_run['stopped_on_red'] = {'red': ['fixture/test_red.py'], 'did_not_run': ['fixture/test_waiting.py']}
+        request = mac_linux.GuestRequest(attempt='attempt', commit='commit', tree='tree', origin_main='main',
+                                        runner_commit='runner', mode='gate', full=True, selection='all',
+                                        type_dirs=[], type_checker='', module_time_limit_s=10.0,
+                                        run_time_limit_seconds=20, jobs=2, unit='fixture')
+        source = mac_linux.CandidateSource('head', 'commit', 'tree', 'main', 'origin', 'runner',
+                                           frozenset({'scripts/fixture/test_red.py', 'scripts/fixture/test_waiting.py'}),
+                                           ModuleCoverage.COMPLETE)
+        data = {key: request[key] for key in ('attempt', 'commit', 'tree', 'origin_main')}
+        result = json.dumps({**data, 'gate': wire_run, 'verdict': 'fail'})
+        reply = mac_linux.GuestReply(result, 1, mac_linux.BundleForm.FIRST, mac_linux.BundleReason.FIRST_RUN, '', True)
+        run = mac_linux.reply_run(reply, request, source)
+        self.assertFalse(run.passed)
+        self.assertEqual(gate_box.encode_run(run)['stopped_on_red'], wire_run['stopped_on_red'])
+        self.assertEqual(run.module_skips, {})
+
     def test_guest_memory_samples_only_the_gate_tree(self) -> None:
         proc = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for pid, parent, rss in ((10, 1, 20), (11, 10, 30), (12, 11, 40), (13, 1, 100)):

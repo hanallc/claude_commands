@@ -84,6 +84,19 @@ def run_gate_step(case: unittest.TestCase, argv: list[str]) -> subprocess.Comple
 
 
 class CheckpointGateTests(unittest.TestCase):
+    def test_batch_probe_uses_the_confirmed_red_modules(self) -> None:
+        red = frozenset({"lib/test_gate.py"})
+        output = ("--- lib/test_memory.py exit=1 ---\nmemory stop\n"
+                  "--- lib/test_gate.py rerun alone exit=1 ---\nfailed assertion\n"
+                  "Red module: lib/test_gate.py\n1 modules did not run\n")
+        self.assertTrue(checkpoint_gate.batch_probe_reproduced(GATE, output, red))
+        probe = subprocess.CompletedProcess(GATE, 1, output, "")
+        self.assertEqual(merge_checkpoint.main_red(GATE, probe, red | {"lib/test_memory.py"}),
+                         merge_checkpoint.MainRed(red))
+        self.assertEqual(checkpoint_gate.red_names(GATE, output), red)
+        flake = "Rerun alone: lib/test_flake.py passed (first run exit 1, 0.12 s)\n"
+        self.assertEqual(checkpoint_gate.gate_rerun_red(GATE, flake), frozenset({"lib/test_flake.py"}))
+
     def test_gate_module_argument_to_another_script_uses_the_nextest_parser(self) -> None:
         command = ["python3", "other.py", "-m", "scripts.production.gate"]
         output = "    FAIL [  0.1s] (1/1) bin checks::failed\n--- lib/test_gate.py exit=1 ---\n"
