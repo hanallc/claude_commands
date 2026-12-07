@@ -25,9 +25,10 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Callable, Collection, Generator, Sequence
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextvars import Context
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -59,7 +60,7 @@ from scripts.buildlog import index as build_index
 from scripts.buildlog import repository
 from scripts.copies.copies_test_support import copies_environment
 from scripts.production import staff
-from scripts.worktree import finished_worktrees, worktree_records
+from scripts.worktree import finished_worktrees, worktree_records, worktrees
 if TYPE_CHECKING:
     from scripts.copies import copies
     from scripts.production.cli_fixture import ImmutableGitSeed
@@ -356,8 +357,9 @@ class SweepCase(unittest.TestCase):
         self.assertEqual(list(self.review.rows), list(targets))
         self.assertTrue(all(not row.fingerprint for row in self.review.rows.values()))
         if targets:
+            root = removal_guard.CheckedBuildRoot(self.output_root, removal_guard.identity(self.output_root.stat()))
             guard = removal_guard.RemovalGuard(
-                self.build_home, self.output_root, removal_guard.identity(self.output_root.stat()),
+                self.build_home, root,
                 frozenset(), (removal_guard.Form.SHORT,), removal_guard.KnownNames(frozenset(), frozenset()),
                 removal_guard.Mounts(frozenset(), frozenset()),
             )
@@ -604,12 +606,15 @@ class SweepTests(SweepCase):
         assess.assert_called_once_with(source, unit, "unit", snapshot, keep_unstarted=True)
 
     def test_sweep_notices_require_a_second_failed_worktree_removal(self) -> None:
-        path = write(self.output_root / "worktrees/fixture/unit/landed/file").parent
+        workspace = self.output_root.with_name("worktrees")
+        path = write(workspace / "fixture/unit/landed/file").parent
+        _ = write_config_fixture(conf.path("build_folders"), f"roots.workspace={workspace}\n")
         row = sweep.FinishedWorktree(self.output_root / "source", path.parent, path)
         failure = "cannot remove worktree: Permission denied"
-        with (mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())),
+        with (build_folders.independent_publications(),
+              mock.patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(())),
               mock.patch.object(finished_worktrees, "finished_unit_worktrees", return_value=(path,)),
-              mock.patch.object(worktree_records, "git", return_value=subprocess.CompletedProcess([], 1, "", failure)),
+              mock.patch.object(worktrees, "git", return_value=subprocess.CompletedProcess([], 1, "", failure)),
               mock.patch.object(sweep, "send_sweep_keep") as send):
             for expected in (0, 1):
                 notices = sweep.SweepNotices()
@@ -1536,6 +1541,7 @@ class ReclamationTests(SweepCase):
         guard = self.guard(self.output_root)
         plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
         with guard.check(folder) as checked:
+            device = checked.root_identity[0]
             stamp = removal_guard.fingerprint(folder, checked)
             _ = plan.add_checked(checked, 0, "idle build folder", stamp)
 
@@ -1545,7 +1551,7 @@ class ReclamationTests(SweepCase):
         def fstat_with_different_device(descriptor: int) -> os.stat_result:
             info = fstat(descriptor)
             if os.path.samestat(info, folder_info):
-                return os.stat_result((info.st_mode, info.st_ino, guard.root_identity[0] + 1, *info[3:]))
+                return os.stat_result((info.st_mode, info.st_ino, device + 1, *info[3:]))
             return info
 
         guest = self.output_root.parent
@@ -1565,6 +1571,7 @@ class ReclamationTests(SweepCase):
         guard = self.guard(self.output_root)
         plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
         with guard.check(folder) as checked:
+            device = checked.root_identity[0]
             stamp = removal_guard.fingerprint(folder, checked)
             _ = plan.add_checked(checked, 0, "idle build folder", stamp)
 
@@ -1575,7 +1582,7 @@ class ReclamationTests(SweepCase):
                                            dir_fd: int | None = None, follow_symlinks: bool = True) -> os.stat_result:
                 info = read_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
                 if os.path.samestat(info, child_info):
-                    return os.stat_result((info.st_mode, info.st_ino, guard.root_identity[0] + 1, *info[3:]))
+                    return os.stat_result((info.st_mode, info.st_ino, device + 1, *info[3:]))
                 return info
 
             def change_device_after_checks(_path: Path, _guard: removal_guard.RemovalGuard) -> str:
@@ -7911,6 +7918,24 @@ class MacCullTests(SweepCase):
         for path in (target, *target.rglob("*")):
             os.utime(path, (used, used), follow_symlinks=False)
 
+    def test_floor_keeps_a_mirror_output_with_a_prefix_hold(self) -> None:
+        tree, payload = self.output("held-prefix", time.time() - 4 * DAY)
+        target = tree.parent
+        name = build_folders.PublicationName(self.mirror(), target)
+        with build_folders.hold_publication_names((name,)):
+            _ = Context().run(self.cull, lambda _: 0)
+        self.assertTrue(payload.is_file())
+
+    def test_floor_keeps_a_mirror_output_when_its_stage_has_a_prefix_hold(self) -> None:
+        tree, payload = self.output("held-stage", time.time() - 4 * DAY)
+        stage = build_folders.removal_stage_path(tree.parent)
+        name = build_folders.PublicationName(self.mirror(), stage)
+        with (mock.patch.object(build_folders, "removal_stage_path", return_value=stage),
+              build_folders.hold_publication_names((name,))):
+            _ = Context().run(self.cull, lambda _: 0)
+        self.assertTrue(payload.is_file())
+        self.assertFalse(stage.exists())
+
     def cull(self, free: Callable[[str], int], *,
              claims: frozenset[str] | Callable[[], floor_claims.ClaimSnapshot] = NO_MAC_CLAIMS,
              busy: frozenset[Path] = NO_BUSY_MAC_MIRRORS,
@@ -7963,14 +7988,67 @@ class MacCullTests(SweepCase):
         self.assertFalse(target.exists())
         self.assertEqual(self.removal_rows(), [(str(target), "floor take", "whole", result.removed)])
 
-    def test_floor_writes_one_floor_take_row_for_a_trim_of_a_recent_repository(self) -> None:
+    def test_floor_records_the_recent_removal_before_releasing_the_output_hold(self) -> None:
+        now = time.time()
+        tree, older = self.output("sample", now - 4 * DAY)
+        _ = unit(tree, "deps", "newer", DEMO, now)
+        _ = write_config_fixture(conf.path("mac_test"), "# range: 5e-324..\nmac_budget_gib.sample=0.00001\n")
+        target = tree.parent
+        name = build_folders.PublicationName(self.mirror(), target)
+        record_removal = finished_output.record_sweep_removal
+
+        def checked_record(path: str, cause: Literal["floor take"], size: int,
+                           extent: Literal["partial"], when: float) -> bool:
+            self.assertEqual(path, str(target))
+            with (self.assertRaises(build_folders.PublicationNameHeld),
+                  build_folders.hold_publication_names((name,), borrow=False)):
+                self.fail("the output name was free before the removal record")
+            return record_removal(path, cause, size, extent, when)
+
+        with mock.patch.object(sweep, "record_sweep_removal", side_effect=checked_record) as recorded:
+            outcome = self.cull(lambda _: int(not older.exists()))
+        self.assertGreater(recorded.call_count, 0)
+        self.assertEqual(len(self.removal_rows()), recorded.call_count)
+        self.assertEqual(sum(cast(int, row[3]) for row in self.removal_rows()), outcome.removed)
+
+    def test_floor_records_each_group_before_the_deletion_hold_ends(self) -> None:
+        now = time.time()
+        tree, older = self.output("sample", now - 4 * DAY)
+        _ = unit(tree, "deps", "newer", DEMO, now)
+        _ = write_config_fixture(conf.path("mac_test"), "# range: 5e-324..\nmac_budget_gib.sample=0.00001\n")
+        target = tree.parent
+        name = build_folders.PublicationName(self.mirror(), target)
+        lock_outputs = sweep.mac_output_locks
+        records_at_release: list[int] = []
+
+        @contextmanager
+        def check_release(outputs: Mapping[sweep.MacBuildOutput, sweep.MacOutputObservation], *,
+                          stage: build_folders.PublicationName | None = None
+                          ) -> Generator[dict[Path, build_folders.AuthorizedFolderRemovalLease] | sweep.MacOutputRemoval]:
+            with lock_outputs(outputs, stage=stage) as locks:
+                yield locks
+                if isinstance(locks, sweep.MacOutputRemoval) or target not in locks or older.exists():
+                    return
+                records_at_release.append(len(self.removal_rows()))
+                with (self.assertRaises(build_folders.PublicationNameHeld),
+                      build_folders.hold_publication_names((name,), borrow=False)):
+                    self.fail("a mover entered before the deletion hold ended")
+
+        with mock.patch.object(sweep, "mac_output_locks", check_release):
+            outcome = self.cull(lambda _: int(not older.exists()))
+        self.assertEqual(records_at_release, [1, 2])
+        self.assertEqual(sum(cast(int, row[3]) for row in self.removal_rows()), outcome.removed)
+
+    def test_floor_records_the_bytes_freed_by_a_trim_of_a_recent_repository(self) -> None:
         now = time.time()
         tree, older = self.output("sample", now - 4 * DAY)
         _ = unit(tree, "deps", "newer", DEMO, now)
         _ = write_config_fixture(conf.path("mac_test"), "# range: 5e-324..\nmac_budget_gib.sample=0.00001\n")
         outcome = self.cull(lambda _: int(not older.exists()))
         self.assertFalse(older.exists())
-        self.assertEqual(self.removal_rows(), [(str(tree.parent), "floor take", "partial", outcome.removed)])
+        rows = self.removal_rows()
+        self.assertEqual({row[:3] for row in rows}, {(str(tree.parent), "floor take", "partial")})
+        self.assertEqual(sum(cast(int, row[3]) for row in rows), outcome.removed)
         roots = frozenset({str(tree.parent)})
         self.assertEqual(self.process_reads, [roots, roots])
 
@@ -8335,11 +8413,12 @@ class MacCullTests(SweepCase):
         remove = sweep.remove_checked_entry
 
         def check_lease(entry: removal_guard.CheckedEntry,
-                        held: build_folders.FreeFolderRemovalLease | sweep.LeasedCargoGroup,
+                        held: build_folders.FreeFolderRemovalLease | sweep.LeasedCargoGroup, *,
+                        reserved_stage: Path | None = None,
                         ) -> sweep.ConfirmedDeletion:
             with lease.open("a+") as probe, self.assertRaises(BlockingIOError):
                 fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return remove(entry, held)
+            return remove(entry, held, reserved_stage=reserved_stage)
 
         with mock.patch.object(sweep, "remove_checked_entry", side_effect=check_lease):
             self.assertEqual(self.cull(lambda _: 0).status, 0)
@@ -8604,12 +8683,13 @@ class MacCullTests(SweepCase):
         removed: list[Path] = []
 
         def stop_after_one(entry: removal_guard.CheckedEntry,
-                           held: build_folders.FreeFolderRemovalLease | sweep.LeasedCargoGroup,
+                           held: build_folders.FreeFolderRemovalLease | sweep.LeasedCargoGroup, *,
+                           reserved_stage: Path | None = None,
                            ) -> sweep.ConfirmedDeletion:
             if removed:
                 return sweep.ConfirmedDeletion(0, 1)
             removed.append(entry.path)
-            return remove(entry, held)
+            return remove(entry, held, reserved_stage=reserved_stage)
 
         with (mock.patch.object(sweep, "read_mac_output_uses", return_value=IDLE_MAC_OUTPUTS),
               mock.patch.object(sweep, "remove_checked_entry", side_effect=stop_after_one),

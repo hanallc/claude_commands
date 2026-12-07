@@ -18,7 +18,7 @@ from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, 
 from dataclasses import replace
 from functools import cached_property
 from pathlib import Path
-from typing import Literal, cast, final, override
+from typing import Literal, Never, cast, final, override
 from unittest import mock
 
 from scripts.accounts import accounts
@@ -37,7 +37,7 @@ from scripts.production.staff_test_support import (
 from scripts.whoami import note_file
 from scripts.agents import pane_record, restart, shutdown_record
 from scripts.lib import build_folders, limit_stops
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import write_config_fixture, write_main_checkout_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr import herdr
 from scripts.herdr.test_worker_panes import PaneWorld
@@ -51,6 +51,11 @@ def setUpModule() -> None:
 
 
 class AddUnitResumeFolderTests(AddUnitTestCase):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        write_main_checkout_fixture(Path(self.env["CONF_DIR"]), "origin", self.checkout)
+
     def test_resuming_a_stopped_unit_tab_retires_the_old_record_before_a_folder_move(self) -> None:
         from scripts.production import add_unit
         from scripts.production import unit_lookup
@@ -118,6 +123,70 @@ class UnitFolderMoveTests(FolderRenameFixture):
         super().setUp()
         create_staff_launch_claude_account("claude2", "claude2@example.invalid")
         write_codex_account(self.home / ".codex1", note_file.notes_dir(), "codex1")
+
+    def test_lost_reply_keeps_output_after_restart_with_stale_local_staff(self) -> None:
+        from scripts.lib import finished_output
+
+        root = build_folders.build_root().resolve()
+        destination = root / "project" / self.owner.name / "new-home"
+        destination.mkdir(parents=True)
+        moved = staff.PresentWorktree(remote.local_machine(), destination)
+        old = self.owner.worktree
+        local_replica = staff.local_snapshot()
+        store = cast(Callable[..., None], getattr(staff, "_store"))
+
+        def stop_after_commit(*args: object, **kwargs: object) -> None:
+            store(*args, **kwargs)
+            raise staff.StaffUnreadable("staff owner reply was lost")
+
+        with mock.patch.object(staff, "_store", side_effect=stop_after_commit):
+            with self.assertRaisesRegex(staff.StaffUnreadable, "reply was lost"):
+                _ = staff.set_worktree(self.owner.id, moved, expected=old)
+        name = build_folders.PublicationName(root, destination)
+        with (mock.patch.object(staff, "local_snapshot", return_value=local_replica),
+              build_folders.hold_publication_names((name,))):
+            self.assertIn("remains unresolved", finished_output.staff_home_output_use(destination, root))
+        check = """
+from pathlib import Path
+import sys
+from scripts.lib import finished_output
+path, root = map(Path, sys.argv[1:])
+print(finished_output.staff_home_output_use(path, root))
+"""
+        restarted = subprocess.run([sys.executable, "-c", check, str(destination), str(root)],
+                                   cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=15)
+        self.assertEqual(restarted.returncode, 0, restarted.stderr)
+        self.assertIn("remains unresolved", restarted.stdout)
+        self.assertEqual(staff.set_worktree(self.owner.id, moved, expected=old).worktree, moved)
+        self.assertEqual(build_folders.publication_removal_use((name,)), "")
+        self.assertEqual(finished_output.staff_home_output_use(destination, root), finished_output.STAFF_HOME_OUTPUT)
+
+    def test_moves_recheck_the_source_after_the_row_lock(self) -> None:
+        root = build_folders.build_root()
+        original = staff.snapshot()
+        replaced = replace(self.owner, worktree=staff.PresentWorktree(
+            remote.local_machine(), root / "project" / self.owner.name / "other"))
+        stale = replace(self.owner, worktree=staff.PresentWorktree(
+            remote.local_machine(), root / "project" / self.owner.name / "old"))
+        snapshots = tuple(replace(original, rows=tuple(row if row.id != self.owner.id else member
+                                  for row in original.rows)) for member in (stale, replaced))
+        for move in (unit_move.move_idle_folder, unit_move.move_folder):
+            with self.subTest(move=move.__name__):
+                with (mock.patch.object(staff, "snapshot", side_effect=(snapshots[0], *snapshots)),
+                      self.assertRaisesRegex(unit_move.RenameRefused, "changed during move lock acquisition")):
+                    _ = move(self.owner.id, self.destination, branch=unit_move.KeepBranch.CURRENT)
+                self.assertEqual(staff.by_id(self.owner.id), self.owner)
+                self.assertTrue(self.source.is_dir())
+                self.assertFalse(self.destination.exists())
+
+    def test_managed_set_worktree_requires_proof_on_both_hosts(self) -> None:
+        root = build_folders.build_root().resolve()
+        destination = root / "project" / self.owner.name / "new-home"
+        destination.mkdir(parents=True)
+        peer = "mac" if remote.local_machine() != "mac" else "natedev"
+        with self.assertRaisesRegex(staff.StaffRefused, "each checkout host"):
+            _ = staff.set_worktree(self.owner.id, staff.PresentWorktree(peer, destination), expected=self.owner.worktree)
+        self.assertEqual(staff.by_id(self.owner.id), self.owner)
 
     def configured_backend(self, family: Literal["claude", "codex"]) -> member_launch.ConfiguredLaunch:
         # Supply a launch policy to test a Codex folder move.
@@ -193,10 +262,12 @@ class UnitFolderMoveTests(FolderRenameFixture):
         from scripts.direct import phase_reservation
 
         destination = self.managed_destination()
-        main = self.home / "rust" / build_folders.repo_word(self.source)
+        word = build_folders.repo_word(self.source)
+        main = self.home / "rust" / word
         _ = self.checkout.rename(main)
         self.checkout: Path = main
         _ = self.git("worktree", "repair", str(self.source))
+        write_main_checkout_fixture(Path(self.env["CONF_DIR"]), word, main)
         owner = self.owner
         backend = FolderSessionFixture(owner, live=False)
         with mock.patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(self.root / "worktree-state")}), backend.installed():
@@ -1564,6 +1635,26 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
         ])
         self.assertEqual(self.events, [])
         self.assertEqual(file_versions(self.root), before)
+
+    def test_showrunner_move_holds_the_checkout_above_its_document(self) -> None:
+        settings = Path(self.env["CONF_DIR"]) / "build_folders.conf"
+        _ = write_config_fixture(settings, f"roots.workspace={self.old_checkout.parent}\n")
+        sibling = self.old_checkout / "sibling"
+        sibling.mkdir()
+        sibling_names = build_folders.publication_names((sibling,))
+
+        def check_hold(_identity: str) -> Never:
+            self.assertTrue(sibling_names)
+            with self.assertRaises(build_folders.PublicationNameHeld):
+                with build_folders.hold_publication_names(sibling_names, borrow=False):
+                    self.fail("the source checkout must hold its sibling directory")
+            raise unit_move.RenameRefused("fixture ends before the row lock")
+
+        with (mock.patch.object(staff, "row_operation", side_effect=check_hold),
+              self.assertRaisesRegex(unit_move.RenameRefused, "fixture ends before the row lock")):
+            _ = unit_move.move_folder(self.showrunner.id, self.new_checkout)
+        self.assertTrue(self.doc.exists())
+        self.assertFalse(self.new_checkout.exists())
 
     def test_showrunner_move_leaves_no_old_path(self) -> None:
         with self.native_session():

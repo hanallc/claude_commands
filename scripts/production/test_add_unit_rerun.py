@@ -6,6 +6,7 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+from typing import override
 from uuid import UUID
 from unittest.mock import patch
 
@@ -15,6 +16,7 @@ from scripts.herdr import herdr
 from scripts.production import unit_lookup
 from scripts.message import sessions
 from scripts.lib import atomic_file, build_folders
+from scripts.lint.memory_test_support import write_main_checkout_fixture
 from scripts.production.production_doc import Refusal, read_production
 from scripts.production import staff, unit_config
 from scripts.production.staff_test_support import unit_membership
@@ -26,6 +28,11 @@ def setUpModule() -> None:
 
 
 class AddUnitRerunTests(AddUnitTestCase):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        write_main_checkout_fixture(Path(self.env["CONF_DIR"]), "origin", self.checkout)
+
     def dead_pending_resume(self) -> tuple[add_unit.RequestedUnitLaunch, Path]:
         worktree = self.unit_tree("alpha")
         owner = self.prepare_restored_worktree("alpha", worktree)
