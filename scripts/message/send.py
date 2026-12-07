@@ -89,7 +89,7 @@ message text as one JSON line in STATE/log.jsonl:
   RETRY: why     keyed delivery in progress; retry later        exit 6
   SKIPPED: why   acknowledged, inside the repeat window, or       exit 0
                  an emergency push with the key is still live,
-                 or a mac.locked push for a Mac that is off on purpose
+                 or a mac.locked push for a Mac with its switch enabled.mac off
   PENDING: why   an earlier send has not confirmed acceptance     exit 5
   QUEUED: why    a Claude recipient not reached; kept in          exit 1
                  STATE/queue/, the latest per key, under the
@@ -179,7 +179,6 @@ if TYPE_CHECKING:
     from scripts.message import roster
     from scripts.herdr import worker_panes
     from scripts.accounts import accounts
-    from scripts.mac_test.mac_test import AskingSession, NoAskingSession
     from scripts.whoami.account import named_account_environment
 from scripts.notify import push_texts  # noqa: E402
 from scripts.notify import push_reference
@@ -219,9 +218,8 @@ PAID_CREDITS_REPORT = re.compile(r"\bpaid[\s-]+credits?\b|\bcodex_credit_account
 PAID_CREDITS_HELD = ("not sent: this push reports paid credit use. Send it with the quota.paid_credits template: "
                      + PAID_CREDITS_CALL + ". When a workers move is queued, send quota.paid_credits_queued: "
                      + PAID_CREDITS_QUEUED_CALL)
-# A Mac that the user turned off is not locked: mac_test.machine_off_on_purpose stops this push.
-# The session that holds the Mac block still pushes.
-# A sent push also stops when the user turns the Mac off: see mac_locked_check.
+# A Mac with its switch enabled.mac off is not locked: mac_test.machine_switched_off stops this push.
+# A sent push also stops when the Mac switch goes off: see mac_locked_check.
 MAC_LOCKED_TEXT = "mac.locked"
 NEEDS_GO_CALL = ('~/.claude/scripts/lib/py ~/.claude/scripts/message/send.py --to user --text-id session.needs_go'
                  + ' --value "session=<session>" --value "item=<item number>"')
@@ -6198,16 +6196,13 @@ def template_values(options: Options) -> dict[str, str]:
     return {key: item for key, _, item in (value.partition("=") for value in options.values)}
 
 
-def mac_locked_check(asking: AskingSession | NoAskingSession, clears_when: str) -> str:
+def mac_locked_check(clears_when: str) -> str:
     """The clear check that a mac.locked push stores.
 
-    It passes when the user turns the Mac off, or when the caller's check passes.
+    It passes when the Mac switch enabled.mac is off, or when the caller's check passes.
     """
-    from scripts.mac_test import mac_test
-
     scripts = Path(__file__).resolve().parents[1]
-    named = [f"--asking={asking.name}"] if isinstance(asking, mac_test.AskingSession) else []
-    off = shlex.join([str(scripts / "lib/py"), str(scripts / "mac_test/mac_test.py"), "off-on-purpose", *named])
+    off = shlex.join([str(scripts / "lib/py"), str(scripts / "mac_test/mac_test.py"), "off-on-purpose"])
     return f"{off} || {shlex.join(['/bin/sh', '-c', clears_when])}"
 
 
@@ -9033,14 +9028,11 @@ def main(argv: list[str]) -> int:
             if (options.to == USER and options.text_id == MAC_LOCKED_TEXT
                     and not isinstance(options.scope, NamedMachine)):
                 from scripts.mac_test import mac_test
-                sender = template_values(options).get("sender")
-                asking = mac_test.AskingSession(sender) if sender else mac_test.NO_ASKING_SESSION
-                mac_use = mac_test.machine_off_on_purpose("mac", asking)
-                if isinstance(mac_use, mac_test.OffOnPurpose):
-                    print(f"SKIPPED: the Mac is off on purpose ({mac_use.reason})")
+                if mac_test.machine_switched_off("mac"):
+                    print("SKIPPED: the Mac is off on purpose (enabled.mac=off)")
                     return EXIT["skipped"]
                 if options.clears_when:
-                    options = options._replace(clears_when=mac_locked_check(asking, options.clears_when))
+                    options = options._replace(clears_when=mac_locked_check(options.clears_when))
             result = send(options)
             outcome = ("pending" if options.review_delivery and isinstance(result, UncertainRelayDelivery)
                        else result.outcome)

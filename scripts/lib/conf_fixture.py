@@ -339,7 +339,6 @@ TEST_CONFIG_DEFAULTS = {
         "lanes.mac-linux.claude_commands=1\n"
         "lanes.exempt_unit=natemerge\n"
         "enabled.mac-linux=on\n"
-        "notices.mac=on\n"
         "hold_sender_timeout_seconds=30\n"
         "sync.connect_timeout_s=10\n"
         "sync.reach_timeout_s=30\n"

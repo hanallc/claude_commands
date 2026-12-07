@@ -748,8 +748,7 @@ The Hana gpu-gate wrapper uses the same rule.
 `gpu_test_targets` lists the targets that Verify can use with `--gpu-tests only`.
 Verify keeps the routing order from `targets`. Separate entries with spaces.
 
-`notices.<machine>` controls the phone push when that machine does not answer.
-Set `notices.mac=off` to disable the Mac push.
+`enabled.<machine>` is the one switch for a machine. Off: the queue sends it no work, and no watch sends a message about it. On: a machine that does not answer is an error, and the machine watch reports it.
 The allowed values are `on` and `off`.
 The default is `on`.
 `off` stops a new push only. A push that was already sent can repeat until its alert clears.
