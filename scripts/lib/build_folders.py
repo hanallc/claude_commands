@@ -1270,13 +1270,38 @@ def _publication_lock(state: Path, path: Path, *, exclusive: bool, wait: bool,
             os.close(descriptor)
 
 
-def _recorded_root_exists(root: Path, fields: Mapping[str, list[int]]) -> bool:
+type _RootRecord = list[int | str]
+
+
+def _recorded_root_exists(root: Path, fields: Mapping[str, _RootRecord]) -> bool:
     """A removed root, or one whose inode another folder now uses, no longer holds its record."""
     try:
         info = os.stat(root, follow_symlinks=False)
     except OSError:
         return False
-    return [info.st_dev, info.st_ino] == fields[str(root)]
+    return [info.st_dev, info.st_ino] == fields[str(root)][:2] and not _record_from_an_earlier_boot(fields[str(root)])
+
+
+def _memory_root_boot(root: Path) -> str | None:
+    """The boot identity for a root on a Linux tmpfs, which the next boot makes new."""
+    if sys.platform != "linux":
+        return None
+    with suppress(OSError, ValueError):
+        mount = max((item for item in linux_mounts() if root.is_relative_to(item.point)),
+                    key=lambda item: (len(item.point.parts), item.mount_id), default=None)
+        if mount is not None and mount.filesystem == b"tmpfs":
+            return _current_boot()
+    return None
+
+
+@cache
+def _current_boot() -> str:
+    return boot_identity()
+
+
+def _record_from_an_earlier_boot(recorded: _RootRecord) -> bool:
+    """A tmpfs root record names its boot. After a restart, no holder or name of that root remains."""
+    return len(recorded) == 3 and recorded[2] != _current_boot()
 
 
 def _check_publication_roots(state: Path, names: Collection[VerifiedPublicationName], *, bind: bool) -> None:
@@ -1287,13 +1312,22 @@ def _check_publication_roots(state: Path, names: Collection[VerifiedPublicationN
             if bind else nullcontext())
     with lock:
         try:
-            fields = cast(dict[str, list[int]], json.loads(path.read_text(encoding="utf-8")))
+            fields = cast(dict[str, _RootRecord], json.loads(path.read_text(encoding="utf-8")))
         except FileNotFoundError:
             fields = {}
         changed = False
         for root, identity in roots.items():
             recorded = fields.get(str(root))
-            if recorded == list(identity):
+            if recorded is not None and _record_from_an_earlier_boot(recorded):
+                recorded = None
+                if bind:
+                    del fields[str(root)]
+                    changed = True
+            if recorded is not None and recorded[:2] == list(identity):
+                if bind and len(recorded) == 2 and (boot := _memory_root_boot(root)) is not None:
+                    # Name the boot in a tmpfs root record that an earlier version wrote.
+                    fields[str(root)] = [*recorded, boot]
+                    changed = True
                 continue
             if recorded is not None:
                 raise ValueError(
@@ -1308,12 +1342,13 @@ def _check_publication_roots(state: Path, names: Collection[VerifiedPublicationN
                 continue
             conflict = next((other for other in map(Path, fields)
                              if (root.is_relative_to(other) or other.is_relative_to(root)
-                                 or list(identity) == fields[str(other)]) and _recorded_root_exists(other, fields)),
+                                 or list(identity) == fields[str(other)][:2]) and _recorded_root_exists(other, fields)),
                             None)
             if conflict is not None:
                 raise ValueError(f"{root}: the publication root overlaps a recorded root {conflict}")
             if identity[1]:
-                fields[str(root)] = list(identity)
+                boot = _memory_root_boot(root)
+                fields[str(root)] = [*identity] if boot is None else [*identity, boot]
                 changed = True
         if changed:
             atomic_file.write_locked_atomic(path, json.dumps(fields, sort_keys=True), mode=0o600)

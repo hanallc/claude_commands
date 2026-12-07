@@ -216,6 +216,7 @@ Bubblewrap binds the tool folder's `tmp` directory to `/tmp` and mounts a privat
 The guest gate puts suite folders in `<guest gate root>/test-runs/<repo>/mac-linux`.
 When the guest gate root is `/dev/shm`, the suite sees the private tmpfs at the root.
 The runner passes the identity of the host gate root, and the suite uses it for publication locks under that root.
+The record of a tmpfs publication root names the boot. After a guest restart, the next hold records the new root.
 The guest reads its account build root before it changes `HOME` for the tests.
 It resolves the build root from the guest account's home.
 The guest removes the tool folder when the suite returns.

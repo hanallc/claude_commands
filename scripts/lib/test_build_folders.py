@@ -331,7 +331,9 @@ class FolderFormTests(unittest.TestCase):
                             self.fail("the first caller holds the publication name")
         record, = (home / ".local/state/build-publication").glob("*/roots.json")
         info = root.stat()
-        self.assertEqual(json.loads(record.read_text()), {str(root): [info.st_dev, info.st_ino]})
+        # A tmpfs root record also names its boot.
+        fields = cast(dict[str, list[int | str]], json.loads(record.read_text()))
+        self.assertEqual({key: value[:2] for key, value in fields.items()}, {str(root): [info.st_dev, info.st_ino]})
 
     def test_private_config_with_live_build_root_uses_account_publication_state(self) -> None:
         home = self.root / "account-home"
@@ -599,7 +601,9 @@ for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
             with folders.hold_publication_names(names):
                 record = state((root,)) / "roots.json"
                 info = root.stat()
-                self.assertEqual(json.loads(record.read_text()), {str(root): [info.st_dev, info.st_ino]})
+                # A tmpfs root record also names its boot.
+                fields = cast(dict[str, list[int | str]], json.loads(record.read_text()))
+                self.assertEqual({key: value[:2] for key, value in fields.items()}, {str(root): [info.st_dev, info.st_ino]})
 
     def test_a_gate_box_keeps_its_host_record_in_the_box_home(self) -> None:
         box_home = self.root / "box-home"
@@ -636,6 +640,24 @@ for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
             self.assertIn("Restore the original root", str(refused.exception))
             root.rmdir()
             _ = original.rename(root)
+            with folders.hold_publication_names(names):
+                self.assertTrue(root.is_dir())
+
+    def test_a_tmpfs_root_record_from_an_earlier_boot_gives_way(self) -> None:
+        root = self.root / "memory"
+        root.mkdir()
+        names = (folders.PublicationName(root, root / "repo"),)
+        with (folders.independent_publications(),
+              mock.patch.object(folders, "_memory_root_boot", return_value="boot-a"),
+              mock.patch.object(folders, "_current_boot", return_value="boot-a") as current):
+            with folders.hold_publication_names(names):
+                pass
+            _ = root.rename(self.root / "old-memory")
+            root.mkdir()
+            with (self.assertRaisesRegex(ValueError, "publication root identity changed"),
+                  folders.hold_publication_names(names)):
+                self.fail("a changed tmpfs root in the same boot was accepted")
+            current.return_value = "boot-b"
             with folders.hold_publication_names(names):
                 self.assertTrue(root.is_dir())
 
