@@ -159,42 +159,15 @@ wednesday phase 1 supplies the encoded row writer and public CLI. pugsley phase 
 
 **Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.agents.test_shutdown_cli scripts.production.test_transfer_unit scripts.production.test_demote_showrunner` and the affected gate. Require each saved triple under its expected key after each retry. Verify both retained children after demotion and restoration. Check zero stale rows, unchanged neighbors and one transfer notice. Test named and inherited units, worker ID keys and a refused producer rename. A failed rename must preserve the original profile.
 
-### Phase 3 — Read and retain full cross-family history  · status: todo
+### Phase 3 — Read since the last compaction  · status: todo
 
 **Depends on:** none
 
-Native transcript formats and retention locks already exist.
-
 #### Work Order
 
-**Goal:** Read any prior transcript page after a continuing member restarts or changes family.
+**Goal:** A member that changes model family reads what its session holds after a compaction: the summary and the turns since the last compaction. It uses the catch-up tool that each restart uses.
 
-**Test roles.** Claude and Codex ordinary workers with generated transcript histories, including an ordinary read-only `worker.review` pass.
-
-**Spec:**
-
-1. Index immutable extents by host, family, native ID, offset and digest. Link predecessor manifests. Index a growing prefix while the source runs. Seal the tail after stop. Cover tool bodies, long lines, attachments or references, compaction and unknown records. Record torn or missing required bytes and block success.
-2. Expose an immutable file view with page paths and original byte offsets. Stage remote pages on the destination through the existing host transport. Scope reuse by access and digest. Complete remote staging before a read-only ordinary worker resumes. Verify first, middle and final pages with native Read. Save reader offsets outside its files. Distinguish pages staged from pages requested.
-3. Supply a takeover packet with verified work, receipts and relevant passages. Work can resume after ownership and readability proof. Keep the whole transcript available without requiring one full model read. Keep ordinary catch-up and dispatch behavior.
-4. Retain all predecessors while a continuing member or its recoverable switch refers to them. Save the reference before replacement. Recheck the final reference under the cleanup lock. Support compressed history and explicit user deletion. Report a gap when deletion removes required bytes.
-
-**Files:**
-
-- `scripts/lib/transcripts.py` — impl owns history index, pages and immutable view.
-- `scripts/agents/catch_up.py` — impl owns resume packet and native read access.
-- `scripts/lib/test_transcripts.py` — impl owns regression coverage for transcripts.
-- `scripts/usage/transcript_retention.py` — test owns lineage references under cleanup lock.
-- `config/transcript_retention.conf` — test owns lineage retention settings.
-- `scripts/usage/test_transcript_retention.py` — test owns regression coverage for transcript retention.
-
-**Workers:** 2 writers
-
-- `impl` — hub: `scripts/lib/transcripts.py`. Own the files marked impl for manifest, indexing and native read view.
-- `test` — opens as impl. Own the files marked test for retention references and cleanup.
-
-**Constraints from prior phases:** None.
-
-**Acceptance gate:** Read the oldest, middle and final records with Read, Grep and Glob after compaction and restart. Reverse on day 61. Test shared ancestry, retirement, compression, torn bytes and remote access. Run `./scripts/lib/py -m unittest scripts.usage.test_transcript_retention scripts.lib.test_transcripts` and the affected gate.
+The Spec follows brain's review of the design for a move from Codex to Claude.
 
 ### Phase 4 — Use one Accounts move form  · status: todo
 
