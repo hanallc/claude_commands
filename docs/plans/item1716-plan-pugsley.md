@@ -134,11 +134,11 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 
 ### Phase 6b — Quota under manual family selection  · status: done
 
-**As built:** `docs/plans/item1716-plan-wednesday.md` Phase 6 specs 1, 6, 12, 13 and 15, on branch `pugsley-w6b` (`ab2bff120c`, brain repair `e7e75a7565`) from join `52d8c5eb2e`. Manual quota policy runs only when `QUOTA_TEST_ROLE` names a test role and the quota state is private; otherwise every path is main's. Live use of spec 1 waits for nate's go. The spec 15 verified-destination case is untested: no runtime record carries the assignment ID.
+**As built:** `docs/plans/item1716-plan-wednesday.md` Phase 6 specs 1, 6, 12, 13 and 15, on branch `pugsley-w6b` (`ab2bff120c`, brain repairs `e7e75a7565` and `c2191e5588`) from join `52d8c5eb2e`. Manual quota policy runs only when `QUOTA_TEST_ROLE` names a test role and both `HOME` and the quota state file are private; otherwise every path is main's. Live use of spec 1 waits for nate's go. The spec 15 verified-destination case is untested: no runtime record carries the assignment ID.
 
 ### Phase 6a — `/default_models` writes for the role tables  · status: done
 
-**As built:** Phase 6 specs 16 and 17, on branch `pugsley-w6a` (`1c278dfdb9`) from join `52d8c5eb2e`. Role-table writes apply only to tasks the role tables resolve; installed-format output matches main byte for byte. The drain of stale operator editors (spec 16) is a publication step.
+**As built:** Phase 6 specs 16 and 17, on branch `pugsley-w6a` (`1c278dfdb9`, brain text fix `547c93b16f`) from join `52d8c5eb2e`. Role-table writes apply only to tasks the role tables resolve; installed-format output matches main byte for byte. `commands/default_models.md` keeps main's text and adds only the after-migration lines; the full new text goes in with the 6b publication. The drain of stale operator editors (spec 16) is a publication step.
 
 ### Phase 3 — Restore assignments and review artifacts  · status: todo
 
