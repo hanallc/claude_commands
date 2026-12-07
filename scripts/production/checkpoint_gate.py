@@ -30,7 +30,7 @@ from scripts.lib.process_failure import failure_detail
 from scripts.lib.step_report import report as report
 from scripts.message import session_send
 from scripts.production import production_log, showrunners, staff
-from scripts.production.gate_routes import ModuleOutcome, read_module_outcomes, read_red_report
+from scripts.production.gate_routes import ModuleOutcome, hold_stop_reason, read_module_outcomes, read_red_report
 from scripts.production.production_doc import ProductionDocument
 
 TREE_CHANGED_STATUS = 77
@@ -345,7 +345,7 @@ def failed_tests(output: str) -> frozenset[str]:
 GATE_RED = re.compile(r"^--- (\S+) (?:rerun alone )?exit=(-?\d+) ---$", re.MULTILINE)
 GATE_ATTEMPT_HEADER = re.compile(r"^--- (\S+) (?:(first run|rerun alone) )?exit=(-?\d+) ---$", re.MULTILINE)
 GATE_ATTEMPT_STOP = re.compile(
-    r"^(?:time limit:|(?:\S+ )?killed:|\S+: (?:stopped during a natedev hold|"
+    r"^(?:time limit:|(?:\S+ )?killed:|\S+: (?:stopped during a (?P<hold_reason>\S+ hold)|"
     + r"a test (?:started real |read live memory |attempted to write live configuration )))", re.MULTILINE)
 # A module that passed when the gate ran it again alone.
 GATE_GREEN_ALONE = re.compile(
@@ -392,7 +392,10 @@ def confirmed_gate_red(output: str) -> frozenset[str]:
     for index, heading in enumerate(headings):
         name, label, status = heading[1], heading[2], heading[3]
         end = headings[index + 1].start() if index + 1 < len(headings) else len(attempts)
-        ordinary = status == "1" and not GATE_ATTEMPT_STOP.search(attempts, heading.end(), end)
+        ordinary = status == "1" and not any(
+            stop["hold_reason"] is None or stop["hold_reason"] == hold_stop_reason()
+            for stop in GATE_ATTEMPT_STOP.finditer(attempts, heading.end(), end)
+        )
         if label == "first run" and ordinary:
             first.add(name)
         else:

@@ -104,7 +104,7 @@ from scripts.production.gate_routes import (
     GateStop, GateStoppedOnRed, GuestGateBlocked,
     ModuleCoverage, ModuleDidNotRun, ModuleOutcome, NoGateRecord, RecordSelection, SelectedModules as SelectedModules,
     SuiteMode as SuiteMode, TreeSelection as TreeSelection,
-    report_module_outcomes,
+    hold_stop_reason, report_module_outcomes,
 )
 from scripts.production.affected_modules import (  # noqa: E402
     AffectedSelection, CertifiedBase, FullSuite, NoCertifiedBase, RecordsFresh, RecordsTooOld, SelectionRun,
@@ -2605,7 +2605,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                         if status < 0 and not job.killed_for and not result.tripwire_tripped and hold is not None and not hold.admits():
                             executions[-1] = replace(result, restart="hold")
                             (retries if rerunning else pending).appendleft(requests[(job.kind, job.suite, job.module)])
-                            print(f"{job.suite}/{result.module}: stopped during a natedev hold; queued again", flush=True)
+                            print(f"{result.name}: stopped during a {hold_stop_reason()}; queued again", flush=True)
                             continue
                         if not rerunning:
                             progress_done += 1

@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from typing import cast, final, override
 from contextlib import redirect_stdout
 from unittest import mock
-from scripts.production import gate, showrunners
+from scripts.production import checkpoint_gate, gate, showrunners
 from scripts.production.gate_modules import GateRefused
 from scripts.lib.release_waiter import IntervalReleasePolling
 from scripts.build_hold.test_hold_applies import TemporaryHoldTest
@@ -266,6 +266,8 @@ class MergeGateHoldTests(TemporaryHoldTest):
 
     @gate_suites("hooks", "lib")
     def test_hold_restart_precedes_a_confirmed_red_and_never_counts_as_red(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "machines.conf",
+                                 "aliases=fixture.linux mac\nfixture.linux.platform=linux\nfixture.linux.hosts=fixture-linux\n")
         self.gate.write(self.gate.state / "signal-hooks", "once")
         self.gate.write(self.gate.state / "red-lib", "red")
         start = gate.start_gate_job
@@ -293,14 +295,18 @@ class MergeGateHoldTests(TemporaryHoldTest):
         self.assertFalse(run.passed, log)
         self.assertEqual(starts, ["hooks/test_first.py"] * 2 + ["lib/test_first.py"] * 2)
         self.assertEqual([job.restart for job in run.executions], ["hold", "", "", ""])
-        self.assertIn("stopped during a natedev hold; queued again", log)
+        hold_line = "hooks/test_first.py: stopped during a fixture.linux hold; queued again"
+        self.assertIn(hold_line, log)
         self.assertIn("Red module: lib/test_first.py\n1 modules did not run", log)
         self.assertNotIn("Red module: hooks", log)
+        legacy_output = (f"--- hooks/test_first.py first run exit=1 ---\n{hold_line}\n"
+                         "--- hooks/test_first.py rerun alone exit=1 ---\n")
+        self.assertFalse(checkpoint_gate.confirmed_gate_red(legacy_output))
         record.assert_called_once()
         saved = cast(gate_record.GateRun, record.call_args.args[0])
         hooks = [module for module in saved["modules"] if module["suite"] == "hooks"]
         self.assertEqual([(module["attempt"], module["restart"]) for module in hooks], [(1, "hold"), (2, "")])
-        self.assertEqual(hooks[0].get("stop_reason"), "natedev hold")
+        self.assertEqual(hooks[0].get("stop_reason"), "fixture.linux hold")
         self.assertNotIn("test_second.py", [module["module"] for module in saved["modules"]])
 
     def test_unreadable_hold_state_refuses_before_any_job(self) -> None:
