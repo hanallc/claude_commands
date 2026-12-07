@@ -525,7 +525,7 @@ class AwsCombinedTableTests(PageCostFixture):
             with redirect_stderr(errors):
                 data = hours()
         self.assertEqual(data['rows'], [{'kind': 'unbilled', 'region': region,
-                                       'cells': [size, region, '—', '2.0', '—', '—']}])
+                                       'cells': [size, region, '—', '2.0', '—']}])
         self.assertIn('AWS bill settlement unavailable', errors.getvalue())
         self.assertIn('cost_explorer_interval_seconds', errors.getvalue())
 

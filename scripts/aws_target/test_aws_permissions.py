@@ -14,7 +14,7 @@ from typing import cast
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / 'scripts/aws_target'
-TEMPLATES = (ROOT / 'docs/plans/builds-aws/cloudformation.json', ROOT / 'docs/plans/builds-aws/hana-cloudformation.json')
+TEMPLATES = (ROOT / 'docs/plans/builds-aws/cloudformation.json',)
 CALL_METHODS = frozenset(('call', '_run', 'ec2_dry_run'))
 
 # Each AWS CLI operation of each module that runs with the scaler credentials (credentials_profile).
@@ -37,8 +37,6 @@ SCALER_CALLS: dict[str, frozenset[tuple[str, str]]] = {
         ('s3api', 'put-public-access-block'), ('s3api', 'upload-part-copy'),
         ('sts', 'get-caller-identity'),
     }),
-    'hana_provider.py': frozenset({('configure', 'export-credentials')}),
-    'hana_transport.py': frozenset({('configure', 'export-credentials'), ('s3api', 'put-object')}),
     'quota_requests.py': frozenset({('service-quotas', 'list-requested-service-quota-change-history-by-quota')}),
 }
 

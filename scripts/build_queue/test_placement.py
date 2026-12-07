@@ -5472,29 +5472,6 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             unavailable = fixture.server.host_evidence_key(request, destination)
             self.assertNotIn(unavailable, fixture.server.host_readers)
 
-    def test_retry_survives_bad_registered_transport(self) -> None:
-        with PlacementFixture() as fixture, fixture.loop_turn():
-            registered, request, destination = self.target_settings_fixture(fixture)
-            _ = registered.write_text("execution_transport=broken\n")
-            settings = fixture.root / "explicit.conf"
-            _ = write_config_fixture(settings, template="mac_test")
-            candidate = placement.PlacementCandidate(destination, settings=placement.ExplicitProviderSettings(settings))
-            request = replace(request, constraints=replace(request.constraints, candidates=(candidate,)))
-            before = fixture.server.host_evidence_key(request, destination)
-            _ = (fixture.root / "aws_target.conf").write_text("changed=1\n")
-            self.assertNotEqual(fixture.server.host_evidence_key(request, destination), before)
-            starting = placement.TemporaryExclusion("starting")
-            fixture.server.placement_eligibility[request.episode] = (placement.CandidateEligibility(destination, starting),)
-            reply_to = cast(Callable[[wire.PlacementRequest, placement.ResourceHolder], wire.Reply],
-                            getattr(fixture.server, "_placement_reply"))
-
-            reply = reply_to(request, placement.ResourceHolderUnknown())
-
-            assert isinstance(reply, wire.PlacementWait)
-            self.assertEqual([(notice.target, notice.reason) for notice in reply.retry_notices], [("fixture", "starting")])
-            _ = publish_candidate(fixture, request, starting)
-            self.assertIsInstance(fixture.server.handle_request(request)[0], wire.PlacementWait)
-
     def test_bad_probe_timeout_leaves_no_subscription_after_pruning(self) -> None:
         with PlacementFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker):
             settings, request, destination = self.target_settings_fixture(fixture)

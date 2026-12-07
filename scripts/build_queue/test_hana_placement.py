@@ -8,36 +8,12 @@ from unittest import mock
 
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_client, admission_protocol as wire, placement
-from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate, assignment_for, local_candidate
+from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate, assignment_for
 from scripts.aws_target import hana_placement, hana_placement_adapter
 from scripts.build_targets import target_config
 from scripts.lib import process_start
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 from scripts.mac_test import eligibility
-
-
-def hana_target(fixture: PlacementFixture) -> target_config.SshTarget:
-    settings = fixture.root / 'hana.conf'
-    _ = settings.write_text('execution_transport=hana-control\nhost=fixture-hana\n# whole: 1..\n'
-        + 'aws_timeout_s=7\n# whole: 1..\nstep_memory_gib=24\n')
-    _ = write_config_fixture(fixture.root / 'build_targets.conf', 'enabled.fixture-hana=on\nlanes.fixture-hana.hana=1\nlanes.fixture-hana.fixture-repository=1\n')
-    return target_config.SshTarget('fixture-hana', 'linux', settings)
-
-
-def hana_fallback_request(fixture: PlacementFixture, *, include_mac: bool = False) -> wire.PlacementRequest:
-    target = hana_target(fixture)
-    _ = write_config_fixture(fixture.root / 'mac_test.conf', 'host=fixture-mac\n')
-    _ = write_config_fixture(fixture.root / 'build_targets.conf',
-        f'targets={target.name},mac,natedev\nkind.{target.name}=ssh\nplatform.{target.name}=linux\n'
-        + f'settings.{target.name}={target.settings.name}\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n'
-        + f'enabled.{target.name}=on\nlanes.{target.name}.hana=1\nkind.natedev=local\n')
-    request = placement_request(fixture)
-    mac = request.constraints.candidates[0]
-    remote = replace(mac, destination=replace(mac.destination, provider='ssh', target=target.name, host='fixture-hana'))
-    local = local_candidate(fixture)
-    candidates = (remote, mac, local) if include_mac else (remote, local)
-    return replace(request, prerequisite=placement.TokenNotRequired(),
-        constraints=replace(request.constraints, candidates=candidates))
 
 
 class HanaGpuQueueTests(unittest.TestCase):
