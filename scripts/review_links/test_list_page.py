@@ -6767,6 +6767,25 @@ window.fetch=()=>new Promise(resolve=>{
             body = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
             self.assertIn(f'<h3>Latest status · <time datetime="{updated.isoformat()}">{expected}</time></h3>', body)
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_item_shows_its_created_time_in_the_detail_and_tooltip(self) -> None:
+        opened = datetime(2026, 11, 16, 2, 12, tzinfo=UTC)
+        with patch.object(the_list, "now", return_value=opened):
+            item = self.add("Check the creation time", number=1)
+        _ = the_list.update(MORTY.id, item.id, {"latest_status": "The report is ready."}, source="morty")
+
+        self.browser_action_sequence(r'''
+ const expected='Created Nov 15, 21:12 EST';
+ const number=row.querySelector('.list-toggle');
+ const line=recordDetails(row).querySelector('.list-status-heading .list-created');
+ check(line?.textContent===expected && line.getClientRects().length>0,
+  'The open item shows its creation time beside Latest status in the user zone.');
+ check(number.getAttribute('aria-description')===expected,'The item number has the same description.');
+ number.focus({focusVisible:true});
+ check(getComputedStyle(number,'::after').content===JSON.stringify(expected),
+  'Keyboard focus shows the creation time in the tooltip.');
+''', add_item=False)
+
     def test_item_shows_its_created_time_without_latest_status(self) -> None:
         item = self.add("Check the creation time without a status")
         item = the_list.update(MORTY.id, item.id, {"latest_status": ""}, source="morty")
@@ -7010,6 +7029,39 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIn("next_step: invalid", log)
         self.assertEqual(log.count("<dl>"), 1)
         self.assertIn("State</dt><dd>Closed</dd>", log)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_list_log_scrolls_in_its_own_area(self) -> None:
+        _ = self.long_log_item()
+        self.set_log_max_height(9)
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        self.assertRegex(markup, r'\bstyle="(?:[^"]*;)?--list-log-max-height:9rem[;"]')
+        probe = r'''<script>
+document.querySelector('.list-toggle').click();
+const panel=document.querySelector('.list-panel'),toggle=panel.querySelector('[data-log-toggle]');
+toggle.click();
+const log=panel.querySelector('.list-log-fold .list-log-scroll');
+const logStyle=getComputedStyle(log),box=log.getBoundingClientRect(),bounds=panel.getBoundingClientRect();
+const rem=parseFloat(getComputedStyle(document.documentElement).fontSize);
+const failures=[];
+if(logStyle.overflowY!=='auto' || log.scrollHeight<=log.clientHeight)
+ failures.push('The log scrolls in its own area.');
+const sample=document.createElement('span');sample.style.color='var(--ink-3)';log.append(sample);
+const ink=getComputedStyle(sample).color;sample.remove();
+if(logStyle.scrollbarColor!==ink+' rgba(0, 0, 0, 0)')
+ failures.push('The log uses the theme for the thumb and shows the panel color through the track.');
+// Item 1084: the open log is under its button, inside the one column of the item.
+if(!(box.top>toggle.getBoundingClientRect().bottom && box.left>=bounds.left && box.right<=bounds.right))
+ failures.push('The open log is under its button and inside the item.');
+if(Math.abs(log.clientHeight-9*rem)>1)
+ failures.push('The log is 9rem tall from the config. Found '+log.clientHeight+' px.');
+const result=document.createElement('p');result.id='probe-results';
+result.textContent=JSON.stringify(failures);
+document.body.append(result);
+</script>'''
+        for width in (1440, 500):
+            with self.subTest(width=width):
+                self.browser_actions(markup, "", probe, window_size=(width, 600))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_list_refresh_keeps_the_open_row_and_its_log_position(self) -> None:

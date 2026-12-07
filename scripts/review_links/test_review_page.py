@@ -5456,6 +5456,33 @@ STEPS
                 for number in range(1, 4)]
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_review_log_scrolls_in_its_own_area(self) -> None:
+        _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'list_log_max_height_rem=9\n')
+        page, initial = self.browser_snapshot(self.long_log_records())
+        self.assertIn('style="--list-log-max-height:9rem"', page)
+        steps = r"""
+  frameElement.style.width='1440px';frameElement.style.height='900px';
+  await nextFrame(2);
+  row(2).querySelector('.list-toggle').click();
+  await readyReviewCard(row(2));
+  const rem=parseFloat(getComputedStyle(document.documentElement).fontSize);
+  for(const width of [1440,600]){
+   frameElement.style.width=width+'px';
+   await nextFrame(2);
+   const panel=recordDetails(row(2)).querySelector('.list-panel'),left=panel.firstElementChild.getBoundingClientRect();
+   const log=panel.querySelector('.list-log-scroll'),box=log.getBoundingClientRect();
+   check(getComputedStyle(log).overflowY==='auto' && log.scrollHeight>log.clientHeight,
+    width+' px: The log scrolls in its own area.');
+   if(width>960) check(box.left>=left.right && box.bottom<=left.bottom+1,
+    width+' px: The log sits beside the details and ends with them. Log bottom '+box.bottom+' px. Details bottom '+
+    left.bottom+' px.');
+   else check(Math.abs(log.clientHeight-9*rem)<1,
+    width+' px: The log is 9rem tall from the config. Found '+log.clientHeight+' px.');
+  }
+"""
+        self.assertEqual(self.firefox_probe_results(snapshot_probe_page(page, {'initial': initial}, steps)), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_review_refresh_keeps_the_open_log_position(self) -> None:
         (page, initial), (_, fresh) = (self.browser_snapshot(self.long_log_records()),
                                        self.browser_snapshot(self.long_log_records(extra=1)))

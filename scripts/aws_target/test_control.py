@@ -861,6 +861,15 @@ region_transfer_usd={"us-west-1":0.00015}
         self.assertEqual([row[1] for row in standard.values], [*(Decimal('0.25') for _ in self.regions[:-1]), Decimal('0.2000')])
         self.assertEqual({row[0] for row in standard.values}, {None})
 
+    def test_snapshot_line_is_one_line_only_when_every_region_agrees(self) -> None:
+        reads = tuple(spot_table.RegionRead(region, 3364, False, None, 0) for region in ('a', 'b'))
+        tables = spot_table.spot_tables(self.state, int(self.clock.now), conf.read_or_repository('cloud_gate'),
+            settings_path=self.settings)
+        self.assertEqual(replace(tables, regions=reads).snapshot_rows, (('', 'Snapshot read 56 min ago'),))
+        differ = (reads[0], spot_table.RegionRead('b', 7200, True, None, 0))
+        self.assertEqual(replace(tables, regions=differ).snapshot_rows,
+                         (('a', 'a: read 56 min ago'), ('b', 'b: read 120 min ago (stale)')))
+
     def test_absent_snapshot_prints_unknown_values_without_creating_files(self) -> None:
         texts = table_texts(spot_table.spot_tables(self.state, int(self.clock.now), conf.read_or_repository('cloud_gate')))
         self.assertIn('Snapshot no snapshot was ever taken', texts)

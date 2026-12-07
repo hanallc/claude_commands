@@ -4334,6 +4334,20 @@ send.deliver_worker_text = fake_sender
         self.assertIn(f"Log: {record['log']}", text)
         self.assertTrue(text.endswith("\nlast line"))
 
+    def test_result_text_collapses_consecutive_memory_wait_lines_before_taking_the_tail(self) -> None:
+        record = cast(detached_runs.RunRecord, json.loads(self.record(["true"]).read_text()))
+        lines = ["first diagnostic", *(f"still waiting for memory: {n}" for n in range(30)),
+                 "second diagnostic", "still waiting for memory: retry", "still waiting for memory: ready", "last line"]
+        _ = Path(record["log"]).write_text("\n".join(lines))
+
+        text = detached_runs.result_text(record, detached_runs.CompletedCommand(0))
+
+        self.assertIn("first diagnostic", text)
+        self.assertIn("second diagnostic", text)
+        self.assertEqual([line for line in text.splitlines() if line.startswith("still waiting for memory")],
+                         ["still waiting for memory: 29", "still waiting for memory: ready"])
+        self.assertTrue(text.endswith("\nlast line"))
+
 
     # Criterion 3: the server and thread change between start and finish.
 

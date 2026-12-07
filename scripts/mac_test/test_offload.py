@@ -1961,6 +1961,13 @@ class FixedFolderRouteTests(unittest.TestCase):
                     # A closed descriptor gets one read and no retry.
                     self.assertEqual(link_reads, 1)
 
+    def test_mac_open_file_scan_skips_name_lookups(self) -> None:
+        # Host and port name lookups made the Mac clearance scan pass its time limit.
+        script = offload.mac_mirror_selector_script(eligibility.KnownRepository("hana"),
+                                                    offload.RecordedOffloadCheckout(self.checkout),
+                                                    include_open_files=True)
+        self.assertIn('file_records=$(lsof -n -P -a -u "$uid" -Fpn) || return 1', script)
+
     def test_mac_clearance_uses_kernel_executable_for_open_file_holders(self) -> None:
         _ = self.enterContext(mock.patch.object(offload, "HOST_PLATFORM", "darwin"))
         tools = self.root / "selectors"

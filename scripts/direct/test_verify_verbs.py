@@ -63,6 +63,21 @@ class VerifyVerbTests(VerifyLintCacheFixture):
             "--target", "--mac", "--local", "--session-dir",
         ])
 
+    def test_each_command_has_separate_help(self) -> None:
+        for command in (
+            "check", "test", "lint", "doc", "example", "build", "final",
+            "help", "example-test",
+        ):
+            with self.subTest(command=command):
+                result = self.invoke_verify("help", command, cwd=self.root)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stderr, "")
+                self.assertTrue(result.stdout.startswith(f"Usage: verify {command}"), result.stdout)
+                self.assertNotIn("Commands:", result.stdout)
+                self.assertGreater(len(result.stdout.splitlines()), 3)
+                for line in result.stdout.splitlines():
+                    self.assertLess(len(line), 80, line)
+
     def test_removed_forms_name_the_new_form(self) -> None:
         for arguments, form in (
             (("final-pass",), "verify final [<package>] [--saved] [--tree <tree>]"),
