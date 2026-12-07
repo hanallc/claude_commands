@@ -6,6 +6,7 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+from subprocess import CompletedProcess
 from typing import cast, override
 from uuid import UUID, uuid4
 from unittest.mock import patch
@@ -20,10 +21,12 @@ from scripts.production import unit_lookup
 from scripts.message import sessions
 from scripts.lib import atomic_file, build_folders, main_push_lock
 from scripts.lib.test_models_registry import write_registry
-from scripts.lint.memory_test_support import write_main_checkout_fixture
+from scripts.lint.memory_test_support import config_environment, write_main_checkout_fixture
+from scripts.production.cli_fixture import invoke_cli
+from scripts.production.fake_unit_host import process
 from scripts.production.production_doc import Refusal, read_production
 from scripts.production import staff, unit_config
-from scripts.production.staff_test_support import fixture_runtime_id, unit_membership
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, unit_membership
 from scripts.production.test_add_unit_accounts import PILOT_PROFILE, pilot_cli, prepare_pilot_launch, write_pilot_account
 from scripts.worktree import worktree_records, worktrees
 
@@ -41,6 +44,7 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
         assert parent is not None
         _ = staff.rename(parent.id, name + "-parent")
         home, _, _ = write_pilot_account(self.env)
+        self.env.update(config_environment(self.root / "config"))
         registry = write_registry(self.root / "pilot-models.conf", {"roles": {f"showrunner.{name}": PILOT_PROFILE}})
         cache = self.root / "pilot-models-cache.json"
         _ = cache.write_text(json.dumps({"models": [{"slug": "gpt-6-astra", "visibility": "list",
@@ -337,6 +341,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                 self.assertEqual(role_map.read_role_map(fresh=True).workers, "codex2")
         intent = add_unit.unit_intent_path(production, pilot.name)
         opening = add_unit.opening_record(production, pilot.name)
+        registry_checkout = pilot.registry.parent.parent
         staff_before = self.staff.staff_file.read_bytes()
 
         def assert_authority_refuses(saved_intent: bytes | None, tip: str) -> None:
@@ -368,6 +373,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertEqual((saved["parent_id"], saved["name"], saved["account"], saved["profile"], saved["profile_commit"]),
                          (pilot.parent.id, pilot.name, "codex2", PILOT_PROFILE, commit))
         self.assertIs(saved["pilot_expected_absent"], True)
+        self.assertEqual(saved["pilot_publication"], "confirmed")
         self.assertEqual(saved["key"], f"unit.{pilot.name}")
         self.assertIn(f"unit.{pilot.name}={PILOT_PROFILE}",
                       self.git("--git-dir", str(pilot.remote), "show", f"{commit}:config/models.conf"))
@@ -375,7 +381,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertFalse(worktree.exists())
         self.assertEqual(self.herdr_calls(), [])
 
-        with main_push_lock.merge_lock(pilot.registry.parent.parent, "pilot-retry-test"):
+        with main_push_lock.merge_lock(registry_checkout, "pilot-retry-test"):
             pending_publication = pilot_cli(self, pilot.name, *options)
         self.assertIn("publication is pending", pending_publication.stderr)
         self.assertIn("merge", pending_publication.stderr)
@@ -384,6 +390,25 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertFalse(worktree.exists())
 
         assert_authority_refuses(saved_intent, commit)
+
+        published_text = pilot.registry.read_text()
+        with self.subTest(problem="a local draft masks a changed shared profile"):
+            _ = write_registry(pilot.registry, {"roles": {f"unit.{pilot.name}": "codex:astra:high"}}, update=True)
+            _ = self.git("commit", "-qam", "Change the shared pilot profile", cwd=registry_checkout)
+            _ = self.git("push", "origin", "main", cwd=registry_checkout)
+            changed = self.git("--git-dir", str(pilot.remote), "rev-parse", "main")
+            _ = pilot.registry.write_text(published_text)
+            refused = pilot_cli(self, pilot.name, *options)
+            self.assertNotEqual(refused.returncode, 0, refused.stdout)
+            self.assertIn("published pilot row changed", refused.stderr)
+            self.assertEqual(intent.read_bytes(), saved_intent)
+            self.assertEqual(pilot.registry.read_text(), published_text)
+            self.assertEqual(self.git("--git-dir", str(pilot.remote), "rev-parse", "main"), changed)
+            self.assertEqual(self.staff.staff_file.read_bytes(), staff_before)
+            self.assertFalse(worktree.exists())
+            self.assertEqual(self.herdr_calls(), [])
+        _ = self.git("reset", "--hard", commit, cwd=registry_checkout)
+        _ = self.git("push", "--force-with-lease", "origin", "main", cwd=registry_checkout)
 
         arguments: list[str] = []
         environment: dict[str, str] = {}
@@ -455,6 +480,96 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertEqual(self.git("--git-dir", str(pilot.remote), "rev-parse", "main"), commit)
         self.assertFalse(opening.exists())
         self.assertFalse(intent.exists())
+
+        with self.subTest(problem="interruption before parent acknowledgment"), patch.dict(os.environ, self.env):
+            worker = fixture_member("worker", name=pilot.name + "-worker", parent=owner.id)
+            parent_pid = os.getpid()
+            process(self.env, parent_pid, 1, ["claude"], {}, started="pilot-parent")
+            parent_session = Path(self.env["NOTIFIER_SESSIONS_DIR"]) / f"{parent_pid}.json"
+            _ = parent_session.write_text(json.dumps({"pid": parent_pid, "sessionId": pilot.parent.current_session,
+                                                     "name": pilot.parent.name, "procStart": "pilot-parent",
+                                                     "messagingSocketPath": "", "updatedAt": 0}))
+            assignment_id, dispatch_id = uuid4().hex, uuid4().hex
+            receipt = worktree / "pilot-assignment.json"
+            worker_result = receipt.with_suffix(".worker-result.json")
+            parent_ack = receipt.with_suffix(".parent-ack.json")
+            result_file = worktree / "pilot-result.json"
+            result = "The pilot finished the fixture task.\n"
+
+            def assignment_cli(action: str, caller: staff.StaffRow, assignment: str, dispatch: str) -> CompletedProcess[str]:
+                command = ["pilot-assignment", action, "--receipt", str(receipt), "--parent", pilot.parent.name,
+                           "--unit", owner.name, "--worker", worker.name, "--parent-assignment-id", assignment,
+                           "--worker-dispatch-id", dispatch]
+                if action != "reserve":
+                    _ = result_file.write_text(json.dumps({"parent_assignment_id": assignment,
+                                                           "worker_dispatch_id": dispatch, "result": result}))
+                    command.extend(("--result-file", str(result_file)))
+                environment = {**self.env, "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""}
+                environment["CODEX_THREAD_ID" if caller.id == owner.id else "CLAUDE_CODE_SESSION_ID"] = caller.current_session
+                return invoke_cli(add_unit, lambda: add_unit.main(command), command, environment, worktree,
+                                  production_state=True)
+
+            reserved = assignment_cli("reserve", owner, assignment_id, dispatch_id)
+            self.assertEqual(reserved.returncode, 0, reserved.stderr)
+            recorded = assignment_cli("worker-result", owner, assignment_id, dispatch_id)
+            self.assertEqual(recorded.returncode, 0, recorded.stderr)
+            accepted_by_worker = worker_result.read_bytes()
+            saved_assignment = receipt.read_bytes()
+            self.assertFalse(parent_ack.exists())
+
+            for changed_assignment, changed_dispatch in ((uuid4().hex, dispatch_id), (assignment_id, uuid4().hex)):
+                with self.subTest(assignment=changed_assignment, dispatch=changed_dispatch):
+                    refused = assignment_cli("acknowledge", pilot.parent, changed_assignment, changed_dispatch)
+                    self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                    self.assertIn("does not match the saved pilot assignment", refused.stderr)
+                    self.assertFalse(parent_ack.exists())
+                    self.assertEqual(worker_result.read_bytes(), accepted_by_worker)
+                    self.assertEqual(receipt.read_bytes(), saved_assignment)
+
+            accepted = assignment_cli("acknowledge", pilot.parent, assignment_id, dispatch_id)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            ack_before = parent_ack.read_bytes(), parent_ack.stat().st_mtime_ns
+            retry = assignment_cli("acknowledge", pilot.parent, assignment_id, dispatch_id)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertEqual(retry.stdout, accepted.stdout)
+            acknowledgment = cast(dict[str, object], json.loads(ack_before[0]))
+            self.assertEqual((acknowledgment["parent_assignment_id"], acknowledgment["worker_dispatch_id"],
+                              acknowledgment["result"]), (assignment_id, dispatch_id, result))
+            self.assertEqual((parent_ack.read_bytes(), parent_ack.stat().st_mtime_ns), ack_before)
+            self.assertEqual(worker_result.read_bytes(), accepted_by_worker)
+            self.assertEqual(receipt.read_bytes(), saved_assignment)
+
+        with self.subTest(problem="the unit default changes before publication"):
+            name = pilot.name + "-before-publication"
+            pending_intent = add_unit.unit_intent_path(production, name)
+            before_staff = self.staff.staff_file.read_bytes()
+            before_launches = self.herdr_calls()
+            with main_push_lock.merge_lock(registry_checkout, "pilot-before-publication-test"):
+                deferred = pilot_cli(self, name, *options)
+            self.assertNotEqual(deferred.returncode, 0, deferred.stdout)
+            self.assertIn("publication is pending", deferred.stderr)
+            self.assertIn("merge", deferred.stderr)
+            initial_intent = pending_intent.read_bytes()
+            fields = cast(dict[str, object], json.loads(initial_intent))
+            self.assertEqual(fields["pilot_publication"], "pending")
+            self.assertNotIn("profile_commit", fields)
+            self.assertIn(["roles", "unit", "claude:opus:high"], cast(list[object], fields["pilot_preconditions"]))
+            self.assertEqual(self.git("--git-dir", str(pilot.remote), "rev-parse", "main"), commit)
+
+            _ = write_registry(pilot.registry, {"roles": {"unit": "claude:sonnet:high"}}, update=True)
+            _ = self.git("commit", "-qam", "Change the shared unit default", cwd=registry_checkout)
+            _ = self.git("push", "origin", "main", cwd=registry_checkout)
+            changed_default = pilot.registry.read_bytes()
+            tip = self.git("--git-dir", str(pilot.remote), "rev-parse", "main")
+            refused = pilot_cli(self, name, *options)
+            self.assertNotEqual(refused.returncode, 0, refused.stdout)
+            self.assertIn("changed after preview", refused.stderr)
+            self.assertEqual(pending_intent.read_bytes(), initial_intent)
+            self.assertEqual(pilot.registry.read_bytes(), changed_default)
+            self.assertEqual(self.git("--git-dir", str(pilot.remote), "rev-parse", "main"), tip)
+            self.assertEqual(self.staff.staff_file.read_bytes(), before_staff)
+            self.assertFalse(self.unit_tree(name).exists())
+            self.assertEqual(self.herdr_calls(), before_launches)
 
     def test_live_resumed_session_finishes_its_pending_opening_without_second_start(self) -> None:
         prior = self.root / "prior-session"

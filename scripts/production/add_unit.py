@@ -43,7 +43,7 @@ from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.production.staff_sources import ensure_staff_showrunner as ensure_staff_showrunner
 
 if TYPE_CHECKING:
-    from scripts.accounts.accounts import ClaudeLaunchAccount, CodexWorkersAccount
+    from scripts.accounts.accounts import ClaudeLaunchAccount, CodexWorkersAccount, SelectableCodexAccount
 
 
 class ProductionPlanRequired(NamedTuple):
@@ -551,27 +551,72 @@ class UnitProfilePreparation(NamedTuple):
     edit: models_registry.ConditionalProfileEdit | models_registry.ConditionalUnitRekey | NoUnitProfileEdit
 
 
-class PilotLaunchApproval(NamedTuple):
-    """The saved pilot publication. An empty commit means pending."""
+class NewPilotLaunch(NamedTuple):
+    """The caller requests a new pilot."""
 
-    commit_id: str = ""
+
+class PendingPilotPublication(NamedTuple):
+    """The pilot has a saved intent and awaits publication proof."""
+
+    preconditions: models_registry.PilotWritePreconditions
+
+
+class ConfirmedPilotPublication(NamedTuple):
+    """The pilot intent has a confirmed publication receipt."""
+
+    preconditions: models_registry.PilotWritePreconditions
+    receipt: models_registry.ConfirmedRegistryCommit
 
 
 class NoPilotLaunch(NamedTuple):
     """The launch uses ordinary profile selection."""
 
 
-def read_pilot_approval(path: Path) -> PilotLaunchApproval | NoPilotLaunch:
+SavedPilotPublication = PendingPilotPublication | ConfirmedPilotPublication
+PilotLaunch = NewPilotLaunch | SavedPilotPublication
+
+
+def read_pilot_approval(path: Path) -> SavedPilotPublication | NoPilotLaunch:
     try:
-        fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+        saved = cast(object, json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
         return NoPilotLaunch()
-    if "pilot_expected_absent" not in fields and "profile_commit" not in fields:
-        return NoPilotLaunch()
-    commit = fields.get("profile_commit")
-    if fields.get("pilot_expected_absent") is not True or not isinstance(commit, str):
+    if not isinstance(saved, dict):
         raise Refusal(f"{path}: invalid pilot publication receipt")
-    return PilotLaunchApproval(commit)
+    fields = cast(dict[str, object], saved)
+    if not fields.keys() & {"pilot_expected_absent", "pilot_preconditions", "pilot_publication", "profile_commit"}:
+        return NoPilotLaunch()
+    rows = fields.get("pilot_preconditions")
+    triples: list[tuple[str, str, str]] = []
+    if fields.get("pilot_expected_absent") is not True or not isinstance(rows, list):
+        raise Refusal(f"{path}: invalid pilot publication receipt")
+    for row in cast(list[object], rows):
+        if not isinstance(row, list):
+            raise Refusal(f"{path}: invalid pilot write preconditions")
+        values = cast(list[object], row)
+        if len(values) != 3 or not all(isinstance(value, str) for value in values):
+            raise Refusal(f"{path}: invalid pilot write preconditions")
+        section, key, value = cast(list[str], values)
+        triples.append((section, key, value))
+    preconditions = models_registry.PilotWritePreconditions(tuple(triples))
+    commit = fields.get("profile_commit")
+    match fields.get("pilot_publication"):
+        case "pending" if "profile_commit" not in fields:
+            return PendingPilotPublication(preconditions)
+        case "confirmed" if isinstance(commit, str):
+            return ConfirmedPilotPublication(preconditions, models_registry.ConfirmedRegistryCommit(commit))
+        case _:
+            raise Refusal(f"{path}: invalid pilot publication receipt")
+
+
+def pilot_intent_text(intent: member_launch.UnitLaunchIntent, publication: SavedPilotPublication) -> str:
+    fields: dict[str, object] = {**intent.to_file(), "pilot_expected_absent": True,
+                                "pilot_preconditions": publication.preconditions.rows}
+    if isinstance(publication, ConfirmedPilotPublication):
+        fields.update(pilot_publication="confirmed", profile_commit=publication.receipt.commit_id)
+    else:
+        fields["pilot_publication"] = "pending"
+    return json.dumps(fields, sort_keys=True) + "\n"
 
 
 def unit_profile_owner(request: UnitLaunchConfiguration, record: staff.StaffSnapshot,
@@ -587,27 +632,28 @@ def unit_profile_owner(request: UnitLaunchConfiguration, record: staff.StaffSnap
 
 
 def prepare_unit_profile(request: UnitLaunchConfiguration, record: staff.StaffSnapshot,
-                         snapshot: models_registry.RegistryEditBase, intent_id: str,
+                         snapshot: models_registry.RegistryEditBase | None, intent_id: str,
                          candidate: str, prior: member_launch.UnitLaunchIntent | member_launch.NoUnitLaunchIntent,
-                         pilot: PilotLaunchApproval | NoPilotLaunch) -> UnitProfilePreparation:
+                         pilot: PilotLaunch | NoPilotLaunch) -> UnitProfilePreparation:
     owner = unit_profile_owner(request, record, intent_id)
-    if isinstance(pilot, PilotLaunchApproval):
+    if not isinstance(pilot, NoPilotLaunch):
         if (not isinstance(request.session, NewSession)
                 or not (development_roles.is_test_role(request.unit_id)
                         and development_roles.is_test_role(owner.parent))):
             raise Refusal("--profile requires a new test unit and test parent")
-        if isinstance(prior, member_launch.UnitLaunchIntent):
+        if isinstance(pilot, (PendingPilotPublication, ConfirmedPilotPublication)):
+            if not isinstance(prior, member_launch.UnitLaunchIntent):
+                raise Refusal(f"{request.unit_id}: the pilot publication has no saved launch intent")
             if candidate and models_registry.parse_role_profile(candidate) != prior.profile.triple:
                 raise Refusal(f"{request.unit_id}: --profile differs from the saved launch intent")
-            if pilot.commit_id or any(row.section == "roles" and row.key == prior.profile.key for row in snapshot.rows):
-                return UnitProfilePreparation(owner, prior.profile, NoUnitProfileEdit())
-            triple = prior.profile.triple
-        else:
-            triple = models_registry.parse_role_profile(candidate)
+            return UnitProfilePreparation(owner, prior.profile, NoUnitProfileEdit())
         if not isinstance(owner, models_registry.ProspectiveUnitOwner):
             raise Refusal(f"{request.unit_id}: --profile requires a new unit")
+        assert snapshot is not None
+        triple = models_registry.parse_role_profile(candidate)
         change = models_registry.prepare_pilot_profile_edit(owner, snapshot, triple)
         return UnitProfilePreparation(owner, change.result, change)
+    assert snapshot is not None
     if isinstance(owner, models_registry.ProspectiveUnitOwner):
         rekey = models_registry.prepare_unit_rekey(owner, snapshot)
         return UnitProfilePreparation(owner, rekey.result, rekey)
@@ -621,6 +667,139 @@ def unit_intent_path(production: Production, unit: str) -> Path:
 
 def launch_intent_path(request: UnitLaunchConfiguration) -> Path:
     return unit_intent_path(request.production, request.unit_id)
+
+
+class PilotAssignment(NamedTuple):
+    parent: str
+    unit: str
+    worker: str
+    parent_assignment_id: str
+    worker_dispatch_id: str
+
+
+class PilotAcknowledgment(NamedTuple):
+    assignment: PilotAssignment
+    result: str
+
+
+def _pilot_assignment(parent: str, unit: str, worker: str,
+                      parent_assignment_id: str, worker_dispatch_id: str) -> PilotAssignment:
+    if not all(development_roles.is_test_role(name) for name in (parent, unit, worker)):
+        raise Refusal("the pilot assignment requires a test parent, unit and worker")
+    if not parent_assignment_id.strip() or not worker_dispatch_id.strip():
+        raise Refusal("the pilot assignment requires both IDs")
+    return PilotAssignment(parent, unit, worker, parent_assignment_id, worker_dispatch_id)
+
+
+def _save_pilot_evidence(path: Path, fields: Mapping[str, object], conflict: str) -> None:
+    if not create_text_atomic(path, json.dumps(dict(fields), sort_keys=True) + "\n"):
+        _require_pilot_evidence(path, fields, conflict)
+
+
+def _require_pilot_evidence(path: Path, fields: Mapping[str, object], conflict: str) -> None:
+    try:
+        saved = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        raise Refusal(f"the pilot receipt is missing at {path}") from None
+    if saved != fields:
+        raise Refusal(conflict)
+
+
+def reserve_pilot_assignment(path: Path, parent: str, unit: str, worker: str,
+                             parent_assignment_id: str, worker_dispatch_id: str) -> PilotAssignment:
+    """Save both IDs before dispatch and return the same assignment on retry."""
+    assignment = _pilot_assignment(parent, unit, worker, parent_assignment_id, worker_dispatch_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _save_pilot_evidence(path, assignment._asdict(), "the request does not match the saved pilot assignment")
+    return assignment
+
+
+def record_pilot_worker_result(path: Path, parent: str, unit: str, worker: str,
+                               parent_assignment_id: str, worker_dispatch_id: str, result: str) -> None:
+    """Save the result after the unit accepts the worker's reply."""
+    assignment = _pilot_assignment(parent, unit, worker, parent_assignment_id, worker_dispatch_id)
+    fields = assignment._asdict()
+    _require_pilot_evidence(path, fields, "the result does not match the saved pilot assignment")
+    _save_pilot_evidence(path.with_suffix(".worker-result.json"), {**fields, "result": result},
+                         "the result differs from the accepted worker result")
+
+
+def consume_pilot_result(path: Path, parent: str, unit: str, worker: str,
+                         parent_assignment_id: str, worker_dispatch_id: str, result: str) -> PilotAcknowledgment:
+    """Acknowledge one accepted result for the parent and replay the acknowledgment on retry."""
+    assignment = _pilot_assignment(parent, unit, worker, parent_assignment_id, worker_dispatch_id)
+    fields = assignment._asdict()
+    _require_pilot_evidence(path, fields, "the result does not match the saved pilot assignment")
+    accepted = {**fields, "result": result}
+    _require_pilot_evidence(path.with_suffix(".worker-result.json"), accepted,
+                            "the result differs from the accepted worker result")
+    _save_pilot_evidence(path.with_suffix(".parent-ack.json"), accepted,
+                         "the result differs from the saved parent acknowledgment")
+    return PilotAcknowledgment(assignment, result)
+
+
+def _pilot_assignment_checkout(assignment: PilotAssignment, *, parent_call: bool) -> Path:
+    record = staff.local_snapshot()
+    parents = [row for row in staff.active(record, "showrunner") if row.name == assignment.parent]
+    if len(parents) != 1:
+        raise Refusal("the pilot assignment requires one test parent")
+    parent = parents[0]
+    units = [row for row in record.find(kind="unit", parent=parent.id) if row.name == assignment.unit]
+    if len(units) != 1 or not isinstance(units[0].worktree, staff.PresentWorktree):
+        raise Refusal("the pilot assignment requires one test unit with a checkout")
+    unit = units[0]
+    workers = [row for row in record.find(kind="worker", parent=unit.id) if row.name == assignment.worker]
+    if len(workers) != 1:
+        raise Refusal("the pilot assignment requires one test worker under the test unit")
+    caller = parent if parent_call else unit
+    if staff.runtime_id() != caller.current_session:
+        raise Refusal(f"run this pilot assignment operation from {caller.name}")
+    assert isinstance(unit.worktree, staff.PresentWorktree)
+    return unit.worktree.path.resolve()
+
+
+def _pilot_assignment_command(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="add_unit.py pilot-assignment", allow_abbrev=False)
+    _ = parser.add_argument("operation", choices=("reserve", "worker-result", "acknowledge"))
+    for option in ("parent", "unit", "worker", "parent-assignment-id", "worker-dispatch-id"):
+        _ = parser.add_argument("--" + option, required=True)
+    _ = parser.add_argument("--receipt", type=Path, required=True)
+    _ = parser.add_argument("--result-file", type=Path)
+    args = parser.parse_args(argv)
+    operation = cast(str, args.operation)
+    receipt = cast(Path, args.receipt).resolve()
+    source = cast(Path | None, args.result_file)
+    try:
+        assignment = _pilot_assignment(cast(str, args.parent), cast(str, args.unit), cast(str, args.worker),
+                                       cast(str, args.parent_assignment_id), cast(str, args.worker_dispatch_id))
+        checkout = _pilot_assignment_checkout(assignment, parent_call=operation == "acknowledge")
+        paths = (receipt, receipt.with_suffix(".worker-result.json"), receipt.with_suffix(".parent-ack.json"))
+        if not all(path.resolve().is_relative_to(checkout) for path in paths):
+            raise Refusal("the pilot receipts must be inside the test unit checkout")
+        if operation == "reserve":
+            _ = reserve_pilot_assignment(receipt, *assignment)
+            return 0
+        if source is None or not source.resolve().is_relative_to(checkout):
+            raise Refusal("--result-file must identify a file inside the test unit checkout")
+        result = cast(object, json.loads(source.read_text(encoding="utf-8")))
+        if not isinstance(result, dict):
+            raise Refusal("the pilot result must be a JSON object")
+        fields = cast(dict[str, object], result)
+        if (fields.get("parent_assignment_id"), fields.get("worker_dispatch_id")) != (
+                assignment.parent_assignment_id, assignment.worker_dispatch_id):
+            raise Refusal("the result does not match the saved pilot assignment")
+        body = fields.get("result")
+        if not isinstance(body, str):
+            raise Refusal("the pilot result must contain result text")
+        if operation == "worker-result":
+            record_pilot_worker_result(receipt, *assignment, body)
+        else:
+            acknowledgment = consume_pilot_result(receipt, *assignment, body)
+            print(json.dumps({**acknowledgment.assignment._asdict(), "result": acknowledgment.result}, sort_keys=True))
+        return 0
+    except (Refusal, OSError, ValueError) as error:
+        print(f"add_unit: {error}", file=sys.stderr)
+        return 2
 
 
 def has_unit_launch_profile(production: Production, unit: str, record: staff.StaffSnapshot,
@@ -659,7 +838,7 @@ def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.
     if isinstance(pilot, NoPilotLaunch):
         accounts.validate_unit_launch_account(intent)
     record = staff.authority_snapshot()
-    if isinstance(pilot, PilotLaunchApproval) and record.completeness is staff.StaffCompleteness.INCOMPLETE:
+    if not isinstance(pilot, NoPilotLaunch) and record.completeness is staff.StaffCompleteness.INCOMPLETE:
         raise Refusal(f"{request.unit_id}: the staff authority is unverified")
     owner = unit_profile_owner(request, record, intent.intent_id)
     if owner.enrollment_revision != intent.enrollment_revision:
@@ -669,23 +848,25 @@ def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.
                 and pending_opening(request.production, request.unit_id, row.current_session)):
             raise Refusal(f"{request.unit_id}: enrollment changed after the launch intent")
     snapshot = unit_profile_snapshot()
-    if isinstance(pilot, PilotLaunchApproval):
+    if not isinstance(pilot, NoPilotLaunch):
         if (intent.parent_id != request.production.owner.id or intent.name != request.unit_id
                 or not (development_roles.is_test_role(intent.name) and development_roles.is_test_role(owner.parent))):
             raise Refusal(f"{request.unit_id}: the pilot name or parent changed")
-        if not pilot.commit_id or installed_pilot_commit(snapshot.path, intent) != pilot.commit_id:
+        if (not isinstance(pilot, ConfirmedPilotPublication)
+                or installed_pilot_commit(snapshot.path, intent) != pilot.receipt):
             raise Refusal(f"{request.unit_id}: profile publication is pending on this host")
     profile = models_registry.resolve_owned_profile(owner, snapshot)
     if (profile.key, profile.triple, profile.settings, profile.expanded_model) != (
             intent.profile.key, intent.profile.triple, intent.profile.settings, intent.profile.expanded_model):
         raise Refusal(f"{request.unit_id}: the published profile differs from the launch intent")
-    if isinstance(pilot, PilotLaunchApproval):
+    if not isinstance(pilot, NoPilotLaunch):
         accounts.validate_unit_launch_account(intent)
     return DirectorAgent(profile.settings.model, Effort(profile.settings.effort),
                          models_registry.LaunchModelConfiguration(*snapshot))
 
 
-def installed_pilot_commit(path: Path, intent: member_launch.UnitLaunchIntent) -> str:
+def installed_pilot_commit(path: Path, intent: member_launch.UnitLaunchIntent,
+                           ) -> models_registry.PendingRegistryCommit | models_registry.ConfirmedRegistryCommit:
     try:
         return models_registry.pilot_profile_commit(path, models_registry.PilotProfilePublication(
             intent.profile.key, intent.profile.triple, intent.intent_id))
@@ -693,11 +874,38 @@ def installed_pilot_commit(path: Path, intent: member_launch.UnitLaunchIntent) -
         raise Refusal(f"{intent.name}: profile publication is pending: {error}") from error
 
 
-def save_director_intent(request: RequestedUnitLaunch, snapshot: models_registry.RegistryEditBase,
+def check_pilot_codex_account(account: SelectableCodexAccount, settings: models_registry.LaunchSettings) -> None:
+    """Apply normal workers admission and read the selected account's model support."""
+    from scripts.herdr import worker_panes
+    from scripts.lib import codex_models_cache
+    from scripts.whoami import quota_state
+
+    if quota_state.no_worker_mode():
+        raise Refusal(f"pilot start deferred: {quota_state.NO_WORKER_START}")
+    if held := worker_panes.start_hold(lambda: "codex", worker_panes.DestinationWorkerAccount(account.label)):
+        raise Refusal(f"pilot start deferred: {held.refusal()}")
+    try:
+        catalog = codex_models_cache.read_models_cache(account.home / "models_cache.json", retry_delays=())
+    except codex_models_cache.ModelsCacheUnreadable as error:
+        raise Refusal(f"{account.label}: cannot verify pilot model and effort: {error}") from error
+    for item in cast(list[object], catalog["models"]):
+        if not isinstance(item, dict):
+            continue
+        model = cast(dict[str, object], item)
+        levels = model.get("supported_reasoning_levels")
+        if model.get("slug") != settings.model or model.get("visibility") != "list" or not isinstance(levels, list):
+            continue
+        if any(isinstance(level, dict) and cast(dict[str, object], level).get("effort") == settings.effort
+               for level in cast(list[object], levels)):
+            return
+    raise Refusal(f"{account.label} does not support {settings.model} at {settings.effort}")
+
+
+def save_director_intent(request: RequestedUnitLaunch, registry: Path,
                          prepared: UnitProfilePreparation, intent_id: str,
                          selected: ClaudeLaunchAccount | CodexWorkersAccount,
                          previous: member_launch.UnitLaunchIntent | member_launch.NoUnitLaunchIntent,
-                         login: str, pilot: PilotLaunchApproval | NoPilotLaunch,
+                         login: str, pilot: PilotLaunch | NoPilotLaunch,
                          ) -> member_launch.UnitLaunchIntent:
     from scripts.accounts import accounts
 
@@ -719,27 +927,31 @@ def save_director_intent(request: RequestedUnitLaunch, snapshot: models_registry
     if isinstance(previous, member_launch.UnitLaunchIntent) and previous != intent:
         raise Refusal(f"{request.unit_id}: the saved unit launch binding changed; use --drop-launch-intent to clear it")
     path = launch_intent_path(request)
-    if isinstance(pilot, PilotLaunchApproval):
-        if isinstance(previous, member_launch.NoUnitLaunchIntent):
+    if not isinstance(pilot, NoPilotLaunch):
+        if isinstance(pilot, NewPilotLaunch):
+            assert isinstance(prepared.edit, models_registry.ConditionalProfileEdit)
+            pilot = PendingPilotPublication(models_registry.freeze_pilot_preconditions(prepared.edit))
             path.parent.mkdir(parents=True, exist_ok=True)
-            if not create_text_atomic(path, json.dumps(
-                    {**intent.to_file(), "pilot_expected_absent": True, "profile_commit": ""}, sort_keys=True) + "\n"):
+            if not create_text_atomic(path, pilot_intent_text(intent, pilot)):
                 raise Refusal(f"{request.unit_id}: another launch reserved this name")
-        commit = pilot.commit_id or installed_pilot_commit(snapshot.path, intent)
-        if (not commit and isinstance(prepared.edit, models_registry.ConditionalProfileEdit)
-                and isinstance(prepared.owner, models_registry.ProspectiveUnitOwner)):
-            def current_owner() -> models_registry.ProspectiveUnitOwner:
-                return models_registry.prospective_unit_owner(
-                    request.unit_id, request.production.owner.id, intent_id, staff.authority_snapshot())
-            publication = models_registry.apply_pilot_profile_edit(prepared.edit, current_owner)
-            if publication.publication != models_registry.RegistryPublication.SHARED:
-                raise Refusal(f"{request.unit_id}: profile publication is pending: {publication.detail}")
-            commit = publication.commit_id
-        if not commit:
-            raise Refusal(f"{request.unit_id}: profile publication is pending on this host")
-        if not pilot.commit_id:
-            write_text_atomic(path, json.dumps(
-                {**intent.to_file(), "pilot_expected_absent": True, "profile_commit": commit}, sort_keys=True) + "\n")
+        if isinstance(pilot, PendingPilotPublication):
+            receipt = installed_pilot_commit(registry, intent)
+            if isinstance(receipt, models_registry.PendingRegistryCommit):
+                if not isinstance(prepared.owner, models_registry.ProspectiveUnitOwner):
+                    raise Refusal(f"{request.unit_id}: another launch enrolled this unit")
+
+                def current_owner() -> models_registry.ProspectiveUnitOwner:
+                    return models_registry.prospective_unit_owner(
+                        request.unit_id, request.production.owner.id, intent_id, staff.authority_snapshot())
+
+                publication = models_registry.publish_pilot_profile(
+                    registry, prepared.owner, intent.profile.triple, pilot.preconditions, current_owner)
+                if publication.publication != models_registry.RegistryPublication.SHARED:
+                    raise Refusal(f"{request.unit_id}: profile publication is pending: {publication.detail}")
+                receipt = publication.receipt
+            if isinstance(receipt, models_registry.PendingRegistryCommit):
+                raise Refusal(f"{request.unit_id}: profile publication is pending on this host")
+            write_text_atomic(path, pilot_intent_text(intent, ConfirmedPilotPublication(pilot.preconditions, receipt)))
         return intent
     saved = member_launch.save_unit_launch_intent(path, intent)
     if isinstance(prepared.edit, models_registry.ConditionalUnitRekey):
@@ -1935,9 +2147,15 @@ def _main(argv: list[str]) -> int:
             print(f"{unit}: launch intent cleared")
             return 0
         initial = staff.initial_snapshot()
-        snapshot = unit_profile_snapshot() if test_role else None
-        request = (launch_request(args, record=initial, profile_snapshot=snapshot) if test_role else
-                   launch_request(args, record=initial))
+        snapshot = None
+        if test_role:
+            production = read_production(cast(str, args.production), record=initial)
+            pilot_retry = not isinstance(read_pilot_approval(unit_intent_path(production, unit)), NoPilotLaunch)
+            if not pilot_retry:
+                snapshot = unit_profile_snapshot()
+            request = launch_request(args, record=initial, allow_namesakes=pilot_retry, profile_snapshot=snapshot)
+        else:
+            request = launch_request(args, record=initial)
         named_launch = request.allow_namesakes
         session = request.session
         names = admission_names(request, initial, preflight=True)
@@ -1968,15 +2186,18 @@ def _main(argv: list[str]) -> int:
             if candidate and isinstance(pilot, NoPilotLaunch):
                 if isinstance(prior_intent, member_launch.UnitLaunchIntent):
                     raise Refusal(f"{unit}: --profile conflicts with the saved launch intent")
-                pilot = PilotLaunchApproval()
+                pilot = NewPilotLaunch()
+            if named_launch and snapshot is None and isinstance(pilot, (NewPilotLaunch, NoPilotLaunch)):
+                snapshot = unit_profile_snapshot()
             intent_id = prior_intent.intent_id if isinstance(prior_intent, member_launch.UnitLaunchIntent) else uuid4().hex
             preparation = (prepare_unit_profile(request, identity_record, snapshot, intent_id, candidate, prior_intent, pilot)
-                           if named_launch and snapshot is not None else None)
+                           if named_launch else None)
             director = None
-            if preparation is not None and snapshot is not None:
+            if preparation is not None:
                 settings = preparation.profile.settings
-                director = DirectorAgent(settings.model, Effort(settings.effort),
-                                         models_registry.LaunchModelConfiguration(*snapshot))
+                configuration = (models_registry.LaunchModelConfiguration(*snapshot) if snapshot is not None else
+                                 models_registry.FreshLaunchConfiguration())
+                director = DirectorAgent(settings.model, Effort(settings.effort), configuration)
             target_account = cast(str, args.account)
             if not target_account and isinstance(prior_intent, member_launch.UnitLaunchIntent):
                 target_account = prior_intent.account.label
@@ -1989,9 +2210,11 @@ def _main(argv: list[str]) -> int:
                 if isinstance(request.session, ResumedSession) and isinstance(request.session.handoff, AttachRunningSession):
                     raise Refusal("a Codex unit uses --resume")
                 codex_account = accounts.select_unit_codex_account(target_account)
+                if not isinstance(pilot, NoPilotLaunch):
+                    check_pilot_codex_account(codex_account, preparation.profile.settings)
                 unit_account = accounts.CodexWorkersAccount(codex_account.label, codex_account.home)
                 login = codex_account.login
-            elif isinstance(pilot, PilotLaunchApproval):
+            elif not isinstance(pilot, NoPilotLaunch):
                 if target_dir or source_fallback:
                     raise Refusal("a pilot uses its numbered account")
                 label = accounts.profile_preview_account(accounts.read_authoritative_role_map(), "claude", "units",
@@ -2027,8 +2250,10 @@ def _main(argv: list[str]) -> int:
 
             outcome = herdr.PromptNotSubmitted("restore reused a session without submit proof")
             ready = preflight(request, unit_account, record=identity_record, director=attach_director or director)
-            intent = (save_director_intent(request, snapshot, preparation, intent_id, unit_account, prior_intent, login, pilot)
-                      if preparation is not None and snapshot is not None else member_launch.NO_UNIT_LAUNCH_INTENT)
+            intent = member_launch.NO_UNIT_LAUNCH_INTENT
+            if preparation is not None:
+                registry = snapshot.path if snapshot is not None else models_registry.registry_path()
+                intent = save_director_intent(request, registry, preparation, intent_id, unit_account, prior_intent, login, pilot)
             request = ready.launch
             if isinstance(intent, member_launch.UnitLaunchIntent):
                 ready = ready._replace(director=director_agent(request, intent=intent))
@@ -2145,6 +2370,8 @@ def _main(argv: list[str]) -> int:
 def main(argv: list[str]) -> int:
     def run() -> int:
         with staff.operation():
+            if argv[:1] == ["pilot-assignment"]:
+                return _pilot_assignment_command(argv[1:])
             return _main(argv)
     return staff.cli_result(run)
 

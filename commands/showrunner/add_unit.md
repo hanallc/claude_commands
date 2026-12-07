@@ -37,3 +37,18 @@ Use `--resume` with `--cwd` to restore a stopped conversation.
 For a trust refusal, show its `Run:` command.
 The user runs that command on the launch account before a retry.
 Show the script's output and any refusal.
+
+### Test pilot results
+
+Use `add_unit.py pilot-assignment` for a test parent, unit, and worker.
+Supply `--parent`, `--unit`, `--worker`, and `--receipt` with each operation.
+Supply `--parent-assignment-id` and `--worker-dispatch-id` with each operation.
+Keep the receipt and result files inside the test unit checkout.
+
+1. From the unit, run `reserve` before dispatch.
+2. Pass both IDs in the task you dispatch with `assign.sh`.
+3. After worker acceptance, run `worker-result` from the unit with `--result-file`.
+4. From the parent, run `acknowledge` with `--result-file`.
+5. After an interruption, repeat `acknowledge` with the same IDs and result.
+
+The result file contains a JSON object with `parent_assignment_id`, `worker_dispatch_id`, and `result`.

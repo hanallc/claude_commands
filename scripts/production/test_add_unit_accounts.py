@@ -81,6 +81,10 @@ def write_pilot_account(environment: dict[str, str]) -> tuple[Path, Path, Path]:
     codex = home / ".codex2"
     codex.mkdir()
     write_codex_auth(codex, "pilot@example.invalid")
+    catalog_home = home / ".codex"
+    catalog_home.mkdir(exist_ok=True)
+    (codex / "models_cache.json").symlink_to(catalog_home / "models_cache.json")
+    write_pilot_account_catalog(codex, "gpt-6-astra", "xhigh")
     notes = Path(environment["AGENT_NOTES_DIR"])
     note = notes / "codex2.md"
     _ = note.write_text("---\nlogin: pilot@example.invalid\nsessions: 1\n---\n")
@@ -88,6 +92,12 @@ def write_pilot_account(environment: dict[str, str]) -> tuple[Path, Path, Path]:
     workers.parent.mkdir(parents=True, exist_ok=True)
     _ = workers.write_text('{"workers":"codex2"}')
     return codex, note, workers
+
+
+def write_pilot_account_catalog(home: Path, model: str, effort: str) -> None:
+    _ = (home / "models_cache.json").write_text(json.dumps({"models": [{
+        "slug": model, "visibility": "list", "supported_reasoning_levels": [{"effort": effort}],
+    }]}) + "\n")
 
 
 def pilot_cli(case: AddUnitTestCase, name: str, *options: str, profile: str = PILOT_PROFILE) -> CompletedProcess[str]:
@@ -502,15 +512,22 @@ class AddUnitAccountsTests(AddUnitTestCase):
         with patch.dict(os.environ, self.env):
             production = read_production(pilot.parent.name)
         intent_path = add_unit.unit_intent_path(production, pilot.name)
+        quota = self.root / "state/quota_alert.json"
+        quota.parent.mkdir(exist_ok=True)
         account_files = (pilot.account_home / "auth.json", other / "auth.json", pilot.account_note, other_note,
-                         pilot.workers)
-        for label, login, problem in (
-            ("claude2", "pilot@example.invalid", "not a numbered codex account"),
-            ("codex3", "pilot@example.invalid", "selected codex account is codex2"),
-            ("codex2", "wrong@example.invalid", "logged in as pilot@example.invalid, not codex2"),
+                         pilot.workers, pilot.account_home / "models_cache.json", quota)
+        for label, login, model, effort, full, problem in (
+            ("claude2", "pilot@example.invalid", "gpt-6-astra", "xhigh", False, "not a numbered codex account"),
+            ("codex3", "pilot@example.invalid", "gpt-6-astra", "xhigh", False, "selected codex account is codex2"),
+            ("codex2", "wrong@example.invalid", "gpt-6-astra", "xhigh", False, "logged in as pilot@example.invalid, not codex2"),
+            ("codex2", "pilot@example.invalid", "gpt-6-sol", "xhigh", False, "does not support gpt-6-astra at xhigh"),
+            ("codex2", "pilot@example.invalid", "gpt-6-astra", "high", False, "does not support gpt-6-astra at xhigh"),
+            ("codex2", "pilot@example.invalid", "gpt-6-astra", "xhigh", True, "pilot start deferred: no-worker mode"),
         ):
-            with self.subTest(label=label):
+            with self.subTest(label=label, model=model, effort=effort, full=full):
                 _ = pilot.account_note.write_text(f"---\nlogin: {login}\nsessions: 1\n---\n")
+                write_pilot_account_catalog(pilot.account_home, model, effort)
+                _ = quota.write_text(json.dumps({"no_worker_mode": full}))
                 before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in account_files}
                 account_homes = [sorted(home.iterdir()) for home in (pilot.account_home, other)]
                 registry = pilot.registry.read_bytes(), pilot.registry.stat().st_mtime_ns
