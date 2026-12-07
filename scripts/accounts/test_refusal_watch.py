@@ -3000,6 +3000,24 @@ class RefusalWatchTests(unittest.TestCase):
             "[producer_defaults]", "model=claude:fable:high", "",
             "[production.claude]", f"director={director}:xhigh", "showrunner=opus:high", "")))
 
+    def test_group_model_families_use_role_defaults_and_named_profiles(self) -> None:
+        self.write_models()
+        with conf.path("models").open("a") as registry:
+            _ = registry.write("\n".join((
+                "", "[roles]", "unit=codex:gpt-test:high",
+                "unit.i1716-00e4a339-9-east=claude:sonnet:high", "unit.i1716-00e4a339-9-west=claude:fable:high",
+                "showrunner=claude:haiku:medium", "showrunner.i1716-00e4a339-9-ops=codex:gpt-test:medium",
+                "producer.i1716-00e4a339-9-brain=codex:gpt-test:high", "",
+            )))
+        cases: tuple[tuple[accounts.ClaudeGroup, tuple[str, ...]], ...] = (
+            ("units", ("sonnet", "fable")),
+            ("showrunners", ("haiku",)),
+            ("producers", ("fable",)),
+        )
+        for group, names in cases:
+            with self.subTest(group=group):
+                self.assertEqual(accounts.group_model_families(group), frozenset(refusals.ModelFamily(name) for name in names))
+
     def test_fable_overage_refusal_entry_gives_a_fable_family_refusal_with_its_reset(self) -> None:
         self.write_models()
         _ = self.family_transcript("fable", assistant_entry("claude-fable-5-2"), self.family_refusal_entry())

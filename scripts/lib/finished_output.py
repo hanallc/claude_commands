@@ -1305,7 +1305,6 @@ def _build_process_scan_failure(uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.Pro
     if not any(line.split() == ["NSpid:", str(os.getpid())] for line in status if line.startswith("NSpid:")):
         return failure
     unreadable = set(uses.unreadable_cwd_pids) | set(uses.unreadable_process_pids)
-    unreadable.update(process.pid for process in uses.kernel_hidden)
     for pid in unreadable:
         try:
             os.kill(pid, 0)

@@ -89,7 +89,8 @@ from scripts.lib import process_group
 from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import copies
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
-from scripts.lib import build_folders, cancellation, conf, git_files, land_main, unit_runs, waiting_rows
+from scripts.herdr.pane_launch import BERTH_SESSION_ENV, CODE_MODE_ENV
+from scripts.lib import build_folders, cancellation, conf, git_files, land_main, session_folder, unit_runs, waiting_rows
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, gate_job_for_command, gate_job_from_process, gate_natedev_only_flag,
@@ -546,10 +547,9 @@ def gate_memory_limit_gib() -> float:
     return value
 
 
-# The Gate memory stop, Gate time limit and Nightly build sweep rows on the Alerts page (scripts/alerts/registry.py).
+# The Gate memory stop and Gate time limit rows on the Alerts page.
 MEMORY_STOP_ALERT = 61
 GATE_TIME_ALERT = 62
-NIGHTLY_SWEEP_ALERT = 63
 
 
 def tell_memory_stop(repo: Path, job: RunningGateJob, limit_gib: float,
@@ -1560,6 +1560,14 @@ def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
 
 
 GATE_MODULE_OWNER = "gate module"
+_MODULE_CALLER_VARIABLES = frozenset({
+    *copies.CALLER_ROUTE_VARIABLES,
+    CODE_MODE_ENV, BERTH_SESSION_ENV, session_folder.FOLDER_ENV,
+    "BASH_ENV", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_NAME", "CLAUDE_ENV_FILE",
+    "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID",
+    "HERDR_AGENT_PANE", "HERDR_ENV", "HERDR_PANE_ID", "HERDR_SESSION", "HERDR_SOCKET_PATH",
+    "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "TMUX", "TMUX_PANE", "TMP", "TEMP",
+})
 # One process imports each test module, so its bytecode file gives no gain.
 _TEST_MODULE_PATH = re.compile(r"(^|/)test_[^/]*[.]py$")
 # Flags 3 mark a bytecode file that checks the hash of its source at each import.
@@ -1620,7 +1628,10 @@ def compile_bytecode(repo: Path) -> None:
 
 
 def test_module_environment(root: Path, environment: dict[str, str]) -> dict[str, str]:
-    """Give a module a private build log, private roots, and tripwires for tools and live memory."""
+    """Use private roots and remove the caller's launch variables.
+
+    Set tripwires for build tools and live memory.
+    """
     root = root.absolute()
     buildlog = root / "buildlog"
     buildlog.mkdir()
@@ -1639,10 +1650,9 @@ raise SystemExit(99)
         _ = executable.write_text(script)
         executable.chmod(0o755)
     cargo = str(root / "target")
-    # A module that a gate box or a timer runs inherits no owner; its queue requests still name one.
-    owner = admission_records.named_owner(environment, GATE_MODULE_OWNER)
-    # A module can run gate code, so it gets none of the caller's gate targets or placement.
-    inherited = {name: value for name, value in environment.items() if name not in copies.CALLER_ROUTE_VARIABLES}
+    inherited = {name: value for name, value in environment.items() if name not in _MODULE_CALLER_VARIABLES}
+    # Keep an explicit queue owner. Otherwise, name the module as the owner of its requests.
+    owner = admission_records.named_owner(inherited, GATE_MODULE_OWNER)
     roots = private_roots(root)
     return {**inherited, **owner, "PYTHONDONTWRITEBYTECODE": "1",
             build_folders.GATE_MODULE_FOLDER_ENV: str(root),
@@ -5139,45 +5149,8 @@ def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> 
 def _sweep_nightly_build_folders() -> None:
     """Sweep unused build folders after the nightly run."""
     from scripts.lint import sweep
-    from scripts.message import send_budget, session_send
-    from scripts.worktree import worktree_records
-    for machine in ("natedev", "Mac"):
-        try:
-            if machine == "natedev":
-                if sweep.main(["--unused-folders"]):
-                    raise RuntimeError("the build folder sweep failed")
-            else:
-                scripts = Path(__file__).resolve().parents[1]
-                # The queue checks the installed script path.
-                mac_queue_run = worktree_records.main_checkout_path("claude") / "scripts/mac_test/mac_queue_run.py"
-                caller, lifetime = os.pipe()
-                with os.fdopen(caller, "rb"), os.fdopen(lifetime, "wb"):
-                    _ = subprocess.run([sys.executable, str(scripts / "lib/nix_env.py"), "exec",
-                                        sys.executable, str(mac_queue_run),
-                                        "--kind", "run", "--what", "Sweep unused Mac build folders", "--package", "claude",
-                                        # The queue requires a repository. Nightly runs from the home directory.
-                                        "--worktree", str(scripts.parent), "--caller-fd", str(caller), "--", "/bin/zsh", "-c",
-                                        '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lint/sweep.py" --unused-folders'],
-                                       check=True, capture_output=True, text=True,
-                                       pass_fds=(caller,), start_new_session=True)
-        except (Exception, KeyboardInterrupt) as error:
-            reason = "interrupted by SIGINT" if isinstance(error, KeyboardInterrupt) else " ".join(str(error).splitlines())
-            detail = f"Nightly build folder sweep on {machine} failed: {reason}"
-            if isinstance(error, subprocess.CalledProcessError):
-                # The queue prints its refusal on stdout and the Mac queue prints its heading on stderr.
-                detail += " " + " ".join((cast(str, error.stderr or "") + cast(str, error.stdout or "")).splitlines())
-            print(detail, flush=True)
-            if switch.allowed(NIGHTLY_SWEEP_ALERT):
-                try:
-                    _ = subprocess.run(session_send.send_argv("--to", "builds", "--from", "nightly", "--text", detail),
-                                       check=True, capture_output=True, text=True, timeout=send_budget.seconds())
-                except (Exception, KeyboardInterrupt) as notice_error:
-                    print(f"Nightly build folder sweep on {machine}: notice failed: "
-                          + " ".join(str(notice_error).splitlines()), flush=True)
-                    if isinstance(notice_error, KeyboardInterrupt):
-                        raise
-            if isinstance(error, KeyboardInterrupt):
-                raise
+
+    _ = sweep.sweep_unused_folders_all_machines()
 
 
 class NightlyArguments(argparse.Namespace):

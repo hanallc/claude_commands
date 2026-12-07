@@ -6460,7 +6460,7 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertLess(panel.index('class="list-item-fields"'), panel.index('class="item-links"'))
         self.assertLess(panel.index('class="item-links"'), panel.index('<form>'))
         self.assertIn(f'<a class="item-url" href="{html.escape(external)}"', panel)
-        questions = list_page.panel_questions(item, NOW, frozenset({"Q1"}))
+        questions = list_page.panel_questions(entry, NOW, frozenset({"Q1"}), names)
         self.assertIn(f'<a class="item-url" href="{review}" target="_blank" rel="noopener">', questions)
         empty = the_list.add(MORTY.id, "No addresses", owner=OWNER.id, source="nate", changes={})
         empty_panel = self.render_item_links_panel(
@@ -6735,6 +6735,36 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIn('<div>Not recorded</div></details>', cleared)
         self.assertNotIn('<dt>Evidence</dt>', unchanged)
 
+    def test_late_mark_shows_after_the_owner_and_producer_orders(self) -> None:
+        """List 2495: nate's approved Late mark shows after the producer order, until the question has an answer."""
+        item = self.add("Answer the question")
+        question = question_record.Question("Q1", NOW.isoformat(), "Why did the run stop?")
+        item = replace(item, questions=(question,))
+        late = '<span class="list-state state-blocked" data-question-late>Late</span>'
+        self.assertFalse(the_list.question_late(item, MORTY.id))
+        self.assertNotIn(late, list_page.item_state_badges(item))
+        receipts = the_list.folder(MORTY.id) / ".question-reminders"
+        receipts.mkdir()
+        _ = (receipts / f"{item.id}-Q1-owner").write_text(NOW.isoformat())
+        self.assertFalse(the_list.question_late(item, MORTY.id))
+        _ = (receipts / f"{item.id}-Q1-producer").write_text(NOW.isoformat())
+        self.assertTrue(the_list.question_late(item, MORTY.id))
+        self.assertIn(late, list_page.item_state_badges(item, question_late=True))
+        answered = replace(question, answer=question_record.Answer("It ran out of disk.", NOW.isoformat()))
+        self.assertFalse(the_list.question_late(replace(item, questions=(answered,)), MORTY.id))
+
+    def test_answer_state_names_the_newest_answer_and_its_time(self) -> None:
+        """List 2495 (List 2397): the status names who gave the newest answer."""
+        item = self.add("Show the newest answer")
+        answered_at = NOW + timedelta(days=2)
+        question = question_record.Question("Q1", NOW.isoformat(), "Did it arrive?",
+                                            question_record.Answer("It arrived.", answered_at.isoformat()))
+        item = replace(item, questions=(question,),
+                       log=(*item.log, the_list.ItemChange(answered_at, the_list.QuestionAnswered("Q1"), MORTY.id)))
+        self.assertEqual(list_page.answer_state_text(item, staff_names.read(), MORTY.id),
+                         "Answered by morty.")
+        self.assertEqual(list_page.answer_state_text(replace(item, questions=()), staff_names.read(), MORTY.id), "")
+
     def test_log_marks_historical_question_events_with_bold_labels_and_the_question_class(self) -> None:
         item = self.add("Show historical questions")
         question = question_record.Question("Q2", NOW.isoformat(), "Which check failed?")
@@ -6744,7 +6774,8 @@ window.fetch=()=>new Promise(resolve=>{
         log = list_page.item_log(list_page.ListRecord(MORTY.id, item), NOW.astimezone(user_zone()),
                                  staff_names.read(), frozenset()).markup
         self.assertIn('<li class="question" data-log-index="1">', log)
-        self.assertIn('<div><strong>Answer</strong> to question Q1', log)
+        self.assertIn('<div><strong>Answer from morty</strong> to question Q1',
+                      re.sub(r'<span class="staff-name"[^>]*>(.*?)</span>', r'\1', log))
         self.assertIn('<li class="question" data-log-index="2">', log)
         self.assertIn('<div><strong>Question</strong> Q2 closed with the item', log)
 
@@ -11439,12 +11470,13 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertRegex(answered, r'<button\b[^>]*\bdata-suggested\b[^>]*\bvalue="read">Mark read</button>')
         panel, log = answered.split('<ol class="list-log">', 1)
         self.assertIn("Marked read <small>", log)
-        self.assertNotIn("<strong>Answer</strong> to question Q1 <small>", log)
+        self.assertNotIn("to question Q1", log)
         self.assertNotIn('What changed in &lt;List&gt;?', log)
         self.assertNotIn('The &lt;filter&gt; changed.', log)
         self.assertIn('Question Q1</h3>' + asked_time + '<p>What changed in &lt;List&gt;?</p>', panel)
-        self.assertIn('<h3>Answer <span class="question-unread">Unread</span></h3>'
-                      + answer_time + '<p>The &lt;filter&gt; changed.</p>', panel)
+        # List 2495: an unread answer names who answered.
+        self.assertRegex(panel, r'<h3>Answer from <span[^>]*>[^<]+</span> <span class="question-unread">Unread</span></h3>'
+                         + re.escape(answer_time + '<p>The &lt;filter&gt; changed.</p>'))
 
         current = the_list.load(MORTY.id, item.id)
         _ = list_page.submit(root, urlencode(self.fields(current, "read")))
@@ -11459,7 +11491,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                         + '<div><strong>Question</strong> Q1 <small>— nate</small>')
         logged_time = f'<time datetime="{answer_logged_at.isoformat()}">Nov 16 12:36 EST</time>'
         answer_row = ('<li class="question" data-log-index="Q1-answered">' + logged_time
-                      + '<div><strong>Answer</strong> <small>— morty</small>')
+                      + '<div><strong>Answer from morty</strong>')
         self.assertIn(question_row + '<p>What changed in &lt;List&gt;?</p></div></li>', log)
         self.assertIn(answer_row + '<p>The &lt;filter&gt; changed.</p></div></li>', log)
         self.assertEqual(log.count(answer_row), 1)

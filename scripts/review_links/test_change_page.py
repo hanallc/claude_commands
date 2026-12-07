@@ -1,7 +1,7 @@
 """Test page publication, HTTP forms, verdict calls and checkpoint routing."""
 from __future__ import annotations
 
-from scripts.console_text.test_support import accepting_console_text
+from scripts.console_text.test_support import accepting_console_text, rewriting_reader
 from scripts.console_text import check as console_text
 from scripts.notify import review
 from scripts.production.change_review_test_support import fixture_image, fixture_row_image, pictured_changes, registered_fixture_image
@@ -594,29 +594,22 @@ class ChangePageTests(unittest.TestCase):
             self.assertNotIn('<pre>', body)
         self.assertIn('p{white-space:pre-wrap;', selected)
 
-    def test_answer_question_holds_a_draft_before_saving_the_answer(self) -> None:
+    def test_answer_question_saves_a_failed_draft_in_its_simple_form(self) -> None:
+        """List 2495: an answer to a question of nate is never refused; it saves at the first call."""
         status = change_page.DeliveryStatus(self.root)
         question = status.ask(self.page, "C1", "What happens next?")
         assert isinstance(question, change_page.QuestionDelivery)
         arguments = ["answer-question", "--production", "page-owner", "--list", str(self.review_list),
                      "--row", "C1", "--question", question.question_id, "--text"]
-        path = status.path(self.page, "C1")
-        before = path.read_bytes()
         with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.temporary / "notify")}),
-              patch.object(review, "review_question",
-                           return_value=review.QuestionAccepted("The window stays open.")) as reader):
-            errors = StringIO()
-            with redirect_stderr(errors):
-                self.assertEqual(change_page.main([*arguments, "Read /tmp/report.txt."]), 1)
-            self.assertIn("Revise the reply draft. omit-file-path: /tmp/report.txt", errors.getvalue())
-            self.assertEqual(path.read_bytes(), before)
-            reader.assert_not_called()
-
-            self.assertEqual(change_page.main([*arguments, "The window stays open."]), 0)
+              rewriting_reader("The window stays open.")):
+            self.assertEqual(change_page.main([*arguments, "Read /tmp/report.txt."]), 0)
             saved = status.slots(self.page, "C1").question
             self.assertEqual(saved, change_page.AnsweredQuestion(
                 question.question_id, question.text, "The window stays open."))
-            reader.assert_called_once()
+            # A repeat with the same original words is a success with no second save.
+            self.assertEqual(change_page.main([*arguments, "Read /tmp/report.txt."]), 0)
+            self.assertEqual(status.slots(self.page, "C1").question, saved)
 
     def test_reply_reader_runs_before_the_delivery_lock_and_fits_the_ssh_timeout(self) -> None:
         status = change_page.DeliveryStatus(self.root)
@@ -652,24 +645,18 @@ class ChangePageTests(unittest.TestCase):
             ]), 0)
         self.assertEqual(ssh.call_args.kwargs["timeout"], 143)
 
-    def test_answer_question_accepts_an_edit_after_one_model_refusal(self) -> None:
+    def test_answer_question_saves_the_words_when_the_reader_gives_no_rewrite(self) -> None:
+        """List 2495: a model refusal with no rewrite saves the words as given, at the first call."""
         status = change_page.DeliveryStatus(self.root)
         question = status.ask(self.page, "C1", "What happens next?")
         assert isinstance(question, change_page.QuestionDelivery)
         arguments = ["answer-question", "--production", "page-owner", "--list", str(self.review_list),
                      "--row", "C1", "--question", question.question_id, "--text"]
-        first, revised = "The page changes.", "The preview stays open."
-        errors = StringIO()
-        with (patch.object(review, "review_question",
-                           return_value=review.QuestionReviewFailed(first, ("Name the change.",))) as reader,
-              redirect_stderr(errors)):
-            self.assertEqual(change_page.main([*arguments, first]), 1)
-            self.assertIn("Name the change.", errors.getvalue())
-            self.assertIsInstance(status.slots(self.page, "C1").question, change_page.OpenQuestion)
-            self.assertEqual(change_page.main([*arguments, revised]), 0)
-            reader.assert_called_once()
+        first = "The page changes."
+        with patch.object(review, "review_question", return_value=review.QuestionReviewFailed(first, ("Name the change.",))):
+            self.assertEqual(change_page.main([*arguments, first]), 0)
         self.assertEqual(status.slots(self.page, "C1").question,
-                         change_page.AnsweredQuestion(question.question_id, question.text, revised))
+                         change_page.AnsweredQuestion(question.question_id, question.text, first))
 
     def test_native_review_replies_release_the_delivery_lock_and_recheck_the_question(self) -> None:
         from scripts.production import investigation

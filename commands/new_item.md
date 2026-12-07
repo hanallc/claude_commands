@@ -12,21 +12,17 @@ The CLI is `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/n
 The model can refuse a draft once and show feedback. Repeat the command with the same or revised words.
 Keep the same type, assignee, and session for the edit.
 The fixed text rules apply on each call. The command keeps nate's words. It uses the first line as the title for the model and includes that line once.
+A Bug or Enhancement skips the text check and the title limit. nate's words are its description, and no check refuses them.
 The command still checks the type, assignee, and required words.
 
 If Send loses its reply, reopen New item in the same tab. Select Retry to recover the submitted item.
 
 ## Title
 
-A title states the work to do. A Bug title states the fix.
-An Enhancement title states the new ability. Put results and details in the status.
+A Bug or Enhancement has no title line. Its List title is the first line of nate's words, cut at its last full word to at most 120 characters, with an ellipsis, after the send.
+For the other types, a title states the work to do. Put results and details in the status.
 Use the first line for the title. The default limit is 200 characters.
 For a Scheduled item, use the instruction as the title.
-
-| Type | Bad title | Good title |
-| --- | --- | --- |
-| Bug | Bug: more than one start route exists for a Codex worker | Bug: allow only one start route for a Codex worker |
-| Enhancement | Enhancement: the List shows only open items | Enhancement: add a filter for closed List items |
 
 ## Steps
 

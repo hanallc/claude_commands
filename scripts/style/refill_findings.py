@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields, is_dataclass
@@ -172,8 +173,9 @@ class FindingResults:
              available: Callable[[tuple[str, ...]], bool],
              approved: Callable[[Path], bool]) -> StoredFindingProof | UnstoredFact:
         row = cast(tuple[str, int, str, str, str] | None, self.facts.connection.execute(
-            "SELECT input_identity,dirty_version,result,objects,approvals FROM refill_findings "
-            + "WHERE consumer_key=?", (self.key(finding, view),)).fetchone())
+            "SELECT f.input_identity,f.dirty_version,r.result,f.objects,f.approvals FROM refill_findings f "
+            + "JOIN refill_finding_results r ON r.digest=f.result WHERE f.consumer_key=?",
+            (self.key(finding, view),)).fetchone())
         if row is None or row[0] != input_identity((FINDING_RESULT_VERSION, identity)) or row[1]:
             return UnstoredFact()
         objects = tuple(cast(list[str], json.loads(row[3])))
@@ -189,16 +191,26 @@ class FindingResults:
               footprint: tuple[str, ...] = ()) -> None:
         key = self.key(finding, view)
         encoded = encode_proof(result)
+        digest = hashlib.sha256(encoded.encode()).hexdigest()
         def publish() -> None:
             if versions != self.facts.source_versions():
                 return
-            _ = self.facts.connection.execute(
+            connection = self.facts.connection
+            previous = cast(tuple[str] | None, connection.execute(
+                "SELECT result FROM refill_findings WHERE consumer_key=?", (key,)).fetchone())
+            # A proof is stored once by its digest, so a dirty mark or an unchanged recomputation rewrites no proof.
+            _ = connection.execute("INSERT OR IGNORE INTO refill_finding_results VALUES (?,?)", (digest, encoded))
+            _ = connection.execute(
                 "INSERT OR REPLACE INTO refill_findings "
                 + "(consumer_key,catalog,finding_id,view,input_identity,dirty_version,result,objects,approvals,"
                 + "crate,old_name,new_name,owner,footprint) VALUES (?,?,?,?,?,0,?,?,?,?,?,?,?,?)",
                 (key, self.facts.catalog, finding, view, input_identity((FINDING_RESULT_VERSION, identity)),
-                 encoded, json.dumps(objects), json.dumps(approvals, ensure_ascii=False),
+                 digest, json.dumps(objects), json.dumps(approvals, ensure_ascii=False),
                  crate, old_name, new_name, owner, json.dumps(footprint, ensure_ascii=False)))
+            if previous is not None and previous[0] != digest:
+                _ = connection.execute(
+                    "DELETE FROM refill_finding_results WHERE digest=? "
+                    + "AND NOT EXISTS (SELECT 1 FROM refill_findings WHERE result=?)", (previous[0], previous[0]))
             self.facts.dependencies("refill_findings", key, edges)
         self.facts.publish(publish)
 

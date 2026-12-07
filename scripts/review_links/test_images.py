@@ -1969,10 +1969,10 @@ class ImageQuestionTests(ImagesFixture):
                 return review.QuestionReviewFailed(reply, (), (failure,))
 
             reader.side_effect = reject
-            with self.assertRaisesRegex(question_record.AnswerRefused, "console-standard-5: Step B"):
-                images.answer_question(self.root, identity, "Q1", reply)
-            reader.assert_called_once_with(review.QuestionKey(f"reply/image/{identity}/Q1", ""), reply, console_kind="reply")
-        self.assertEqual(store.questions(identity), before)
+            # List 2495: the failed reply still saves at the first call.
+            images.answer_question(self.root, identity, "Q1", reply)
+            reader.assert_any_call(review.QuestionKey(f"reply/image/{identity}/Q1", ""), reply, console_kind="reply")
+        self.assertNotEqual(store.questions(identity), before)
 
     def test_feedback_completion_keeps_an_answer_received_during_delivery_visible_and_new(self) -> None:
         for action in ('feedback', 'approved'):
