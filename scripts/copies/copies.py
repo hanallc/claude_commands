@@ -5128,14 +5128,14 @@ def main(argv: list[str] | None = None) -> int:
             if not args.tree:
                 raise CopyError("hold requires --tree. Run verify.sh again.")
             source = Path(os.path.abspath(Path(args.repo or "").expanduser()))
-            if not args.scratch:
-                return run_copy_step(source.resolve(), args)
-            with (recorder_source_publication(source),
-                  requested_source(source.resolve(), StagedSource(args.tree), NO_MERGE) as checkout):
-                if command := command_tail(args.command):
-                    return subprocess.run(command, cwd=checkout).returncode
-                print(checkout, flush=True)
-                _ = sys.stdin.read(1)
+            with recorder_source_publication(source):
+                if not args.scratch:
+                    return run_copy_step(source.resolve(), args)
+                with requested_source(source.resolve(), StagedSource(args.tree), NO_MERGE) as checkout:
+                    if command := command_tail(args.command):
+                        return subprocess.run(command, cwd=checkout).returncode
+                    print(checkout, flush=True)
+                    _ = sys.stdin.read(1)
             return 0
         if args.action == "snapshot-tree":
             source = Path(args.repo or "").expanduser().resolve()
