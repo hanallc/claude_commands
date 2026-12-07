@@ -6532,8 +6532,8 @@ class WorkerCommandTests(unittest.TestCase):
 
         def send_notice(member: staff.StaffRow, director: staff.StaffRow, run: Path,
                         _hold: worker_panes.WorkerLockHold, *, record: staff.StaffSnapshot,
-                        pane: worker.KeepCompletedPane) -> worker.CompletionRecovery:
-            self.assertIs(pane, worker.KeepCompletedPane.KEEP)
+                        pane: worker_panes.KeepCompletedPane) -> worker.CompletionRecovery:
+            self.assertIs(pane, worker_panes.KeepCompletedPane.KEEP)
             passed = worker_panes.worker_pass(member, run, record=record)
             turn_end.retry_completed_notice(member.name, director, run, passed)()
             return worker.CompletionRecovery.NO_PENDING_NOTICE

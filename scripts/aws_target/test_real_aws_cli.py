@@ -84,6 +84,7 @@ SCENARIOS = {
         'test_expired_uncertain_launch_keeps_reservation_until_reconciliation',
         'test_stopped_instance_reports_a_confirmed_spot_interruption',
         'test_reconcile_closes_the_missing_box_in_a_batch',
+        'test_worker_confirms_termination_after_the_request_times_out',
         'test_current_files_upload_once_and_use_a_signed_home_get_in_the_fallback_region',
     ),
     'test_gate_instances.GateInstancesTests': (

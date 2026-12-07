@@ -1,6 +1,7 @@
 """Test target removal with a local AWS transport."""
 from collections.abc import Sequence
 from dataclasses import replace
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,53 @@ FIXTURE_ACCOUNT = '0' * 12
 
 
 class ImageRemovalTests(CostFixture):
+    def test_hana_snapshot_price_stays_until_snapshot_deletion_succeeds(self) -> None:
+        region = 'us-east-2'
+        old = teardown.hana_snapshot_cost_name(region, 'nixos-hana-old')
+        protected = teardown.hana_snapshot_cost_name(region, 'nixos-hana-protected')
+        book = ledger.CostLedger(self.state)
+        at = 1760000000
+        book.record_inventory(ledger.ResourceInventory(at - 1, (
+            ledger.PricedResource(old, Decimal('0.30')),
+            ledger.PricedResource(protected, Decimal('0.40')),
+        ), 'Fixture snapshot prices', builder_removed=True))
+        images = [{'ImageId': f'ami-{name}', 'Name': f'nixos-hana-{name}',
+                   'Tags': [{'Key': 'BuildTarget', 'Value': 'aws-build'}],
+                   'BlockDeviceMappings': [{'Ebs': {'SnapshotId': f'snap-{name}'}}]}
+                  for name in ('old', 'protected')]
+        deletes: list[str] = []
+
+        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            operation = arguments[6]
+            reply: dict[str, object] = {}
+            if operation == 'get-caller-identity':
+                reply = {'Account': FIXTURE_ACCOUNT}
+            elif operation == 'describe-images':
+                reply = {'Images': images}
+            elif operation == 'describe-instances':
+                reply = {'Reservations': []}
+            elif operation == 'deregister-image':
+                images[:] = [row for row in images if row['ImageId'] != arguments[8]]
+            elif operation == 'delete-snapshot':
+                deletes.append(arguments[8])
+                if len(deletes) == 1:
+                    return subprocess.CompletedProcess(arguments, 1, '', 'fixture deletion failed')
+            else:
+                raise AssertionError(arguments)
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
+
+        api = AwsCli('fixture', region, 1, execute=execute)
+        scope = teardown.TaggedHanaImages('BuildTarget', 'aws-build')
+        with self.assertRaisesRegex(AwsUnavailable, 'fixture deletion failed'):
+            _ = teardown.remove_hana_images(api, self.state, scope, keep_images=set(),
+                keep_snapshots={'snap-protected'}, approve_destroy=True, clock=lambda: at)
+        self.assertEqual({row.name for row in book.read_snapshot().inventories[-1].resources}, {old, protected})
+        self.assertTrue(teardown.remove_hana_images(api, self.state, scope, keep_images=set(),
+            keep_snapshots={'snap-protected'}, approve_destroy=True, clock=lambda: at))
+        self.assertEqual(deletes, ['snap-old', 'snap-old'])
+        self.assertEqual(book.read_snapshot().inventories[-1].resources,
+                         (ledger.PricedResource(protected, Decimal('0.40')),))
+
     def test_hana_image_removal_retries_the_snapshot_after_deregistration(self) -> None:
         region = 'us-east-2'
         mappings = [{'Ebs': {'SnapshotId': snapshot}}

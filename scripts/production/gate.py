@@ -4583,7 +4583,8 @@ def gate_placement_targets(args: GateArguments, source: Path) -> placement.GateT
     from scripts.build_queue import first_step
     from scripts.build_targets.gate_targets import home_only_reason
 
-    requested = first_step.gate_targets(args.command, source)
+    # A direct gate cannot take AWS, so it keeps natedev and Mac Linux while AWS is on.
+    requested = first_step.gate_targets(args.command, source, aws_first=False)
     if not requested.names:
         return requested
     flag = gate_natedev_only_flag(args.command)
