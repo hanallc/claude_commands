@@ -26,14 +26,14 @@ from scripts.herdr.launch_records import (
     LaunchPublication as LaunchPublication,
     NativePaneLaunch as NativePaneLaunch,
     PaneLaunch as PaneLaunch,
-    PaneLaunchOptions,
+    LaunchOptions as LaunchOptions,
     StaffPaneLaunch as StaffPaneLaunch,
-    newest_pane_publication as newest_publication,
+    newest_publication as newest_publication,
     pane_publication_lock,
-    pane_record_directory as record_directory,
-    read_pane_entries as read_entries,
-    read_pane_launches_strict as read_strict,
-    saved_pane_kind as saved_kind,
+    record_directory as record_directory,
+    read_entries as read_entries,
+    read_strict as read_strict,
+    saved_kind as saved_kind,
     validate_pane_launch,
 )
 from scripts.lib.probe_session import PROBE_ENV
@@ -50,8 +50,6 @@ NAME_FLAGS = frozenset({"-n", "--name"})
 MODEL_FLAGS = frozenset({"--model"})
 PRODUCER_LAUNCH_REQUEST_ENV = "HERDR_PRODUCER_LAUNCH_REQUEST"
 CLAUDE_FORK_NAME_ENV = "CLAUDE_DEFER_FORK_PUBLICATION"
-
-LaunchOptions = PaneLaunchOptions
 
 
 class CurrentLaunch(NativePaneLaunch):

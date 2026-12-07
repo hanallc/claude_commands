@@ -418,7 +418,7 @@ class StatusDiscoveryTests(StaffTestCase):
         entry["pid"], entry["proc_start"] = 123, "start"
         path = self.root / "panes.json"
         pane_launch.write(path, entry)
-        saved = launch_records.read_pane_launches_strict(path)["w1:p1"]
+        saved = launch_records.read_strict(path)["w1:p1"]
         self.assertEqual(saved, {**{field: value for field, value in entry.items()
             if field not in {"session_id", "name", "cwd", "kind", "config_dir"}}, "staff_id": fixture.unit.id})
         self.assertEqual(entry["session_id"], fixture.unit.current_session)

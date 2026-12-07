@@ -4040,7 +4040,7 @@ def _producer_start(session: str, *,
     from scripts.agents import remote
 
     try:
-        launch = launch_records.newest_pane_publication(launch_records.pane_record_directory(), (session,))
+        launch = launch_records.newest_publication(launch_records.record_directory(), (session,))
         if (launch is not None and launch.entry.get("session_id") == session and (process is None
                 or (launch.entry.get("pid"), launch.entry.get("proc_start")) == (process.pid, process.start))):
             kind = launch.entry.get("kind")

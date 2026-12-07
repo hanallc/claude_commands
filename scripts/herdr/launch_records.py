@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
 
 
-class PaneLaunchOptions(TypedDict):
+class LaunchOptions(TypedDict):
     """Retain pane placement, launch options, and process generation evidence."""
 
     pane_id: str
@@ -32,13 +32,13 @@ class PaneLaunchOptions(TypedDict):
     implicit_claude_home: NotRequired[str]
 
 
-class StaffPaneLaunch(PaneLaunchOptions):
+class StaffPaneLaunch(LaunchOptions):
     """Staff supplies every fact for this retained member reference."""
 
     staff_id: str
 
 
-class NativePaneLaunch(PaneLaunchOptions):
+class NativePaneLaunch(LaunchOptions):
     """An unstaffed conversation retains its native identity and launch facts."""
 
     session_id: str
@@ -82,11 +82,11 @@ def pane_publication_lock(directory: Path) -> Generator[None]:
             _pane_publication_directories.reset(scope)
 
 
-def pane_record_directory() -> Path:
+def record_directory() -> Path:
     return Path(os.environ.get("HERDR_PANE_RECORD_DIR") or Path.home() / ".local/state/herdr-panes")
 
 
-def read_pane_entries(path: Path) -> dict[str, object]:
+def read_entries(path: Path) -> dict[str, object]:
     if not path.parent.exists():
         return {}
     with pane_publication_lock(path.parent):
@@ -116,7 +116,7 @@ def validate_pane_launch(path: Path, pane_id: str, value: object, *, required_st
             raise ValueError(f"{location}: a staffed launch keeps only its staff reference")
         required_strings = (required_strings - {"session_id", "name", "cwd", "kind", "config_dir"}) | {"staff_id"}
     else:
-        _ = saved_pane_kind(cast(NativePaneLaunch, cast(object, launch)))
+        _ = saved_kind(cast(NativePaneLaunch, cast(object, launch)))
     for field in ("pane_id", "session_id", "staff_id", "config_dir", "cwd", "name", "model", "written_at",
                   "retirement_write_id"):
         if field not in launch and field not in required_strings:
@@ -150,7 +150,7 @@ def validate_pane_launch(path: Path, pane_id: str, value: object, *, required_st
     return cast(PaneLaunch, cast(object, launch))
 
 
-def saved_pane_kind(entry: NativePaneLaunch) -> Literal["claude", "codex"]:
+def saved_kind(entry: NativePaneLaunch) -> Literal["claude", "codex"]:
     """Read the backend field in unstaffed or newly observed launch evidence."""
     kind = entry.get("kind", "claude")
     if kind not in ("claude", "codex"):
@@ -158,11 +158,11 @@ def saved_pane_kind(entry: NativePaneLaunch) -> Literal["claude", "codex"]:
     return kind
 
 
-def read_pane_launches_strict(path: Path) -> dict[str, PaneLaunch]:
+def read_strict(path: Path) -> dict[str, PaneLaunch]:
     """Require identity evidence; refuse damage in any present launch field."""
     required_strings = frozenset({"session_id", "written_at"})
     return {pane: validate_pane_launch(path, pane, value, required_strings=required_strings)
-            for pane, value in read_pane_entries(path).items()}
+            for pane, value in read_entries(path).items()}
 
 
 @dataclass(frozen=True)
@@ -173,10 +173,10 @@ class LaunchPublication:
     entry: PaneLaunch
 
 
-def newest_pane_publication(directory: Path, references: Sequence[str]) -> LaunchPublication | None:
+def newest_publication(directory: Path, references: Sequence[str]) -> LaunchPublication | None:
     """Read the newest retained publication for the supplied session references."""
     matches = [LaunchPublication(path, entry)
                for path in sorted(directory.glob("*.json"))
-               for entry in read_pane_launches_strict(path).values()
+               for entry in read_strict(path).values()
                if entry.get("staff_id") in references or entry.get("session_id") in references]
     return max(matches, key=lambda publication: publication.entry["written_at"], default=None)
