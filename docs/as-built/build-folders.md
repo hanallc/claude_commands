@@ -521,7 +521,7 @@ The standard list approves removal only for places named by the cleanup settings
 Other places found by the scans show `list only: no setting names it`.
 Each row shows the place, the machine, the size when measured, and the result of the checks.
 On natedev it also reads the Mac list over SSH. When SSH fails, the command shows the first error line if available.
-The Mac slot folder is list-only. Bob handles its removal by hand.
+A machine with no list-only folder has no `cleanup.list_only` keys. The Mac has none.
 `/build/sccache` is a shared tool cache from the system configuration. The cleanup lists it and keeps it.
 
 Gate suites use `<build root>/test-runs/<repo>/<unit>/<copy>` for numbered copies.

@@ -1642,8 +1642,15 @@ def gate_places(bounds: CleanupBounds) -> dict[Path, CleanupPlace]:
 
 def collect(machine: Machine, settings: conf.ConfigRead, bounds: CleanupBounds) -> tuple[Candidate, ...]:
     """Expand the configured places and skip missing or protected paths."""
+    def places_for(key: str, *, default: tuple[Path, ...] | conf.UseConfiguredValue) -> tuple[Path, ...]:
+        return settings.value(f"cleanup.{key}.{machine.value}", lambda value: patterns(value, bounds.home), default=default,
+                              recover_invalid=False, host_override=conf.HostOverride.IGNORED)
+
+    # A machine with no list-only folder has neither list-only key.
+    list_only = places_for("list_only", default=())
     reason = settings.value(f"cleanup.list_only_reason.{machine.value}", str,
-                            recover_invalid=False, host_override=conf.HostOverride.IGNORED)
+                            recover_invalid=False, host_override=conf.HostOverride.IGNORED) if list_only else ""
+    dead = places_for("dead", default=conf.UseConfiguredValue.CURRENT)
     assignments: dict[Path, Candidate] = {}
     expansions: dict[Path, tuple[Path, ...]] = {}
     try:
@@ -1662,11 +1669,9 @@ def collect(machine: Machine, settings: conf.ConfigRead, bounds: CleanupBounds) 
             expansions[pattern] = tuple(expand_places(pattern, bounds))
         return expansions[pattern]
 
-    for key, decision in (("dead", RemovalAssessment.PENDING),
-                          ("list_only", removal_guard.Kept(f"kept: {reason}, list only"))):
-        configured = settings.value(f"cleanup.{key}.{machine.value}", lambda value: patterns(value, bounds.home),
-                                    recover_invalid=False, host_override=conf.HostOverride.IGNORED)
-        for pattern in configured:
+    for places, decision in ((dead, RemovalAssessment.PENDING),
+                             (list_only, removal_guard.Kept(f"kept: {reason}, list only"))):
+        for pattern in places:
             if bounds.protects(pattern):
                 continue
             if bounds.is_gate_child(pattern):

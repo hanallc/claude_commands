@@ -25,11 +25,11 @@
    - Use one value for all machines that need the same setting.
      Add a machine part only when the machines need different values.
      Put a comment above the row to explain the difference.
-   - Use the lowercase machine or host name, as in `enabled.mac-linux` and `slots.nates-macbook-pro-2023.hana.max`.
+   - Use the lowercase machine or host name, as in `enabled.mac-linux` and `cleanup.dead.natedev`.
      Keep the host override form `<key>.<short-host>`.
    - Use the name that the code looks up for a repository, program, build step, path, model, or ID.
      Write it in lowercase.
-   - Approved examples include `machines.window_days`, `enabled.mac`, and `slots.<host>.<repo>.max`.
+   - Approved examples include `machines.window_days`, `enabled.mac`, and `cleanup.dead.<machine>`.
 
 5. **Groups.** Use dots in keys and a plain comment to name a group of keys.
    Omit `[section]` lines.
