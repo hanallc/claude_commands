@@ -2659,6 +2659,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                         resolved = {(job.kind, job.suite, job.module) for job in results}
                         attempted = {(job.kind, job.suite, job.module): job for job in executions}
                         for request in (*pending, *retries):
+                            cancellation.check()
                             name = (request.suite, request.module)
                             if request.kind is GateJobKind.TEST_MODULE and name not in started_modules:
                                 deadline_waiting.append(ModuleDidNotRun(f"{request.suite}/{request.module}"))
@@ -2718,6 +2719,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                             failed.clear()
                         if not pending and not retries:
                             for result in results:
+                                cancellation.check()
                                 if can_retry_memory_stop(result):
                                     name = (result.suite, result.module)
                                     memory_reruns[name] = memory_reruns.get(name, 0) + 1
