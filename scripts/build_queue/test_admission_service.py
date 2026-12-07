@@ -80,6 +80,7 @@ from scripts.build_queue.admission_test_support import (
     AdmissionFixture, FixedSystemReader, GIB, InjectedCrash, SocketPeer, caller_admission, only_admitted,
     real_run_admission_sender,
 )
+from scripts.build_targets.gate_targets import PARENT_RESERVATION
 
 
 TRACE_POLICY = memory_trace.MemoryTracePolicy(2, 100, 8192, 7, 16, 1024,
@@ -5794,8 +5795,7 @@ class ReplyPublicationTests(unittest.TestCase):
             write_process(fixture.proc.path, os.getpid(), parent=owner.pid)
             request = fixture.request(need=0, owner=owner)
             grant = only_admitted(fixture.server.handle_request(request))
-            parent_reason = "the gate uses its parent reservation"
-            targets = placement.GateTargets((), (("mac-linux", parent_reason), ("aws", parent_reason)))
+            targets = placement.GateTargets((), (("mac-linux", PARENT_RESERVATION), ("aws", PARENT_RESERVATION)))
             report = status_wire.ParentGateTargets(grant.reservation, targets)
 
             def selection() -> placement.GateTargets | None:
@@ -5838,8 +5838,8 @@ class ReplyPublicationTests(unittest.TestCase):
             parent_candidates = tuple(placement.CandidateEligibility(candidate.destination, placement.AllowedHost())
                                       for candidate in candidates)
             fixture.server.assignments[key] = replace(saved, placement_candidates=parent_candidates)
-            reason = "the gate uses its parent reservation"
-            targets = placement.GateTargets(("natedev",), (("mac-linux", reason), ("aws", reason)))
+            targets = placement.GateTargets(("natedev",),
+                                           (("mac-linux", PARENT_RESERVATION), ("aws", PARENT_RESERVATION)))
 
             def row() -> records.RunningStep:
                 _ = fixture.server.run_pass()
@@ -5857,7 +5857,7 @@ class ReplyPublicationTests(unittest.TestCase):
             nested = row()
             notes = memory_feed.gate_placement_notes(nested)
             assert notes is not None
-            self.assertEqual(notes.get("because"), f"mac-linux: {reason} · aws: {reason}")
+            self.assertEqual(notes.get("because"), f"mac-linux: {PARENT_RESERVATION} · aws: {PARENT_RESERVATION}")
             self.assertEqual(notes["targets"], ["natedev"])
             self.assertEqual(nested.placement_candidates, ())
             peer.close()
