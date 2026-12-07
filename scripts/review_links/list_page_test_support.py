@@ -3106,17 +3106,25 @@ function until(condition,message,handled){
  document.title=message;
  return new Promise((resolve,reject)=>{
   const observer=new MutationObserver(check);
+  const watch=()=>observer.observe(frame.contentDocument,{childList:true,subtree:true,attributes:true,characterData:true});
+  let deadline;
+  function finish(){
+   observer.disconnect();
+   progress.removeEventListener('change',check);
+   clearTimeout(deadline);
+  }
   function check(){
    try{
     if(handled && !handled()) return;
-    if(condition()) resolve();
-    else if(handled) reject(new Error(message));
-    else return;
-   }catch(error){reject(error);}
-   observer.disconnect();
-   progress.removeEventListener('change',check);
+    if(condition()){finish();resolve();return;}
+    // A newer check of the same words can replace the handled one; give that check time to settle the card.
+    if(handled && deadline===undefined){
+     deadline=setTimeout(()=>{finish();reject(new Error(message));},5000);
+     watch();
+    }
+   }catch(error){finish();reject(error);}
   }
-  if(!handled) observer.observe(frame.contentDocument,{childList:true,subtree:true,attributes:true,characterData:true});
+  if(!handled) watch();
   progress.addEventListener('change',check);
   check();
  });
