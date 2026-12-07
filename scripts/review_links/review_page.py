@@ -562,7 +562,7 @@ def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission) -> str
     screenshot = review_submissions.PAGE_SCREENSHOT
     if isinstance(origin.page_state, new_item_dialog.BugPageState) and screenshot in images:
         page_data = origin.bug_page_data
-        title = origin.page_state.title or (page_data.title if page_data else origin.page)
+        title = origin.page_state.title or (page_data.title if page_data else 'the page')
         body += submission_screenshot(key, title)
         images = tuple(image for image in images if image != screenshot)
     if images:
@@ -889,7 +889,7 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
                 else NoSnapshotListHandoffs.UNAVAILABLE)
     action_folder = ActionStore().folder
     for row in actions.rows:
-        if row.status not in ('done', 'withdrawn'):
+        if not row.question_href and row.status not in ('done', 'withdrawn'):
             with guard_source(action_folder, sources, entry=row.key):
                 items.append(review_items.for_you_item(row, members, zone=zone))
     for item in items:

@@ -2981,7 +2981,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     + f"Its showrunner is show.\nRun `{launcher} list --all --latest-status` to read it. "
                     + f"Run `{launcher} update --id L{number}` to update it. "
                     + "Use any of `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, "
-                    + "`--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, "
+                    + "`--eta`, `--state`, `--next-check`, `--owner`, `--producer`, `--related-to`, `--blocked-by`, "
                     + "`--evidence`, `--add-evidence`, `--needs-me-sentence`, `--item-type`, `--description`, "
                     + "`--mark`, `--clear-mark`."))
                 self.assertEqual(showrunner, (RUNNER.id, f"dwight is the producer of item {number}: Build plan. "
@@ -3414,14 +3414,14 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
     def test_update_refuses_fields_outside_the_callers_scope(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
-        fields = (("--producer", BOB.id), ("--producer", "invalid producer"), ("--requested-by", "nate"))
+        fields = (("--requested-by", "nate"),)
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
             for field, *values in fields:
                 with self.subTest(field=field):
                     result, output, error = self.command("update", "--id", item.id, "--eta", "Paused", field, *values)
                     self.assertEqual((result, output), (1, ""))
                     self.assertIn("producers can update only --title, --done-when, --unit, --latest-status, "
-                                  + "--next-step, --eta, --state, --next-check, --owner, --related-to, --blocked-by, "
+                                  + "--next-step, --eta, --state, --next-check, --owner, --producer, --related-to, --blocked-by, "
                                   + "--evidence, --add-evidence, --needs-me-sentence, --item-type, --description, "
                                   + "--mark, --clear-mark.", error)
                     self.assertIn(f"Refused options: {field}", error)
@@ -3468,11 +3468,17 @@ the_list.fire_scheduled(timedelta(minutes=2))
                              (1, "", "the_list: owner must name a showrunner, unit or producer staff id\n"))
         self.assertEqual(the_list.load(MORTY.id, item.id), item)
 
-    def test_producer_scoped_update_cannot_reassign_an_item(self) -> None:
+    def test_producer_reassigns_its_own_item_and_the_new_producer_gets_a_notice(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
-        with self.assertRaisesRegex(the_list.ListError, "Refused options: --producer"):
-            _ = scoped_update(MORTY.id, item.id, {"producer": BOB.id}, source=OTHER.name, assigned_to=OTHER, schedule_edits={})
-        self.assertEqual(the_list.load(MORTY.id, item.id), item)
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
+            self.assertEqual(self.command("update", "--id", item.id, "--producer", BOB.id), (0, "", ""))
+        self.assertEqual(the_list.load(MORTY.id, item.id).producer, BOB.id)
+        self.assertEqual(self.notices[0][0], BOB.id)
+
+    def test_producer_scoped_update_reassigns_its_own_item(self) -> None:
+        item = self.add(changes={"producer": OTHER.id})
+        _ = scoped_update(MORTY.id, item.id, {"producer": BOB.id}, source=OTHER.name, assigned_to=OTHER, schedule_edits={})
+        self.assertEqual(the_list.load(MORTY.id, item.id).producer, BOB.id)
 
     def test_producer_scoped_update_logs_its_own_name(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
@@ -5215,41 +5221,54 @@ the_list.fire_scheduled(timedelta(minutes=2))
         _ = path.write_text(path.read_text().replace("\n---\n", f"\nquestions: {field}\n---\n", 1))
 
     def test_close_archives_open_questions_without_requesting_an_answer(self) -> None:
-        item = self.add()
-        status = change_page.DeliveryStatus(self.root / "reviews")
-        request = the_list.PageRequest("ask", "question", "Which check passed?")
-        sent = the_list.ask_question(MORTY.id, item.id, request, status)
-        self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "The page check."),
-                         (0, f"answered {item.id} Q1\n", ""))
-        pending = the_list.PageRequest("next", "question", "Which file changed?")
-        claimed = the_list.ask_question(MORTY.id, item.id, pending, status)
-        asked = the_list.load(MORTY.id, item.id)
-        closed = the_list.close(MORTY.id, item.id, "The report is retired.", source="nate")
-        self.assertEqual(the_list.load(MORTY.id, item.id), closed)
-        self.assertEqual(closed.questions, asked.questions[:1])
-        self.assertEqual(closed.log[-2].what, the_list.QuestionClosed(asked.questions[1]))
-        self.assertEqual(the_list.close(MORTY.id, item.id, closed.closing_words, source="nate"), closed)
-        self.assertEqual(self.command("answer", item.id, "--question", "Q2", "--text", "The report."),
-                         (1, "", "the_list: Unknown question id.\n"))
-        self.assertIsInstance(the_list.ask_question(MORTY.id, item.id, pending, status),
-                              change_page.NoMessageDelivery)
-        with self.assertRaisesRegex(question_record.AnswerRefused, "This item is Closed"):
-            _ = the_list.ask_question(MORTY.id, item.id, replace(pending, request="unsaved"), status)
-        assert isinstance(sent, change_page.MessageDelivery) and isinstance(claimed, change_page.PageQuestionSend)
-        with patch.object(change_page, "send_question") as send:
-            list_page.deliver(list_page.ListQuestionDelivery(sent, status))
-            change_page.deliver(claimed, status)
-            path = status.path(claimed.page, claimed.row)
-            closed_attempt = change_page.read_question_attempt(path)
-            self.assertIs(closed_attempt.state, delivery_state.QuestionSendState.UNKNOWN)
-            self.assertIsInstance(closed_attempt.owner, delivery_state.NoQuestionSendOwner)
-            self.assertEqual(closed_attempt.error, "")
-            change_page.recover_page_question(status, path, closed_attempt)
-            send.assert_not_called()
-        _ = the_list.reopen(MORTY.id, item.id, source="nate")
-        _ = the_list.ask_question(MORTY.id, item.id, replace(pending, request="new"), status)
-        self.assertEqual([question.question_id for question in the_list.load(MORTY.id, item.id).questions],
-                         ["Q1", "Q3"])
+        for works in (False, True):
+            with self.subTest(works=works):
+                changes: the_list.ItemChanges = {"item_type": the_list.ItemType.BUG} if works else {}
+                item = self.add(changes=changes)
+                status = change_page.DeliveryStatus(self.root / "reviews")
+                request = the_list.PageRequest("ask", "question", "Which check passed?")
+                sent = the_list.ask_question(MORTY.id, item.id, request, status)
+                self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "The page check."),
+                                 (0, f"answered {item.id} Q1\n", ""))
+                pending = the_list.PageRequest("next", "question", "Which file changed?")
+                claimed = the_list.ask_question(MORTY.id, item.id, pending, status)
+                asked = the_list.load(MORTY.id, item.id)
+                if works:
+                    closed = the_list.check_report(MORTY.id, item.id, the_list.ReportVerdict.WORKS, "",
+                                                   request="works", revision=asked.repair_revision)
+                else:
+                    closed = the_list.close(MORTY.id, item.id, "The report is retired.", source="nate")
+                self.assertIs(closed.state, the_list.ItemState.CLOSED)
+                self.assertEqual(the_list.load(MORTY.id, item.id), closed)
+                self.assertEqual(closed.questions, asked.questions[:1])
+                archived = the_list.QuestionClosed(asked.questions[1])
+                if works:
+                    self.assertEqual([entry.what for entry in closed.log[len(asked.log):]
+                                      if isinstance(entry.what, the_list.QuestionClosed)], [archived])
+                else:
+                    self.assertEqual(closed.log[-2].what, archived)
+                    self.assertEqual(the_list.close(MORTY.id, item.id, closed.closing_words, source="nate"), closed)
+                self.assertEqual(self.command("answer", item.id, "--question", "Q2", "--text", "The report."),
+                                 (1, "", "the_list: Unknown question id.\n"))
+                self.assertIsInstance(the_list.ask_question(MORTY.id, item.id, pending, status),
+                                      change_page.NoMessageDelivery)
+                with self.assertRaisesRegex(question_record.AnswerRefused, "This item is Closed"):
+                    _ = the_list.ask_question(MORTY.id, item.id, replace(pending, request="unsaved"), status)
+                assert isinstance(sent, change_page.MessageDelivery) and isinstance(claimed, change_page.PageQuestionSend)
+                with patch.object(change_page, "send_question") as send:
+                    list_page.deliver(list_page.ListQuestionDelivery(sent, status))
+                    change_page.deliver(claimed, status)
+                    path = status.path(claimed.page, claimed.row)
+                    closed_attempt = change_page.read_question_attempt(path)
+                    self.assertIs(closed_attempt.state, delivery_state.QuestionSendState.UNKNOWN)
+                    self.assertIsInstance(closed_attempt.owner, delivery_state.NoQuestionSendOwner)
+                    self.assertEqual(closed_attempt.error, "")
+                    change_page.recover_page_question(status, path, closed_attempt)
+                    send.assert_not_called()
+                _ = the_list.reopen(MORTY.id, item.id, source="nate")
+                _ = the_list.ask_question(MORTY.id, item.id, replace(pending, request="new"), status)
+                self.assertEqual([question.question_id for question in the_list.load(MORTY.id, item.id).questions],
+                                 ["Q1", "Q3"])
 
     def test_close_stops_question_retries_and_keeps_confirmed_acceptance(self) -> None:
         status = change_page.DeliveryStatus(self.root / "reviews")
@@ -6494,10 +6513,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": BOB.current_session}):
             self.assertEqual(self.command("update", "--id", item.id, "--keeper", BOB.id, "--owner", RUNNER.id),
                              refusal)
-            status, output, errors = self.command("update", "--id", item.id, "--keeper", BOB.id, "--producer", "dwight")
-        self.assertEqual((status, output), (1, ""))
-        self.assertIn("producers can update only", errors)
-        self.assertIn("Refused options: --producer", errors)
+            self.assertEqual(self.command("update", "--id", item.id, "--keeper", BOB.id, "--producer", "dwight"),
+                             refusal)
         self.assertEqual(the_list.load(BOB.id, item.id), item)
         self.assertEqual(self.notices, [])
 

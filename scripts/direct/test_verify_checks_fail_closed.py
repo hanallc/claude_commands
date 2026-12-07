@@ -181,11 +181,14 @@ class VerifyChecksFailClosedTests(unittest.TestCase):
             timeout=TEST_HANG_GUARD_SECS,
         )
 
-    def assert_refused(self, result: subprocess.CompletedProcess[str]) -> None:
+    def assert_refused(
+        self, result: subprocess.CompletedProcess[str], *, allow_nextest_version: bool = False,
+    ) -> None:
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("step refused", result.stdout + result.stderr)
         self.assertEqual([event for event in self.fixture.cargo_events()
-                          if event["args"][:1] != ["metadata"]], [])
+                          if event["args"][:1] != ["metadata"]
+                          and not (allow_nextest_version and event["args"] == ["nextest", "--version"])], [])
 
     def test_hold_usage_errors_and_crashes_refuse_before_cargo(self) -> None:
         for command in ("wait-local", "check-local"):
@@ -337,7 +340,10 @@ class VerifyChecksFailClosedTests(unittest.TestCase):
         })
         controls = caller_provider_controls(self, self.admission)
         controls.set_host("natedev", placement.TemporaryExclusion("blocked"))
-        self.assert_refused(self.fixture.verify("test", "sample", "--filter", "smoke", "--no-cache"))
+        result = self.fixture.verify("test", "sample", "--filter", "smoke", "--no-cache")
+        # A Mac assignment can check the nextest version before the release check.
+        self.assert_refused(result, allow_nextest_version=True)
+        self.assertIn("build hold check register-local failed (exit 1); step refused", result.stderr)
 
     def test_check_failure_cannot_continue_to_a_format_step(self) -> None:
         refused = self.fixture.root / "check-failed"
