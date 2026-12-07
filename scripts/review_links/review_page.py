@@ -23,10 +23,10 @@ from urllib.parse import parse_qs, parse_qsl, urlencode
 from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
-from scripts.for_you.action import ActionStore, ActionStoreError, REVIEW_PATH
+from scripts.for_you.action import ActionListItem, ActionStore, ActionStoreError, REVIEW_PATH
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_review, change_routing, investigation, proposal_issue
-from scripts.production import delivery_state, record_store, staff, the_list, update_registration
+from scripts.production import delivery_state, producer_map, record_store, staff, the_list, update_registration
 from scripts.production.production_doc import Refusal as ProductionRefusal
 from scripts.production.record_store import FileStamp, state_root
 from scripts.rebuild import need
@@ -562,7 +562,7 @@ def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission) -> str
     screenshot = review_submissions.PAGE_SCREENSHOT
     if isinstance(origin.page_state, new_item_dialog.BugPageState) and screenshot in images:
         page_data = origin.bug_page_data
-        title = origin.page_state.title or (page_data.title if page_data else origin.page)
+        title = origin.page_state.title or (page_data.title if page_data else '') or 'the page'
         body += submission_screenshot(key, title)
         images = tuple(image for image in images if image != screenshot)
     if images:
@@ -862,7 +862,7 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
     sources.extend((folder/change_browser.MANIFEST, staff.record_path(), state_root(),
                     change_review.lists_directory(), urgency.state_dir(), conf.path('review_links'), conf.path('production'), conf.path('statusline'),
                     conf.path('user_zone'), conf.path('change_review'), conf.path('console'), conf.path('machines'),
-                    reply_proofs.folder(), root / settings_page.SETTINGS_FILE))
+                    conf.path(producer_map.STEM), reply_proofs.folder(), root / settings_page.SETTINGS_FILE))
     zone = user_zone()
     token,initial = change_browser.browser_manifest(folder)
     sources.extend(for_you.source_paths())
@@ -1809,19 +1809,33 @@ def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str) -> str:
 
 def for_you_details(item: ReviewItem, row: for_you.ForYouRow, inputs: ReviewBodyInputs) -> str:
     """Render the action in the shared Review card."""
-    requester = row.requested_by or 'Not recorded'
     rebuild = row.kind == 'rebuild'
-    asker = inputs.names.html(row.requester_reference, requester) if rebuild else inputs.names.html(item.owner, requester)
-    if rebuild and not row.requests:
-        asker = 'Found by the system check'
+    if rebuild:
+        asker = (inputs.names.html(row.requester_reference, row.requested_by or 'Not recorded')
+                 if row.requests else 'Found by the system check')
+        request_fields = [('Asked by', asker)]
+    else:
+        request_fields = [(member.kind.capitalize(), inputs.names.html(member.id, member.name))
+                          for member in row.requester_chain]
+        if isinstance(row.item, ActionListItem):
+            label = f'item {row.item.number}'
+            target = inputs.item_targets.get(row.item.number)
+            if target is not None:
+                href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(
+                    target.keeper, target.number, only_item=True)
+                if target.closed:
+                    href += '&reveal=1'
+                label = (f'<a class="list-number-reference" data-review-item-link="" aria-haspopup="dialog"'
+                         f' href="{html.escape(href)}">{label}</a>')
+            request_fields.append(('Item', label))
+        request_fields.append(('Waiting work', html.escape(row.waits)))
     completion = 'Manual'
     if row.completion == 'automatic':
         completion = 'Automatic after rebuild' if rebuild else 'Automatic'
     fields = (
         ('Machine', html.escape(row.machine)),
         ('Working directory', html.escape(row.cwd or 'Not recorded')),
-        ('Asked by' if rebuild else 'Requester', asker),
-        *(() if rebuild else (('Waiting work', html.escape(row.waits)),)),
+        *request_fields,
         ('Completion', completion),
     )
     metadata = '<dl class="page-state">'+''.join(f'<dt>{label}</dt><dd>{text}</dd>' for label, text in fields)+'</dl>'
@@ -4660,8 +4674,8 @@ bugFrame.addEventListener('load',()=>bugFrame.contentDocument?.addEventListener(
  if(event.key==='Escape' && !event.defaultPrevented && !event.isComposing &&
   !bugFrame.contentDocument.querySelector('dialog[open]')) bugDialog.close();
 }));
-draftList.addEventListener('click',event=>{
- const link=event.target.closest('a[data-review-bug-link]');
+document.addEventListener('click',event=>{
+ const link=event.target.closest('a[data-review-item-link], #review-draft-list a[data-review-bug-link]');
  if(!link || event.defaultPrevented || event.button!==0 || event.metaKey || event.ctrlKey ||
   event.shiftKey || event.altKey) return;
  event.preventDefault();

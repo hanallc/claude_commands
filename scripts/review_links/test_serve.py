@@ -60,7 +60,7 @@ from scripts.alerts import switch
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files
-from scripts.for_you.action import ActionStore, review_place
+from scripts.for_you.action import ActionListItem, ActionStore, NoActionListItem, review_place
 from scripts.message import send_result, session_send
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_page_question import question_outcome
@@ -14156,6 +14156,9 @@ check(original.querySelector('[data-copy-code]'),'The open card has a Copy butto
         self.addCleanup(cache.close)
         snapshot = cache.get()
         self.assertIn(b'<code>github-warmup</code>', snapshot.body(action.key))
+        self.assertIn(b'<dt>Unit</dt>', snapshot.body(action.key))
+        self.assertNotIn(b'<dt>Requester</dt>', snapshot.body(action.key))
+        self.assertNotIn(b'<dt>Item</dt>', snapshot.body(action.key))
         request = case.card_body(snapshot, action.key, 'done', 'These words are not a completion note.')
         with (patch.object(self.server, 'review_cache', cache),
               patch.object(self.server, 'delivery_status', case.status)):
@@ -14181,6 +14184,83 @@ check(original.querySelector('[data-copy-code]'),'The open card has a Copy butto
             self.assertEqual(store.get(action.key), completed)
         with self.assertRaises(LookupError):
             _ = cache.get().body(action.key)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_review_for_you_shows_requester_roles_and_opens_the_item(self) -> None:
+        _ = change_page.console_folder(self.root)
+        producer = self.configure_list_keeper()
+        showrunner = fixture_member("showrunner", name="sdlc")
+        unit = fixture_member("unit", name="admin-console", parent=showrunner.id)
+        _ = write_config_fixture(conf.path("producer_map"), f"{showrunner.id}={producer.id}\n")
+        _ = the_list.add(producer.id, "For you card names the requester", owner=unit.id, source="nate",
+                         number=2403, changes={})
+        _ = the_list.add(producer.id, "An unrelated item", owner=unit.id, source="nate", changes={})
+        store = ActionStore()
+        expected = (
+            (unit, ("Unit", "Showrunner", "Producer", "Item"), (unit.name, showrunner.name, producer.name)),
+            (showrunner, ("Showrunner", "Producer"), (showrunner.name, producer.name)),
+            (producer, ("Producer",), (producer.name,)),
+        )
+        keys: list[str] = []
+        for requester, _, _ in expected:
+            record = store.add(title="Confirm the requester layout", machine="natedev",
+                               command="yes (type in the admin-console tab)", cwd="/fixture/admin-console",
+                               requested_by=requester.id, reason="Check the requester line before implementation.",
+                               waits="For you card update", concerns="Review", dedupe_key="requester-layout",
+                               item=ActionListItem(2403) if requester == unit else NoActionListItem.ABSENT)
+            keys.append(record.key)
+
+        snapshot = review_page.build_snapshot(self.root)
+        for key, (_, labels, names) in zip(keys, expected, strict=True):
+            with self.subTest(labels=labels):
+                body = snapshot.body(key)
+                metadata = re.search(rb'<dl class="page-state">.*?</dl>', body)
+                assert metadata is not None
+                rows = ElementTree.fromstring(metadata[0])
+                self.assertEqual([field.text for field in rows.findall("dt")],
+                                 ["Machine", "Working directory", *labels, "Waiting work", "Completion"])
+                values = rows.findall("dd")
+                self.assertEqual(["".join(field.itertext()) for field in values[2:2+len(names)]], list(names))
+                if "Item" in labels:
+                    link = values[5].find("a")
+                    assert link is not None
+                    self.assertEqual((link.text, link.get("aria-haspopup")), ("item 2403", "dialog"))
+                else:
+                    self.assertIsNone(rows.find(".//a"))
+
+        _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
+        browser = MarionetteFirefox(self.root.parent)
+        self.addCleanup(browser.close)
+        url = f"http://127.0.0.1:{self.port}{review_place(keys[0])}"
+        with browser.single_origin_page(url, 1440, 900, dark=True):
+            browser.wait_for_load(url)
+            answer = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": """
+const done=arguments[0];
+const until=async(test,message)=>{
+ const end=performance.now()+5000;
+ while(!test()){
+  if(performance.now()>=end) throw new Error(message);
+  await new Promise(resolve=>requestAnimationFrame(resolve));
+ }
+};
+(async()=>{
+ const dialog=document.getElementById('review-bug-dialog'), frame=dialog.querySelector('iframe');
+ const findLink=()=>document.querySelector('.review-panel.for-you [data-review-item-link]');
+ await until(findLink,'The Review card did not show the item link.');
+ const link=findLink(), place=location.href;
+ link.focus();
+ link.click();
+ await until(()=>dialog.open && frame.contentDocument?.querySelector(
+  '[data-number="2403"] .list-toggle[aria-expanded="true"]'),'The List item did not open.');
+ const rows=[...frame.contentDocument.querySelectorAll('[data-list-item]:not([hidden])')]
+  .map(row=>row.dataset.number);
+ if(rows.length!==1 || rows[0]!=='2403' || location.href!==place)
+  throw new Error('The popup must show only item 2403 and keep the Review address.');
+ dialog.querySelector('[data-close]').click();
+ await until(()=>!dialog.open && document.activeElement===link,'Close did not restore focus.');
+})().then(()=>done('Opened item 2403 and restored focus.'),error=>done(String(error)));
+"""}))
+            self.assertEqual(answer["value"], "Opened item 2403 and restored focus.")
 
     def test_for_you_badge_keeps_open_actions_when_one_record_is_bad(self) -> None:
         store = ActionStore()
