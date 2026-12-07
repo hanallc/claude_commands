@@ -225,6 +225,8 @@ gomez phase 2 supplies the shared controller. Phase 4 supplies the form, its req
 5. Before any build, show Nate a mockup of the changed Accounts page and wait for his approval; this phase changes the live page. The form has one way to add an override and one way to remove one, and one submit label (Move, never Save and Move). Use simple words in place of Eligible, Ineligible, Source key, Revision and Operation. New buttons and selects use the existing page classes. Give `DocumentJobSessions`, `DocumentJobDisplay`, `NextJobProfileRevision`, `_document_role_row` and `_split_document_models` a caller through the Accounts GET, or remove them.
 6. Fix the seven form defects moved from Phase 4 before other form work: Add override label 7 px (9 px floor); the mobile Change and Remove group 6 px right of its row; "The peer is stale" names no unit and no reason; "MOVE TO" in all caps; "Override for" without its colon; the Cancel outline at 1.38:1 (3:1 floor); a proved receipt calls the original account "Current" (use "Before move"; keep "Current" in the preview). First write one table row per control and state (Change, the open member picker and the combined move included). Check each row against every design rule at 1400 × 900 and 390 × 844 and record the measurement or exact words. Remove the process history that Phase 4 left: the adapter comment at `accounts_page.py:2799` and the finding-id prefixes in the `test_accounts_page.py` check messages.
 
+7. Before Phase 6 starts, rename the private design fixture variable `HELD_DESIGN_TEST_ROOT` (`design_roles.py:48`, `codex_hooks.py:1369`) to a name that states its role, and update its tests.
+
 **Files:**
 
 - `scripts/review_links/serve.py` — impl owns routing and field validation.
@@ -233,6 +235,7 @@ gomez phase 2 supplies the shared controller. Phase 4 supplies the form, its req
 - `scripts/review_links/test_accounts_page.py` — test owns shared form and receipt assertions.
 - `scripts/review_links/test_serve.py` — test owns HTTP integration regressions.
 - `docs/as-built/accounts.md` — impl owns the as-built lines for the page options when the form goes live.
+- `scripts/astra/design_roles.py`, `scripts/hooks/codex_hooks.py`, `scripts/hooks/test_codex_hooks.py` — test owns the fixture variable rename.
 
 **Workers:** 2 writers
 
@@ -268,12 +271,15 @@ gomez phase 3 restores reservations. pugsley phase 4 supplies fresh jobs, recove
 6. Measure local baselines on both hosts. Start a private designer, reviewer and ordinary `worker.review` on each host with opposite family assignments. Keep them active for the local view checks. Release the document jobs separately and keep the ordinary worker active. Record each observation with the job ID.
 7. The installed Accounts form shows document job counts only when a caller supplies the `DocumentJobSessions` projection. Make the form read the wednesday verified local job counts. Keep the fixture regression.
 8. Close the phase after functional acceptance, schedule verification and the receipt handoff. Phase 7 runs and observes the two windows.
+9. Before step 2 stages the adapters, repair the Phase 1 hook minors. Remove `codex-stops/` receipts (`hook_dispatch.py:671`) when their session ends, so the folder does not grow. Write a receipt for an active first Stop (F023). Make private Claude compaction treat a stale staff run as inactive (F025). Make the hook stdin JSON read (`hook_dispatch.py:717`) report bad input on stderr and keep main's exit code. Add a test for each.
 
 **Files:**
 
 - `scripts/production/test_role_family_pilot.py` — impl owns the new cross-role regression suite.
 - `scripts/review_links/accounts_page.py` — impl owns the installed document job counts.
 - `docs/as-built/agent-registry.md` — test owns the observed identity, reach and receipt evidence.
+- `scripts/hooks/hook_dispatch.py` and `scripts/hooks/test_hook_dispatch.py` — impl owns the receipt removal, the first Stop receipt and the stdin read.
+- `scripts/hooks/session-start-pane-record.py` and `scripts/hooks/test_session_start_pane_record.py` — impl owns the stale staff run check.
 
 **Workers:** 2 writers
 
