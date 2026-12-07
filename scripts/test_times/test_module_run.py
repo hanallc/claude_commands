@@ -109,6 +109,7 @@ class ModuleToolProfileTests(unittest.TestCase):
             "git": "git version 2.51.0",
             "node": "v22.0.0",
             "google-chrome": "Chromium 141.0.0",
+            "/fixture/checker": "basedpyright 1.32.0",
         }
         bootstrap = str(repo / "scripts/lib/py")
         interpreter_version = "Python 3.13.2"
@@ -135,6 +136,7 @@ class ModuleToolProfileTests(unittest.TestCase):
             self.assertEqual(profile.versions, module_run.ModuleToolVersions(interpreter_version, *tools.values()))
             self.assertTrue(profile.complete())
             self.assertEqual(probe.call_count, len(tools) + 2)
+            self.assertEqual(probe.call_args.args[0], ["/fixture/checker", "--version"])
             tools["node"] = ""
             with redirect_stderr(StringIO()) as errors:
                 self.assertIs(module_run.read_module_tool_profile(repo, host), module_run.UnknownModuleInput.UNKNOWN)

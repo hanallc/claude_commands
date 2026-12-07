@@ -965,14 +965,16 @@ def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequ
 
 
 def used_reads_due(connection: sqlite3.Connection, day_start: datetime) -> bool:
-    """Tell whether an AWS merge gate records used reads: no green one started since the day start.
-
-    Each merge gate before the first green one of the day records, so that green run holds the record of the day.
-    """
+    """Request used reads until a passing AWS merge gate records them today."""
     return connection.execute(
-        """SELECT 1 FROM gate_runs
+        """SELECT 1 FROM gate_runs AS run
            WHERE source = ? AND step = 'gate' AND selection = 'full' AND status = 0 AND aborted = 0
-             AND modules_run > 0 AND started_at >= ? LIMIT 1""",
+             AND modules_run > 0 AND started_at >= ?
+             AND EXISTS (
+                 SELECT 1 FROM gate_modules AS module
+                 JOIN gate_read_sets AS reads ON reads.id = module.used_reads_set
+                 WHERE module.run_id = run.id AND reads.value != '[]'
+             ) LIMIT 1""",
         (CLOUD_GATE_SOURCE, day_start.astimezone(UTC).isoformat())).fetchone() is None
 
 

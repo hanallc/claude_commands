@@ -1446,7 +1446,7 @@ def read_time_limit(vcpus: int, modules: Sequence[str], jobs: int,
 
 
 def used_reads_due() -> bool:
-    """Read the report index: an AWS merge gate records used reads until the first green one of the day."""
+    """Check whether a passing AWS merge gate recorded reads today."""
     from scripts.buildlog import index
 
     path = index.index_path()
@@ -2505,8 +2505,16 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         return (result.memory_stopped and result.returncode != 0 and not result.tripwire_tripped
                 and memory_reruns.get((result.suite, result.module), 0) < memory_stop_reruns)
 
+    def keep_keys() -> None:
+        if record_inputs and isinstance(input_tree, affected_modules.ModuleInputTree) and checkout_watch is not None:
+            keep_gate_module_keys(repo, tested_tree, tool_profile, executions, candidate=input_tree,
+                                  watch=checkout_watch, red_only=named)
+
     def record(status: int, aborted: bool) -> None:
         with cancellation.defer_cleanup_signals():
+            if named and shared:
+                keep_keys()
+                gate_record.write_pass_invalidations(job.execution_record() for job in executions)
             end = gate_run_end(status)
             if ledger is None or admission is None or isinstance(selection, NamedModules) or (
                     aborted and not job_started and end != "sigterm"):
@@ -2556,15 +2564,12 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
             yield
             waited = hold.seconds if hold is not None else 0.0
             elapsed = time.monotonic() - began - (waited - initial_hold_seconds)
-            if record_inputs and isinstance(input_tree, affected_modules.ModuleInputTree) and checkout_watch is not None:
-                keep_gate_module_keys(repo, tested_tree, tool_profile, executions, candidate=input_tree,
-                                      watch=checkout_watch, red_only=named)
-            if named and shared:
-                gate_record.write_pass_invalidations(job.execution_record() for job in executions)
+            if not (named and shared):
+                keep_keys()
             status = int(not suite_result().passed)
             record(status, aborted=False)
         except BaseException:
-            if not journal.end_write_finished and not isinstance(journal.start, GateFolderAllocation):
+            if not journal.end_write_finished and (named and shared or not isinstance(journal.start, GateFolderAllocation)):
                 record(1, aborted=True)
             raise
         finally:
@@ -2613,7 +2618,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                 except (GateRefused, OSError) as error:
                     print(f"Module reads unavailable: {' '.join(str(error).split())}", file=sys.stderr, flush=True)
         environment = {**os.environ, "TMPDIR": str(temporary), "BUILDLOG_CALLER": mode.value}
-        _ = environment.pop(module_run.RECORD_USED_READS, None)
+        if not box_gate:
+            _ = environment.pop(module_run.RECORD_USED_READS, None)
         _ = environment.pop(module_run.RECORD_MODULE_INPUTS, None)
         if record_inputs:
             environment.update({module_run.RECORD_USED_READS: "1", module_run.RECORD_MODULE_INPUTS: "1"})

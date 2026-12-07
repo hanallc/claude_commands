@@ -241,6 +241,14 @@ class GateRecordTests(unittest.TestCase):
         self.assertTrue(gate_record.used_reads_due(connection, day_start))
         connection.execute("""INSERT INTO gate_runs (id, started_at, source, step, selection, status, aborted, modules_run)
             VALUES ('green', '2026-12-01T06:00:00+00:00', ?, 'gate', 'full', 0, 0, 978)""", (cloud,)).close()
+        self.assertTrue(gate_record.used_reads_due(connection, day_start))
+        connection.execute("INSERT INTO gate_read_sets (id, digest, value) VALUES (1, 'empty', '[]')").close()
+        connection.execute("""INSERT INTO gate_modules (run_id, suite, module, attempt, used_reads_set)
+            VALUES ('green', 'fixture', 'test_gate.py', 1, 1)""").close()
+        self.assertTrue(gate_record.used_reads_due(connection, day_start))
+        connection.execute("""INSERT INTO gate_read_sets (id, digest, value)
+            VALUES (2, 'read', '["scripts/fixture/test_gate.py"]')""").close()
+        connection.execute("UPDATE gate_modules SET used_reads_set = 2 WHERE run_id = 'green'").close()
         self.assertFalse(gate_record.used_reads_due(connection, day_start))
 
     def test_full_time_limit_skips_runs_of_the_type_check_alone(self) -> None:

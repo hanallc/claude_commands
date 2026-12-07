@@ -326,11 +326,15 @@ module_run.add_used_reads(times, reads, watch, repo, log)
                                              python_interpreter=self.interpreter)
         original = self.key(profile=tools)
         self.assertIsInstance(original, affected.ModuleInputKey)
-        for index, field in enumerate(("python", "git", "node", "chromium")):
+        for index, field in enumerate(versions._fields[:-1]):
             with self.subTest(field=field):
                 changed = module_run.ModuleToolVersions(*(
-                    "changed" if position == index else value for position, value in enumerate(versions)))
+                    "changed" if position == index else value for position, value in enumerate(versions[:-1])))
                 self.assertNotEqual(self.key(profile=replace(tools, versions=changed)), original)
+        installed = replace(tools, versions=versions._replace(basedpyright="basedpyright 1.32.0"))
+        upgraded = replace(tools, versions=versions._replace(basedpyright="basedpyright 1.33.0"))
+        self.assertIsInstance(self.key(profile=installed), affected.ModuleInputKey)
+        self.assertNotEqual(self.key(profile=installed), self.key(profile=upgraded))
         interpreter = replace(tools, python_interpreter=module_run.LauncherIdentity("/bin/python3", "e" * 64))
         self.assertNotEqual(self.key(profile=interpreter), original)
         self.assertIs(self.key(profile=replace(tools, python_interpreter=None)), module_run.UnknownModuleInput.UNKNOWN)

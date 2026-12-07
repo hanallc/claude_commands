@@ -1399,7 +1399,9 @@ def module_input_key(candidate: ModuleInputTree | UnknownModuleInput, module: st
             return unknown
         configs.append((stem, live if isinstance(live, str) else "", fallback.object if fallback is not None else ""))
 
-    inputs = (MODULE_INPUT_VERSION, module, files, folders, configs, sources, policy, profile.host, profile.versions,
+    versions = profile.versions
+    tools = versions[:-1] if versions.basedpyright is None else versions
+    inputs = (MODULE_INPUT_VERSION, module, files, folders, configs, sources, policy, profile.host, tools,
               profile.python_launcher, profile.python_interpreter, profile.nix_profile,
               profile.controller)
     return ModuleInputKey(MODULE_INPUT_VERSION, sha256(json.dumps(inputs).encode()).hexdigest())

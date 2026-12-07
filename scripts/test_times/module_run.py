@@ -113,6 +113,7 @@ class ModuleToolVersions(NamedTuple):
     git: str
     node: str
     chromium: str
+    basedpyright: str | None = None
 
 
 class LauncherIdentity(NamedTuple):
@@ -142,7 +143,8 @@ class ModuleToolProfile:
     controller: ControllerInputs | None = None
 
     def complete(self) -> bool:
-        return (all(version.strip() for version in self.versions)
+        return (all(version.strip() for version in self.versions[:-1])
+                and (self.versions.basedpyright is None or bool(self.versions.basedpyright.strip()))
                 and self.python_launcher is not None and self.python_launcher.complete()
                 and self.python_interpreter is not None and self.python_interpreter.complete()
                 and (self.controller is None if self.host is not ModuleHostKind.AWS
@@ -189,6 +191,8 @@ def read_module_tool_profile(repo: Path, host: ModuleHostKind, *, nix_profile: t
                              controller: ControllerInputs | None = None
                              ) -> ModuleToolProfile | UnknownModuleInput:
     """Read the versions once on the machine that runs the modules."""
+    from shutil import which
+
     from scripts.lib.process_failure import failure_detail
 
     overrides = {"CLAUDE_PYTHON", "GATE_PYTHON", "PYTHONHOME", "PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__",
@@ -196,7 +200,8 @@ def read_module_tool_profile(repo: Path, host: ModuleHostKind, *, nix_profile: t
     if (overrides.intersection(os.environ) or not _known_nix_profile(host, nix_profile)
             or (host is ModuleHostKind.AWS and (controller is None or not controller.complete()))):
         return UnknownModuleInput.UNKNOWN
-    commands = ("git", "node", "google-chrome")
+    checker = os.environ.get("GATE_BASEDPYRIGHT", "basedpyright")
+    commands = (("git", True), ("node", True), ("google-chrome", True), (checker, False))
     try:
         root = repo.resolve()
         python = root / "scripts/lib/py"
@@ -225,9 +230,14 @@ def read_module_tool_profile(repo: Path, host: ModuleHostKind, *, nix_profile: t
         if interpreter is None or interpreter.resolved != Path(parts[0]).resolve(strict=True):
             return UnknownModuleInput.UNKNOWN
         versions = [parts[1]]
-        for command in commands:
-            probe = subprocess.run([command, "--version"], cwd=repo, stdin=subprocess.DEVNULL,
-                                   capture_output=True, text=True, timeout=5, check=False)
+        for command, required in commands:
+            try:
+                probe = subprocess.run([command, "--version"], cwd=repo, stdin=subprocess.DEVNULL,
+                                       capture_output=True, text=True, timeout=5, check=False)
+            except FileNotFoundError:
+                if required or which(command) is not None:
+                    raise
+                continue
             if probe.returncode:
                 print(f"{command} --version: {failure_detail(probe)}", file=sys.stderr)
                 return UnknownModuleInput.UNKNOWN

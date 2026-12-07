@@ -85,11 +85,13 @@ class GateBoxTests(unittest.TestCase):
               mock.patch.object(subprocess, "run", side_effect=[
                   subprocess.CompletedProcess([], 0, f"{folder}\n", ""),
                   subprocess.CompletedProcess([], 0, f"{interpreter}\n3.13\n", ""),
-                  *(subprocess.CompletedProcess([], 0, version, "") for version in expected.versions[1:]),
+                  *(subprocess.CompletedProcess([], 0, version, "") for version in expected.versions[1:-1]),
+                  FileNotFoundError("basedpyright"),
               ]) as probe):
             actual = gate_box.aws_module_tool_profile(repo)
             self.assertEqual(actual, expected)
-            self.assertEqual(probe.call_count, 5)
+            self.assertEqual(probe.call_count, 6)
+            self.assertEqual(probe.call_args.args[0], ["basedpyright", "--version"])
         tree = affected_modules.ModuleInputTree.read(repo, "HEAD", repo / "config")
         key = affected_modules.module_input_key(tree, "scripts/aws_target/test_gate_box.py", [], [], actual)
         self.assertIsInstance(key, affected_modules.ModuleInputKey)

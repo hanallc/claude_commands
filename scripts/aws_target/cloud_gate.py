@@ -2352,8 +2352,8 @@ def join_kept_passes(request: dict[str, object], run: gate.GateRun,
     if not request.get(LOST_BOXES):
         return run, record
 
-    def forget_key(job: gate.GateJobResult) -> gate.GateJobResult:
-        if not isinstance(job.times, dict) or 'input_key' not in job.times:
+    def forget_pass_key(job: gate.GateJobResult) -> gate.GateJobResult:
+        if job.returncode or not isinstance(job.times, dict) or 'input_key' not in job.times:
             return job
         times = job.times.copy()
         _ = times.pop('input_key')
@@ -2363,11 +2363,12 @@ def join_kept_passes(request: dict[str, object], run: gate.GateRun,
     modules: list[gate_record.ModuleRun] = []
     for module in cast(list[gate_record.ModuleRun], record['modules']):
         saved = module.copy()
-        _ = saved.pop('input_key', None)
-        _ = saved.pop('reuse_evidence', None)
+        if saved['status'] == 0:
+            _ = saved.pop('input_key', None)
+            _ = saved.pop('reuse_evidence', None)
         modules.append(saved)
     record = {**record, 'modules': modules}
-    run = replace(run, jobs=tuple(map(forget_key, run.jobs)), executions=tuple(map(forget_key, run.executions)))
+    run = replace(run, jobs=tuple(map(forget_pass_key, run.jobs)), executions=tuple(map(forget_pass_key, run.executions)))
     kept = kept_jobs(request)
     if not kept:
         return run, record

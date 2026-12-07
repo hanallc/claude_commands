@@ -4581,6 +4581,39 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         job, = ledger.rows(gate_box.encode_run(run), 'jobs')
         self.assertNotIn('input_key', ledger.mapping(job['times']))
 
+    def test_spot_replacement_red_invalidates_an_older_pass(self) -> None:
+        key = '5:' + 'a' * 64
+        times: gate_record.ModuleTimes = {
+            'wall_s': 1, 'cpu_s': 1, 'tests_s': 0, 'tests_run': 0, 'failures': 0, 'errors': 0, 'skipped': 0,
+            'tests': [], 'config_reads': [], 'used_reads': [], 'input_key': key,
+        }
+        passed = gate.GateJobResult('fixture', 'test_ok.py', 0, 1, '', times=times,
+                                    wall_clock=gate_record.WallClockSpan(self.now, self.now + 1))
+        earlier = gate_box.completion_record(gate.GateRun((passed,), 1, 0), 'earlier', 'commit', 'tree',
+                                             'fixture-guest', self.now - 2, self.now - 1, 'gate')
+        destination = store.host_file('aws', self.now)
+        store.append_line(destination, earlier)
+        _ = index.update()
+        with closing(index.read_only()) as database:
+            self.assertEqual(database.execute('SELECT input_key FROM gate_clean_passes').fetchall(), [(key,)])
+
+        red = replace(passed, returncode=1, output='replacement failure')
+        replacement = gate.GateRun((red,), 1, 0, executions=(red,))
+        record = gate_box.completion_record(replacement, 'attempt', 'commit', 'tree', 'fixture-guest',
+                                            self.now, self.now + 1, 'gate')
+        request: dict[str, object] = {'modules': ['scripts/fixture/test_ok.py'], cloud_gate.LOST_BOXES: [
+            {'attempt': 'lost', 'kept': []}]}
+        run, record = cloud_gate.join_kept_passes(request, replacement, record)
+        row = self.result(1)
+        row.update(gate=gate_box.encode_run(run), record=record)
+        cloud_gate.import_record(self.folder, row)
+
+        _ = index.update()
+        with closing(index.read_only()) as database:
+            self.assertEqual(database.execute('SELECT input_key FROM gate_clean_passes').fetchall(), [])
+            self.assertEqual(database.execute(
+                "SELECT input_key FROM gate_modules WHERE reuse_evidence = 'unstable'").fetchall(), [(key,)])
+
     def test_import_omits_legacy_deadline_rows_for_unstarted_modules(self) -> None:
         report = 'time limit: limit 3 s; elapsed 4.000 s; running modules: fixture/test_busy.py'
         waiting = gate.GateJobResult('fixture', 'test_waiting.py', 124, 0, report, killed_for=report)

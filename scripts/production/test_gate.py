@@ -39,11 +39,11 @@ from dataclasses import replace
 from datetime import UTC, datetime, tzinfo
 from unittest import mock
 from scripts.build_targets import mac_linux
-from scripts.buildlog import treekey
+from scripts.buildlog import store, treekey
 from scripts.buildlog.store import host_name
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
-from scripts.lib import (build_folders, conf, conf_fixture, finished_output, process_group, removal_guard, scratch,
+from scripts.lib import (build_folders, cancellation, conf, conf_fixture, finished_output, process_group, removal_guard, scratch,
                          session_folder, testing_folders, waiting_rows)
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.build_copies_test_support import write_private_build_roots
@@ -2094,6 +2094,28 @@ gate.run_gate_suites = fail_suites
         self.assertEqual(cleaned, set(made))
         self.assertTrue(all(not path.exists() for path in made))
 
+    @gate_suites("hooks")
+    def test_box_gate_keeps_the_daily_read_switch_without_a_tool_profile(self) -> None:
+        root = self.root / "box-gate"
+        root.mkdir()
+        prepare = gate.test_module_environment
+
+        def prepare_module(folder: Path, environment: dict[str, str]) -> dict[str, str]:
+            self.assertEqual(environment.get(module_run.RECORD_USED_READS), "1")
+            self.assertNotIn(module_run.RECORD_MODULE_INPUTS, environment)
+            return prepare(folder, environment)
+
+        environment = {**self.environment, "GATE_CONTROLLER_INPUTS": "fixture", module_run.RECORD_USED_READS: "1"}
+        with (mock.patch.dict(os.environ, environment), conf_fixture.host_account_home(self.root / "home"),
+              mock.patch.object(gate, "gate_module_tool_profile",
+                                return_value=module_run.UnknownModuleInput.UNKNOWN) as profile,
+              mock.patch.object(gate, "test_module_environment", side_effect=prepare_module) as prepare_job):
+            run = gate.run_suites(self.checkout, machine=gate.WholeMachine(), suite_location=gate.GateBoxParent(root),
+                                  selected=gate.SelectedModules(("scripts/hooks/test_first.py",)))
+        self.assertTrue(run.passed)
+        profile.assert_called_once()
+        prepare_job.assert_called_once()
+
     def test_folders_without_test_modules_and_cached_files_are_not_suites(self) -> None:
         scripts = self.checkout / "scripts"
         self.write(scripts / "empty" / "helper.py", "raise AssertionError('helper was run')\n")
@@ -2597,6 +2619,36 @@ class GateRecoveryTests(MergeGateFixture):
         read_start.assert_called_once_with(recovery.pid)
         self.assertFalse(recovery.path.exists())
         self.assertEqual(os.read(descriptor, 2), b"t")
+
+    @gate_suites("hooks", "lib")
+    def test_cancelled_named_gate_records_a_completed_red(self) -> None:
+        self.write(self.state / "fail-first-hooks", "fail")
+        finish = gate.finish_gate_job
+        digest = "a" * 64
+        profile = module_run.ModuleToolProfile(
+            module_run.ModuleHostKind.LOCAL, module_run.ModuleToolVersions("3.13", "2.51", "22", "141"))
+
+        def finish_and_cancel(job: gate.RunningGateJob, status: int) -> gate.GateJobResult:
+            result = finish(job, status)
+            if status == 1:
+                cancellation.stop(KeyboardInterrupt())
+            return result
+
+        modules = gate.NamedModules(("scripts/hooks/test_first.py", "scripts/lib/test_first.py"))
+        with (mock.patch.dict(os.environ, self.environment),
+              mock.patch.object(gate, "gate_module_tool_profile", return_value=profile),
+              mock.patch.object(affected_modules, "module_input_key",
+                                return_value=affected_modules.ModuleInputKey(5, digest)),
+              mock.patch.object(gate, "finish_gate_job", side_effect=finish_and_cancel),
+              self.assertRaises(KeyboardInterrupt)):
+            _ = gate.run_suites(self.checkout, selected=modules, max_running_jobs=1,
+                                time_limit=gate_record.NoGateTimeLimit("named modules"))
+
+        paths = Path(self.environment["BUILDLOG_DIR"]).glob("*/*.jsonl")
+        invalidations = [row["modules"] for path in paths for row in store.locked_rows(path)
+                         if row.get("kind") == "module_pass_invalidation"]
+        self.assertEqual(invalidations, [[{"suite": "hooks", "module": "test_first.py", "input_key": "5:" + digest}]])
+        self.assertEqual(self.gate_run_records(), [])
 
     @gate_suites("hooks", "lib")
     def test_tests_only_sigterm_at_job_loop_back_jumps(self) -> None:
