@@ -590,7 +590,9 @@ def _require_model_worktree(
                 or not isinstance(record.layout, worktree_records.RecordedWorktreeOutput)
                 or (record.layout.unit, record.layout.short_name) != (unit, short_name)):
             raise ValueError("no completed worktree record matches the checkout")
-        main = worktree_records.main_checkout_for_word(repo)
+        main = build_folders.verified_main_checkouts().get(repo)
+        if main is None:
+            raise ValueError(f"repo name is not approved: {repo}")
         if Path(record.repo).resolve() != main or not worktree_records.registered_checkout(root, main, record.branch):
             raise ValueError(
                 f"the checkout does not belong to the main checkout for {repo!r} on its recorded branch {record.branch!r}")

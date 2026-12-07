@@ -156,7 +156,6 @@ class VaultPullTests(unittest.TestCase):
         build_targets = settings / "build_targets.conf"
         _ = build_targets.write_text(
             "# whole: 0..10\nvault.lock_retries=2\n# range: 0..5\nvault.lock_retry_delay_s=0\n"
-            + "vault.question_production=natedev\n"
             + "# range: 1..86400\nvault.lock_question_age_s=3600\n"
             + "sync.connect_timeout_s=10\n"
             + "# whole: 1..2147483647\nstall_timeout_seconds=120\n"
