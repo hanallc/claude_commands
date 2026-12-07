@@ -3581,8 +3581,8 @@ class Herdr:
         if not check_target(target, action="keys", place=HerdrPlace(self.session, pane), text=text,
                             pane_info=row, client=self):
             raise HerdrFailure(f"{pane}: would send keys to an unproved target instead of session {target}")
-        _ = on_submission()
         prepared = _prepare_prompt(pane, text)
+        _ = on_submission()
         transport_started = True
         try:
             self._prompt(pane, prepared, proof=proof)

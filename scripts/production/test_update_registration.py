@@ -394,6 +394,21 @@ class RegistrationTests(RegistrationFixture):
         self.assertFalse(self.config.exists())
         self.assertEqual(self.git("rev-list", "--count", "HEAD"), "1")
 
+    def test_register_uses_the_codex_thread_without_a_claude_session(self) -> None:
+        owner = staff.snapshot().by_id(self.owner_id)
+        assert owner is not None
+        environment = {key: value for key, value in self.env.items() if key != "CLAUDE_CODE_SESSION_ID"}
+        result = self.run_command("register", env={**environment, "CODEX_THREAD_ID": owner.current_session})
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        current = staff.resolve_owner(staff.snapshot(), owner.id)
+        assert isinstance(current, staff.StaffOwner)
+        self.assertEqual(current.native_address, f"codex:{owner.current_session}")
+        self.assertEqual(current.host, remote.local_machine())
+        updates = next(call for call in self.notifier_calls() if call[:2] == ["new", f"showrunner-{owner.id}"])
+        self.assertEqual(updates[updates.index("--to") + 1], f"session:{owner.id}")
+        self.assertIn(["stop", f"showrunner-{owner.id}"], self.notifier_calls())
+
     def test_register_refuses_dirty_production_doc_without_side_effects(self) -> None:
         with self.doc.open("a", encoding="utf-8") as output:
             _ = output.write("\nA local note.\n")

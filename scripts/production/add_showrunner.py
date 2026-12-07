@@ -378,7 +378,12 @@ def _main(argv: list[str]) -> int:
             if retained is not None:
                 if retained.current_session != identity.session_id:
                     raise Refusal(f"{child.name}: unfinished launch owner changed")
-                existing = staff.update_current_session(retained.current_session, native)
+                if isinstance(saved.owner.ownership, staff.RecordedOwnership):
+                    start = staff.NativeOwnerStart("claude", local_machine(), datetime.now(UTC))
+                    existing = staff.update_current_session(saved.owner.current_session, native,
+                                                            expected_owner=saved.owner, owner_start=start)
+                else:
+                    existing = staff.update_current_session(retained.current_session, native)
         owner = existing.id if existing is not None else native
         path = showrunners.SHOWRUNNER_STATE_DIR / owner / "add_showrunner.json"
         fields: dict[str, object] = {"caller": caller, "resume": resume, "started_at": identity.started_at.isoformat()}

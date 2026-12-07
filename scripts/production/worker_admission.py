@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager, ExitStack, redirect_stderr, redirect_stdout
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import StrEnum
 import io
 import hashlib
@@ -15,7 +16,7 @@ from enum import Enum
 from pathlib import Path
 from typing import cast
 
-from scripts.agents import worker_lifecycle
+from scripts.agents import remote, worker_lifecycle
 from scripts.herdr import pane_launch
 from scripts.lib import unit_runs
 from scripts.lib.transcripts import open_transcript, transcript_paths, uncompressed_path
@@ -442,9 +443,14 @@ def record_dispatch(allowed: WorkerStartAllowed, request: str, state: SwitchStat
 
 
 def publish_created(allowed: WorkerStartAllowed, identity: str,
-                    cleanup: Callable[[str], CleanupOutcome], *,
-                    launch_home: staff.SessionHome | staff.HomeUnknown = UNKNOWN_LAUNCH_HOME) -> PublishedWorker:
+                    cleanup: Callable[[str], CleanupOutcome], *, family: staff.NativeFamily,
+                    launch_home: staff.SessionHome | staff.HomeUnknown = UNKNOWN_LAUNCH_HOME
+                    ) -> PublishedWorker:
     with _cleanup_on_failure(cleanup, identity):
+        if isinstance(allowed.slot, ExistingWorkerSlot) and isinstance(allowed.slot.row.ownership, staff.RecordedOwnership):
+            # The start callback returns the native ID proved by the registry or pane.
+            owner_start = staff.NativeOwnerStart(family, remote.local_machine(), datetime.now(timezone.utc))
+            return publish(allowed, identity, launch_home=launch_home, owner_start=owner_start)
         return publish(allowed, identity, launch_home=launch_home)
 
 
@@ -478,7 +484,7 @@ def worker_operation(allowed: WorkerStartAllowed) -> Generator[None]:
         raise AdmissionRefused(str(error)) from error
 
 
-def switch_worker(allowed: WorkerStartAllowed, family: str, *,
+def switch_worker(allowed: WorkerStartAllowed, family: staff.NativeFamily, *,
                   start: Callable[[FamilyHandoff], str],
                   dispatch: Callable[[PublishedWorker], SwitchState] | DispatchOwner,
                   cleanup: Callable[[str], CleanupOutcome], request: str = "",
@@ -524,7 +530,7 @@ def switch_worker(allowed: WorkerStartAllowed, family: str, *,
                 record_dispatch(allowed, request, SwitchState.CREATION_INTENT_RECORDED)
             with _cleanup_on_failure(cleanup):
                 identity = start(handoff)
-            row = publish_created(allowed, identity, cleanup, launch_home=launch_home).row
+            row = publish_created(allowed, identity, cleanup, family=family, launch_home=launch_home).row
         published = PublishedWorker(row, handoff)
         if not isinstance(dispatch, DispatchOwner):
             state = dispatch(published)
@@ -534,13 +540,26 @@ def switch_worker(allowed: WorkerStartAllowed, family: str, *,
 
 
 def publish(allowed: WorkerStartAllowed, runtime_id: str, *,
-            launch_home: staff.SessionHome | staff.HomeUnknown = UNKNOWN_LAUNCH_HOME) -> PublishedWorker:
+            launch_home: staff.SessionHome | staff.HomeUnknown = UNKNOWN_LAUNCH_HOME,
+            owner_start: staff.NativeOwnerStart | staff.UnprovedNativeStart = staff.UNPROVED_NATIVE_START
+            ) -> PublishedWorker:
     """Publish the session and its supplied launch home before dispatch."""
     try:
         identity = staff.native_id(runtime_id)
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             if isinstance(allowed.slot, ExistingWorkerSlot):
-                row = staff.update_current_session(allowed.slot.row.current_session, identity)
+                source = allowed.slot.row
+                if isinstance(source.ownership, staff.RecordedOwnership):
+                    if source.current_session != identity and isinstance(owner_start, staff.UnprovedNativeStart):
+                        from scripts.herdr import herdr
+
+                        live = herdr.read_conversation(identity)
+                        if isinstance(live, herdr.LiveConversation):
+                            owner_start = staff.NativeOwnerStart(live.kind, remote.local_machine(), datetime.now(timezone.utc))
+                    row = staff.update_current_session(source.current_session, identity,
+                                                       expected_owner=source, owner_start=owner_start)
+                else:
+                    row = staff.update_current_session(source.current_session, identity)
             elif isinstance(allowed.design_claim, staff.DesignWorkerClaim):
                 row = staff.ensure_worker(identity, allowed.name, allowed.parent, design_claim=allowed.design_claim)
             else:

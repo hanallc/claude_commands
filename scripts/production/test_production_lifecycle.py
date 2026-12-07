@@ -25,6 +25,7 @@ import unittest
 from pathlib import Path
 from typing import cast, final, override
 from unittest import mock
+from uuid import uuid4
 
 
 from scripts.production import fake_unit_host
@@ -32,7 +33,7 @@ from scripts.copies import copies
 from scripts.production import investigation
 from scripts.production import merge_checkpoint, production_lifecycle, promotion as publication
 from scripts.production import showrunners
-from scripts.herdr import worker_panes
+from scripts.herdr import herdr, worker_panes
 from scripts.agents import shutdown, stop_resume
 from scripts.production import showrunner_tree
 from scripts.production.fake_unit_host import HostedUnit
@@ -58,7 +59,7 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.main_push_lock_test_support import publish_after_contender
-from scripts.message import session_records
+from scripts.message import roster, session_records
 
 
 def setUpModule() -> None:
@@ -2255,6 +2256,46 @@ esac
         self.assertIn("children: held — kid still reports to example", explicit_product.stdout)
         self.assertTrue(kid.exists())
         self.assertEqual(self.sent(), [])
+
+        codex_child = f"i1716-{uuid4().hex[:8]}-1-codex-child"
+        self.showrunner(codex_child)
+        _ = self.reports_to(codex_child, "example")
+        owner = staff.by_id(self.owner_id(codex_child))
+        assert owner is not None
+        _ = staff.publish_owner(owner, owner.current_session, "codex", remote.local_machine(),
+                                started_at=datetime.now(timezone.utc))
+        membership = staff.snapshot()
+        cases = ((herdr.LiveConversation("codex", (200,)), f"{codex_child}, kid still report"),
+                 (herdr.StoppedConversation(), "kid still reports"))
+        for reach, reason in cases:
+            with (self.subTest(reach=reach),
+                  mock.patch.object(herdr, "read_conversation", return_value=reach),
+                  self.assertRaises(production_lifecycle.LifecycleStop) as stopped):
+                production_lifecycle.refuse_running_children("example", membership)
+            self.assertEqual((stopped.exception.step, stopped.exception.state), ("children", "held"))
+            self.assertTrue(str(stopped.exception).startswith(reason), str(stopped.exception))
+
+        peer_child = f"i1716-{uuid4().hex[:8]}-1-claude-child"
+        self.showrunner(peer_child)
+        _ = self.reports_to(peer_child, "example")
+        peer_owner = staff.by_id(self.owner_id(peer_child))
+        assert peer_owner is not None
+        peer_host = remote.other_machine()
+        _ = staff.publish_owner(peer_owner, peer_owner.current_session, "claude", peer_host,
+                                started_at=datetime.now(timezone.utc))
+        membership = staff.snapshot()
+        peer_entry = roster.RosterEntry(peer_host, "claude", "showrunner", peer_child, "idle",
+            roster.Messageable(f"session:{peer_owner.current_session}"), str(self.root),
+            roster.RunsProduction(peer_child), roster.NoDirector(), roster.NotAWorker(),
+            session=roster.ClaudeSession(peer_owner.current_session))
+        for entries, reason in (([peer_entry], f"{peer_child}, kid still report"), ([], "kid still reports")):
+            with (self.subTest(peer_entries=entries),
+                  mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+                  mock.patch.object(roster, "peer_roster", return_value=roster.Roster(entries, [])),
+                  self.assertRaises(production_lifecycle.LifecycleStop) as stopped):
+                production_lifecycle.refuse_running_children("example", membership)
+            self.assertEqual((stopped.exception.step, stopped.exception.state), ("children", "held"))
+            self.assertTrue(str(stopped.exception).startswith(reason), str(stopped.exception))
 
     def test_wrap_detaches_and_tells_a_style_child_without_retiring_its_work(self) -> None:
         self.merged_units()

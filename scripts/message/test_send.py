@@ -40,6 +40,7 @@ from threading import Barrier, Event
 from types import SimpleNamespace
 from typing import Literal, TextIO, cast, final, override
 from unittest import mock
+from uuid import uuid4
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_models_registry import write_registry
@@ -86,7 +87,9 @@ from scripts.notify.user_action import REFUSED_BEFORE_SENDING, ActionRequired, N
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message.repeat_guard_test_support import install_guard_test_budget, run_guard_in_process
 from scripts.accounts.home_test_support import scratch_accounts_config
-from scripts.production.staff_test_support import fixture_member, fixture_worker, fixture_runtime_id, fixture_session
+from scripts.production.staff_test_support import (
+    fixture_member, fixture_worker, fixture_runtime_id, fixture_session, isolated_staff_file,
+)
 from scripts.whoami import usage_store
 
 
@@ -3759,6 +3762,71 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         with mock.patch.object(send, "now", return_value=at + timedelta(seconds=90)):
             self.assertEqual(self.send_producer("Repeat after the write failed.", *args).outcome, "skipped")
         self.assertEqual(self.relayed, [delivered])
+
+        def relay_batch(message: send.Message, timeout: float) -> send.Result:
+            acceptance = message.acceptance
+            assert isinstance(acceptance, send.StaffTransportAcceptance)
+            acceptance.start()
+            result = self.relay(message, timeout)
+            acceptance.save_proof("accepted")
+            return result
+
+        _ = write_config_fixture(self.root / "config/staff.conf", "# range: 1..\ndelivery_receipt_days=7\n")
+        staff_path = self.root / "staff.json"
+        with (isolated_staff_file(staff_path, {"NOTIFIER_SESSIONS_DIR": str(self.root / "sessions")}),
+              mock.patch.object(staff, "snapshot", staff.mirror_authority_snapshot),
+              mock.patch.object(staff, "local_snapshot", staff.mirror_authority_snapshot),
+              mock.patch.object(staff, "authority_snapshot", staff.mirror_authority_snapshot)):
+            for published, retry_outcome in ((False, "kept"), (True, "pending")):
+                with self.subTest(published=published):
+                    name = f"i1716-{uuid4().hex[:8]}-1-producer"
+                    native = staff.native_id(fixture_runtime_id(name))
+                    self.session(native, name)
+                    identity = staff.StaffId(fixture_runtime_id(f"{name}-staff"))
+                    producer = staff.StaffRow(identity, "producer", name, staff.StaffRoot(), current_session=native)
+                    write_text_atomic(staff_path, json.dumps({"schema": 2, "rows": [producer.to_json()]}))
+                    _ = staff.publish_owner(producer, native, "claude", send.machine(), started_at=at)
+                    report = f"Report for {name}."
+                    delivery_id = f"{name}-delivery"
+                    options = local_options(["--to", f"staff:{identity}", "--from", "fixture", "--text", report,
+                                             "--delivery-id", delivery_id])
+                    batch_key = review_hold.BatchRecipientKey(identity)
+                    batch_path = batch_key.state_path
+                    replace_file = os.replace
+                    sync_folder = atomic_file.sync_folder
+
+                    def refuse_publication(source: Path, destination: Path) -> None:
+                        if Path(destination) == batch_path and report in Path(source).read_text():
+                            raise OSError(errno.ENOSPC, "fixture filesystem full")
+                        replace_file(source, destination)
+
+                    def refuse_folder_sync(folder: Path) -> None:
+                        if folder == batch_path.parent and batch_path.exists() and report in batch_path.read_text():
+                            raise OSError(errno.EIO, "fixture folder sync failure")
+                        sync_folder(folder)
+
+                    write_fault = (mock.patch.object(atomic_file, "sync_folder", side_effect=refuse_folder_sync)
+                                   if published else
+                                   mock.patch.object(os, "replace", side_effect=refuse_publication))
+                    before = len(self.relayed)
+                    with write_fault:
+                        first = send.send(options)
+                    self.assertIn("durability unconfirmed" if published else "previous content retained", first.detail)
+                    self.assertEqual(len(self.relayed), before)
+                    retry = send.send(options)
+                    self.assertEqual(retry.outcome, retry_outcome, retry.detail)
+                    if published:
+                        self.assertEqual(first.outcome, "pending", first.detail)
+                        self.assertIn(delivery_id, retry.detail)
+                    else:
+                        self.assertEqual(first.outcome, "failed", first.detail)
+                        self.assertEqual(send.send(options).outcome, "skipped")
+                    with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=1)),
+                          mock.patch.object(send, "relay", side_effect=relay_batch)):
+                        released = send.release_producer_batch(batch_key)
+                    self.assertEqual(released.outcome, "sent", released.detail)
+                    report_delivery, = self.relayed[before:]
+                    self.assertEqual(self.batch_text(report_delivery).count(report), 1)
 
     def test_producer_timer_and_send_race_delivers_each_report_once(self) -> None:
         at = self.producer_batch()

@@ -7,8 +7,9 @@
 ## Delegation Context
 
 - **Project:** Item 1716 adds one operation to choose a profile and reconcile its members. Keep the producer → showrunner → unit director → worker hierarchy.
+- **Project started:** 2026-12-06T23:08:02.267+00:00
 - **Stack:** Python and shell in the Claude commands repository, native Claude and Codex clients, Herdr 0.9.5, and Nix on Linux and Darwin.
-- **Layout:** All phases of this plan use the Claude commands repository. The Herdr input guard uses the Nix repository at `/etc/nixos`. It is in the Nix plan `docs/plans/item1716-plan-nix.md`, outside this production.
+- **Layout:** All phases of this plan use the Claude commands repository.
 - **Key files:** The inventory below gives the source entry points for the phases of this unit. Each Work Order gives its exact write set. Installed hook and skill files come from their tracked source.
 - **Test lanes:** The Python modules keep their tests beside the source. The repository has no separate test lane for these changes.
 - **Build, test and lint:** Run the affected gate from the phase checkout after committing the candidate. It checks a separate copy. Run the named focused test in that copy. Use the repository interpreter. See `scripts/direct/verify.sh:1062`.
@@ -19,7 +20,7 @@
 
 **Test isolation for every phase.** Give each test member a fresh name and staff ID. Use a distinct `i1716-<run>-<phase>-<name>` prefix. Create its own staff row, private registry, configuration, account state, checkout and work queue. Use test parents and fixture transports on both hosts. Use a private console, List store, timers and message destinations. Refuse a group action, send, stop or write if any target falls outside the test IDs or private paths. Generate histories and pending work from test tasks. Real staff never serve as targets or controls.
 
-**Live access.** These phases use installed services or files: Phase 4; wednesday phases 3 and 4; morticia phases 6, 7 and 8; the Nix plan item1716-plan-nix.md phase 1. Phase 4 closes old admissions, retires drained roles and verifies the owner’s live guide. morticia phase 6 verifies both installed decoders before either host publishes new role keys. Other phases use private copies, including their native clients. Limit new role switches and pilot jobs to test IDs.
+**Live access.** These phases use installed services or files: Phase 4; wednesday phases 3 and 4; morticia phases 6, 7 and 8. Phase 4 closes old admissions, retires drained roles and verifies the owner’s live guide. morticia phase 6 verifies both installed decoders before either host publishes new role keys. Other phases use private copies, including their native clients. Limit new role switches and pilot jobs to test IDs.
 
 **Configuration.** List 2399 approves one section for role assignments. The following named members illustrate the syntax. Migration preserves the operator’s actual values.
 
@@ -53,7 +54,7 @@ Try the qualified key first, then a unique bare key, then the unit default. Befo
 
 **Inventory.** File references below use the Claude repository unless a host or package is named. The previous scan checked 2,960 files and found 1,493 candidates. Its line anchors use revision `6099578c78`. The inventory uses main at `be077818d3`. Local and remote main lacked the built footer at that revision. For release, enumerate all configured routes and follow resolver callers, including pages without family literals.
 
-In the Phase column, a bare number is a phase of this plan. A unit name with a number is a phase of that unit. `Nix 1` is phase 1 of the Nix plan `item1716-plan-nix.md`.
+In the Phase column, a bare number is a phase of this plan. A unit name with a number is a phase of that unit.
 
 | Phase | Source location and behavior |
 |---|---|
@@ -71,7 +72,7 @@ In the Phase column, a bare number is a phase of this plan. A unit name with a n
 
 1. Measure one native switch and one matched account move in each direction before pricing the remaining pilot.
 2. Start both timers at the operator request. Stop each timer at the first verified action on the assigned work.
-3. Include configuration publication, host confirmation, indexing, guarded stop, start and ownership proof. Record pane readiness separately.
+3. Include configuration publication, host confirmation, indexing, stop, start and ownership proof. Record pane readiness separately.
 4. Run at least 20 matched pairs per direction. Match role, work, host, history length and starting state.
 5. Cover both hosts, remote and local history, cold and warm indexes, and busy and idle members.
 6. Require median and nearest-rank p95 times to equal or beat their matched account controls in each direction.
@@ -84,7 +85,7 @@ The December 4 sample contained 37 Claude histories. Median size was 89.14 MiB, 
 
 ## Phases
 
-### Phase 1 — Route results and notices by staff identity  · status: todo
+### Phase 1 — Route results and notices by staff identity  · status: done
 
 **Depends on:** none
 
@@ -145,7 +146,7 @@ gomez phase 2 supplies the admitted operation, frozen profile and ownership fenc
 
 **Spec:**
 
-1. Back up the four continuing roles beside the AWS selection. Exclude ad hoc native sessions and role state. Their input documents and replies stay with the caller. Export the claim, pending request, owners, frozen profiles, work order, recorder pass, stage, prompts, receipts, messages, bindings and phase mappings. Include history references and extent digests. Exclude account homes, credentials and private drafts. Copy revisions to the peer in order. Report verified recoverable revision and lag.
+1. Back up the four continuing roles beside the AWS selection. Exclude ad hoc native sessions and role state. Their input documents and replies stay with the caller. Export the claim, pending request, owners, frozen profiles, work order, recorder pass, stage, prompts, receipts, messages, bindings and phase mappings. Exclude account homes, credentials and private drafts. Copy revisions to the peer in order. Report verified recoverable revision and lag.
 2. Restore outside the source tree. Fence both hosts under the claim. Compare staged records with live processes, receipts and later revisions. Import without overwriting newer evidence. Missing proof keeps dispatch fenced.
 3. Key recovery by run, phase instance, staff ID, slot, pass instance_id and delivery.completion_id. Preserve original launcher arguments, delivery line, artifact paths, prompt digests and confirmed sends. Keep legacy launcher keys. Resolve retained passes under the recorder lock before starting a pane.
 4. Rebind prompt_file and its launcher arguments together. Map the stage-two prompt, reply, ready, status, completion action and final diff separately. Regenerate the pending delivery.line with the saved completion marker. Preserve original bytes and original delivery evidence. Pass the saved UUID through assign.sh and --dispatch-id through worker.py assign. Require MatchedDispatch or its stage-two form before native startup.
@@ -168,7 +169,7 @@ gomez phase 2 supplies the admitted operation, frozen profile and ownership fenc
 - `impl` — hub: `scripts/direct/assign.py`. Own the files marked impl for recorder, hook and Herdr dispatch.
 - `test` — opens as impl. Own the files marked test for backup, restore and integration fixtures.
 
-**Constraints from prior phases:** gomez phase 2 fences watchers and supplies one operation and owner generation. morticia phase 3 requires readable predecessor extents on a surviving host. These are on `familyplan-worktree` before this phase starts: morticia phase 3 and gomez phase 2.
+**Constraints from prior phases:** gomez phase 2 fences watchers and supplies one operation and owner generation. A restored role reads only the summary and the turns since its last compaction, through the restart catch-up tool. This is on `familyplan-worktree` before this phase starts: gomez phase 2.
 
 **Acceptance gate:** Restore both native families through assign.sh after removing the original phase directory from the fixture. Use distinct partial and final diffs. Have the ordinary review worker read the delivered path. Verify the final bytes, digest and unique line. Repeat import with the watchdog active. Require original IDs, one pending send, zero accepted-stage sends and zero sends for missing or changed bytes. Run `./scripts/lib/py -m unittest scripts.backup.test_state_backup scripts.herdr.test_turn_end` and the affected gate.
 
