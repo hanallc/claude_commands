@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, parse_qsl, urlencode
 from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
-from scripts.for_you.action import ActionListItem, ActionStore, ActionStoreError, REVIEW_PATH
+from scripts.for_you.action import ActionStore, ActionStoreError, REVIEW_PATH
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_review, change_routing, investigation, proposal_issue
 from scripts.production import delivery_state, producer_map, record_store, staff, the_list, update_registration
@@ -32,6 +32,7 @@ from scripts.production.record_store import FileStamp, state_root
 from scripts.rebuild import need
 from scripts.lib import urgency
 from scripts.review_links import change_browser, change_page, console, for_you, item_links, page_frame, page_version, record_table
+from scripts.review_links.for_you_page import requester_fields
 from scripts.review_links import answer_sources, image_store, pasted_image, reply_proofs, review_items, review_link
 from scripts.review_links import new_item_dialog, review_submissions
 from scripts.review_links import question_path, question_record, review_actions, review_events, review_save_bug, send_hold, settings_page, staff_names
@@ -889,7 +890,7 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
                 else NoSnapshotListHandoffs.UNAVAILABLE)
     action_folder = ActionStore().folder
     for row in actions.rows:
-        if row.status not in ('done', 'withdrawn'):
+        if not row.question_href and row.status not in ('done', 'withdrawn'):
             with guard_source(action_folder, sources, entry=row.key):
                 items.append(review_items.for_you_item(row, members, zone=zone))
     for item in items:
@@ -1815,19 +1816,7 @@ def for_you_details(item: ReviewItem, row: for_you.ForYouRow, inputs: ReviewBody
                  if row.requests else 'Found by the system check')
         request_fields = [('Asked by', asker)]
     else:
-        request_fields = [(member.kind.capitalize(), inputs.names.html(member.id, member.name))
-                          for member in row.requester_chain]
-        if isinstance(row.item, ActionListItem):
-            label = f'item {row.item.number}'
-            target = inputs.item_targets.get(row.item.number)
-            if target is not None:
-                href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(
-                    target.keeper, target.number, only_item=True)
-                if target.closed:
-                    href += '&reveal=1'
-                label = (f'<a class="list-number-reference" data-review-item-link="" aria-haspopup="dialog"'
-                         f' href="{html.escape(href)}">{label}</a>')
-            request_fields.append(('Item', label))
+        request_fields = requester_fields(row, inputs.names, inputs.item_targets)
         request_fields.append(('Waiting work', html.escape(row.waits)))
     completion = 'Manual'
     if row.completion == 'automatic':
@@ -2886,9 +2875,6 @@ list-style:none;padding:0;margin:0}
 .review-drafts li+li{border-top:1px solid var(--line)}
 .review-drafts p{margin:4px 0 10px}
 .review-drafts p a{color:inherit;white-space:nowrap}
-#review-bug-dialog{width:min(1060px,calc(100vw - 32px))}
-#review-bug-dialog .review-bug-content{display:flex;padding:0}
-#review-bug-dialog iframe{width:100%;height:72dvh;border:0}
 .review-drafts label{display:block;font-weight:600}
 .review-drafts textarea{margin:4px 0 8px;resize:none;font-weight:400}
 .review-actions{margin-top:12px}
@@ -4661,28 +4647,8 @@ bind();
 const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds);
 const draftArea=document.querySelector('.review-drafts');
 const draftList=draftArea.querySelector('ul'),draftToggle=draftArea.querySelector('button');
-const bugDialog=document.getElementById('review-bug-dialog'),bugFrame=bugDialog.querySelector('iframe');
 const draftRows=new Map();
-let bugLink;
-bindConsoleDialog(bugDialog,()=>bugDialog.close());
-bugDialog.addEventListener('close',()=>{
- bugFrame.removeAttribute('src');
- bugLink?.focus({preventScroll:true});
- bugLink=null;
-});
-bugFrame.addEventListener('load',()=>bugFrame.contentDocument?.addEventListener('keydown',event=>{
- if(event.key==='Escape' && !event.defaultPrevented && !event.isComposing &&
-  !bugFrame.contentDocument.querySelector('dialog[open]')) bugDialog.close();
-}));
-document.addEventListener('click',event=>{
- const link=event.target.closest('a[data-review-item-link], #review-draft-list a[data-review-bug-link]');
- if(!link || event.defaultPrevented || event.button!==0 || event.metaKey || event.ctrlKey ||
-  event.shiftKey || event.altKey) return;
- event.preventDefault();
- bugLink=link;
- bugFrame.src=link.href;
- bugDialog.showModal();
-});
+''' + page_frame.LIST_ITEM_DIALOG_SCRIPT + r'''
 let openingDraftKey='';
 function setDraftListOpen(open){
  draftList.hidden=!open;
@@ -4915,8 +4881,7 @@ SHELL_TABLE = (
 DRAFT_CONTROLS = (
     '<div class="review-drafts" hidden><ul id="review-draft-list" aria-label="Unsaved Review words" tabindex="0" hidden></ul>'
     + '<button type="button" data-review-draft-toggle aria-controls="review-draft-list" aria-expanded="false"></button></div>'
-    + page_frame.console_dialog('review-bug-dialog', 'review-bug-title', 'List item',
-                                '<iframe title="List item"></iframe>', body_class='review-bug-content'))
+    + page_frame.LIST_ITEM_DIALOG)
 SHELL_PARTS = (SHELL_SEARCH, SHELL_FILTERS, SHELL_NOTICES, SHELL_TABLE, record_table.render_inline_detail(), DRAFT_CONTROLS)
 VERSION_PARTS = (change_page.DOCUMENT_ASSETS, record_table.STYLE, record_table.DATE_TIME_STYLE,
                  STYLE, CARD_REQUEST_SCRIPT, *SHELL_PARTS, SCRIPT)

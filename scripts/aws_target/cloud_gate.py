@@ -1432,12 +1432,14 @@ class GateWorker:
             if variant.instance_type in unauthorized or variant.region in unreachable or pool in refused_pools:
                 continue
             regional = regional_rows[variant.region]
+            cpu_image = (regional.get('cpu_image') if not paired
+                         and deployment.get('cpu_gate_packages') == list(values.words('packages')) else None)
             size = variant.instance_type
             subnet = {'id': variant.subnet_id, 'zone': variant.zone}
             self.box_region = ledger.text(regional, 'region')
             zone = variant.zone
             tools: tuple[str, ...] = ()
-            if private_source:
+            if private_source and not cpu_image:
                 source = gate_source.deployment_source(deployment)
                 if not isinstance(source, gate_source.CurrentFilesSource):
                     raise gate_source.GateToolsUnavailable('GateToolsUnavailable: the saved deployment has no gate tool paths')
@@ -1486,6 +1488,8 @@ class GateWorker:
                 links['source'] = url('GET', ledger.text(request, 'source_key'))
             if request.get('task') == 'paired':
                 links['paired'] = 'true'
+            if cpu_image:
+                links['image_tools'] = 'true'
             if (folder / 'module_seconds.json').is_file():
                 links['module_seconds'] = url('GET', 'requests/' + ledger.text(request, 'attempt') + '.module_seconds.json')
             policy = read_settings(self.settings_path)
@@ -1505,7 +1509,9 @@ class GateWorker:
                 'TagSpecifications': [{'ResourceType': kind, 'Tags': tags} for kind in ('instance', 'volume')],
                 'UserData': gate_box.user_data({**links, 'instance_type': size}, ledger.text(deployment, 'revision'), lifetime,
                           settings().number('log_push_s'), float(str(request['module_time_limit_s'])), tool_paths=tools)}
-            if regional.get('image'):
+            if cpu_image:
+                arguments['ImageId'] = ledger.text(regional, 'cpu_image')
+            elif regional.get('image'):
                 arguments['ImageId'] = ledger.text(regional, 'image')
             launch = {**saved_order, 'variant': offset, 'region': self.box_region, 'zone': zone, 'gate_time_limit_s': seconds,
                       'gate_time_limit_factor': factor, 'arguments': {'ClientToken': arguments['ClientToken'], 'InstanceType': size}}
@@ -1524,7 +1530,16 @@ class GateWorker:
                             cloud_progress.publish(self.sidecar, cloud_progress.CloudProgress(
                                 'requesting', self.size_vcpus, 0, self.clock(), stage='launch'))
                             self.publish_use()
-                        with self._launch_access(request, deployment):
+                        access = (gate_source.source_write_access(self.book.directory, ledger.text(deployment, 'deployment_id'))
+                                  if cpu_image else self._launch_access(request, deployment))
+                        with access:
+                            if cpu_image:
+                                live = read(self.book.directory / 'gate-deployment.json')
+                                if not any(row.get('region') == self.box_region and row.get('cpu_image') == cpu_image
+                                           for row in ledger.rows(live, 'regions')):
+                                    if not earlier_call_may_have_launched:
+                                        self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
+                                    return CloudDeclined('The CPU gate image changed. Submit the gate again.', 'aws_closed')
                             permission = self.launch_switch(request)
                             if isinstance(permission, CloudDeclined):
                                 if not earlier_call_may_have_launched:
@@ -1810,7 +1825,7 @@ class GateWorker:
                                     pass
                             return {'status': RetryableCloudFailure.BOX.value, 'reason': reason}
                         if result_key in etags and self.download(bucket, result_key, folder / RESULT_FILE):
-                            received_at = int(self.clock())
+                            received_at = self.clock()
                             result = read(folder / RESULT_FILE)
                             try:
                                 validate_result(result, request, instance=instance)
@@ -1818,16 +1833,25 @@ class GateWorker:
                                 return {'status': RetryableCloudFailure.BOX.value, 'reason': str(error)}
                             if not self.download(bucket, log_key, folder / 'gate.log'):
                                 raise ValueError('The final log is absent')
-                            if request.get('task') == 'paired' and any(
-                                    sample['instance_type'] != arguments['InstanceType'] for sample in ledger.rows(result, 'runs')):
-                                raise ValueError('The sample instance type differs from the launch')
-                            if request.get('task') == 'paired':
+                            paired = request.get('task') == 'paired'
+                            if paired:
+                                if any(sample['instance_type'] != arguments['InstanceType']
+                                       for sample in ledger.rows(result, 'runs')):
+                                    raise ValueError('The sample instance type differs from the launch')
                                 # Validation names the box in each sample; the outcome reads this file.
                                 save(folder / RESULT_FILE, result)
-                            result_seen_at = received_at
+                            row = result
+                            result_seen_at = int(received_at)
+                            if not paired and 'result_put_started_at' in result:
+                                try:
+                                    save(folder / RESULT_FILE, {**result, 'result_received_at': received_at})
+                                except OSError as error:
+                                    with suppress(OSError):
+                                        detail = ' '.join(str(error).split())
+                                        print(f'Cannot save the cloud gate result receipt. {detail}',
+                                              file=sys.stderr, flush=True)
                             self.record_launch(request, ledger.text(arguments, 'InstanceType'), '', 'finished',
                                                gate_s=float(str(result['gate_s'])))
-                            row = result
                             self.publish_log(folder)
                             break
                         if result_key not in etags and log_changed and self.download(bucket, log_key, folder / 'gate.log'):

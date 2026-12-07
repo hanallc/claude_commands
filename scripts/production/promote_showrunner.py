@@ -36,7 +36,7 @@ from scripts.production import showrunners
 from scripts.production import unit_effort
 from scripts.production import unit_lookup
 from scripts.message import sessions
-from scripts.lib import unit_runs
+from scripts.lib import build_folders, unit_runs
 from scripts.herdr import herdr, pane_launch
 from scripts.production.session_pane import HerdrFailure, read_place
 from scripts.production.production_doc import Production, ProductionDocument, Refusal, read_new_production, read_production
@@ -399,66 +399,66 @@ def _main(argv: list[str]) -> int:
     if parent_row is None:
         print(f"promote_showrunner: {promotion.parent.name}: native showrunner identity is missing", file=sys.stderr)
         return 2
-    _ = staff_sources.ensure_staff_showrunner(promotion.parent, runtime_id=parent_row.current_session)
-    was_pending = pending.exists()
-    if not was_pending:
-        save_promotion(promotion, target_directory)
-    try:
-        current = unit_lookup.labeled_session(promotion.parent.name, unit) if was_pending else promotion.marked
-        if current is not None and isinstance(current.claude, unit_lookup.LiveClaude) and current.claude.session_id != promotion.claude.session_id:
-            raise Refusal(f"{unit} now runs a different conversation; kept its promotion record")
-        stopped = stop(promotion._replace(marked=current, claude=current.claude)
-            if current is not None and isinstance(current.claude, unit_lookup.LiveClaude) else promotion)
-    except (OSError, Refusal) as refusal:
-        print(f"promote_showrunner: {refusal}", file=sys.stderr)
-        return 2
-    if not stopped:
-        print(f"{unit}: stop is not proved; promotion remains pending")
-        return 1
-    native = staff.native_id(promotion.claude.session_id)
-    document = staff.LiveDoc(remote.local_machine(), promotion.child.doc.resolve())
-    retained = record.by_current_session(native)
-    if (retained is not None and retained.kind == "showrunner"
-            and (retained.name, retained.parent, retained.doc) == (promotion.child.name, staff.ReportsTo(parent_row.id), document)):
-        print("unchanged", file=sys.stderr)
-        new_member = staff_sources.MemberFound(staff_sources.ensure_staff_showrunner(promotion.child))
-    else:
+    with build_folders.hold_checkout_publication(promotion.worktree):
+        _ = staff_sources.ensure_staff_showrunner(promotion.parent, runtime_id=parent_row.current_session)
+        was_pending = pending.exists()
+        if not was_pending:
+            save_promotion(promotion, target_directory)
+        try:
+            current = unit_lookup.labeled_session(promotion.parent.name, unit) if was_pending else promotion.marked
+            if current is not None and isinstance(current.claude, unit_lookup.LiveClaude) and current.claude.session_id != promotion.claude.session_id:
+                raise Refusal(f"{unit} now runs a different conversation; kept its promotion record")
+            stopped = stop(promotion._replace(marked=current, claude=current.claude)
+                if current is not None and isinstance(current.claude, unit_lookup.LiveClaude) else promotion)
+        except (OSError, Refusal) as refusal:
+            print(f"promote_showrunner: {refusal}", file=sys.stderr)
+            return 2
+        if not stopped:
+            print(f"{unit}: stop is not proved; promotion remains pending")
+            return 1
+        native = staff.native_id(promotion.claude.session_id)
+        document = staff.LiveDoc(remote.local_machine(), promotion.child.doc.resolve())
+        retained = record.by_current_session(native)
+        previous = (retained.worktree if retained is not None and isinstance(retained.worktree, staff.PresentWorktree)
+                    else staff.PresentWorktree(remote.local_machine(), promotion.worktree))
         new_member = staff_sources.MemberFound(staff.promote_unit(
             retained.id if retained is not None else native, name=promotion.child.name, parent=parent_row.id,
-            doc=document, showrunner_log=promotion.child.log_binding))
-    try:
-        from scripts.production import showrunner_parent
-        showrunner_parent.save_notice(promotion.child.name, showrunner_parent.PendingParentNotice("attach", promotion.parent.name))
-        if was_pending and showrunners.current_name(promotion.child.name):
-            started = showrunners.main(["attach", promotion.child.name, promotion.parent.name])
-        else:
-            observed = sessions.session_liveness(promotion.claude.session_id) if was_pending else sessions.SessionNotLive()
-            if isinstance(observed, sessions.SessionLivenessUnknown):
-                raise Refusal(f"cannot tell whether session {promotion.claude.session_id} runs: {observed.reason}")
-            if isinstance(observed, sessions.LiveSessionProcess):
-                started = finish_child(promotion, target_directory, pending, observed.pid)
+            doc=document, showrunner_log=promotion.child.log_binding, previous=previous))
+        if retained is not None and retained.kind == "showrunner":
+            new_member = staff_sources.MemberFound(staff_sources.ensure_staff_showrunner(promotion.child))
+        try:
+            from scripts.production import showrunner_parent
+            showrunner_parent.save_notice(promotion.child.name, showrunner_parent.PendingParentNotice("attach", promotion.parent.name))
+            if was_pending and showrunners.current_name(promotion.child.name):
+                started = showrunners.main(["attach", promotion.child.name, promotion.parent.name])
             else:
-                started = add_showrunner.main(["--production", promotion.child.name, "--model", model,
-                                               "--effort", effort, "--resume", promotion.claude.session_id,
-                                               "--cwd", str(promotion.worktree), "--config-dir", str(target_directory)])
-    except (staff.StaffRefused, staff.StaffUnreadable):
-        raise
-    except (Refusal, OSError, herdr_types.HerdrFailure) as error:
-        print(f"promote_showrunner: {error}", file=sys.stderr)
-        return 1
-    if started == 2:
-        print(f"{unit} is stopped and did not start as a showrunner. "
-              + f"Bring it back as the unit it was with: {restore_line(promotion)}")
-        return 1
-    code = finish(promotion, started, moved)
-    if code == 0:
-        code = int(worker.restore(new_member.row.id))
-    if code == 0:
-        fields = cast(dict[str, object], json.loads(pending.read_text(encoding="utf-8")))
-        _ = fields.pop("showrunner_log", None)
-        completion_receipt.write_receipt(pending.with_suffix(".done.json"), new_member.row.id, fields)
-        pending.unlink(missing_ok=True)
-    return code
+                observed = sessions.session_liveness(promotion.claude.session_id) if was_pending else sessions.SessionNotLive()
+                if isinstance(observed, sessions.SessionLivenessUnknown):
+                    raise Refusal(f"cannot tell whether session {promotion.claude.session_id} runs: {observed.reason}")
+                if isinstance(observed, sessions.LiveSessionProcess):
+                    started = finish_child(promotion, target_directory, pending, observed.pid)
+                else:
+                    started = add_showrunner.main(["--production", promotion.child.name, "--model", model,
+                                                   "--effort", effort, "--resume", promotion.claude.session_id,
+                                                   "--cwd", str(promotion.worktree), "--config-dir", str(target_directory)])
+        except (staff.StaffRefused, staff.StaffUnreadable):
+            raise
+        except (Refusal, OSError, herdr_types.HerdrFailure) as error:
+            print(f"promote_showrunner: {error}", file=sys.stderr)
+            return 1
+        if started == 2:
+            print(f"{unit} is stopped and did not start as a showrunner. "
+                  + f"Bring it back as the unit it was with: {restore_line(promotion)}")
+            return 1
+        code = finish(promotion, started, moved)
+        if code == 0:
+            code = int(worker.restore(new_member.row.id))
+        if code == 0:
+            fields = cast(dict[str, object], json.loads(pending.read_text(encoding="utf-8")))
+            _ = fields.pop("showrunner_log", None)
+            completion_receipt.write_receipt(pending.with_suffix(".done.json"), new_member.row.id, fields)
+            pending.unlink(missing_ok=True)
+        return code
 
 
 def finish(promotion: Promotion, started: int, moved: str) -> int:

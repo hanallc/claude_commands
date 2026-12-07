@@ -26,6 +26,15 @@ QUESTION_WAITING = "The {owner_role} will answer this"
 LIST_PAGE_PATH = "/console/list.html"
 STUDIO_PAGE_PATH = "/console/studio.html"
 
+# Lucide pencil from github.com/lucide-icons/lucide/blob/main/icons/pencil.svg.
+EDIT_PENCIL = (
+    '<svg class="lucide lucide-pencil" width="15" height="15" viewBox="0 0 24 24"'
+    ' fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"'
+    ' aria-hidden="true" focusable="false">'
+    '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352'
+    'a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg>'
+)
+
 
 def list_row_toggle(number: str, label: str, **attributes: str) -> str:
     """Render the button that opens and closes a List row."""
@@ -991,6 +1000,38 @@ function bindConsoleDialog(dialog,close){
 
 
 CONSOLE_DIALOG_ASSETS = f'<style>{CONSOLE_DIALOG_STYLE}</style><script>{CONSOLE_DIALOG_SCRIPT}</script>'
+
+
+LIST_ITEM_DIALOG = (
+    '<style>#review-bug-dialog{width:min(1060px,calc(100vw - 32px))}'
+    + '#review-bug-dialog .review-bug-content{display:flex;padding:0}'
+    + '#review-bug-dialog iframe{width:100%;height:72dvh;border:0}</style>'
+    + console_dialog('review-bug-dialog', 'review-bug-title', 'List item',
+                     '<iframe title="List item"></iframe>', body_class='review-bug-content'))
+
+LIST_ITEM_DIALOG_SCRIPT = r'''
+const bugDialog=document.getElementById('review-bug-dialog'),bugFrame=bugDialog.querySelector('iframe');
+let bugLink;
+bindConsoleDialog(bugDialog,()=>bugDialog.close());
+bugDialog.addEventListener('close',()=>{
+ bugFrame.removeAttribute('src');
+ bugLink?.focus({preventScroll:true});
+ bugLink=null;
+});
+bugFrame.addEventListener('load',()=>bugFrame.contentDocument?.addEventListener('keydown',event=>{
+ if(event.key==='Escape' && !event.defaultPrevented && !event.isComposing &&
+  !bugFrame.contentDocument.querySelector('dialog[open]')) bugDialog.close();
+}));
+document.addEventListener('click',event=>{
+ const link=event.target.closest('a[data-review-item-link], #review-draft-list a[data-review-bug-link]');
+ if(!link || event.defaultPrevented || event.button!==0 || event.metaKey || event.ctrlKey ||
+  event.shiftKey || event.altKey) return;
+ event.preventDefault();
+ bugLink=link;
+ bugFrame.src=link.href;
+ bugDialog.showModal();
+});
+'''
 
 
 def review_action_groups(closing_buttons: str, returning_buttons: str, later_controls: str = "", *,

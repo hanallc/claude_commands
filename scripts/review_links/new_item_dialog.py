@@ -1028,6 +1028,12 @@ def read_words(value: object, label: str, maximum: int | None = None, *,
     return f"Enhancement: {words.lstrip()}" if kind == "enhancement" else words
 
 
+def submitted_title(words: str, kind: object) -> str:
+    """Read the title line before Review shortens it."""
+    title = next((line.strip() for line in words.splitlines() if line.strip()), "")
+    return f"Enhancement: {title}" if title and kind == "enhancement" else title
+
+
 MOCKUP_FIRST = ("Mockup first: register one dark desktop picture for this item on the Mockups page. "
                 + "Build nothing before nate answers it.")
 NO_MOCKUP = "No mockup."
@@ -3010,6 +3016,7 @@ function bindDraft(dialog, fresh = false) {
     discardCapture(!onList);
     showSentDetails();
    } else if (failure?.definiteRefusal) {
+    if (!hadEarlierSend && !failure.filedId && captureSession) captureSession.sent = false;
     if (!failure.staleToken || !hadEarlierSend) {
      const recovering = isRecovering();
      clearSubmittedDraft();

@@ -612,7 +612,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
        'Both edits finish in order and the field stays ready.');
 """)
         saved = the_list.load(MORTY.id, item.id)
-        self.assertEqual([entry.what for entry in saved.log[-2:]], [
+        self.assertEqual([entry.what for entry in saved.log if isinstance(entry.what, the_list.TagsChanged)][-2:], [
             the_list.TagsChanged((the_list.Tag("first tag"),)),
             the_list.TagsChanged((the_list.Tag("first tag"), the_list.Tag("second tag")))])
 

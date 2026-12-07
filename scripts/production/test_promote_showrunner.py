@@ -24,7 +24,7 @@ from unittest import mock
 
 
 from scripts.production import add_showrunner
-from scripts.production import production_doc, promote_showrunner
+from scripts.production import promote_showrunner
 from scripts.production import showrunners, worker
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.agents import stop_resume
@@ -40,8 +40,7 @@ from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.whoami import account
 
 from scripts.production.staff_test_support import StaffTestCase
-from scripts.production.add_showrunner_test_support import write_guard_proof
-from scripts.production.production_names import GUARD_READY_FILE, LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
+from scripts.production.production_names import LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
 from scripts.production import staff, staff_sources, unit_config
 from scripts.production.fake_unit_host import process, private_process_registry
 
@@ -252,12 +251,15 @@ class PromoteShowrunnerTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        from scripts.production.staff_test_support import private_publication_peer
+
         self.staff = StaffTestCase()
         self.staff.setUp()
         self.addCleanup(self.staff.doCleanups)
         configuration = Path(os.environ["CONF_DIR"])
         _ = write_config_fixture(configuration / "showrunners.conf", "faults_to=fixture\nalways=\n")
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(private_publication_peer(self.root))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **fixture_git_environment(self.root), "GIT_CONFIG_SYSTEM": os.devnull,
             "CONF_DIR": str(configuration),
@@ -286,8 +288,6 @@ class PromoteShowrunnerTests(unittest.TestCase):
                             str(self.child_integration), "main"], check=True, capture_output=True)
         self.child_doc = self.worktree / f"future-production{LIVE_DOCUMENT_SUFFIX}"
         self.write_child_doc(self.child_doc)
-        write_guard_proof(self.root, self.root / "showrunner-state", self.worktree)
-        _ = self.enterContext(mock.patch.object(production_doc, "GUARD_REPOSITORY", self.worktree))
         self.staff.register_production("parent", self.parent_doc)
         parent_row = fixture_member("showrunner", name="parent", doc=staff.LiveDoc("natedev", self.parent_doc))
         _ = fixture_member("unit", name="demo", parent=parent_row.id, runtime_id=SESSION,
@@ -424,16 +424,6 @@ class PromoteShowrunnerTests(unittest.TestCase):
         worker = fixture_member("worker", name="impl1", parent=unit.id)
         plan = self.worktree / "plan.md"
         plan_bytes = plan.read_bytes()
-        proof = self.root / "showrunner-state" / GUARD_READY_FILE
-        saved = proof.read_bytes()
-        proof.unlink()
-        with self.subTest(guard_proof=False):
-            code, output, errors = self.run_main()
-            self.assertEqual(code, 2, output + errors)
-            self.assertIn(GUARD_READY_FILE, errors)
-            self.assert_nothing_stopped()
-            self.assertEqual(staff.by_id(unit.id), unit)
-        _ = proof.write_bytes(saved)
         code, output, errors = self.run_main()
         self.assertEqual(code, 0, output + errors)
         self.assert_native_promotion(unit)
@@ -462,10 +452,12 @@ class PromoteShowrunnerTests(unittest.TestCase):
             before = self.staff.staff_file.read_bytes()
 
             def interrupted(identity: staff.StaffId, *, name: str, parent: staff.StaffId,
-                            doc: staff.LiveDoc, showrunner_log: staff.ShowrunnerLog) -> staff.StaffRow:
+                            doc: staff.LiveDoc, showrunner_log: staff.ShowrunnerLog,
+                            previous: staff.PresentWorktree | staff.WorktreeUnfilled) -> staff.StaffRow:
                 self.assertEqual(identity, unit.id)
                 if after:
-                    _ = original(identity, name=name, parent=parent, doc=doc, showrunner_log=showrunner_log)
+                    _ = original(identity, name=name, parent=parent, doc=doc,
+                                 showrunner_log=showrunner_log, previous=previous)
                 raise RuntimeError("stopped at native promotion")
 
             with mock.patch.object(staff, "promote_unit", side_effect=interrupted):

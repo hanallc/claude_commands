@@ -1106,16 +1106,23 @@ def local_time(stamp: str) -> str:
 
 
 def registry_assignments() -> dict[str, str]:
-    """[assignments] in the registry: function, or exact-task override, -> family."""
+    """Read the family for each assignment and canonical role profile."""
     rows = models_registry.parse_registry(models_registry.registry_text())
-    return rows.get("assignments", {})
+    assignments = rows.get("assignments", {}).copy()
+    for key, value in rows.get("roles", {}).items():
+        assignments[key] = value.partition(":")[0]
+    return assignments
 
 
-def codex_work(assignments: dict[str, str]) -> list[str]:
-    """Codex rows the Claude switch can move; a function with no [<function>.claude] set stays on Codex."""
+def codex_work(assignments: dict[str, str], *, switchable_only: bool = False) -> list[str]:
+    """Find Codex work that can use Claude."""
     sections = models_registry.parse_registry(models_registry.registry_text())
+    profiles = sections.get("roles", {})
+    installed = sections.get("assignments", {})
     return [key for key, family in assignments.items()
-            if family == "codex" and f"{key.partition('.')[0]}.claude" in sections]
+            if family == "codex"
+            and ((f"{key.partition('.')[0]}.claude" in sections and (not switchable_only or installed.get(key) == "codex"))
+                 or (not switchable_only and key in profiles and key.startswith("worker.")))]
 
 
 def edit_registry(editor: str, *args: str) -> str | None:
@@ -1229,7 +1236,7 @@ def switch_to_claude(state: State, note: AgentNote, stamp: str, owner: agent_acc
             route = role_map.NamedWorkersClaudeAccount(claude_account.label, hold.until)
         else:
             route = role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT
-        on_codex = codex_work(registry_assignments())
+        on_codex = codex_work(registry_assignments(), switchable_only=True)
         if on_codex:
             previous_route = role_map.read_role_map().workers_claude
             role_map.write_role_map(role_map.WorkersClaudeRouteChange(route, reason, stamp))

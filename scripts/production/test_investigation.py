@@ -81,6 +81,22 @@ class InvestigationTests(unittest.TestCase):
             self.assertIn("unreviewed: reviewer unavailable", (directory / "review.jsonl").read_text())
             reader.assert_called_once()
 
+    def test_answer_saves_an_edit_after_one_model_refusal(self) -> None:
+        report = investigation.file(OWNER.id, "Find the cause", "Which check failed?",
+                                    waiting_why="The owner answers.")
+        first = "The check failed."
+        revised = "The display check failed."
+        with patch.object(review, "review_question",
+                          return_value=review.QuestionReviewFailed(first, ("Name the check.",))) as reader:
+            code, _, errors = self.command("answer", "--id", report.id, "--text", first)
+            self.assertEqual(code, 1)
+            self.assertIn("Name the check.", errors)
+            self.assertEqual(investigation.load(OWNER.id, report.id), report)
+            code, _, errors = self.command("answer", "--id", report.id, "--text", revised)
+            self.assertEqual(code, 0, errors)
+            self.assertEqual(investigation.load(OWNER.id, report.id).answer, revised)
+            reader.assert_called_once()
+
     def test_answer_reviews_without_the_owner_lock_and_refuses_a_changed_record(self) -> None:
         report = investigation.file(OWNER.id, "Find the cause", "Which check failed?",
                                     waiting_why="The owner answers.")
@@ -152,6 +168,15 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual((first.id, second.id), ("I1", "I2"))
         self.assertEqual(investigation.load(OTHER.id, first.id), first)
         self.assertEqual(investigation.load(OWNER.id, second.id), second)
+
+    def test_file_refuses_a_long_title_before_it_saves(self) -> None:
+        _ = write_config_fixture(self.root / "config" / "the_list.conf", "max_chars.title=200\n")
+        result, output, errors = self.command("file", "--title", "Find the cause ".ljust(201, "x"),
+                                              "--question", "Why did it stop?")
+        self.assertEqual((result, output), (1, ""), errors)
+        self.assertIn("A title has 201 characters. The limit is 200.", errors)
+        self.assertEqual(investigation.records(OWNER.id), [])
+        self.assertEqual(the_list.records(LIST_KEEPER.id), [])
 
     def test_file_refuses_an_unreadable_staff_record(self) -> None:
         _ = (self.root / "staff.json").write_text("invalid staff record")

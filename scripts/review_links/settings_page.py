@@ -373,7 +373,7 @@ def unlock_card() -> str:
                                       step=setting.step, value=live, live=live, decimals=0)
             + setting_controls.go_button("github-unlock-go", "Go", page=console_tune.SETTINGS_PAGE,
                                          key=github_unlock.UNLOCK_DAYS_KEY)
-            + '</div>' + (f'<ul class="unlock-machines">{machines}</ul>' if machines else '')
+            + f'</div><ul class="unlock-machines">{machines}</ul>'
             + '<p class="unlock-note">Each machine uses the new time at its next relock check, '
             + 'a few minutes later. A Go does not need github-warmup. '
             + 'A machine that is locked stays locked until you run github-warmup on it.</p>'
@@ -438,6 +438,7 @@ background:none}
 #github-unlock .card-help{color:var(--ink-2);font-size:15px}
 .unlock-control{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:16px;margin-top:14px}
 .unlock-machines{list-style:none;margin:14px 0 0;padding:0;border-top:1px solid var(--line)}
+.unlock-machines:empty{display:none}
 .unlock-machines li{display:grid;grid-template-columns:96px minmax(0,1fr);gap:12px;padding:8px 0;
 border-bottom:1px solid var(--line);font-size:15px}
 .unlock-machines span{color:var(--ink-2)}
@@ -571,7 +572,22 @@ UNLOCK_SCRIPT = r'''
 (() => {
  const root=document.getElementById('github-unlock-days'), go=document.getElementById('github-unlock-go');
  if(!root || !go) return;
+ const card=document.getElementById('github-unlock');
  const slider=pageSettingControls.connectSlider(root);
+ let newestRead=0;
+ go.addEventListener('setting-saved',async()=>{
+  const read=++newestRead;
+  try{
+   const response=await fetch(location.href,{cache:'no-store'});
+   if(!response.ok) throw new Error('Settings could not be read.');
+   const page=new DOMParser().parseFromString(await response.text(),'text/html');
+   const machines=page.querySelector('#github-unlock .unlock-machines');
+   if(!machines) throw new Error('GitHub unlock could not be read.');
+   if(read===newestRead) card.querySelector('.unlock-machines').replaceWith(machines);
+  }catch(_){
+   if(read===newestRead) location.reload();
+  }
+ });
  pageSettingControls.connectGo(go,slider,null,()=>({
   summary:'Change from '+slider.format(slider.live)+' to '+slider.format(slider.value)+' days.'
  }));

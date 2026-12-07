@@ -29,7 +29,7 @@ usage() {
         [[ "$switched" == "codex" ]] && ex_other="claude" || ex_other="codex"
     fi
     if [[ -n "$fn" ]]; then
-        family="$(_models_registry_get assignments "$fn")"
+        family="$(_agents_active_family "$fn" "")"
         if [[ -n "$family" ]]; then
             ex_fn="$fn"
             [[ "$family" == "codex" ]] && ex_other="claude" || ex_other="codex"
@@ -115,11 +115,7 @@ codex_config_note() {
 # Whether a tier written for <function> (or <function>.<subtask>) runs today.
 tier_liveness() {
     local fn="$1" subtask="${2:-}" raw
-    if [[ -n "$subtask" ]]; then
-        raw="$(_agents_active_family "$fn" "$subtask")"
-    else
-        raw="$(_models_registry_get assignments "$fn")"
-    fi
+    raw="$(_agents_active_family "$fn" "$subtask")"
     if [[ "$raw" == "codex" ]]; then
         echo "live"
     else
@@ -162,6 +158,7 @@ set_tier() {
 }
 
 default_models_main() {
+local fn row role_key profile pair family
 if [[ "$#" -eq 0 ]]; then
     agents_list_assignments
     echo ""
@@ -214,8 +211,28 @@ elif [[ "$#" -eq 2 ]]; then
         set_tier "$2" "$1"
         fn="${1%%.*}"
     elif [[ "$1" == *.* ]]; then
-        agents_set_row "$1" "$2"
         fn="${1%%.*}"
+        role_key="$(agents_role_key "$fn" "${1#*.}")" || role_key=""
+        profile=""
+        [[ -z "$role_key" ]] || profile="$(_models_registry_get roles "$role_key")"
+        if [[ -n "$profile" ]]; then
+            pair="$2"
+            family="$(_agents_agent_families_inline "${pair%%:*}")"
+            if [[ "$family" != claude && "$family" != codex ]]; then
+                printf 'ERROR: unknown or ambiguous model %s.\n' "${pair%%:*}" >&2
+                return 1
+            fi
+            if [[ "${profile%%:*}" == "$family" ]]; then
+                [[ "$pair" == *:* ]] || pair="$pair:"
+                agents_set_role_profile "$role_key" "$family:$pair"
+                printf '# updated roles.%s\n' "$role_key"
+                agents_list_function "$fn"
+                echo ""
+                usage "$fn"
+                return
+            fi
+        fi
+        agents_set_row "$1" "$2"
         row="[$fn.$AGENT_ROW_FAMILY] $1"
         [[ "$fn" != cli ]] || row="cli.${1#*.}.$AGENT_ROW_FAMILY.model"
         if [[ "$AGENT_ROW_ACTIVE" == "yes" ]]; then
