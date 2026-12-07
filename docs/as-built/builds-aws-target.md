@@ -1857,7 +1857,8 @@ The AWS Price List provides each regional rate.
 
 Approved `up` uses the existing regional image copy path for each configured region outside Ohio.
 The scaler policy permits both sets of AMIs until the regional stacks are ready and the launch record names the new AMIs.
-Then the command removes the old permissions, deregisters superseded CPU AMIs, and deletes their snapshots.
+Then the command removes the old permissions.
+It deregisters the recorded superseded CPU AMIs and deletes their snapshots in Ohio and each region with a published replacement.
 The command keeps the cost of the previous snapshots in the fixed inventory until cleanup.
 Run the same approved `up` command again if a copy or deletion stops before completion.
 Running instances retain their own root volumes during this cleanup.
@@ -2208,10 +2209,25 @@ The next invocation uses a new token after either task failure state.
 
 Setup completes when EC2 reports the registered image and the same data attachment.
 It requests a stop, closes the reservation, saves the image and guest digest, and removes the hold.
+Approved setup then removes old Hana AMIs and their unshared snapshots in the Hana region.
+It selects images in the account with the deployment cost tag and a `nixos-hana-` name.
+It keeps AMIs in use by an EC2 instance, the saved setup image, and the saved registration.
+It also keeps snapshots that a retained image or a pending registration uses.
+If a deletion fails, the saved cleanup record lets the command retry it.
 If the box already uses the registered image, approved setup records its verified digest without replacing the root volume.
 The controller completes the stop if EC2 still reports a running box.
 If replacement execution exits early, setup requests a stop and leaves the reservation open.
 If preflight refuses a rerun, only the controller can request a stop.
+
+To remove unused Hana images already in the Hana region, review the plan and approve the same command.
+
+```sh
+scripts/lib/py scripts/aws_target/deploy.py remove-images --workload hana
+scripts/lib/py scripts/aws_target/deploy.py remove-images --workload hana --approve-destroy
+```
+
+The plan prints the selection rules without AWS credentials.
+The approved command uses the same selection and deletion rules as Hana setup.
 
 ## Hana source transport
 

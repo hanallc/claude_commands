@@ -1237,6 +1237,7 @@ class Deployment:
                     if isinstance(plan, plan_run.ApprovedSetup):
                         if saved.get('image') != registered.image or saved.get('guest_digest') != registered.digest.value:
                             _save_hana_setup_image(path, saved, registered)
+                        self._retire_hana_images(api, 'hana-setup')
                         self._print_hana_image_status(saved, workload)
                     return True
                 view = self._hana_policy_stack(api, settings, saved, ownership)
@@ -1265,6 +1266,7 @@ class Deployment:
             checks = self._hana_check_times(run_timeout, workload.whole('stop_poll_seconds'))
             root = hana_replacement.RootReplacement(self.directory, self._hana_provider().api.in_region(box.region), box)
             root.apply(attempt, spending, self.clock, run_timeout, checks, publish)
+            self._retire_hana_images(api, 'hana-setup')
             return True
         except (hana_image.ImageRefused, hana_replacement.ReplacementRefused, plan_run.PlanRefused,
                 plan_identity.PlanIdentityRefused, DeploymentRefused):
@@ -2766,6 +2768,41 @@ class Deployment:
               if removed else 'remove-images: nothing to remove; gates boot from the official image in the home region')
         return True
 
+    def remove_hana_images(self, *, approve_destroy: bool = False) -> bool:
+        if not approve_destroy:
+            print(teardown.HANA_IMAGES_DRY_RUN)
+            return True
+        self._check_credentials()
+        workload = conf.read_or_repository('hana_aws')
+        settings = replace(read_deployment_settings(self.settings_path), region=workload.text('region'),
+                           timeout_s=workload.whole('aws_timeout_s'))
+        with self._require_hana_control('remove-images --workload hana'):
+            self._retire_hana_images(self._api(settings), 'remove-images --workload hana')
+        return True
+
+    def _retire_hana_images(self, api: AwsCli, command: str) -> None:
+        try:
+            tag = conf.read(self.settings_path)
+            keep_images: set[str] = set()
+            keep_snapshots: set[str] = set()
+            for name in (Path('hana/setup.json'), hana_image.RECORD):
+                try:
+                    saved = remote.read_record(self.directory / name)
+                except FileNotFoundError:
+                    continue
+                if 'image' in saved:
+                    keep_images.add(ledger.text(saved, 'image'))
+                if name == hana_image.RECORD and saved.get('state') == 'pending':
+                    keep_snapshots.add(ledger.text(saved, 'snapshot'))
+            if teardown.remove_hana_images(api, self.directory, tag.text('cost_explorer_tag_key'),
+                    tag.text('cost_explorer_tag_value'), keep_images=keep_images, keep_snapshots=keep_snapshots):
+                print(f'{command}: removed the old Hana images and snapshots')
+            elif command != 'hana-setup':
+                print(f'{command}: no unused Hana images or snapshots to remove')
+        except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
+            raise DeploymentRefused(f'{command}: Hana image cleanup failed. {error}\n'
+                                    + 'Retry with deploy.py remove-images --workload hana --approve-destroy.') from None
+
     def _gate_change(self, api: AwsCli, stack_id: str, template: Path, changes: list[dict[str, object]]) -> None:
         name = 'gate-' + uuid4().hex
         executed = False
@@ -4059,7 +4096,8 @@ def main() -> int:
                 raise DeploymentRefused('retire-gate-regions requires the gates workload.')
             deploy.retire_gate_regions(approve_destroy=args.approve_destroy)
         elif args.command == 'remove-images':
-            return 0 if deploy.remove_images(approve_destroy=args.approve_destroy) else 1
+            remove = deploy.remove_hana_images if args.workload == 'hana' else deploy.remove_images
+            return 0 if remove(approve_destroy=args.approve_destroy) else 1
         elif args.command == 'prices':
             deploy.prices()
         elif args.command == 'quota-request':

@@ -1,7 +1,7 @@
 """Remove the target while retaining its spending evidence and encrypted credentials."""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from decimal import Decimal
@@ -42,6 +42,11 @@ remove-images would keep the old image launchable until gate-deployment.json nam
 remove-images would delete the saved home gate images, their snapshots, and their cost rows.
 remove-images would delete the former builder image, its snapshot, and image.json.
 Run deploy.py remove-images --approve-destroy to stop the snapshot charges.'''
+
+HANA_IMAGES_DRY_RUN = '''remove-images --workload hana would check the Hana region for images with the deployment tag and Hana image name.
+It would keep images in use and the saved Hana registration.
+It would deregister the other matching images and delete their unshared snapshots.
+Run deploy.py remove-images --workload hana --approve-destroy to remove those images and snapshots.'''
 
 
 @dataclass(frozen=True)
@@ -608,6 +613,9 @@ def remove_regional_images(api: AwsCli, directory: Path,
     """Remove the images and snapshots in the selected scope."""
     image_path = directory / 'regional-images.json'
     images = remote.read_record(image_path) if image_path.exists() else {}
+    replacement_regions: set[str] = set()
+    if isinstance(scope, SupersededCpuImages):
+        replacement_regions = {region for region, _ in scope.keep}
     changed = False
     for identity in tuple(images):
         if identity not in images:
@@ -618,6 +626,7 @@ def remove_regional_images(api: AwsCli, directory: Path,
             continue
         if isinstance(scope, SupersededCpuImages) and (
                 row.get('cpu_gate') is not True or (region, str(row.get('image', ''))) in scope.keep
+                or replacement_regions and region not in replacement_regions
                 or scope.preserve_home and region == api.region):
             continue
         changed = remove_saved_image(api.in_region(region), image_path, images, identity, scope) or changed
@@ -654,8 +663,45 @@ def image_snapshots(images: tuple[dict[str, object], ...]) -> tuple[str, ...]:
                  for mapping in ledger.rows(image, 'BlockDeviceMappings') if mapping.get('Ebs'))
 
 
+def remove_hana_images(api: AwsCli, directory: Path, tag_key: str, tag_value: str, *,
+                       keep_images: set[str], keep_snapshots: set[str]) -> bool:
+    """Remove tagged Hana images and resume snapshot deletions in this region."""
+    path = directory / 'hana' / 'retiring-images.json'
+    pending = remote.read_record(path) if path.exists() else {}
+    observed = {ledger.text(row, 'ImageId'): row for row in ledger.rows(api.call(
+        'describe-images', '--owners', 'self', '--include-deprecated', '--include-disabled'), 'Images')}
+    owned = {image for image, row in observed.items() if str(row.get('Name', '')).startswith('nixos-hana-')
+             and 'Tags' in row and any(tag.get('Key') == tag_key and tag.get('Value') == tag_value
+                                       for tag in ledger.rows(row, 'Tags'))}
+    saved = {ledger.text(row, 'image') for value in pending.values()
+             if (row := ledger.mapping(value)).get('region') == api.region}
+    # Keep untagged images even if a prior run saved them for removal.
+    candidates = (owned | (saved - observed.keys())) - keep_images
+    if not candidates:
+        return False
+    reservations = ledger.rows(api.call('describe-instances', '--filters',
+        'Name=image-id,Values=' + ','.join(sorted(candidates)),
+        'Name=instance-state-name,Values=pending,running,shutting-down,stopping,stopped'), 'Reservations')
+    candidates -= {ledger.text(instance, 'ImageId') for row in reservations
+                   for instance in ledger.rows(row, 'Instances')}
+    if not candidates:
+        return False
+    protected = keep_snapshots.union(image_snapshots(tuple(row for image, row in observed.items()
+                                                           if image not in candidates)))
+    identities = [f'{api.region}:{image}' for image in sorted(candidates)]
+    for image in candidates & owned:
+        _ = pending.setdefault(f'{api.region}:{image}', {'region': api.region, 'image': image,
+            'snapshots': list(image_snapshots((observed[image],)))})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(path, json.dumps(pending, sort_keys=True) + '\n')
+    for identity in identities:
+        _ = remove_saved_image(api, path, pending, identity, AllSavedImages(), protected_snapshots=protected)
+    return True
+
+
 def remove_saved_image(target: AwsCli, path: Path, images: dict[str, object], identity: str,
-                       scope: AllSavedImages | SupersededCpuImages | HomeCpuImages) -> bool:
+                       scope: AllSavedImages | SupersededCpuImages | HomeCpuImages, *,
+                       protected_snapshots: Collection[str] = ()) -> bool:
     row = ledger.mapping(images[identity])
     image = str(row.get('image', ''))
     if 'snapshots' not in row:
@@ -703,7 +749,7 @@ def remove_saved_image(target: AwsCli, path: Path, images: dict[str, object], id
         row['deregistered'] = True
         write_text_atomic(path, json.dumps(images) + '\n')
     for snapshot in snapshots_to_remove:
-        if snapshot not in retained_snapshots:
+        if snapshot not in retained_snapshots and snapshot not in protected_snapshots:
             delete_saved_snapshot(target, snapshot)
     for key in aliases:
         del images[key]
