@@ -26,6 +26,8 @@ def requester_fields(row: for_you.ForYouRow, names: staff_names.StaffNames,
                      targets: Mapping[int, item_links.ItemLinkTarget]) -> list[tuple[str, str]]:
     """Render the requester roles and the link to the action's List item."""
     fields = [(member.kind.capitalize(), names.html(member.id, member.name)) for member in row.requester_chain]
+    if not fields:
+        fields.append(('Requester', html.escape(row.requested_by or 'Not recorded')))
     if isinstance(row.item, ActionListItem):
         label = f'item {row.item.number}'
         target = targets.get(row.item.number)

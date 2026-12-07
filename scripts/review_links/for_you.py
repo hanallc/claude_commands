@@ -327,17 +327,26 @@ def action_row(record: UserAction, requester: str) -> ForYouRow:
 
 def requester_chain(requester: staff.StaffRow, members: staff.StaffSnapshot, *,
                     producers: ProducerMapSnapshot | None = None) -> tuple[ActionRequesterName, ...]:
-    """Find the requester and the staff above it for the action card."""
-    chain = [requester]
-    if requester.kind in ("unit", "showrunner"):
+    """Start a worker's action card at its unit."""
+    holder = requester
+    if requester.kind == "worker":
+        from scripts.production import investigation
+
+        unit = next((member for identity in investigation.owner_chain(requester.id, members)
+                     if (member := members.by_id(identity)) is not None and member.kind == "unit"), None)
+        if unit is None:
+            return ()
+        holder = unit
+    chain = [holder]
+    if holder.kind in ("unit", "showrunner"):
         from scripts.production import producer_map
 
-        showrunner = producer_map.showrunner_of(requester, members)
-        if showrunner.id != requester.id:
+        showrunner = producer_map.showrunner_of(holder, members)
+        if showrunner.id != holder.id:
             chain.append(showrunner)
         try:
             snapshot = producer_map.read_rows() if producers is None else producers
-            producer = snapshot.producer_for(requester.id, members)
+            producer = snapshot.producer_for(holder.id, members)
         except conf.Unusable:
             pass
         else:
