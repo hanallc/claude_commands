@@ -25,7 +25,7 @@ from typing import NamedTuple, cast
 
 from scripts.production import ci_points, investigation, session_staff, staff, unit_config
 from scripts.agents import pane_record, shutdown, stop_resume
-from scripts.lib import conf, git_files, git_merge_tree, land_main, main_publish, main_push_lock, main_sync, merged_branch, origin_deletion
+from scripts.lib import build_folders, conf, git_files, git_merge_tree, land_main, main_publish, main_push_lock, main_sync, merged_branch, origin_deletion
 from scripts.herdr import herdr, worker_panes
 from scripts.agents.remote import local_machine
 from scripts.lib.git_exclude import ExcludeRefused, ensure_excluded, require_untracked_ignored
@@ -1492,29 +1492,30 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
     branch = session_staff.production_merge_git(production.doc, current_lines).branch
     if branch != production.merge_branch:
         raise LifecycleStop("retire", "held", f"{production.checkout}: branch changed to {branch}")
-    for item, (branch, origin) in zip(prepared, checked_branches, strict=True):
-        clean_wrap_unit(production, item, record, branch, origin)
-    if isinstance(status, ProductionRunning):
-        release_edges(production.name, record=record)
-        archived = command(
-            "phase-notes",
-            production.checkout,
-            sys.executable,
-            str(PHASE_TABLE),
-            "archive",
-            "--production-doc",
-            str(production.doc),
-        )
-        count = len(archived.splitlines())
-        report(
-            "phase-notes",
-            "ok",
-            f"archived {count} phase note{'' if count == 1 else 's'}"
-            if count
-            else "no phase notes to archive",
-        )
-    for unit in rows:
-        held = not finish_wrap_unit(production, unit) or held
+    with build_folders.hold_checkout_publication(*(unit.worktree for unit in rows)):
+        for item, (branch, origin) in zip(prepared, checked_branches, strict=True):
+            clean_wrap_unit(production, item, record, branch, origin)
+        if isinstance(status, ProductionRunning):
+            release_edges(production.name, record=record)
+            archived = command(
+                "phase-notes",
+                production.checkout,
+                sys.executable,
+                str(PHASE_TABLE),
+                "archive",
+                "--production-doc",
+                str(production.doc),
+            )
+            count = len(archived.splitlines())
+            report(
+                "phase-notes",
+                "ok",
+                f"archived {count} phase note{'' if count == 1 else 's'}"
+                if count
+                else "no phase notes to archive",
+            )
+        for unit in rows:
+            held = not finish_wrap_unit(production, unit) or held
     if record.find(kind="worker", parent=runner.id):
         staff.defer_retire((runner.id,))
         held = True

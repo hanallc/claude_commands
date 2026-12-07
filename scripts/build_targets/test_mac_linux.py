@@ -39,7 +39,7 @@ from scripts.build_targets import build_targets, mac_linux, target_config
 from scripts.build_targets.mac_linux import send_guest_execution
 from scripts.buildlog import machine_facts, machine_watch, sample as machine_sample, store, treekey
 from scripts.copies import copies
-from scripts.lib import atomic_file, build_folders, conf, process_group, process_start, scratch
+from scripts.lib import atomic_file, build_folders, conf, conf_fixture, process_group, process_start, scratch
 from scripts.lib import build_copies_test_support
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.build_copies_test_support import (FixedRegistrationKillPoint, fixed_registration_snapshot,
@@ -128,6 +128,9 @@ if scenario == 'offline' or scenario == 'main-probe-failure' and probe and not i
     print('fixture SSH refused the connection', file=sys.stderr)
     sys.exit(255)
 environment = dict(os.environ, HOME=str(home))
+# The guest keeps its publication locks in the private route folder, as a test run.
+if route_root := os.environ.get('FIXTURE_ROUTE_ROOT'):
+    environment['GATE_MODULE_TEMP_DIR'] = route_root
 for name in ('GIT_CONFIG_SYSTEM', 'GIT_CONFIG_GLOBAL', 'GIT_TEMPLATE_DIR', 'GIT_WORK_TREE'):
     if value := os.environ.get('FIXTURE_GUEST_' + name):
         environment[name] = value
@@ -329,6 +332,10 @@ if [[ $host != fixture-mac ]]; then
         echo "$stage" >> "$FIXTURE_SSH_TRACE" || exit 1
     fi
     export HOME=$FIXTURE_GUEST_HOME
+    # The guest keeps its publication locks in the private route folder, as a test run.
+    if [[ -n ${FIXTURE_ROUTE_ROOT:-} ]]; then
+        export GATE_MODULE_TEMP_DIR=$FIXTURE_ROUTE_ROOT
+    fi
     if [[ -n ${FIXTURE_GUEST_PATH+set} ]]; then
         export PATH=$FIXTURE_GUEST_PATH
     fi
@@ -655,6 +662,7 @@ import sys
 
 import scripts
 from scripts.aws_target import gate_box, ledger
+from scripts.lib.conf_fixture import host_account_home
 
 os.chdir(sys.argv[1])
 socket.gethostname = lambda: 'nixos'
@@ -679,7 +687,8 @@ if '--run-copy' in sys.argv:
     if real_report:
         gate._gate_job_parent = lambda: Path(os.environ['TMPDIR'])
         os.environ['GATE_PYTHON'] = sys.executable
-runpy.run_path(sys.argv[0], run_name='__main__')
+with host_account_home(Path(os.environ['FIXTURE_GUEST_HOME'])):
+    runpy.run_path(sys.argv[0], run_name='__main__')
 '''
 
 
@@ -1647,7 +1656,17 @@ fi
     def assert_guest_files(self, *, records: tuple[Path, ...], markers: tuple[Path, ...]) -> None:
         main = self.guest_home / '.claude'
         build = self.guest_home / 'build'
-        self.assertLessEqual(set(self.guest_home.iterdir()), {main, build})
+        local = self.guest_home / '.local'
+        self.assertLessEqual(set(self.guest_home.iterdir()), {main, build, local})
+        if local.exists():
+            state = local / 'state'
+            publication = state / 'build-publication'
+            self.assertEqual(set(local.iterdir()), {state})
+            self.assertEqual(set(state.iterdir()), {publication})
+            for host in publication.iterdir():
+                self.assertRegex(host.name, r'^[0-9a-f]{64}$')
+                self.assertTrue(host.is_dir())
+                self.assertLessEqual({path.name for path in host.iterdir()}, {'prefixes', 'roots.json', 'roots.lock'})
         self.assertFalse((main / '.git/mac-linux').exists())
         claim_locks = build / '.build-claim-locks'
         checkout = build / 'claude/mac-linux'
@@ -5545,7 +5564,8 @@ with (patch.object(conf, 'read', read_config),
         build = self.root / 'disk'
         checkout = build / 'claude/mac-linux'
         expected = self.gate_root / 'test-runs/claude/mac-linux'
-        with (patch.object(build_folders, 'build_root', return_value=build),
+        with (conf_fixture.host_account_home(self.guest_home),
+              patch.object(build_folders, 'build_root', return_value=build),
               patch.object(build_folders, 'build_folder_form',
                            return_value=build_folders.FixedRepositoryBuildFolders(mac_linux.TARGET))):
             self.assertEqual(mac_linux.prepare_guest_gate_parent(checkout, self.guest_home), expected)

@@ -5,7 +5,7 @@ from collections.abc import Callable, Collection, Generator, Iterator, Mapping, 
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from functools import partial
+from functools import lru_cache, partial
 import fcntl
 import json
 import math
@@ -30,6 +30,7 @@ from scripts.lib.display_text import display_field
 from scripts.lib.process_start import ProcessStart, proc_table_start
 from scripts.lib.sizes import gib
 from scripts.mac_test.mirror_root import MacMirrorRoot
+from scripts.production import staff
 from scripts.worktree import worktree_records
 
 if TYPE_CHECKING:
@@ -797,7 +798,8 @@ class LeasedCargoGroup(Enum):
 
 
 def remove_checked_entry(checked: removal_guard.CheckedEntry,
-                         lease: build_folders.FreeFolderRemovalLease | LeasedCargoGroup) -> ConfirmedDeletion:
+                         lease: build_folders.FreeFolderRemovalLease | LeasedCargoGroup, *,
+                         reserved_stage: Path | None = None) -> ConfirmedDeletion:
     freed = removed = 0
     device_bytes: dict[int, int] = {}
 
@@ -819,7 +821,8 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
         if isinstance(lease, LeasedCargoGroup):
             removal_guard.remove(checked, account=account)
         elif (not isinstance(lease, build_folders.AuthorizedFolderRemovalLease)
-              or not lease.remove_tree(checked.path, checked.info, wait=False, delete=delete)):
+              or not lease.remove_tree(checked.path, checked.info, wait=False, delete=delete,
+                                       reserved_stage=reserved_stage)):
             failures = 1
     except (OSError, removal_guard.Refused) as error:
         if isinstance(lease, LeasedCargoGroup):
@@ -1008,6 +1011,14 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
         checked = locks.enter_context(guard.check(row.path))
         if not os.path.samestat(os.fstat(checked.parent), os.fstat(parent.directory)):
             raise removal_guard.ChangedEntry("the build folder parent changed")
+        stage = build_folders.removal_stage_path(row.path)
+        root = guard.root.resolve()
+        try:
+            _ = locks.enter_context(build_folders.hold_publication_names(
+                (build_folders.PublicationName(root, row.path), build_folders.PublicationName(root, stage))))
+            parent.recheck(row.path)
+        except (OSError, ValueError) as error:
+            return removal_guard.Kept(removal_guard.single_line(error))
         if finished:
             _ = locks.enter_context(finished_output_removal_lock(row.path, guard.root))
         lease = locks.enter_context(form_folder_locks(row.path, reserve_name=finished, parent=parent))
@@ -1028,7 +1039,7 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
             if not isinstance(form, build_folders.WorktreeOutput) or not build_folders.worktree_removed(
                     form, copy_record.worktree_root()):
                 return removal_guard.Kept("the output is no longer a finished worktree output")
-        account = remove_checked_entry(checked, lease)
+        account = remove_checked_entry(checked, lease, reserved_stage=stage)
         cause: Literal["budget take", "floor take", "finished worktree"] = (
             "floor take" if row.reason == "below the free-space floor"
             else "finished worktree" if row.reason == FINISHED_REASON else "budget take")
@@ -1067,7 +1078,7 @@ def remove_finished_output(path: Path, *, parent: build_folders.AuthorizedRemova
     try:
         guard = removal_guard.read()
         def check_finished_use(path: Path, guard: removal_guard.RemovalGuard) -> str:
-            return staff_home_output_use(path, guard.root) or form_folder_use(path, guard)
+            return _staff_output_use((path,), staff_home_outputs(guard.root)) or form_folder_use(path, guard)
 
         assessed = check_whole_folder(guard, path, plan, FINISHED_REASON, check_use=check_finished_use)
         if isinstance(assessed, removal_guard.Kept):
@@ -1096,31 +1107,156 @@ class FinishedBuildFolders:
 STAFF_HOME_OUTPUT = "an active staff home uses this output"
 
 
-def staff_home_outputs(root: Path) -> set[Path]:
-    """Return output that belongs to active local staff homes."""
-    from scripts.agents.remote import local_machine
-    from scripts.production import staff
+class NoManagedOutput(Enum):
+    ABSENT = "no managed checkout output"
 
-    homes = tuple(row.worktree for row in staff.active(staff.local_snapshot(), "unit")
-                  if isinstance(row.worktree, staff.PresentWorktree))
-    if not homes:
-        return set()
+
+def checkout_for_output(folder: Path) -> git_files.Checkout | NoManagedOutput:
+    """Find the checkout that contains the launch folder."""
+    # A missing Git directory can hide a checkout-specific origin.
+    try:
+        return git_files.locate(folder)
+    except git_files.NotACheckout:
+        return NoManagedOutput.ABSENT
+
+
+def _main_checkout_output(checkout: git_files.Checkout) -> Path | NoManagedOutput:
+    if checkout.git_dir == checkout.common_dir:
+        try:
+            word = build_folders.repo_word(checkout.toplevel)
+            if worktree_records.main_checkout_for_word(word) == checkout.toplevel:
+                return build_folders.main_output_path(word)
+        except ValueError:
+            pass
+    return NoManagedOutput.ABSENT
+
+
+def verified_checkout_output(folder: Path, checkout: git_files.Checkout | NoManagedOutput) -> Path | NoManagedOutput:
+    """Verify the registered output or the configured main output."""
+    directory = checkout.toplevel if isinstance(checkout, git_files.Checkout) else folder
+    for location in dict.fromkeys((folder, directory)):
+        assigned = worktree_records.checked_assignment(location)
+        if isinstance(assigned, Path):
+            return assigned
+    return _main_checkout_output(checkout) if isinstance(checkout, git_files.Checkout) else NoManagedOutput.ABSENT
+
+
+def _linked_checkout_outputs(folder: Path, directory: Path) -> Iterator[Path]:
+    """Read the target links at the launch folder and checkout root."""
+    for location in dict.fromkeys((folder, directory)):
+        target = location / "target"
+        if target.is_symlink():
+            yield target.resolve()
+
+
+def _recorded_assignments(folder: Path, directory: Path) -> Iterator[Path]:
+    for location in dict.fromkeys((folder, directory)):
+        record = worktree_records.checkout_record(location)
+        if record is not None and isinstance(record.layout, worktree_records.RecordedWorktreeOutput):
+            yield record.layout.output
+
+
+def _could_be_main_checkout(directory: Path) -> bool:
+    home = Path.home()
+    if directory == (home / ".claude").resolve() or directory.parent == (home / "rust").resolve():
+        return True
+    prefix = "main_checkout."
+    settings = conf.read_or_repository("build_folders")
+    words = {key.removeprefix(prefix).split(".", 1)[0] for key in settings.keys() if key.startswith(prefix)}
+    return any(worktree_records.main_checkout_path(word).resolve() == directory for word in words)
+
+
+def recorded_output_names(folder: Path, *, verify_assignments: bool = False) -> tuple[Path, ...]:
+    """Read known outputs and verify assignments when staff publishes a location."""
+    try:
+        checkout = checkout_for_output(folder)
+    except git_files.MissingReferencedGitDirectory as error:
+        directory = error.path.parent
+        names = tuple(_recorded_assignments(folder, directory))
+        if verify_assignments and (names or _could_be_main_checkout(directory)):
+            raise
+        return tuple(dict.fromkeys((*names, *_linked_checkout_outputs(folder, directory))))
+    directory = checkout.toplevel if isinstance(checkout, git_files.Checkout) else folder
+    names = list(_recorded_assignments(folder, directory))
+    if verify_assignments and names and folder.is_dir():
+        for location in dict.fromkeys((folder, directory)):
+            try:
+                assigned = worktree_records.checked_assignment(location)
+            except worktree_records.ConflictingWorktreeOutputs as error:
+                names.extend(error.outputs)
+            else:
+                if isinstance(assigned, Path):
+                    names.append(assigned)
+    if not names and isinstance(checkout, git_files.Checkout):
+        main = _main_checkout_output(checkout)
+        if isinstance(main, Path):
+            names.append(main)
+    names.extend(_linked_checkout_outputs(folder, directory))
+    return tuple(dict.fromkeys(names))
+
+
+@lru_cache(maxsize=16)
+def _unfinished_managed_moves(folder: Path, generation: tuple[int, int, int, int]
+                              ) -> tuple[worktree_records.MoveJournal, ...]:
+    moves: list[worktree_records.MoveJournal] = []
+    for path in folder.glob("*.json"):
+        try:
+            journal = worktree_records.read_move(path)
+        except (KeyError, TypeError) as error:
+            raise ValueError(f"{path}: invalid worktree move journal") from error
+        if journal.require_branch and journal.stage is not worktree_records.MoveStage.FINISHED:
+            moves.append(journal)
+    if _move_generation(folder) != generation:
+        raise ValueError("the worktree move journals changed during the read")
+    return tuple(moves)
+
+
+def _move_generation(folder: Path) -> tuple[int, int, int, int]:
+    info = folder.stat()
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
+def managed_move_names() -> Iterator[build_folders.PublicationName]:
+    """Read both ends of each unfinished managed move."""
+    folder = worktree_records.move_folder()
+    try:
+        generation = _move_generation(folder)
+    except FileNotFoundError:
+        return
+    for journal in _unfinished_managed_moves(folder, generation):
+        move = journal.move
+        yield from build_folders.checkout_publication_names(move.old)
+        output = build_folders.output_path(move.repo, move.unit, move.short_name)
+        yield from build_folders.checkout_publication_names(move.new, output)
+        if journal.copy_tag:
+            yield from build_folders.publication_names((journal.backup, journal.staging))
+
+
+def staff_home_outputs(root: Path) -> set[Path]:
+    """Find protected output for discovery from the local replica."""
+    return _staff_home_outputs(root, staff.local_snapshot())
+
+
+def _staff_home_outputs(root: Path, record: staff.StaffSnapshot) -> set[Path]:
+    from scripts.agents.remote import local_machine
+
     workspace = copy_record.worktree_root()
-    machine = staff.worktree_host(local_machine())
     protected: set[Path] = set()
-    for home in homes:
-        if staff.worktree_host(home.machine) != machine:
-            continue
-        if home.path.is_relative_to(workspace):
-            protected.add(root / home.path.relative_to(workspace))
-        source = home.path.resolve()
+    for home in record.published_folders(local_machine()):
+        if home.is_relative_to(root):
+            protected.add(home)
+        if home.is_relative_to(workspace):
+            protected.add(root / home.relative_to(workspace))
+        source = home.resolve()
+        if source.is_relative_to(root):
+            protected.add(source)
         if source.is_relative_to(workspace):
             protected.add(root / source.relative_to(workspace))
-        target = source / "target"
-        if target.is_symlink():
-            protected.add(target.resolve())
+        checkout = checkout_for_output(source)
+        directory = checkout.toplevel if isinstance(checkout, git_files.Checkout) else source
+        protected.update(_linked_checkout_outputs(source, directory))
         try:
-            assigned = worktree_records.checked_assignment(source)
+            assigned = verified_checkout_output(source, checkout)
         except worktree_records.ConflictingWorktreeOutputs as error:
             protected.update(path.resolve() for path in error.outputs if path.is_relative_to(root))
         else:
@@ -1129,13 +1265,27 @@ def staff_home_outputs(root: Path) -> set[Path]:
     return protected
 
 
+def _staff_output_use(paths: tuple[Path, ...], homes: set[Path]) -> str:
+    for path in paths:
+        if any(home.is_relative_to(path) or path.is_relative_to(home) for home in homes):
+            return STAFF_HOME_OUTPUT
+    return ""
+
+
+def _authority_output_use(paths: tuple[Path, ...], root: Path) -> str:
+    names = tuple(build_folders.PublicationName(root, path) for path in paths)
+    if reason := build_folders.publication_removal_use(names):
+        return reason
+    record = staff.authority_snapshot()
+    if record.completeness is staff.StaffCompleteness.INCOMPLETE:
+        return "the staff authority snapshot is incomplete"
+    return _staff_output_use(paths, _staff_home_outputs(root, record))
+
+
 def staff_home_output_use(path: Path, root: Path) -> str:
     """Check the current staff homes while the caller holds the removal locks."""
-    from scripts.production import staff
-
     try:
-        folder = path.resolve()
-        return STAFF_HOME_OUTPUT if any(home.is_relative_to(folder) for home in staff_home_outputs(root.resolve())) else ""
+        return _authority_output_use((path.resolve(),), root.resolve())
     except (staff.StaffUnreadable, OSError, RuntimeError, ValueError) as error:
         return removal_guard.single_line(error)
 
@@ -1170,7 +1320,6 @@ def _build_process_scan_failure(uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.Pro
 def copy_removal_use(paths: tuple[Path, ...], root: Path, held: ExitStack, ignored_fds: frozenset[int]) -> str:
     """Check staff and process use while holding the copy's Cargo locks."""
     from scripts.lint import tmp_sweep
-    from scripts.production import staff
 
     descriptors = set(ignored_fds)
     for path in paths:
@@ -1189,10 +1338,8 @@ def copy_removal_use(paths: tuple[Path, ...], root: Path, held: ExitStack, ignor
             return cargo
         descriptors.update(cargo)
     try:
-        homes = staff_home_outputs(root)
-        for path in paths:
-            if any(home.is_relative_to(path) for home in homes):
-                return f"{path}: {STAFF_HOME_OUTPUT}"
+        if reason := _authority_output_use(paths, root):
+            return reason
     except (staff.StaffUnreadable, OSError, RuntimeError, ValueError) as error:
         return removal_guard.single_line(error)
 
