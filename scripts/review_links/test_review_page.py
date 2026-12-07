@@ -387,13 +387,15 @@ class ReviewPageTests(unittest.TestCase):
         draft = update_registration.RefusalQuestion(
             f'{unit.id}/{unit.current_session}/refusal', 'close the question', command,
             'The action changes a shared record.', 'The user settled the question.',
-            (('Close it', 'Run `review close`.'), ('Leave it', 'The question stays open.')), tool='REPL')
+            (('Close it', 'Run `review close`.'), ('Leave it', 'The question stays open.')), tool='REPL', omitted=81)
         record = update_registration.file_refusal_question(unit, datetime.now(user_zone()), draft)
         self.assertIn(f'\n``````\n{command}\n``````\n', record.item.get('question', ''))
         snapshot = review_page.build_snapshot(self.root)
         body, _ = self.refusal_studio_body(snapshot, review_items.question_record_key(record))
         self.assertEqual(body.count(b'<pre><code>'), 1)
         self.assertIn(f'<pre><code>{html.escape(command)}</code></pre>'.encode(), body)
+        self.assertLess(body.index(b'</pre>'), body.index(b'The command is cut.'))
+        self.assertLess(body.index(b'The command is cut.'), body.index(b'81 more characters are not shown.'))
         self.assertIn(b'<p>Tool: REPL</p>', body)
         self.assertIn(b'<strong>Why the unit ran it</strong>', body)
         self.assertIn(b'<strong>Answers</strong>', body)

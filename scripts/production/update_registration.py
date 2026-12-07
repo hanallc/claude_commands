@@ -1537,30 +1537,31 @@ class RefusalQuestion:
     why: str
     answers: tuple[tuple[str, str], ...]
     tool: str = ""
+    omitted: int = 0
 
 
-def file_refusal_question(asker: staff.StaffRow, now: datetime, draft: RefusalQuestion) -> QuestionRecord:
-    """Save or update the refusal card and file its Studio item."""
+class OpenRefusalQuestion(ValueError):
+    """The refusal already has an open question."""
+
+
+def file_refusal_question(asker: staff.StaffRow, now: datetime, draft: RefusalQuestion, *,
+                          refuse_open: bool = False) -> QuestionRecord:
+    """Save a refusal card and file its Studio item."""
     with staff.slot_operation(asker.id, asker.name):
         members = staff.snapshot()
         current = members.by_id(asker.id)
         if current is None:
             raise ValueError(f"The staff row for {asker.name} is unavailable.")
-        record = _saved_refusal_question(current.id, draft.identity)
-        if record is None:
+        record, filename = _saved_refusal_question(current.id, draft.identity)
+        if record is not None:
+            if refuse_open:
+                identity = _numbered_question_id(record) or record.path.stem
+                raise OpenRefusalQuestion(f"Question {identity} is open for this refusal. Withdraw it, then file again.")
+        else:
             owner = refusal_review_owner(current, members)
-            path = record_store.default_question_folder(owner.id) / _refusal_filename(current.id, draft.identity)
-            item = OutstandingItem(since=now.strftime("%Y-%m-%dT%H:%M"), text="", asked_by=current.id,
-                                   permission_refusals=[draft.identity])
+            path = record_store.default_question_folder(owner.id) / filename
             with wrap_question_locks(owner.id, wait=False):
-                record = _save_refusal_question(QuestionRecord(path, owner.id, current.id, item, "open"), current, draft)
-        elif record.status == "open":
-            with wrap_question_locks(record.owner, wait=False):
-                record = _read_refusal_question(record.path, record.owner)
-                if not _covers_refusal(record, current.id, draft.identity):
-                    raise OSError("The saved question has a different refusal ID.")
-                if record.status == "open":
-                    record = _save_refusal_question(record, current, draft)
+                record = _save_refusal_question(path, owner.id, current, now, draft)
     file_open_refusal_in_studio(record, members)
     return record
 
@@ -1610,29 +1611,38 @@ def _covers_refusal(record: QuestionRecord, asker: staff.StaffId, identity: str 
             and (identity is None or identity in ids or identity.removeprefix(f"{asker}/") in ids))
 
 
-def _refusal_filename(asker: staff.StaffId, identity: str) -> str:
-    """Give each refusal a stable name."""
+def _refusal_file_stem(asker: staff.StaffId, identity: str) -> str:
+    """Give each refusal a stable file stem."""
     digest = hashlib.sha256(identity.removeprefix(f"{asker}/").encode()).hexdigest()
     # The digit at offset 12 separates these names from the old UUID4 names.
-    return f"question-{asker}-refusal-{digest[:12]}8{digest[12:31]}.md"
+    return f"question-{asker}-refusal-{digest[:12]}8{digest[12:31]}"
 
 
-def _saved_refusal_question(asker: staff.StaffId, identity: str) -> QuestionRecord | None:
-    filename = _refusal_filename(asker, identity)
+def _saved_refusal_question(asker: staff.StaffId, identity: str) -> tuple[QuestionRecord | None, str]:
+    stem = _refusal_file_stem(asker, identity)
+    names = re.compile(rf"{re.escape(stem)}([a-f0-9]{{32}})?\.md")
+    next_number = 0
     for owner, paths in _refusal_paths_by_owner(asker):
         for path in paths:
+            match = names.fullmatch(path.name)
             try:
                 record = _read_refusal_question(path, owner)
             except (OSError, ValueError, RegistrationFailure) as error:
                 print(f"refused-actions: cannot read a refusal question at {path}: {error}", file=sys.stderr)
-                if path.name == filename:
+                if match:
                     raise OSError("The saved question for this refusal could not be read.") from None
                 continue
-            if _covers_refusal(record, asker, identity):
-                return record
-            if path.name == filename:
+            covers = _covers_refusal(record, asker, identity)
+            if covers and record.status == "open":
+                return record, path.name
+            if match is None:
+                continue
+            if not covers:
                 raise OSError("The saved question has a different refusal ID.")
-    return None
+            next_number = max(next_number, int(match[1] or "0", 16) + 1)
+    # Use the existing 64-digit name format for cards filed after a close.
+    suffix = f"{next_number:032x}" if next_number else ""
+    return None, f"{stem}{suffix}.md"
 
 
 def refusal_studio_item(record: QuestionRecord, *, sources: list[Path] | None = None, require_receipt: bool = True
@@ -1732,22 +1742,28 @@ def repair_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnapsho
         file_open_refusal_in_studio(record, members)
 
 
-def _save_refusal_question(record: QuestionRecord, asker: staff.StaffRow, draft: RefusalQuestion) -> QuestionRecord:
+def refusal_command_cut_note(omitted: int) -> str:
+    return f"The command is cut. {omitted} more characters are not shown." if omitted > 0 else ""
+
+
+def _save_refusal_question(path: Path, owner: staff.StaffId, asker: staff.StaffRow, now: datetime,
+                           draft: RefusalQuestion) -> QuestionRecord:
     title = f"{asker.name} is stopped: {draft.action}"
     lead = f"The permission check refused this action: {draft.action.removesuffix('.')}."
     console_text.require((title, lead), "list field")
     longest = max((len(match[0]) for match in re.finditer(r"`+", draft.command)), default=0)
     fence = "`" * max(3, longest + 1)
     tool = (f"Tool: {draft.tool}", "") if draft.tool not in ("", "Bash") else ()
-    body = "\n".join((lead, "", *tool, fence, draft.command, fence, "",
+    cut = (note, "") if (note := refusal_command_cut_note(draft.omitted)) else ()
+    body = "\n".join((lead, "", *tool, fence, draft.command, fence, "", *cut,
                        draft.reason, "", "**Why the unit ran it**", "", draft.why,
                        "", "**Answers**", "",
                        *(f"- **{answer}**: {effect}" for answer, effect in draft.answers)))
-    if record.item["text"] == title and record.item.get("question") == body:
-        return record
-    saved = replace(record, item={**record.item, "text": title, "question": body})
-    _ = _publish_question(saved, wait=False)
-    return saved
+    item = OutstandingItem(since=now.strftime("%Y-%m-%dT%H:%M"), text=title, asked_by=asker.id,
+                           permission_refusals=[draft.identity], question=body)
+    record = QuestionRecord(path, owner, asker.id, item, "open")
+    _ = _publish_question(record, wait=False)
+    return record
 
 
 class RefusalQuestionClose(Enum):

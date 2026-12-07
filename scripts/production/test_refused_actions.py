@@ -176,7 +176,7 @@ class RefusalWatchStartTests(RefusedActionFixture):
                 saved = self.saved_state()
                 self.assertEqual(saved["resumed_through"], NOW)
                 migrated = refused_actions.PendingRefusal(at=later["at"], tool="", text=later["label"],
-                                                           reason=later["reason"], notified=[UNIT.id, OWNER.id])
+                                                           omitted=0, reason=later["reason"], notified=[UNIT.id, OWNER.id])
                 expected = {prefix + "later": migrated} if keep_later else {}
                 self.assertEqual(saved["refusals"], expected)
 
@@ -325,40 +325,61 @@ class RefusedActionTests(RefusedActionFixture):
         text = "λ" * 2000
         self.call("long", {"code": text + "x" * 132000}, NOW - MINUTE, tool="REPL")
         self.scan()
-        capped = f"{text} … (132000 more characters)"
+        cut = "The command is cut. 132000 more characters are not shown."
         for notice in self.alerts:
-            self.assertIn(f"Tool: REPL\nCommand: {capped}\n", notice[notice.index("--text") + 1])
+            self.assertIn(f"Tool: REPL\nCommand: {text}\n{cut}\n", notice[notice.index("--text") + 1])
         self.assertEqual(len(self.alerts), 2)
-        self.assertEqual(self.pending(), f"{self.identity('long')} REPL: {capped}\n")
+        self.assertEqual(self.pending(), f"{self.identity('long')} REPL: {text}\n")
         self.file("long")
         question, = self.questions()
-        self.assertIn(f"```\n{capped}\n```", question.item.get("question", ""))
+        self.assertIn(f"```\n{text}\n```\n\n{cut}\n", question.item.get("question", ""))
+
+    def test_line_cap_cuts_at_forty_lines_and_counts_characters(self) -> None:
+        lines = [f"print({number})" for number in range(1, 61)]
+        text = "\r\n".join(lines)
+        kept = "\r\n".join(lines[:40])
+        self.call("lines", text, NOW - MINUTE)
+        self.scan()
+        pending = cast(refused_actions.UnitRefusals,
+                       json.loads((self.folder / f"{UNIT.id}.json").read_text()))["refusals"][self.identity("lines")]
+        self.assertEqual(pending["text"], kept)
+        self.assertEqual(pending["omitted"], len(text) - len(kept))
+        self.file("lines")
+        question, = self.questions()
+        body = question.item.get("question", "")
+        self.assertIn(f"```\n{kept}\n```\n\nThe command is cut. {len(text) - len(kept)} more characters are not shown.", body)
 
     def test_long_legacy_label_reads_as_capped_text_without_a_tool(self) -> None:
         path = self.folder / f"{UNIT.id}.json"
         state = cast(dict[str, object], json.loads(path.read_text()))
         identity = self.identity("legacy")
         text = "REPL: " + "x" * 1994
-        state["refusals"] = {identity: {"at": NOW - MINUTE, "label": text + "y" * 2500, "reason": "Refused."}}
+        short = self.identity("short")
+        state["refusals"] = {identity: {"at": NOW - MINUTE, "label": text + "y" * 2500, "reason": "Refused."},
+                             short: {"at": NOW - MINUTE, "tool": "REPL", "text": "check()", "reason": "Refused."}}
         _ = path.write_text(json.dumps(state))
-        capped = f"{text} … (2500 more characters)"
-        self.assertEqual(self.pending(), f"{identity} {capped}\n")
+        cut = "The command is cut. 2500 more characters are not shown."
+        self.assertEqual(self.pending(), f"{identity} {text}\n{short} REPL: check()\n")
         self.scan()
         for notice in self.alerts:
             message = notice[notice.index("--text") + 1]
-            self.assertIn(f"Command: {capped}\n", message)
-            self.assertNotIn("Tool:", message)
-        self.assertEqual(len(self.alerts), 2)
+            if notice[notice.index("--key") + 1] == identity:
+                self.assertIn(f"Command: {text}\n{cut}\n", message)
+                self.assertNotIn("Tool:", message)
+            else:
+                self.assertNotIn("The command is cut.", message)
+        self.assertEqual(len(self.alerts), 4)
         self.file("legacy")
         question, = self.questions()
         body = question.item.get("question", "")
-        self.assertIn(f"```\n{capped}\n```", body)
+        self.assertIn(f"```\n{text}\n```\n\n{cut}", body)
         self.assertNotIn("Tool:", body)
-        migrated = cast(refused_actions.UnitRefusals, json.loads(path.read_text()))["refusals"][identity]
-        self.assertEqual(migrated, {"at": NOW - MINUTE, "tool": "", "text": capped, "reason": "Refused.",
-                                    "notified": [UNIT.id, OWNER.id]})
+        migrated = cast(refused_actions.UnitRefusals, json.loads(path.read_text()))["refusals"]
+        self.assertEqual(migrated[identity], {"at": NOW - MINUTE, "tool": "", "text": text, "omitted": 2500,
+                                              "reason": "Refused.", "notified": [UNIT.id, OWNER.id]})
+        self.assertEqual(migrated[short]["omitted"], 0)
 
-    def test_reread_refreshes_the_pending_refusal_and_refile_updates_the_same_card(self) -> None:
+    def test_reread_refreshes_pending_and_file_requires_withdrawal_of_the_open_card(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
         self.scan()
         self.file("move")
@@ -366,6 +387,8 @@ class RefusedActionTests(RefusedActionFixture):
         key = review_items.question_record_key(first)
         route = the_list.exchange_reservation(key)
         assert isinstance(route, the_list.ExchangeDestination)
+        first_text = first.path.read_bytes()
+        first_item = the_list.load(route.destination.keeper, f"L{route.destination.number}")
 
         _ = self.path.rename(self.path.with_suffix(".saved"))
         self.call("move", {"code": "move('archive')"}, NOW - MINUTE, tool="REPL", reason="The archive needs approval.")
@@ -374,12 +397,32 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(len(self.alerts), 2)
         words = ["file", self.identity("move"), "--action", "move the archive", "--why", "The file needs a home.",
                  "--answer", "Move it: Use the archive.", "--answer", "Leave it: Keep the file here."]
-        with redirect_stdout(io.StringIO()) as output:
+        with (staff.supplied_snapshot(self.members), redirect_stdout(io.StringIO()) as output,
+              redirect_stderr(io.StringIO()) as error):
+            self.assertEqual(refused_actions.main(words), 1)
+        self.assertEqual(output.getvalue(), "")
+        identity = first.item.get("review_id", "")
+        self.assertEqual(error.getvalue(), f"Question {identity} is open for this refusal. Withdraw it, then file again.\n")
+        self.assertEqual(first.path.read_bytes(), first_text)
+        self.assertEqual(the_list.load(route.destination.keeper, first_item.id), first_item)
+        self.assertEqual(self.questions(), [first])
+
+        withdrawal = update_registration.ListQuestionWithdrawal(
+            route.destination, PRODUCER.id, "List", "Replace the refusal draft.",
+            datetime.fromtimestamp(NOW, timezone.utc), update_registration.WithdrawalListState.CHECK_LOG)
+        with update_registration.wrap_question_locks(first.owner):
+            withdrawn = update_registration.save_list_question_withdrawal(first, withdrawal)
+        with patch.object(the_list, "_notify_question_asker"):
+            self.scan()
+        self.assertIs(the_list.load(route.destination.keeper, first_item.id).state, the_list.ItemState.CLOSED)
+        withdrawn_text = first.path.read_bytes()
+        with redirect_stdout(io.StringIO()):
             self.run_command(*words)
-        self.assertEqual(output.getvalue(), first.item.get("review_id", "") + "\n")
-        updated, = self.questions()
-        self.assertEqual(updated.path, first.path)
-        self.assertEqual(updated.item["since"], first.item["since"])
+        updated, = [record for record in self.questions() if record.status == "open"]
+        self.assertNotEqual(updated.path, first.path)
+        self.assertNotEqual(updated.item.get("review_id"), identity)
+        self.assertEqual(first.path.read_bytes(), withdrawn_text)
+        self.assertCountEqual(self.questions(), [withdrawn, updated])
         self.assertEqual(updated.item["text"], "report is stopped: move the archive")
         body = updated.item.get("question", "")
         self.assertIn("Tool: REPL\n\n```\nmove('archive')\n```\n\nThe archive needs approval.", body)
@@ -387,7 +430,10 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertIn("- **Leave it**: Keep the file here.", body)
         self.assertNotIn("mv old new", body)
         self.assertNotIn("The archive gets the file.", body)
-        self.assertEqual(the_list.exchange_reservation(key), route)
+        self.assertIsNotNone(update_registration.refusal_studio_item(updated))
+        with (staff.supplied_snapshot(self.members), redirect_stderr(io.StringIO()) as error):
+            self.assertEqual(refused_actions.main(words), 1)
+        self.assertIn(f"Question {updated.item.get('review_id')} is open for this refusal.", error.getvalue())
 
     def test_refusal_without_a_known_input_field_shows_compact_json(self) -> None:
         self.call("filter", {"start": 2, "options": {"strict": True}}, NOW - MINUTE, tool="Filter")
@@ -405,11 +451,14 @@ class RefusedActionTests(RefusedActionFixture):
                 self.assertEqual(refused_actions.main(words), 1)
                 self.assertEqual(errors.getvalue(), f"refused-actions: {message}\n")
                 self.assertEqual(self.questions(), [])
-        for command in ("mv old archive", "./check"):
+        for tool_id, command in (("with-arguments", "mv old archive"), ("with-slash", "./check")):
             with self.subTest(command=command), redirect_stdout(io.StringIO()):
+                self.call(tool_id, "mv old new", NOW - MINUTE)
+                words[1] = self.identity(tool_id)
                 words[-1] = f"Move it: Rerun `{command}`."
                 self.run_command(*words)
-                question, = self.questions()
+                question, = [record for record in self.questions()
+                             if record.item.get("permission_refusals") == [self.identity(tool_id)]]
                 markup = for_you_page._refusal_body(question.item.get("question", ""))  # pyright: ignore[reportPrivateUsage]
                 self.assertIn(f"Rerun <code>{command}</code>.", markup)
 
@@ -426,8 +475,7 @@ class RefusedActionTests(RefusedActionFixture):
         expected = saved.item.copy()
         self.assertEqual(expected.pop("studio_filing_error"), "The List file could not be read.")
 
-        self.file("move")
-        self.file("move")
+        self.scan()
 
         self.assertEqual(self.questions(), [replace(saved, item=expected)])
         route = the_list.exchange_reservation(review_items.question_record_key(saved))
@@ -458,51 +506,43 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertIsNone(update_registration.refusal_studio_item(saved))
         self.assertFalse(the_list.exchange_filing_started(review_items.question_record_key(saved)))
 
-        self.file("move")
+        self.scan()
 
         repaired, = self.questions()
         self.assertEqual(repaired.path, saved.path)
         self.assertNotIn("studio_filing_error", repaired.item)
         self.assertIsNotNone(update_registration.refusal_studio_item(repaired))
 
-    def test_file_and_scan_repair_a_missing_receipt_on_the_same_studio_item(self) -> None:
+    def test_scan_repairs_a_missing_receipt_on_the_same_studio_item(self) -> None:
         def refuse_receipt(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
             if path.suffix == ".saved":
                 raise OSError("Cannot save the exchange receipt.")
             write_text_atomic(path, text, new_file_mode=new_file_mode)
 
-        for repair in ("file", "scan"):
-            with self.subTest(repair=repair):
-                self.call(repair, "mv draft archive", NOW - 30)
-                with (patch.object(the_list, "write_text_atomic", side_effect=refuse_receipt),
-                      staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
-                      redirect_stderr(io.StringIO()) as errors):
-                    self.assertEqual(refused_actions.main(self.file_words(repair)), 1)
-                self.assertIn("Cannot save the exchange receipt.", errors.getvalue())
-                questions = self.questions()
-                saved, = [record for record in questions
-                          if record.item.get("permission_refusals") == [self.identity(repair)]]
-                expected = saved.item.copy()
-                self.assertEqual(expected.pop("studio_filing_error"), "The List item could not be saved.")
-                key = review_items.question_record_key(saved)
-                route = the_list.exchange_reservation(key)
-                assert isinstance(route, the_list.ExchangeDestination)
-                destination = route.destination
-                item = the_list.load(destination.keeper, f"L{destination.number}")
-                self.assertTrue(the_list.has_open_question_to_nate(item))
-                self.assertEqual(the_list.confirmed_exchanges(key, destination, item.filed_exchanges), frozenset())
-                rows = the_list.records(destination.keeper, include_closed=True)
+        self.call("move", "mv draft archive", NOW - 30)
+        with (patch.object(the_list, "write_text_atomic", side_effect=refuse_receipt),
+              staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(refused_actions.main(self.file_words("move")), 1)
+        self.assertIn("Cannot save the exchange receipt.", errors.getvalue())
+        saved, = self.questions()
+        expected = saved.item.copy()
+        self.assertEqual(expected.pop("studio_filing_error"), "The List item could not be saved.")
+        key = review_items.question_record_key(saved)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        item = the_list.load(destination.keeper, f"L{destination.number}")
+        self.assertTrue(the_list.has_open_question_to_nate(item))
+        self.assertEqual(the_list.confirmed_exchanges(key, destination, item.filed_exchanges), frozenset())
+        rows = the_list.records(destination.keeper, include_closed=True)
 
-                if repair == "file":
-                    self.file(repair)
-                else:
-                    self.scan()
+        self.scan()
 
-                self.assertEqual(the_list.confirmed_exchanges(key, destination, item.filed_exchanges),
-                                 frozenset(item.filed_exchanges))
-                self.assertEqual(self.questions(), [replace(record, item=expected) if record == saved else record
-                                                    for record in questions])
-                self.assertEqual(the_list.records(destination.keeper, include_closed=True), rows)
+        self.assertEqual(the_list.confirmed_exchanges(key, destination, item.filed_exchanges),
+                         frozenset(item.filed_exchanges))
+        self.assertEqual(self.questions(), [replace(saved, item=expected)])
+        self.assertEqual(the_list.records(destination.keeper, include_closed=True), rows)
 
     def test_file_skips_an_unreadable_refusal_from_the_same_asker(self) -> None:
         self.call("old", "mv old archive", NOW - MINUTE)
@@ -813,7 +853,6 @@ class RefusedActionTests(RefusedActionFixture):
         old.path.unlink()
         old.path.symlink_to(old.path.with_name("missing.md"))
 
-        self.file("new")
         with redirect_stderr(io.StringIO()) as errors:
             self.run_command("resumed", self.identity("new"))
 

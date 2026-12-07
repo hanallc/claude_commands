@@ -31,6 +31,7 @@ _COMMAND = "~/.claude/scripts/lib/py -m scripts.production.refused_actions"
 _DECODE_STALL_SECONDS = 120
 _LABEL_FIELDS = ("command", "code", "file_path", "notebook_path", "url", "pattern", "query", "prompt")
 _COMMAND_LIMIT = 2000
+_COMMAND_LINES = 40
 _RUN_WORD = re.compile(r"\b(?:runs?|rerun)\b", re.IGNORECASE)
 _ANSWER_CODE = re.compile(r"(?<![\\`])`([^`\n]+)`(?!`)")
 _RUN_ANSWER_HELP = "Put the exact command in backticks in an answer that asks Nate to run it."
@@ -39,6 +40,7 @@ _RUN_ANSWER_HELP = "Put the exact command in backticks in an answer that asks Na
 class ToolCommand(TypedDict):
     tool: str
     text: str
+    omitted: int
 
 
 class PendingRefusal(ToolCommand):
@@ -82,15 +84,20 @@ class RefusalScan:
     repair_seconds: float
 
 
-def _limited_command(text: str) -> str:
-    extra = len(text) - _COMMAND_LIMIT
-    return f"{text[:_COMMAND_LIMIT]} … ({extra} more characters)" if extra > 0 else text
+def _limited_command(tool: str, text: str, omitted: int = 0) -> ToolCommand:
+    kept = text[:_COMMAND_LIMIT]
+    lines = kept.splitlines(keepends=True)
+    if len(lines) > _COMMAND_LINES:
+        kept = "".join(lines[:_COMMAND_LINES - 1]) + lines[_COMMAND_LINES - 1].splitlines()[0]
+    return ToolCommand(tool=tool, text=kept, omitted=omitted + len(text) - len(kept))
 
 
 def _read_pending(saved: PendingRefusal | LegacyPendingRefusal) -> PendingRefusal:
     if "text" in saved:
-        return saved
-    pending = PendingRefusal(at=saved["at"], reason=saved["reason"], tool="", text=_limited_command(saved["label"]))
+        command = _limited_command(saved["tool"], saved["text"], saved.get("omitted", 0))
+    else:
+        command = _limited_command("", saved["label"])
+    pending = PendingRefusal(**command, at=saved["at"], reason=saved["reason"])
     if "notified" in saved:
         pending["notified"] = saved["notified"]
     return pending
@@ -149,7 +156,7 @@ def _tool_command(block: transcripts.ContentBlock) -> ToolCommand:
             break
     else:
         text = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
-    return ToolCommand(tool=block.get("name") or "Tool", text=_limited_command(text))
+    return _limited_command(block.get("name") or "Tool", text)
 
 
 def _classifier_reason(entry: transcripts.TranscriptEntry, block: transcripts.ContentBlock) -> str:
@@ -188,15 +195,17 @@ def _observe(state: UnitRefusals, position: TranscriptPosition, entry: transcrip
         if at <= state["resumed_through"]:
             continue
         if isinstance(call, str):
-            call = ToolCommand(tool="", text=_limited_command(call))
+            call = _limited_command("", call)
+        elif call is not None:
+            call = _limited_command(call["tool"], call["text"], call.get("omitted", 0))
         if (pending := state["refusals"].get(identity)) is not None:
             pending["at"] = min(pending["at"], at)
             pending["reason"] = reason
             if call is not None:
-                pending.update(tool=call["tool"], text=call["text"])
+                pending.update(tool=call["tool"], text=call["text"], omitted=call["omitted"])
             continue
         if call is None:
-            call = ToolCommand(tool="", text=_limited_command(f"Tool call {call_id}"))
+            call = _limited_command("", f"Tool call {call_id}")
         state["refusals"][identity] = PendingRefusal(**call, at=at, reason=reason)
 
 
@@ -430,10 +439,12 @@ def _send_notice(job: RefusalScan, notice: RefusalNotice, deadline: float) -> No
         identity = shlex.quote(notice.identity)
         unit = member.name
         tool_line = f"Tool: {refusal['tool']}\n" if refusal['tool'] not in ("", "Bash") else ""
+        cut = update_registration.refusal_command_cut_note(refusal["omitted"])
+        cut_line = cut + "\n" if cut else ""
         words = (
             f"{unit} had a permission refusal.\n\n"
             f"Refusal ID: {notice.identity}\n"
-            f"{tool_line}Command: {refusal['text']}\n"
+            f"{tool_line}Command: {refusal['text']}\n{cut_line}"
             f"Reason: {refusal['reason']}\n\n"
             f"If work continues, run this command in the {unit} session.\n"
             f"{_COMMAND} resumed {identity}\n\n"
@@ -632,8 +643,9 @@ def main(argv: list[str] | None = None) -> int:
                     raise _unknown_refusal(discovery)
                 draft = update_registration.RefusalQuestion(
                     options.identity, options.action.strip(), refusal["text"], refusal["reason"],
-                    options.why.strip(), answers, tool=refusal["tool"])
-                card = update_registration.file_refusal_question(member, datetime.fromtimestamp(job.now, user_zone()), draft)
+                    options.why.strip(), answers, tool=refusal["tool"], omitted=refusal["omitted"])
+                card = update_registration.file_refusal_question(
+                    member, datetime.fromtimestamp(job.now, user_zone()), draft, refuse_open=True)
                 print(card.item.get("review_id", card.path.stem))
             else:
                 identity = options.identity
@@ -647,6 +659,9 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     raise _unknown_refusal(discovery)
         return 0
+    except update_registration.OpenRefusalQuestion as error:
+        print(error, file=sys.stderr)
+        return 1
     except (OSError, ValueError, staff.StaffRefused, update_registration.RegistrationFailure, subprocess.SubprocessError) as error:
         print(f"refused-actions: {error}", file=sys.stderr)
         return 1
