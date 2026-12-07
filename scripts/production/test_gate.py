@@ -287,7 +287,7 @@ class GateFolderGuardTests(unittest.TestCase):
              f'text = conf.read_or_repository("build_folders").value("{gate_key}", str, default="")'),
         }
         guest_parent = {
-            ("config/build_folders.conf", f"{gate_key}.mac-linux=/build"),
+            ("config/build_folders.conf", f"{gate_key}.mac-linux={memory}"),
             ("scripts/lib/build_folders.py",
              'f"' + gate_key + '.{target}", Path, recover_invalid=False, host_override=conf.HostOverride.IGNORED)'),
             ("scripts/lib/build_folders.py",

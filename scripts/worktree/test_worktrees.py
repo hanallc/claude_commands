@@ -5062,10 +5062,11 @@ for path in paths:
     def test_make_checks_the_output_before_creating_a_checkout(self) -> None:
         self.layout_fixture()
         build = self.make_output_fixture()
-        source = self.migration_main()
+        _ = self.migration_main()
         foreign_origin = self.root / "foreign.git"
         _ = self.git(self.root, "clone", "--bare", str(self.origin), str(foreign_origin))
-        _ = self.git(self.root, "clone", str(foreign_origin), str(source.with_name("foreign")))
+        # A checkout outside ~/rust with no main_checkout key gives no approved name.
+        _ = self.git(self.root, "clone", str(foreign_origin), str(self.root / "elsewhere/foreign"))
         for repo, unit, short, reason in (
                 ("foreign", "fixture-unit", "probe", "repo name is not approved: foreign"),
                 ("origin", "unknown", "probe", "unit name is not approved: unknown"),
