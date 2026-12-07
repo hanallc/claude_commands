@@ -38,6 +38,32 @@ from scripts.test_times.module_run import FixtureMeasure, TestMeasure
 
 RUNNER = Path(__file__).with_name("module_run.py").resolve()
 
+
+class ModuleToolProfileTests(unittest.TestCase):
+    def test_profile_uses_the_gate_launchers_and_refuses_a_failed_version(self) -> None:
+        repo = RUNNER.parents[2]
+        tools = {
+            "/fixture/python": "Python 3.13.1",
+            "git": "git version 2.51.0",
+            "/fixture/checker": "basedpyright 1.31.0",
+            "node": "v22.0.0",
+            "google-chrome": "Chromium 141.0.0",
+        }
+
+        def version(args: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(args[1:], ["--version"])
+            tool = args[0]
+            return subprocess.CompletedProcess(args, 0 if tools[tool] else 1, tools[tool], "")
+
+        with (patch.dict(os.environ, {"GATE_PYTHON": "/fixture/python", "GATE_BASEDPYRIGHT": "/fixture/checker"}),
+              patch.object(subprocess, "run", side_effect=version) as probe):
+            host = module_run.ModuleHostKind.NATEDEV
+            profile = module_run.read_module_tool_profile(repo, host)
+            self.assertEqual(profile, module_run.ModuleToolProfile(host, module_run.ModuleToolVersions(*tools.values())))
+            self.assertEqual(probe.call_count, len(tools))
+            tools["node"] = ""
+            self.assertIs(module_run.read_module_tool_profile(repo, host), module_run.UnknownModuleInput.UNKNOWN)
+
 FORK_AUDIT_CASES = """\
 from contextlib import ExitStack
 import gc

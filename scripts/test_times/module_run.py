@@ -25,9 +25,12 @@ import fcntl
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from enum import Enum, StrEnum
 from functools import wraps
+from hashlib import sha256
 from inspect import currentframe, getsource, signature
 from pathlib import Path
+import re
 import resource
 import select
 import signal
@@ -37,7 +40,7 @@ import subprocess
 import sys
 import tempfile
 from types import FrameType, MethodType, TracebackType
-from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, TypedDict, cast, final, override
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, NamedTuple, Protocol, TypedDict, cast, final, override
 import unittest
 import unittest.case as unittest_case
 
@@ -69,6 +72,88 @@ class NoOpenTest:
 @dataclass(frozen=True)
 class NoConfigReadLog:
     """The isolated project has no config reader to record its reads."""
+
+
+class UnknownModuleInput(Enum):
+    UNKNOWN = "unknown module input"
+
+
+class NoLiveConfig(Enum):
+    MISSING = "no live config file"
+
+
+class ModuleHostKind(StrEnum):
+    NATEDEV = "natedev"
+    MAC_LINUX = "mac-linux"
+    AWS = "aws"
+
+
+class ModuleToolVersions(NamedTuple):
+    python: str
+    git: str
+    basedpyright: str
+    node: str
+    chromium: str
+
+
+@dataclass(frozen=True)
+class ModuleToolProfile:
+    host: ModuleHostKind
+    versions: ModuleToolVersions
+    nix_profile: tuple[str, ...] = ()
+
+    def complete(self) -> bool:
+        return all(version.strip() for version in self.versions) and _known_nix_profile(self.host, self.nix_profile)
+
+
+def _known_nix_profile(host: ModuleHostKind, paths: tuple[str, ...]) -> bool:
+    if host is not ModuleHostKind.AWS:
+        return not paths
+    return (len(paths) >= 2 and re.fullmatch(r"/nix/store/[^/\s]+", paths[0]) is not None
+            and all(re.fullmatch(r"/nix/store/[^/\s]+(?:/bin)?", path) for path in paths[1:]))
+
+
+def read_module_tool_profile(repo: Path, host: ModuleHostKind, *, nix_profile: tuple[str, ...] = ()
+                             ) -> ModuleToolProfile | UnknownModuleInput:
+    """Read the versions once on the machine that runs the modules."""
+    if not _known_nix_profile(host, nix_profile):
+        return UnknownModuleInput.UNKNOWN
+    commands = (os.environ.get("GATE_PYTHON", str(repo / "scripts/lib/py")), "git",
+                os.environ.get("GATE_BASEDPYRIGHT", "basedpyright"), "node", "google-chrome")
+    versions: list[str] = []
+    for command in commands:
+        try:
+            probe = subprocess.run([command, "--version"], cwd=repo, stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, timeout=5, check=False)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return UnknownModuleInput.UNKNOWN
+        version = (probe.stdout.strip() or probe.stderr.strip())
+        if probe.returncode or not version:
+            return UnknownModuleInput.UNKNOWN
+        versions.append(version)
+    return ModuleToolProfile(host, ModuleToolVersions(*versions), nix_profile)
+
+
+def live_config_hash(source: Path) -> str | NoLiveConfig | UnknownModuleInput:
+    """Hash the same live file bytes that conf reads."""
+    from scripts.lib import conf
+
+    try:
+        info = source.stat()
+    except FileNotFoundError:
+        return NoLiveConfig.MISSING
+    except OSError:
+        return UnknownModuleInput.UNKNOWN
+    if not stat.S_ISREG(info.st_mode):
+        return UnknownModuleInput.UNKNOWN
+    try:
+        contents = conf.read_bytes(source)
+        _ = contents.data.decode("utf-8")
+        if contents.stamp != conf.ConfigurationStamp.from_stat(source.stat()):
+            return UnknownModuleInput.UNKNOWN
+    except (OSError, ValueError):
+        return UnknownModuleInput.UNKNOWN
+    return sha256(contents.data).hexdigest()
 
 
 @final

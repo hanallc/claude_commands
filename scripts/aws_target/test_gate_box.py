@@ -48,6 +48,28 @@ def unpack_boot_script(script: str) -> tuple[str, str]:
 
 
 class GateBoxTests(unittest.TestCase):
+    def test_module_tool_profile_uses_the_boot_profile_order(self) -> None:
+        script = gate_box.user_data({'step': 'size'}, 'f' * 40, 20, 5, 1800)
+        session = trial_tests.boot_session(script)
+        self.assertIn('export GATE_NIX_TOOL_PROFILE="$system_profile $tool_folders $tool_outputs"', session)
+        self.assertLess(session.index('export GATE_NIX_TOOL_PROFILE='), session.index('runuser -u gate-trial'))
+        repo = Path("/fixture/repo")
+        profile = ("/nix/store/a-system", "/nix/store/c-tools/bin", "/nix/store/b-tools/bin",
+                   "/nix/store/d-fonts")
+        host = module_run.ModuleHostKind.AWS
+        expected = module_run.ModuleToolProfile(host, module_run.ModuleToolVersions("3.13", "2.51", "1.31", "22", "141"),
+                                               profile)
+        with (mock.patch.dict(os.environ, {"GATE_NIX_TOOL_PROFILE": "  ".join(profile)}),
+              mock.patch.object(subprocess, "run", side_effect=[
+                  subprocess.CompletedProcess([], 0, version, "") for version in expected.versions
+              ]) as probe):
+            self.assertEqual(gate_box.aws_module_tool_profile(repo), expected)
+            self.assertEqual(probe.call_count, 5)
+        with (mock.patch.dict(os.environ, {"GATE_NIX_TOOL_PROFILE": "/nix/store/a-system /usr/bin"}),
+              mock.patch.object(subprocess, "run") as probe):
+            self.assertIs(gate_box.aws_module_tool_profile(repo), module_run.UnknownModuleInput.UNKNOWN)
+            probe.assert_not_called()
+
     def test_paired_guest_uploads_warm_up_round_and_finish_stages_in_run_order(self) -> None:
         fixture = trial_tests.PairedTrialTests()
         self.addCleanup(fixture.doCleanups)
