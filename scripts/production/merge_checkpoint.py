@@ -26,7 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Generator, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -39,16 +39,9 @@ from typing import IO, NamedTuple, Never, cast, override
 from scripts.lib import step_report
 
 
-class ResolvedPublicationList(NamedTuple):
-    path: Path
-
-
-class NoPublicationList(NamedTuple):
-    pass
-
-
 def _publication_list(sources: Iterable[Path], record: staff.StaffSnapshot | None,
-                      report_unchanged: bool) -> ResolvedPublicationList | NoPublicationList:
+                      report_unchanged: bool) -> Iterator[change_review.ResolvedPublicationList]:
+    """Yield the first list that resolves. Report when no list resolves."""
     from scripts.production.production_doc import FieldAbsent, optional_field
 
     for source in sources:
@@ -58,11 +51,12 @@ def _publication_list(sources: Iterable[Path], record: staff.StaffSnapshot | Non
 
         from scripts.production import change_review
 
-        if (path := change_review.list_path_from_lines(source, lines, record=record)) is not None:
-            return ResolvedPublicationList(path)
+        result = change_review.list_path_from_lines(source, lines, record=record)
+        if isinstance(result, change_review.ResolvedPublicationList):
+            yield result
+            return
     if report_unchanged:
         step_report.report("change review", "ok", "the production doc has no Change review line; no rows written")
-    return NoPublicationList()
 
 
 def _write_publication_changes(repo: Path, production: Path, branch: str, doc: Path, report_unchanged: bool,
@@ -115,17 +109,14 @@ def _publish_review_command(arguments: list[str]) -> int:
     record = replace(staff.StaffSnapshot.decode(payload), production=cast(bool, args.production_staff)) if payload else None
     production = cast(Path, args.production)
     report_unchanged = not cast(bool, args.quiet)
-    review_list = _publication_list(cast(list[Path], args.review_doc) or [production], record, report_unchanged)
-    if isinstance(review_list, NoPublicationList):
-        return 0
+    for review_list in _publication_list(cast(list[Path], args.review_doc) or [production], record, report_unchanged):
+        from scripts.production import change_review
 
-    from scripts.production import change_review
-
-    producer = cast(list[str] | None, args.producer)
-    known = (change_review.KnownMergeProducer(producer[0], staff.StaffId(producer[1])) if producer
-             else change_review.UNKNOWN_PRODUCER)
-    _write_publication_changes(cast(Path, args.repo), production, cast(str, args.branch), review_list.path,
-                               report_unchanged, record, known)
+        producer = cast(list[str] | None, args.producer)
+        known = (change_review.KnownMergeProducer(producer[0], staff.StaffId(producer[1])) if producer
+                 else change_review.UNKNOWN_PRODUCER)
+        _write_publication_changes(cast(Path, args.repo), production, cast(str, args.branch), review_list.path,
+                                   report_unchanged, record, known)
     return 0
 
 
@@ -999,8 +990,7 @@ def record_publication_changes(production: ProductionDocument, *, report_unchang
                                review_docs: tuple[Path, ...] = (),
                                known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer = change_review.UNKNOWN_PRODUCER) -> None:
     """Scan the destination branch after promotion and route rows by producer."""
-    review_list = _publication_list(review_docs or (production.doc,), record, report_unchanged)
-    if isinstance(review_list, ResolvedPublicationList):
+    for review_list in _publication_list(review_docs or (production.doc,), record, report_unchanged):
         _write_publication_changes(production.checkout, production.doc, production.merge_branch, review_list.path,
                                    report_unchanged, record, known_producer)
 

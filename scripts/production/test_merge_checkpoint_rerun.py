@@ -10,20 +10,21 @@ from contextlib import AbstractContextManager, redirect_stdout
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
+import runpy
 import shlex
 import shutil
 import signal
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from types import ModuleType
 from typing import cast, final
 import unittest
 from unittest.mock import patch
-from zoneinfo import ZoneInfo
 
 from scripts.production import merge_checkpoint
 from scripts.production import change_review
-from scripts.production import land_runs, production_doc, staff, unit_lookup
+from scripts.production import land_runs, staff, unit_lookup
 from scripts.lib import code_pin
 from scripts.production.cli_fixture import process_boundary
 from scripts.production.staff_test_support import isolated_staff_file
@@ -46,7 +47,6 @@ class PublisherListTests(unittest.TestCase):
         doc = root / "production.md"
         review_list = root / "review list.md"
         _ = doc.write_text(f"- **Change review:** `{review_list}` — review list\n", encoding="utf-8")
-        production = production_doc.ProductionDocument(doc, "test", "main", root, root / "log", ZoneInfo("UTC"))
         read_text = Path.read_text
 
         def read_and_remove(path: Path, *, encoding: str) -> str:
@@ -55,12 +55,17 @@ class PublisherListTests(unittest.TestCase):
             return text
 
         output = StringIO()
+        script = str(Path(__file__).with_name("merge_checkpoint.py"))
         with (patch.object(Path, "read_text", autospec=True, side_effect=read_and_remove) as read,
               patch.object(change_review, "showrunner_of", side_effect=FileNotFoundError(doc)),
               patch.object(change_review, "list_ready_rows", return_value=[]),
-              redirect_stdout(output)):
-            merge_checkpoint.record_publication_changes(production)
+              patch.object(signal, "signal"), patch.object(signal, "pthread_sigmask"),
+              patch.object(sys, "stdin", StringIO()),
+              patch.object(sys, "argv", [script, "--publish-review", str(root), str(doc), "main"]),
+              redirect_stdout(output), self.assertRaises(SystemExit) as exit_status):
+            _ = runpy.run_path(script, run_name="__main__")
 
+        self.assertEqual(exit_status.exception.code, 0)
         self.assertIn(f"0 row(s) added to {review_list}", output.getvalue())
         self.assertFalse(doc.exists())
         read.assert_called_once_with(doc, encoding="utf-8")
