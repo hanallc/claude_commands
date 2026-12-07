@@ -40,23 +40,38 @@ def setUpModule() -> None:
 
 class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
     def test_codex_showrunner_saves_its_pane_before_identity_is_available(self) -> None:
-        name = f"i1716-{uuid4().hex[:12]}-9-showrunner"
-        identity, pane, pid = fixture_runtime_id(name), "w1:p1", 199101
-        doc = self.doc(name)
+        prefix = f"i1716-{uuid4().hex[:12]}-9-showrunner"
+        cases = {
+            "same-foreground": ("pilot-terminal", False),
+            "replacement-foreground": ("", True),
+        }
         parent = staff.by_path("top")
         assert parent is not None
-        _ = staff.rename(parent.id, name + "-parent")
+        _ = staff.rename(parent.id, prefix + "-parent")
         home, _, _ = write_pilot_account(self.env)
         self.env.update(config_environment(self.root / "config"))
-        registry = write_registry(self.root / "pilot-models.conf", {"roles": {f"showrunner.{name}": PILOT_PROFILE}})
+        registry = write_registry(self.root / "pilot-models.conf", {
+            "roles": {f"showrunner.{prefix}-{case}": PILOT_PROFILE for case in cases},
+        })
         cache = self.root / "pilot-models-cache.json"
         _ = cache.write_text(json.dumps({"models": [{"slug": "gpt-6-astra", "visibility": "list",
                                                      "supported_reasoning_levels": [{"effort": "xhigh"}]}]}) + "\n")
         self.env.update(MODELS_CONFIG_FILE=str(registry), MODELS_LAUNCH_CONFIGURATION="", MODELS_CONFIG_TIER_ONLY="1")
         self.env["CODEX_MODELS_CACHE_FILE"] = str(cache)
+        for case, (saved_terminal, replacement_foreground) in cases.items():
+            with self.subTest(case=case):
+                self.assert_pending_codex_recovery(f"{prefix}-{case}", home, saved_terminal, replacement_foreground)
+
+    def assert_pending_codex_recovery(self, name: str, home: Path, saved_terminal: str,
+                                      replacement_foreground: bool) -> None:
+        identity, pane, pid = fixture_runtime_id(name), "w1:p1", 199101
+        doc = self.doc(name)
         environment: dict[str, str] = {}
         arguments: list[str] = []
         starting = True
+        foreground_identity = identity
+        foreground_pid = pid
+        foreground_started = "fixture-start"
 
         def launch(host: str, space: str, title: str, cwd: str, _environment: dict[str, str], *,
                    kind: str, agent: str, agent_arguments: list[str], opening: object,
@@ -72,26 +87,29 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
         def foreground(_pane: str) -> pane_launch.CurrentLaunch:
             if starting:
                 raise herdr.CodexPaneStarting(herdr.StartingCodexPane(pid))
-            entry = pane_launch.launch(pane, identity, str(doc.parent), environment, arguments, kind="codex")
-            entry.update(pid=pid, proc_start="fixture-start")
+            entry = pane_launch.launch(pane, foreground_identity, str(doc.parent), environment, arguments, kind="codex")
+            entry.update(pid=foreground_pid, proc_start=foreground_started)
             return entry
+
+        def native_process(observed_pid: int, kind: str) -> herdr.NativeAgentProcess:
+            self.assertEqual((observed_pid, kind), (foreground_pid, "codex"))
+            return herdr.NativeAgentProcess(herdr.EnvironmentThread(foreground_identity), foreground_started, environment)
 
         def process_arguments(_pid: int) -> list[str]:
             return arguments
 
         def submit(_pane: str, prompt: herdr.OpeningPrompt, at: datetime, _timeout: int) -> herdr.PromptSubmitted:
-            self.assertEqual(prompt.transcript, herdr.SessionTranscript(home, identity))
+            self.assertEqual(prompt.transcript, herdr.SessionTranscript(home, foreground_identity))
             self.assertIn(str(doc), prompt.text)
             return herdr.PromptSubmitted(at)
 
         with (patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", side_effect=launch) as started,
-              patch.object(herdr.Herdr, "command_terminal", return_value="pilot-terminal"),
+              patch.object(herdr.Herdr, "command_terminal", return_value=saved_terminal),
               patch.object(herdr.Herdr, "pane_row", return_value={"terminal_id": "pilot-terminal"}),
               patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
               patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
-              patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                  herdr.EnvironmentThread(identity), "fixture-start", environment)),
+              patch.object(herdr, "native_process", side_effect=native_process),
               patch.object(pane_record, "process_arguments", side_effect=process_arguments),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=submit) as submitted,
               patch.object(add_showrunner, "running", return_value=False),
@@ -102,13 +120,27 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
             [claim] = list((Path(self.env["SHOWRUNNER_STATE_DIR"]) / "pending-codex").glob("*.json"))
             fields = add_unit.read_opening(claim)
             self.assertEqual((fields["pane"], fields["terminal"], fields["home"], fields["profile"]),
-                             (pane, "pilot-terminal", str(home), PILOT_PROFILE))
+                             (pane, saved_terminal, str(home), PILOT_PROFILE))
             self.assertIsNone(staff.by_path(name))
             submitted.assert_not_called()
+            claim_before = claim.read_bytes()
+            staff_before = self.staff.staff_file.read_bytes()
             starting = False
+            if replacement_foreground:
+                foreground_identity = fixture_runtime_id(name + "-replacement")
+                foreground_pid = pid + 1
+                foreground_started = "replacement-start"
             retry = self.run_command(name)
-            self.assertEqual(retry.returncode, 0, retry.stderr)
             started.assert_called_once()
+            if replacement_foreground:
+                self.assertEqual(retry.returncode, 2, retry.stdout + retry.stderr)
+                self.assertIn("the pending Codex launch has no saved terminal ID", retry.stderr)
+                submitted.assert_not_called()
+                self.assertEqual(claim.read_bytes(), claim_before)
+                self.assertEqual(self.staff.staff_file.read_bytes(), staff_before)
+                self.assertIsNone(staff.by_path(name))
+                return
+            self.assertEqual(retry.returncode, 0, retry.stderr)
             submitted.assert_called_once()
             self.assertFalse(claim.exists())
         owner = staff.by_path(name)

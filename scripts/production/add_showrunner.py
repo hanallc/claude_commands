@@ -234,21 +234,17 @@ def recover_pending_codex(child: ProductionDocument, caller: str, resume: str, h
     if isinstance(row, herdr.NoPane):
         path.unlink()
         return herdr.NotInHerdr()
-    terminal = row.get("terminal_id")
-    previous_terminal = fields["terminal"]
-    if previous_terminal and terminal != previous_terminal:
+    previous_terminal = fields.get("terminal")
+    if previous_terminal and row.get("terminal_id") != previous_terminal:
         raise Refusal(f"{child.name}: the pending Codex terminal changed")
     if isinstance(client.pane_activity(place.pane), herdr.PaneAtShell):
         path.unlink()
         return herdr.NotInHerdr()
+    if not previous_terminal:
+        raise Refusal(f"{child.name}: the pending Codex launch has no saved terminal ID")
     pane = add_unit.verify_codex_director(place, home, where, settings.settings)
     if resume and pane.transcript.session_id != resume:
         raise Refusal(f"{child.name}: the Codex pane resumed another session")
-    if not terminal:
-        raise Refusal(f"{child.name}: the pending Codex terminal is unavailable")
-    if not previous_terminal:
-        fields["terminal"] = terminal
-        write_text_atomic(path, json.dumps(fields) + "\n")
     return pane, datetime.fromisoformat(fields["started_at"])
 
 
