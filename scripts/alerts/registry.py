@@ -311,7 +311,7 @@ SECTIONS: tuple[Section, ...] = (
         Alert(62, "Gate time limit", "A gate run reaches its time limit", NONE, "Run owner", _fixed("Once per repo"),
               "—", GATE),
         Alert(63, "Nightly build sweep", "The nightly build folder sweep fails", NONE, "builds",
-              _fixed("Each failure"), "Next nightly", GATE),
+              _fixed("Each failure"), "Next nightly", "scripts/lint/sweep.py"),
         Alert(64, "Kill notice", "A Builds row run is stopped", NONE, "Run owner", _fixed("Each kill"), "—",
               "scripts/build_queue/kill_action.py"),
         Alert(65, "Build hold notices", "A hold starts or ends", NONE, "Holder", _fixed("Per hold"), "Hold released",
