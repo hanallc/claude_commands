@@ -15,6 +15,7 @@ import hashlib
 import io
 import json
 import shlex
+import shutil
 import os
 import re
 from pathlib import Path
@@ -33,9 +34,11 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Protocol, Literal, cast, final
 
 from scripts.accounts import role_map
+from scripts.astra.design_roles import DESIGN_GENERATION_ENV
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr import herdr_types
 from scripts.lib import conf, file_lock, models_registry, nix_env, unit_runs
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.transcripts import uncompressed_path
 from scripts.whoami import note_file, quota_state
 from scripts.production import hold_registry, session_staff, staff, worker_admission
@@ -58,6 +61,9 @@ REVIEW_ROLES: frozenset[WorkerRole] = frozenset({"review", "astra-reviewer"})
 CLAUDE_REVIEW_TOOLS = "Read,Grep,Glob"
 CLAUDE_REVIEW_MCP = '{"mcpServers":{}}'
 CLAUDE_REVIEW_ARGUMENTS = ("--tools", CLAUDE_REVIEW_TOOLS, "--mcp-config", CLAUDE_REVIEW_MCP, "--strict-mcp-config")
+CLAUDE_DESIGN_ARGUMENTS = ("--tools", "Read,Grep,Glob,Edit,Write", "--mcp-config", CLAUDE_REVIEW_MCP, "--strict-mcp-config")
+DESIGN_ID_ENV = "HELD_DESIGN_ID"
+DESIGN_ROLE_ENV = "HELD_DESIGN_ROLE"
 
 
 class OrdinaryWorkerOwner(Enum):
@@ -469,6 +475,8 @@ class UseRolePolicy(Enum):
 class ToolAccess(Enum):
     ROLE_DEFAULT = "use the role's tools"
     SHOWRUNNER_REVIEW = "permit Claude read tools only"
+    BOUND_DESIGN = "permit edits to the bound plan files"
+    DOCUMENT_REVIEW = "permit access to review inputs"
 
 
 @dataclass(frozen=True)
@@ -1555,6 +1563,10 @@ def _policy_arguments(policy: LaunchPolicy) -> list[str]:
         arguments += policy.compact_window
         if policy.tools is ToolAccess.SHOWRUNNER_REVIEW:
             arguments += CLAUDE_REVIEW_ARGUMENTS
+        elif policy.tools is ToolAccess.DOCUMENT_REVIEW:
+            return arguments + _turn_end_arguments(settings.kind) + list(CLAUDE_REVIEW_ARGUMENTS)
+        elif policy.tools is ToolAccess.BOUND_DESIGN:
+            return arguments + _turn_end_arguments(settings.kind) + list(CLAUDE_DESIGN_ARGUMENTS)
     return arguments + _turn_end_arguments(settings.kind)
 
 
@@ -1716,6 +1728,66 @@ def _argument_values(arguments: Sequence[str], flags: frozenset[str]) -> list[st
     return values
 
 
+def _designer_read_command(value: object) -> bool:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_./+%:=@,' \"-]+", value):
+        return False
+    try:
+        words = shlex.split(value)
+    except ValueError:
+        return False
+    return bool(words and words[0] in {"pwd", "ls", "cat", "head", "tail", "wc"})
+
+
+def native_role_tool_denial(payload: dict[str, object], family: Literal["claude", "codex"]) -> str:
+    """Check tool access for a held design role before the native tool runs."""
+    role = os.environ.get(DESIGN_ROLE_ENV)
+    if role is None:
+        return ""
+    tool = payload.get("tool_name")
+    if tool in ("Read", "Grep", "Glob", "read_file", "list_dir", "grep_files"):
+        return ""
+    raw = payload.get("tool_input")
+    fields = cast(dict[str, object], raw) if isinstance(raw, dict) else {}
+    if role == "reviewer":
+        if family == "codex" and tool == "Bash" and _designer_read_command(fields.get("command")):
+            return ""
+        return "This reviewer can only read files."
+    if role != "designer":
+        return "The held design role is unproved."
+    if family == "codex":
+        command = fields.get("command")
+        if tool == "Bash" and _designer_read_command(command):
+            return ""
+        paths = phase_reservation.patch_paths(command) if tool == "apply_patch" and isinstance(command, str) else []
+    else:
+        path = fields.get("file_path")
+        paths = [path] if tool in ("Edit", "Write") and isinstance(path, str) and path else []
+    cwd = payload.get("cwd")
+    if not paths or not isinstance(cwd, str) or not Path(cwd).is_absolute():
+        return "Use file reads or edit only the named plan files."
+    from scripts.astra import design_roles
+
+    try:
+        _ = design_roles.check_patch(os.environ[DESIGN_ID_ENV], int(os.environ[DESIGN_GENERATION_ENV]), Path(cwd), paths)
+        for path in paths:
+            target = Path(cwd) / path
+            if target.is_symlink() or (target.exists() and target.stat().st_nlink != 1):
+                return f"A plan file cannot share its contents through a link. {path}"
+    except (KeyError, ValueError, OSError) as error:
+        return f"The design edit is outside the current binding. {error}"
+    return ""
+
+
+def _claude_read_only(arguments: Sequence[str]) -> bool:
+    refused = {"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--allowedTools",
+               "--allowed-tools", "--plugin-dir", "--add-dir"}
+    return (not any(arg.partition("=")[0] in refused for arg in arguments)
+            and _argument_values(arguments, frozenset({"--permission-mode"})) == ["plan"]
+            and _argument_values(arguments, frozenset({"--tools"})) == [CLAUDE_REVIEW_TOOLS]
+            and _argument_values(arguments, frozenset({"--mcp-config"})) == [CLAUDE_REVIEW_MCP]
+            and "--strict-mcp-config" in arguments)
+
+
 def _codex_read_only(arguments: Sequence[str]) -> bool:
     if any(arg.partition("=")[0] in ("--yolo", "--dangerously-bypass-approvals-and-sandbox", "--full-auto")
            for arg in arguments):
@@ -1741,17 +1813,18 @@ def require_review_process(client: herdr.Herdr, pane: str, paths: EnrolledPaths)
     if isinstance(owner, herdr.ProvedCodexForeground):
         if _codex_read_only(actual):
             return
-    elif (not any(arg.partition("=")[0] in ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
-                                           "--allowedTools", "--allowed-tools", "--plugin-dir", "--add-dir") for arg in actual)
-          and _argument_values(actual, frozenset({"--permission-mode"})) == ["plan"]
-          and _argument_values(actual, frozenset({"--tools"})) == [CLAUDE_REVIEW_TOOLS]
-          and _argument_values(actual, frozenset({"--mcp-config"})) == [CLAUDE_REVIEW_MCP]
-          and "--strict-mcp-config" in actual):
+    elif _claude_read_only(actual):
         return
     raise ValueError("the retained showrunner worker does not have the read-only review policy")
 
 
-def _live_policy(worker: OpenWorker, policy: LaunchPolicy, client: herdr.Herdr, *, same_role: bool) -> bool | UncertainWorker:
+@dataclass(frozen=True)
+class RetainedWorkerToolPolicy:
+    arguments: list[str]
+
+
+def _live_policy(worker: OpenWorker, policy: LaunchPolicy, client: herdr.Herdr, *,
+                 same_role: bool) -> RetainedWorkerToolPolicy | Literal[False] | UncertainWorker:
     try:
         info = herdr.json_object(client.result("pane", "process-info", "--pane", worker.pane).get("process_info"), "worker launch policy")
         owner = herdr.foreground_pane_owner(info)
@@ -1759,22 +1832,174 @@ def _live_policy(worker: OpenWorker, policy: LaunchPolicy, client: herdr.Herdr, 
             return _uncertain(worker.row, "running launch policy is unproved")
         expected = _policy_arguments(policy)
         actual = owner.arguments
+        if policy.tools is ToolAccess.DOCUMENT_REVIEW:
+            if not (_codex_read_only(actual) if policy.settings.kind == "codex" else _claude_read_only(actual)):
+                return False
         required = ("--model", "--sandbox", "--ask-for-approval") if policy.settings.kind == "codex" else ("--model", "--permission-mode")
         if any(flag not in actual for flag in required):
             return _uncertain(worker.row, "running launch policy is incomplete")
         pairs = [actual[pos:pos + 2] for pos in range(len(actual) - 1)]
         same_permissions = (["--sandbox", policy.sandbox] in pairs and ["--ask-for-approval", "never"] in pairs
                             if policy.settings.kind == "codex" else ["--permission-mode", policy.permission] in pairs)
-        if same_permissions and same_role:
+        if same_permissions and same_role and policy.tools is not ToolAccess.BOUND_DESIGN:
             hook_arguments = _turn_end_arguments(policy.settings.kind)
-            return not hook_arguments or hook_arguments in pairs
+            return RetainedWorkerToolPolicy(actual) if not hook_arguments or hook_arguments in pairs else False
         if policy.settings.kind == "claude" and ["--model", policy.settings.model] not in pairs:
             launched = herdr.read_foreground_pane_owner(owner, {})
             expected = models_registry.claude_arguments(expected, launched.environment)
-        return all(expected[index:index + 2] in [actual[pos:pos + 2] for pos in range(len(actual) - 1)]
-                   for index in range(0, len(expected), 2))
+        actual_options = pairs + [actual[-1:]] if policy.tools is ToolAccess.BOUND_DESIGN else pairs
+        if all(expected[index:index + 2] in actual_options for index in range(0, len(expected), 2)):
+            return RetainedWorkerToolPolicy(actual)
+        return False
     except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
         return _uncertain(worker.row, f"running launch policy is unproved: {error}")
+
+
+def _claude_role_config(environment: dict[str, str], cwd: Path) -> Path:
+    home = Path(environment["HOME"])
+    account = Path(environment.get("CLAUDE_CONFIG_DIR") or home / ".claude")
+    settings = account / "settings.json"
+    managed = (Path("/Library/Application Support/ClaudeCode") if sys.platform == "darwin"
+               else Path("/etc/claude-code")) / "managed-settings.json"
+    command = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/codex_hooks.py" role-tool claude'
+    registered = False
+    for path in (settings, cwd / ".claude/settings.json", cwd / ".claude/settings.local.json", managed):
+        try:
+            config = herdr.json_object(cast(object, json.loads(path.read_text(encoding="utf-8"))), str(path))
+        except FileNotFoundError:
+            continue
+        if config.get("disableAllHooks") is True:
+            raise ValueError(f"{path} disables native hooks")
+        if config.get("allowManagedHooksOnly") is True:
+            raise ValueError(f"{path} allows only managed native hooks")
+        settings_env = herdr.json_object(config.get("env", {}), str(path))
+        for key in ("HOME", "PATH", "CLAUDE_CONFIG_DIR", DESIGN_ROLE_ENV, DESIGN_ID_ENV, DESIGN_GENERATION_ENV):
+            if key in settings_env and settings_env[key] != environment.get(key):
+                raise ValueError(f"{path} changes {key} for the native hook")
+        if path != settings:
+            continue
+        hooks = herdr.json_object(config.get("hooks", {}), str(path))
+        groups = hooks.get("PreToolUse", [])
+        if not isinstance(groups, list):
+            raise ValueError(f"{path} has invalid PreToolUse hooks")
+        for entry in cast(list[object], groups):
+            group = herdr.json_object(entry, str(path))
+            handlers = group.get("hooks", [])
+            if group.get("matcher") == "*" and isinstance(handlers, list):
+                registered |= any(herdr.json_object(handler, str(path)).get("command") == command
+                                  for handler in cast(list[object], handlers))
+    if not registered:
+        raise ValueError(f"{settings} lacks the native role hook")
+    return settings
+
+
+@dataclass(frozen=True)
+class DesignLaunchCapabilities:
+    environment: Mapping[str, str]
+    arguments: tuple[str, ...]
+
+
+def _private_design_identity(claim: staff.DesignWorkerClaim) -> dict[str, str]:
+    from scripts.astra import design_roles
+
+    root = Path(os.environ[design_roles.PRIVATE_DESIGN_ROOT_ENV]).resolve()
+    state = design_roles.state_root().resolve()
+    if not design_roles.design_directory(claim.design_id).resolve().is_relative_to(root):
+        raise ValueError("the held role is outside the private test root")
+    return {DESIGN_ID_ENV: claim.design_id, DESIGN_ROLE_ENV: claim.role, design_roles.PRIVATE_DESIGN_ROOT_ENV: str(root),
+            "DESIGN_ROLES_STATE": str(state)}
+
+
+def _private_design_generation(claim: staff.DesignWorkerClaim) -> str:
+    from scripts.astra import design_roles
+
+    design = design_roles.read_design(claim.design_id)
+    if claim.role == "designer" and not isinstance(design.binding, design_roles.DesignBoundToPhase):
+        raise ValueError("the designer has no current plan binding")
+    return str(design.placement.generation)
+
+
+def check_private_codex_workspace(binary: str) -> None:
+    """Read native hook trust for the checkout from the launch environment."""
+    from scripts.hooks.codex_hooks import AppServer, PRIVATE_ROLE_HOOKS
+
+    account = Path(os.environ["CODEX_HOME"])
+    hook = next(hook for hook in PRIVATE_ROLE_HOOKS if hook.name == "role-tool")
+    server = AppServer(binary, str(account))
+    try:
+        _ = server.call("initialize", {"clientInfo": {"name": "worker_panes", "version": "1.0"},
+                                       "capabilities": {"experimentalApi": True}})
+        result = server.call("hooks/list", {"cwds": [str(Path.cwd())]})
+    finally:
+        server.close()
+    workspaces = result.get("data")
+    if isinstance(workspaces, list) and len(cast(list[object], workspaces)) == 1:
+        workspace = herdr.json_object(cast(list[object], workspaces)[0], "Codex hook workspace")
+        entries = workspace.get("hooks")
+        if not workspace.get("errors") and isinstance(entries, list):
+            for entry in cast(list[object], entries):
+                fields = herdr.json_object(entry, "Codex hook entry")
+                if (fields.get("sourcePath") == str(account / "hooks.json") and fields.get("eventName") == hook.listed_event()
+                        and fields.get("matcher") == hook.matcher and fields.get("command") == hook.command
+                        and fields.get("enabled") is True and fields.get("trustStatus") == "trusted"):
+                    return
+    raise ValueError("the checkout has no trusted native role hook")
+
+
+def _design_launch_capabilities(policy: LaunchPolicy, environment: dict[str, str], cwd: Path,
+                                role_environment: dict[str, str], arguments: Sequence[str]) -> DesignLaunchCapabilities:
+    from scripts.astra.design_roles import PRIVATE_DESIGN_ROOT_ENV
+
+    if any(environment.get(key) != value for key, value in role_environment.items()):
+        raise ValueError("the launch environment changed the held role identity")
+    home = Path(environment["HOME"])
+    root = Path(role_environment[PRIVATE_DESIGN_ROOT_ENV])
+    account_key = "CLAUDE_CONFIG_DIR" if policy.settings.kind == "claude" else "CODEX_HOME"
+    account = Path(environment[account_key])
+    if not all(path.resolve().is_relative_to(root) for path in (home, account, cwd)):
+        raise ValueError("the launch uses a path outside the private test root")
+    installed = home / ".claude/scripts"
+    if not os.access(installed / "lib/py", os.X_OK) or not (installed / "hooks/codex_hooks.py").is_file():
+        raise ValueError("the private account lacks the native role hook command")
+    reviewer = role_environment[DESIGN_ROLE_ENV] == "reviewer"
+    if policy.settings.kind == "claude":
+        _ = _claude_role_config(environment, cwd)
+        if reviewer and not _claude_read_only(arguments):
+            raise ValueError("the launch does not give the reviewer read-only tools")
+        if not reviewer and _argument_values(arguments, frozenset({"--tools"})) != ["Read,Grep,Glob,Edit,Write"]:
+            raise ValueError("the launch does not give the designer the required tools")
+    else:
+        if reviewer and not _codex_read_only(arguments):
+            raise ValueError("the launch does not give the reviewer a read-only sandbox")
+        binary = shutil.which("codex", path=environment["PATH"])
+        if binary is None:
+            raise ValueError("the launch PATH does not contain Codex")
+        result = subprocess.run([installed / "lib/py", installed / "hooks/codex_hooks.py", "check",
+                                 "--private-role-home", str(account)],
+                                cwd=cwd, env={**environment, "CODEX_BIN": binary}, capture_output=True,
+                                text=True, check=False, timeout=35)
+        if result.returncode or "role-tool codex hook: trusted" not in result.stdout.splitlines():
+            raise ValueError(f"{account}: the native role hook is untrusted. {result.stderr.strip()}")
+        workspace = subprocess.run([installed / "lib/py", "-c",
+            "import sys; from scripts.herdr.worker_panes import check_private_codex_workspace; " +
+            "check_private_codex_workspace(sys.argv[1])", binary],
+            cwd=cwd, env=environment, capture_output=True, text=True, check=False, timeout=35)
+        if workspace.returncode:
+            reason = workspace.stderr.strip().splitlines()
+            raise ValueError(reason[-1] if reason else "the checkout hook report is unavailable")
+    return DesignLaunchCapabilities(environment, tuple(arguments))
+
+
+def _private_client_environment(prepared: herdr.PreparedAgentEnvironment,
+                                configured: member_launch.ConfiguredLaunch) -> dict[str, str]:
+    from scripts.accounts import accounts
+
+    environment = {**prepared.env, "PYTHONPATH": startup_pythonpath(prepared.env.get("PYTHONPATH", ""))}
+    prepared = replace(prepared, env=environment)
+    if configured.account.tool == "codex":
+        prepared = herdr.codex_environment(prepared)
+    return ({key: value for key, value in prepared.env.items() if key not in accounts.ACCOUNT_LAUNCH_VARIABLES}
+            | accounts.configured_launch_environment(configured))
 
 
 def _interrupted_pane(parent: staff.StaffRow, name: str, evidence: PaneEvidence,
@@ -2059,6 +2284,14 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
     evidence = read_evidence(record)
     current = next((state for state in evidence.states if state.row.name == name.value), None)
     row = current.row if current is not None else None
+    claim = row.design_claim if row is not None and isinstance(row.design_claim, staff.DesignWorkerClaim) else allowed.design_claim
+    if isinstance(claim, staff.DesignWorkerClaim):
+        from scripts.astra.design_roles import PRIVATE_DESIGN_ROOT_ENV
+
+        if not os.environ.get(PRIVATE_DESIGN_ROOT_ENV):
+            claim = staff.NO_DESIGN_WORKER_CLAIM
+    if isinstance(claim, staff.DesignWorkerClaim) and role != f"astra-{claim.role}":
+        return AdmissionRefused("the worker role differs from its design claim")
     backend = staff.backend(row) if row is not None else staff.BACKEND_UNAVAILABLE
     switching = not isinstance(backend, staff.BackendUnavailable) and backend.family != policy.settings.kind
     explicit = isinstance(dispatch_run, DispatchRun)
@@ -2081,6 +2314,11 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         pane = _interrupted_pane(owner, name.value, evidence, client)
         if isinstance(pane, (StartRefused, UncertainWorker, ProcessUnknownWorker)):
             return pane
+        if isinstance(pane, herdr.NoPane) and isinstance(claim, staff.DesignWorkerClaim):
+            from scripts.astra import design_roles
+
+            if design_roles.private_start_needs_recovery_pane(claim):
+                return AdmissionRefused("the interrupted design launch has no proved recovery pane")
         if not isinstance(pane, herdr.NoPane):
             pane = dict(pane)
             identity = _text(pane, "pane_id")
@@ -2095,6 +2333,8 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             except (worker_admission.AdmissionRefused, herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
                 return ProcessUnknownWorker(owner, identity, _text(pane, "terminal_id"), str(error))
             if not isinstance(activity, herdr.PaneAtShell):
+                if isinstance(claim, staff.DesignWorkerClaim):
+                    return _uncertain(owner, "the interrupted design worker lacks published policy proof")
                 if explicit:
                     try:
                         running = client.native_pane_process(identity, policy.settings.kind,
@@ -2162,6 +2402,19 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
     environment = launch_environment(policy, selected, row is not None and not switching)
     if isinstance(environment, StartRefused):
         return environment
+    if isinstance(paths, EnrolledPaths):
+        directory = paths.main
+    elif claimed := os.environ.get(CLAIMED_WORKING_DIR_ENV):
+        directory = Path(claimed).resolve()
+    else:
+        directory = owner.worktree.path if isinstance(owner.worktree, staff.PresentWorktree) else Path.cwd()
+    role_environment: dict[str, str] = {}
+    if isinstance(claim, staff.DesignWorkerClaim):
+        try:
+            role_environment = _private_design_identity(claim)
+        except (OSError, ValueError) as error:
+            return AdmissionRefused(f"{name.value}: native role policy is unproved. {error}")
+        policy = replace(policy, tools=ToolAccess.BOUND_DESIGN if claim.role == "designer" else ToolAccess.DOCUMENT_REVIEW)
     if isinstance(current, OpenWorker):
         passed = worker_pass(current.row, allowed.run)
         dispatch = worker_dispatch_state(current.row, worker_run(current.row, record=record), lock)
@@ -2175,8 +2428,9 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             same_run = True
             same_account = True
             same_berth = True
+            same_design = not role_environment
             check_run = owner.kind == "unit" and not passed
-            if matches:
+            if isinstance(matches, RetainedWorkerToolPolicy):
                 try:
                     pane_row = next(pane for pane in evidence.panes if pane.get("pane_id") == current.pane)
                     launched = client.native_pane_process(current.pane, policy.settings.kind, herdr.PROGRAM_TIMEOUT_SECONDS, pane_row=pane_row)
@@ -2194,7 +2448,18 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                     running_home = Path(launched.environment.get(key, default_home)).expanduser().resolve()
                     selected_home = Path(environment[key]).expanduser().resolve()
                     same_account = running_home == selected_home
-            if matches and same_run and same_account and same_berth:
+                    generation = launched.environment.get(DESIGN_GENERATION_ENV, "")
+                    if role_environment and same_account and os.environ.get(DESIGN_GENERATION_ENV, generation) == generation:
+                        try:
+                            if not generation.isdecimal():
+                                raise ValueError("the running launch has no binding generation")
+                            _ = _design_launch_capabilities(policy, dict(launched.environment), directory,
+                                                            {**role_environment, DESIGN_GENERATION_ENV: generation},
+                                                            matches.arguments)
+                        except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
+                            return AdmissionRefused(f"{name.value}: native role policy is unproved. {error}")
+                        same_design = True
+            if matches and same_run and same_account and same_berth and same_design:
                 recorder_lock.close()
                 _layout_after_open(owner.id, evidence, publish_lock_seconds)
                 return current
@@ -2219,6 +2484,12 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                    if policy.settings.kind == "codex" else staff.HomeUnknown())
     environment["UNIT_TEAM_ROLE"] = name.value
     unset_environment = frozenset({"STAFF_ID"})
+    if isinstance(claim, staff.DesignWorkerClaim):
+        try:
+            role_environment[DESIGN_GENERATION_ENV] = _private_design_generation(claim)
+        except (OSError, ValueError) as error:
+            return AdmissionRefused(f"{name.value}: native role policy is unproved. {error}")
+    environment.update(role_environment)
     if berth_session:
         environment[phase_reservation.SESSION_ENVIRONMENT] = berth_session
     else:
@@ -2227,16 +2498,21 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         environment["UNIT_RUN_DIR"] = str(allowed.run)
     if temporary := os.environ.get("TMPDIR"):
         environment["TMPDIR"] = temporary
-    if isinstance(paths, EnrolledPaths):
-        directory = paths.main
-    elif claimed := os.environ.get(CLAIMED_WORKING_DIR_ENV):
-        directory = Path(claimed).resolve()
-    else:
-        directory = owner.worktree.path if isinstance(owner.worktree, staff.PresentWorktree) else Path.cwd()
     prepared = herdr.prepare_session_environment(str(row.current_session) if row is not None and not switching else "", str(directory), environment,
                                                unset_environment)
     if isinstance(prepared, nix_env.Refused):
         return StartRefused(StartRefusal.INVALID_ROLE_CONFIGURATION, str(prepared))
+    capabilities: DesignLaunchCapabilities | None = None
+    if role_environment:
+        identity = str(row.current_session) if row is not None and not switching else ""
+        launch_policy = replace(policy, settings=policy.settings._replace(model=configured.model, effort=configured.effort))
+        try:
+            private_environment = _private_client_environment(prepared, configured)
+            capabilities = _design_launch_capabilities(launch_policy, private_environment, prepared.directory,
+                                                       role_environment, launch_arguments(launch_policy, identity, directory))
+        except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
+            return AdmissionRefused(f"{name.value}: native role policy is unproved. {error}")
+        prepared = replace(prepared, env=dict(capabilities.environment))
     if isinstance(current, OpenWorker) and not switching:
         herdr.forget_pane_evidence(client.session, current.pane)
         if not _stop_row(current.row, client, deadline=deadline):
@@ -2285,10 +2561,10 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                 raise worker_admission.AdmissionRefused(selected.reason)
             launch_destination = selected
             launch_evidence = fresh
-        identity = str(row.current_session) if row is not None and not switching else ""
         launch = partial(herdr.launch_prepared_agent, codex=codex) if isinstance(codex, herdr.CodexConversations) else herdr.launch_prepared_agent
+        identity = str(row.current_session) if row is not None and not switching else ""
         launch_policy = replace(policy, settings=policy.settings._replace(model=configured.model, effort=configured.effort))
-        arguments = launch_arguments(launch_policy, identity, directory)
+        arguments = launch_arguments(launch_policy, identity, directory) if capabilities is None else list(capabilities.arguments)
         def launch_at(selected: herdr.SplitPane | herdr.ExistingPane) -> herdr.AgentLaunched:
             return launch(client.session, selected, prepared, policy.settings.kind,
                 arguments, herdr.NoOpeningPrompt(),
@@ -2296,6 +2572,10 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                 configured=configured)
 
         with recorder_lock.pop_all():
+            if role_environment and row is None and isinstance(claim, staff.DesignWorkerClaim):
+                from scripts.astra import design_roles
+
+                design_roles.mark_private_role_start(claim)
             try:
                 launched = launch_at(launch_destination)
             except herdr_types.HerdrFailure as error:

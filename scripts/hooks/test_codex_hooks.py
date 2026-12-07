@@ -9,15 +9,19 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
+import socketserver
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Sequence
-from contextlib import redirect_stdout
+from collections.abc import Mapping, Sequence
+from contextlib import chdir, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
+from threading import Thread
 from typing import cast, override
 from unittest import mock
 
@@ -29,7 +33,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
 from scripts.production import staff
-from scripts.production.staff_test_support import fixture_runtime_id
+from scripts.production.staff_test_support import fixture_runtime_id, isolated_staff_file
 
 
 INSTALLER = Path(__file__).with_name("codex_hooks.py")
@@ -259,14 +263,18 @@ class CodexHookInstallerTests(unittest.TestCase):
         _ = self.environment.pop("STUB_DISABLED_COMMAND", None)
         _ = self.environment.pop("STUB_REFUSE", None)
 
-    def run_installer(self, action: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    def run_installer(self, action: str, cwd: Path | None = None, *,
+                      private_home: Path | None = None) -> subprocess.CompletedProcess[str]:
+        args = [action]
+        if private_home is not None:
+            args.extend(("--private-role-home", str(private_home)))
         if process_boundary_for_case(self):
             return subprocess.run(
-                [sys.executable, str(INSTALLER), action],
+                [sys.executable, str(INSTALLER), *args],
                 capture_output=True, text=True, check=False,
                 env=self.environment, cwd=cwd, timeout=TEST_HANG_GUARD_SECS,
             )
-        return invoke_cli(codex_hooks, codex_hooks.main, [action], self.environment,
+        return invoke_cli(codex_hooks, codex_hooks.main, args, self.environment,
                           cwd if cwd is not None else Path.cwd())
 
     def bash_policy_script(self) -> str:
@@ -382,6 +390,590 @@ class CodexHookInstallerTests(unittest.TestCase):
             {"type": "command", "command": command, "timeout": 20},
         ]})
         _ = self.hooks_file.write_text(json.dumps(config))
+
+    def prepare_private_hooks(self, *, claude: bool = False) -> None:
+        checkout = INSTALLER.parents[2]
+        shared = self.home / ".claude"
+        shared.mkdir(exist_ok=True)
+        (shared / "scripts").symlink_to(checkout / "scripts", target_is_directory=True)
+        _ = self.environment.pop("CODEX_HOME", None)
+        _ = self.environment.pop("CLAUDE_CONFIG_DIR", None)
+        installed = self.run_installer("install", private_home=self.codex_home)
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+        if claude:
+            installed = self.run_installer("install-claude", private_home=self.root / "claude-home")
+            self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+
+    def private_registration(self, event: str, suffix: str, *, family: str = "codex",
+                             matcher: str | None = "*") -> str:
+        groups = self.groups(event) if family == "codex" else self.private_claude_groups(event)
+        (command,) = (
+            str(handler["command"]) for group in groups if group.get("matcher") == matcher
+            for handler in cast(list[dict[str, object]], group["hooks"])
+            if str(handler.get("command", "")).endswith(suffix)
+        )
+        return command
+
+    def private_claude_groups(self, event: str) -> list[dict[str, object]]:
+        settings = self.root / "claude-home/settings.json"
+        document = cast(dict[str, object], json.loads(settings.read_text(encoding="utf-8")))
+        return cast(dict[str, list[dict[str, object]]], document["hooks"])[event]
+
+    def replay_hook(self, command: str, payload: Mapping[str, object], *,
+                    environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["sh", "-c", command], cwd=self.root, capture_output=True, text=True,
+                              env={**self.environment, "PATH": os.environ["PATH"],
+                                   "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause"),
+                                   "XDG_STATE_HOME": str(self.root / "state"), **(environment or {})},
+                              input=json.dumps(dict(payload)), timeout=TEST_HANG_GUARD_SECS, check=False)
+
+    @process_boundary
+    def test_private_installer_refuses_live_account_homes(self) -> None:
+        _ = self.environment.pop("HELD_DESIGN_TEST_ROOT", None)
+        selected_claude = self.root / "custom-claude"
+        self.environment["CLAUDE_CONFIG_DIR"] = str(selected_claude)
+        audit_home_reads = """
+import sys
+from pathlib import Path
+from scripts.hooks import codex_hooks
+
+root = Path(sys.argv.pop(1))
+def require_fixture_paths(event, arguments):
+    if event in ('os.listdir', 'os.scandir', 'os.readlink', 'pathlib.Path.glob'):
+        path = Path(arguments[0])
+        if not path.is_relative_to(root) and not (event == 'os.readlink' and path in root.parents):
+            raise AssertionError(f'live home access: {event} {path}')
+
+sys.addaudithook(require_fixture_paths)
+raise SystemExit(codex_hooks.main())
+"""
+        for action, home in (
+            ("install", self.home / ".codex"),
+            ("install", self.home / ".codex42"),
+            ("install", self.codex_home),
+            ("install-claude", self.home / ".claude"),
+            ("install-claude", self.home / ".claude42"),
+            ("install-claude", selected_claude),
+        ):
+            with self.subTest(action=action, home=home):
+                home.mkdir(exist_ok=True)
+                settings = home / ("hooks.json" if action == "install" else "settings.json")
+                original = b'{"hooks": {}}\n'
+                _ = settings.write_bytes(original)
+                alias = self.root / f"alternate-{action}-{home.name}"
+                alias.symlink_to(home, target_is_directory=True)
+                for destination in (home, alias):
+                    result = subprocess.run(
+                        [sys.executable, "-c", audit_home_reads, str(self.root.resolve()),
+                         action, "--private-role-home", str(destination)],
+                        env=self.environment, capture_output=True, text=True, check=False,
+                        timeout=TEST_HANG_GUARD_SECS,
+                    )
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn("cannot use a live account home", result.stderr)
+                    self.assertEqual(settings.read_bytes(), original)
+
+    def test_registered_role_tool_check_replays_allow_and_denial_for_both_clients(self) -> None:
+        self.prepare_private_hooks(claude=True)
+        checked = self.run_installer("check", private_home=self.codex_home)
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        for role_hook in ("shell-checks", "role-tool", "role-start", "role-prompt", "role-stop"):
+            self.assertIn(f"{role_hook} codex hook: trusted", checked.stdout)
+        checkout = INSTALLER.parents[2]
+        live_settings = cast(dict[str, object], json.loads((checkout / "settings.json").read_text(encoding="utf-8")))
+        live_hooks = cast(dict[str, list[dict[str, object]]], live_settings["hooks"])
+        for event, suffix, matcher in (("PreToolUse", "role-tool claude", "*"),
+                                        ("SessionStart", " --restore-role", "startup|resume|clear|compact")):
+            private_command = self.private_registration(event, suffix, family="claude", matcher=matcher)
+            self.assertNotIn(private_command, [
+                handler.get("command") for group in live_hooks[event]
+                for handler in cast(list[dict[str, object]], group["hooks"])
+            ])
+        self.assertIn("Use read-only access.", (self.codex_home / "AGENTS.md").read_text(encoding="utf-8"))
+        for path in (checkout / "CLAUDE.md", checkout / "codex/AGENTS-messaging.md"):
+            self.assertNotIn("## Staff assignments", path.read_text(encoding="utf-8"))
+        for family in ("claude", "codex"):
+            command = self.private_registration("PreToolUse", f"role-tool {family}", family=family)
+            unbound_env = {**self.environment, "PATH": os.environ["PATH"]}
+            _ = unbound_env.pop("HELD_DESIGN_ROLE", None)
+            unbound = subprocess.run(["sh", "-c", "exec " + command], cwd=self.root, capture_output=True,
+                                     text=True, env=unbound_env, input="{",
+                                     timeout=TEST_HANG_GUARD_SECS, check=False)
+            self.assertEqual((unbound.returncode, unbound.stdout, unbound.stderr), (0, "", ""))
+            for role in ("designer", "reviewer"):
+                env = {"HELD_DESIGN_ROLE": role, "HELD_DESIGN_ID": "", "DESIGN_BINDING_GENERATION": ""}
+                for tool in ("Read", "Write"):
+                    with self.subTest(family=family, role=role, tool=tool):
+                        result = self.replay_hook(command, {"hook_event_name": "PreToolUse", "tool_name": tool,
+                                                           "tool_input": {}, "cwd": str(self.root),
+                                                           "session_id": fixture_runtime_id(f"i1716-hook-{family}-{role}")},
+                                                  environment=env)
+                        self.assertEqual((result.returncode, result.stderr), (0, ""))
+                        if tool == "Read":
+                            self.assertEqual(result.stdout, "")
+                        else:
+                            document = cast(dict[str, dict[str, str]], json.loads(result.stdout))
+                            decision = document["hookSpecificOutput"]
+                            self.assertEqual(decision["hookEventName"], "PreToolUse")
+                            self.assertEqual(decision["permissionDecision"], "deny")
+                            self.assertTrue(decision["permissionDecisionReason"])
+
+    def test_registered_session_start_restores_the_staff_role(self) -> None:
+        from scripts.agents import remote
+        from scripts.direct import pass_record
+        from scripts.lib.test_models_registry import write_registry
+
+        self.prepare_private_hooks(claude=True)
+        configuration = Path(self.environment["CONF_DIR"])
+        _ = write_config_fixture(configuration / "compaction_marker.conf", "retention_hours=24\n")
+        _ = write_config_fixture(configuration / "idle_update.conf")
+        models = write_registry(configuration / "models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}})
+        for family in ("claude", "codex"):
+            names = ("producer", "showrunner", "unit", "worker", "designer", "reviewer")
+            ids = {role: staff.native_id(fixture_runtime_id(f"{self.root.name}-{family}-{role}")) for role in names}
+            sessions = {role: staff.native_id(fixture_runtime_id(f"session-{identity}")) for role, identity in ids.items()}
+            run = self.root / family
+            run.mkdir()
+            assignment = pass_record.state_path(run)
+            _ = assignment.write_text(json.dumps({"run_id": run.name, "history_file": str(run / "history.jsonl"),
+                                                  "pass": {"impl": {"worker_id": ids["worker"]}}}))
+            dispatch = run / "dispatches"
+            dispatch.mkdir()
+            (dispatch / ids["worker"]).symlink_to(assignment)
+            doc = run / "production.md"
+            _ = doc.write_text("# Private production\n")
+            rows = {
+                "producer": staff.StaffRow(ids["producer"], "producer", f"{run.name}-producer", staff.StaffRoot(),
+                                          current_session=sessions["producer"]),
+                "showrunner": staff.StaffRow(ids["showrunner"], "showrunner", f"{run.name}-showrunner", staff.StaffRoot(),
+                                            current_session=sessions["showrunner"], doc=staff.LiveDoc(remote.local_machine(), doc)),
+                "unit": staff.StaffRow(ids["unit"], "unit", f"{run.name}-unit", staff.ReportsTo(ids["showrunner"]),
+                                      current_session=sessions["unit"], unit_type=staff.UnitDetails("style"),
+                                      run=staff.OpenRun(run)),
+                "worker": staff.StaffRow(ids["worker"], "worker", f"{run.name}-worker", staff.ReportsTo(ids["unit"]),
+                                        current_session=sessions["worker"], role=staff.KnownWorkerRole("impl")),
+                "designer": staff.StaffRow(ids["designer"], "worker", f"{run.name}-designer", staff.ReportsTo(ids["unit"]),
+                                          current_session=sessions["designer"], role=staff.KnownWorkerRole("astra-designer")),
+                "reviewer": staff.StaffRow(ids["reviewer"], "worker", f"{run.name}-reviewer", staff.ReportsTo(ids["unit"]),
+                                          current_session=sessions["reviewer"], role=staff.KnownWorkerRole("astra-reviewer")),
+            }
+            staff_file = run / "staff.json"
+            env = {
+                **self.environment,
+                "HERDR_ENV": "0",
+                "MODELS_CONFIG_FILE": str(models),
+                "MODELS_LAUNCH_CONFIGURATION": "",
+                "PATH": os.environ["PATH"],
+                "XDG_STATE_HOME": str(self.root / "state"),
+                "AUTO_SILENCE_COMMAND": "true",
+                "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause"),
+                "CONVERSATION_PAUSE_NOW_EPOCH": "120",
+                "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
+            }
+
+            def save_staff() -> None:
+                _ = staff_file.write_text(json.dumps({"schema": 2, "rows": [row.to_json() for row in rows.values()]}))
+
+            with isolated_staff_file(staff_file, env):
+                save_staff()
+                for role, expected in (
+                    ("producer", ("commands/producer/produce.md",) * 3),
+                    ("showrunner", ("commands/showrunner/produce.md", str(doc), str(doc))),
+                    ("unit", ("commands/unit/style.md", str(run), "An active /unit:style run")),
+                    ("worker", (str(assignment),) * 3),
+                ):
+                    row = rows[role]
+                    if role == "worker":
+                        rows["unit"] = replace(rows["unit"], paused=staff.Paused(
+                            "2026-01-01T00:00:00Z", "fixture", "maintenance", keep_workers=True))
+                        save_staff()
+                    self.replay_staff_pane(family, row, env)
+                    for event, context in zip(("startup", "resume", "compact"), expected, strict=True):
+                        with self.subTest(family=family, role=role, event=event):
+                            if event == "compact":
+                                self.replay_staff_precompact(family, row.current_session, env)
+                            result = self.replay_staff_start(family, row.current_session, event, env)
+                            self.assertIn(context, result)
+                    with self.subTest(family=family, role=role, event="prompt and Stop"):
+                        self.replay_private_staff_prompt_and_stop(family, row, env)
+
+                for event in ("startup", "resume", "compact"):
+                    with self.subTest(family=family, role="held unit", event=event):
+                        result = self.replay_staff_start(family, sessions["unit"], event, env)
+                        self.assertIn("Hold at the prompt.", result)
+                        self.assertNotIn("commands/unit/style.md", result)
+                self.replay_held_director(family, rows["unit"], run, env)
+                with mock.patch.dict(os.environ, env, clear=True):
+                    saved = staff.local_by_current_session(sessions["unit"])
+                self.assertIsNotNone(saved)
+                assert saved is not None
+                self.assertEqual(saved.paused, rows["unit"].paused)
+
+                rows["showrunner"] = replace(rows["showrunner"], paused=rows["unit"].paused)
+                save_staff()
+                for event in ("resume", "compact"):
+                    with self.subTest(family=family, role="held showrunner", event=event):
+                        result = self.replay_staff_start(family, sessions["showrunner"], event, env)
+                        self.assertIn("Hold at the prompt.", result)
+                        self.assertNotIn(str(doc), result)
+
+                for role, expected in (("designer", "Edit only the plan files"), ("reviewer", "Use read-only access.")):
+                    with self.subTest(family=family, role=role):
+                        self.assertIn("Read the assigned document and brief.",
+                                      self.replay_staff_start(family, sessions[role], "startup", env))
+                        self.assertIn(expected, self.replay_staff_start(family, fixture_runtime_id(
+                            f"{self.root.name}-{family}-fresh-{role}"), "startup", {**env, "HELD_DESIGN_ROLE": role}))
+
+    def replay_staff_start(self, family: str, session: str, source: str, env: dict[str, str]) -> str:
+        if family == "claude":
+            restore = self.private_registration("SessionStart", "session-start-direct-resume.py\" --restore-role",
+                                                family=family, matcher="startup|resume|clear|compact")
+            commands = [restore]
+            if source in ("resume", "compact"):
+                commands.append(self.private_registration("SessionStart", "showrunner-compaction.py\" --restore-role",
+                                                          family=family, matcher="compact|resume"))
+        else:
+            commands = [self.private_registration("SessionStart", " codex_role_start")]
+        contexts: list[str] = []
+        for command in commands:
+            result = self.replay_hook(command, {"hook_event_name": "SessionStart", "source": source,
+                                                "session_id": session}, environment=env)
+            self.assertEqual((result.returncode, result.stderr), (0, ""), result.stderr)
+            if result.stdout:
+                contexts.append(self.hook_context(result.stdout))
+        return "\n".join(contexts)
+
+    def replay_staff_pane(self, family: str, row: staff.StaffRow, env: dict[str, str]) -> None:
+        from scripts.herdr import pane_launch
+        from scripts.message import session_records
+        from scripts.production import fake_unit_host
+
+        claude = family == "claude"
+        suffix = "session-start-pane-record.py\"" if claude else " codex_role_start"
+        hook = self.private_registration("SessionStart", suffix, family=family,
+                                         matcher="startup|resume|clear|compact" if claude else "*")
+        session, pane = row.current_session, "w1:p1"
+        system = {**env, **fake_unit_host.environment(self.root), "PATH": os.environ["PATH"], "HERDR_ENV": "1",
+                  "HERDR_SESSION": "default", "HERDR_PANE_ID": pane, "XDG_CONFIG_HOME": "h",
+                  "HERDR_PANE_RECORD_DIR": str(self.root / "panes" / row.name)}
+        payload = json.dumps({"hook_event_name": "SessionStart", "source": "startup",
+                              "session_id": session, "cwd": str(self.root)})
+        shell = os.getpid()
+        if claude:
+            launcher = self.root / "bin/claude"
+            if not launcher.is_symlink():
+                launcher.symlink_to(sys.executable)
+            driver = '''
+import subprocess, sys
+raise SystemExit(subprocess.run(["/bin/sh", "-c", "exec " + sys.argv[1]],
+                                input=sys.stdin.read(), text=True, check=False).returncode)
+'''
+            with subprocess.Popen([str(launcher), "-c", driver, hook], env=system, cwd=self.root,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True) as process:
+                owner = process.pid
+                argv = [str(launcher), "-c", driver, hook]
+                fake_unit_host.process(system, owner, shell, argv, {})
+                info = {"shell_pid": shell, "foreground_process_group_id": owner,
+                        "foreground_processes": [{"pid": owner, "argv": argv}]}
+
+                class ForegroundReply(socketserver.StreamRequestHandler):
+                    @override
+                    def handle(self) -> None:
+                        request = cast(dict[str, object], json.loads(self.rfile.readline()))
+                        if request.get("method") == "pane.process_info" and request.get("params") == {"pane_id": pane}:
+                            _ = self.wfile.write(json.dumps({"result": {"process_info": info}}).encode() + b"\n")
+
+                address = Path("h/herdr/herdr.sock")
+                (self.root / address.parent).mkdir(parents=True, exist_ok=True)
+                with chdir(self.root):
+                    server = socketserver.UnixStreamServer(str(address), ForegroundReply)
+                with server:
+                    server.timeout = TEST_HANG_GUARD_SECS
+                    thread = Thread(target=server.handle_request, daemon=True)
+                    thread.start()
+                    try:
+                        stdout, stderr = process.communicate(payload, timeout=TEST_HANG_GUARD_SECS)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                    self.assertEqual((process.returncode, stdout, stderr), (0, "", ""), stderr)
+                (self.root / address).unlink()
+        else:
+            owner = os.getpid()
+            argv = ["codex", "--no-daemon"]
+            fake_unit_host.write(system, [fake_unit_host.HostedUnit("default", pane, {})])
+            shell = 991001
+            marks = {key: system[key] for key in ("HERDR_PANE_ID", "HERDR_SESSION")}
+            marks["CODEX_HOME"] = str(self.codex_home)
+            fake_unit_host.process(system, owner, shell, argv, marks, started="12345")
+            info = {"shell_pid": shell, "foreground_process_group_id": owner,
+                    "foreground_processes": [{"pid": owner, "argv": argv}]}
+            _ = Path(system["FAKE_HERDR_RESPONSES"]).write_text(json.dumps({
+                f"--session default pane process-info --pane {pane}": {
+                    "code": 0, "stdout": json.dumps({"result": {"process_info": info}})},
+                "--session default pane list": {"code": 0, "stdout": json.dumps({"result": {"panes": [
+                    {"pane_id": pane, "agent_session": {"kind": "id", "value": session}}]}})},
+            }))
+            driver = '''
+import os, sys
+from scripts.production import fake_unit_host
+fake_unit_host.process(os.environ, os.getpid(), os.getppid(), ["dispatcher"], {})
+os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
+'''
+            result = subprocess.run([str(INSTALLER.parents[1] / "lib/py"), "-c", driver, hook],
+                                    input=payload, env=system, cwd=self.root, capture_output=True, text=True,
+                                    timeout=TEST_HANG_GUARD_SECS, check=False)
+            self.assertEqual((result.returncode, result.stderr), (0, ""), result.stderr)
+            self.assertNotIn('"systemMessage"', result.stdout)
+        entries = pane_launch.read_strict(Path(system["HERDR_PANE_RECORD_DIR"]) / "default.json")
+        if pane not in entries and not claude:
+            # The dispatcher combines client output and discards the observation diagnostic.
+            command = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/session-start-pane-record.py"'
+            observation = self.replay_hook(command, {**cast(dict[str, object], json.loads(payload)),
+                                                     "native_family": "codex"}, environment=system)
+            self.fail(f"{row.name}: no pane observation. {observation.stderr}")
+        self.assertIn(pane, entries, row.name)
+        entry = entries[pane]
+        self.assertEqual(entry.get("staff_id"), row.id)
+        if not claude:
+            self.assertEqual((entry.get("pid"), entry.get("proc_start")), (owner, session_records.process_start(owner)))
+
+    @staticmethod
+    def hook_context(stdout: str) -> str:
+        document = cast(dict[str, dict[str, str]], json.loads(stdout))
+        return document["hookSpecificOutput"]["additionalContext"]
+
+    def replay_staff_precompact(self, family: str, session: str, env: dict[str, str]) -> None:
+        command = self.private_registration("PreCompact", f"--family {family}", family=family,
+                                            matcher=None if family == "claude" else "*")
+        result = self.replay_hook(command, {"hook_event_name": "PreCompact", "session_id": session}, environment=env)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        marker = self.home / ".local/state/compaction" / f"{session}.json"
+        self.assertIn(f'"family": "{family}"', marker.read_text(encoding="utf-8"))
+
+    def replay_private_staff_prompt_and_stop(self, family: str, row: staff.StaffRow, env: dict[str, str]) -> None:
+        from scripts.hooks import pause_record
+
+        session = row.current_session
+        if family == "codex":
+            clear = self.private_registration("UserPromptSubmit", CLEAR_TURN_COMMAND)
+            cleared = self.replay_hook(clear, {"hook_event_name": "UserPromptSubmit", "session_id": session},
+                                       environment=env)
+            self.assertEqual((cleared.returncode, cleared.stdout, cleared.stderr), (0, "", ""))
+        director = row.kind in ("showrunner", "unit")
+        if director:
+            with mock.patch.dict(os.environ, env, clear=True):
+                pause_record.write_record(pause_record.PauseRecord(
+                    session, (), pause_record.Asked(100, pause_record.QuestionRead(0))))
+        result = self.replay_staff_prompt(family, session, "no" if director else "Continue the assignment.", env)
+        if director:
+            self.assertIn("Automatic updates stay off", result)
+            with mock.patch.dict(os.environ, env, clear=True):
+                saved = pause_record.lookup_record(session)
+            self.assertIsInstance(saved, pause_record.PauseRecord)
+            assert isinstance(saved, pause_record.PauseRecord)
+            self.assertIsInstance(saved.phase, pause_record.KeptOff)
+        else:
+            self.assertNotIn("Hold at the prompt.", result)
+        marker = self.home / ".local/state/compaction" / f"{session}.json"
+        with self.assertRaises(FileNotFoundError):
+            _ = marker.read_text(encoding="utf-8")
+
+        with mock.patch.dict(os.environ, env, clear=True):
+            pause_record.write_record(pause_record.PauseRecord(session, (), pause_record.Replying(100)))
+        self.replay_staff_stop(family, row, "decision: approve the checkpoint", env)
+        with mock.patch.dict(os.environ, env, clear=True):
+            saved = pause_record.lookup_record(session)
+        self.assertIsInstance(saved, pause_record.PauseRecord)
+        assert isinstance(saved, pause_record.PauseRecord)
+        self.assertEqual(saved.phase, pause_record.Quiet(100, 120))
+
+    def replay_staff_prompt(self, family: str, session: str, prompt: str, env: dict[str, str]) -> str:
+        claude = family == "claude"
+        suffix = "user-prompt-submit-conversation-pause.py\"" if claude else " codex_role_prompt"
+        command = self.private_registration("UserPromptSubmit", suffix, family=family, matcher=None if claude else "*")
+        result = self.replay_hook(command, {"hook_event_name": "UserPromptSubmit", "session_id": session,
+                                           "prompt": prompt}, environment=env)
+        self.assertEqual((result.returncode, result.stderr), (0, ""), result.stderr)
+        return result.stdout
+
+    def replay_staff_stop(self, family: str, row: staff.StaffRow, message: str, env: dict[str, str]) -> None:
+        claude = family == "claude"
+        stop = self.private_registration("Stop", " stop" if claude else " codex_stop", family=family,
+                                         matcher=None if claude else "*")
+        commands = [stop]
+        if claude:
+            commands.append(self.private_registration("Stop", "stop-direct-continue.py\"", family=family, matcher=None))
+        payload = {"hook_event_name": "Stop", "session_id": row.current_session,
+                   "turn_id": message, "last_assistant_message": message}
+        for command in commands:
+            result = self.replay_hook(command, payload, environment=env)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""), result.stderr)
+
+    def replay_held_director(self, family: str, row: staff.StaffRow, run: Path, env: dict[str, str]) -> None:
+        wait = run / "turn_wait.json"
+        saved = wait.read_bytes()
+        self.assertIn(b"WaitingForUser", saved)
+        self.assertIn(b"Approve the checkpoint", saved)
+        self.replay_staff_stop(family, row, "decision: close the run", env)
+        self.assertEqual(wait.read_bytes(), saved)
+        self.assertIn("Hold at the prompt.", self.replay_staff_prompt(family, row.current_session, "Continue.", env))
+
+    @process_boundary
+    def test_private_codex_app_server_lists_trusted_and_enabled_role_hooks(self) -> None:
+        binary = shutil.which("codex")
+        if binary is None:
+            self.skipTest("native Codex is required to check the private hook report")
+        assert binary is not None
+        self.environment["CODEX_BIN"] = binary
+        self.environment["PATH"] = os.environ["PATH"]
+        self.prepare_private_hooks()
+        checked = self.run_installer("check", cwd=self.root, private_home=self.codex_home)
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        for name in ("shell-checks", "role-tool", "role-start", "role-prompt", "role-stop"):
+            self.assertIn(f"{name} codex hook: trusted", checked.stdout.splitlines())
+
+    def test_private_shell_check_denies_git_stash(self) -> None:
+        self.prepare_private_hooks()
+        hook = self.private_registration("PreToolUse", " codex_pre_tool_use", matcher="Bash")
+        for command, denied in (
+            ("git stash list", True),
+            (["env", "GIT_OPTIONAL_LOCKS=0", "git", "-C", str(self.root), "stash", "list"], True),
+            ("echo 'git stash list'", False),
+        ):
+            with self.subTest(command=command):
+                result = self.replay_hook(hook, {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                                  "cwd": str(self.root), "tool_input": {"command": command}})
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                if denied:
+                    output = cast(dict[str, dict[str, str]], json.loads(result.stdout))["hookSpecificOutput"]
+                    self.assertEqual(output.get("permissionDecision"), "deny")
+                    self.assertIn("git stash", output.get("permissionDecisionReason", ""))
+                else:
+                    self.assertEqual(result.stdout, "")
+
+    def test_private_codex_start_records_a_fresh_panes_report(self) -> None:
+        from scripts.herdr import pane_launch
+        from scripts.message import session_records
+        from scripts.production import fake_unit_host
+
+        self.prepare_private_hooks()
+        hook = self.private_registration("SessionStart", " codex_role_start")
+        host, pane = "private-role", "w1:p1"
+        owner, shell = os.getpid(), 998070
+        launch = ["codex", "--no-daemon"]
+        environment = {**fake_unit_host.environment(self.root), "HERDR_ENV": "1", "HERDR_SESSION": host,
+                       "HERDR_PANE_ID": pane, "HERDR_PANE_RECORD_DIR": str(self.root / "panes")}
+        fake_unit_host.process(environment, owner, shell, launch, {}, started="12345")
+        responses = Path(environment["FAKE_HERDR_RESPONSES"])
+        with isolated_staff_file(self.root / "staff.json", self.environment):
+            _ = (self.root / "staff.json").write_text(json.dumps({"schema": 2, "rows": []}))
+            # The dispatcher forks. Give its PID a parent in the private process tree.
+            driver = """
+import os, sys
+from scripts.production import fake_unit_host
+fake_unit_host.process(os.environ, os.getpid(), os.getppid(), ["dispatcher"], {})
+os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
+"""
+            for reported in (False, True):
+                with self.subTest(reported=reported):
+                    session = fixture_runtime_id(f"fresh-codex-pane-{reported}")
+                    report = {"kind": "id", "value": session} if reported else {"kind": "pending"}
+                    info = {"shell_pid": shell, "foreground_process_group_id": owner,
+                            "foreground_processes": [{"pid": owner, "argv": launch}]}
+                    _ = responses.write_text(json.dumps({
+                        f"--session {host} pane process-info --pane {pane}": {
+                            "code": 0, "stdout": json.dumps({"result": {"process_info": info}})},
+                        f"--session {host} pane list": {"code": 0, "stdout": json.dumps(
+                            {"result": {"panes": [{"pane_id": pane, "agent_session": report}]}})},
+                    }))
+                    result = subprocess.run(
+                        [str(INSTALLER.parents[1] / "lib/py"), "-c", driver, hook],
+                        input=json.dumps({"hook_event_name": "SessionStart", "source": "startup",
+                                          "session_id": session, "cwd": str(self.root)}),
+                        env={**self.environment, "PATH": os.environ["PATH"], **environment}, cwd=self.root,
+                        capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False,
+                    )
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                    entry = pane_launch.read_strict(Path(environment["HERDR_PANE_RECORD_DIR"]) / f"{host}.json")[pane]
+                    self.assertEqual((entry.get("session_id"), entry.get("pid"), entry.get("proc_start")),
+                                     (session, owner, session_records.process_start(owner)))
+
+    def test_private_codex_prompt_retry_keeps_the_scheduled_source(self) -> None:
+        from scripts.hooks import pause_record
+        from scripts.hooks.test_stop_direct_continue import SESSION, director_stop_fixture
+
+        self.prepare_private_hooks()
+        stop = self.private_registration("Stop", " codex_stop")
+        prompt_hook = self.private_registration("UserPromptSubmit", " codex_role_prompt")
+        with director_stop_fixture() as fixture:
+            environment = {**fixture.environment, "HOME": str(self.home),
+                           "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause")}
+            stop_result = self.replay_hook(stop, {"hook_event_name": "Stop", "session_id": SESSION,
+                                                  "turn_id": "director-declares-wait",
+                                                  "last_assistant_message": "decision: approve the checkpoint"},
+                                           environment=environment)
+            self.assertEqual((stop_result.returncode, stop_result.stdout, stop_result.stderr), (0, "", ""))
+            wait = fixture.run / "turn_wait.json"
+            original_wait = wait.read_bytes()
+            scheduled = "Check the phase status."
+            with mock.patch.dict(os.environ, environment, clear=True):
+                pause_record.write_scheduled_task_prompts(
+                    SESSION, (pause_record.ScheduledTaskPrompt("status-once", scheduled, False),))
+            payload = {"hook_event_name": "UserPromptSubmit", "session_id": SESSION, "prompt": scheduled}
+            state = fixture.run / "progress_history_state.json"
+            original_state = state.read_bytes()
+            _ = state.write_text("{")
+            failed = self.replay_hook(prompt_hook, payload, environment=environment)
+            self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+            _ = state.write_bytes(original_state)
+            retry = self.replay_hook(prompt_hook, payload, environment=environment)
+            self.assertEqual((retry.returncode, retry.stdout, retry.stderr), (0, "", ""))
+            self.assertEqual(wait.read_bytes(), original_wait)
+            with mock.patch.dict(os.environ, environment, clear=True):
+                self.assertEqual(pause_record.read_scheduled_prompts(SESSION), ())
+
+    def test_private_codex_stop_replay_preserves_the_users_answer(self) -> None:
+        from scripts.hooks import pause_record
+        from scripts.hooks.test_stop_direct_continue import SESSION, director_stop_fixture
+
+        self.prepare_private_hooks()
+        stop = self.private_registration("Stop", " codex_stop")
+        prompt_hook = self.private_registration("UserPromptSubmit", " codex_role_prompt")
+        with director_stop_fixture() as fixture:
+            environment = {**fixture.environment, "HOME": str(self.home),
+                           "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause")}
+            with mock.patch.dict(os.environ, environment, clear=True):
+                pause_record.write_record(pause_record.PauseRecord(
+                    SESSION, (), pause_record.Asked(1, pause_record.QuestionRead(0))))
+            payload = {"hook_event_name": "Stop", "session_id": SESSION, "turn_id": "director-asked",
+                       "transcript_path": str(fixture.transcript), "last_assistant_message": "Continue the phase.",
+                       "session_crons": [{"id": "answer-once", "schedule": "* * * * *", "recurring": False,
+                                          "prompt": "no"}]}
+            first = self.replay_hook(stop, payload, environment=environment)
+            self.assertEqual(first.returncode, 2, first.stdout + first.stderr)
+            self.assertIn("run active", first.stderr)
+            answer = {"hook_event_name": "UserPromptSubmit", "session_id": SESSION, "prompt": "no"}
+            scheduled = self.replay_hook(prompt_hook, answer, environment=environment)
+            self.assertEqual((scheduled.returncode, scheduled.stdout, scheduled.stderr), (0, "", ""))
+            with mock.patch.dict(os.environ, environment, clear=True):
+                self.assertEqual(pause_record.read_scheduled_prompts(SESSION), ())
+            changed = self.replay_hook(stop, {**payload, "stop_hook_active": True,
+                                              "last_assistant_message": "decision: approve the checkpoint"},
+                                       environment=environment)
+            self.assertEqual((changed.returncode, changed.stdout, changed.stderr), (0, "", ""))
+            self.assertIn("WaitingForUser", (fixture.run / "turn_wait.json").read_text(encoding="utf-8"))
+            replayed = self.replay_hook(stop, payload, environment=environment)
+            self.assertEqual((replayed.returncode, replayed.stdout, replayed.stderr), (0, "", ""))
+            response = self.replay_hook(prompt_hook, answer, environment=environment)
+            self.assertEqual(response.returncode, 0, response.stderr)
+            self.assertIn("Automatic updates stay off", response.stdout)
+            with mock.patch.dict(os.environ, environment, clear=True):
+                saved = pause_record.lookup_record(SESSION)
+            self.assertIsInstance(saved, pause_record.PauseRecord)
+            assert isinstance(saved, pause_record.PauseRecord)
+            self.assertIsInstance(saved.phase, pause_record.KeptOff)
 
     def test_native_session_start_passes_the_proved_codex_generation(self) -> None:
         from scripts.agents import pane_record

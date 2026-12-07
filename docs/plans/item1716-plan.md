@@ -87,7 +87,7 @@ The December 4 sample contained 37 Claude histories. Median size was 89.14 MiB, 
 
 ## Phases
 
-### Phase 1 — Load role instructions, hooks and permissions  · status: todo
+### Phase 1 — Load role instructions, hooks and permissions  · status: done
 
 **Depends on:** none
 
