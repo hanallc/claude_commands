@@ -1237,7 +1237,8 @@ class Deployment:
                     if isinstance(plan, plan_run.ApprovedSetup):
                         if saved.get('image') != registered.image or saved.get('guest_digest') != registered.digest.value:
                             _save_hana_setup_image(path, saved, registered)
-                        self._retire_hana_images(api, 'hana-setup')
+                        self._retire_hana_images(api, 'hana-setup', teardown.RecordedHanaImages(),
+                                                 approve_destroy=True)
                         self._print_hana_image_status(saved, workload)
                     return True
                 view = self._hana_policy_stack(api, settings, saved, ownership)
@@ -1266,7 +1267,7 @@ class Deployment:
             checks = self._hana_check_times(run_timeout, workload.whole('stop_poll_seconds'))
             root = hana_replacement.RootReplacement(self.directory, self._hana_provider().api.in_region(box.region), box)
             root.apply(attempt, spending, self.clock, run_timeout, checks, publish)
-            self._retire_hana_images(api, 'hana-setup')
+            self._retire_hana_images(api, 'hana-setup', teardown.RecordedHanaImages(), approve_destroy=True)
             return True
         except (hana_image.ImageRefused, hana_replacement.ReplacementRefused, plan_run.PlanRefused,
                 plan_identity.PlanIdentityRefused, DeploymentRefused):
@@ -1694,6 +1695,7 @@ class Deployment:
             images = ledger.rows(api.call('describe-images', '--owners', 'self',
                                           '--filters', 'Name=name,Values=' + built.name), 'Images')
             if not images:
+                creations = teardown.HanaImageCreations(self.directory, api)
                 tag = conf.read(self.settings_path)
                 cost_tag = 'Key=%s,Value=%s' % (tag.text('cost_explorer_tag_key'), tag.text('cost_explorer_tag_value'))
                 try:
@@ -1734,6 +1736,7 @@ class Deployment:
                         if upload.returncode or not upload.stdout.strip():
                             raise DeploymentRefused('the Hana snapshot upload failed: ' + upload.stderr.strip())
                         snapshot = upload.stdout.strip().splitlines()[-1]
+                        creations.record_upload(snapshot)
                         _ = hana_image.save(self.directory, hana_image.PendingImageRegistration(built.name, snapshot))
                 finally:
                     raw.unlink(missing_ok=True)
@@ -1753,6 +1756,7 @@ class Deployment:
                         '--root-device-name', settings.root_device_name, '--block-device-mappings',
                         f'DeviceName={settings.root_device_name},Ebs={{SnapshotId={snapshot},VolumeType=gp3,DeleteOnTermination=true}}',
                         '--tag-specifications', f'ResourceType=image,Tags=[{{{cost_tag}}}]'), 'ImageId')
+                    creations.record_registration(image, snapshot)
                     _ = api.call('wait', 'image-available', '--image-ids', image, timeout_s=upload_timeout)
                 images = ledger.rows(api.call('describe-images', '--image-ids', image), 'Images')
             if len(images) != 1 or images[0].get('State') != 'available':
@@ -2769,20 +2773,21 @@ class Deployment:
         return True
 
     def remove_hana_images(self, *, approve_destroy: bool = False) -> bool:
-        if not approve_destroy:
-            print(teardown.HANA_IMAGES_DRY_RUN)
-            return True
+        command = 'remove-images --workload hana'
         self._check_credentials()
         workload = conf.read_or_repository('hana_aws')
         settings = replace(read_deployment_settings(self.settings_path), region=workload.text('region'),
                            timeout_s=workload.whole('aws_timeout_s'))
-        with self._require_hana_control('remove-images --workload hana'):
-            self._retire_hana_images(self._api(settings), 'remove-images --workload hana')
+        tag = conf.read(self.settings_path)
+        scope = teardown.TaggedHanaImages(tag.text('cost_explorer_tag_key'), tag.text('cost_explorer_tag_value'))
+        with self._require_hana_control(command) if approve_destroy else nullcontext():
+            self._retire_hana_images(self._api(settings), command, scope, approve_destroy=approve_destroy)
         return True
 
-    def _retire_hana_images(self, api: AwsCli, command: str) -> None:
+    def _retire_hana_images(self, api: AwsCli, command: str,
+                            scope: teardown.RecordedHanaImages | teardown.TaggedHanaImages, *,
+                            approve_destroy: bool) -> None:
         try:
-            tag = conf.read(self.settings_path)
             keep_images: set[str] = set()
             keep_snapshots: set[str] = set()
             for name in (Path('hana/setup.json'), hana_image.RECORD):
@@ -2794,14 +2799,14 @@ class Deployment:
                     keep_images.add(ledger.text(saved, 'image'))
                 if name == hana_image.RECORD and saved.get('state') == 'pending':
                     keep_snapshots.add(ledger.text(saved, 'snapshot'))
-            if teardown.remove_hana_images(api, self.directory, tag.text('cost_explorer_tag_key'),
-                    tag.text('cost_explorer_tag_value'), keep_images=keep_images, keep_snapshots=keep_snapshots):
+            if teardown.remove_hana_images(api, self.directory, scope, keep_images=keep_images,
+                                           keep_snapshots=keep_snapshots, approve_destroy=approve_destroy):
                 print(f'{command}: removed the old Hana images and snapshots')
-            elif command != 'hana-setup':
+            elif isinstance(scope, teardown.TaggedHanaImages) and approve_destroy:
                 print(f'{command}: no unused Hana images or snapshots to remove')
         except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
             raise DeploymentRefused(f'{command}: Hana image cleanup failed. {error}\n'
-                                    + 'Retry with deploy.py remove-images --workload hana --approve-destroy.') from None
+                                    + 'Run the same command again to retry.') from None
 
     def _gate_change(self, api: AwsCli, stack_id: str, template: Path, changes: list[dict[str, object]]) -> None:
         name = 'gate-' + uuid4().hex
@@ -3518,7 +3523,9 @@ class Deployment:
                     with step('up', 'removing superseded image permissions', self.settings_path):
                         self._gate_change(api, stack_id, template, gate_update_values(stack, parameters, known))
             if cpu_images or not (self.directory / CPU_GATE_IMAGE_STATE).exists():
-                removal = teardown.SupersededCpuImages(frozenset(cpu_images.items()), preserve_home=not cpu_images)
+                replacements = frozenset((ledger.text(row, 'region'),
+                    ledger.text(row, 'cpu_image' if row.get('cpu_image') else 'image')) for row in regional)
+                removal = teardown.SupersededCpuImages(replacements, preserve_home=not cpu_images)
                 if teardown.remove_regional_images(api, self.directory, removal):
                     print('CPU gate images: removed the old images and snapshots', flush=True)
                 shared_cost = {'gate-shared': money(str(values.number('shared_usd_per_month')))} if cpu_images else {}

@@ -43,10 +43,7 @@ remove-images would delete the saved home gate images, their snapshots, and thei
 remove-images would delete the former builder image, its snapshot, and image.json.
 Run deploy.py remove-images --approve-destroy to stop the snapshot charges.'''
 
-HANA_IMAGES_DRY_RUN = '''remove-images --workload hana would check the Hana region for images with the deployment tag and Hana image name.
-It would keep images in use and the saved Hana registration.
-It would deregister the other matching images and delete their unshared snapshots.
-Run deploy.py remove-images --workload hana --approve-destroy to remove those images and snapshots.'''
+HANA_IMAGES_APPROVAL = 'Run deploy.py remove-images --workload hana --approve-destroy to remove the listed images and snapshots.'
 
 
 @dataclass(frozen=True)
@@ -626,7 +623,7 @@ def remove_regional_images(api: AwsCli, directory: Path,
             continue
         if isinstance(scope, SupersededCpuImages) and (
                 row.get('cpu_gate') is not True or (region, str(row.get('image', ''))) in scope.keep
-                or replacement_regions and region not in replacement_regions
+                or region not in replacement_regions
                 or scope.preserve_home and region == api.region):
             continue
         changed = remove_saved_image(api.in_region(region), image_path, images, identity, scope) or changed
@@ -663,39 +660,112 @@ def image_snapshots(images: tuple[dict[str, object], ...]) -> tuple[str, ...]:
                  for mapping in ledger.rows(image, 'BlockDeviceMappings') if mapping.get('Ebs'))
 
 
-def remove_hana_images(api: AwsCli, directory: Path, tag_key: str, tag_value: str, *,
-                       keep_images: set[str], keep_snapshots: set[str]) -> bool:
-    """Remove tagged Hana images and resume snapshot deletions in this region."""
-    path = directory / 'hana' / 'retiring-images.json'
+HANA_IMAGE_CREATIONS = Path('hana/image-creations')
+
+
+@final
+class HanaImageCreations:
+    """Record resources created by this deployment in one account and region."""
+
+    def __init__(self, directory: Path, api: AwsCli) -> None:
+        account = ledger.text(api.call('get-caller-identity', service='sts'), 'Account')
+        self.scope = f'{account}-{api.region}.json'
+        self.path = directory / HANA_IMAGE_CREATIONS / self.scope
+        saved = remote.read_record(self.path) if self.path.exists() else {}
+        self.uploads = ledger.mapping(saved.get('uploads', {}))
+        self.registrations = ledger.mapping(saved.get('registrations', {}))
+        self.account = account
+        self.region = api.region
+
+    def record_upload(self, snapshot: str) -> None:
+        self.uploads[snapshot] = True
+        self._save()
+
+    def record_registration(self, image: str, snapshot: str) -> None:
+        self.registrations[image] = snapshot
+        self._save()
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(self.path, json.dumps({'account': self.account, 'region': self.region,
+            'uploads': self.uploads, 'registrations': self.registrations}, sort_keys=True) + '\n')
+
+
+@dataclass(frozen=True)
+class RecordedHanaImages:
+    """Remove only resources that this deployment created."""
+
+
+@dataclass(frozen=True)
+class TaggedHanaImages:
+    """Select unused images by name and cost tag for manual approval."""
+
+    tag_key: str
+    tag_value: str
+
+
+def remove_hana_images(api: AwsCli, directory: Path, scope: RecordedHanaImages | TaggedHanaImages, *,
+                       keep_images: set[str], keep_snapshots: set[str], approve_destroy: bool) -> bool:
+    """List or remove Hana images and their unshared snapshots."""
+    automatic = isinstance(scope, RecordedHanaImages)
+    if automatic and not (directory / HANA_IMAGE_CREATIONS).exists():
+        return False
+    creations = HanaImageCreations(directory, api)
+    if automatic and not creations.registrations:
+        return False
+    journal = 'created-hana-images' if automatic else 'approved-hana-images'
+    path = directory / 'hana' / journal / creations.scope
     pending = remote.read_record(path) if path.exists() else {}
     observed = {ledger.text(row, 'ImageId'): row for row in ledger.rows(api.call(
         'describe-images', '--owners', 'self', '--include-deprecated', '--include-disabled'), 'Images')}
-    owned = {image for image, row in observed.items() if str(row.get('Name', '')).startswith('nixos-hana-')
-             and 'Tags' in row and any(tag.get('Key') == tag_key and tag.get('Value') == tag_value
-                                       for tag in ledger.rows(row, 'Tags'))}
-    saved = {ledger.text(row, 'image') for value in pending.values()
-             if (row := ledger.mapping(value)).get('region') == api.region}
-    # Keep untagged images even if a prior run saved them for removal.
-    candidates = (owned | (saved - observed.keys())) - keep_images
-    if not candidates:
+    if isinstance(scope, TaggedHanaImages):
+        selected = {image for image, row in observed.items() if str(row.get('Name', '')).startswith('nixos-hana-')
+                    and 'Tags' in row and any(tag.get('Key') == scope.tag_key and tag.get('Value') == scope.tag_value
+                                              for tag in ledger.rows(row, 'Tags'))}
+    else:
+        pending = {image: row for image, row in pending.items() if image in creations.registrations}
+        selected = observed.keys() & creations.registrations.keys()
+    candidates = (selected | (pending.keys() - observed.keys())) - keep_images
+    if candidates:
+        reservations = ledger.rows(api.call('describe-instances', '--filters',
+            'Name=image-id,Values=' + ','.join(sorted(candidates)),
+            'Name=instance-state-name,Values=pending,running,shutting-down,stopping,stopped'), 'Reservations')
+        candidates -= {ledger.text(instance, 'ImageId') for row in reservations
+                       for instance in ledger.rows(row, 'Instances')}
+    if not approve_destroy:
+        print(f'remove-images --workload hana: candidates in {api.region}')
+        for image in sorted(candidates):
+            if image in observed:
+                row = observed[image]
+                snapshots = ', '.join(image_snapshots((row,))) or 'none'
+                print(f"{image}  {row.get('Name', 'unknown')}  {row.get('CreationDate', 'unknown')}  snapshots: {snapshots}")
+            else:
+                row = ledger.mapping(pending[image])
+                snapshots = ', '.join(cast(list[str], row['snapshots'])) or 'none'
+                print(f"{image}  {row['name']}  {row['created']}  pending snapshots: {snapshots}")
+        if candidates:
+            print('Verify that each image belongs to this deployment.')
+            print(HANA_IMAGES_APPROVAL)
+        else:
+            print('No unused Hana images or snapshots to remove.')
         return False
-    reservations = ledger.rows(api.call('describe-instances', '--filters',
-        'Name=image-id,Values=' + ','.join(sorted(candidates)),
-        'Name=instance-state-name,Values=pending,running,shutting-down,stopping,stopped'), 'Reservations')
-    candidates -= {ledger.text(instance, 'ImageId') for row in reservations
-                   for instance in ledger.rows(row, 'Instances')}
     if not candidates:
         return False
     protected = keep_snapshots.union(image_snapshots(tuple(row for image, row in observed.items()
                                                            if image not in candidates)))
-    identities = [f'{api.region}:{image}' for image in sorted(candidates)]
-    for image in candidates & owned:
-        _ = pending.setdefault(f'{api.region}:{image}', {'region': api.region, 'image': image,
-            'snapshots': list(image_snapshots((observed[image],)))})
+    for image in candidates & observed.keys():
+        row = observed[image]
+        snapshots = image_snapshots((row,))
+        if automatic:
+            recorded = ledger.text(creations.registrations, image)
+            snapshots = (recorded,) if recorded in snapshots and recorded in creations.uploads else ()
+        _ = pending.setdefault(image, {'region': api.region, 'image': image,
+            'name': row.get('Name', 'unknown'), 'created': row.get('CreationDate', 'unknown'),
+            'snapshots': list(snapshots)})
     path.parent.mkdir(parents=True, exist_ok=True)
     write_text_atomic(path, json.dumps(pending, sort_keys=True) + '\n')
-    for identity in identities:
-        _ = remove_saved_image(api, path, pending, identity, AllSavedImages(), protected_snapshots=protected)
+    for image in sorted(candidates):
+        _ = remove_saved_image(api, path, pending, image, AllSavedImages(), protected_snapshots=protected)
     return True
 
 
