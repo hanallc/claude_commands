@@ -305,37 +305,17 @@ Phase 2 supplies the transfer claim and verified destination. It already include
 
 ### Phase 7 — Close the live path review points  · status: done
 
-**Depends on:** Phase 6
+#### As-built
 
-brain approved the Phase 6 fix (through familyplan, 03:08 EST Dec 7) with seven points for one small commit and no second review.
-
-#### Work Order
-
-**Goal:** Remove the last live path differences that brain found in the Phase 6 fix.
-
-**Test roles.** Use the Phase 6 live base sequence tests and `i1716-` test members.
-
-**Spec:**
-
-1. `stop_resume._retained_move_rows` (near 5018): `agents move result` and `agents move retry` read the staff file for a live session only when a claim file holds a pending request, not when the `member-move-claims` folder merely exists.
-2. `moves.clear_moves` (near 1834): restore the base `rmdir` handling; remove the new `FileNotFoundError` catch.
-3. `moves.pin_member` (212-221): restore the base order of the two checks.
-4. `stop_resume.py` near 4655: in a mixed group from a peer machine, the SSH preflight of a test member must not delay a live member. Move the live members first, or run the test-member preflight apart from them. A move never waits.
-5. Use one helper for the test-role name check now written at `moves.py` 1731 and `stop_resume.py` 5045 and 5103. At `moves.py` 1794 and 2730, use `bool(generation)`.
-6. Do not change `scripts/production/development_roles.py`.
+- `agents move result` and `agents move retry` read the staff file for retained moves only when a claim file holds a matching pending request.
+- `moves.clear_moves` keeps the base `rmdir` handling and reports a missing receipt folder. A test claim with no receipt still recovers.
+- `moves.pin_member` checks the live pin store before the account selection, as on base.
+- A mixed group from a peer machine moves live members before the test-member SSH preflight.
+- One helper holds the test-role name check in `moves.py` and `stop_resume.py`; generation checks use `bool(generation)`.
 
 **Files:**
 
-- `scripts/agents/stop_resume.py` — impl owns items 1, 4 and 5.
-- `scripts/accounts/moves.py` — impl owns items 2, 3 and 5.
-- `scripts/accounts/test_moves.py` — test owns the cleanup and pin tests.
-- `scripts/agents/test_stop_resume.py` — test owns the result and retry tests.
+- `scripts/agents/stop_resume.py`, `scripts/accounts/moves.py` — the live path corrections.
+- `scripts/accounts/test_moves.py`, `scripts/agents/test_stop_resume.py` — staff-read, Clear, pin order, slow peer preflight and `accounts.main` pin expiry tests.
 
-**Workers:** 2 writers
-
-- `impl` — hub: `scripts/agents/stop_resume.py`. Own the files marked impl.
-- `test` — opens as impl. Own the files marked test.
-
-**Constraints from prior phases:** Live members keep the exact base reads, writes and order. Add no check or refusal.
-
-**Acceptance gate:** Add three cases: result with the claim folder and no pending request, retry with the folder, retry with ID and session and no request file; each records staff reads. Add a mixed peer group test where a slow test-member preflight does not delay the live member stop. Add one test that runs `expire-test-group-pins` through `accounts.main`. Run `scripts.accounts.test_moves`, `scripts.agents.test_stop_resume`, `scripts.accounts.test_accounts` and the affected gate.
+**Binds later work:** none beyond Phase 6.
