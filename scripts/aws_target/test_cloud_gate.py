@@ -37,6 +37,7 @@ import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from scripts.aws_target import aws_trial, cloud_gate, gate_box, gate_dispatch, gate_source, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_target import USAGE_ONLY, AwsCli, AwsUnavailable, fetch_account_charges
@@ -4294,6 +4295,14 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                         incomplete = replace(run, executions=executions)
                         cloud_gate.validate_result({**row, 'gate': gate_box.encode_run(incomplete)}, request)
 
+    def test_daily_audit_refuses_a_reused_module_even_if_the_request_offers_it(self) -> None:
+        reused = gate_record.ReusedModule('fixture', 'test_ok.py', 'earlier', '6:' + 'a' * 64)
+        proof = gate_record.ModulePass(reused, {'config_reads': [], 'used_reads': []})
+        request = {**self.request, 'daily_audit': True, 'module_passes': [proof.row()]}
+        run = gate.GateRun((), 1, 0, reused_modules=(reused,))
+        with self.assertRaisesRegex(ValueError, 'changed the offered module passes'):
+            cloud_gate.validate_run_modules(run, request)
+
     def test_aws_pass_requires_a_matching_final_execution(self) -> None:
         passed = gate.GateJobResult('fixture', 'test_ok.py', 0, 1, '')
         failed = replace(passed, returncode=1)
@@ -7251,16 +7260,98 @@ print('200', end='')
         self.assertEqual(unread.keys(), plain.keys())
 
     def test_only_a_gate_records_used_reads_and_only_before_the_first_green_one_of_the_day(self) -> None:
-        with mock.patch.object(gate, 'used_reads_due', return_value=True), redirect_stdout(StringIO()) as output:
+        with (mock.patch.object(gate, 'used_reads_due', return_value=True) as audit_due,
+              mock.patch.object(gate, 'recorded_module_passes') as previous,
+              redirect_stdout(StringIO()) as output):
             due = cloud_gate.prepare_request(self.repo, self.root / 'due', gate.SuiteMode.GATE, 1800)
             targeted = cloud_gate.prepare_request(self.repo, self.root / 'targeted', gate.SuiteMode.TARGETED, 1800)
+            path = self.modules[0][1].relative_to(self.repo).as_posix()
+            partial = cloud_gate.prepare_request(self.repo, self.root / 'subset', gate.SuiteMode.GATE, 1800,
+                                                 selected=gate.TreeSelection((path,), ledger.text(due, 'tree')))
+            audit_due.assert_called_once_with()
+            previous.assert_not_called()
         with mock.patch.object(gate, 'used_reads_due', return_value=False):
             done = cloud_gate.prepare_request(self.repo, self.root / 'done', gate.SuiteMode.GATE, 1800)
 
         self.assertIs(due['record_used_reads'], True)
+        self.assertIs(due['daily_audit'], True)
+        self.assertNotIn('module_passes', due)
         self.assertEqual(output.getvalue(), 'used reads: this run records them (no green merge gate run yet today)\n')
-        self.assertNotIn('record_used_reads', targeted)
-        self.assertNotIn('record_used_reads', done)
+        for request in (targeted, partial, done):
+            self.assertNotIn('daily_audit', request)
+            self.assertNotIn('record_used_reads', request)
+
+    def import_audit_result(self, request: dict[str, object], jobs: tuple[gate.GateJobResult, ...], started: float) -> None:
+        attempt, commit, tree = (ledger.text(request, key) for key in ('attempt', 'commit', 'tree'))
+        run = gate.GateRun(jobs, 1, 1, executions=jobs)
+        record = gate_box.completion_record(run, attempt, commit, tree, 'fixture-guest', started, started + 1, 'gate')
+        row: dict[str, object] = {'attempt': attempt, 'commit': commit, 'tree': tree, 'host': 'fixture-guest',
+                                 'verdict': 'pass' if run.passed else 'fail', 'gate': gate_box.encode_run(run), 'record': record}
+        folder = self.root / attempt
+        _ = (folder / 'gate.log').write_text('fixture gate log\n')
+        cloud_gate.save(folder / 'outcome.json', {'status': 'complete', 'result': row})
+        outcome = cloud_gate.run_service(self.repo, folder, request, (), lambda _: 0, ledger.CostLedger(self.state))
+        self.assertIsInstance(outcome, cloud_gate.CloudCompleted, outcome)
+
+    def test_red_daily_audit_invalidates_the_equal_key_and_leaves_the_audit_due(self) -> None:
+        day_start = datetime(2026, 12, 7, tzinfo=ZoneInfo('America/New_York'))
+        started = day_start.timestamp() + 10
+        paths = [path.relative_to(self.repo).as_posix() for _, path in self.modules]
+        jobs: list[gate.GateJobResult] = []
+        for (suite, path), module, digit in zip(self.modules, paths, 'ab', strict=True):
+            times: gate_record.ModuleTimes = {'wall_s': 1, 'cpu_s': 1, 'tests_s': 0, 'tests_run': 0, 'failures': 0,
+                'errors': 0, 'skipped': 0, 'tests': [], 'used_reads': [module], 'config_reads': [], 'input_key': '6:' + digit * 64}
+            jobs.append(gate.GateJobResult(suite, path.name, 0, 1, '', times=times,
+                                           wall_clock=gate_record.WallClockSpan(started, started + 1)))
+        prior = gate.GateRun(tuple(jobs), 1, 1)
+        store.append_line(store.host_file(store.CLOUD_GATE_PLACE, started - 20), gate_box.completion_record(
+            prior, 'earlier', 'commit', 'tree', 'fixture-guest', started - 20, started - 19, 'gate'))
+        with mock.patch.object(gate, 'datetime', now=mock.Mock(return_value=day_start)):
+            request = cloud_gate.prepare_request(self.repo, self.root / 'red-audit', gate.SuiteMode.GATE, 1800)
+            previous = gate.recorded_module_passes(paths, store.CLOUD_GATE_PLACE, refresh=False)
+            self.assertEqual(tuple(entry.module.path for entry in previous), tuple(paths))
+            self.assertIs(request['daily_audit'], True)
+            self.assertNotIn('module_passes', request)
+
+            red = replace(jobs[0], returncode=1, output='fixture failure')
+            self.import_audit_result(request, (red, jobs[1]), started)
+
+            next_request = cloud_gate.prepare_request(self.repo, self.root / 'next', gate.SuiteMode.GATE, 1800)
+            self.assertIs(next_request['daily_audit'], True)
+        with closing(index.read_only()) as database:
+            key = previous[0].module.input_key
+            self.assertEqual(database.execute('SELECT input_key, status FROM gate_modules WHERE module = ? ORDER BY status',
+                                              (jobs[0].module,)).fetchall(), [(key, 0), (key, 1)])
+            self.assertEqual(database.execute('SELECT module FROM gate_clean_passes').fetchall(), [(jobs[1].module,)])
+
+    def test_only_the_complete_daily_audit_completes_the_day(self) -> None:
+        day_start = datetime(2026, 12, 7, tzinfo=ZoneInfo('America/New_York'))
+        started = day_start.timestamp() + 10
+        (suite, path), (other_suite, other_path) = self.modules
+        module = path.relative_to(self.repo).as_posix()
+        other_module = other_path.relative_to(self.repo).as_posix()
+        times: gate_record.ModuleTimes = {'wall_s': 1, 'cpu_s': 1, 'tests_s': 0, 'tests_run': 0, 'failures': 0,
+            'errors': 0, 'skipped': 0, 'tests': [], 'used_reads': [module], 'config_reads': []}
+        first = gate.GateJobResult(suite, path.name, 0, 1, '', times=times)
+        second = gate.GateJobResult(other_suite, other_path.name, 0, 1, '', times={**times, 'used_reads': [other_module]})
+        clock = mock.Mock(return_value=day_start)
+        with mock.patch.object(gate, 'datetime', now=clock):
+            split = cloud_gate.prepare_request(self.repo, self.root / 'split', gate.SuiteMode.GATE, 1800)
+            split.update(split=True, modules=[module])
+            self.import_audit_result(split, (first,), started)
+            self.assertTrue(gate.used_reads_due())
+
+            spot = cloud_gate.prepare_request(self.repo, self.root / 'spot', gate.SuiteMode.GATE, 1800)
+            cloud_gate.keep_lost_passes(spot, [{'attempt': 'lost', 'kept': [{'module': module, 'seconds': 1}]}])
+            self.assertEqual(spot['modules'], [other_module])
+            self.import_audit_result(spot, (second,), started)
+            self.assertTrue(gate.used_reads_due())
+
+            complete = cloud_gate.prepare_request(self.repo, self.root / 'complete', gate.SuiteMode.GATE, 1800)
+            self.import_audit_result(complete, (first, second), started)
+            self.assertFalse(gate.used_reads_due())
+            clock.return_value = day_start.replace(day=8)
+            self.assertTrue(gate.used_reads_due())
 
     def test_only_a_clean_full_request_carries_aws_module_passes(self) -> None:
         path = self.modules[0][1].relative_to(self.repo).as_posix()

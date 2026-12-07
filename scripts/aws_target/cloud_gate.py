@@ -2158,7 +2158,7 @@ def validate_run_modules(run: gate.GateRun, request: dict[str, object]) -> None:
             gate_record.reused_module(row) for row in ledger.rows(request, 'module_passes')
         } if 'module_passes' in request else set()
         completed = {job.name for job in tests}
-        if (request.get('dirty_paths') or not set(run.reused_modules) <= offered
+        if (request.get('daily_audit') is True or request.get('dirty_paths') or not set(run.reused_modules) <= offered
                 or any(job.kind is gate.GateJobKind.TEST_MODULE and job.name not in completed
                        for job in run.executions)):
             raise ValueError('The result changed the offered module passes')
@@ -2612,15 +2612,15 @@ def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float
         # The box installs natedev's type checker and runs the check; natedev runs it when the result has none.
         request['type_dirs'] = list(type_dirs)
         request['type_checker'] = checker
-    if mode is gate.SuiteMode.GATE and gate.used_reads_due():
-        # bob, List 643, Dec 1: used reads cost about 14% of the test CPU, so one merge gate each day records them.
-        request['record_used_reads'] = True
-        print('used reads: this run records them (no green merge gate run yet today)', flush=True)
-    if (mode is gate.SuiteMode.GATE and isinstance(selected, gate.AllModules) and not dirty
-            and isinstance(gate.full_required(), gate.NoFullRunRequired)):
-        proof = gate.recorded_module_passes(modules, store.CLOUD_GATE_PLACE, refresh=False)
-        if proof:
-            request['module_passes'] = [entry.row() for entry in proof]
+    if mode is gate.SuiteMode.GATE and isinstance(selected, gate.AllModules) and modules:
+        if gate.used_reads_due():
+            request['daily_audit'] = True
+            request['record_used_reads'] = True
+            print('used reads: this run records them (no green merge gate run yet today)', flush=True)
+        elif not dirty and isinstance(gate.full_required(), gate.NoFullRunRequired):
+            proof = gate.recorded_module_passes(modules, store.CLOUD_GATE_PLACE, refresh=False)
+            if proof:
+                request['module_passes'] = [entry.row() for entry in proof]
     return request
 
 
@@ -3365,6 +3365,9 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
             return CloudDeclined('The verdict names a different AWS claim')
         dispatch.outcome = completed
     record = {**box_record, 'selection': selection}
+    if (request.get('daily_audit') is True and selection == 'full' and run.passed
+            and not (run.tests_reused or kept_passes(request))):
+        record['reason'] = gate_record.DAILY_AUDIT_REASON
     import_record(folder, {**row, 'record': record, 'gate': gate_box.encode_run(completed.run)})
     log = (folder / 'gate.log').read_text()
     print(log, end='', flush=True)

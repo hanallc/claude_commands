@@ -5,7 +5,7 @@ from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
 import hashlib
 import io
@@ -186,6 +186,7 @@ class GateFolderEnd(GateFolderOwner):
 
 
 STOPPED_ON_RED_REASON = "stopped at a red module"
+DAILY_AUDIT_REASON = "daily audit"
 
 
 class StoppedOnRedRecord(TypedDict):
@@ -1023,17 +1024,20 @@ def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequ
 
 
 def used_reads_due(connection: sqlite3.Connection, day_start: datetime) -> bool:
-    """Request used reads until a passing AWS merge gate records them today."""
+    """Request an audit until a complete AWS merge gate records reads today."""
+    day_end = day_start + timedelta(days=1)
     return connection.execute(
         """SELECT 1 FROM gate_runs AS run
            WHERE source = ? AND step = 'gate' AND selection = 'full' AND status = 0 AND aborted = 0
-             AND modules_run > 0 AND started_at >= ?
+             AND reason = ? AND modules_run > 0 AND started_at >= ? AND started_at < ?
+             AND NOT EXISTS (SELECT 1 FROM gate_reused_modules AS reused WHERE reused.run_id = run.id)
              AND EXISTS (
                  SELECT 1 FROM gate_modules AS module
                  JOIN gate_read_sets AS reads ON reads.id = module.used_reads_set
                  WHERE module.run_id = run.id AND reads.value != '[]'
              ) LIMIT 1""",
-        (CLOUD_GATE_SOURCE, day_start.astimezone(UTC).isoformat())).fetchone() is None
+        (CLOUD_GATE_SOURCE, DAILY_AUDIT_REASON, day_start.astimezone(UTC).isoformat(),
+         day_end.astimezone(UTC).isoformat())).fetchone() is None
 
 
 _MODULE_SECONDS_SQL = """SELECT requested.suite || '/' || requested.module, (

@@ -226,32 +226,44 @@ class GateRecordTests(unittest.TestCase):
             VALUES ('d', 'd', 'gate', 32, 0, 0, 'full', 420, 16, 790)""").close()
         self.assertEqual(gate_record.history_time_limit(connection, 32, (), 16, False), gate_record.GateTimeLimit(630))
 
-    def test_an_aws_gate_records_used_reads_until_the_first_green_one_of_the_day(self) -> None:
+    def test_daily_audit_requires_a_complete_aws_pass_in_the_user_day(self) -> None:
         connection = sqlite3.connect(":memory:")
         self.addCleanup(connection.close)
         index.create_schema(connection)
         day_start = datetime(2026, 12, 1, tzinfo=ZoneInfo("America/New_York"))
         cloud = store.CLOUD_GATE_SOURCE
-        for identity, started, source, step, selection, status, modules in (
-                ("yesterday", "2026-12-01T04:59:59+00:00", cloud, "gate", "full", 0, 978),
-                ("red", "2026-12-01T05:10:00+00:00", cloud, "gate", "full", 1, 978),
-                ("affected", "2026-12-01T05:20:00+00:00", cloud, "test-affected", "affected", 0, 900),
-                ("natedev", "2026-12-01T05:30:00+00:00", "tests-only", "gate", "full", 0, 978),
-                ("types", "2026-12-01T05:40:00+00:00", cloud, "gate", "full", 0, 0)):
-            connection.execute("""INSERT INTO gate_runs (id, started_at, source, step, selection, status, aborted, modules_run)
-                VALUES (?, ?, ?, ?, ?, ?, 0, ?)""", (identity, started, source, step, selection, status, modules)).close()
+        audit = gate_record.DAILY_AUDIT_REASON
+        connection.execute("""INSERT INTO gate_read_sets (id, digest, value)
+            VALUES (1, 'empty', '[]'), (2, 'read', '["scripts/fixture/test_gate.py"]')""").close()
+        for identity, started, source, step, selection, status, modules, reason in (
+                ("yesterday", "2026-12-01T04:59:59+00:00", cloud, "gate", "full", 0, 1, audit),
+                ("red", "2026-12-01T05:10:00+00:00", cloud, "gate", "full", 1, 1, audit),
+                ("affected", "2026-12-01T05:20:00+00:00", cloud, "test-affected", "affected", 0, 1, audit),
+                ("natedev", "2026-12-01T05:30:00+00:00", "tests-only", "gate", "full", 0, 1, audit),
+                ("types", "2026-12-01T05:40:00+00:00", cloud, "gate", "full", 0, 0, audit),
+                ("partial", "2026-12-01T05:50:00+00:00", cloud, "gate", "subset", 0, 1, audit),
+                ("mixed", "2026-12-01T06:00:00+00:00", cloud, "gate", "full", 0, 1, audit),
+                ("legacy", "2026-12-01T06:10:00+00:00", cloud, "gate", "full", 0, 1, "cloud gate"),
+                ("tomorrow", "2026-12-02T05:00:00+00:00", cloud, "gate", "full", 0, 1, audit)):
+            connection.execute("""INSERT INTO gate_runs
+                (id, started_at, source, step, selection, status, aborted, modules_run, reason)
+                VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)""",
+                (identity, started, source, step, selection, status, modules, reason)).close()
+            connection.execute("""INSERT INTO gate_modules (run_id, suite, module, attempt, used_reads_set)
+                VALUES (?, 'fixture', 'test_gate.py', 1, 2)""", (identity,)).close()
+        connection.execute("""INSERT INTO gate_reused_modules (run_id, suite, module, source_run)
+            VALUES ('mixed', 'fixture', 'test_reused.py', 'previous')""").close()
         self.assertTrue(gate_record.used_reads_due(connection, day_start))
-        connection.execute("""INSERT INTO gate_runs (id, started_at, source, step, selection, status, aborted, modules_run)
-            VALUES ('green', '2026-12-01T06:00:00+00:00', ?, 'gate', 'full', 0, 0, 978)""", (cloud,)).close()
-        self.assertTrue(gate_record.used_reads_due(connection, day_start))
-        connection.execute("INSERT INTO gate_read_sets (id, digest, value) VALUES (1, 'empty', '[]')").close()
+        connection.execute("""INSERT INTO gate_runs
+            (id, started_at, source, step, selection, status, aborted, modules_run, reason)
+            VALUES ('green', '2026-12-01T06:30:00+00:00', ?, 'gate', 'full', 0, 0, 1, ?)""", (cloud, audit)).close()
         connection.execute("""INSERT INTO gate_modules (run_id, suite, module, attempt, used_reads_set)
             VALUES ('green', 'fixture', 'test_gate.py', 1, 1)""").close()
         self.assertTrue(gate_record.used_reads_due(connection, day_start))
-        connection.execute("""INSERT INTO gate_read_sets (id, digest, value)
-            VALUES (2, 'read', '["scripts/fixture/test_gate.py"]')""").close()
         connection.execute("UPDATE gate_modules SET used_reads_set = 2 WHERE run_id = 'green'").close()
         self.assertFalse(gate_record.used_reads_due(connection, day_start))
+        connection.execute("DELETE FROM gate_runs WHERE id = 'tomorrow'").close()
+        self.assertTrue(gate_record.used_reads_due(connection, day_start.replace(day=2)))
 
     def test_full_time_limit_skips_runs_of_the_type_check_alone(self) -> None:
         """Five passing --full runs of the type check alone set a 175 s limit that cut the 11-15 nightly."""
