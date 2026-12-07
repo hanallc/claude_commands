@@ -1161,8 +1161,14 @@ def encode_run(run: object) -> dict[str, object]:
         return row
 
     jobs = [encode_job(job) for job in run.jobs]
-    # A missing executions list means the executions are the jobs: no module ran twice.
-    executions = {} if run.executions == run.jobs else {'executions': [encode_job(job) for job in run.executions]}
+    # Older controllers check module coverage in jobs alone. Keep these rows out of executions.
+    unstarted = run.unstarted_modules
+    for item in unstarted:
+        suite, module = item.name.split('/', 1)
+        skipped_job = GateJobResult(suite, module, 124, 0, '', killed_for='module did not run')
+        jobs.append({**encode_job(skipped_job), 'did_not_run': True})
+    executions = ({} if not unstarted and run.executions == run.jobs
+                  else {'executions': [encode_job(job) for job in run.executions]})
     red_stop = {'stopped_on_red': run.red_stop.record()} if isinstance(run.red_stop, GateStoppedOnRed) else {}
     waiting = ({'deadline_waiting': [item.name for item in run.deadline_waiting]}
                if run.time_limit_report or run.deadline_waiting else {})
@@ -1233,9 +1239,20 @@ def decode_run(value: object) -> GateRun:
     for key in ('tests_reused', 'selection_certified'):
         if type(row[key]) is not bool:
             raise ValueError(f'{key}: expected a boolean')
-    jobs = tuple(job(item) for item in rows(row, 'jobs'))
+    encoded_jobs = rows(row, 'jobs')
+    jobs = tuple(job(item) for item in encoded_jobs if item.get('did_not_run') is not True)
+    placeholders = tuple(job(item) for item in encoded_jobs if item.get('did_not_run') is True)
     executions = tuple(job(item) for item in rows(row, 'executions')) if 'executions' in row else jobs
     waiting = module_names(row, 'deadline_waiting') if 'deadline_waiting' in row else ()
+    stopped = mapping(row['stopped_on_red']) if 'stopped_on_red' in row else {}
+    skipped = module_names(stopped, 'did_not_run') if 'stopped_on_red' in row else ()
+    if placeholders:
+        names = {result.name for result in placeholders}
+        if ('executions' not in row or len(names) != len(placeholders) or names != set(waiting).union(skipped)
+                or any(result.kind is not GateJobKind.TEST_MODULE or result.seconds != 0 or result.returncode != 124
+                       or not isinstance(result.wall_clock, gate_record.WallClockNotRecorded)
+                       for result in placeholders)):
+            raise ValueError('The result has a different module list')
     report = str(row.get('time_limit_report', ''))
     if report and 'deadline_waiting' not in row:
         running = set(report.split('\n', 1)[0].partition('running modules: ')[2].split(', '))
@@ -1254,9 +1271,7 @@ def decode_run(value: object) -> GateRun:
         raise ValueError('The result has an invalid list of modules at the deadline')
     red_stop: GateStop | GateStoppedOnRed = GateStop.NO_CONFIRMED_RED
     if 'stopped_on_red' in row:
-        stopped = mapping(row['stopped_on_red'])
         red = module_names(stopped, 'red')
-        skipped = module_names(stopped, 'did_not_run')
         failures = {job.name for job in jobs if job.ordinary_failure}
         attempts: dict[str, int] = {}
         for result in executions:

@@ -32,6 +32,7 @@ from scripts.lib.process_stat import process_fields
 from scripts.lib.python_startup import sitecustomize as python_startup
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import gate
+from scripts.production.gate_routes import GateStoppedOnRed, ModuleDidNotRun, ModuleOutcome
 from scripts.test_times import gate_record, module_run
 
 
@@ -48,6 +49,40 @@ def unpack_boot_script(script: str) -> tuple[str, str]:
 
 
 class GateBoxTests(unittest.TestCase):
+    def test_installed_controller_accepts_a_guest_stop_on_red(self) -> None:
+        first = gate.GateJobResult('fixture', 'test_red.py', 1, 1, 'first failure')
+        stopped = gate.GateJobResult('fixture', 'test_busy.py', 1, 2, 'memory stop', memory_stopped=True)
+        rerun = gate.GateJobResult('fixture', 'test_red.py', 1, 1, 'confirmed failure')
+        waiting = (ModuleDidNotRun('fixture/test_waiting.py'), ModuleDidNotRun('fixture/test_later.py'))
+        run = gate.GateRun((rerun, stopped), 3, 0, executions=(first, stopped, rerun),
+                           red_stop=GateStoppedOnRed((first.name,), waiting))
+        paths = [f'scripts/{name}' for name in (first.name, stopped.name, *(item.name for item in waiting))]
+        request: dict[str, object] = {'modules': paths}
+        wire = gate_box.encode_run(run)
+        # The installed controller ignores the stop metadata and the job marker.
+        legacy_wire = {key: value for key, value in wire.items() if key != 'stopped_on_red'}
+        legacy_wire['jobs'] = [{key: value for key, value in item.items() if key != 'did_not_run'}
+                               for item in ledger.rows(wire, 'jobs')]
+        legacy = gate_box.decode_run(legacy_wire)
+        cloud_gate.validate_run_modules(legacy, request)
+
+        decoded = gate_box.decode_run(wire)
+        cloud_gate.validate_run_modules(decoded, request)
+        self.assertFalse(decoded.passed)
+        self.assertCountEqual(decoded.test_module_paths(), paths)
+        self.assertEqual(decoded.module_outcomes(), {first.name: ModuleOutcome.RED, stopped.name: ModuleOutcome.STOPPED,
+                                                   **{item.name: ModuleOutcome.DID_NOT_RUN for item in waiting}})
+        self.assertEqual([item.output for item in decoded.executions], ['first failure', 'memory stop', 'confirmed failure'])
+        record = gate_box.completion_record(decoded, 'attempt', 'commit', 'tree', 'host', 10, 13, 'gate')
+        self.assertEqual([item['module'] for item in ledger.rows(record, 'modules')],
+                         ['test_red.py', 'test_busy.py', 'test_red.py'])
+        for wrong_paths in (paths[:-1], [*paths, 'scripts/fixture/test_extra.py']):
+            with self.assertRaisesRegex(ValueError, 'different module list'):
+                cloud_gate.validate_run_modules(decoded, {'modules': wrong_paths})
+        jobs = ledger.rows(wire, 'jobs')
+        with self.assertRaisesRegex(ValueError, 'different module list'):
+            cloud_gate.validate_run_modules(gate_box.decode_run({**wire, 'jobs': [*jobs, jobs[-1]]}), request)
+
     def test_stopped_gate_keeps_waiting_modules_out_of_attempt_records(self) -> None:
         failed = gate.GateJobResult('fixture', 'test_red.py', 1, 1.0, 'failed')
         wire = gate_box.encode_run(gate.GateRun((failed,), 2.0, 0.0, executions=(failed, failed)))
