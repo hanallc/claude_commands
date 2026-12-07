@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
@@ -757,7 +757,9 @@ class ItemLog(NamedTuple):
 
 def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
              unread_answers: frozenset[the_list.UnreadAnswerId], *,
-             extra_rows: Sequence[tuple[datetime, str]] = ()) -> ItemLog:
+             extra_rows: Sequence[tuple[datetime, str]] = (),
+             shown_filed_answers: Collection[the_list.ReturnedAnswerId] = (),
+             show_list_questions: bool = False) -> ItemLog:
     item = record.item
     row_id = html.escape(record.key.replace("/", "-"), quote=True)
     answers = {question.question_id for question in item.questions if question.answer is not None}
@@ -767,7 +769,10 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
     asked = asked_words(item)
     for index, (change, fields) in enumerate(zip(item.log, the_list.log_field_changes(item), strict=True)):
         content = change.what
-        if isinstance(content, the_list.QuestionAnswered) and content.question_id in answers:
+        if isinstance(content, the_list.ReturnedAnswer) and content.identity in shown_filed_answers:
+            if has_item_link_text(content.words):
+                url_candidates.append(change)
+        elif isinstance(content, the_list.QuestionAnswered) and content.question_id in answers:
             answer_entries[content.question_id] = change
         elif isinstance(content, the_list.ReviewLinksChanged) and item.question_kind is not the_list.NoQuestionItem.ORDINARY:
             continue
@@ -778,6 +783,8 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
                     and has_item_link_text(content.ask.why)):
                 url_candidates.append(change)
     for question in item.questions:
+        if show_list_questions:
+            continue
         answer = question.answer
         identity = question.question_id
         if item.question_kind is the_list.NoQuestionItem.ORDINARY and (answer is None or identity in unread_answers):
@@ -1051,9 +1058,10 @@ def request_token(root: Path, keeper: str, identity: str, prefix: str) -> str:
 
 def signed_item_request(entry: ListRecord, secret: str, *,
                         ask_signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT,
-                        priority: SignedPriority = NoSignedPriority.ABSENT, change_read: str = '') -> tuple[str, str]:
+                        priority: SignedPriority = NoSignedPriority.ABSENT, change_read: str = '',
+                        words_recipient: staff.StaffId | None = None) -> tuple[str, str]:
     request = ListFormRequestPrefix(secrets.token_hex(16), the_list.unread_update(entry.item),
-                                    feedback_recipient(entry.item), entry.item.repair_revision, ask_signature,
+                                    words_recipient or feedback_recipient(entry.item), entry.item.repair_revision, ask_signature,
                                     priority, entry.item.producer, shown_replies_digest(change_read)).format()
     return request, signed_token(secret, entry.keeper, entry.item.id, request)
 
@@ -1073,8 +1081,10 @@ def signed_tag_request(root: Path, keeper: staff.StaffId, identity: str) -> Sign
 
 def signed_form_fields(entry: ListRecord, secret: str, *,
                        ask_signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT,
-                       priority: SignedPriority = NoSignedPriority.ABSENT, change_read: str = '') -> str:
-    request, token = signed_item_request(entry, secret, ask_signature=ask_signature, priority=priority, change_read=change_read)
+                       priority: SignedPriority = NoSignedPriority.ABSENT, change_read: str = '',
+                       words_recipient: staff.StaffId | None = None) -> str:
+    request, token = signed_item_request(entry, secret, ask_signature=ask_signature, priority=priority,
+                                         change_read=change_read, words_recipient=words_recipient)
     fields = {"keeper": entry.keeper, "id": entry.item.id, "request": request, "token": token}
     if change_read:
         fields["change_read"] = change_read
@@ -1237,27 +1247,31 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     question = the_list.question_item(entry.item) is not the_list.NoQuestionItem.ORDINARY
     unread = (bool(change_read or unread_answers) or the_list.ItemMark.NEW_ANSWER in entry.item.marks
               or isinstance(entry.item.unread_at, datetime))
-    if question and entry.item.state is the_list.ItemState.ANSWERED:
+    route = routing.ask_receiver(entry.keeper, entry.item, unread_answers, shown_linked_answer=bool(change_read))
+    words_recipient = route.identity if route.followup else feedback_recipient(entry.item)
+    recipient_name = route.name if route.followup else owner_name(members, words_recipient)
+    can_read = (the_list.question_can_mark_read(entry.item, unread_answers, shown_linked_answer=bool(change_read))
+                if question else unread)
+    if (route.followup and can_read and entry.item.state is the_list.ItemState.ANSWERED
+            and the_list.ItemMark.NEEDS_ME not in entry.item.marks):
         suggestion = suggested_action(entry.item.state, works_shown=False, unread=unread)
-        owner = entry.item.owner
-        receiver = html.escape(owner_name(members, owner), quote=True)
+        receiver = html.escape(recipient_name, quote=True)
         field = "words-" + entry.key.replace("/", "-")
-        route = (None if isinstance(owner, the_list.UnassignedOwner)
-                 else routing.followup_receiver(entry.keeper, entry.item.producer))
-        ask = (page_frame.send_button(review_page.ASK_FOLLOW_UP_LABEL, page_frame.SendTo(route.name),
-                                      'name="action" value="question" disabled') if route is not None else '')
-        signature = route.signature if route is not None else the_list.ListQuestionRoute.CURRENT
+        ask = page_frame.send_button(review_page.ASK_FOLLOW_UP_LABEL, page_frame.SendTo(route.name),
+                                     'name="action" value="question" data-followup disabled')
+        tell = page_frame.send_button("Tell", page_frame.SendTo(recipient_name),
+                                      'name="action" value="tell" disabled', show_receiver=True)
         tooltip = (f'aria-description="{MARK_READ_CLOSES_QUESTION}" '
-                   if entry.item.question_kind is the_list.QuestionItemKind.FROM_NATE else "")
+                   if entry.item.question_kind is the_list.QuestionItemKind.FROM_NATE
+                   and entry.item.state is the_list.ItemState.ANSWERED else "")
         return (FEEDBACK_FORM + f' data-question-read data-read-receiver="{receiver}">'
-                + signed_form_fields(entry, secret, ask_signature=signature, change_read=change_read)
+                + signed_form_fields(entry, secret, ask_signature=route.signature, change_read=change_read,
+                                     words_recipient=words_recipient)
                 + '<input type="hidden" name="until" value="">'
                 + review_page.words_field(field, "words", 4, maxlength=10000).replace('<textarea', '<div class="list-composer"><textarea', 1)
                 + '<div class="list-composer-bar"><div class="list-tell"><span role="status" data-send-status hidden></span>'
-                + ask + mark_read_button(suggestion, tooltip=tooltip)
+                + ask + mark_read_button(suggestion, tooltip=tooltip) + tell
                 + work_item_menu(entry.item.number) + '</div></div></div></form>')
-    can_read = (the_list.question_can_mark_read(entry.item, unread_answers, shown_linked_answer=bool(change_read))
-                if question else unread)
     has_report = isinstance(entry.item.report, the_list.ListReport)
     works_shown = has_report and entry.item.state is the_list.ItemState.DELIVERED
     suggestion = suggested_action(entry.item.state, works_shown=works_shown, unread=unread and can_read)
@@ -1274,7 +1288,6 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     zone = user_zone()
     schedule_editor = ('' if question else '<template data-schedule-template>'
                        + schedule_fields(entry, schedule, members, key, zone) + '</template>')
-    recipient_name = owner_name(members, feedback_recipient(entry.item))
     words_label = html.escape(f"Your words for {recipient_name} about this item", quote=True)
     remove = ('<button name="action" value="remove">Close item</button>'
               if entry.item.question_kind is the_list.NoQuestionItem.ORDINARY else '')
@@ -1286,22 +1299,26 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     ask = ''
     ask_signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT
     if not scheduled:
-        route = routing.receiver(entry.keeper, entry.item.producer)
         ask_signature = route.signature
         split = entry.item.question_kind is not the_list.NoQuestionItem.ORDINARY and route.name != recipient_name
         if split:
             words_label = "Your words"
-        ask = page_frame.send_button("Ask" if split else "Ask question", page_frame.SendTo(route.name),
-                                     'name="action" value="question" disabled', show_receiver=split)
+        label = review_page.ASK_FOLLOW_UP_LABEL if route.followup else "Ask" if split else "Ask question"
+        attributes = 'name="action" value="question" disabled'
+        if route.followup:
+            attributes += ' data-followup'
+        ask = page_frame.send_button(label, page_frame.SendTo(route.name), attributes, show_receiver=split)
     producer = members.by_id(entry.item.producer) if mark is TopPriorityMark.TOP_ITEM else None
     priority = producer.top_item if producer is not None else staff.NoTopItem()
     revision = priority.revision if isinstance(priority, staff.TopItem) else NoSignedPriority.ABSENT
-    hidden = signed_form_fields(entry, secret, ask_signature=ask_signature, priority=revision, change_read=change_read)
+    hidden = signed_form_fields(entry, secret, ask_signature=ask_signature, priority=revision,
+                                change_read=change_read, words_recipient=words_recipient)
     tell = page_frame.send_button("Tell", page_frame.SendTo(recipient_name),
                                   'name="action" value="tell" disabled', show_receiver=True)
     studio_question = ' data-studio-question' if entry.item.question_kind is not the_list.NoQuestionItem.ORDINARY else ''
+    read_receiver = f' data-read-receiver="{html.escape(recipient_name, quote=True)}"' if question else ''
     # List 1088: the text box and every button of the item are one box; the buttons sit in its bottom bar.
-    return (FEEDBACK_FORM + studio_question + '>' + hidden + '<div class="list-composer">'
+    return (FEEDBACK_FORM + studio_question + read_receiver + '>' + hidden + '<div class="list-composer">'
             + f'<textarea name="words" id="words-{key}" rows="4" maxlength="10000" {pasted_image.ATTRIBUTE} '
             + f'placeholder="{words_label}" aria-label="{words_label}"></textarea>'
             + '<div class="list-composer-bar"><div class="list-actions">' + remove + read + top + unpause_button(entry.item)
@@ -1394,16 +1411,40 @@ def producer_answering_note(names: staff_names.StaffNames) -> str:
     return f'<small data-open-question-note>{label} answering</small>'
 
 
+def question_answering_note(entry: ListRecord, names: staff_names.StaffNames) -> str:
+    item = entry.item
+    if item.question_kind is not the_list.QuestionItemKind.TO_NATE and not the_list.has_open_followup(item):
+        return producer_answering_note(names)
+    recipients = {names.html(recipient, owner_name(names.members, recipient)): None
+                  for question in item.questions if question.answer is None
+                  for recipient in (question.recipient_id(entry.keeper),)}
+    for exchange in the_list.question_item_exchanges(item):
+        if (exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
+                and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN):
+            actor = exchange.answerer
+            label = (html.escape(actor.name) if isinstance(actor, list_exchange.RecordedAnswerer)
+                     else names.html(actor, owner_name(names.members, staff.StaffId(actor))))
+            recipients[label] = None
+    labels = ", ".join(recipients)
+    return f'<small data-open-question-note>{labels} answering</small>' if labels else producer_answering_note(names)
+
+
 def question_time_html(stamp: str, today: datetime) -> str:
     return time_html(datetime.fromisoformat(stamp), today)
 
 
+def nate_question_heading(stamp: str, today: datetime) -> str:
+    return f'<h3>Question from nate · {question_time_html(stamp, today)}</h3>'
+
+
 def panel_questions(item: the_list.ListItem, today: datetime, unread_answers: frozenset[the_list.UnreadAnswerId],
                     failed: frozenset[str] = NO_FAILED_QUESTIONS, *, answer_links: AnswerLinks | None = None,
-                    unread_only: bool = False, show_unread: bool = True) -> str:
+                    unread_only: bool = False, show_unread: bool = True, show_pending: bool = True) -> str:
     sections: list[str] = []
     for question in item.questions:
         answer = question.answer
+        if answer is None and not show_pending:
+            continue
         identity = html.escape(question.question_id)
         unread = question.question_id in unread_answers
         if (unread_only and not unread) or (unread and not show_unread):
@@ -1413,14 +1454,29 @@ def panel_questions(item: the_list.ListItem, today: datetime, unread_answers: fr
         pending = answer is None and question.question_id not in failed
         waiting = " — waiting for an answer" if pending else ""
         words = question_text_html(question.words, answer_links)
-        body = (f'<section class="page-question" data-question="{identity}"><h3>Question {identity}{waiting}</h3>'
-                + question_time_html(question.asked_at, today) + f'<p>{words}</p>')
+        if item.question_kind is the_list.QuestionItemKind.TO_NATE:
+            heading = nate_question_heading(question.asked_at, today)
+            if pending:
+                heading += '<p>waiting for an answer</p>'
+        else:
+            heading = f'<h3>Question {identity}{waiting}</h3>' + question_time_html(question.asked_at, today)
+        body = f'<section class="page-question" data-question="{identity}">' + heading + f'<p>{words}</p>'
         if answer is not None:
             marker = ' <span class="question-unread">Unread</span>' if unread else ''
             body += (f'<h3>Answer{marker}</h3>'
                      + question_time_html(answer.answered_at, today) + answer_html(answer.text, answer_links))
         sections.append(body + '</section>')
     return ''.join(sections)
+
+
+def pending_followup_cards(item: the_list.ListItem, today: datetime, failed: frozenset[str],
+                           answer_links: AnswerLinks) -> str:
+    return ''.join(
+        f'<section class="page-question" data-question="{html.escape(question.question_id, quote=True)}">'
+        + nate_question_heading(question.asked_at, today)
+        + f'<p>{question_text_html(question.words, answer_links)}</p>'
+        + ('<p>waiting for an answer</p>' if question.question_id not in failed else '') + '</section>'
+        for question in item.questions if question.answer is None)
 
 
 @dataclass(frozen=True)
@@ -1505,6 +1561,7 @@ class QuestionCard:
     keep_visible: bool
     log_rows: tuple[tuple[datetime, str], ...]
     unread: bool = False
+    filed_answer: the_list.ReturnedAnswerId | None = None
 
 
 def filed_answer_key(identity: the_list.ReturnedAnswerId) -> str:
@@ -1550,12 +1607,22 @@ def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_
         unread = identity in unread_answers
         answer_key = ''
         newest = asked_at
+        filed_answer = None
+        pending = (item.question_kind is the_list.QuestionItemKind.TO_NATE
+                   and item.state is not the_list.ItemState.CLOSED
+                   and exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
+                   and answer is list_exchange.QuestionWithoutAnswer.OPEN)
+        if pending:
+            body += '<p>waiting for an answer</p>'
+        missing_time = asked_at is None
         if isinstance(answer, list_exchange.ExchangeAnswer) and (native or unread or identity not in returned):
             unshown_replies.discard(identity)
             answer_key = f' data-filed-answer="{filed_answer_key(identity)}"'
             actor = exchange.answerer
             answerer = html.escape(actor.name) if isinstance(actor, list_exchange.RecordedAnswerer) else names.html(actor, owner_name(names.members, staff.StaffId(actor)))
             answered_at = answer.time if isinstance(answer.time, datetime) else None
+            filed_answer = identity
+            missing_time |= answered_at is None
             answered = " · " + time_html(answered_at, today) if answered_at is not None else ""
             marker = ' <span class="question-unread">Unread</span>' if unread else ''
             body += f'<h3>Answer from {answerer}{marker}{answered}</h3>' + answer_html(answer.text, answer_links)
@@ -1565,7 +1632,8 @@ def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_
                                                   + question_text_html(answer.text, answer_links, paragraphs=True), today,
                                                   question="Answer")))
         cards.append(QuestionCard(f'<section class="page-question"{answer_key}>' + body + '</section>',
-                                  newest, unread and bool(answer_key), tuple(rows), unread and bool(answer_key)))
+                                  newest, pending or missing_time or unread and bool(answer_key), tuple(rows),
+                                  unread and bool(answer_key), filed_answer))
     for identity, (stamp, source, words) in returned.items():
         if identity not in unshown_replies:
             continue
@@ -1574,7 +1642,7 @@ def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_
         body = (f'<section class="page-question" data-filed-answer="{filed_answer_key(identity)}">'
                 + f'<h3>Answer from {answerer} <span class="question-unread">Unread</span></h3>'
                 + time_html(stamp, today) + answer_html(words, answer_links) + '</section>')
-        cards.append(QuestionCard(body, stamp, True, (), unread=True))
+        cards.append(QuestionCard(body, stamp, True, (), unread=True, filed_answer=identity))
     return cards
 
 
@@ -2525,12 +2593,12 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                  *, schedule: DisplayedSchedule = the_list.NoSchedule.UNSET, linked_items: str = "",
                  changes_html: str = '', change_keys: frozenset[str] = NO_CHANGE_KEYS, description: str = '',
                  links: ListLinks | None = None,
-                 pictures: PictureLinkAccess | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY) -> str:
+                 pictures: PictureLinkAccess | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY,
+                 failed_questions: frozenset[str] = NO_FAILED_QUESTIONS) -> str:
     """Show one column: the newest status or question first, the fields, the buttons, then the folded log.
 
     Items 1029-1031, 1084 and 1087: the body shows no State and no ETA; the row shows them.
     """
-    del schedule
     links = ListLinks.loaded(entry.keeper) if links is None else links
     item = entry.item
     question = the_list.question_item(item) is not the_list.NoQuestionItem.ORDINARY
@@ -2538,7 +2606,12 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     cards = filed_exchange_cards(item, today, names, replies.list_ids, change_keys=change_keys,
                                  answer_links=answer_links)
     shown_cards, logged_rows = shown_question_cards(cards)
-    log = item_log(entry, today, names, replies.list_ids, extra_rows=logged_rows)
+    to_nate = item.question_kind is the_list.QuestionItemKind.TO_NATE
+    shown_filed_answers = {card.filed_answer for card in cards if question and card.filed_answer is not None}
+    show_list_questions = (question and isinstance(schedule, the_list.NoSchedule)
+                           and (item.state is not the_list.ItemState.CLOSED or bool(replies)))
+    log = item_log(entry, today, names, replies.list_ids, extra_rows=logged_rows,
+                   shown_filed_answers=shown_filed_answers, show_list_questions=show_list_questions)
     log_id = html.escape('log-' + entry.key.replace('/', '-'), quote=True)
     asked = asked_words(item)
     latest_status = progress.latest_status
@@ -2578,6 +2651,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     exchanges = ''.join(card.markup for card in shown_cards if not card.unread)
     if replies:
         exchanges += unread_reply_block(entry, replies, shown_cards, today, answer_links)
+    if to_nate and isinstance(schedule, the_list.NoSchedule) and item.state is not the_list.ItemState.CLOSED:
+        exchanges += pending_followup_cards(item, today, failed_questions, answer_links)
     lead = (exchanges + status) if question_is_newest or question else (status + exchanges)
     fingerprint = f' data-question-update="{the_list.question_update_fingerprint(item, change_keys)}"' if question else ''
     done = ('<section class="list-done" data-list-done><p class="list-done-mark"><span>✓ Done</span></p>'
@@ -2886,13 +2961,15 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
     sections = review_links(item, reviews, today, change_keys=change_keys) + waiting_note(entry, names, hidden=not waiting)
     failed = visibility.failed if isinstance(visibility, the_list.QuestionAttention) else NO_FAILED_QUESTIONS
     questions = (panel_questions(item, today, replies.list_ids, failed, answer_links=AnswerLinks(entry.keeper, links),
-                                 show_unread=False) if isinstance(schedule, the_list.NoSchedule) else '')
+                                 show_unread=False, show_pending=item.question_kind is not the_list.QuestionItemKind.TO_NATE)
+                 if isinstance(schedule, the_list.NoSchedule) else '')
     if waiting:
         questions = '<div data-waiting-questions>' + questions + '</div>'
     waits_for_answer = (the_list.question_item(item) is the_list.QuestionItemKind.TO_NATE
                         and the_list.ItemMark.NEEDS_ME in item.marks)
     change_read = replies.read_data()
-    if waits_for_answer:
+    if waits_for_answer and not the_list.question_can_ask_followup(
+            item, replies.list_ids, shown_linked_answer=bool(replies.linked)):
         can_read = the_list.question_can_mark_read(item, replies.list_ids, shown_linked_answer=bool(replies.linked))
         form = waiting_feedback_form(entry, secret, "", names.members, unread=can_read,
                                      mark=TopPriorityMark.HIDDEN, change_read=change_read)
@@ -2903,7 +2980,8 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
         entry, sections + questions + form + saved_words_retry_source(entry, secret), today, names, replies, progress,
         ask_boxes(entry, secret, names), schedule=schedule, linked_items=linked_items, changes_html=changes_html,
         change_keys=change_keys, description=description_section(entry, secret, links), links=links,
-        pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root)
+        pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root,
+        failed_questions=failed)
 
 
 def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_names.StaffNames,
@@ -2970,16 +3048,6 @@ def request_search_words(item: the_list.ListItem) -> str:
     return _PASTED_PATH.sub(" ", the_list.added_words(item))
 
 
-# Lucide pencil, from github.com/lucide-icons/lucide/blob/main/icons/pencil.svg.
-TITLE_PENCIL = (
-    '<svg class="lucide lucide-pencil" width="15" height="15" viewBox="0 0 24 24"'
-    ' fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"'
-    ' aria-hidden="true" focusable="false">'
-    '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352'
-    'a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg>'
-)
-
-
 def description_body_html(item: the_list.ListItem, links: AnswerLinks) -> str:
     text = the_list.item_description(item)
     return (question_text_html(text, links, paragraphs=True) if text
@@ -2995,7 +3063,7 @@ def description_section(entry: ListRecord, secret: str, links: ListLinks) -> str
         request = secrets.token_hex(16)
         token = signed_token(secret, entry.keeper, item.id, request)
         button = ('<button type="button" data-edit-description aria-label="Edit description"'
-                  f' title="Edit description">{TITLE_PENCIL}</button>')
+                  f' title="Edit description">{page_frame.EDIT_PENCIL}</button>')
         editor = (f'<form data-description-editor data-request="{html.escape(request, quote=True)}" data-token="{token}"'
                   ' novalidate hidden><textarea name="description" rows="6" aria-label="Item description" required>'
                   '</textarea><div><button type="submit">Save</button>'
@@ -3010,7 +3078,7 @@ def description_section(entry: ListRecord, secret: str, links: ListLinks) -> str
 TITLE_EDITOR_TEMPLATE = (
     '<template data-list-title-template><div data-title-controls>'
     '<span data-title-line><button type="button" data-edit-title'
-    f' aria-label="Edit title" title="Edit title">{TITLE_PENCIL}</button></span>'
+    f' aria-label="Edit title" title="Edit title">{page_frame.EDIT_PENCIL}</button></span>'
     '<form data-title-editor novalidate hidden><input type="text" name="title" aria-label="Item title" required>'
     '<button type="submit">Save</button><button type="button" data-cancel-title>Cancel</button></form>'
     '<p data-title-error role="status" hidden></p></div></template>'
@@ -3111,7 +3179,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     if stamp := report_state_time(item, today):
         state += '<small data-list-state-time>' + stamp + '</small>'
     if open_question:
-        state += producer_answering_note(names)
+        state += question_answering_note(entry, names)
     state += check_row_html(item, today, parked=parked or scheduled)
     if scheduled:
         state += '<small data-scheduled-note>' + html.escape(schedule_label(schedule, today)) + '</small>'
@@ -3276,6 +3344,7 @@ class SavedActionState(TypedDict):
     check_html: str
     waiting_for_answer: str
     open_question: str
+    question_note_html: NotRequired[str]
     reply_chip: str
     reply_pill: str
     unpark_reply_chip: NotRequired[str]
@@ -3306,6 +3375,7 @@ class SavedActionState(TypedDict):
     tags: NotRequired[list[str]]
     removed_tags: NotRequired[list[str]]
     sequence_html: NotRequired[str]
+    sequence_state_html: NotRequired[str]
     sequence_key: NotRequired[str]
     linked_items_html: NotRequired[str]
     title: NotRequired[str]
@@ -3386,6 +3456,10 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                                "unread_delivery": str(the_list.unread_delivery(item)).lower(),
                                "unread_answer": str(bool(replies.list_ids)).lower(),
                                "change_answer_time": stamp.timestamp() if (stamp := replies.change_time) else 0}
+    if open_question and (item.question_kind is the_list.QuestionItemKind.TO_NATE or the_list.has_open_followup(item)):
+        saved["question_note_html"] = question_answering_note(entry, staff_names.StaffNames(members))
+    if include_detail and item.question_kind is not the_list.NoQuestionItem.ORDINARY:
+        saved["sequence_state_html"] = item_state_badges(item, location=ItemBadgeLocation.SEQUENCE)
     if include_top_band:
         saved["top_band_html"] = (
             top_item_band(ListRecord(owner, item), local_today, staff_names.StaffNames(members))
@@ -7867,6 +7941,10 @@ function bindFeedbackForm(form,view=tableView){
    if(['true','false'].includes(result.agent_question)) item.dataset.agentQuestion=result.agent_question;
    syncConfirmed(metadataOnly);
    const stateCell=showListState(item,confirmed.state,confirmed.marks);
+   if(typeof result.sequence_state_html==='string'){
+    const currentStep=recordDetails(item).querySelector('[data-sequence-number][aria-current="true"] .sequence-state');
+    if(currentStep) currentStep.innerHTML=result.sequence_state_html;
+   }
    const lastPill=Array.from(stateCell.querySelectorAll(':scope > .list-state')).at(-1);
    const stamp=item.querySelector('[data-list-state-time]');
    if(stamp && typeof result.state_time_html==='string') stamp.innerHTML=result.state_time_html;
@@ -7908,10 +7986,14 @@ function bindFeedbackForm(form,view=tableView){
    if(['true','false'].includes(result.asked_after_park)) item.dataset.askedAfterPark=result.asked_after_park;
    const questionNote=item.querySelector('[data-open-question-note]');
    if(item.dataset.openQuestion==='true'){
-    if(!questionNote){
+    if(questionNote && typeof result.question_note_html==='string'){
+     questionNote.outerHTML=result.question_note_html;
+    }else if(!questionNote){
      const notes=stateCell.querySelectorAll('[data-list-waits]:not([hidden]),[data-new-answer],'
       +'[data-state-note]:not([hidden]),[data-list-state-time]');
-     (Array.from(notes).at(-1) ?? lastPill).after(content.querySelector('[data-producer-answering-template]').content.cloneNode(true));
+     const anchor=Array.from(notes).at(-1) ?? lastPill;
+     if(typeof result.question_note_html==='string') anchor.insertAdjacentHTML('afterend',result.question_note_html);
+     else anchor.after(content.querySelector('[data-producer-answering-template]').content.cloneNode(true));
     }
    }else questionNote?.remove();
    if(typeof result.check_html==='string'){
@@ -7985,7 +8067,8 @@ function bindFeedbackForm(form,view=tableView){
    words.setAttribute('aria-label',wordsLabel);
    tell.disabled=closed || Boolean(form.dataset.sending) || !words.value.trim();
    if(ask){
-    ask.textContent=split ? 'Ask '+askReceiver : 'Ask question';
+    if(ask.hasAttribute('data-followup')) ask.textContent=split ? 'Ask a follow-up '+askReceiver : 'Ask a follow-up';
+    else ask.textContent=split ? 'Ask '+askReceiver : 'Ask question';
     if(askReceiver==null) ask.removeAttribute('data-send-receiver');
     else ask.dataset.sendReceiver=askReceiver;
     updateSendLabel(ask);
@@ -8123,8 +8206,11 @@ function bindFeedbackForm(form,view=tableView){
    if(action==='question' && view===tableView && studioQuestionUpdateIsPending(current)){
     if(!words.value.trim()) return;
     showStudioQuestionUpdate(current);
-    const nextForm=recordDetails(current).querySelector('[data-question-read]');
-    if(nextForm!==form) nextForm?.submitFollowupAfterUpdate();
+    const nextForm=recordDetails(current).querySelector('[data-feedback-form]:has(button[value="question"]:enabled)');
+    if(nextForm===form || !nextForm?.submitFollowupAfterUpdate?.()){
+     view.showActionResult(current,undefined,'Item '+current.dataset.number,{kind:'failure',
+      message:'Studio could not send the follow-up. Your draft is still available.'});
+    }
     return;
    }
    const scheduleWrite=['schedule','unschedule','start-now'].includes(action);
@@ -8704,7 +8790,9 @@ function bindFeedbackForm(form,view=tableView){
    }
   };
   form.submitFollowupAfterUpdate=()=>{
-   if(ask && !ask.disabled) void submit(ask);
+   if(!ask || ask.disabled) return false;
+   void submit(ask);
+   return true;
   };
   form.addEventListener('submit',event=>{
    event.preventDefault();

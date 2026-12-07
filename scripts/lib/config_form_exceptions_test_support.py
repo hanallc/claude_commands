@@ -30,6 +30,14 @@ class KeyException:
 
 
 @dataclass(frozen=True)
+class KeyPatternException:
+    path: str
+    pattern: str
+    reason: str
+    until: ExceptionLifetime | RemoveInPhase
+
+
+@dataclass(frozen=True)
 class ReaderException:
     path: str
     reads: tuple[str, ...]
@@ -102,7 +110,6 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
     *(
         ReaderException(path, (file.rsplit("/", 1)[-1],), f"Read {file} as data.", ExceptionLifetime.PERMANENT)
         for path, file in (
-            ("scripts/direct/simplify_result.py", "config/review/simplify.md"),
             ("scripts/hooks/post-tool-use-random-ack.sh", "config/acknowledgements.txt"),
             ("scripts/hooks/session-start-ste.py", "config/simplified-technical-english.md"),
             ("scripts/hooks/stop-context-deferral.py", "config/context_deferral_patterns.txt"),
@@ -482,17 +489,6 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
             "linux_only.cargo-liner",
             "offload_exclude..claude",
         )),
-        ("producer_map", "The producer map uses project UUIDs as keys.", ExceptionLifetime.PERMANENT, (
-            "20b0427d-945b-4c40-bb24-a6bec83dd648",
-            "439f9cfc-4aef-41ce-931a-c7abac39327e",
-            "450ac99b-caed-49ba-8c6f-29016df421ab",
-            "49511209-add0-40d2-8c53-bca664aaa852",
-            "51505394-82db-43d3-a528-136f4ee38d7a",
-            "96b016bf-87cf-4a19-af7a-77425852c2e2",
-            "b6374931-fe3a-4f6d-96b7-ad20415a8346",
-            "e404d92e-8cc6-4714-952f-528c8de5cb7c",
-            "e46c8ba2-9fde-4b71-b1ee-c1d87ad1f850",
-        )),
         ("statusline", "The colors use role, background, and model names.", ExceptionLifetime.PERMANENT, (
             "background.codex-pair",
             "model.claude-fable-5-1",
@@ -505,6 +501,13 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
         )),
     )
     for key in keys
+)
+
+KEY_FORM_PATTERNS: tuple[KeyPatternException, ...] = (
+    KeyPatternException(
+        "config/producer_map.conf", r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+        "producer_map.py set adds rows keyed by staff UUIDs.", ExceptionLifetime.PERMANENT,
+    ),
 )
 
 SECTION_FILES: tuple[FileException, ...] = (

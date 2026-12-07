@@ -135,7 +135,7 @@ def parse_arguments() -> Arguments:
         raise SystemExit(2)
     parser = argparse.ArgumentParser(prog="assign.sh", allow_abbrev=False)
     _ = parser.add_argument("--role", required=True,
-                            choices=("implement", "test", "fix", "review", "research", "propose", "simplify"))
+                            choices=("implement", "test", "fix", "review", "research", "propose"))
     _ = parser.add_argument("--operation", type=AssignmentOperation, choices=tuple(AssignmentOperation),
                             default=AssignmentOperation.DISPATCH)
     _ = parser.add_argument("--target", choices=("staff-worker", "consultation-pane", "durable-design-role"), default="staff-worker")
@@ -156,10 +156,6 @@ def parse_arguments() -> Arguments:
     _ = parser.add_argument("--pass", dest="pass_number", type=int, default=1)
     _ = parser.add_argument("--image", action="append", default=[])
     args = parser.parse_args(namespace=Arguments())
-    if args.role == "simplify":
-        if not args.session_dir:
-            parser.error("simplify requires --session-dir")
-        return args
     if args.role in ("research", "propose"):
         parser.error(f"{args.role} is not available until Phase 6")
     if args.target != "staff-worker" and not args.policy:
@@ -1225,29 +1221,13 @@ def submission_result(result: int) -> int:
 
 def assignment_launch_kind(args: Arguments) -> Literal["claude", "codex"] | None:
     from scripts.herdr import worker_panes
-    from scripts.lib import models_registry
 
     if args.target == "consultation-pane" and args.operation == AssignmentOperation.ASTRA_REVIEW:
         return "codex"
-    if args.role == "simplify":
-        try:
-            return models_registry.launch_settings("direct", "simplify").kind
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return None
     if args.target != "staff-worker" or args.operation == AssignmentOperation.ASTRA_REVIEW:
         return pane_policy(args.policy or "astra-reviewer", model=args.model, effort=args.effort).settings.kind
     role = "impl" if args.role == "implement" else cast("staff.WorkerRole", args.role)
     return worker_panes.resume_launch_kind(role, None)
-
-
-def uses_claude_worker_account(args: Arguments) -> bool:
-    from scripts.lib import models_registry
-
-    if args.role != "simplify":
-        return True
-    configuration = models_registry.launch_snapshot()
-    options = {row.key: row.value for row in reversed(configuration.rows) if row.section == "direct.options"}
-    return (options.get("claude_account.simplify") or options.get("claude_account")) != "caller"
 
 
 def main() -> int:
@@ -1259,17 +1239,12 @@ def main() -> int:
 
     if quota_state.no_worker_mode():
         refuse(quota_state.NO_WORKER_START)
-    if held := worker_panes.start_hold(lambda: assignment_launch_kind(args),
-                                       claude_workers=lambda: uses_claude_worker_account(args)):
+    if held := worker_panes.start_hold(lambda: assignment_launch_kind(args)):
         refuse(held.refusal())
     from scripts.worktree.worktree_records import resolve_saved_path
 
     if args.cwd:
         args.cwd = str(resolve_saved_path(Path(args.cwd).expanduser().absolute()))
-    if args.role == "simplify":
-        # Only the simplify role starts the daily review; other roles skip this import.
-        from scripts.direct import simplify_daily
-        return simplify_daily.main(["--session-dir", args.session_dir, "--cwd", args.cwd])
     env = dict(os.environ)
     if args.target == "consultation-pane":
         cwd = Path(args.cwd).expanduser().resolve()

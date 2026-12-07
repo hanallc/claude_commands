@@ -8,6 +8,7 @@ scripts/accounts/role_map.py
 scripts/accounts/session_state.py
 scripts/accounts/worker_names.py
 scripts/agents/code_mode.py
+scripts/agents/codex_trust.py
 scripts/agents/detached_run_process.py
 scripts/agents/detached_run_record.py
 scripts/agents/inventory.py
@@ -95,8 +96,6 @@ scripts/herdr/worker_panes.py
 scripts/history/history.py
 scripts/history/rounds.py
 scripts/hooks/session-start-temp-root.py
-scripts/hooks/showrunner_guard_deadline.py
-scripts/hooks/showrunner_guard_writes.py
 scripts/lib/agent_program.py
 scripts/lib/agent_scope.py
 scripts/lib/atomic_file.py

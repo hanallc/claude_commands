@@ -268,6 +268,8 @@ TEST_CONFIG_DEFAULTS = {
     ),
     "build_targets.conf": (
         "targets=hana-aws,mac,mac-linux,natedev\n"
+        "# what: The repositories we build or test ourselves. The Build limits table shows one row for each.\n"
+        "repositories=claude_commands hana bevy bevy_brp cargo-liner nateroids obsidian_knife studio\n"
         "pinned_targets=hana-gpu\n"
         "kind.hana-gpu=ssh\n"
         "platform.hana-gpu=linux\n"
@@ -483,10 +485,7 @@ TEST_CONFIG_DEFAULTS = {
         "worker_publish_lock_seconds=15\n"
         "verify_result_env_names=NO_COLOR CLICOLOR CLICOLOR_FORCE FORCE_COLOR CI TZ LANG LC_ALL LC_COLLATE LC_CTYPE LC_MESSAGES LC_MONETARY LC_NUMERIC LC_TIME LC_ADDRESS LC_IDENTIFICATION LC_MEASUREMENT LC_NAME LC_PAPER LC_TELEPHONE\n"
         "verify_result_env_prefixes=HANA_ WGPU_ BEVY_ INSTA_ TRACE_\n"
-        "simplify_agents=reuse simplification efficiency altitude\n"
         "verify_test_fixed_env=TERM=xterm-256color COLORTERM=truecolor TERM_PROGRAM=verify COLUMNS=80 LINES=24\n"
-        "simplify_lens=off\n"
-        "simplify_first_run_before=2026-11-05T22:50:00-05:00\n"
         "worker_first_turn_text=Reply with ready. Do not use tools.\n"
     ),
     "disks.conf": (
@@ -656,7 +655,6 @@ TEST_CONFIG_DEFAULTS = {
     "models.conf": (
         "[assignments]\n"
         "direct=codex\n"
-        "direct.simplify=claude\n"
         "cli=codex\n"
         "production=claude\n"
         "design_roles=codex\n\n"
@@ -676,10 +674,6 @@ TEST_CONFIG_DEFAULTS = {
         "test=sol:high\n"
         "fix=sol:high\n"
         "review=sol:high\n\n"
-        "[direct.claude]\n"
-        "simplify=opus:high\n\n"
-        "[direct.options]\n"
-        "claude_account.simplify=caller\n\n"
         "[codex.agents]\n"
         "gpt-6.1-sol=low,medium,high,xhigh,max,ultra\n"
         "gpt-6-astra=low,medium,high,xhigh,max,ultra\n"

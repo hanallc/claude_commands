@@ -61,8 +61,7 @@ from scripts.production import (
 from scripts.production.change_review_test_support import pictured_changes
 from scripts.production.cli_fixture import ImmutableGitSeed
 from scripts.production.production_doc import Production, Refusal, read_production
-from scripts.production.add_showrunner_test_support import write_guard_proof
-from scripts.production.production_names import GUARD_READY_FILE, MERGE_CHECKOUT_FIELD
+from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.production.staff import StaffId
 from scripts.production.staff_test_support import (
     foreign_hostname,
@@ -5122,7 +5121,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
 
     def test_enrolled_document_rename_recovers_on_the_same_staff_id(self) -> None:
         with saved_fixture(self.root) as restore:
-            for form in ("guarded", "migrated"):
+            for form in ("new", "migrated"):
                 for stage in ("complete", "before staff", "after staff"):
                     with self.subTest(form=form, stage=stage):
                         restore()
@@ -5189,7 +5188,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         folder = production_admission.admission_folder()
         receipt = folder / f"{owner.id}.json"
         inventory = folder / "rollout-inventory.json"
-        if form in ("guarded", "legacy alias") or stage == "interrupted capture":
+        if form in ("new", "legacy alias") or stage == "interrupted capture":
             receipt.unlink()
             inventory.unlink()
         if form == "legacy alias":
@@ -5232,11 +5231,8 @@ class ProductionRenameTests(support.ProductionRenameFixture):
             if form == "migrated":
                 production_admission.record_verified_move(read_production(owner), source)
             owner = staff.set_doc(owner.id, staff.LiveDoc(machine, source))
-            if form == "guarded":
-                write_guard_proof(self.root, self.state, self.checkout)
-                with mock.patch.object(production_doc, "GUARD_REPOSITORY", self.checkout):
-                    production_admission.require_admission(read_production(owner))
-                (self.state / GUARD_READY_FILE).unlink()
+            if form == "new":
+                production_admission.require_admission(read_production(owner))
 
         binding = staff.LiveDoc(machine, destination)
         rename = (OLD, NEW, "--to-doc", str(destination), "--to-branch", OLD)
@@ -5299,9 +5295,9 @@ class ProductionRenameTests(support.ProductionRenameFixture):
                 _ = staff.set_doc(owner.id, rejected)
             self.assertEqual(staff.by_id(owner.id), renamed)
         uncaptured = fixture_member("showrunner", name="uncaptured", doc=staff.LiveDoc(machine, unrelated))
-        # Without an inventory, a legacy document with no receipt is told to capture one, not to prove the guard.
+        # After the inventory capture, a document with no receipt is a new production.
         captured = form in ("legacy", "migrated")
-        refusal = GUARD_READY_FILE if captured else f"no admission receipt.+--staff-id {uncaptured.id}"
+        refusal = "new productions require Merge checkout" if captured else f"no admission receipt.+--staff-id {uncaptured.id}"
         with self.assertRaisesRegex(Refusal, refusal):
             production_admission.require_admission(read_production(uncaptured))
 

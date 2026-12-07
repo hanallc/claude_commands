@@ -208,13 +208,7 @@ def scans_origin_mutations(path: Path, relative: Path) -> bool:
 
 def origin_faults(relative: Path, mutations: Iterable[tuple[int, list[str]]]) -> list[str]:
     """Name each origin branch change outside the operation."""
-    faults: list[str] = []
-    for line, words in mutations:
-        # This caller lists only refs/simplify/claim/* before deleting a claim.
-        if relative == Path("scripts/direct/simplify_daily.py") and words[-1:] in ([":?"], ["?:?"]):
-            continue
-        faults.append(f"{relative}:{line}: {' '.join(words)}")
-    return faults
+    return [f"{relative}:{line}: {' '.join(words)}" for line, words in mutations]
 
 
 class OriginDeletionGuardTests(unittest.TestCase):
@@ -235,9 +229,9 @@ class OriginDeletionGuardTests(unittest.TestCase):
         for source, form, expected in (
             ('git push origin --delete topic', "shell", (1,)),
             ('/usr/bin/git -C /tmp/checkout push origin :refs/heads/topic', "shell", (1,)),
-            ('git push origin --delete refs/simplify/claim/day', "shell", ()),
+            ('git push origin --delete refs/tags/draft', "shell", ()),
             ('git push origin :refs/heads/topic', "shell", (1,)),
-            ('git push origin :refs/simplify/claim/day', "shell", ()),
+            ('git push origin :refs/tags/draft', "shell", ()),
             ('git push origin +HEAD:refs/heads/topic', "shell", (1,)),
             ('git push origin HEAD:refs/heads/topic', "shell", ()),
             ('OUT="$(gh pr merge 12 --delete-branch 2>&1)"', "shell", (1,)),
@@ -246,7 +240,7 @@ class OriginDeletionGuardTests(unittest.TestCase):
             ('git(path, "push", "origin", f":refs/heads/{branch}")', "python", (1,)),
             ('git(path, "push", "origin", f"+{tip}:refs/heads/{branch}")', "python", (1,)),
             ('git(path, "push", "origin", "--force", f"{tip}:refs/heads/{branch}")', "python", (1,)),
-            ('git(path, "push", "origin", "+HEAD:refs/simplify/last")', "python", ()),
+            ('git(path, "push", "origin", "+HEAD:refs/tags/draft")', "python", ()),
             ('subprocess.run(["gh", "pr", "merge", "--delete-branch"])', "python", (1,)),
             ('# git push origin --delete topic', "shell", ()),
             ('printf "%s" "git push origin --delete topic"', "shell", ()),
