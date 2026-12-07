@@ -2527,7 +2527,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         before = normal_worker.rank_variants(variants, mode, prices, live_policy=policy)
         with mock.patch.object(time, 'monotonic', side_effect=lambda: self.now), redirect_stdout(StringIO()):
             outcome = trial_worker.execute(self.folder, request, self.deployment)
-        self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The instance expired without a final result'})
+        self.assertEqual(outcome, {'status': 'machine-lost', 'reason': 'The instance expired without a final result'})
         self.assertEqual(normal_worker.rank_variants(variants, mode, prices, live_policy=policy), before)
         self.assertEqual(len(before), 2)
         self.assertEqual(self.book.launches(), ())
