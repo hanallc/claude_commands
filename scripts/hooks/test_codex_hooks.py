@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import io
 import json
 import os
-import re
 import shlex
 import signal
-import stat
 import subprocess
 import sys
 import tempfile
@@ -24,7 +21,6 @@ from unittest import mock
 from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_cases, shell_policy_cases, unresolved_policy_cases
 
 from scripts.hooks import codex_hooks
-from scripts.hooks.test_showrunner_guard import GuardFixture, STUB as BASE_STUB, guard_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
@@ -68,13 +64,7 @@ GUARD_GROUP: dict[str, object] = {"matcher": "Bash",
 HOLD_COMMAND = '"$HOME/.claude/scripts/hooks/pre-tool-use-build-hold-guard.sh"'
 HOLD_GROUP: dict[str, object] = {"matcher": "Bash",
                                 "hooks": [{"type": "command", "command": HOLD_COMMAND, "timeout": 10}]}
-SHOWRUNNER_PRE_COMMAND = ('"$HOME/.claude/scripts/lib/py" '
-                         + '"$HOME/.claude/scripts/hooks/pre-tool-use-showrunner-guard-codex.py"')
-SHOWRUNNER_POST_COMMAND = ('"$HOME/.claude/scripts/lib/py" '
-                          + '"$HOME/.claude/scripts/hooks/post-tool-use-showrunner-guard-codex.py"')
-SHOWRUNNER_PRE_GROUP = guard_group("Bash|apply_patch", SHOWRUNNER_PRE_COMMAND, 8)
-SHOWRUNNER_POST_GROUP = guard_group("Bash|apply_patch", SHOWRUNNER_POST_COMMAND, 6)
-PRE_GROUPS = [BERTH_GROUP, GUARD_GROUP, HOLD_GROUP, SHOWRUNNER_PRE_GROUP]
+PRE_GROUPS = [BERTH_GROUP, GUARD_GROUP, HOLD_GROUP]
 STE_COMMAND = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/session-start-ste.py"'
 STE_GROUP: dict[str, object] = {"matcher": "*",
                                "hooks": [{"type": "command", "command": STE_COMMAND, "timeout": 10}]}
@@ -166,16 +156,51 @@ sys.argv = installer
 runpy.run_module("scripts.hooks.codex_hooks", run_name="__main__", alter_sys=True)
 """
 
-STUB = BASE_STUB.replace(
-    '    user_config = os.path.join(os.path.dirname(hooks_file), "config.toml")',
-    '''    for key in state.get("disabled", []):
+STUB = r'''#!__PYTHON__ -IS
+import hashlib
+import json
+import os
+import re
+import signal
+import sys
+
+home = os.environ["CODEX_HOME"]
+state_files = json.loads(os.environ.get("STUB_ACCOUNT_STATES", "{}"))
+state_file = state_files.get(home, os.environ["STUB_STATE"])
+hooks_file = os.path.join(home, "hooks.json")
+
+def load_state():
+    if os.path.exists(state_file):
+        with open(state_file) as source:
+            return json.load(source)
+    return {"trust": {}, "calls": []}
+
+def save_state(state):
+    with open(state_file, "w") as target:
+        target.write(json.dumps(state))
+
+def read_config(state, params):
+    config = {"hooks": {"state": {key: {"trusted_hash": value} for key, value in state["trust"].items()}}}
+    for key in state.get("disabled", []):
         config["hooks"]["state"].setdefault(key, {})["enabled"] = False
     for key, fields in state.get("extra_settings", {}).items():
         config["hooks"]["state"].setdefault(key, {}).update(fields)
-    user_config = os.path.join(os.path.dirname(hooks_file), "config.toml")''',
-).replace(
-    '            else:\n                state["trust"][key] = value["trusted_hash"]',
-    '''            elif "trusted_hash" in value:
+    user_config = os.path.join(os.path.dirname(hooks_file), "config.toml")
+    layer = {"name": {"type": "user", "file": user_config}, "version": "fixture",
+             "config": config, "disabledReason": None}
+    return {"config": config, "origins": {}, "layers": [layer] if params.get("includeLayers") else None}
+
+def write_trust(state, edits):
+    for edit in edits:
+        path, strategy, value = edit["keyPath"], edit["mergeStrategy"], edit["value"]
+        if path == "hooks.state" and strategy == "upsert":
+            for key, record in value.items():
+                state["trust"][key] = record["trusted_hash"]
+        elif path.startswith("hooks.state.") and strategy == "replace":
+            key = json.loads(path.removeprefix("hooks.state."))
+            if value is None:
+                state["trust"].pop(key, None)
+            elif "trusted_hash" in value:
                 state["trust"][key] = value["trusted_hash"]
             else:
                 state["trust"].pop(key, None)
@@ -190,17 +215,95 @@ STUB = BASE_STUB.replace(
             if fields:
                 extras[key] = fields
             else:
-                extras.pop(key, None)''',
-).replace(
-    '"enabled": os.environ.get("STUB_DISABLED") != "1" and',
-    '"enabled": key not in state.get("disabled", []) and os.environ.get("STUB_DISABLED") != "1" and',
-).replace(
-    '        if installer_pid == str(os.getppid()):',
-    '''        write_count = sum(call["method"] == "config/batchWrite" for call in state["calls"])
+                extras.pop(key, None)
+        else:
+            raise RuntimeError("unexpected trust edit")
+
+def hooks_list(state):
+    if not os.path.exists(hooks_file):
+        return {"data": [{"hooks": []}]}
+    with open(hooks_file) as source:
+        config = json.load(source)
+    for kind in ("warnings", "errors"):
+        message = os.environ.get("STUB_LIST_" + kind.upper())
+        if message:
+            return {"data": [{"hooks": [], kind: [message]}]}
+    entries = []
+    for event, groups in config.get("hooks", {}).items():
+        for group_index, group in enumerate(groups):
+            matcher = group.get("matcher", "")
+            for handler_index, handler in enumerate(group.get("hooks", [])):
+                if "timeout" in handler and type(handler["timeout"]) is not int:
+                    return {"data": [{"hooks": [], "warnings": [
+                        f"failed to parse hooks config {hooks_file}: invalid type: map, expected u64"
+                    ], "errors": []}]}
+                event_key = re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower()
+                key = f"{hooks_file}:{event_key}:{group_index}:{handler_index}"
+                material = json.dumps([event, matcher, handler], sort_keys=True)
+                current_hash = hashlib.sha256(material.encode()).hexdigest()
+                recorded_hash = state["trust"].get(key)
+                status = ("untrusted" if recorded_hash is None else
+                          "trusted" if recorded_hash == current_hash else "modified")
+                entries.append({
+                    "key": key, "eventName": event[:1].lower() + event[1:],
+                    "matcher": None if event in ("UserPromptSubmit", "Stop") else matcher,
+                    "handlerType": handler.get("type"),
+                    "command": handler.get("command"),
+                    "timeoutSec": handler.get("timeout"),
+                    "sourcePath": hooks_file,
+                    "currentHash": current_hash, "trustStatus": status,
+                    "enabled": key not in state.get("disabled", []) and os.environ.get("STUB_DISABLED") != "1" and
+                               os.environ.get("STUB_DISABLED_COMMAND") != handler.get("command"),
+                })
+                if os.environ.get("STUB_CHANGED_COMMAND") == handler.get("command"):
+                    entries[-1][os.environ["STUB_LIST_FIELD"]] = json.loads(os.environ["STUB_LIST_VALUE"])
+    return {"data": [{"hooks": entries, "warnings": [], "errors": []}]}
+
+state = load_state()
+state.setdefault("trust", {})
+state.setdefault("calls", [])
+state["argv"] = sys.argv[1:]
+state["cwd"] = os.getcwd()
+state["codex_home"] = os.environ["CODEX_HOME"]
+save_state(state)
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    method = request.get("method")
+    params = request.get("params", {})
+    state = load_state()
+    state["calls"].append({"method": method, "params": params})
+    save_state(state)
+    if method == "initialize":
+        result = {"userAgent": "stub"}
+    elif method == "hooks/list":
+        result = hooks_list(state)
+    elif method == "config/read":
+        result = read_config(state, params)
+    elif method == "config/batchWrite":
+        if os.environ.get("STUB_REFUSE") == "1":
+            print(json.dumps({"id": request["id"], "error": {
+                "code": -32602, "message": "invalid config key: hooks.state"
+            }}), flush=True)
+            continue
+        write_trust(state, params["edits"])
+        save_state(state)
+        installer_pid = os.environ.get("STUB_INTERRUPT_INSTALLER")
+        write_count = sum(call["method"] == "config/batchWrite" for call in state["calls"])
         target = os.environ.get("STUB_INTERRUPT_WRITE")
         if (installer_pid == str(os.getppid()) and os.environ.get("STUB_INTERRUPT_HOME", home) == home
-                and (target is None or write_count == int(target))):''',
-)
+                and (target is None or write_count == int(target))):
+            os.kill(int(installer_pid), signal.SIGKILL)
+            raise SystemExit(0)
+        result = {}
+    else:
+        print(json.dumps({"id": request["id"], "error": {
+            "code": -32601, "message": "unknown method: " + str(method)
+        }}), flush=True)
+        continue
+    print(json.dumps({"id": request["id"], "result": result}), flush=True)
+'''
 
 RECOVERY_STUB = STUB.replace(
     '        result = read_config(state, params)',
@@ -251,8 +354,6 @@ class CodexHookInstallerTests(unittest.TestCase):
         }
         copies_config = self.root / "fixture-config/copies.conf"
         _ = write_config_fixture(copies_config, "guard_timeout_seconds=10\n")
-        _ = write_config_fixture(copies_config.with_name("showrunner_write_guard.conf"),
-                                 "policy_timeout_seconds=2\nreport_budget_seconds=0.1\nhook_io_overhead_seconds=5\n")
         self.environment["CONF_DIR"] = str(copies_config.parent)
         _ = self.environment.pop("CODEX_BIN", None)
         _ = self.environment.pop("STUB_DISABLED", None)
@@ -410,13 +511,12 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(self.groups(), [
             {"matcher": "apply_patch", "hooks": [FN_HANDLER]},
             QUEUE_GROUP,
-            SHOWRUNNER_POST_GROUP,
         ])
         self.assertTrue(self.hooks_file.read_text().endswith("\n"))
         self.assertIn('\n  "hooks":', self.hooks_file.read_text())
         calls = self.calls()
         self.assertEqual([call["method"] for call in calls],
-                         ["initialize", "hooks/list"] + ["config/batchWrite", "hooks/list"] * 15)
+                         ["initialize", "hooks/list"] + ["config/batchWrite", "hooks/list"] * 13)
         initialize = cast(dict[str, object], calls[0]["params"])
         client = cast(dict[str, object], initialize["clientInfo"])
         capabilities = cast(dict[str, object], initialize["capabilities"])
@@ -431,7 +531,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(edits[0]["mergeStrategy"], "upsert")
         self.assertEqual(self.groups("PreToolUse"), PRE_GROUPS)
         trust = self.trust()
-        self.assertEqual(len(trust), 15)
+        self.assertEqual(len(trust), 13)
         self.assertIn("fn-length codex hook: trusted " + next(iter(trust)), result.stdout)
         self.assertIn(f"berth codex hook: trusted {self.hooks_file}:pre_tool_use:0:0", result.stdout)
         self.assertIn(f"scratch-guard codex hook: trusted {self.hooks_file}:pre_tool_use:1:0", result.stdout)
@@ -459,23 +559,6 @@ class CodexHookInstallerTests(unittest.TestCase):
 
         checked = self.run_installer("check")
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
-        guard_keys: set[str] = set()
-        for command, event, name in (
-            (SHOWRUNNER_PRE_COMMAND, "preToolUse", "showrunner-guard"),
-            (SHOWRUNNER_POST_COMMAND, "postToolUse", "showrunner-guard-post"),
-        ):
-            with self.subTest(event=event):
-                entry, = (item for item in self.listed_handlers() if item["command"] == command)
-                self.assertEqual((entry["eventName"], entry["matcher"], entry["trustStatus"], entry["enabled"]),
-                                 (event, "Bash|apply_patch", "trusted", True))
-                self.assertIn(f"{name} codex hook: trusted", checked.stdout.splitlines())
-                guard_keys.add(cast(str, entry["key"]))
-
-        removed = self.run_installer("remove-showrunner-guard")
-        self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
-        self.assertEqual(self.groups("PreToolUse"), [BERTH_GROUP, GUARD_GROUP, HOLD_GROUP])
-        self.assertEqual(self.groups(), [{"matcher": "apply_patch", "hooks": [FN_HANDLER]}, QUEUE_GROUP])
-        self.assertEqual(self.trust(), {key: value for key, value in trust.items() if key not in guard_keys})
 
     def test_existing_mac_groups_keep_their_indexes(self) -> None:
         old_groups = [
@@ -489,9 +572,8 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(self.groups()[2:], [
             {"matcher": "apply_patch", "hooks": [FN_HANDLER]},
             QUEUE_GROUP,
-            SHOWRUNNER_POST_GROUP,
         ])
-        self.assertEqual(len(self.groups()), 5)
+        self.assertEqual(len(self.groups()), 4)
 
     def test_install_replaces_old_prompt_commands_and_keeps_custom_trust(self) -> None:
         custom = {"type": "command", "command": "custom-prompt", "timeout": 10}
@@ -534,9 +616,9 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertTrue(self.hooks_file.is_symlink())
         self.assertEqual(os.readlink(self.hooks_file), original_link)
         self.assertEqual(self.hooks_file.resolve(), target)
-        self.assertEqual(self.groups(), [existing, QUEUE_GROUP, SHOWRUNNER_POST_GROUP])
+        self.assertEqual(self.groups(), [existing, QUEUE_GROUP])
         self.assertEqual(target.read_bytes(), self.hooks_file.read_bytes())
-        self.assertEqual(len(self.trust()), 15)
+        self.assertEqual(len(self.trust()), 13)
         self.assertEqual({entry.name for entry in shared.iterdir()}, {"hooks.json"})
 
     def test_install_creates_the_temporary_hooks_file_beside_the_link_target(self) -> None:
@@ -556,7 +638,6 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(self.groups(), [
             {"matcher": "apply_patch", "hooks": [FN_HANDLER]},
             QUEUE_GROUP,
-            SHOWRUNNER_POST_GROUP,
         ])
 
     def _assert_existing_fn_group_keeps_trust(self, old_groups: list[dict[str, object]]) -> None:
@@ -573,7 +654,7 @@ class CodexHookInstallerTests(unittest.TestCase):
 
         result = self.run_installer("install")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.groups(), [*original, QUEUE_GROUP, SHOWRUNNER_POST_GROUP])
+        self.assertEqual(self.groups(), [*original, QUEUE_GROUP])
         self.assertEqual(self.trust()[fn_key], fn_hash)
         writes = [call for call in self.calls() if call["method"] == "config/batchWrite"]
         written = [key for call in writes
@@ -586,10 +667,8 @@ class CodexHookInstallerTests(unittest.TestCase):
             f"{self.hooks_file}:pre_compact:0:0", f"{self.hooks_file}:user_prompt_submit:0:0",
             f"{self.hooks_file}:post_compact:0:0",
             f"{self.hooks_file}:stop:0:0",
-            f"{self.hooks_file}:pre_tool_use:3:0",
-            f"{self.hooks_file}:post_tool_use:{len(original) + 1}:0",
         ])
-        self.assertEqual(len(self.trust()), 15)
+        self.assertEqual(len(self.trust()), 13)
 
     def test_existing_natedev_fn_group_keeps_trust(self) -> None:
         self._assert_existing_fn_group_keeps_trust([])
@@ -652,8 +731,8 @@ class CodexHookInstallerTests(unittest.TestCase):
         writes = [call for call in self.calls() if call["method"] == "config/batchWrite"]
         self.assertEqual(len(writes), 2)
         expected = {
-            f"{self.hooks_file}:post_tool_use:3:0": custom_hashes["custom-post"],
-            f"{self.hooks_file}:pre_tool_use:4:0": custom_hashes["custom-pre"],
+            f"{self.hooks_file}:post_tool_use:2:0": custom_hashes["custom-post"],
+            f"{self.hooks_file}:pre_tool_use:3:0": custom_hashes["custom-pre"],
         }
         cleaned = {key for key, value in trusted.items() if value in custom_hashes.values()}
         staged, final = (cast(dict[str, object], write["params"]) for write in writes)
@@ -687,7 +766,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.add_retired_custom_group("custom duplicate")
         self.add_retired_custom_group("custom control")
         initial = cast(dict[str, dict[str, list[dict[str, object]]]], json.loads(self.hooks_file.read_text()))
-        group = cast(list[object], initial["hooks"]["PostToolUse"][3]["hooks"])
+        group = cast(list[object], initial["hooks"]["PostToolUse"][2]["hooks"])
         group.append(group[-1])
         original_registry = json.dumps(initial)
         _ = self.hooks_file.write_text(original_registry)
@@ -706,8 +785,8 @@ class CodexHookInstallerTests(unittest.TestCase):
             with mock.patch.object(self, "codex_home", home):
                 entries = {entry["key"]: cast(str, entry["currentHash"]) for entry in self.listed_handlers()}
             prefix = f"{home / 'hooks.json'}:post_tool_use"
-            stale_slot, first, second = (f"{prefix}:3:{index}" for index in range(3))
-            control = f"{prefix}:4:1"
+            stale_slot, first, second = (f"{prefix}:2:{index}" for index in range(3))
+            control = f"{prefix}:3:1"
             duplicate = (first, second)[trusted_duplicate - 1]
             berth_hashes[state_file] = entries[f"{home / 'hooks.json'}:pre_tool_use:0:0"]
             initial_trust[state_file] = {
@@ -717,13 +796,13 @@ class CodexHookInstallerTests(unittest.TestCase):
             expected_active[state_file] = {
                 stale_slot: entries[duplicate] if trusted_duplicate == 1 else None,
                 first: entries[duplicate] if trusted_duplicate == 2 else None,
-                f"{prefix}:4:0": entries[control],
+                f"{prefix}:3:0": entries[control],
             }
 
         retired = {"type": "command", "command": RETIRED_COMMAND, "timeout": 99}
         managed = {"type": "command", "command": BERTH_COMMAND, "timeout": 29.5}
         initial["hooks"]["PreToolUse"][0]["hooks"] = [retired, managed]
-        handlers = cast(list[dict[str, object]], initial["hooks"]["PostToolUse"][4]["hooks"])
+        handlers = cast(list[dict[str, object]], initial["hooks"]["PostToolUse"][3]["hooks"])
         handlers[1]["timeout"] = 20.5
         fractional_registry = json.dumps(initial)
         fractional_trust: dict[Path, dict[str, str]] = {}
@@ -739,45 +818,44 @@ class CodexHookInstallerTests(unittest.TestCase):
                              "after final replacement", "after trust write", "before journal removal")
         for normalize, stop_points in ((False, unchanged_stages), (True, normalized_stages)):
             for stop_point in stop_points:
-                for retry in ("install", "remove-showrunner-guard"):
-                    with self.subTest(normalize=normalize, stop_point=stop_point, retry=retry):
-                        journal.unlink(missing_ok=True)
-                        starting_registry = fractional_registry if normalize else original_registry
-                        _ = self.hooks_file.write_text(starting_registry)
-                        starting_trust = fractional_trust if normalize else initial_trust
-                        expected_trust = expected_fractional if normalize else expected_active
-                        for _, state_file, _ in cases:
-                            _ = state_file.write_text(json.dumps({"trust": starting_trust[state_file]}))
-                        stopped = subprocess.run(
-                            [sys.executable, "-c", INTERRUPTED_REMOVAL, stop_point,
-                             str(journal), str(self.hooks_file), str(INSTALLER), "install"],
-                            env=self.environment, text=True, capture_output=True, check=False,
-                            cwd=INSTALLER.resolve().parents[2], timeout=TEST_HANG_GUARD_SECS,
-                        )
-                        self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stdout + stopped.stderr)
-                        self.assertTrue(journal.read_bytes())
-                        if stop_point == "after normalization journal":
-                            self.assertEqual(self.hooks_file.read_text(), starting_registry)
-                        if stop_point in {"after normalization replacement", "after migration journal"}:
-                            self.assertEqual(self.groups("PreToolUse")[0]["hooks"], [retired, {**managed, "timeout": 30}])
-                            self.assertEqual(self.groups()[4]["hooks"], [retired, {
-                                "type": "command", "command": "custom control", "timeout": 21}])
-                        if stop_point == "before journal removal":
-                            self.assert_install_migration(expected_trust)
-                        recovered = self.run_installer(retry)
-                        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
-                        self.assert_install_migration(expected_trust, guard_present=retry == "install")
-                        if normalize:
-                            self.assertEqual(self.groups("PreToolUse")[0]["hooks"], [{**managed, "timeout": 30}])
-                            for home, _, _ in cases:
-                                with mock.patch.object(self, "codex_home", home):
-                                    entries = self.listed_handlers()
-                                control = next(entry for entry in entries if entry["command"] == "custom control")
-                                self.assertEqual((control["timeoutSec"], control["trustStatus"]), (21, "modified"))
-                        with self.assertRaises(FileNotFoundError):
-                            _ = journal.read_bytes()
+                with self.subTest(normalize=normalize, stop_point=stop_point):
+                    journal.unlink(missing_ok=True)
+                    starting_registry = fractional_registry if normalize else original_registry
+                    _ = self.hooks_file.write_text(starting_registry)
+                    starting_trust = fractional_trust if normalize else initial_trust
+                    expected_trust = expected_fractional if normalize else expected_active
+                    for _, state_file, _ in cases:
+                        _ = state_file.write_text(json.dumps({"trust": starting_trust[state_file]}))
+                    stopped = subprocess.run(
+                        [sys.executable, "-c", INTERRUPTED_REMOVAL, stop_point,
+                         str(journal), str(self.hooks_file), str(INSTALLER), "install"],
+                        env=self.environment, text=True, capture_output=True, check=False,
+                        cwd=INSTALLER.resolve().parents[2], timeout=TEST_HANG_GUARD_SECS,
+                    )
+                    self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stdout + stopped.stderr)
+                    self.assertTrue(journal.read_bytes())
+                    if stop_point == "after normalization journal":
+                        self.assertEqual(self.hooks_file.read_text(), starting_registry)
+                    if stop_point in {"after normalization replacement", "after migration journal"}:
+                        self.assertEqual(self.groups("PreToolUse")[0]["hooks"], [retired, {**managed, "timeout": 30}])
+                        self.assertEqual(self.groups()[3]["hooks"], [retired, {
+                            "type": "command", "command": "custom control", "timeout": 21}])
+                    if stop_point == "before journal removal":
+                        self.assert_install_migration(expected_trust)
+                    recovered = self.run_installer("install")
+                    self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+                    self.assert_install_migration(expected_trust)
+                    if normalize:
+                        self.assertEqual(self.groups("PreToolUse")[0]["hooks"], [{**managed, "timeout": 30}])
+                        for home, _, _ in cases:
+                            with mock.patch.object(self, "codex_home", home):
+                                entries = self.listed_handlers()
+                            control = next(entry for entry in entries if entry["command"] == "custom control")
+                            self.assertEqual((control["timeoutSec"], control["trustStatus"]), (21, "modified"))
+                    with self.assertRaises(FileNotFoundError):
+                        _ = journal.read_bytes()
 
-        with self.subTest(retry="refuse an RPC acknowledgment without saved trust"):
+        with self.subTest(scenario="refuse an RPC acknowledgment without saved trust"):
             _ = self.hooks_file.write_text(original_registry)
             for state_file, trust in initial_trust.items():
                 _ = state_file.write_text(json.dumps({"trust": trust}))
@@ -794,9 +872,9 @@ class CodexHookInstallerTests(unittest.TestCase):
             self.assertIn("saved hook trust does not match the journal", refused.stderr)
             self.assertEqual(len(refused.stderr.splitlines()), 1)
             self.assertTrue(journal.read_bytes())
-            recovered = self.run_installer("remove-showrunner-guard")
+            recovered = self.run_installer("install")
             self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
-            self.assert_install_migration(expected_active, guard_present=False)
+            self.assert_install_migration(expected_active)
             with self.assertRaises(FileNotFoundError):
                 _ = journal.read_bytes()
 
@@ -821,70 +899,69 @@ class CodexHookInstallerTests(unittest.TestCase):
         unrelated = f"{self.root / 'other-hooks.json'}:stop:0:0"
         initial = {"trust": {unrelated: "other registry hash", **dict.fromkeys(stale, "stale hash")}, "disabled": source}
         for stop_point in ("after journal write", "after registry replacement", "after trust write", "before journal removal"):
-            for retry in ("install", "remove-showrunner-guard"):
-                with self.subTest(complete_disabled_move=stop_point, retry=retry):
-                    journal.unlink(missing_ok=True)
-                    _ = self.hooks_file.write_text(original)
-                    _ = self.state_file.write_text(json.dumps(initial))
-                    stopped = subprocess.run(
-                        [sys.executable, "-c", INTERRUPTED_REMOVAL, stop_point,
-                         str(journal), str(self.hooks_file), str(INSTALLER), "install"],
-                        env=self.environment, text=True, capture_output=True, check=False,
-                        cwd=INSTALLER.resolve().parents[2], timeout=TEST_HANG_GUARD_SECS,
-                    )
-                    self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stdout + stopped.stderr)
-                    if stop_point == "after journal write":
-                        recorded = cast(dict[str, object], json.loads(journal.read_text()))
-                        groups = cast(dict[str, dict[str, list[str]]], recorded["configs"])
-                        groups[str(self.codex_home / "config.toml")]["homes"].reverse()
-                        _ = journal.write_text(json.dumps(recorded))
-                        saved_journal = journal.read_bytes()
-                        for problem, text in (
-                            ("conflict", "saved hook setting conflicts with the journal"),
-                            ("uncovered", "uncovered hook setting"),
-                            ("config changes", "hook or trust destination changed"),
-                        ):
-                            with self.subTest(problem=problem):
-                                trust = cast(dict[str, str], initial["trust"]).copy()
-                                if problem == "conflict":
-                                    trust[stale[0]] = "different hash"
-                                elif problem == "uncovered":
-                                    trust[f"{alias_registry}:post_tool_use:98:0"] = "new hash"
-                                else:
+            with self.subTest(complete_disabled_move=stop_point):
+                journal.unlink(missing_ok=True)
+                _ = self.hooks_file.write_text(original)
+                _ = self.state_file.write_text(json.dumps(initial))
+                stopped = subprocess.run(
+                    [sys.executable, "-c", INTERRUPTED_REMOVAL, stop_point,
+                     str(journal), str(self.hooks_file), str(INSTALLER), "install"],
+                    env=self.environment, text=True, capture_output=True, check=False,
+                    cwd=INSTALLER.resolve().parents[2], timeout=TEST_HANG_GUARD_SECS,
+                )
+                self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stdout + stopped.stderr)
+                if stop_point == "after journal write":
+                    recorded = cast(dict[str, object], json.loads(journal.read_text()))
+                    groups = cast(dict[str, dict[str, list[str]]], recorded["configs"])
+                    groups[str(self.codex_home / "config.toml")]["homes"].reverse()
+                    _ = journal.write_text(json.dumps(recorded))
+                    saved_journal = journal.read_bytes()
+                    for problem, text in (
+                        ("conflict", "saved hook setting conflicts with the journal"),
+                        ("uncovered", "uncovered hook setting"),
+                        ("config changes", "hook or trust destination changed"),
+                    ):
+                        with self.subTest(problem=problem):
+                            trust = cast(dict[str, str], initial["trust"]).copy()
+                            if problem == "conflict":
+                                trust[stale[0]] = "different hash"
+                            elif problem == "uncovered":
+                                trust[f"{alias_registry}:post_tool_use:98:0"] = "new hash"
+                            else:
+                                alias_config.unlink()
+                                alias_config.symlink_to(self.root / "other-config.toml")
+                            _ = self.state_file.write_text(json.dumps({**initial, "trust": trust}))
+                            try:
+                                refused = self.run_installer("install")
+                                self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+                                self.assertIn(text, refused.stderr)
+                                self.assertEqual(journal.read_bytes(), saved_journal)
+                                self.assertEqual(self.hooks_file.read_text(), original)
+                                self.assertEqual(self.trust(), trust)
+                            finally:
+                                if problem == "config changes":
                                     alias_config.unlink()
-                                    alias_config.symlink_to(self.root / "other-config.toml")
-                                _ = self.state_file.write_text(json.dumps({**initial, "trust": trust}))
-                                try:
-                                    refused = self.run_installer(retry)
-                                    self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
-                                    self.assertIn(text, refused.stderr)
-                                    self.assertEqual(journal.read_bytes(), saved_journal)
-                                    self.assertEqual(self.hooks_file.read_text(), original)
-                                    self.assertEqual(self.trust(), trust)
-                                finally:
-                                    if problem == "config changes":
-                                        alias_config.unlink()
-                                        alias_config.symlink_to(self.codex_home / "config.toml")
-                                    _ = self.state_file.write_text(json.dumps(initial))
-                                    _ = self.hooks_file.write_text(original)
-                                    _ = journal.write_bytes(saved_journal)
-                    result = self.run_installer(retry)
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    managed: set[str] = set()
-                    for home, key in zip((self.codex_home, alias), destination):
-                        with mock.patch.object(self, "codex_home", home):
-                            entries = self.listed_handlers()
-                        matching = next(entry for entry in entries if entry["command"] == custom["command"])
-                        self.assertEqual((matching["key"], matching["trustStatus"], matching["enabled"]),
-                                         (key, "untrusted", False))
-                        commands = {hook.command for hook in codex_hooks.HOOKS}
-                        managed.update(cast(str, entry["key"]) for entry in entries if entry["command"] in commands)
-                    state = self.state()
-                    self.assertCountEqual(cast(list[str], state["disabled"]), destination)
-                    self.assertEqual({key: value for key, value in self.trust().items() if key not in managed},
-                                     {unrelated: "other registry hash"})
-                    with self.assertRaises(FileNotFoundError):
-                        _ = journal.read_bytes()
+                                    alias_config.symlink_to(self.codex_home / "config.toml")
+                                _ = self.state_file.write_text(json.dumps(initial))
+                                _ = self.hooks_file.write_text(original)
+                                _ = journal.write_bytes(saved_journal)
+                result = self.run_installer("install")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                managed: set[str] = set()
+                for home, key in zip((self.codex_home, alias), destination):
+                    with mock.patch.object(self, "codex_home", home):
+                        entries = self.listed_handlers()
+                    matching = next(entry for entry in entries if entry["command"] == custom["command"])
+                    self.assertEqual((matching["key"], matching["trustStatus"], matching["enabled"]),
+                                     (key, "untrusted", False))
+                    commands = {hook.command for hook in codex_hooks.HOOKS}
+                    managed.update(cast(str, entry["key"]) for entry in entries if entry["command"] in commands)
+                state = self.state()
+                self.assertCountEqual(cast(list[str], state["disabled"]), destination)
+                self.assertEqual({key: value for key, value in self.trust().items() if key not in managed},
+                                 {unrelated: "other registry hash"})
+                with self.assertRaises(FileNotFoundError):
+                    _ = journal.read_bytes()
         alias_config.unlink()
         self.environment["STUB_ACCOUNT_STATES"] = states
 
@@ -896,53 +973,49 @@ class CodexHookInstallerTests(unittest.TestCase):
         group = {"matcher": "apply_patch", "hooks": [handler, handler]}
         _ = self.hooks_file.write_text(json.dumps({"hooks": {"PostToolUse": [group]}}))
         handler_hash = cast(str, self.listed_handlers()[0]["currentHash"])
-        for operation in ("install", "remove-showrunner-guard"):
-            install = operation == "install"
-            marker = self.hooks_file.with_name(".codex-hooks-install.json" if install else ".showrunner-guard-removal.json")
-            removable = ({"type": "command", "command": RETIRED_COMMAND, "timeout": 99}
-                         if install else self.guard_handler("post"))
-            original = json.dumps({"hooks": {"PostToolUse": [{**group, "hooks": [removable, handler, handler]}]}})
-            for boundary, staged_count, published, final_count in (
-                ("after journal write", 0, False, 0),
-                ("version 6 before replacement", 0, False, 0),
-                (f"after trust write:{self.codex_home}:1", 1, False, 0),
-                (f"after trust write:{alias}:1", 2, False, 0),
-                ("after registry replacement", 2, True, 0),
-                (f"after trust write:{self.codex_home}:2", 2, True, 1),
-                (f"after trust write:{alias}:2", 2, True, 2),
-                ("before journal removal", 2, True, 2),
-            ):
-                for retry in ("install", "remove-showrunner-guard"):
-                    with self.subTest(staged_registry=operation, boundary=boundary, retry=retry):
-                        marker.unlink(missing_ok=True)
-                        _ = self.hooks_file.write_text(original)
-                        for index, (home, config_state) in enumerate(homes):
-                            slot = f"{home / 'hooks.json'}:post_tool_use:0:{index + 1}"
-                            _ = config_state.write_text(json.dumps({"trust": {slot: handler_hash}, "disabled": [slot]}))
-                        upgrade = boundary == "version 6 before replacement"
-                        stop_point = "after journal write" if upgrade else boundary
-                        stopped = subprocess.run(
-                            [sys.executable, "-c", INTERRUPTED_REMOVAL, stop_point,
-                             str(marker), str(self.hooks_file), str(INSTALLER), operation],
-                            env=self.environment, text=True, capture_output=True, check=False,
-                            cwd=INSTALLER.resolve().parents[2], timeout=TEST_HANG_GUARD_SECS,
-                        )
-                        self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stdout + stopped.stderr)
-                        self.assertEqual(self.hooks_file.read_text() != original, published)
-                        self.assert_staged_settings(homes, handler_hash, staged_count, final_count)
-                        if upgrade:
-                            record = cast(dict[str, object], json.loads(marker.read_text()))
-                            record["version"] = 6
-                            for plan in cast(dict[str, dict[str, object]], record["configs"]).values():
-                                settings = cast(dict[str, dict[str, object]], plan["settings"])
-                                for values in settings.values():
-                                    _ = values.pop("staged", None)
-                            _ = marker.write_text(json.dumps(record))
-                        recovered = self.run_installer(retry)
-                        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
-                        self.assert_staged_settings(homes, handler_hash, 2, 2)
-                        with self.assertRaises(FileNotFoundError):
-                            _ = marker.read_bytes()
+        marker = self.hooks_file.with_name(".codex-hooks-install.json")
+        removable = {"type": "command", "command": RETIRED_COMMAND, "timeout": 99}
+        original = json.dumps({"hooks": {"PostToolUse": [{**group, "hooks": [removable, handler, handler]}]}})
+        for boundary, staged_count, published, final_count in (
+            ("after journal write", 0, False, 0),
+            ("version 6 before replacement", 0, False, 0),
+            (f"after trust write:{self.codex_home}:1", 1, False, 0),
+            (f"after trust write:{alias}:1", 2, False, 0),
+            ("after registry replacement", 2, True, 0),
+            (f"after trust write:{self.codex_home}:2", 2, True, 1),
+            (f"after trust write:{alias}:2", 2, True, 2),
+            ("before journal removal", 2, True, 2),
+        ):
+            with self.subTest(staged_registry=boundary):
+                marker.unlink(missing_ok=True)
+                _ = self.hooks_file.write_text(original)
+                for index, (home, config_state) in enumerate(homes):
+                    slot = f"{home / 'hooks.json'}:post_tool_use:0:{index + 1}"
+                    _ = config_state.write_text(json.dumps({"trust": {slot: handler_hash}, "disabled": [slot]}))
+                upgrade = boundary == "version 6 before replacement"
+                stop_point = "after journal write" if upgrade else boundary
+                stopped = subprocess.run(
+                    [sys.executable, "-c", INTERRUPTED_REMOVAL, stop_point,
+                     str(marker), str(self.hooks_file), str(INSTALLER), "install"],
+                    env=self.environment, text=True, capture_output=True, check=False,
+                    cwd=INSTALLER.resolve().parents[2], timeout=TEST_HANG_GUARD_SECS,
+                )
+                self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stdout + stopped.stderr)
+                self.assertEqual(self.hooks_file.read_text() != original, published)
+                self.assert_staged_settings(homes, handler_hash, staged_count, final_count)
+                if upgrade:
+                    record = cast(dict[str, object], json.loads(marker.read_text()))
+                    record["version"] = 6
+                    for plan in cast(dict[str, dict[str, object]], record["configs"]).values():
+                        settings = cast(dict[str, dict[str, object]], plan["settings"])
+                        for values in settings.values():
+                            _ = values.pop("staged", None)
+                    _ = marker.write_text(json.dumps(record))
+                recovered = self.run_installer("install")
+                self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+                self.assert_staged_settings(homes, handler_hash, 2, 2)
+                with self.assertRaises(FileNotFoundError):
+                    _ = marker.read_bytes()
 
     def assert_staged_settings(
         self, homes: tuple[tuple[Path, Path], ...], handler_hash: str, staged_count: int, final_count: int,
@@ -978,143 +1051,130 @@ class CodexHookInstallerTests(unittest.TestCase):
         new_key = f"{alias_registry}:post_tool_use:0:0"
         old_key = f"{alias_registry}:post_tool_use:0:1"
         other_key = f"{self.root / 'other-hooks.json'}:stop:0:0"
-        old_guard = self.guard_handler("post")
         retired = {"type": "command", "command": RETIRED_COMMAND, "timeout": 99}
-        for version, change, published, extra in (
-            (2, "install", False, ""), (2, "install", True, ""),
-            (2, "remove-showrunner-guard", False, ""), (2, "remove-showrunner-guard", True, ""),
-            (3, "install", True, ""),
-            (4, "install", True, "shared config"),
-            (2, "install", False, "disabled move"),
-            (2, "install", True, "canonical without new homes"),
+        for version, published, extra in (
+            (2, False, ""), (2, True, ""),
+            (3, True, ""),
+            (4, True, "shared config"),
+            (2, False, "disabled move"),
+            (2, True, "canonical without new homes"),
         ):
-            for retry in ("install", "remove-showrunner-guard"):
-                with self.subTest(late_alias_version=version, change=change, registry_published=published,
-                                  extra=extra, retry=retry):
-                    alias_registry.unlink(missing_ok=True)
-                    alias_config.unlink(missing_ok=True)
-                    shared = extra == "shared config"
-                    disabled = extra == "disabled move"
-                    second_file = self.state_file if shared else alias_state
-                    self.environment["STUB_ACCOUNT_STATES"] = json.dumps({**states, str(alias): str(second_file)})
-                    if shared:
-                        alias_config.symlink_to(self.codex_home / "config.toml")
-                    for name in (".codex-hooks-install.json", ".showrunner-guard-removal.json"):
-                        self.hooks_file.with_name(name).unlink(missing_ok=True)
-                    _ = self.hooks_file.write_text(json.dumps({"hooks": {"PostToolUse": [
-                        {"matcher": matcher, "hooks": [custom]},
-                    ]}}))
-                    if version == 3:
-                        installed = self.run_installer("install")
-                        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
-                    replacement = self.hooks_file.read_text()
-                    listed = next(entry for entry in self.listed_handlers() if entry["command"] == custom["command"])
-                    handler_hash = cast(str, listed["currentHash"])
-                    removed = retired if change == "install" else old_guard
-                    previous = replacement.replace('"timeout": 20', '"timeout": 19.5', 1)
-                    if version in (2, 4):
-                        previous = json.dumps({"hooks": {"PostToolUse": [
-                            {"matcher": matcher, "hooks": [removed, custom]},
-                        ]}})
-                    current = replacement if published else previous
-                    _ = self.hooks_file.write_text(current)
-                    _ = self.state_file.write_text(json.dumps({"trust": {}}))
-                    marker = self.hooks_file.with_name(".codex-hooks-install.json" if change == "install"
-                                                       else ".showrunner-guard-removal.json")
-                    record: dict[str, object] = {
-                        "version": version, "original_hash": hashlib.sha256(previous.encode()).hexdigest(),
-                        "registry": replacement,
-                    }
-                    if version == 3:
-                        record.update({"path": str(self.hooks_file), "homes": [str(self.codex_home)]})
-                    elif version == 4:
-                        record["trust"] = [{
-                            "home": str(self.codex_home), "config": str(self.codex_home / "config.toml"),
-                            "retained": [], "unproved": {},
-                            "edits": {main_key: None, new_key: {"trusted_hash": handler_hash}},
-                        }]
-                    else:
-                        record["trust"] = [{
-                            "home": str(self.codex_home), "config": str(self.codex_home / "config.toml"),
-                            "retained": [{"old_key": f"{self.hooks_file}:post_tool_use:0:1",
-                                          "destination_key": main_key, "handler_hash": handler_hash, "trust": None}],
-                            "obsolete_keys": [] if change == "install" else [f"{self.hooks_file}:post_tool_use:0:1"],
-                        }]
+            with self.subTest(late_alias_version=version, registry_published=published, extra=extra):
+                alias_registry.unlink(missing_ok=True)
+                alias_config.unlink(missing_ok=True)
+                shared = extra == "shared config"
+                disabled = extra == "disabled move"
+                second_file = self.state_file if shared else alias_state
+                self.environment["STUB_ACCOUNT_STATES"] = json.dumps({**states, str(alias): str(second_file)})
+                if shared:
+                    alias_config.symlink_to(self.codex_home / "config.toml")
+                marker = self.hooks_file.with_name(".codex-hooks-install.json")
+                marker.unlink(missing_ok=True)
+                _ = self.hooks_file.write_text(json.dumps({"hooks": {"PostToolUse": [
+                    {"matcher": matcher, "hooks": [custom]},
+                ]}}))
+                if version == 3:
+                    installed = self.run_installer("install")
+                    self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+                replacement = self.hooks_file.read_text()
+                listed = next(entry for entry in self.listed_handlers() if entry["command"] == custom["command"])
+                handler_hash = cast(str, listed["currentHash"])
+                previous = replacement.replace('"timeout": 20', '"timeout": 19.5', 1)
+                if version in (2, 4):
+                    previous = json.dumps({"hooks": {"PostToolUse": [
+                        {"matcher": matcher, "hooks": [retired, custom]},
+                    ]}})
+                current = replacement if published else previous
+                _ = self.hooks_file.write_text(current)
+                _ = self.state_file.write_text(json.dumps({"trust": {}}))
+                record: dict[str, object] = {
+                    "version": version, "original_hash": hashlib.sha256(previous.encode()).hexdigest(),
+                    "registry": replacement,
+                }
+                if version == 3:
+                    record.update({"path": str(self.hooks_file), "homes": [str(self.codex_home)]})
+                elif version == 4:
+                    record["trust"] = [{
+                        "home": str(self.codex_home), "config": str(self.codex_home / "config.toml"),
+                        "retained": [], "unproved": {},
+                        "edits": {main_key: None, new_key: {"trusted_hash": handler_hash}},
+                    }]
+                else:
+                    record["trust"] = [{
+                        "home": str(self.codex_home), "config": str(self.codex_home / "config.toml"),
+                        "retained": [{"old_key": f"{self.hooks_file}:post_tool_use:0:1",
+                                      "destination_key": main_key, "handler_hash": handler_hash, "trust": None}],
+                        "obsolete_keys": [],
+                    }]
+                _ = marker.write_text(json.dumps(record))
+                alias_registry.symlink_to(self.hooks_file)
+                saved_key = new_key if published else old_key
+                canonical_old = f"{self.hooks_file}:post_tool_use:0:1"
+                stale = f"{alias_registry}:post_tool_use:73:0"
+                state = {"trust": {saved_key: handler_hash, other_key: "other-source-hash"}}
+                if shared:
+                    state["trust"][stale] = "old alias hash"
+                canonical_stale = f"{self.hooks_file}:post_tool_use:79:0"
+                if disabled or extra == "canonical without new homes":
+                    retained = [{"old_key": old_key, "destination_key": new_key,
+                                 "handler_hash": handler_hash, "trust": None}] if disabled else []
+                    records = cast(list[object], record["trust"])
+                    records.append({"home": str(alias), "config": str(alias_config),
+                                    "retained": retained, "obsolete_keys": []})
                     _ = marker.write_text(json.dumps(record))
-                    alias_registry.symlink_to(self.hooks_file)
-                    saved_key = new_key if published else old_key
-                    canonical_old = f"{self.hooks_file}:post_tool_use:0:1"
-                    stale = f"{alias_registry}:post_tool_use:73:0"
-                    state = {"trust": {saved_key: handler_hash, other_key: "other-source-hash"}}
-                    if shared:
-                        state["trust"][stale] = "old alias hash"
-                    canonical_stale = f"{self.hooks_file}:post_tool_use:79:0"
-                    if disabled or extra == "canonical without new homes":
-                        retained = [{"old_key": old_key, "destination_key": new_key,
-                                     "handler_hash": handler_hash, "trust": None}] if disabled else []
-                        records = cast(list[object], record["trust"])
-                        records.append({"home": str(alias), "config": str(alias_config),
-                                        "retained": retained, "obsolete_keys": []})
-                        _ = marker.write_text(json.dumps(record))
-                    if extra == "canonical without new homes":
-                        state["trust"][canonical_stale] = "old canonical hash"
-                    _ = second_file.write_text(json.dumps({
-                        **state, "disabled": [old_key, canonical_old] if disabled else [],
-                    }))
-                    if version == 3:
-                        with mock.patch.dict(self.environment, {"STUB_FAILED_READ": str(alias)}):
-                            failed = self.run_installer(retry)
-                        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
-                        self.assertIn("fixture config read failed", failed.stderr)
-                        self.assertTrue(marker.read_bytes())
-                    result = self.run_installer(retry)
-                    if version != 3:
-                        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                        self.assertEqual(result.stdout, "")
-                        self.assertIn("legacy journal lacks complete before and after values", result.stderr)
-                        self.assertEqual(json.loads(marker.read_text()), record)
-                        self.assertEqual(self.hooks_file.read_text(), current)
-                        for home, state_file in ((self.codex_home, self.state_file), (alias, second_file)):
-                            with mock.patch.object(self, "codex_home", home):
-                                entry = next(item for item in self.listed_handlers() if item["command"] == custom["command"])
-                            suffix = ":0" if published else ":1"
-                            self.assertEqual((entry["key"], entry["trustStatus"], entry["enabled"]),
-                                             (f"{home / 'hooks.json'}:post_tool_use:0{suffix}", "untrusted",
-                                              not (disabled and home == alias)))
-                            saved = cast(dict[str, object], json.loads(state_file.read_text()))
-                            expected_trust = {other_key: "other-source-hash"} if home == alias or shared else {}
-                            self.assertEqual(saved["trust"], expected_trust)
-                            if home == alias:
-                                self.assertEqual(saved["disabled"], [old_key, canonical_old] if disabled else [])
-                        continue
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    for home, state_file, key, status in (
-                        (self.codex_home, self.state_file, main_key, "untrusted"),
-                        (alias, second_file, new_key, "trusted"),
-                    ):
+                if extra == "canonical without new homes":
+                    state["trust"][canonical_stale] = "old canonical hash"
+                _ = second_file.write_text(json.dumps({
+                    **state, "disabled": [old_key, canonical_old] if disabled else [],
+                }))
+                if version == 3:
+                    with mock.patch.dict(self.environment, {"STUB_FAILED_READ": str(alias)}):
+                        failed = self.run_installer("install")
+                    self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+                    self.assertIn("fixture config read failed", failed.stderr)
+                    self.assertTrue(marker.read_bytes())
+                result = self.run_installer("install")
+                if version != 3:
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("legacy journal lacks complete before and after values", result.stderr)
+                    self.assertEqual(json.loads(marker.read_text()), record)
+                    self.assertEqual(self.hooks_file.read_text(), current)
+                    for home, state_file in ((self.codex_home, self.state_file), (alias, second_file)):
                         with mock.patch.object(self, "codex_home", home):
-                            entry = next(entry for entry in self.listed_handlers() if entry["command"] == custom["command"])
-                        self.assertEqual((entry["key"], entry["trustStatus"]), (key, status))
-                        saved = cast(dict[str, dict[str, str]], json.loads(state_file.read_text()))["trust"]
-                        self.assertEqual(saved.get(key), handler_hash if status == "trusted" else None)
+                            entry = next(item for item in self.listed_handlers() if item["command"] == custom["command"])
+                        suffix = ":0" if published else ":1"
+                        self.assertEqual((entry["key"], entry["trustStatus"], entry["enabled"]),
+                                         (f"{home / 'hooks.json'}:post_tool_use:0{suffix}", "untrusted",
+                                          not (disabled and home == alias)))
+                        saved = cast(dict[str, object], json.loads(state_file.read_text()))
+                        expected_trust = {other_key: "other-source-hash"} if home == alias or shared else {}
+                        self.assertEqual(saved["trust"], expected_trust)
                         if home == alias:
-                            self.assertEqual(saved[other_key], "other-source-hash")
-                    with self.assertRaises(FileNotFoundError):
-                        _ = marker.read_bytes()
+                            self.assertEqual(saved["disabled"], [old_key, canonical_old] if disabled else [])
+                    continue
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                for home, state_file, key, status in (
+                    (self.codex_home, self.state_file, main_key, "untrusted"),
+                    (alias, second_file, new_key, "trusted"),
+                ):
+                    with mock.patch.object(self, "codex_home", home):
+                        entry = next(entry for entry in self.listed_handlers() if entry["command"] == custom["command"])
+                    self.assertEqual((entry["key"], entry["trustStatus"]), (key, status))
+                    saved = cast(dict[str, dict[str, str]], json.loads(state_file.read_text()))["trust"]
+                    self.assertEqual(saved.get(key), handler_hash if status == "trusted" else None)
+                    if home == alias:
+                        self.assertEqual(saved[other_key], "other-source-hash")
+                with self.assertRaises(FileNotFoundError):
+                    _ = marker.read_bytes()
 
-    def assert_install_migration(self, expected_active: dict[Path, dict[str, str | None]], *,
-                                 guard_present: bool = True) -> None:
+    def assert_install_migration(self, expected_active: dict[Path, dict[str, str | None]]) -> None:
         groups = self.groups()
         commands = [[cast(dict[str, object], handler)["command"] for handler in cast(list[object], group["hooks"])]
                     for group in groups[2:]]
-        guard = [[SHOWRUNNER_POST_COMMAND]] if guard_present else []
-        self.assertEqual(commands, [*guard, ["custom duplicate", "custom duplicate"], ["custom control"]])
+        self.assertEqual(commands, [["custom duplicate", "custom duplicate"], ["custom control"]])
         for state_file, expected in expected_active.items():
             with self.subTest(state_file=state_file.name):
-                if not guard_present:
-                    expected = {key.replace(":post_tool_use:3:", ":post_tool_use:2:")
-                                .replace(":post_tool_use:4:", ":post_tool_use:3:"): value
-                                for key, value in expected.items()}
                 state = cast(dict[str, dict[str, str]], json.loads(state_file.read_text()))
                 self.assertEqual({key: state["trust"].get(key) for key in expected}, expected)
 
@@ -1131,7 +1191,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(self.trust(), trusted)
         self.assertEqual([call["method"] for call in self.calls()].count("config/batchWrite"), 2)
         custom = next(entry for entry in self.listed_handlers() if entry["command"] == "custom-untrusted")
-        self.assertEqual(custom["key"], f"{self.hooks_file}:post_tool_use:3:0")
+        self.assertEqual(custom["key"], f"{self.hooks_file}:post_tool_use:2:0")
         self.assertEqual(custom["trustStatus"], "untrusted")
 
     def test_cleanup_does_not_restore_trust_for_disabled_custom_sibling(self) -> None:
@@ -1150,15 +1210,14 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(self.trust(), {key: value for key, value in trusted.items() if key != custom["key"]})
         self.assertEqual([call["method"] for call in self.calls()].count("config/batchWrite"), 2)
         moved = next(entry for entry in self.listed_handlers() if entry["command"] == "custom-disabled")
-        self.assertEqual(moved["key"], f"{self.hooks_file}:post_tool_use:3:0")
+        self.assertEqual(moved["key"], f"{self.hooks_file}:post_tool_use:2:0")
         self.assertEqual(moved["trustStatus"], "untrusted")
         self.assertEqual(moved["enabled"], False)
 
     def assert_custom_command_preserved(self, command: str) -> subprocess.CompletedProcess[str]:
         _ = self.hooks_file.write_text(json.dumps({"hooks": {
             "PostToolUse": [{"matcher": "apply_patch", "hooks": [FN_HANDLER]},
-                            {"matcher": "Write", "hooks": [{"type": "command", "command": command}]}, QUEUE_GROUP,
-                            SHOWRUNNER_POST_GROUP],
+                            {"matcher": "Write", "hooks": [{"type": "command", "command": command}]}, QUEUE_GROUP],
             "PreToolUse": PRE_GROUPS,
             **LIFECYCLE_GROUPS,
         }}, indent=4))
@@ -1196,7 +1255,6 @@ class CodexHookInstallerTests(unittest.TestCase):
             {"matcher": "apply_patch", "hooks": [FN_HANDLER]},
             {"matcher": "Write", "hooks": [other, absolute, similar]},
             QUEUE_GROUP,
-            SHOWRUNNER_POST_GROUP,
         ]
         original_groups = [
             {**retained_groups[0], "hooks": [retired]},
@@ -1220,7 +1278,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(installed.stderr.splitlines(), [
             f"{self.hooks_file}: remove the remaining retired script handler by hand",
         ])
-        self.assertEqual(len(self.trust()), 15)
+        self.assertEqual(len(self.trust()), 13)
         self.assertIn(f"{self.hooks_file}:post_tool_use:1:0", self.trust())
         before = self.hooks_file.read_bytes()
         modified = self.hooks_file.stat().st_mtime_ns
@@ -1241,7 +1299,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.environment["PATH"] = "bin"
         installed = self.run_installer("install", cwd=self.root)
         self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
-        self.assertEqual(len(self.groups()), 3)
+        self.assertEqual(len(self.groups()), 2)
         self.assertEqual(self.state()["codex_home"], str(self.codex_home))
         self.environment["CODEX_BIN"] = "bin/codex"
         checked = self.run_installer("check", cwd=self.root)
@@ -1275,7 +1333,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         state = self.state()
         trust = cast(dict[str, str], state["trust"])
-        self.assertEqual(len(trust), 15)
+        self.assertEqual(len(trust), 13)
         first_key = next(key for key in trust if key.endswith(":post_tool_use:0:0"))
         second_key = first_key.replace(":0:0", ":1:0")
         trust[second_key] = trust.pop(first_key)
@@ -1287,7 +1345,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
         self.assertNotIn("config/batchWrite", [call["method"] for call in self.calls()])
         self.assertEqual(self.trust(), trust)
-        self.assertEqual(len(self.groups()), 4)
+        self.assertEqual(len(self.groups()), 3)
 
     def test_same_handler_under_other_matcher_does_not_count(self) -> None:
         existing = {"matcher": "Write", "hooks": [FN_HANDLER]}
@@ -1295,7 +1353,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         result = self.run_installer("install")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.groups(), [existing,
-                         {"matcher": "apply_patch", "hooks": [FN_HANDLER]}, QUEUE_GROUP, SHOWRUNNER_POST_GROUP])
+                         {"matcher": "apply_patch", "hooks": [FN_HANDLER]}, QUEUE_GROUP])
 
     def test_queue_drain_registers_and_trusts_both_events_with_one_adapter(self) -> None:
         installed = self.run_installer("install")
@@ -1333,7 +1391,7 @@ class CodexHookInstallerTests(unittest.TestCase):
                 handlers = cast(list[dict[str, object]], groups[0]["hooks"])
                 self.assertIs(type(handlers[0]["timeout"]), int)
                 self.assertEqual(handlers[0]["timeout"], expected)
-                self.assertEqual(len(groups), 4)
+                self.assertEqual(len(groups), 3)
                 user_group = self.groups()[0]
                 self.assertEqual(user_group, {"matcher": "Edit|Write", "hooks": [
                     {**user_handler, "timeout": user_expected}]})
@@ -1449,7 +1507,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
         self.assertIn("config/batchWrite", [call["method"] for call in self.calls()])
         self.assertNotEqual(cast(dict[str, str], self.state()["trust"])[key], "stale hash")
-        self.assertEqual(len(self.groups()), 3)
+        self.assertEqual(len(self.groups()), 2)
 
     def test_only_modified_hook_is_retrusted(self) -> None:
         first = self.run_installer("install")
@@ -1482,8 +1540,7 @@ class CodexHookInstallerTests(unittest.TestCase):
                        "queue-start codex hook: trusted", "staff-start codex hook: trusted", "queue-tools codex hook: trusted",
                        "compaction-marker codex hook: trusted", "compaction-clear-turn codex hook: trusted",
                        "compaction-clear-end codex hook: trusted",
-                       "turn-end codex hook: trusted",
-                       "showrunner-guard codex hook: trusted", "showrunner-guard-post codex hook: trusted"]
+                       "turn-end codex hook: trusted"]
 
         trust = self.trust()
         berth_key = next(key for key in trust if key.endswith(":pre_tool_use:0:0"))
@@ -1524,8 +1581,7 @@ class CodexHookInstallerTests(unittest.TestCase):
                           "ste-subagent codex hook: absent", "queue-start codex hook: absent", "staff-start codex hook: absent",
                           "queue-tools codex hook: absent", "compaction-marker codex hook: absent",
                           "compaction-clear-turn codex hook: absent",
-                          "compaction-clear-end codex hook: absent", "turn-end codex hook: absent",
-                          "showrunner-guard codex hook: absent", "showrunner-guard-post codex hook: absent"])
+                          "compaction-clear-end codex hook: absent", "turn-end codex hook: absent"])
 
     def test_check_reports_absent_untrusted_modified_and_disabled(self) -> None:
         absent = self.run_installer("check")
@@ -1600,400 +1656,14 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertEqual(result.stderr.strip(), "codex hooks: install: config/batchWrite: invalid config key: hooks.state")
 
-    def test_remove_showrunner_guard_retains_other_hooks_and_their_trust(self) -> None:
-        pre = self.guard_handler("pre")
-        post = self.guard_handler("post")
-        custom = {"type": "command", "command": "custom apply_patch", "timeout": 10}
-        untrusted = {"type": "command", "command": "custom Bash", "timeout": 10}
-        mention = {"type": "command", "command": "echo pre-tool-use-showrunner-guard-codex.py", "timeout": 10}
-        initial_hooks = json.dumps({"hooks": {
-            "PreToolUse": [{"matcher": "Bash", "hooks": [pre]},
-                           {"matcher": "apply_patch", "hooks": [pre, custom]},
-                           {"matcher": "Bash", "hooks": [untrusted]}],
-            "PostToolUse": [{"matcher": "apply_patch", "hooks": [post, FN_HANDLER, mention]}],
-        }})
-        _ = self.hooks_file.write_text(initial_hooks)
-        other_source = f"{self.root / 'other-hooks.json'}:pre_tool_use:0:0"
-        initial_trust = {cast(str, entry["key"]): cast(str, entry["currentHash"])
-                         for entry in self.listed_handlers() if entry["command"] != untrusted["command"]}
-        starting_trust = {**initial_trust, other_source: "other-source-hash"}
-        registry = self.hooks_file.resolve()
-        journal = registry.with_name(".showrunner-guard-removal.json")
-        for stop_point, install_before_retry, verify_identity in (
-            ("uninterrupted", False, False),
-            ("after journal write", False, False),
-            ("after trust write", False, False),
-            ("after registry replacement", False, False),
-            ("before journal removal", False, False),
-            ("after trust write", True, False),
-            ("after journal write", True, True),
-            ("after trust write", True, True),
-            ("after registry replacement", True, True),
-            ("before journal removal", True, True),
-        ):
-            with self.subTest(stop_point=stop_point, install_before_retry=install_before_retry,
-                              verify_identity=verify_identity):
-                journal.unlink(missing_ok=True)
-                _ = self.hooks_file.write_text(initial_hooks)
-                self.save_trust(starting_trust)
-                if stop_point != "uninterrupted":
-                    result = subprocess.run(
-                        [sys.executable, "-c", INTERRUPTED_REMOVAL, stop_point,
-                         str(journal), str(registry), str(INSTALLER), "remove-showrunner-guard"],
-                        env=self.environment, text=True, capture_output=True, check=False,
-                        cwd=INSTALLER.resolve().parents[2], timeout=TEST_HANG_GUARD_SECS,
-                    )
-                    self.assertEqual(result.returncode, -signal.SIGKILL, result.stdout + result.stderr)
-                    self.assertTrue(journal.read_bytes())
-                    if stop_point in ("after journal write", "after trust write"):
-                        self.assertEqual(registry.read_text(), initial_hooks)
-                    else:
-                        self.assertNotEqual(registry.read_text(), initial_hooks)
-                    if stop_point == "after journal write":
-                        self.assertEqual(self.trust(), starting_trust)
-                    else:
-                        self.assertNotEqual(self.trust(), starting_trust)
-                if stop_point == "before journal removal":
-                    expected_custom = next(value for key, value in initial_trust.items()
-                                           if key.endswith(":pre_tool_use:1:1"))
-                    self.assertEqual(self.trust()[f"{registry}:pre_tool_use:0:0"], expected_custom)
-                    self.assertEqual(self.groups("PreToolUse"), [{"matcher": "apply_patch", "hooks": [custom]},
-                                                                 {"matcher": "Bash", "hooks": [untrusted]}])
-                if verify_identity:
-                    trust_before_retry = self.trust()
-                    registry_before_retry = registry.read_bytes()
-                    with mock.patch.dict(self.environment, {"STUB_CHANGED_COMMAND": cast(str, custom["command"]),
-                                                            "STUB_LIST_FIELD": "currentHash",
-                                                            "STUB_LIST_VALUE": '"different hash"'}):
-                        refused = self.run_installer("install")
-                    self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
-                    self.assertIn("retained hook is missing or has a different identity", refused.stderr)
-                    self.assertEqual(len(refused.stderr.splitlines()), 1)
-                    self.assertEqual(self.trust(), trust_before_retry)
-                    self.assertEqual(registry.read_bytes(), registry_before_retry)
-                    self.assertTrue(journal.read_bytes())
-                if install_before_retry:
-                    result = self.run_installer("install")
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    with self.subTest(step="install resolves the removal journal"):
-                        with self.assertRaises(FileNotFoundError):
-                            _ = journal.read_bytes()
-                result = self.run_installer("remove-showrunner-guard")
-
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                if not install_before_retry:
-                    self.assertEqual(self.groups("PreToolUse"), [{"matcher": "apply_patch", "hooks": [custom]},
-                                                                 {"matcher": "Bash", "hooks": [untrusted]}])
-                    self.assertEqual(self.groups("PostToolUse"),
-                                     [{"matcher": "apply_patch", "hooks": [FN_HANDLER, mention]}])
-                retained = self.listed_handlers()
-                expected_retained = {custom["command"]: "trusted", untrusted["command"]: "untrusted",
-                                     FN_COMMAND: "trusted", mention["command"]: "trusted"}
-                if install_before_retry:
-                    result = self.run_installer("check")
-                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                    self.assertEqual(result.stdout.splitlines()[-2:], [
-                        "showrunner-guard codex hook: absent", "showrunner-guard-post codex hook: absent",
-                    ])
-                    self.assertEqual(len(result.stderr.splitlines()), 2)
-                    self.assertTrue({pre["command"], post["command"]}.isdisjoint(
-                        entry["command"] for entry in retained))
-                    retained_trust = {entry["command"]: entry["trustStatus"] for entry in retained
-                                      if entry["command"] in expected_retained}
-                else:
-                    retained_trust = {entry["command"]: entry["trustStatus"] for entry in retained}
-                self.assertEqual(retained_trust, expected_retained)
-                self.assertEqual(self.trust(), {
-                    other_source: "other-source-hash",
-                    **{cast(str, entry["key"]): cast(str, entry["currentHash"])
-                       for entry in retained if entry["trustStatus"] == "trusted"},
-                })
-                with self.assertRaises(FileNotFoundError):
-                    _ = journal.read_bytes()
-
-        self.assert_shared_legacy_removal()
+    def test_legacy_install_journals_are_refused_and_revoke_trust(self) -> None:
         self.assert_legacy_install_recovery()
-
-    def assert_shared_legacy_removal(self) -> None:
-        alias = self.home / ".codex4"
-        alias.mkdir()
-        alias_registry = alias / "hooks.json"
-        alias_registry.symlink_to(self.hooks_file)
-        config = self.codex_home / "config.toml"
-        (alias / "config.toml").symlink_to(config)
-        self.environment["STUB_ACCOUNT_STATES"] = json.dumps({str(alias): str(self.state_file)})
-        custom = {"type": "command", "command": "legacy removal custom", "timeout": 11}
-        replacement = json.dumps({"hooks": {"PostToolUse": [{"matcher": "apply_patch", "hooks": [custom]}]}})
-        original = json.dumps({"hooks": {"PostToolUse": [
-            {"matcher": "apply_patch", "hooks": [self.guard_handler("post"), custom]},
-        ]}})
-        _ = self.hooks_file.write_text(replacement)
-        listed = next(entry for entry in self.listed_handlers() if entry["command"] == custom["command"])
-        handler_hash = cast(str, listed["currentHash"])
-        primary_new, alias_new = (f"{registry}:post_tool_use:0:0" for registry in (self.hooks_file, alias_registry))
-        primary_old, alias_old = (f"{registry}:post_tool_use:0:1" for registry in (self.hooks_file, alias_registry))
-        unrelated = f"{self.root / 'other-hooks.json'}:stop:0:0"
-        foreign = self.root / "other-hooks.json"
-        marker = self.hooks_file.with_name(".showrunner-guard-removal.json")
-        for stage, representative, published, entries in (
-            ("original", self.codex_home, False, {primary_old: handler_hash, alias_old: handler_hash}),
-            ("partial writes", self.codex_home, False, {primary_old: handler_hash, alias_new: handler_hash}),
-            ("replacement", self.codex_home, True, {primary_new: handler_hash, alias_new: handler_hash}),
-            ("replacement with alias first", alias, True, {primary_new: handler_hash, alias_new: handler_hash}),
-            ("saved revocation before saved proof", self.codex_home, True, {primary_new: handler_hash}),
-            ("alias changes registry", self.codex_home, True, {primary_new: handler_hash}),
-        ):
-            for retry in ("install", "remove-showrunner-guard"):
-                with self.subTest(shared_legacy_removal=stage, retry=retry):
-                    current = replacement if published else original
-                    _ = self.hooks_file.write_text(current)
-                    starting_trust = {**entries, unrelated: "unrelated hash"}
-                    self.save_trust(starting_trust)
-                    proof: dict[str, object] = {
-                        "home": str(representative), "config": str(config), "edits": {
-                            primary_old: None, alias_old: None, primary_new: {"trusted_hash": handler_hash},
-                            alias_new: {"trusted_hash": handler_hash},
-                        },
-                    }
-                    trust: list[dict[str, object]] = [proof]
-                    version = 1
-                    if stage == "saved revocation before saved proof":
-                        version = 4
-                        trust = [
-                            {"home": str(alias), "config": str(config), "retained": [],
-                             "edits": {alias_new: None}, "unproved": {alias_new: {"trusted_hash": handler_hash}}},
-                            {**proof, "retained": [], "unproved": {}},
-                        ]
-                    _ = marker.write_text(json.dumps({
-                        "version": version, "original_hash": hashlib.sha256(original.encode()).hexdigest(),
-                        "registry": replacement, "trust": trust,
-                    }))
-                    saved_journal = marker.read_bytes()
-                    changed = stage == "alias changes registry"
-                    if changed:
-                        _ = foreign.write_text(replacement)
-                        alias_registry.unlink()
-                        alias_registry.symlink_to(foreign)
-                    for attempt in range(2):
-                        try:
-                            recovered = self.run_installer(retry)
-                        finally:
-                            if changed:
-                                alias_registry.unlink()
-                                alias_registry.symlink_to(self.hooks_file)
-                        self.assertEqual(recovered.returncode, 1,
-                                         f"Attempt {attempt + 1}\n{recovered.stdout}{recovered.stderr}")
-                        self.assertEqual(recovered.stdout, "")
-                        self.assertEqual(marker.read_bytes(), saved_journal)
-                        self.assertEqual(self.hooks_file.read_text(), current)
-                        if changed:
-                            self.assertIn("hook or trust destination changed", recovered.stderr)
-                            self.assertEqual(self.trust(), starting_trust)
-                            self.assertEqual(foreign.read_text(), replacement)
-                            break
-                        self.assertIn("legacy journal lacks complete before and after values", recovered.stderr)
-                        suffix = "0" if published else "1"
-                        for home in (self.codex_home, alias):
-                            with mock.patch.object(self, "codex_home", home):
-                                listed = next(entry for entry in self.listed_handlers()
-                                              if entry["command"] == custom["command"])
-                            self.assertEqual((listed["key"], listed["trustStatus"], listed["enabled"]),
-                                             (f"{home / 'hooks.json'}:post_tool_use:0:{suffix}", "untrusted", True))
-                        self.assertEqual(self.trust(), {unrelated: "unrelated hash"})
-        self.assert_scoped_legacy_revocation(alias, marker)
-        alias_registry.unlink()
-        marker.unlink(missing_ok=True)
-
-    def assert_scoped_legacy_revocation(self, alias: Path, marker: Path) -> None:
-        other = self.home / ".codex5"
-        other.mkdir()
-        (other / "hooks.json").symlink_to(self.hooks_file)
-        other_state = self.root / "second-revocation.json"
-        self.environment["STUB_ACCOUNT_STATES"] = json.dumps({
-            str(alias): str(self.state_file), str(other): str(other_state),
-        })
-        keep = {"type": "command", "command": "unchanged sibling", "timeout": 11}
-        moved = {**keep, "command": "moved sibling"}
-        stop = {**keep, "command": "unchanged stop"}
-        group = {"matcher": "apply_patch"}
-        original = json.dumps({"hooks": {
-            "PostToolUse": [{**group, "hooks": [keep, self.guard_handler("post"), moved]}],
-            "Stop": [{"hooks": [stop]}],
-        }})
-        replacement = json.dumps({"hooks": {
-            "PostToolUse": [{**group, "hooks": [keep, moved]}],
-            "Stop": [{"hooks": [stop]}],
-        }})
-        registries = (self.hooks_file, alias / "hooks.json", other / "hooks.json")
-        source, destination, stable, stop_keys, stale = (
-            [f"{registry}:{slot}" for registry in registries]
-            for slot in ("post_tool_use:0:2", "post_tool_use:0:1", "post_tool_use:0:0",
-                         "stop:0:0", "post_tool_use:97:0")
-        )
-        record = {
-            "version": 1, "original_hash": hashlib.sha256(original.encode()).hexdigest(), "registry": replacement,
-            "trust": [{"home": str(self.codex_home), "config": str(self.codex_home / "config.toml"),
-                       "edits": {source[0]: None, destination[0]: {"trusted_hash": "moved hash"}}}],
-        }
-        for scenario, current, active in (
-            ("original registry", original, source),
-            ("published registry", replacement, destination),
-            ("partial revocation", original, source),
-        ):
-            for retry in ("install", "remove-showrunner-guard"):
-                with self.subTest(legacy_revocation=scenario, retry=retry):
-                    for archive in self.codex_home.glob(".codex-hooks-install-recovery-legacy-*.json"):
-                        archive.unlink()
-                    _ = self.hooks_file.write_text(current)
-                    _ = marker.write_text(json.dumps(record))
-                    saved_marker = marker.read_bytes()
-                    hashes = {entry["command"]: cast(str, entry["currentHash"]) for entry in self.listed_handlers()}
-                    retained = {key: hashes[stop["command"]] for key in stop_keys}
-                    if current == original:
-                        retained.update({key: hashes[keep["command"]] for key in stable})
-                    for indexes, state_file in (((0, 1), self.state_file), ((2,), other_state)):
-                        scope = {active[index]: hashes[moved["command"]] for index in indexes}
-                        scope.update({stale[index]: "outdated trust" for index in indexes})
-                        preserved = {key: value for key, value in retained.items()
-                                     if any(key.startswith(f"{registries[index]}:") for index in indexes)}
-                        _ = state_file.write_text(json.dumps({
-                            "trust": {**preserved, **scope},
-                            "disabled": [key for index in indexes for key in (active[index], stop_keys[index])],
-                            "extra_settings": {
-                                key: {"fixture": "keep this field"}
-                                for index in indexes for key in (active[index], stop_keys[index])
-                            },
-                        }))
-                    if scenario == "partial revocation":
-                        stopped = subprocess.run(
-                            [sys.executable, "-c", INTERRUPTED_REMOVAL, f"after trust write:{self.codex_home}:1",
-                             str(marker), str(self.hooks_file), str(INSTALLER), retry],
-                            env=self.environment, text=True, capture_output=True, check=False,
-                            cwd=INSTALLER.resolve().parents[2], timeout=TEST_HANG_GUARD_SECS,
-                        )
-                        self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stdout + stopped.stderr)
-                        self.assertEqual(self.trust(), {key: retained[key] for key in (*stable[:2], *stop_keys[:2])})
-                        secondary = cast(dict[str, dict[str, object]], json.loads(other_state.read_text()))
-                        self.assertEqual(secondary["trust"][active[2]], hashes[moved["command"]])
-                        self.assertEqual(secondary["trust"][stale[2]], "outdated trust")
-                    for attempt in range(2):
-                        result = self.run_installer(retry)
-                        self.assertEqual(result.returncode, 1, f"Attempt {attempt + 1}\n{result.stdout}{result.stderr}")
-                        self.assertIn("legacy journal lacks complete before and after values", result.stderr)
-                        self.assertEqual(marker.read_bytes(), saved_marker)
-                        self.assertEqual(self.hooks_file.read_text(), current)
-                        for indexes, state_file in (((0, 1), self.state_file), ((2,), other_state)):
-                            state = cast(dict[str, object], json.loads(state_file.read_text()))
-                            self.assertEqual(state["trust"], {
-                                key: value for key, value in retained.items()
-                                if any(key.startswith(f"{registries[index]}:") for index in indexes)
-                            })
-                            self.assertCountEqual(cast(list[str], state["disabled"]), [
-                                key for index in indexes for key in (active[index], stop_keys[index])
-                            ])
-                            self.assertEqual(state["extra_settings"], {
-                                key: {"fixture": "keep this field"}
-                                for index in indexes for key in (active[index], stop_keys[index])
-                            })
-                    archive, = self.codex_home.glob(".codex-hooks-install-recovery-legacy-*.json")
-                    saved = cast(dict[str, object], json.loads(archive.read_text()))
-                    archived = cast(dict[str, dict[str, object]], saved["revoked"])
-                    self.assertEqual({key for config in archived.values() for key in config}, {*active, *stale})
-        configs = ((self.codex_home, self.state_file, registries[1]), (other, other_state, registries[2]))
-        cases = (
-            ("config-local Stop", 0, False, False),
-            ("config-local Stop reversed", 1, False, False),
-            ("config-local aliases", 0, True, False),
-            ("config-local partial retry", 1, True, True),
-        )
-        for scenario, affected, use_aliases, interrupt in cases:
-            for current, active_key in ((original, source[0]), (replacement, destination[0])):
-                for retry in ("install", "remove-showrunner-guard"):
-                    with self.subTest(legacy_v5=scenario, published=current == replacement, retry=retry):
-                        for archive in self.codex_home.glob(".codex-hooks-install-recovery-legacy-*.json"):
-                            archive.unlink()
-                        _ = self.hooks_file.write_text(current)
-                        hashes = {entry["command"]: cast(str, entry["currentHash"]) for entry in self.listed_handlers()}
-                        moved_hash = hashes[moved["command"]]
-                        plans: dict[str, object] = {}
-                        expected_revoked: dict[str, dict[str, dict[str, object]]] = {}
-                        expected_preserved: dict[str, dict[str, dict[str, object]]] = {}
-                        initial_trust: dict[Path, dict[str, str]] = {}
-                        final_states: dict[Path, dict[str, object]] = {}
-                        for index, (home, state_file, registry_alias) in enumerate(configs):
-                            config = str(home / "config.toml")
-                            revoked_settings: dict[str, dict[str, object]] = {active_key: {"trusted_hash": moved_hash}}
-                            stop_spellings = [stop_keys[0]]
-                            if use_aliases:
-                                stop_spellings.append(f"{registry_alias}:stop:0:0")
-                            extra = {"fixture": f"saved value for {home.name}"}
-                            stop_settings: dict[str, dict[str, object]] = {
-                                key: {"trusted_hash": hashes[stop["command"]], "enabled": False, **extra}
-                                for key in stop_spellings
-                            }
-                            edits: dict[str, object] = {source[0]: None, destination[0]: {"trusted_hash": moved_hash}}
-                            if index == affected:
-                                edits[stop_spellings[-1]] = None
-                                revoked_settings.update(stop_settings)
-                            known_homes = [str(home), str(alias)] if index == 0 else [str(home)]
-                            plans[config] = {
-                                "registry": str(self.hooks_file), "homes": known_homes, "edits": edits,
-                                "retained": {}, "unproved": {}, "audit": [],
-                            }
-                            expected_revoked[config] = revoked_settings
-                            expected_preserved[config] = stop_settings if index != affected else {}
-                            stop_trust = dict.fromkeys(stop_spellings, hashes[stop["command"]])
-                            initial_trust[state_file] = {active_key: moved_hash, **stop_trust}
-                            final_states[state_file] = {
-                                "trust": stop_trust if index != affected else {},
-                                "disabled": stop_spellings, "extra_settings": dict.fromkeys(stop_spellings, extra),
-                            }
-                            _ = state_file.write_text(json.dumps({
-                                **final_states[state_file], "trust": initial_trust[state_file],
-                            }))
-                        journal = {
-                            "version": 5, "original_hash": hashlib.sha256(original.encode()).hexdigest(),
-                            "registry": replacement, "configs": plans,
-                        }
-                        _ = marker.write_text(json.dumps(journal))
-                        saved_marker = marker.read_bytes()
-                        if interrupt:
-                            stopped = subprocess.run(
-                                [sys.executable, "-c", INTERRUPTED_REMOVAL, f"after trust write:{self.codex_home}:1",
-                                 str(marker), str(self.hooks_file), str(INSTALLER), retry],
-                                env=self.environment, text=True, capture_output=True, check=False,
-                                cwd=INSTALLER.resolve().parents[2], timeout=TEST_HANG_GUARD_SECS,
-                            )
-                            self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stdout + stopped.stderr)
-                            self.assertEqual(self.trust(), final_states[self.state_file]["trust"])
-                            secondary = cast(dict[str, object], json.loads(other_state.read_text()))
-                            self.assertEqual(secondary["trust"], initial_trust[other_state])
-                        next_retry = "remove-showrunner-guard" if retry == "install" else "install"
-                        archived_bytes = b""
-                        for command in (retry, next_retry):
-                            result = self.run_installer(command)
-                            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                            self.assertIn("legacy journal lacks complete before and after values", result.stderr)
-                            self.assertEqual(marker.read_bytes(), saved_marker)
-                            self.assertEqual(self.hooks_file.read_text(), current)
-                            for _, state_file, _ in configs:
-                                state = cast(dict[str, object], json.loads(state_file.read_text()))
-                                self.assertEqual({field: state[field] for field in final_states[state_file]},
-                                                 final_states[state_file])
-                            archive, = self.codex_home.glob(".codex-hooks-install-recovery-legacy-*.json")
-                            evidence = cast(dict[str, object], json.loads(archive.read_text()))
-                            self.assertEqual(evidence["revoked"], expected_revoked)
-                            self.assertEqual(evidence["preserved"], expected_preserved)
-                            if archived_bytes:
-                                self.assertEqual(archive.read_bytes(), archived_bytes)
-                            archived_bytes = archive.read_bytes()
-        (other / "hooks.json").unlink()
 
     def assert_legacy_install_recovery(self) -> None:
         retired = {"type": "command", "command": RETIRED_COMMAND, "timeout": 99}
         unique = {"type": "command", "command": "custom unique", "timeout": 15}
         duplicate = {**unique, "command": "custom ambiguous"}
-        post = self.guard_handler("post")
+        post = {"type": "command", "command": "custom post", "timeout": 20}
         original = json.dumps({"hooks": {"PostToolUse": [
             {"matcher": "apply_patch", "hooks": [retired, unique]},
             {"matcher": "apply_patch", "hooks": [retired, duplicate, duplicate]},
@@ -2020,16 +1690,14 @@ class CodexHookInstallerTests(unittest.TestCase):
             "trust": [entry for entry in self.listed_handlers() if entry["trustStatus"] == "trusted"],
         }
         journal = self.hooks_file.with_name(".codex-hooks-install.json")
-        for name, current, retry in (
-            ("original", original, "remove-showrunner-guard"),
-            ("replaced", replacement, "install"),
-            ("replaced", replacement, "remove-showrunner-guard"),
-            ("archived", replacement, "remove-showrunner-guard"),
-            ("unrelated", replacement + "\n", "install"),
-            ("unrelated", replacement + "\n", "remove-showrunner-guard"),
-            ("retargeted config", original, "install"),
+        for name, current in (
+            ("original", original),
+            ("replaced", replacement),
+            ("archived", replacement),
+            ("unrelated", replacement + "\n"),
+            ("retargeted config", original),
         ):
-            with self.subTest(legacy=name, retry=retry):
+            with self.subTest(legacy=name):
                 for evidence in self.codex_home.glob(".codex-hooks-install-recovery-*.json"):
                     evidence.unlink()
                 _ = self.hooks_file.write_text(current)
@@ -2046,7 +1714,7 @@ class CodexHookInstallerTests(unittest.TestCase):
                     self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stdout + stopped.stderr)
                     self.assertEqual(json.loads(journal.read_text()), record)
                     self.assertEqual(self.trust(), initial)
-                result = self.run_installer(retry)
+                result = self.run_installer("install")
                 if name in {"unrelated", "retargeted config"}:
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     reason = ("registry matches neither legacy install hash" if name == "unrelated"
@@ -2102,238 +1770,121 @@ class CodexHookInstallerTests(unittest.TestCase):
             ("second config changes", "after recovery record", "retarget"),
             ("new trust before verification", "", "new trust"),
         ):
-            for retry in ("install", "remove-showrunner-guard"):
-                with self.subTest(shared_legacy=scenario, retry=retry):
-                    for evidence in self.codex_home.glob(".codex-hooks-install-recovery-*.json"):
-                        evidence.unlink()
-                    linked_config.unlink(missing_ok=True)
-                    if scenario == "shared config":
-                        linked_config.symlink_to(shared_config)
-                    current = original if scenario == "original" else replacement
-                    _ = self.hooks_file.write_text(current)
-                    _ = journal.write_text(json.dumps(record))
-                    second_file = self.state_file if scenario == "shared config" else linked_state
-                    self.environment["STUB_ACCOUNT_STATES"] = json.dumps({str(linked_home): str(second_file)})
-                    first_prefix = f"{self.hooks_file}:post_tool_use"
-                    second_prefix = f"{linked_hooks}:post_tool_use"
-                    first_stale = f"{first_prefix}:88:0"
-                    second_stale = f"{second_prefix}:88:0"
-                    canonical_only = {f"{first_prefix}:94:0": "old canonical hash", f"{first_prefix}:0:0": unique_hash}
-                    added_key = f"{first_prefix}:95:0"
-                    disabled = f"{second_prefix}:0:0"
-                    first = {**initial, other_key: "other-source-hash"}
-                    second = {other_key: "other-source-hash"}
-                    if scenario == "original":
-                        second[f"{second_prefix}:1:2"] = duplicate_hash
-                    else:
-                        first[first_stale] = "old-first-hash"
-                        second.update({second_stale: "old-second-hash", f"{second_prefix}:1:0": duplicate_hash,
-                                       disabled: unique_hash})
-                        if scenario == "canonical and alias keys":
-                            second.update(canonical_only)
-                    if second_file == self.state_file:
-                        first.update(second)
-                    _ = self.state_file.write_text(json.dumps({"trust": first,
-                                                               "disabled": [disabled] if second_file == self.state_file else []}))
-                    if second_file != self.state_file:
-                        _ = second_file.write_text(json.dumps({"trust": second,
-                                                               "disabled": [] if scenario == "original" else [disabled]}))
-                    if stop_point:
-                        stopped = subprocess.run(
-                            [sys.executable, "-c", INTERRUPTED_REMOVAL, stop_point,
-                             str(journal), str(self.hooks_file), str(INSTALLER), retry],
-                            env=self.environment, text=True, capture_output=True, check=False,
-                            cwd=INSTALLER.resolve().parents[2], timeout=TEST_HANG_GUARD_SECS,
-                        )
-                        if stop_point == "before journal removal":
-                            self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
-                            self.assertIn("legacy journal lacks complete before and after values", stopped.stderr)
-                            self.assertEqual(json.loads(journal.read_text()), record)
-                        else:
-                            self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stdout + stopped.stderr)
-                    if fault:
-                        if fault == "retarget":
-                            linked_config.symlink_to(self.root / "other-config.toml")
-                            try:
-                                refused = self.run_installer(retry)
-                            finally:
-                                linked_config.unlink()
-                            reason = "hook or trust destination changed"
-                        elif fault == "new trust":
-                            with mock.patch.dict(self.environment, {"STUB_COVERAGE_HOME": str(linked_home),
-                                                                    "STUB_COVERAGE_KEY": added_key}):
-                                refused = self.run_installer(retry)
-                            reason = "uncovered hook trust"
-                        else:
-                            with mock.patch.dict(self.environment, {fault: str(linked_home)}):
-                                refused = self.run_installer(retry)
-                            reason = ("fixture config read failed" if fault == "STUB_FAILED_READ"
-                                      else "saved hook trust does not match the journal")
-                        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
-                        self.assertIn(reason, refused.stderr)
-                        self.assertTrue(journal.read_bytes())
-                        failed_state = cast(dict[str, dict[str, object]], json.loads(second_file.read_text()))
-                        if fault == "new trust":
-                            self.assertEqual(failed_state["trust"][added_key], "added after planning")
-                        else:
-                            self.assertEqual(failed_state["trust"][second_stale], "old-second-hash")
-                    recovered = self.run_installer(retry)
-                    self.assertEqual(recovered.returncode, 1, recovered.stdout + recovered.stderr)
-                    self.assertEqual(recovered.stdout, "")
-                    self.assertIn("legacy journal lacks complete before and after values", recovered.stderr)
-                    self.assertEqual(self.hooks_file.read_text(), current)
-                    for home, state_file, stale in ((self.codex_home, self.state_file, first_stale),
-                                                    (linked_home, second_file, second_stale)):
-                        with mock.patch.object(self, "codex_home", home):
-                            entries = self.listed_handlers()
-                        status = [(entry["trustStatus"], entry["enabled"]) for entry in entries
-                                  if entry["command"] in {"custom unique", "custom ambiguous"}]
-                        primary = home == self.codex_home
-                        expected = [("untrusted", True), ("untrusted", True), ("untrusted", True)]
-                        if scenario != "original" and not primary:
-                            expected[0] = ("untrusted", False)
-                        self.assertEqual(status, expected, home)
-                        state = cast(dict[str, object], json.loads(state_file.read_text()))
-                        trust = cast(dict[str, str], state["trust"])
-                        self.assertNotIn(stale, trust)
-                        self.assertEqual(trust, {other_key: "other-source-hash"})
-                        if scenario == "canonical and alias keys" and not primary:
-                            self.assertEqual(state["disabled"], [disabled])
-                        for entry in entries:
-                            if entry["command"] in {"custom unique", "custom ambiguous"}:
-                                key = cast(str, entry["key"])
-                                expected_hash = entry["currentHash"] if entry["trustStatus"] == "trusted" else None
-                                self.assertEqual(trust.get(key), expected_hash)
-                    archive, = self.codex_home.glob(".codex-hooks-install-recovery-*.json")
-                    evidence = cast(dict[str, object], json.loads(archive.read_text()))
-                    if fault == "new trust":
-                        second[added_key] = "added after planning"
-                    revoked: dict[str, dict[str, object]] = {
-                        str(shared_config): {key: {"trusted_hash": value} for key, value in first.items() if key != other_key},
-                    }
-                    config = str(shared_config if second_file == self.state_file else linked_config)
-                    revoked.setdefault(config, {}).update(
-                        (key, {"trusted_hash": value, **({"enabled": False} if key == disabled else {})})
-                        for key, value in second.items() if key != other_key
+            with self.subTest(shared_legacy=scenario):
+                for evidence in self.codex_home.glob(".codex-hooks-install-recovery-*.json"):
+                    evidence.unlink()
+                linked_config.unlink(missing_ok=True)
+                if scenario == "shared config":
+                    linked_config.symlink_to(shared_config)
+                current = original if scenario == "original" else replacement
+                _ = self.hooks_file.write_text(current)
+                _ = journal.write_text(json.dumps(record))
+                second_file = self.state_file if scenario == "shared config" else linked_state
+                self.environment["STUB_ACCOUNT_STATES"] = json.dumps({str(linked_home): str(second_file)})
+                first_prefix = f"{self.hooks_file}:post_tool_use"
+                second_prefix = f"{linked_hooks}:post_tool_use"
+                first_stale = f"{first_prefix}:88:0"
+                second_stale = f"{second_prefix}:88:0"
+                canonical_only = {f"{first_prefix}:94:0": "old canonical hash", f"{first_prefix}:0:0": unique_hash}
+                added_key = f"{first_prefix}:95:0"
+                disabled = f"{second_prefix}:0:0"
+                first = {**initial, other_key: "other-source-hash"}
+                second = {other_key: "other-source-hash"}
+                if scenario == "original":
+                    second[f"{second_prefix}:1:2"] = duplicate_hash
+                else:
+                    first[first_stale] = "old-first-hash"
+                    second.update({second_stale: "old-second-hash", f"{second_prefix}:1:0": duplicate_hash,
+                                   disabled: unique_hash})
+                    if scenario == "canonical and alias keys":
+                        second.update(canonical_only)
+                if second_file == self.state_file:
+                    first.update(second)
+                _ = self.state_file.write_text(json.dumps({"trust": first,
+                                                           "disabled": [disabled] if second_file == self.state_file else []}))
+                if second_file != self.state_file:
+                    _ = second_file.write_text(json.dumps({"trust": second,
+                                                           "disabled": [] if scenario == "original" else [disabled]}))
+                if stop_point:
+                    stopped = subprocess.run(
+                        [sys.executable, "-c", INTERRUPTED_REMOVAL, stop_point,
+                         str(journal), str(self.hooks_file), str(INSTALLER), "install"],
+                        env=self.environment, text=True, capture_output=True, check=False,
+                        cwd=INSTALLER.resolve().parents[2], timeout=TEST_HANG_GUARD_SECS,
                     )
-                    self.assertEqual(evidence["revoked"], revoked)
-                    self.assertEqual(json.loads(journal.read_text()), record)
-
-    def guard_handler(self, event_prefix: str) -> dict[str, object]:
-        command = ('"$HOME/.claude/scripts/lib/py" '
-                   f'"$HOME/.claude/scripts/hooks/{event_prefix}-tool-use-showrunner-guard-codex.py"')
-        return {"type": "command", "command": command, "timeout": 20}
-
-    def test_remove_showrunner_guard_keeps_trust_in_each_home_that_shares_hooks(self) -> None:
-        linked_home = self.home / ".codex2"
-        linked_home.mkdir()
-        linked_hooks = linked_home / "hooks.json"
-        linked_hooks.symlink_to(self.hooks_file)
-        linked_state = self.root / "linked-state.json"
-        self.environment["STUB_ACCOUNT_STATES"] = json.dumps({str(linked_home): str(linked_state)})
-        _ = self.hooks_file.write_text(json.dumps({"hooks": {"PostToolUse": [
-            {"matcher": "apply_patch", "hooks": [self.guard_handler("post"), FN_HANDLER]},
-        ]}}))
-        for home, state_file in ((self.codex_home, self.state_file), (linked_home, linked_state)):
-            with mock.patch.object(self, "codex_home", home):
-                entries = self.listed_handlers()
-            _ = state_file.write_text(json.dumps({"trust": {entry["key"]: entry["currentHash"] for entry in entries}}))
-
-        result = self.run_installer("remove-showrunner-guard")
-
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(os.readlink(linked_hooks), str(self.hooks_file))
-        for home in (self.codex_home, linked_home):
-            with self.subTest(home=home), mock.patch.object(self, "codex_home", home):
-                self.assertEqual([(entry["command"], entry["trustStatus"]) for entry in self.listed_handlers()],
-                                 [(FN_COMMAND, "trusted")])
-
-    def test_remove_showrunner_guard_continues_after_an_invalid_registry(self) -> None:
-        invalid = self.home / ".codex"
-        invalid.mkdir()
-        invalid_hooks = invalid / "hooks.json"
-        initial_hooks = json.dumps({"hooks": {"PostToolUse": [
-            {"matcher": "apply_patch", "hooks": [self.guard_handler("post"), FN_HANDLER]},
-        ]}})
-        for invalid_kind in ("malformed JSON", "named pipe"):
-            with self.subTest(invalid_registry=invalid_kind):
-                _ = self.hooks_file.write_text(initial_hooks)
-                invalid_hooks.unlink(missing_ok=True)
-                if invalid_kind == "named pipe":
-                    os.mkfifo(invalid_hooks)
-                    try:
-                        result = subprocess.run(
-                            [sys.executable, str(INSTALLER), "remove-showrunner-guard"],
-                            env=self.environment, text=True, capture_output=True, check=False, timeout=10,
-                        )
-                    except subprocess.TimeoutExpired:
-                        self.fail("Removal blocked on a named pipe before processing the valid registry.")
-                    self.assertTrue(stat.S_ISFIFO(invalid_hooks.stat().st_mode))
-                else:
-                    _ = invalid_hooks.write_text("{\n")
-                    result = self.run_installer("remove-showrunner-guard")
-                    self.assertEqual(invalid_hooks.read_text(), "{\n")
-                self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertEqual(sum(str(invalid_hooks) in line for line in result.stderr.splitlines()), 1, result.stderr)
-                self.assertEqual(self.groups(), [{"matcher": "apply_patch", "hooks": [FN_HANDLER]}])
-
-    def test_remove_showrunner_guard_includes_the_numbered_home_for_the_default_login(self) -> None:
-        default = self.home / ".codex"
-        default.mkdir()
-        numbered = self.home / ".codex2"
-        numbered.mkdir()
-        login = "fixture@example.invalid"
-        claims = base64.urlsafe_b64encode(json.dumps({"email": login}).encode()).decode()
-        _ = (default / "auth.json").write_text(json.dumps({"tokens": {"id_token": f"x.{claims}.y"}}))
-        notes = self.root / "notes"
-        notes.mkdir()
-        _ = (notes / "codex2.md").write_text(f"---\nlogin: {login}\n---\n")
-        self.environment["AGENT_NOTES_DIR"] = str(notes)
-        registry = numbered / "hooks.json"
-        initial_hooks = json.dumps({"hooks": {"PostToolUse": [
-            {"matcher": "apply_patch", "hooks": [self.guard_handler("post"), FN_HANDLER]},
-        ]}})
-        for explicit_home in (self.codex_home, numbered):
-            with self.subTest(explicit_home=explicit_home):
-                self.environment["CODEX_HOME"] = str(explicit_home)
-                _ = registry.write_text(initial_hooks)
-
-                result = self.run_installer("remove-showrunner-guard")
-
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(cast(object, json.loads(registry.read_text())), {
-                    "hooks": {"PostToolUse": [{"matcher": "apply_patch", "hooks": [FN_HANDLER]}]},
-                })
-
-
-class ShowrunnerGuardCodexTests(GuardFixture):
-    def run_registered_guard(self, tool: str, fields: dict[str, object]) -> subprocess.CompletedProcess[str]:
-        hook = next(hook for hook in codex_hooks.HOOKS
-                    if hook.command == SHOWRUNNER_PRE_COMMAND and hook.event == "PreToolUse"
-                    and re.fullmatch(hook.matcher, tool))
-        path = shlex.split(hook.command)[-1].replace("$HOME/.claude", str(INSTALLER.resolve().parents[2]))
-        return self.run_front(path, tool, fields, cwd=self.root)
-
-    def test_fixture_registration_guards_bash_and_all_patch_headers(self) -> None:
-        target = "home/.claude/target.txt"
-        outside = "outside/target.txt"
-        cases = (
-            ("add", f"*** Add File: {target}\n+fixture", target),
-            ("delete", f"*** Delete File: {target}", target),
-            ("move destination", f"*** Update File: {outside}\n*** Move to: {target}\n@@\n-old\n+new", target),
-            ("move source", f"*** Update File: {target}\n*** Move to: {outside}\n@@\n-old\n+new", target),
-            ("later target", f"*** Add File: {outside}\n+fixture\n*** Delete File: {target}", target),
-            ("outside", f"*** Add File: {outside}\n+fixture", ""),
-        )
-        for case, body, protected in cases:
-            with self.subTest(case=case):
-                result = self.run_registered_guard("apply_patch", {"command": f"*** Begin Patch\n{body}\n*** End Patch\n"})
-                if protected:
-                    self.assertIn(str(self.root / protected), self.assert_deny(result))
-                else:
-                    self.assert_allow(result)
-        command = shlex.join(["git", "-C", str(self.main), "add", "target.txt"])
-        _ = self.assert_deny(self.run_registered_guard("Bash", {"command": command}))
+                    if stop_point == "before journal removal":
+                        self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
+                        self.assertIn("legacy journal lacks complete before and after values", stopped.stderr)
+                        self.assertEqual(json.loads(journal.read_text()), record)
+                    else:
+                        self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stdout + stopped.stderr)
+                if fault:
+                    if fault == "retarget":
+                        linked_config.symlink_to(self.root / "other-config.toml")
+                        try:
+                            refused = self.run_installer("install")
+                        finally:
+                            linked_config.unlink()
+                        reason = "hook or trust destination changed"
+                    elif fault == "new trust":
+                        with mock.patch.dict(self.environment, {"STUB_COVERAGE_HOME": str(linked_home),
+                                                                "STUB_COVERAGE_KEY": added_key}):
+                            refused = self.run_installer("install")
+                        reason = "uncovered hook trust"
+                    else:
+                        with mock.patch.dict(self.environment, {fault: str(linked_home)}):
+                            refused = self.run_installer("install")
+                        reason = ("fixture config read failed" if fault == "STUB_FAILED_READ"
+                                  else "saved hook trust does not match the journal")
+                    self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+                    self.assertIn(reason, refused.stderr)
+                    self.assertTrue(journal.read_bytes())
+                    failed_state = cast(dict[str, dict[str, object]], json.loads(second_file.read_text()))
+                    if fault == "new trust":
+                        self.assertEqual(failed_state["trust"][added_key], "added after planning")
+                    else:
+                        self.assertEqual(failed_state["trust"][second_stale], "old-second-hash")
+                recovered = self.run_installer("install")
+                self.assertEqual(recovered.returncode, 1, recovered.stdout + recovered.stderr)
+                self.assertEqual(recovered.stdout, "")
+                self.assertIn("legacy journal lacks complete before and after values", recovered.stderr)
+                self.assertEqual(self.hooks_file.read_text(), current)
+                for home, state_file, stale in ((self.codex_home, self.state_file, first_stale),
+                                                (linked_home, second_file, second_stale)):
+                    with mock.patch.object(self, "codex_home", home):
+                        entries = self.listed_handlers()
+                    status = [(entry["trustStatus"], entry["enabled"]) for entry in entries
+                              if entry["command"] in {"custom unique", "custom ambiguous"}]
+                    primary = home == self.codex_home
+                    expected = [("untrusted", True), ("untrusted", True), ("untrusted", True)]
+                    if scenario != "original" and not primary:
+                        expected[0] = ("untrusted", False)
+                    self.assertEqual(status, expected, home)
+                    state = cast(dict[str, object], json.loads(state_file.read_text()))
+                    trust = cast(dict[str, str], state["trust"])
+                    self.assertNotIn(stale, trust)
+                    self.assertEqual(trust, {other_key: "other-source-hash"})
+                    if scenario == "canonical and alias keys" and not primary:
+                        self.assertEqual(state["disabled"], [disabled])
+                    for entry in entries:
+                        if entry["command"] in {"custom unique", "custom ambiguous"}:
+                            key = cast(str, entry["key"])
+                            expected_hash = entry["currentHash"] if entry["trustStatus"] == "trusted" else None
+                            self.assertEqual(trust.get(key), expected_hash)
+                archive, = self.codex_home.glob(".codex-hooks-install-recovery-*.json")
+                evidence = cast(dict[str, object], json.loads(archive.read_text()))
+                if fault == "new trust":
+                    second[added_key] = "added after planning"
+                revoked: dict[str, dict[str, object]] = {
+                    str(shared_config): {key: {"trusted_hash": value} for key, value in first.items() if key != other_key},
+                }
+                config = str(shared_config if second_file == self.state_file else linked_config)
+                revoked.setdefault(config, {}).update(
+                    (key, {"trusted_hash": value, **({"enabled": False} if key == disabled else {})})
+                    for key, value in second.items() if key != other_key
+                )
+                self.assertEqual(evidence["revoked"], revoked)
+                self.assertEqual(json.loads(journal.read_text()), record)
 
 
 if __name__ == "__main__":
