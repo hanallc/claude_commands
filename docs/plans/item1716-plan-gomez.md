@@ -109,12 +109,12 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 
 **Ruled out:** an `import_module` workaround for the pin import cycle.
 
-### Phase 2 — Perform one recoverable live switch  · status: todo
+### Phase 2 — Perform one recoverable live switch  · status: done
 
 **Depends on:** Phase 1, Phase 4
-**Waits for:** wednesday phase 7 (its live Codex unit phase, formerly phase 4) and morticia phase 3 on `familyplan-worktree`.
+**Waits for:** wednesday phase 5 (`wednesday-p5`, which rewrites `stop_resume.py`, `set_model.py`, `member_launch.py` and `restart.py`) and morticia phase 2 (the ownership receipt) on `familyplan-worktree`. morticia phase 3 is there. No step uses wednesday phase 7 code: that phase is the live Codex pilot.
 
-morticia phase 3 supplies the reader of the summary and the turns since the last compaction (the catch-up tool each restart uses). Phase 1 supplies the move claim. wednesday phase 7 proves the compatible launcher on the published configuration. The switch uses that reader. morticia phase 3 is still todo: merged commit e7580f7 removed the earlier history reader, and `scripts/agents/catch_up.py` now reads a limited tail and reports only the time of a Codex compaction. morticia phase 3 names the reader interface, the exact turn boundary and the summary evidence each family supplies; use that interface as written.
+morticia phase 3 supplies the reader of the summary and the turns since the last compaction (the catch-up tool each restart uses). Phase 1 supplies the move claim. The switch uses that reader. morticia phase 3 names the reader interface, the exact turn boundary and the summary evidence each family supplies; use that interface as written.
 
 #### Work Order
 
@@ -146,6 +146,8 @@ morticia phase 3 supplies the reader of the summary and the turns since the last
 - `scripts/accounts/moves.py` — impl owns the claim authority and item 10.
 - `scripts/accounts/accounts.py` — impl owns the group command path (shared with wednesday phase 8).
 - `scripts/accounts/pane_moves.py` — impl owns the worker move path.
+- `scripts/agents/shutdown.py` — impl owns the public parser change: `--account` with `--preview-id` and a request ID.
+- `scripts/direct/claude_worker.py` — impl owns the bare-ID pin caller (item 10).
 - `scripts/accounts/test_moves.py` — test owns the item 10 claim race tests.
 - `scripts/accounts/test_stop_move.py` — test owns the native stop tests.
 - `scripts/agents/test_stop_resume.py` — test owns the hand move and Retry tests.
@@ -255,6 +257,7 @@ Phase 2 supplies the transfer claim and verified destination. It already include
 6. Remove each `is_test_role` gate that pugsley's repair adds; pugsley names them in its as-built doc (brain). No second path stays.
 7. Before live claim traffic starts, remove each `member-move-claims` file of an `i1716-` row, and the folder when it is empty. Today no code removes a claim file or the folder: `finish_member_move` writes the file back with no admitted move.
 8. Own every `is_test_role` gate listed in `docs/as-built/staff-accessors.md`, including the gates pugsley phases 3-5 add. Remove the packaged predicate only after all callers are gone.
+9. Close three rare-timing minors from the Phase 2 code review, before the single path serves live members: a pane Retry resends when a delayed transcript write has not yet shown the receipt (`pane_moves.py` near 157 and 178); a profile edit between the last profile check and the source stop (`stop_resume.py` near 1520-1536); a same-account hand move removes a newer request whose target matches (`accounts.py` near 4704). Pass 2 added four more: rollback after the destination fence but before the rollback journal strands both sessions (`stop_resume.py` near 1573 and 1644); a hand move clears a group start reservation after its last check (`moves.py` near 1805, `restart.py` near 1909); Retry of a saved account request checks only the native ID, not the owner generation (`set_model.py` near 982 and 1031); the Codex receipt path resends while a first receipt is late (`restart.py` near 423). Pass 3 added one: an exit between the idle pane close and the `scheduled` save leaves exact Retry pending with `nothing to move` (`set_model.py` near 1094, `pane_moves.py` near 327).
 
 **Files:**
 

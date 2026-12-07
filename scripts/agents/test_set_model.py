@@ -21,10 +21,11 @@ from typing import ClassVar, cast, override
 from unittest.mock import patch
 
 from scripts.accounts import accounts, moves, role_map, worker_names
-from scripts.agents import remote, set_model, shutdown, stop_resume, test_stop_resume, worker_lifecycle
+from scripts.agents import member_launch, pane_record, remote, restart, set_model, shutdown, stop_resume, test_stop_resume, worker_lifecycle
 from scripts.herdr import herdr, herdr_types
 from scripts.lib import conf_fixture, models_registry, registry_rows
 from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import codex_daemon
 from scripts.production import session_staff, staff, unit_lookup
 from scripts.production.staff_test_support import fixture_member
@@ -862,6 +863,21 @@ class SetModelTests(unittest.TestCase):
                     with self.subTest(approved=approved, change=change):
                         self.check_group_submission_conflict(member, pane, args, initial, concurrent)
 
+    def test_empty_test_worker_submission_leaves_the_live_default(self) -> None:
+        _ = self.registry.write_text(REGISTRY + conf_fixture.APPROVED_MODEL_PROFILES.replace(":xhigh", ":high"))
+        live = self.member("live-worker", "worker")
+        request = ("workers", "sol", "medium", "--request-id", PROFILE_FIXTURE + "empty-group")
+        before = self.registry.read_bytes()
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(), "codex2")
+        with (patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(set_model, "_update_sessions", side_effect=AssertionError("changed a live session"))):
+            preview = self.profile_preview(*request, "--dry-run", members=(live,))
+            self.assertEqual((preview.get("members"), preview["eligible"]), ([], False))
+            code, _, errors = self.invoke(*request, "--preview-id", preview["preview_id"], absent=(live,))
+            self.assertEqual(code, 2, errors)
+            self.assertIn("no eligible test worker", errors)
+        self.assertEqual(self.registry.read_bytes(), before)
+
     def check_group_submission_conflict(self, member: staff.StaffRow,
                                         pane: tuple[staff.StaffRow, unit_lookup.LabeledSession],
                                         args: tuple[str, ...], initial: str, concurrent: str) -> None:
@@ -979,15 +995,19 @@ class SetModelTests(unittest.TestCase):
         base = (REGISTRY + conf_fixture.APPROVED_MODEL_PROFILES).replace(
             "producer=claude:fable:high", f"producer={inherited}")
         _ = self.registry.write_text(base + removed + other)
-        with patch.dict(os.environ, {"HOME": str(self.root)}):
+        pin, group = ("codex3", "workers") if family == "codex" else ("claude3", "producers")
+        with (patch.dict(os.environ, {"HOME": str(self.root)}),
+              patch.object(role_map, "is_role_map_host", return_value=True)):
             accounts_file = worker_names.accounts_config_file()
             accounts_file.parent.mkdir(parents=True, exist_ok=True)
             _ = accounts_file.write_text('{"workers":"codex2"}\n')
             groups_file = role_map.groups_file()
             groups_file.parent.mkdir(parents=True, exist_ok=True)
             _ = groups_file.write_text('{"producers":"claude2"}\n')
+            self.assertTrue(moves.pin_member(member.id, group, pin, test_pin=True, action=moves.MemberPinAction.ROLLBACK))
             request = ("producers", "--member", member.id, "--remove-override", "--request-id", name)
             preview = self.profile_preview(*request, "--dry-run", members=(member,))
+            self.assertEqual(preview["account"], pin)
             submit = (*request, "--preview-id", preview["preview_id"])
             before = FakeHerdr.calls.copy()
             with patch.object(set_model, "_update_sessions", side_effect=ValueError("fixture stopped before live update")):
@@ -1003,6 +1023,51 @@ class SetModelTests(unittest.TestCase):
         self.assertEqual(FakeHerdr.calls[len(before):],
                          [(name, member.current_session, command) for command in commands])
         self.assertEqual(observed.status, status)
+        next_default = "claude:opus:medium" if family == "claude" else "codex:sol:medium"
+        _ = self.registry.write_text(saved.replace(f"producer={inherited}", f"producer={next_default}"))
+        current = models_registry.preview_snapshot()
+        owner = models_registry.resolve_profile_owner("producer", member.id, staff.StaffSnapshot((member,)))
+        profile = models_registry.resolve_owned_profile(owner, current)
+        self.assertEqual((profile.key, profile.settings.kind, profile.settings.effort), ("producer", family, "medium"))
+        self.assertEqual(models_registry.parse_registry(self.registry.read_text())["roles"]["producer.i1716-00e4a339-5-other"],
+                         "codex:astra:high")
+        self.check_producer_restarts_on_preserved_pin(member, pin, family)
+
+    def check_producer_restarts_on_preserved_pin(self, member: staff.StaffRow, pin: str, family: str) -> None:
+        home = self.root / f".{pin}"
+        row = replace(member, worktree=staff.PresentWorktree(remote.local_machine(), self.root))
+        record = staff.StaffSnapshot((row,))
+        client = FakeHerdr("fixture")
+        _ = write_config_fixture(self.registry.with_name("shutdown.conf"))
+        notes = self.root / "notes"
+        notes.mkdir(exist_ok=True)
+        _ = write_config_fixture(self.registry.with_name("accounts.conf"), f"notes_directory={notes}\n")
+        _ = (notes / f"{pin}.md").write_text("---\nlogin: fixture@example.invalid\n---\n")
+
+        def prepare(_identity: str, folder: str, environment: dict[str, str],
+                    _remove: frozenset[str]) -> herdr.PreparedAgentEnvironment:
+            return herdr.PreparedAgentEnvironment(Path(folder), environment)
+
+        with (patch.dict(os.environ, {"HOME": str(self.root), "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"),
+                                      "AGENT_NOTES_DIR": str(notes)}),
+              staff.supplied_snapshot(record), patch.object(staff, "local_snapshot", return_value=record),
+              patch.object(staff, "set_home") as save_home, patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(accounts, "_codex_move_target", return_value=accounts.SelectableCodexAccount(home, "fixture", pin)),
+              patch.object(accounts, "check_claude_launch_credit"), patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              patch.object(pane_record, "publication_for_session", return_value=None),
+              patch.object(herdr, "row_workspace", return_value="fixture"), patch.object(client, "panes", return_value=[]),
+              patch.object(client, "producer_row_tab", return_value=herdr.ExistingPane("w1:p1", "fixture-terminal")),
+              patch.object(client, "remember_row_tab"),
+              patch.object(herdr, "prepare_session_environment", side_effect=prepare),
+              patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched("w1:p1", herdr.PromptSubmissionNotRequired())) as native,
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(restart.start_row(row, record, client, worker_scope=restart.WorkerRestartScope.SELECTED_ROWS), "w1:p1")
+        launch = cast(member_launch.ConfiguredLaunch, native.call_args.kwargs["configured"])
+        environment = cast(herdr.PreparedAgentEnvironment, native.call_args.args[2]).env
+        account_key = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"
+        self.assertEqual((launch.account.label, launch.account.tool, launch.effort), (pin, family, "medium"))
+        self.assertEqual(environment[account_key], str(home))
+        save_home.assert_called_once_with(row.id, staff.SessionHome(home))
 
     def test_f006_use_the_selected_process_account(self) -> None:
         other = self.root / "other-claude"
@@ -1183,6 +1248,66 @@ class SetModelTests(unittest.TestCase):
             self.assertIn(name, error)
         self.assertEqual(self.registry.read_text(), REGISTRY)
         self.assertEqual(FakeHerdr.calls, [])
+
+
+class AccountProfileRetryTests(unittest.TestCase):
+    def test_retry_finishes_the_peer_claim_without_moving_the_worker_again(self) -> None:
+        from scripts.accounts.test_accounts import PaneWorkerMoveTests
+        from scripts.accounts.test_moves import ProfileWorkerGroupTests, WorkerGroupAdmissionTests
+
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        _ = self.enterContext(fixture.world.process_starts())
+        worker = fixture.worker("i1716-gomez-2-account-peer-retry")
+        fixture.dispatch(worker)
+        _ = ProfileWorkerGroupTests.profile_registry(fixture, "claude")
+        WorkerGroupAdmissionTests.record_pane_receipts(fixture, worker, "claude2")
+        source = fixture.account_home("claude1")
+        _ = staff.set_home(worker.id, staff.SessionHome(source))
+        _ = staff.set_home(fixture.owner.id, staff.SessionHome(source))
+        source_pid = fixture.world.foreground["w1:p1"][0]
+        fixture.world.processes[source_pid].environment["CLAUDE_CONFIG_DIR"] = str(source)
+        at = datetime.now(timezone.utc).isoformat()
+        role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture group.", at))
+        authority_store = moves.store_file()
+        serve = WorkerGroupAdmissionTests().use_pane_peer(fixture)
+        finishes: list[tuple[str, ...]] = []
+
+        def send(arguments: tuple[str, ...]) -> str:
+            if arguments[:2] == ("member-move-claim", "finish"):
+                finishes.append(arguments)
+                if len(finishes) == 1:
+                    raise OSError("Fixture lost the peer finish call.")
+            return serve(arguments)
+
+        scope = set_model.ProfileMoveScope("workers", worker.id)
+        target = set_model.ProfileMoveTarget(account="claude2")
+        request = worker.name + "-request"
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=send),
+              patch.object(fixture.world, "command_footer", return_value=("Opus 4.8 high",)),
+              patch.object(accounts, "move_profile_account", wraps=accounts.move_profile_account) as executor):
+            preview = accounts.preview_move(scope, target, request)
+            pending = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+            self.assertEqual((pending.exit_code, pending.report.get("status")), (1, "pending"), pending.report)
+            self.assertIn("move completion unconfirmed", pending.report["reason"])
+            with patch.object(moves, "store_file", return_value=authority_store):
+                claim = moves.read_member_move_claims(worker.id).admitted
+            assert isinstance(claim, moves.MemberMoveClaim)
+            self.assertEqual(claim.request.operation, pending.report.get("operation_id"))
+
+            result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+            self.assertEqual((result.exit_code, result.report.get("status"), result.report.get("observed_account")),
+                             (0, "confirmed", "claude2"), result.report)
+            self.assertEqual(accounts.apply_move(preview["preview_id"], request, scope=scope, target=target), result)
+            executor.assert_called_once()
+        finish = ("member-move-claim", "finish", worker.id, claim.request.operation, str(claim.generation))
+        self.assertEqual(finishes, [finish, finish])
+        self.assertIs(moves.read_member_move_claims(worker.id).admitted, moves.NoAdmittedMemberMove.NONE)
+        with patch.object(moves, "store_file", return_value=authority_store):
+            self.assertIs(moves.read_member_move_claims(worker.id).admitted, moves.NoAdmittedMemberMove.NONE)
+        self.assertEqual(fixture.world.stops, [worker.current_session])
+        self.assertEqual(len(fixture.world.launches), 1)
+        self.assertEqual(len([command for command in fixture.world.commands if command[:2] == ("agent", "prompt")]), 1)
 
 
 if __name__ == "__main__":

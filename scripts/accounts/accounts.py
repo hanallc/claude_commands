@@ -1968,9 +1968,17 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
         if isinstance(source, BackgroundClaudeWorker) and isinstance(source.role, staff.KnownWorkerRole):
             worker_id = environment.get("STAFF_ID", "")
             configuration = models_registry.current_launch_snapshot()
-            configured = member_launch.worker_launch(source.role.value, "claude",
-                member=staff.StaffId(worker_id) if worker_id else member_launch.LAUNCH_WITHOUT_STAFF,
-                configuration=configuration)
+            worker: staff.StaffRow | staff.StaffId | member_launch.LaunchWithoutStaff = (
+                staff.StaffId(worker_id) if worker_id else member_launch.LAUNCH_WITHOUT_STAFF)
+            if worker_id and "--name" in arguments:
+                from scripts.lib.claude_flags import parse_claude_flags
+
+                name = parse_claude_flags(arguments).value(frozenset({"--name"}))
+                if development_roles.is_test_role(name):
+                    row = staff.local_snapshot().by_id(staff.StaffId(worker_id))
+                    if row is not None and development_roles.is_test_role(row.name):
+                        worker = row
+            configured = member_launch.worker_launch(source.role.value, "claude", member=worker, configuration=configuration)
             name = source.role.value
         elif isinstance(intent, member_launch.UnitLaunchIntent):
             _ = environment.pop(member_launch.UNIT_LAUNCH_INTENT_ENV, None)
@@ -2090,6 +2098,45 @@ def profile_preview_account(routes: RoleMap, family: member_launch.Family, group
     if requested and note_file.parse_account_label(requested) != account:
         raise AccountsError(f"{requested}: the selected {family} account is {account.label}")
     return account
+
+
+class ProfileMoveController(Protocol):
+    def preview_move(self, scope: moves.ProfileMoveScope, target: moves.ProfileMoveTarget,
+                     request_id: str) -> moves.ModelPreview: ...
+
+    def apply_move(self, preview_id: str, request_id: str, *, scope: moves.ProfileMoveScope,
+                   target: moves.ProfileMoveTarget) -> moves.ProfileMoveResult: ...
+
+
+def preview_move(scope: moves.ProfileMoveScope, target: moves.ProfileMoveTarget,
+                 request_id: str) -> moves.ModelPreview:
+    """Use the operator profile controller for an Accounts preview."""
+    controller = cast(ProfileMoveController, cast(object, import_module("scripts.agents.set_model")))
+    return controller.preview_move(scope, target, request_id)
+
+
+def apply_move(preview_id: str, request_id: str, *, scope: moves.ProfileMoveScope,
+               target: moves.ProfileMoveTarget) -> moves.ProfileMoveResult:
+    """Submit the same bound request as the operator interface."""
+    controller = cast(ProfileMoveController, cast(object, import_module("scripts.agents.set_model")))
+    return controller.apply_move(preview_id, request_id, scope=scope, target=target)
+
+
+def check_profile_switch_account(family: member_launch.Family, label: str) -> AccountSelection:
+    """Check the frozen account on the launch host without repairing its files."""
+    now = datetime.now(timezone.utc)
+    if family == "codex":
+        _ = numbered_account_label(label, "codex")
+        selected = check_codex_target(label, accounts_home() / ".codex", repair=False)
+        blocked = _codex_target_credit_block(selected.label, now)
+        if isinstance(blocked, CreditsOffTarget):
+            raise AccountsError(f"{label}: credits are off")
+        return CodexWorkersAccount(selected.label, selected.home)
+    _ = numbered_account_label(label, "claude")
+    ready = check_move_target(label, now, repair=False)
+    if isinstance(ready, MoveRefused):
+        raise AccountsError(ready.reason)
+    return ready.destination
 
 
 def select_unit_codex_account(requested: str = "") -> SelectableCodexAccount:
@@ -3895,6 +3942,8 @@ class SessionMoveRefused:
 class IdleWorkerPaneClose:
     """An idle worker can keep its conversation without a pane."""
 
+    source: str
+
 
 @dataclass(frozen=True)
 class SessionIdlePaneClosed:
@@ -3919,7 +3968,7 @@ class WorkerResumePreview(Protocol):
 
 class PaneMoves(Protocol):
     def move_worker(self, row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
-                    why: str, run: Path) -> SessionMoveOutcome: ...
+                    why: str, run: Path, *, operation: str = "") -> SessionMoveOutcome: ...
 
     def run_for_worker(self, row: staff.StaffRow, record: staff.StaffSnapshot) -> Path: ...
 
@@ -3961,7 +4010,29 @@ class SessionBatchMove(Protocol):
                  user_command: bool = False,
                  refused_members: Mapping[str, str] = ...,
                  initiator: moves.MoveInitiator = moves.MoveInitiator.HAND,
+                 operation: str = "",
                  ) -> list[stop_results.MoveResult]: ...
+
+
+def move_profile_account(row: staff.StaffRow, record: staff.StaffSnapshot, target: str, operation: str,
+                         source: str) -> SessionMoveOutcome:
+    """Move one selected test member on its existing account-move path."""
+    from scripts.production import development_roles
+
+    if not development_roles.is_test_role(row.name):
+        return SessionMoveRefused(row.id, "an account submission requires a test member")
+    reason = "account move by hand"
+    if row.kind == "worker":
+        pane_moves = cast(PaneMoves, cast(object, import_module("scripts.accounts.pane_moves")))
+        return pane_moves.move_worker(row, record, target, reason, pane_moves.run_for_worker(row, record), operation=operation)
+    batch = cast(SessionBatchMove, import_module("scripts.agents.stop_resume").move_sessions)
+    result, = batch([row.id], target, why=reason, cause="by hand", source_accounts={row.id: source},
+                    staff_members=(row.id,), user_command=True, operation=operation)
+    if isinstance(result, (stop_results.ClaudeUp, stop_results.MoveHandedOff, stop_results.ResumePending, moves.MoveWaitingForRow)):
+        return result
+    if isinstance(result, stop_results.SessionNotFound):
+        return SessionMoveRefused(row.id, "no saved session was found")
+    return SessionMoveRefused(row.id, result.reason)
 
 
 def move_sessions(ids: tuple[str, ...], target: str, *, why: str, cause: moves.MoveCause = "by hand", live: Sequence[ListedSession] | None = None, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
@@ -4493,15 +4564,21 @@ def _finish_group_startup(startup: moves.HandMoveWait) -> None:
         finish_group_batch(group, record, startup=startup)
 
 
-def _start_test_group_pin_cleanup(group: ClaudeGroup, selection_id: str, members: tuple[staff.StaffId, ...]) -> None:
+def _start_test_group_pin_cleanup(group: ClaudeGroup, selection_id: str, members: tuple[staff.StaffId, ...], *,
+                                  before: int) -> str:
     """Start cleanup outside the lifetime of the group command."""
+    arguments = ["expire-test-group-pins", group, selection_id, "--stale", "--before", str(before), *members]
+    retry = shlex.join(["accounts", *arguments])
+    path = moves.store_file().parent / "test-pin-expiry" / f"{moves.native_row_key(selection_id)}.log"
     try:
-        child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "expire-test-group-pins",
-                                  group, selection_id, *members], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, start_new_session=True)
-    except OSError:
-        return
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as output:
+            child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *arguments], stdin=subprocess.DEVNULL,
+                                     stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+    except OSError as error:
+        return f"Test pin cleanup pending: {error}. Retry with {retry}."
     Thread(target=child.wait, daemon=True).start()
+    return f"Test pin cleanup pending. Read {path}. Retry with {retry}."
 
 
 @role_map.role_map_command
@@ -4587,7 +4664,8 @@ def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: s
     if isinstance(intent, moves.SelectedGroupMove):
         test_ids = tuple(row.id for row in (*rows, *members.inactive) if development_roles.is_test_role(row.name))
         if test_ids:
-            _start_test_group_pin_cleanup(group, intent.selection_id, test_ids)
+            cleanup = _start_test_group_pin_cleanup(group, intent.selection_id, test_ids, before=int(now.timestamp() * 1_000_000_000))
+            result = replace(result, stdout="\n".join(filter(None, (result.stdout, cleanup))))
     return result
 
 
@@ -4638,20 +4716,28 @@ def move(session: str, target: str, *, dry_run: bool = False, why: str = "", ale
             if dry_run:
                 return MoveDryRun(owner.session_id, (f"{owner.name}: already on {target}",))
             session = owner.session_id
+            test_member: staff.StaffRow | None = None
             try:
                 with staff.session_operation(session, native_key=moves.native_row_key(session)):
                     live = inventory.listing()
                     matches = [item for item in live if item.session_id == session]
                     if len(matches) == 1 and session_account_label(matches[0]) == target:
                         member = staff.initial_snapshot().by_current_session(session)
-                        if member is not None and member.kind != "session":
-                            test_role = development_roles.is_test_role(member.name)
-                            if test_role:
-                                moves.supersede_group_member_move(member.id, session)
-                            _ = moves.pin_member(member.id, moves.member_group(member), target, test_pin=test_role)
-                        with moves.claim_lock():
-                            moves.latest_request_path(session).unlink(missing_ok=True)
-                        return MoveStarted(session, target, f"{matches[0].name}: already on {target}\n", "", 0)
+                        if member is not None and member.kind != "session" and development_roles.is_test_role(member.name):
+                            test_member = member
+                            _ = moves.supersede_group_member_move(member.id, session)
+                            saved = moves.read_latest_request(session)
+                            if isinstance(saved, moves.LatestMoveRequest) and saved.target == target:
+                                moves.remove_latest_request(session, saved.request_id)
+                        else:
+                            if member is not None and member.kind != "session":
+                                _ = moves.pin_member(member.id, moves.member_group(member), target, test_pin=False)
+                            with moves.claim_lock():
+                                moves.latest_request_path(session).unlink(missing_ok=True)
+                            return MoveStarted(session, target, f"{matches[0].name}: already on {target}\n", "", 0)
+                if test_member is not None:
+                    _ = moves.pin_member(test_member.id, moves.member_group(test_member), target, test_pin=True)
+                    return MoveStarted(session, target, f"{matches[0].name}: already on {target}\n", "", 0)
             except staff.StaffRefused:
                 # Another operation holds the row: the move below waits while the row is held.
                 # The session is on the target, so it skips the quota check, the same as on a free row.
@@ -9464,14 +9550,23 @@ def _member_pin_command(arguments: list[str]) -> int:
             action = moves.MemberPinAction.ROLLBACK if mode else moves.MemberPinAction.MOVE
             _ = moves.pin_member(staff.StaffId(identity), group, label, action=action, test_pin=False)
         case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label,
+              "test-role", "admit", operation, revision, source, native] if moves.development_move_member(identity):
+            member = staff.StaffId(identity)
+            driver = moves.NativeGroupMove(identity, native) if native else moves.PaneWorkerMove.PANE
+            requested = moves.MemberMoveRequest(operation, revision, label, driver)
+            print(moves.admit_authority_member_move(member, moves.AccountSelectionAdmission(group), requested, source))
+        case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label,
               "test-role", "move" | "rollback" as action, revision] if moves.development_move_member(identity):
             if not moves.pin_member(staff.StaffId(identity), group, label, action=moves.MemberPinAction(action),
                                     expected_revision=revision, test_pin=True):
                 print("changed")
-        case ["member-pin-write", "test-role", "units" | "showrunners" | "producers" as group, "expire",
+        case ["member-pin-write", "test-role", "units" | "showrunners" | "producers" as group, "expire" | "expire-stale" as verb,
               selection_id, *members]:
+            before, members = _pin_expiry_arguments(members)
             moves.expire_test_group_pins(group, selection_id,
-                                         tuple(staff.StaffId(member) for member in members if moves.development_move_member(member)))
+                tuple(staff.StaffId(member) for member in members if moves.development_move_member(member)),
+                mode=moves.TestPinExpiryMode.STALE if verb == "expire-stale" else moves.TestPinExpiryMode.CURRENT,
+                before=before)
         case ["member-pin-read", identity, "units" | "showrunners" | "producers" | "workers" as group,
               "test-role", "revision", *target] if len(target) <= 1 and moves.development_move_member(identity):
             print(moves.member_move_revision(group, target=target[0] if target else ""))
@@ -9483,19 +9578,54 @@ def _member_pin_command(arguments: list[str]) -> int:
     return 0
 
 
+def _pin_expiry_arguments(members: list[str]) -> tuple[int, list[str]]:
+    if members[:1] != ["--before"]:
+        return 0, members
+    if len(members) < 2 or not members[1].isdecimal():
+        raise AccountsError("invalid test pin cleanup time")
+    return int(members[1]), members[2:]
+
+
 @role_map.role_map_command
 def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
          move_initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> int:
+    if argv[:1] == ["member-move-claim"]:
+        from scripts.production import staff
+
+        if not role_map.is_role_map_host():
+            return 2
+        match argv[1:]:
+            case ["finish", member, operation, generation] if generation.isdecimal() and moves.development_move_member(member):
+                if moves.finish_authority_member_move(staff.StaffId(member), operation, int(generation)):
+                    print("finished")
+                return 0
+            case ["read", member, operation] if moves.development_move_member(member):
+                claim = moves.read_authority_group_claim(staff.StaffId(member), operation)
+                if claim is not None:
+                    print(json.dumps({**asdict(claim.admission), "generation": claim.generation, "revision": claim.revision}))
+                return 0
+            case _:
+                print("accounts: invalid member move claim request", file=sys.stderr)
+                return 2
     if argv[:1] == ["expire-test-group-pins"]:
         from scripts.production import staff
 
         match argv[1:]:
             case ["units" | "showrunners" | "producers" as group, selection_id, *members]:
+                mode = moves.TestPinExpiryMode.CURRENT
+                if members[:1] == ["--stale"]:
+                    mode = moves.TestPinExpiryMode.STALE
+                    members = members[1:]
                 try:
+                    before, members = _pin_expiry_arguments(members)
                     moves.expire_test_group_pins(group, selection_id,
-                        tuple(staff.StaffId(member) for member in members if moves.development_move_member(member)))
-                except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+                        tuple(staff.StaffId(member) for member in members if moves.development_move_member(member)),
+                        mode=mode, before=before)
+                except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
+                    print(f"Test pin cleanup pending: {error}", file=sys.stderr)
                     return 1
+                if mode is moves.TestPinExpiryMode.STALE:
+                    print("Test pin cleanup complete.")
                 return 0
             case _:
                 return 2
