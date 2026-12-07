@@ -1901,11 +1901,15 @@ def _handle_locked(event: WorkerEvent,
 def report_quota_refusals() -> list[str]:
     """Report a pane Codex worker's quota refusal once per pass; Codex runs no Stop hook for that turn."""
     from scripts.accounts import refusal_watch
+    from scripts.production.development_roles import is_test_role
     from scripts.whoami import agent_accounts, note_file, quota_alert
 
     record = staff.local_snapshot()
     lines: list[str] = []
+    manual = bool(quota_alert.quota_test_role())
     for row in record.rows:
+        if manual and not is_test_role(row.name):
+            continue
         parent = record.parent_of(row)
         recorded = progress_history.recorded_dispatch_run(row.id)
         if row.kind != "worker" or parent is None or not isinstance(recorded, progress_history.RecordedDispatchRun):
@@ -1920,9 +1924,11 @@ def report_quota_refusals() -> list[str]:
             continue
         try:
             stopped = quota_alert.StoppedWorker(str(parent.current_session), row.name)
-            lines += quota_alert.blocked(list(note_file.read_notes()), agent_accounts.codex_account(backend.codex_home),
-                                         window=refusal.window, refused_at=refusal.refused_at, stopped=stopped)
-            progress_history.record_quota_refusal(recorded.directory, active.instance_id, refusal.entry_id)
+            result = quota_alert.blocked(list(note_file.read_notes()), agent_accounts.codex_account(backend.codex_home),
+                                        window=refusal.window, refused_at=refusal.refused_at, stopped=stopped)
+            lines.extend(result.lines)
+            if not manual or isinstance(result, quota_alert.RefusalRecordedAndRouted):
+                progress_history.record_quota_refusal(recorded.directory, active.instance_id, refusal.entry_id)
         except (OSError, ValueError) as error:
             lines.append(f"anomaly: {row.name}: quota refusal not reported: {' '.join(str(error).splitlines())}")
     return lines

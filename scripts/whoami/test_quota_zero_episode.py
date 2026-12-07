@@ -4,13 +4,16 @@ from __future__ import annotations
 
 from scripts.production.staff_test_support import foreign_hostname
 
+import hashlib
 import io
 import json
 import os
 import shutil
 import socket
+import subprocess
+import sys
 import unittest
-from contextlib import nullcontext, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,6 +21,7 @@ from typing import cast
 from unittest import mock
 
 from scripts.lib import conf, file_lock
+from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
@@ -25,8 +29,8 @@ from scripts.production import codex_hard_stop
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, write_process
 
 from scripts.whoami import quota_alert_test_support as support
-from scripts.whoami import quota_alert
-from scripts.notify.push_texts import RenderedPush, render
+from scripts.whoami import quota_alert, quota_state
+from scripts.notify.push_texts import RenderedPush, catalog, render, render_entry
 from scripts.whoami import agent_accounts
 from scripts.whoami.agent_accounts import ClaudeAccountsInUse, Quota
 from scripts.whoami import usage_store
@@ -38,6 +42,265 @@ from scripts.whoami.quota_alert_test_support import REGISTRY
 def setUpModule() -> None:
     support.setUpModule()
     unittest.enterModuleContext(foreign_hostname())
+
+
+class ManualQuotaNoticeTests(unittest.TestCase):
+    def test_forecast_and_saved_retry_report_credits_and_codex_capacity(self) -> None:
+        for host in ("natedev", "mac"):
+            with self.subTest(host=host), ExitStack() as scope:
+                case = set_up_fixture(scope.callback, support.CodexZeroEpisodeFixture())
+                _ = scope.enter_context(mock.patch("socket.gethostname", return_value=host))
+                _ = scope.enter_context(support.manual_quota_role(support.manual_role_name("unit")))
+                _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+                case.history([(minute, 6370 - minute) for minute in range(0, 61, 10)])
+                _ = case.alert()
+                case.phone.reset_mock()
+                case.phone.return_value = quota_alert.PushFailed("fixture phone offline")
+                at = case.now + timedelta(hours=1)
+                log = case.alert(at, balance="6310")
+                fresh, = case.zero_pushes()
+                entry = next(item for item in catalog() if item.id == "quota.codex_credits_forecast")
+                run_out = at + timedelta(minutes=6310)
+                expected_message = f"6,310 credits left; they run out about {run_out:%a %H:%M}."
+                self.assertEqual(fresh, render_entry(entry, fresh.values))
+                self.assertEqual((fresh.sender, fresh.title, fresh.body, fresh.action),
+                                 ("quota_alert", "codex1 is running on paid credits", expected_message, NoActionRequired()))
+                self.assertIn(expected_message, "\n".join(log))
+                self.assertIn(fresh.values["destination"], "\n".join(log))
+                reset = quota_alert.reset_display(refusals.KnownReset(case.now + timedelta(days=2)))
+                self.assertIn(reset, fresh.values["destination"])
+                with quota_alert.state_file() as state:
+                    episode = state.get("codex_zero", {})["codex1"]
+                    self.assertEqual(episode.get("forecast_phone"), "due")
+                    episode["forecast_notice"] = {"id": fresh.id, "values": {**fresh.values,
+                        "destination": "When they run out, Codex work moves to Claude until the reset."}}
+                case.phone.reset_mock()
+                case.phone.return_value = quota_alert.PushSent()
+                retry_log = case.alert(at + timedelta(minutes=2), balance="6310")
+                retry, = case.zero_pushes()
+                self.assertEqual(retry, fresh)
+                self.assertIn("quota forecast_phone codex1 -> user: sent", retry_log)
+                self.assertNotIn("claude", "\n".join([*log, *retry_log, *retry.values.values()]).lower())
+                case.swap.assert_not_called()
+                case.relay.assert_not_called()
+
+    def test_credits_off_notices_ignore_unproved_work_on_first_delivery_and_timer_retry(self) -> None:
+        outcomes = ("work moves to Claude", "we're in self-actualize mode; worker work moves to claude3")
+        for saved_outcome in (None, *outcomes):
+            with self.subTest(saved=saved_outcome), ExitStack() as scope:
+                case = set_up_fixture(scope.callback, support.CodexZeroEpisodeFixture())
+                role = support.manual_role_name("unit")
+                _ = scope.enter_context(support.manual_quota_role(role))
+                case.select_units("claude3")
+                _ = case.note(1, "off")
+                reset = (case.now + timedelta(days=2)).isoformat()
+                stamp = case.now.isoformat(timespec="seconds")
+                saved: dict[str, object] = {"accepted_unit_work": [{
+                    "source_account": "codex1", "weekly_reset": reset, "assignment_id": "fixture-unrelated-work",
+                    "unit": role, "native_session": "fixture-unrelated-session", "native_account": "codex3",
+                }]}
+                if saved_outcome is not None:
+                    saved["codex_zero"] = {"codex1": quota_alert.CodexZeroEpisode(since=stamp,
+                        weekly_reset=reset, credits="off", phone="due", forecast_at=stamp,
+                        notice={"id": "quota.codex_workers_stay", "values": {"account": "codex1", "outcome": saved_outcome}})}
+                _ = quota_alert.STATE.write_text(json.dumps(saved))
+                case.phone.return_value = quota_alert.PushFailed("fixture phone offline")
+
+                log = case.alert()
+                current, = case.zero_pushes()
+                entry = next(item for item in catalog() if item.id == "quota.codex_workers_stay")
+                self.assertEqual(current, render_entry(entry, current.values))
+                self.assertTrue(current.values["outcome"].startswith("workers wait for Codex capacity")
+                                or current.values["outcome"] == "Codex workers are paused.", current.values)
+                self.assertIn(f"quota zero codex1: {current.title}", log)
+                self.assertEqual(current.action, NoActionRequired())
+                for unproved in ("claude3", "codex3", "accepted work"):
+                    self.assertNotIn(unproved, current.title)
+
+                with quota_alert.state_file() as state:
+                    episode = state.get("codex_zero", {})["codex1"]
+                    self.assertEqual(episode["phone"], "due")
+                    episode["notice"] = {"id": "quota.codex_workers_stay",
+                                         "values": {"account": "codex1", "wait_until": reset}}
+
+                retried = support.run_quota_entry(case, "natedev", "timer")
+                self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+                self.assertIn(f"phone {current.id}: {current.title}", retried.stdout)
+                self.assertIn("quota phone codex1 -> user: sent", retried.stdout)
+                for unproved in ("claude3", "codex3", "accepted work"):
+                    self.assertNotIn(unproved, retried.stdout)
+                case.swap.assert_not_called()
+
+
+class ManualQuotaRecoveryTests(support.CodexZeroEpisodeFixture):
+    def test_mac_moves_workers_to_a_second_account_without_systemd(self) -> None:
+        name = support.manual_role_name("worker")
+        note = self.note(1, "off")
+        selection = self.readings(self.now, spare_accounts=((2, 50, "0"),))
+        owner = selection.selected_account
+        assert isinstance(owner, agent_accounts.KnownCodexAccount)
+        target = self.root / ".codex"
+        report = next(reading.report for reading in selection.checked_homes if reading.home == target)
+        choice = accounts.PickedAccount("codex2", target, 50, refusals.NoResetKnown())
+        registry = conf.path("models")
+        saved = registry.read_bytes()
+        child_scope: list[tuple[str, str]] = []
+
+        def record_child(_command: list[str], *, env: dict[str, str] | None = None, **_options: object) -> None:
+            environment = os.environ if env is None else env
+            child_scope.append((environment["HOME"], environment["QUOTA_TEST_ROLE"]))
+
+        with (support.manual_quota_role(name),
+              mock.patch("socket.gethostname", return_value="mac"),
+              mock.patch.dict(os.environ),
+              mock.patch.object(shutil, "which", return_value=None),
+              mock.patch.object(accounts, "pick", return_value=choice),
+              mock.patch.object(accounts, "_codex_live", return_value=report),
+              mock.patch.object(accounts, "_launch_worker_moves", wraps=support.REAL_LAUNCH_WORKER_MOVES),
+              mock.patch.object(subprocess, "Popen", side_effect=record_child) as launch):
+            _ = os.environ.pop("SHUTDOWN_SYSTEMD_RUN", None)
+            result = quota_alert.blocked([note], owner, self.now, selection=selection,
+                window=refusals.KnownWindow("weekly"))
+        launch.assert_called_once()
+        request, = [move for move in moves.read_moves() if move["kind"] == "requested"]
+        command = cast(list[str], launch.call_args.args[0])
+        self.assertEqual(Path(command[1]).name, "accounts.py")
+        self.assertEqual(command[2:], ["move", "workers", "codex2", "--follow-role",
+                                      "--why", request["why"], "--cause", "refusal"])
+        self.assertIs(cast(object, launch.call_args.kwargs["start_new_session"]), True)
+        self.assertEqual(child_scope, [(str(self.root), name)])
+        self.assertEqual(self.broadcasts.commands, [])
+        self.assertTrue(any(line.startswith("workers moved from codex1 to codex2:") for line in result.lines))
+        self.assertEqual(accounts.role_account("workers"), accounts.CodexWorkersAccount("codex2", target))
+        self.assertEqual(registry.read_bytes(), saved)
+
+    def test_marked_refusal_timer_starts_only_private_commands(self) -> None:
+        from scripts.accounts import refusal_watch
+        from scripts.agents import stop_resume
+        from scripts.herdr import turn_end
+        from scripts.maintenance import agent_notes_job
+
+        name = support.manual_role_name("worker")
+        note = self.note(1, "off")
+        selection = self.readings(self.now)
+        owner = selection.selected_account
+        assert isinstance(owner, agent_accounts.KnownCodexAccount)
+
+        def report_refusal() -> list[str]:
+            return quota_alert.blocked([note], owner, self.now, selection=selection,
+                window=refusals.KnownWindow("weekly")).lines
+
+        with (support.manual_quota_role(name),
+              mock.patch("socket.gethostname", return_value=role_map.ROLE_MAP_HOST),
+              mock.patch.object(sys, "argv", ["agent_notes_job.py", "--part", "refusals"]),
+              mock.patch.object(turn_end, "report_quota_refusals", side_effect=report_refusal) as stopped,
+              mock.patch.object(refusal_watch, "run", return_value=[]) as general,
+              mock.patch.object(stop_resume, "detached_moves", wraps=stop_resume.detached_moves) as detached,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(agent_notes_job.main(), 0)
+        stopped.assert_called_once_with()
+        general.assert_not_called()
+        detached.assert_not_called()
+        self.assertIn("quota refusal codex1 -> user: sent", output.getvalue())
+        self.assertEqual(self.broadcasts.stops, [["worker_capacity.py", "stop"]])
+        for command in self.broadcasts.commands:
+            self.assertIn(f"--setenv=HOME={self.root}", command)
+            self.assertIn(f"--setenv=QUOTA_TEST_ROLE={name}", command)
+
+    def test_no_worker_mode_and_same_family_move_use_private_detached_commands(self) -> None:
+        note = self.note(1, "off")
+        role = support.manual_role_name("unit")
+        registry = conf.path("models")
+        before = (registry.read_bytes(), registry.stat().st_mtime_ns)
+        scripts = Path(__file__).resolve().parents[1]
+        scope_id = hashlib.sha256(os.fsencode(self.root)).hexdigest()[:12]
+        systemd = str(self.root / "fixture-systemd-run")
+        paths = {
+            "HOME": str(self.root), "QUOTA_TEST_ROLE": role, "XDG_STATE_HOME": str(self.root / "state"),
+            "XDG_CONFIG_HOME": str(self.root / "config"), "CONF_DIR": str(registry.parent),
+            "STAFF_FILE": str(self.root / "staff.json"), "AGENT_NOTES_DIR": str(self.root),
+            "CLAUDE_CONFIG_DIR": str(self.root / "claude"), "CODEX_HOME": str(self.root / ".codex1"),
+        }
+        flags = [f"--setenv={key}={value}" for key, value in paths.items()]
+        base = [systemd, "--user", "--collect", "--quiet", "--no-block", "--expand-environment=no"]
+        working = f"--working-directory={scripts.parent}"
+        python = str(scripts / "lib/py")
+
+        with (mock.patch("socket.gethostname", return_value=role_map.ROLE_MAP_HOST),
+              mock.patch.dict(os.environ, {**paths, "SHUTDOWN_SYSTEMD_RUN": systemd}, clear=True)):
+            readings = self.readings(self.now)
+            owner = readings.selected_account
+            assert isinstance(owner, agent_accounts.KnownCodexAccount)
+            result = quota_alert.blocked([note], owner, self.now, selection=readings, window=refusals.KnownWindow("weekly"))
+            self.assertIsInstance(result, quota_alert.RefusalRecordedAndRouted)
+            with quota_alert.state_file() as state:
+                self.assertTrue(state.get("no_worker_mode"))
+            broadcast, stop = self.broadcasts.commands
+            delivery = next(arg for arg in broadcast if arg.startswith("--setenv=BROADCAST_DELIVERY_ID="))
+            self.assertRegex(delivery, r"^--setenv=BROADCAST_DELIVERY_ID=[0-9a-f]{32}$")
+            message = quota_state.no_worker_notice()
+            self.assertEqual(broadcast, [*base, working, *flags, delivery, "--", python,
+                                        str(scripts / "production/broadcast.py"), "--here", "--from",
+                                        quota_alert.NO_WORKER_MODE_SENDER, "--showrunners", message, "--units", message])
+            self.assertEqual(stop, [*base, f"--unit={quota_alert.WORKER_STOP_UNIT}-test-{scope_id}",
+                                    working, *flags, "--", python, str(scripts / "production/worker_capacity.py"), "stop"])
+            _ = self.alert()
+            with quota_alert.state_file() as state:
+                self.assertEqual(state.get("codex_zero", {})["codex1"]["credits"], "off")
+            self.broadcasts.commands.clear()
+            recover_at = self.now + timedelta(minutes=2)
+            readings = self.readings(recover_at, spare_left=50)
+            spare = next(reading.report for reading in readings.checked_homes if reading.home == self.root / ".codex")
+            with mock.patch.object(accounts, "_codex_live", return_value=spare):
+                _ = self.alert(recover_at, spare_left=50)
+            worker_move, = [command for command in self.broadcasts.commands if str(scripts / "accounts/accounts.py") in command]
+            request, = [item for item in moves.read_moves() if item["kind"] == "requested"]
+            self.assertEqual(worker_move, [*base, f"--unit=accounts-workers-move-test-{scope_id}", working, *flags,
+                                          "--", python, str(scripts / "accounts/accounts.py"), "move", "workers",
+                                          "codex2", "--follow-role", "--why", request["why"], "--cause", "refusal"])
+            selected = accounts.role_account("workers")
+            assert isinstance(selected, accounts.CodexWorkersAccount)
+            self.assertEqual(selected.label, "codex2")
+
+            self.broadcasts.commands.clear()
+            _ = quota_alert.run_workers_next_moves(self.readings(recover_at, selected=2, left=50), recover_at)
+            retry, = self.broadcasts.commands
+            self.assertEqual(retry, [*worker_move[:-1], "auto"])
+
+        self.swap.assert_not_called()
+        self.assertEqual((registry.read_bytes(), registry.stat().st_mtime_ns), before)
+
+    def test_closed_legacy_fallback_with_credits_off_recovers_on_codex(self) -> None:
+        _ = self.note(1, "off")
+        readings = self.readings(self.now)
+        owner = readings.selected_account
+        assert isinstance(owner, agent_accounts.KnownCodexAccount)
+        _ = support.seed_legacy_family_change(owner, self.now, "restoration")
+        saved = cast(dict[str, object], json.loads(quota_alert.STATE.read_text()))
+        stamp = self.now.isoformat(timespec="seconds")
+        reset = (self.now + timedelta(days=2)).isoformat()
+        saved["codex_zero"] = {"codex1": quota_alert.CodexZeroEpisode(since=stamp,
+            weekly_reset=reset, credits="off", phone=stamp, forecast_at=stamp,
+            notice={"id": "quota.codex_workers_stay", "values": {"account": "codex1", "outcome": "work moves to Claude"}})}
+        _ = quota_alert.STATE.write_text(json.dumps(saved))
+        registry = conf.path("models")
+        before = registry.read_bytes(), registry.stat().st_mtime_ns
+
+        with (mock.patch("socket.gethostname", return_value=role_map.ROLE_MAP_HOST),
+              mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": support.manual_role_name("unit")})):
+            _ = self.alert()
+            self.swap.assert_not_called()
+            at = self.now + timedelta(minutes=2)
+            readings = self.readings(at, spare_left=50)
+            spare = next(reading.report for reading in readings.checked_homes if reading.home == self.root / ".codex")
+            with mock.patch.object(accounts, "_codex_live", return_value=spare):
+                _ = self.alert(at, spare_left=50)
+            selected = accounts.role_account("workers")
+
+        assert isinstance(selected, accounts.CodexWorkersAccount)
+        self.assertEqual(selected.label, "codex2")
+        self.swap.assert_not_called()
+        self.assertEqual((registry.read_bytes(), registry.stat().st_mtime_ns), before)
 
 
 class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
@@ -217,7 +480,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         assert isinstance(identity, agent_accounts.KnownCodexAccount)
         with mock.patch.object(accounts, "pick", wraps=accounts.pick) as pick:
             _ = quota_alert.blocked([self.note(1, left=80)], identity, self.now,
-                codex_readings=readings, window=refusals.KnownWindow("weekly"))
+                selection=readings, window=refusals.KnownWindow("weekly"))
         pick.assert_not_called()
         self.swap.assert_not_called()
         self.assertEqual(accounts.role_account("workers").label, "codex1")
@@ -982,7 +1245,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         identity = readings.selected_account
         assert isinstance(identity, agent_accounts.KnownCodexAccount)
         with mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST):
-            _ = quota_alert.blocked([self.note(1)], identity, self.now, codex_readings=readings,
+            _ = quota_alert.blocked([self.note(1)], identity, self.now, selection=readings,
                                     window=refusals.KnownWindow("weekly"))
             self.assertEqual(self.broadcasts.stops, [["worker_capacity.py", "stop"]])
             # The refusal stays unresolved while the account has no allowance and no balance.
@@ -1129,7 +1392,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         self.assertEqual([entry for entry in moves.read_moves() if entry["kind"] == "no room"], [])
         self.assertTrue(any(entry["kind"] == "failed" and entry["reason"] == cause for entry in moves.read_moves()))
 
-    def test_codex_catalog_examples_equal_the_notices_emitted_for_their_scenarios(self) -> None:
+    def test_legacy_codex_catalog_examples_equal_notices_emitted_for_their_scenarios(self) -> None:
         """F005: reviewed example values must be the values the real alert pass emits."""
         from scripts.notify.push_texts import catalog, render_entry
         from scripts.whoami import run_out
@@ -1148,6 +1411,8 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
                 if entry.id not in ids:
                     continue
                 for example in entry.examples:
+                    if example.name.startswith("manual_"):
+                        continue
                     with self.subTest(id=entry.id, example=example.name):
                         quota_alert.STATE.unlink(missing_ok=True)
                         moves.store_file().unlink(missing_ok=True)

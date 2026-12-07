@@ -887,7 +887,7 @@ always=always-there
         accounts.set_role("workers", "codex2")
         readings = self.alert_readings([outgoing, current], self.now)
         refusing = agent_accounts.KnownCodexAccount(self.root / "outgoing", "old@example.invalid", "codex1")
-        lines = quota_alert.blocked([outgoing, current], refusing, self.now, codex_readings=readings)
+        lines = quota_alert.blocked([outgoing, current], refusing, self.now, selection=readings).lines
         self.assertEqual((self.pushed, self.sent), ([], []))
         self.assertIn("quota status codex1: Codex refused work on codex1, the outgoing account. Nothing switched to Claude.", lines)
         with quota_alert.state_file() as state:
@@ -1026,7 +1026,7 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
         owner = self.readings(self.now).selected_account
         assert isinstance(owner, agent_accounts.KnownCodexAccount)
         with mock.patch.object(accounts, "pick", return_value=accounts.NoAccountWithRoom(accounts.NoResetKnown(), ())):
-            _ = quota_alert.blocked([self.note(1)], owner, self.now, codex_readings=self.readings(self.now))
+            _ = quota_alert.blocked([self.note(1)], owner, self.now, selection=self.readings(self.now))
 
         def fail_one(editor: str, *arguments: str) -> str | None:
             if arguments == ("design_roles", "codex"):
@@ -1069,8 +1069,8 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
         with mock.patch.object(accounts, "pick", return_value=accounts.NoAccountWithRoom(accounts.NoResetKnown(), ())):
             with mock.patch.object(quota_alert, "_record_claude_switch", side_effect=Killed()):
                 with self.assertRaises(Killed):
-                    _ = quota_alert.blocked([self.note(1)], owner, later, codex_readings=self.readings(later))
-            _ = quota_alert.blocked([self.note(1)], owner, later, codex_readings=self.readings(later))
+                    _ = quota_alert.blocked([self.note(1)], owner, later, selection=self.readings(later))
+            _ = quota_alert.blocked([self.note(1)], owner, later, selection=self.readings(later))
         self.assertEqual(self.read_assignments()["direct"], "claude")
         with quota_alert.state_file() as state:
             fallback = state["fallback"]
@@ -1089,7 +1089,7 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                 owner = self.readings(at).selected_account
                 assert isinstance(owner, agent_accounts.KnownCodexAccount)
                 with mock.patch.object(accounts, "pick", return_value=accounts.NoAccountWithRoom(accounts.NoResetKnown(), ())):
-                    _ = quota_alert.blocked([self.note(1)], owner, at, codex_readings=self.readings(at))
+                    _ = quota_alert.blocked([self.note(1)], owner, at, selection=self.readings(at))
                 before = len([row for row in moves.read_journal() if row["kind"] == "routed back"])
                 later = at + timedelta(minutes=1)
                 with mock.patch.object(moves, "append_routing", side_effect=fault):
@@ -1116,7 +1116,7 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
         owner = self.readings(self.now).selected_account
         assert isinstance(owner, agent_accounts.KnownCodexAccount)
         with mock.patch.object(accounts, "pick", return_value=accounts.NoAccountWithRoom(accounts.NoResetKnown(), ())):
-            _ = quota_alert.blocked([self.note(1)], owner, self.now, codex_readings=self.readings(self.now))
+            _ = quota_alert.blocked([self.note(1)], owner, self.now, selection=self.readings(self.now))
         _ = quota_alert.notice(lambda: quota_alert.OWNER)
         append = moves.append_routing
 

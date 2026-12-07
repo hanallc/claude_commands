@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import unittest
+from unittest import mock
 import json
 import shutil
 from datetime import timedelta
 from typing import cast
+from scripts.lib import conf
+from scripts.whoami import agent_accounts
 from scripts.whoami import quota_alert_test_support as support
 from scripts.whoami import quota_alert
 
@@ -14,6 +18,22 @@ setUpModule = support.setUpModule
 
 
 class QuotaAlertTests(support.SeededQuotaReminderFixture):
+    def test_manual_refresh_reports_allowance_and_closes_legacy_state_silently(self) -> None:
+        note = self.note("codex1.md", "active", "80")
+        owner = self.alert_readings([note], self.now).selected_account
+        assert isinstance(owner, agent_accounts.KnownCodexAccount)
+        expected = support.seed_legacy_family_change(owner, self.now - timedelta(minutes=1), "restoration")
+        registry = conf.path("models")
+        before = (registry.read_bytes(), registry.stat().st_mtime_ns)
+        with mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": support.manual_role_name("unit")}):
+            lines = self.refresh([note], "fixture", self.now)
+        self.assertIn(f"codex1: 80% left, resets {note.get('resets')}", lines)
+        self.assertIn("notes refreshed; nobody was told", lines)
+        self.assertEqual((self.sent, self.pushed, self.noted, list(self.broadcasts)), ([], [], [], []))
+        self.assertEqual((registry.read_bytes(), registry.stat().st_mtime_ns), before)
+        saved = cast(quota_alert.StoredState, json.loads(quota_alert.STATE.read_text()))
+        self.assertEqual(saved.get("closed_family_changes"), expected)
+
     def test_selected_allowance_restores_assignments_despite_low_weekly_episode(self) -> None:
         for enabled in (True, False):
             with self.subTest(no_worker_mode=enabled):
