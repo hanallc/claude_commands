@@ -19,7 +19,7 @@ from unittest import mock
 
 from scripts.build_targets.target_config import SshTarget
 from scripts.disks import cleanup_old_folders
-from scripts.lib import build_folders, cargo_output, conf, conf_fixture, removal_guard, scratch, session_move
+from scripts.lib import build_folders, build_folders_test_support, cargo_output, conf, removal_guard, scratch, session_move
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test import eligibility, offload
@@ -46,7 +46,7 @@ class RemovalGuardTests(unittest.TestCase):
         self.target.mkdir(parents=True)
         self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.home), "CONF_DIR": str(self.fixture),
                                                      "XDG_CONFIG_HOME": str(self.home / ".config")}))
-        _ = self.config.write_text(conf_fixture.worktree_build_root_settings(self.root)
+        _ = self.config.write_text(build_folders_test_support.worktree_build_root_settings(self.root)
                                    + f"roots.workspace={self.home / 'worktrees'}\n"
                                    + "# range: 0.001..60\nlocks.probe_wait_seconds=0.25\n"
                                    + "# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n")
@@ -128,7 +128,7 @@ class RemovalGuardTests(unittest.TestCase):
     def test_repository_names_require_configured_registered_main_checkouts(self) -> None:
         configured = self.checkout_with_origin(self.home / "configured", "nixos")
         wrong = self.checkout_with_origin(self.home / "wrong", "another")
-        staff_only = self.checkout_with_origin(self.home / "rust/staff-only", "staff-only")
+        staff_only = self.checkout_with_origin(self.home / "staff-only", "staff-only")
         self.staff_unit("unit", staff_only)
         unregistered = self.checkout_with_origin(self.home / "unregistered", "unregistered")
         self.git(unregistered, "config", "core.bare", "true")
@@ -152,6 +152,20 @@ class RemovalGuardTests(unittest.TestCase):
                     with self.assertRaises(removal_guard.Refused) as refusal, guard.check(output):
                         self.fail("the guard approved the folder")
                     self.assertIs(refusal.exception.reason, removal_guard.RefusalReason.UNAPPROVED_REPO)
+
+    def test_a_repo_under_rust_is_approved_with_no_key(self) -> None:
+        rust = self.checkout_with_origin(self.home / "rust/cargo-liner", "cargo-liner")
+        _ = self.checkout_with_origin(self.home / "rust/renamed", "another")
+        keyed = self.checkout_with_origin(self.home / "elsewhere/nixos", "nixos")
+        _ = self.checkout_with_origin(self.home / "rust/nixos", "nixos")
+        _ = write_config_fixture(self.config, f"main_checkout.nixos={keyed}\n")
+        self.assertEqual(build_folders.verified_main_checkouts(), {"cargo-liner": rust, "nixos": keyed})
+        self.staff_unit("unit", rust)
+        guard = removal_guard.read(mount_reader=lambda: (Path("/"), self.root), build_top=self.root)
+        output = self.root / "cargo-liner/unit/short"
+        output.mkdir(parents=True)
+        with guard.check(output) as checked:
+            self.assertIs(checked.form, removal_guard.Form.SHORT)
 
     def test_malformed_main_checkout_key_does_not_hide_valid_names(self) -> None:
         valid = self.checkout_with_origin(self.home / "sample", "sample")

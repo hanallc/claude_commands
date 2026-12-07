@@ -7,12 +7,13 @@ from pathlib import Path
 import re
 import subprocess
 
-from scripts.aws_target import ledger, remote, spot_end, teardown
+from scripts.aws_target import ledger, remote, teardown
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, aws_error_code
 from scripts.aws_target.config import gate_regions
 from scripts.lib.atomic_file import write_text_atomic
 
 
+LIVE_BOX_STATES = 'pending,running,stopping,stopped,shutting-down'
 STACK_NAMES = 'regional-stacks.json'
 STACK_DIGESTS = 'regional-stack-digests.json'
 
@@ -172,7 +173,7 @@ def _preflight(api: AwsCli, stack: SavedGateStack, allowed: dict[str, str]) -> S
         raise RetirementRefused('The stack has no gate security group to check for pending Spot requests.')
     instances = _read(api, 'ec2', 'describe-instances', '--filters',
                       'Name=tag:Workload,Values=cloud-claude-gate',
-                      'Name=instance-state-name,Values=' + spot_end.LIVE_BOX_STATES)
+                      'Name=instance-state-name,Values=' + LIVE_BOX_STATES)
     if any(ledger.rows(group, 'Instances') for group in ledger.rows(instances, 'Reservations')):
         raise RetirementRefused('A gate instance remains in the region.')
     for group in groups:

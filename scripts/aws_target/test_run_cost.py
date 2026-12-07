@@ -45,7 +45,7 @@ class SettledSpotHoursTests(ledger_test_support.CostFixture):
         _ = (folder / (bill.day + '.json')).write_text(json.dumps(document))
 
     def check(self, end: datetime) -> run_cost.HoursCheck:
-        scope = run_cost.SpotHoursScope((self.size,), {})
+        scope = run_cost.SpotHoursScope((self.size,))
         checks = run_cost.day_hours_checks(ledger.CostLedger(self.state), self.day, end, self.region,
                                           'm7a.4xlarge', scope, Decimal('0.15'),
                                           settlement=aws_config.read_settings(self.settings))
