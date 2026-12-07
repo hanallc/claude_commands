@@ -412,13 +412,16 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                                          + conf_fixture.main_checkout_setting("origin", self.checkout)
                                          + "locks.probe_wait_seconds=0.05\nlocks.probe_retry_seconds=0.005\n")
                 trees = {f"{unit}-work": workspace / "origin" / unit / "work" for unit in ("landed", "dirty", "absent")}
+                outputs: dict[str, Path] = {}
                 for unit in ("landed", "dirty", "absent"):
                     branch = f"{unit}-work"
                     tree = trees[branch]
                     with mock.patch.dict(os.environ, self.env):
+                        layout = worktrees.output_record("origin", unit, "work")
                         made = worktrees.create_checkout(
                             tree, self.checkout, build_folders.NewWorktreeBranch(branch, "HEAD"),
-                            worktrees.output_record("origin", unit, "work"), owner=unit, merge_branch="production")
+                            layout, owner=unit, merge_branch="production")
+                    outputs[branch] = layout.output
                     self.assertEqual(made, tree)
                     _ = self.git("merge", "--ff-only", checkpoint, cwd=tree)
                     _ = self.git("push", "-u", "origin", branch, cwd=tree)
@@ -436,6 +439,8 @@ done
 """)
                 else:
                     _ = self.git("worktree", "remove", str(absent))
+                # A record ends only after its output goes; worktrees.py finish removes the output first.
+                shutil.rmtree(outputs["absent-work"])
                 self.assertNotIn(checkpoint, self.git("rev-list", "main", cwd=self.origin).splitlines())
                 self.write(trees["dirty-work"], "src/alpha.txt", "uncommitted work\n")
                 retained = self.git("rev-parse", "HEAD")

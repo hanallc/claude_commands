@@ -19,7 +19,8 @@ It verifies that the checkout belongs to the recorded repository.
 It refuses an unrecorded checkout or a detached HEAD.
 
 Landed cleanup reports the checkout and its assigned output for manual review.
-It keeps the worktree record until the checkout and its Git registration are absent.
+It keeps the worktree record until the checkout, its Git registration and its build output are absent.
+The record is the only route that finds the output, so `worktrees.py finish` can still remove it.
 If worktree setup fails, the checkout stays for review.
 
 Worktree creation releases its source lease before it prepares the target link and calls `write_record()`.

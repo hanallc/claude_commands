@@ -296,10 +296,7 @@ class FinishExit(Enum):
 
 def output_folder(record: worktree_records.WorktreeRecord) -> Path | None:
     """The build output of the worktree when it exists."""
-    if not isinstance(record.layout, worktree_records.RecordedWorktreeOutput):
-        return None
-    output = worktrees.checked_output(record.layout)
-    return output if os.path.lexists(output) else None
+    return worktrees.present_output(record.layout)
 
 
 def output_lease_use(output: Path) -> str:

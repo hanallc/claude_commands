@@ -5316,7 +5316,8 @@ for path in paths:
         reported = self.command(self.root, [*command, "origin"])
         self.assertEqual(reported.returncode, 0, reported.stdout + reported.stderr)
         self.assertIn(f"kept for a manual removal list: {output}", reported.stderr)
-        self.assertFalse(record.exists())
+        # The record stays while the output stays, so worktrees.py finish can still find the output.
+        self.assertEqual(record.read_bytes(), saved)
 
     def test_remove_checks_git_registration_for_a_missing_checkout_without_a_record(self) -> None:
         self.layout_fixture()
@@ -6178,6 +6179,29 @@ raise SystemExit(2)
 
         self.assert_ended(tree, branch)
         self.assertFalse(path.exists())
+
+    def test_end_landed_keeps_an_absent_record_while_its_output_stays(self) -> None:
+        # The record is the only route to the output, so the cleanup keeps it until the output goes.
+        self.layout_fixture(source=self.repository)
+        tree, branch = self.trees / "origin/demo/probe", "demo-probe"
+        with patch.dict(os.environ, self.environment, clear=True):
+            layout = worktrees.output_record("origin", "demo", "probe")
+            _ = worktrees.create_checkout(tree, self.repository, build_folders.NewWorktreeBranch(branch, "HEAD"),
+                                          layout, owner="demo", merge_branch="integration")
+        _ = (layout.output / "artifact").write_text("build output")
+        _ = self.on_main(tree, branch)
+        _ = self.git(self.repository, "worktree", "remove", str(tree))
+        record = self.record_path(tree).read_bytes()
+
+        self.assertEqual(self.finish_landed(), [{
+            "kind": "Kept", "path": str(tree),
+            "detail": f"its build output {layout.output} stays; worktrees.py finish {tree} removes it"}])
+        self.assertEqual(self.record_path(tree).read_bytes(), record)
+        self.assertEqual((layout.output / "artifact").read_text(), "build output")
+
+        shutil.rmtree(layout.output)
+        self.assertEqual(self.finish_landed(), [{"kind": "Ended", "path": str(tree), "detail": branch}])
+        self.assertFalse(self.record_path(tree).exists())
 
     def finish_worktree(self, tree: Path, *, directories: tuple[Path, ...] = ()) -> subprocess.CompletedProcess[str]:
         """Run worktrees.py finish with a fixed process scan."""

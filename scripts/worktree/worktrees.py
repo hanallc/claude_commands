@@ -322,6 +322,14 @@ def unit_checkout_output(path: Path, repo: str, unit: str) -> RecordedWorktreeOu
     return output_record(repo, unit, name)
 
 
+def present_output(layout: RecordedWorktreeOutput | UnassignedOutput) -> Path | None:
+    """The recorded build output when it is still on disk."""
+    if not isinstance(layout, RecordedWorktreeOutput):
+        return None
+    output = checked_output(layout)
+    return output if os.path.lexists(output) else None
+
+
 def checked_output(layout: RecordedWorktreeOutput) -> Path:
     """Confirm that the recorded output still names its own build folder."""
     output = layout.output
@@ -1056,6 +1064,9 @@ def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Advertis
     registered = worktree_branches(repo)
     if os.path.lexists(path) or path in registered:
         return Kept(path, "the worktree returned during cleanup")
+    if output := present_output(record.layout):
+        # The record is the only route that finds this output again, so it stays until the output goes.
+        return Kept(path, f"its build output {output} stays; worktrees.py finish {path} removes it")
     if kept := check_landed_record(record, staff_record(), registered, keep_without_own_work=keep_without_own_work):
         return kept
     branch = record.branch
@@ -1486,7 +1497,7 @@ def remove_git_checkout(path: Path, repository: Path, *, force: bool = False, re
         report_output()
     if retain_checkout:
         report_retained_folder(path, reason)
-    elif not retain_record:
+    elif not retain_record and not present_output:
         names = checkout_publication_names(path, layout)
         with build_folders.hold_publication_names(names):
             if reason := build_folders.publication_removal_use(names):
