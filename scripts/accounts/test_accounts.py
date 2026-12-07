@@ -11196,7 +11196,7 @@ class PickerTests(unittest.TestCase):
         path = self.groups(units="claude1", showrunners="claude1")
         before = path.read_bytes()
         registry = conf.path("models")
-        _ = registry.write_text("[claude.families]\nfable=fable\n[roles]\nunit=claude:fable:high\n")
+        _ = registry.write_text("[claude.families]\nfable=fable\n[claude.agents]\nfable=high\n[roles]\nunit=claude:fable:high\n")
         self.store_fable("claude3", 60)
         claim_group = accounts.claim_group_selection
 
@@ -11217,12 +11217,31 @@ class PickerTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), before)
         move.assert_not_called()
 
+    def test_detached_mac_console_move_checks_the_new_local_quota_before_ssh(self) -> None:
+        path = self.groups()
+        before = path.read_bytes()
+        self.reading("Claude", "third@example.invalid", 60, 1)
+        with (patch.object(accounts, "datetime", PickerTime),
+              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map") as ssh,
+              patch.object(moves, "record_console_group_refusal") as record):
+            self.assertIsNone(accounts.stored_hand_move_capacity_refusal("units", "claude3", accounts.account_dir("claude3")))
+            self.reading("Claude", "third@example.invalid", 0, 1)
+            log = self.home / "move.log"
+            code, output, error = self.group_cli("console-group-move", "--log", str(log), "units", "claude3")
+        reason = "claude3 has 0% left this week. The units cannot move to it now."
+        self.assertEqual((code, output, error), (1, "", ""))
+        self.assertEqual(log.read_text(), f"{reason}\n")
+        self.assertEqual(path.read_bytes(), before)
+        ssh.assert_not_called()
+        record.assert_called_once_with("units", "claude3", reason)
+
     def test_mac_console_move_checks_capacity_before_reusing_a_selection(self) -> None:
         path = self.groups()
         selected = accounts.set_group_account("units", "claude3", why="another move selected the target")
         reading = accounts.read_role_map(fresh=True)
         before = path.read_bytes()
-        self.reading("Claude", "third@example.invalid", 0, 1)
+        self.reading("Claude", "third@example.invalid", 60, 1)
         target = accounts.MoveTargetReady(accounts.NamedAccount("claude3", accounts.account_dir("claude3")))
         requests: list[tuple[str, ...]] = []
 
@@ -11231,6 +11250,7 @@ class PickerTests(unittest.TestCase):
                 return "no"
             self.assertEqual(arguments[0], "role-map-write")
             requests.append(arguments)
+            self.reading("Claude", "third@example.invalid", 0, 1)
             with patch.object(role_map, "is_role_map_host", return_value=True):
                 code, output, error = self.group_cli(*arguments)
             self.assertEqual((code, error), (0, ""))
@@ -11251,27 +11271,48 @@ class PickerTests(unittest.TestCase):
         members.assert_not_called()
         record.assert_called_once_with("units", "claude3", reason)
 
-    def test_mac_console_move_returns_a_refusal_when_the_forwarded_write_times_out(self) -> None:
-        path = self.groups()
-        reading = accounts.read_role_map(fresh=True)
-        before = path.read_bytes()
+    def test_mac_console_move_checks_the_selection_when_the_write_reply_times_out(self) -> None:
         target = accounts.MoveTargetReady(accounts.NamedAccount("claude3", accounts.account_dir("claude3")))
-        with (patch.object(role_map, "is_role_map_host", return_value=False),
-              patch.object(role_map, "ssh_role_map", side_effect=subprocess.TimeoutExpired("ssh", 20)) as ssh,
-              patch.object(accounts, "read_role_map", return_value=reading),
-              patch.object(accounts, "check_move_target", return_value=target),
-              patch.object(accounts, "register_group_batch"),
-              patch.object(accounts, "finish_group_batch"),
-              patch.object(accounts, "group_move_members") as members,
-              patch.object(moves, "record_console_group_refusal") as record):
-            result = accounts.move_group("units", "claude3", initiator=moves.MoveInitiator.CONSOLE)
-        reason = "accounts: natedev refused units → claude3"
-        self.assertEqual(result, accounts.MoveRefused(reason))
-        ssh.assert_called_once()
-        self.assertEqual(ssh.call_args.args[0][2:], ("--check-move-capacity",))
-        self.assertEqual(path.read_bytes(), before)
-        members.assert_not_called()
-        record.assert_called_once_with("units", "claude3", reason)
+        for observed, detail in (
+            ("recorded", "natedev recorded the selection. Member moves did not start."),
+            ("different", "Check the current selection in Accounts before you retry."),
+            ("unavailable", "Could not read the selection on natedev."),
+        ):
+            with self.subTest(observed=observed):
+                _ = self.groups()
+                reading = accounts.read_role_map(fresh=True)
+                requests: list[tuple[str, ...]] = []
+
+                def remote_write(arguments: tuple[str, ...], *, record_timeout: bool = True) -> str:
+                    requests.append(arguments)
+                    with patch.object(role_map, "is_role_map_host", return_value=True):
+                        if arguments[0] == "role-map-write":
+                            self.assertEqual(arguments[2:], ("--check-move-capacity",))
+                            if observed == "recorded":
+                                self.assertEqual(self.group_cli(*arguments), (0, "", ""))
+                            elif observed == "different":
+                                _ = accounts.set_group_account("units", "claude3", why="A different move selected it.")
+                            raise subprocess.TimeoutExpired("ssh", 20)
+                        self.assertEqual(arguments, ("role-map-read",))
+                        self.assertFalse(record_timeout)
+                        if observed == "unavailable":
+                            raise subprocess.TimeoutExpired("ssh", 20)
+                        return role_map.encode_role_map(role_map.read_role_map(fresh=True))
+
+                with (patch.object(role_map, "is_role_map_host", return_value=False),
+                      patch.object(role_map, "ssh_role_map", side_effect=remote_write),
+                      patch.object(accounts, "read_role_map", return_value=reading),
+                      patch.object(accounts, "check_move_target", return_value=target),
+                      patch.object(accounts, "register_group_batch"),
+                      patch.object(accounts, "finish_group_batch"),
+                      patch.object(accounts, "group_move_members") as members,
+                      patch.object(moves, "record_console_group_refusal") as record):
+                    result = accounts.move_group("units", "claude3", initiator=moves.MoveInitiator.CONSOLE)
+                self.assertEqual(result, accounts.GroupMoveStartFailed(
+                    (), "claude3", "", f"The units move to claude3 is unconfirmed. {detail}\n", 1))
+                self.assertEqual([request[0] for request in requests], ["role-map-write", "role-map-read"])
+                members.assert_not_called()
+                record.assert_not_called()
 
     def test_console_move_matches_an_empty_meter_to_the_roles_model_family(self) -> None:
         opus = refusals.ModelFamily("opus")

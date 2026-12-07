@@ -19308,8 +19308,8 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             self.assertEqual(self.request(accounts_page.PAGE_PATH).body, b"new color")
 
     def test_accounts_move_now_refuses_the_latest_empty_quota_for_the_roles_model(self) -> None:
-        from scripts.accounts import accounts, next_moves
-        from scripts.agents import pane_record, restart, stop_resume
+        from scripts.accounts import accounts, next_moves, role_map
+        from scripts.agents import member_launch, pane_record, restart, stop_resume
 
         directory = self.root / ".claude2"
         registry = self.root / "models.conf"
@@ -19351,19 +19351,21 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                     self.assertEqual((status, json.loads(body)), (400, {"state": "capacity-refused", "reason": reason}))
             detach.assert_not_called()
 
-            _ = registry.write_text("[claude.families]\nfable=fable\nopus=opus\n\n[roles]\nshowrunner=claude:opus:high\n")
+            _ = registry.write_text("[claude.families]\nfable=fable\nopus=opus\n[claude.agents]\nopus=high\n"
+                                    + "[roles]\nshowrunner=claude:opus:high\n")
             status, body = self.post(accounts_page.PAGE_PATH, "group=showrunners&move_now=claude2", origin=origin)
             self.assertEqual((status, json.loads(body)), (200, {"state": "saved"}))
             detach.assert_called_once()
 
             _ = fixture_member("showrunner", name="active-runner")
-            _ = fixture_member("showrunner", name="retired-runner", doc=staff.WrappedDoc("natedev", self.root / "retired.md"))
-            for active_model, fallback, expected_status in (("opus", "fable", 200), ("wide", "opus", 400)):
-                with self.subTest(active_model=active_model):
+            routes = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude1"), "codex1")
+            for model, override, expected_status in (("fable", "opus", 400), ("opus", "fable", 200)):
+                with self.subTest(model=model, override=override):
                     _ = registry.write_text(
-                        "[claude.families]\nfable=fable\nopus=opus\nwide=claude-fable-5-2\n"
-                        + f"[roles]\nshowrunner=claude:{fallback}:high\nshowrunner.retired-runner=claude:{fallback}:high\n"
-                        + f"showrunner.active-runner=claude:{active_model}:high\n")
+                        "[claude.families]\nfable=fable\nopus=opus\n[claude.agents]\nfable=high\nopus=high\n"
+                        + f"[roles]\nshowrunner=claude:{model}:high\nshowrunner.active-runner=claude:{override}:high\n")
+                    with role_map.supplied_role_map(routes):
+                        self.assertEqual(member_launch.director_launch("showrunner").model, model)
                     detach.reset_mock()
                     status, body = self.post(accounts_page.PAGE_PATH, "group=showrunners&move_now=claude2", origin=origin)
                     self.assertEqual(status, expected_status)

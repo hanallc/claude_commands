@@ -224,7 +224,7 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
                 raise LaunchConfigurationRefused("the worker role is missing")
             settings = models_registry.worker_launch_settings(row.role.value, worker_family, configuration=configuration)
         elif row.kind in ("unit", "showrunner"):
-            settings = _director_settings(row.kind, configuration)
+            settings = director_launch_settings(row.kind, configuration)
         else:
             raise LaunchConfigurationRefused("the session has no configured role")
         group = moves.member_group(row)
@@ -240,7 +240,7 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
 def director_launch(role: DirectorRole) -> ConfiguredLaunch:
     """Read the role settings for a director before staff admission."""
     try:
-        settings = _director_settings(role, models_registry.current_launch_snapshot())
+        settings = director_launch_settings(role, models_registry.current_launch_snapshot())
         return _launch_settings(settings, role_map.read_role_map(),
                                 "units" if role == "unit" else "showrunners")
     except (OSError, ValueError) as error:
@@ -280,8 +280,9 @@ def producer_launch(name: str, *,
         raise LaunchConfigurationRefused(f"{name}: {' '.join(str(error).splitlines())}") from error
 
 
-def _director_settings(role: DirectorRole, configuration: models_registry.LaunchModelConfiguration
-                       ) -> models_registry.LaunchSettings:
+def director_launch_settings(role: DirectorRole, configuration: models_registry.LaunchModelConfiguration
+                             ) -> models_registry.LaunchSettings:
+    """Resolve the model and effort for a director launch."""
     return models_registry.launch_settings("production", "director" if role == "unit" else "showrunner",
                                            "claude", configuration=configuration)
 

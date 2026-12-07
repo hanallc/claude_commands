@@ -1900,13 +1900,14 @@ A reset time that has passed gets **The reset time has passed. Reload the page.*
 **Save** with **now** starts the CLI hand move in a detached process with the selected account as its target.
 The dialog disables **Save** for **now** when the target has 0% left for all models or for a model family the role uses.
 The red note names the target, the role, and the quota window that has 0% left.
-The model registry supplies each active director's model after alias resolution.
+The check uses the director launch resolver for the showrunners and units.
 The check uses the producer restart resolver for the producers.
 The server checks the current stored quota and model registry before it accepts **now**.
 If that check refuses the request, the hint shows the refusal and **Save** stays disabled for that target and timing.
 The reset and percent choices stay available under their usual rules.
 The POST returns when the launcher accepts the request.
 The detached command claims the move before it changes the selected account.
+On the Mac, the detached command checks the local quota before it requests approval.
 After it claims the group, the authority checks quota again before it writes or reuses the selection.
 The Moves card shows the console origin and reports a refusal if another move is active.
 When a short task such as the quota check holds the claim, the card shows **Now: Waits for the quota check to end.** until the move starts.
