@@ -1057,7 +1057,8 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                 retain_moved_questions and any(list_move_event(event)
                                                for event in review_events.decode(record.item.get('review_log', '')))):
             return
-        if not selection.includes(record.path, 'question/'+record.owner+'/'+record.path.name):
+        if (not selection.includes(record.path, question_record_key(record))
+                and not selection.includes(record.path, f'question/{record.owner}/{record.path.name}')):
             return
         item = question_item(record, members, unowned=unowned, zone=zone)
         if item.type in kinds:
@@ -1376,7 +1377,7 @@ def issue_item(issue: Issue, owner: staff.StaffId, members: staff.StaffSnapshot,
 
 
 def question_record_key(record: update_registration.QuestionRecord) -> str:
-    return f"question/{record.owner}/{record.path.name}"
+    return update_registration.staff_question_source_key(record)
 
 
 def investigation_record_key(record: investigation.Investigation) -> str:
@@ -1725,6 +1726,10 @@ def read_reply_target(root: Path, key: str, members: staff.StaffSnapshot) -> Rev
         owner = staff.StaffId(identity)
         if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', identity) and name == Path(name).name:
             store = record_store.RecordKind(kind)
+            if store is record_store.RecordKind.QUESTION and update_registration.is_refusal_question_file(name):
+                record = update_registration.read_filed_staff_question(owner, name, members)
+                if isinstance(record, update_registration.QuestionRecord) and question_record_key(record) == key:
+                    return question_item(record, members, zone=zone)
             member = members.by_id(owner)
             doc = record_store.local_document(member)
             current: tuple[Path, ...] = ()
