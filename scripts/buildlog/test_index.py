@@ -1913,12 +1913,16 @@ Summary [ 0.020s] 2 tests run: 2 passed, 1 skipped
         self.write(
             self.host_file,
             call("old"),
+            call("mac-zero-wall", target="mac", wall_s=0, ended_at="2026-10-02T12:01:00.125Z"),
             call(
                 "offloaded",
                 mac="declined",
                 mac_reason="no_tests",
                 local_reason="needs Linux filesystem semantics",
                 mac_s=12.5,
+                wait_s=16_200,
+                wall_s=300,
+                ended_at="2026-10-02T16:35:00.000Z",
             ),
         )
 
@@ -1929,6 +1933,7 @@ Summary [ 0.020s] 2 tests run: 2 passed, 1 skipped
                 "SELECT id, mac, mac_reason, local_reason, mac_s FROM calls ORDER BY id"
             ),
             [
+                ("mac-zero-wall", None, None, None, None),
                 (
                     "offloaded",
                     "declined",
@@ -1940,6 +1945,38 @@ Summary [ 0.020s] 2 tests run: 2 passed, 1 skipped
             ],
         )
         self.assertGreater(index.SCHEMA_VERSION, 23)
+        self.assertEqual(
+            self.rows("SELECT wait_s FROM calls WHERE id = 'offloaded'"),
+            [(16_200,)],
+        )
+        self.assertEqual(
+            [(key, *index.call_wait_and_run(call_s, linked_step_s)) for key, call_s, linked_step_s in
+             self.rows("SELECT id, call_s, linked_step_s FROM call_times ORDER BY id")],
+            [("mac-zero-wall", None, None), ("offloaded", None, None), ("old", None, None)],
+        )
+
+        mac_file = self.root / "mac" / "2026-10.jsonl"
+        mac_file.parent.mkdir()
+        self.write(
+            mac_file,
+            call("short-wall", host="mac", wall_s=34, ended_at="2026-10-02T12:00:34.000Z"),
+            step("mac-run", host="mac", call_id="offloaded", duration_s=300.0),
+            step("mac-long-step", host="mac", call_id="short-wall", duration_s=35.0),
+            step("mac-preparation", host="mac", call_id="mac-zero-wall", duration_s=10.25),
+            step("mac-test", host="mac", call_id="mac-zero-wall", duration_s=24.75),
+        )
+        _ = index.update()
+
+        self.assertEqual(
+            [(key, *index.call_wait_and_run(call_s, linked_step_s)) for key, call_s, linked_step_s in
+             self.rows("SELECT id, call_s, linked_step_s FROM call_times ORDER BY id")],
+            [
+                ("mac-zero-wall", 25.125, 35.0),
+                ("offloaded", 16_200.0, 300.0),
+                ("old", None, None),
+                ("short-wall", None, None),
+            ],
+        )
 
     def test_copy_call_fields_reach_index_and_old_records_read_as_null(self) -> None:
         self.write(
