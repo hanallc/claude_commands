@@ -6,6 +6,7 @@ import io
 import json
 import math
 import os
+import shlex
 import subprocess
 import tempfile
 import time
@@ -13,17 +14,20 @@ import unittest
 from collections.abc import Callable
 from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar, cast, override
 from unittest.mock import patch
 
-from scripts.accounts import role_map, worker_names
-from scripts.agents import remote, set_model, shutdown, worker_lifecycle
+from scripts.accounts import accounts, moves, role_map, worker_names
+from scripts.agents import remote, set_model, shutdown, stop_resume, test_stop_resume, worker_lifecycle
 from scripts.herdr import herdr, herdr_types
 from scripts.lib import conf_fixture, models_registry, registry_rows
+from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.message import codex_daemon
 from scripts.production import session_staff, staff, unit_lookup
+from scripts.production.staff_test_support import fixture_member
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 REGISTRY = """[producer_defaults]
@@ -56,6 +60,7 @@ OPUS_ID = "claude-opus-5-5"
 OPUS_COMMAND = f"/model {OPUS_ID}"
 DAEMON = codex_daemon.CodexDaemon(Path("/fixture"), Path("/fixture/control.sock"))
 PROFILE_FIXTURE = "i1716-00e4a339-3-"
+MOVE_FIXTURE = "i1716-00e4a339-l2487-"
 
 
 def codex_settings_record(thread: str, model: str, effort: str) -> str:
@@ -217,6 +222,7 @@ class SetModelTests(unittest.TestCase):
         _ = self.enterContext(patch.object(codex_daemon, "read_daemons", return_value=[]))
         _ = self.enterContext(patch.object(remote, "other_machine", return_value="mac"))
         _ = self.enterContext(patch.object(remote, "run_remote", side_effect=absent_peer))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=self.root / "moves.jsonl"))
 
     def native_pane_process(self, pane: str, kind: str, timeout: float, *,
                             pane_row: object = None) -> herdr.NativeAgentProcess:
@@ -561,6 +567,41 @@ class SetModelTests(unittest.TestCase):
                 self.assertEqual((resolved.kind, resolved.model, resolved.effort), (kind, slug, "high"))
         self.assertEqual(models_registry.launch_settings("direct", "test").effort, "medium")
 
+    def test_unit_move_passes_the_new_default_to_the_native_resume(self) -> None:
+        registry = REGISTRY.replace("director=opus:medium", "director=fable:medium")
+        _ = self.registry.write_text(registry)
+        with ExitStack() as scope:
+            case = test_stop_resume.StopResumeTests()
+            _ = scope.enter_context(patch.object(moves, "store_file", return_value=case.root / "moves.jsonl"))
+            _ = set_up_fixture(scope.callback, case)
+            config = Path(os.environ["CONF_DIR"])
+            _ = (config / "set_model.conf").write_bytes((self.registry.parent / "set_model.conf").read_bytes())
+            identity = case.entry["session_id"]
+            machine = remote.local_machine()
+            parent = fixture_member("showrunner", name=MOVE_FIXTURE + "parent",
+                                    doc=staff.LiveDoc(machine, case.root / "production.md"))
+            row = fixture_member("unit", name=MOVE_FIXTURE + "restart", parent=parent.id, runtime_id=identity,
+                                 worktree=staff.PresentWorktree(machine, case.root))
+            _ = staff.set_home(row.id, staff.SessionHome(case.root / ".claude3"))
+            self.assert_panes(self.invoke("units", "opus", "high"), 0, "100 percent\n")
+
+            def start(*pane_command: str) -> str:
+                command = shlex.split(pane_command[3])
+                account_index = command.index("exec") + 1
+                _ = accounts.exec_prepared_agent("claude", str(self.root / "claude"),
+                                                 command[account_index + 1:], dict(os.environ))
+                return ""
+
+            case.start.side_effect = start
+            with patch.object(os, "execvpe") as native:
+                moved = stop_resume.move(identity, "claude4", why="fixture move")
+            self.assertEqual(moved, stop_resume.ClaudeUp(identity, "w1:p2", "claude4"))
+            native.assert_called_once()
+            arguments = cast(list[str], native.call_args.args[1])
+            self.assertEqual(arguments[arguments.index("--model") + 1], "opus")
+            self.assertEqual(arguments[arguments.index("--effort") + 1], "high")
+            self.assertEqual(arguments[arguments.index("--resume") + 1], identity)
+
     def test_other_harness_is_named_and_receives_no_input(self) -> None:
         pane = self.row("brain", FakePane("codex", "Fixture history"))
         self.assert_panes(self.invoke("producers", "opus", "high", panes=(pane,)), 1, "brain: the session runs Codex. opus requires Claude.\n")
@@ -902,12 +943,97 @@ class SetModelTests(unittest.TestCase):
         process = herdr.NativeAgentProcess(herdr.EnvironmentThread(row.current_session), "fixture-start", {})
         with patch.object(FakeHerdr, "native_pane_process", return_value=process):
             self.assert_panes(self.invoke("producers", "opus", panes=((row, pane),)),
-                              1, "brain: the selected pane's Claude account is unresolved\n")
+                              1, "brain: the selected pane's Claude account is unresolved: the process home is unknown\n")
         self.assertEqual(FakeHerdr.calls, [])
         process = replace(process, environment={"CLAUDE_CONFIG_DIR": str(other)})
         with patch.object(FakeHerdr, "native_pane_process", return_value=process):
             self.assert_panes(self.invoke("producers", "opus", panes=((row, pane),)), 0, "100 percent\n")
         self.assertEqual(FakeHerdr.calls[0][-1], "/model claude-opus-5-6")
+
+    def move_record(self, row: staff.StaffRow) -> moves.TrackedMove:
+        now = datetime.now(timezone.utc)
+        member = moves.MoveMemberProgress(moves.MoveMember(row.id, row.name), moves.MemberMoving(now, "claude2"),
+                                          moves.MoveMemberKind.STAFF)
+        progress = moves.MoveProgress("a" * 32, "units", "claude2", "", moves.MoveInitiator.CONSOLE, now, (member,))
+        return moves.TrackedMove(progress, moves.own_claim_owner(), now)
+
+    def test_local_rollout_reports_only_a_running_move_for_the_staff_id(self) -> None:
+        name = MOVE_FIXTURE + "local"
+        member_row = replace(self.member(name, "unit"), id=staff.StaffId(name))
+        row, pane = self.row(name, FakePane("claude", "Fixture history"), member=member_row)
+        running = self.move_record(row)
+        member, = running.progress.members
+        queued = replace(running, progress=replace(running.progress, members=(replace(member, state=moves.MoveQueued()),)))
+        other = replace(row, id=staff.StaffId(MOVE_FIXTURE + "other"))
+        process_error = "pid 21: native registry identity is unavailable; process starts or exits"
+        unresolved = f"the selected pane's Claude account is unresolved: {process_error}"
+        move_reason = "an account move of this unit runs"
+        ended = replace(running, ended=running.updated)
+        expired = replace(running, remote_expires=running.updated - timedelta(seconds=1))
+        unrelated = self.move_record(other)
+        for label, before, during, expected in (
+            ("already moving", running, running, move_reason),
+            ("starts during update", queued, running, move_reason),
+            ("queued", queued, queued, unresolved),
+            ("ended", ended, ended, unresolved),
+            ("expired peer", expired, expired, unresolved),
+            ("other staff ID", unrelated, unrelated, unresolved),
+        ):
+            with self.subTest(label=label):
+                moves.write_move_progress(before)
+
+                def read_process(pane: str, kind: str, timeout: float) -> herdr.NativeAgentProcess:
+                    del pane, kind, timeout
+                    moves.write_move_progress(during)
+                    raise herdr.NativeRegistryChanging(process_error)
+
+                with patch.object(FakeHerdr, "native_pane_process", side_effect=read_process) as read:
+                    self.assert_panes(self.invoke("units", "opus", "high", panes=((row, pane),)),
+                                      1, f"{name}: {expected}\n")
+                self.assertEqual(read.call_count, 0 if label == "already moving" else 1)
+                self.assertEqual(moves.read_tracked_move(running.progress.batch_id),
+                                 before if label == "already moving" else during)
+        self.assertEqual(FakeHerdr.calls, [])
+
+    def test_peer_rollout_reports_a_move_that_starts_during_pane_checks(self) -> None:
+        name = MOVE_FIXTURE + "peer"
+        member = replace(self.member(name, "unit"), id=staff.StaffId(name))
+        row, pane = self.row(name, FakePane("claude", "Fixture history"), member=member)
+        moving = self.move_record(row)
+        record = staff.StaffSnapshot((row,))
+        peer_store = self.root / "peer" / "moves.jsonl"
+        reason = "pid 21: native registry identity is unavailable; process starts or exits"
+        for stage in ("observe", "apply"):
+            with self.subTest(stage=stage):
+                moves_path = peer_store.parent / "move-progress" / f"{moving.progress.batch_id}.json"
+                moves_path.unlink(missing_ok=True)
+
+                def read_labels(*, probe_address: bool) -> session_staff.SessionLabelObservations:
+                    del probe_address
+                    if stage == "observe":
+                        moves.write_move_progress(moving)
+                        return session_staff.SessionLabelObservations((), registry_failures=(reason,))
+                    return session_staff.SessionLabelObservations((pane,))
+
+                def read_process(pane: str, kind: str, timeout: float) -> herdr.NativeAgentProcess:
+                    del pane, kind, timeout
+                    moves.write_move_progress(moving)
+                    raise herdr.NativeRegistryChanging(reason)
+
+                def run_peer(arguments: list[str], *, limit: remote.RemoteCallLimit) -> tuple[int, str]:
+                    del limit
+                    out = io.StringIO()
+                    with (staff.supplied_snapshot(record), redirect_stdout(out),
+                          patch.object(moves, "store_file", return_value=peer_store),
+                          patch.object(unit_lookup, "observed_session_labels", side_effect=read_labels),
+                          patch.object(FakeHerdr, "native_pane_process", side_effect=read_process)):
+                        status = set_model.on_remote(arguments[1:])
+                    return status, out.getvalue()
+
+                with patch.object(remote, "run_remote", side_effect=run_peer) as peer:
+                    self.assert_panes(self.invoke("units", "opus", "high", absent=(row,)),
+                                      1, f"{name}: an account move of this unit runs\n")
+                self.assertEqual(peer.call_count, 1 if stage == "observe" else 2)
 
     def test_f008_the_ultra_composer_accepts_a_model_change(self) -> None:
         fixture = FakePane("codex", "Fixture history", marker="»", status="gpt-6.1-sol ultra")

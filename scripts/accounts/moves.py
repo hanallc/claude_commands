@@ -908,6 +908,35 @@ def group_batch_live(record: TrackedMove) -> bool:
     return _claim_owner_is_live(record.owner)
 
 
+StaffMemberMoveState = MemberMoving | MoveQueued
+
+
+def read_staff_member_moves(identities: Collection[staff.StaffId]) -> dict[staff.StaffId, StaffMemberMoveState]:
+    """Read live move states for the requested staff IDs without writing recovery results."""
+    states: dict[staff.StaffId, StaffMemberMoveState] = {}
+    pending = set(identities)
+    if not pending:
+        return states
+    for path in _progress_folder().glob("*.json"):
+        try:
+            record = read_tracked_move(path.stem)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record.ended, MoveNotEnded):
+            continue
+        matching = [(identity, row.state) for row in record.progress.members
+                    if row.kind is MoveMemberKind.STAFF and (identity := staff.StaffId(row.member.reference)) in pending
+                    and isinstance(row.state, (MemberMoving, MoveQueued))]
+        if matching and group_batch_live(record):
+            for identity, state in matching:
+                states[identity] = state
+                if isinstance(state, MemberMoving):
+                    pending.remove(identity)
+            if not pending:
+                break
+    return states
+
+
 @dataclass(frozen=True)
 class GroupMemberAdmission:
     reference: str
