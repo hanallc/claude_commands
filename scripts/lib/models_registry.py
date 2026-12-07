@@ -430,7 +430,7 @@ def _require_available_profile(keys: Sequence[str], staff_id: str = "", *, test_
     from scripts.production import staff
 
     test_keys = tuple(key for key in keys if _test_profile_key(key))
-    if not (test_keys or test_member or any(is_test_role(part) for part in selector.split("/"))):
+    if not (test_keys or test_member):
         return
     pending = staff.pending_profile_owner(test_keys, staff.StaffId(staff_id), selector, operation=operation)
     if pending:
@@ -452,10 +452,12 @@ def resolve_profile_owner(role: str, selector: str,
         raise ValueError(f"unknown profile role {role!r}")
     members = staff.active(record, kind)
     selected = record.by_id(staff.StaffId(selector))
-    test_member = selected is not None and is_test_role(selected.name)
-    _require_available_profile((), selector if test_member else "", test_member=test_member, selector=selector)
-    if test_member and selected is not None and selected.kind == kind and selected not in members:
-        members = (*members, selected)
+    name = selector.rpartition("/")[2] if kind == "unit" else selector
+    test_member = is_test_role(selected.name if selected is not None else name)
+    if test_member:
+        _require_available_profile((), selected.id if selected is not None else "", test_member=True, selector=selector)
+        if selected is not None and selected.kind == kind and selected not in members:
+            members = (*members, selected)
     owner = next((row for row in members if row.id == selector), None)
     if owner is None:
         matches = [row for row in members if row.name == selector

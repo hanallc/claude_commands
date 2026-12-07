@@ -4403,6 +4403,50 @@ def _test_profile_rename(row: staff.StaffRow, new: str, record: staff.StaffSnaps
                                                 if child.kind == "unit" and child.parent == staff.ReportsTo(row.id))))
 
 
+def _review_rename_path(identity: staff.StaffId) -> Path:
+    return rename_notice_path(identity).with_name("rename-review.json")
+
+
+def _finish_test_review_rename(row: staff.StaffRow) -> bool:
+    from scripts.production import change_review
+
+    receipt = _review_rename_path(row.id)
+    if not receipt.exists():
+        return False
+    saved = unit_move.json_object(read_json(receipt))
+    old, new = saved.get("old"), saved.get("new")
+    if not isinstance(old, str) or not is_test_role(old) or not isinstance(new, str) or not is_test_role(new):
+        raise RenameRefused(f"{receipt}: expected two test showrunner names")
+    if row.name == old:
+        return False
+    if row.name != new:
+        raise RenameRefused(f"{receipt}: the review rename does not match {row.name}")
+    try:
+        change_review.rename_list(old, new, lambda: None)
+    except change_review.ChangeReviewError as error:
+        raise RenameRefused(str(error)) from error
+    receipt.unlink()
+    sync_folder(receipt.parent)
+    return True
+
+
+def _prepare_test_review_rename(row: staff.StaffRow, new: str) -> None:
+    """Save the review list names before the staff name changes."""
+    from scripts.production import change_review, change_routing
+
+    folder = change_routing.lists_directory_if_configured()
+    if folder is not None and folder.is_dir():
+        source = change_review.list_file(row.name)
+        if source.exists() or source.is_symlink():
+            try:
+                _ = change_review.join_lists(row.name, new, dry_run=True)
+            except change_review.ChangeReviewError as error:
+                raise RenameRefused(str(error)) from error
+            receipt = _review_rename_path(row.id)
+            receipt.parent.mkdir(parents=True, exist_ok=True)
+            write_json(receipt, {"old": row.name, "new": new})
+
+
 def _recover_named_profile_rename(old: str, new: str) -> staff.StaffRow | None:
     """Recover a profile rename for the selected staff ID."""
     identity = staff.StaffId(old)
@@ -4414,32 +4458,27 @@ def _recover_named_profile_rename(old: str, new: str) -> staff.StaffRow | None:
     if not isinstance(previous.doc, staff.DocUnfilled) and previous.doc.machine != remote.local_machine():
         raise RenameRefused(f"{previous.name}: run rename on {previous.doc.machine}")
 
-    from scripts.production import change_review
-
-    def recover() -> staff.StaffRow | None:
+    with staff.operation():
+        _prepare_test_review_rename(previous, new)
         recovered = staff.recover_profile_rename(identity, new)
         current = staff.by_id(identity)
         if current is not None and current.name == new:
             _finish_renamed_log(previous, current)
+            _ = _finish_test_review_rename(current)
         return recovered
-
-    with staff.operation():
-        try:
-            return change_review.rename_list(previous.name, new, recover)
-        except change_review.ChangeReviewError as error:
-            raise RenameRefused(str(error)) from error
 
 
 def rename_apply(old: str, new: str, *, to_doc: str = "", to_branch: str = "") -> RenamePlan:
     """Rename worker panes before the owner, then repair the other displays."""
     recovered = None
+    move_profile = False
     if is_test_role(new):
         record = staff.snapshot()
         with staff.supplied_snapshot(record):
             request = rename_plan(old, new, to_doc=to_doc, to_branch=to_branch)
         row = request.member
-        if ((old in (row.id, row.current_session) or all(is_test_role(part) for part in old.split("/")))
-                and _test_profile_rename(row, request.name, record)):
+        move_profile = _test_profile_rename(row, request.name, record)
+        if move_profile and (old in (row.id, row.current_session) or all(is_test_role(part) for part in old.split("/"))):
             recovered = _recover_named_profile_rename(row.id, request.name)
             if recovered is not None:
                 request = rename_plan(recovered.id, new, to_doc=to_doc, to_branch=to_branch)
@@ -4463,12 +4502,19 @@ def rename_apply(old: str, new: str, *, to_doc: str = "", to_branch: str = "") -
         changed = row.name != request.name or recovered is not None
         if not changed:
             changed = rename_qualified_workers(row)
+        if move_profile:
+            changed = _finish_test_review_rename(row) or changed
         if row.name != request.name:
             from scripts.production import change_review
 
             previous = row
             try:
-                row = change_review.rename_list(previous.name, request.name, lambda: rename_owner(previous, request.name))
+                if move_profile:
+                    _prepare_test_review_rename(row, request.name)
+                    row = rename_owner(row, request.name)
+                    _ = _finish_test_review_rename(row)
+                else:
+                    row = change_review.rename_list(previous.name, request.name, lambda: rename_owner(previous, request.name))
             except change_review.ChangeReviewError as error:
                 raise RenameRefused(str(error)) from error
         else:
@@ -4718,21 +4764,23 @@ def rename_named_member(old: str, new: str, *, to_doc: str = "", to_branch: str 
 
 def _rename_command(options: CommandLine) -> int:
     old, new = options.old, options.new
-    source = None
+    journal_reference = old
     if not (producer_lifecycle.pending_rename(old) or producer_lifecycle.pending_admission(old)):
-        source = producer_lifecycle.lookup(old, staff.initial_snapshot())
-        if source is None:
-            return rename_named_member(old, new, to_doc=options.to_doc or "", to_branch=options.to_branch or "")
+        record = staff.initial_snapshot()
+        if producer_lifecycle.lookup(old, record) is None:
+            pending = producer_lifecycle.pending_test_rename_reference(old, new, record)
+            if pending is None:
+                return rename_named_member(old, new, to_doc=options.to_doc or "", to_branch=options.to_branch or "")
+            journal_reference = pending
     if options.to_doc or options.to_branch:
         raise ValueError("producer rename keeps the document folder and has no branch option")
 
-    def repair_producer_displays(row: staff.StaffRow) -> bool:
-        if (is_test_role(new) and is_test_role(row.name)
-                and (is_test_role(old) or source is not None and is_test_role(source.name))):
-            _ = staff.recover_profile_rename(row.id, new)
+    def repair_producer_displays(row: staff.StaffRow, previous: str) -> bool:
+        if previous != row.name and is_test_role(previous) and is_test_role(row.name):
+            _ = staff.recover_profile_rename(row.id, row.name)
         return rename_repair_displays(row)
 
-    return producer_lifecycle.rename(old, new, repair_producer_displays)
+    return producer_lifecycle.rename(old, new, repair_producer_displays, journal_reference=journal_reference)
 
 
 if __name__ == "__main__":

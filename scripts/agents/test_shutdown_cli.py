@@ -74,7 +74,7 @@ from scripts.production.staff_test_support import (
     fixture_runtime_id,
     CHECKOUT,
 )
-from scripts.agents import shutdown, remote, stop_resume, restart, pane_record as staff_pane_record, pane_record, producer_transfer
+from scripts.agents import shutdown, remote, stop_resume, restart, pane_record as staff_pane_record, pane_record, producer_lifecycle, producer_transfer
 from scripts.agents.stop_results import StopResult
 from scripts.worktree import worktree_links, worktree_records, worktrees
 
@@ -5160,15 +5160,31 @@ print(json.dumps(profiles))
         _ = write_registry(self.registry, {"roles": {
             f"showrunner.{old}": "claude:opus:high", "showrunner.control-old": "claude:haiku:low",
         }})
+        review_lists, review_links = self.root / "review-lists", self.root / "review-links"
+        review_lists.mkdir()
+        review_links.mkdir()
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "CHANGE_REVIEW_DIR": str(review_lists), "REVIEW_LINKS_ROOT": str(review_links),
+            "SCRATCH_HOLDS": str(self.root / "holds.json"), "NEXT_STATE_DIR": str(self.root / "next"),
+        })))
+        review_lists_before = {}
+        for name in (old, control.name):
+            path = change_review.list_file(name)
+            content = change_review.skeleton(path, document, change_review.today())
+            write_text_atomic(path, content)
+            review_lists_before[path] = content
         real_write = atomic_file.write_text_atomic
         publish = models_registry.publish_profile_ownership
 
-        def publish_with_log_unlocked(*arguments: object, **options: object) -> str:
-            descriptor = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            finally:
-                os.close(descriptor)
+        def publish_without_rename_locks(*arguments: object, **options: object) -> str:
+            for folder in (checkout, review_lists):
+                descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(descriptor)
+            with (review_links / ".review-link-delivery.lock").open("a") as delivery:
+                fcntl.flock(delivery, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return cast(Callable[..., str], publish)(*arguments, **options)
 
         def fail_staff_write(path: Path, contents: str, **options: object) -> None:
@@ -5177,22 +5193,80 @@ print(json.dumps(profiles))
             cast(Callable[..., None], real_write)(path, contents, **options)
 
         with (mock.patch.object(atomic_file, "write_text_atomic", side_effect=fail_staff_write),
-              mock.patch.object(models_registry, "publish_profile_ownership", side_effect=publish_with_log_unlocked)
+              mock.patch.object(models_registry, "publish_profile_ownership", side_effect=publish_without_rename_locks)
               as publication):
             result = self.invoke_rename(old, new)
-        publication.assert_called_once()
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("interrupted the staff publication", result.stderr)
+        publication.assert_called_once()
         self.assertEqual(staff.by_id(owner.id), owner)
         self.assertIn(f"showrunner.{new}=claude:opus:high", self.registry.read_text(encoding="utf-8"))
+        self.assertEqual({path: path.read_text() for path in review_lists.glob("*.md")}, review_lists_before)
+        with mock.patch.object(change_review, "rename_list", side_effect=OSError("interrupted the review rename")):
+            interrupted = self.invoke_rename(old, new)
+        self.assertNotEqual(interrupted.returncode, 0, interrupted.stdout)
+        self.assertIn("interrupted the review rename", interrupted.stderr)
+        self.assertIsNone(staff.pending_profile_rename(owner.id, new))
+        self.assertEqual(change_review.list_file(old).read_text(), review_lists_before[change_review.list_file(old)])
+        result = self.invoke_rename(owner.id, new)
+        self.assertEqual(result.returncode, 0, result.stderr)
         for previous, target in ((old, new), (control.name, "control-new")):
             result = self.invoke_rename(previous, target)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(change_review.list_file(previous).exists())
+            self.assertIn(f"showrunner: {target}\n", change_review.list_file(target).read_text())
         self.assertFalse(log.exists())
         self.assertEqual((checkout / f"{new}-log.log").read_text(encoding="utf-8"), "Keep the log entry.\n")
         self.assertEqual(staff.by_id(control.id), replace(control, name="control-new"))
         self.assertIn("showrunner.control-old=claude:haiku:low", self.registry.read_text(encoding="utf-8"))
         self.assertEqual(self.resolve_profiles(owner), [[f"showrunner.{new}", "claude:opus:high", ""]])
+
+    def test_producer_rename_recovers_after_the_staff_write(self) -> None:
+        _ = write_config_fixture(self.registry.parent / "machines.conf")
+        _ = self.enterContext(mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], [])))
+        _ = self.enterContext(mock.patch.object(herdr, "live_sessions", return_value=[]))
+        members = [fixture_member("producer", name=self.prefix + "producer-" + selector)
+                   for selector in ("id", "name")]
+        control = fixture_member("producer", name="control-producer")
+        profile = "claude:opus:high"
+        _ = write_registry(self.registry, {"roles": {f"producer.{row.name}": profile for row in (*members, control)}})
+        record_stage = staff.record_profile_stage
+
+        def interrupt_completion(identity: str, stage: staff.ProfilePublished | staff.ProfileComplete
+                                 | staff.ProfileRejected) -> None:
+            if isinstance(stage, staff.ProfileComplete):
+                raise OSError("interrupted profile completion")
+            record_stage(identity, stage)
+
+        for member, retry in zip(members, (members[0].id, members[1].name), strict=True):
+            with self.subTest(retry=retry):
+                target = member.name + "-new"
+                with mock.patch.object(staff, "record_profile_stage", side_effect=interrupt_completion):
+                    failed = self.invoke_rename(member.id, target)
+                self.assertNotEqual(failed.returncode, 0, failed.stdout)
+                self.assertIn("interrupted profile completion", failed.stderr)
+                self.assertEqual(staff.by_id(member.id), replace(member, name=target))
+                self.assertEqual(staff.pending_profile_rename(member.id, target), member)
+                self.assertTrue(producer_lifecycle.pending_rename(member.id))
+
+                result = self.invoke_rename(retry, target)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIsNone(staff.pending_profile_rename(member.id, target))
+                self.assertFalse(producer_lifecycle.pending_rename(member.id))
+                self.assertNotIn(f"producer.{member.name}={profile}", self.registry.read_text().splitlines())
+                self.assertEqual(self.resolve_profiles(member), [[f"producer.{target}", profile, ""]])
+
+        control_target = self.prefix + "from-control-producer"
+        with mock.patch.object(staff, "recover_profile_rename", wraps=staff.recover_profile_rename) as recover:
+            with mock.patch.object(shutdown, "rename_repair_displays", side_effect=OSError("interrupted display repair")):
+                failed = self.invoke_rename(control.id, control_target)
+            self.assertNotEqual(failed.returncode, 0, failed.stdout)
+            self.assertIn("interrupted display repair", failed.stderr)
+            result = self.invoke_rename(control.id, control_target)
+        recover.assert_not_called()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(staff.by_id(control.id), replace(control, name=control_target))
+        self.assertIn(f"producer.{control.name}={profile}", self.registry.read_text().splitlines())
 
     def test_refused_producer_rename_keeps_the_original_profile(self) -> None:
         producer = fixture_member("producer", name=self.prefix + "producer")

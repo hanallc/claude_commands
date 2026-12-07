@@ -4054,6 +4054,24 @@ def _read_profile_receipt(path: Path) -> ProfileOperationReceipt:
         raise StaffUnreadable(f"{path}: invalid profile receipt: {error}") from error
 
 
+@dataclass(frozen=True)
+class UnstartedProfileAttempt:
+    identity: str
+
+
+def _profile_attempt(identity: str, matches: Callable[[ProfileOperationReceipt], bool],
+                     ) -> ProfileOperationReceipt | UnstartedProfileAttempt:
+    """Find the current attempt from the operation ID in the journal."""
+    while (path := _profile_receipt_path(identity)).exists():
+        receipt = _read_profile_receipt(path)
+        if not matches(receipt):
+            raise _profile_conflict(receipt, "profile operation request conflicts")
+        if not isinstance(receipt.stage, ProfileRejected):
+            return receipt
+        identity = hashlib.sha256(f"retry-profile:{receipt.identity}".encode()).hexdigest()[:32]
+    return UnstartedProfileAttempt(identity)
+
+
 def _profile_receipts() -> Generator[ProfileOperationReceipt]:
     for path in _profile_receipt_directory().glob("*.json"):
         yield _read_profile_receipt(path)
@@ -4334,11 +4352,14 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
             rows[:] = proposed
             return after
         request = _profile_conversion(after) if isinstance(destination, ProfileConversion) else destination
-        if operation and _profile_receipt_path(operation).exists():
-            saved = _read_profile_receipt(_profile_receipt_path(operation))
-            if (saved.member_ids[0], saved.destination) != (identity, request):
-                raise _profile_conflict(saved, "profile operation request conflicts")
-            return saved
+        if operation:
+            attempt = _profile_attempt(operation,
+                                       lambda saved: (saved.member_ids[0], saved.destination) == (identity, request))
+            if isinstance(attempt, ProfileOperationReceipt):
+                return attempt
+            attempt_id = attempt.identity
+        else:
+            attempt_id = uuid4().hex
         for saved in _profile_receipts():
             if not saved.pending or identity not in saved.member_ids:
                 continue
@@ -4367,7 +4388,7 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
         if all(row.before == row.after for row in profiles):
             rows[:] = proposed
             return after
-        receipt = ProfileOperationReceipt(operation or uuid4().hex, request, members, parents,
+        receipt = ProfileOperationReceipt(attempt_id, request, members, parents,
                                           _profile_staff_revision(rows), path,
                                           hashlib.sha256(text.encode()).hexdigest(), profiles)
         if pending_profile_owner(tuple(receipt.keys), identity):
@@ -4499,27 +4520,29 @@ def restore_profile_directors(operation: str, source: StaffRow, children: tuple[
         record = StaffSnapshot(tuple(rows))
         if not isinstance(source.parent, ReportsTo) or not test_director_group(record, source, source.parent.id, children):
             raise StaffRefused(f"{source.id}: the journal has no proven test director group")
-        inverse = _profile_receipt_path(inverse_id)
-        forward_path = _profile_receipt_path(operation) if operation else None
-        if inverse.exists():
-            receipt = _read_profile_receipt(inverse)
-            if (receipt.member_ids[0], frozenset(receipt.member_ids[1:])) != (source.id, frozenset(children)):
-                raise _profile_conflict(receipt, "restore request conflicts")
-            _validate_profile_restore(record, receipt, cleanup)
-        elif forward_path is not None and forward_path.exists():
-            forward = _read_profile_receipt(forward_path)
+        saved_group = source.id, frozenset(children)
+        inverse = _profile_attempt(
+            inverse_id, lambda saved: saved.destination == ProfileRestore(operation)
+            and (saved.member_ids[0], frozenset(saved.member_ids[1:])) == saved_group)
+        if isinstance(inverse, ProfileOperationReceipt):
+            _validate_profile_restore(record, inverse, cleanup)
+            return source if validate_only else inverse
+
+        forward = _profile_attempt(
+            operation, lambda saved: isinstance(saved.destination, ProfileConversion)
+            and (saved.member_ids[0], frozenset(saved.member_ids[1:])) == saved_group) if operation else None
+        if isinstance(forward, ProfileOperationReceipt):
             before = forward.members[0].before
             origin = replace(source, parent=STAFF_ROOT) if isinstance(before.parent, StaffRoot) else source
-            if (not isinstance(forward.destination, ProfileConversion) or not isinstance(forward.stage, ProfileComplete)
+            if (not isinstance(forward.stage, ProfileComplete)
                     or _profile_staff_fields(before) != _profile_staff_fields(origin)
-                    or forward.members[0].after.parent != source.parent
-                    or frozenset(forward.member_ids[1:]) != frozenset(children)):
+                    or forward.members[0].after.parent != source.parent):
                 raise _profile_conflict(forward, "the saved demotion group differs from its receipt")
             _require_profile_state(rows, forward, after=True)
             if not _profile_registry().matches_profile_ownership(forward.registry, forward.profiles, after=True):
                 raise _profile_conflict(forward, "registry changed after conversion")
             main = replace(forward.members[0].reverse(), after=source)
-            receipt = ProfileOperationReceipt(inverse_id, ProfileRestore(operation),
+            receipt = ProfileOperationReceipt(inverse.identity, ProfileRestore(operation),
                                               (main, *(member.reverse() for member in forward.members[1:])), forward.parents,
                                               _profile_staff_revision(rows), forward.registry, forward.stage.publication.revision,
                                               tuple(row.reverse() for row in forward.profiles))
@@ -4545,8 +4568,6 @@ def restore_profile_directors(operation: str, source: StaffRow, children: tuple[
 
 def _validate_profile_restore(record: StaffSnapshot, receipt: ProfileOperationReceipt,
                               cleanup: Mapping[StaffId, RetirementCleanupReceipt]) -> None:
-    if isinstance(receipt.stage, ProfileRejected):
-        raise _profile_conflict(receipt, receipt.stage.detail)
     restored = _profile_state(record.all_rows, receipt, after=True)
     published = _profile_registry().matches_profile_ownership(receipt.registry, receipt.profiles, after=True)
     if not published and (not isinstance(receipt.stage, ProfilePrepared) or not
