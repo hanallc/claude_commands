@@ -1277,10 +1277,18 @@ def decode_run(value: object) -> GateRun:
         for result in executions:
             if result.ordinary_failure:
                 attempts[result.name] = attempts.get(result.name, 0) + 1
-        if (not red or not set(red) <= failures or any(attempts.get(name, 0) < 2 for name in red)
+        exceeded_rerun_limit = None
+        if 'exceeded_rerun_limit' in stopped:
+            limit = stopped['exceeded_rerun_limit']
+            if type(limit) is not int or not 0 <= limit < len(attempts):
+                raise ValueError('The result has an invalid stop on red')
+            exceeded_rerun_limit = limit
+        required_attempts = 2 if exceeded_rerun_limit is None else 1
+        if (not red or not set(red) <= failures or any(attempts.get(name, 0) < required_attempts for name in red)
                 or attempted.intersection(skipped) or set(waiting).intersection(skipped)):
             raise ValueError('The result has an invalid stop on red')
-        red_stop = GateStoppedOnRed(red, tuple(ModuleDidNotRun(name) for name in skipped))
+        red_stop = GateStoppedOnRed(red, tuple(ModuleDidNotRun(name) for name in skipped),
+                                    exceeded_rerun_limit=exceeded_rerun_limit)
     return GateRun(jobs, number(row, 'seconds'),
                    number(row, 'peak_memory_mib'), row['tests_reused'] is True,
                    row['selection_certified'] is True, executions,

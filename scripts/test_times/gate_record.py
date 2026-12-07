@@ -119,6 +119,7 @@ STOPPED_ON_RED_REASON = "stopped at a red module"
 class StoppedOnRedRecord(TypedDict):
     red: list[str]
     did_not_run: list[str]
+    exceeded_rerun_limit: NotRequired[int]
 
 
 class GateRun(TypedDict):

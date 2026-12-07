@@ -96,6 +96,23 @@ class GateBoxTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'different module list'):
             cloud_gate.validate_run_modules(run, {'modules': ['scripts/fixture/test_red.py']})
 
+    def test_gate_stop_above_rerun_limit_accepts_first_failures(self) -> None:
+        first = gate.GateJobResult('fixture', 'test_first.py', 1, 1, 'first failure')
+        second = gate.GateJobResult('fixture', 'test_second.py', 1, 1, 'first failure')
+        skipped = ModuleDidNotRun('fixture/test_waiting.py')
+        stop = GateStoppedOnRed((first.name, second.name), (skipped,), exceeded_rerun_limit=1)
+        run = gate.GateRun((first, second), 2, 0, executions=(first, second), red_stop=stop)
+        wire = gate_box.encode_run(run)
+        decoded = gate_box.decode_run(wire)
+        self.assertEqual(decoded.red_stop, stop)
+        self.assertEqual(decoded.module_outcomes(), {first.name: ModuleOutcome.RED, second.name: ModuleOutcome.RED,
+                                                     skipped.name: ModuleOutcome.DID_NOT_RUN})
+        for rejected in ({'red': list(stop.red), 'did_not_run': [skipped.name]},
+                         {**stop.record(), 'exceeded_rerun_limit': 2},
+                         {**stop.record(), 'exceeded_rerun_limit': True}):
+            with self.subTest(record=rejected), self.assertRaisesRegex(ValueError, 'invalid stop on red'):
+                _ = gate_box.decode_run({**wire, 'stopped_on_red': rejected})
+
     def test_paired_guest_uploads_warm_up_round_and_finish_stages_in_run_order(self) -> None:
         fixture = trial_tests.PairedTrialTests()
         self.addCleanup(fixture.doCleanups)

@@ -2421,6 +2421,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     started_modules: set[tuple[str, str]] = set()
     stop_on_red = rerun_failed_modules and not named
     ordinary_failures = 0
+    exceeded_rerun_limit: int | None = None
     job_started = False
     first_runs: dict[tuple[str, str], GateJobResult] = {}
     memory_reruns: dict[tuple[str, str], int] = {}
@@ -2473,8 +2474,22 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
 
     def red_stop() -> GateStoppedOnRed | GateStop:
         if confirmed_red:
-            return GateStoppedOnRed(tuple(sorted(confirmed_red)), tuple(did_not_run))
+            return GateStoppedOnRed(tuple(sorted(confirmed_red)), tuple(did_not_run),
+                                    exceeded_rerun_limit=exceeded_rerun_limit)
         return GateStop.NO_CONFIRMED_RED
+
+    def stop_on_failures(failures: Sequence[GateJobResult]) -> None:
+        nonlocal pending
+        if not confirmed_red:
+            continuing: deque[GateJobRequest] = deque()
+            for request in pending:
+                if (request.kind is GateJobKind.TEST_MODULE
+                        and (request.suite, request.module) not in started_modules):
+                    did_not_run.append(ModuleDidNotRun(f"{request.suite}/{request.module}"))
+                else:
+                    continuing.append(request)
+            pending = continuing
+        confirmed_red.extend(result.name for result in failures)
 
     def suite_result() -> GateRun:
         coverage = ModuleCoverage.COMPLETE if len(modules) == module_count else ModuleCoverage.SUBSET
@@ -2623,16 +2638,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                 print(f"Rerun alone: {result.suite}/{result.module} passed "
                                       + f"(first run exit {first.returncode}, {first.seconds:.2f} s)", flush=True)
                             elif stop_on_red and first.ordinary_failure and result.ordinary_failure:
-                                if not confirmed_red:
-                                    continuing: deque[GateJobRequest] = deque()
-                                    for request in pending:
-                                        if (request.kind is GateJobKind.TEST_MODULE
-                                                and (request.suite, request.module) not in started_modules):
-                                            did_not_run.append(ModuleDidNotRun(f"{request.suite}/{request.module}"))
-                                        else:
-                                            continuing.append(request)
-                                    pending = continuing
-                                confirmed_red.append(result.name)
+                                stop_on_failures((result,))
                         else:
                             results.append(result)
                             if rerun_failed_modules and result.ordinary_failure:
@@ -2699,13 +2705,16 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                 print(f"{job.suite}/{job.module} {job.killed_for}", flush=True)
                                 stop_gate_jobs([job])
                     if not running and not time_limit_report:
-                        if failed and (not pending or (stop_on_red and ordinary_failures <= rerun_limit)):
+                        if failed and (not pending or stop_on_red):
                             if ordinary_failures <= rerun_limit:
                                 for result in failed:
                                     key = (result.kind, result.suite, result.module)
                                     requests[key] = replace(requests[key], tests=rerun_scope(result))
                                     first_runs[(result.suite, result.module)] = result
                                     retries.append(requests[key])
+                            elif stop_on_red:
+                                exceeded_rerun_limit = rerun_limit
+                                stop_on_failures(failed)
                             failed.clear()
                         if not pending and not retries:
                             for result in results:
@@ -2719,7 +2728,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                             progress_profile.clear_counter(reservation.sidecar)
                         rerunning = bool(retries)
                     ready = retries if rerunning else pending
-                    pause_new = bool(failed) and stop_on_red and ordinary_failures <= rerun_limit
+                    pause_new = bool(failed) and stop_on_red
                     while (ready and (rerunning or not pause_new) and len(running) < max_running_jobs
                            and (admission is None or admission.admits(recorded_peaks.reservation_mib(ready[0])))
                            and (not rerunning or not running)):

@@ -190,13 +190,19 @@ class ModuleDidNotRun:
 class GateStoppedOnRed:
     red: tuple[str, ...]
     did_not_run: tuple[ModuleDidNotRun, ...]
+    exceeded_rerun_limit: int | None = field(default=None, kw_only=True)
 
     def report(self) -> str:
         return "\n".join([*(f"Red module: {name}" for name in self.red),
                           f"{len(self.did_not_run)} modules did not run"])
 
     def record(self) -> gate_record.StoppedOnRedRecord:
-        return {"red": list(self.red), "did_not_run": [module.name for module in self.did_not_run]}
+        row: gate_record.StoppedOnRedRecord = {
+            "red": list(self.red), "did_not_run": [module.name for module in self.did_not_run],
+        }
+        if self.exceeded_rerun_limit is not None:
+            row["exceeded_rerun_limit"] = self.exceeded_rerun_limit
+        return row
 
 
 @dataclass(frozen=True)
@@ -233,12 +239,15 @@ class GateRun:
                 if job.ordinary_failure:
                     failures[job.name] = failures.get(job.name, 0) + 1
         outcomes = {module.name: ModuleOutcome.DID_NOT_RUN for module in self.unstarted_modules}
+        confirmed: set[str] = set(self.red_stop.red) if isinstance(self.red_stop, GateStoppedOnRed) else set()
         for job in self.jobs:
             if job.kind is not GateJobKind.TEST_MODULE:
                 continue
             outcome = job.outcome
             first = first_attempt.get(job.name)
-            if first is ModuleOutcome.UNCONFIRMED:
+            if outcome is ModuleOutcome.UNCONFIRMED and job.name in confirmed:
+                outcome = ModuleOutcome.RED
+            elif first is ModuleOutcome.UNCONFIRMED:
                 if outcome is ModuleOutcome.PASSED:
                     outcome = ModuleOutcome.FLAKE
                 elif outcome is ModuleOutcome.UNCONFIRMED and failures[job.name] >= 2:
