@@ -78,6 +78,7 @@ from zoneinfo import ZoneInfo
 from scripts.build_queue.queue_fixture import write_memory_config, write_process, write_scope
 from scripts.build_queue.admission_test_support import (
     AdmissionFixture, FixedSystemReader, GIB, InjectedCrash, SocketPeer, caller_admission, only_admitted,
+    real_run_admission_sender,
 )
 
 
@@ -7979,7 +7980,8 @@ class ReadingAlertTests(unittest.TestCase):
                 fixture.server.close()
                 closed.set()
 
-            with mock.patch.object(session_send, "session_send_argv", return_value=command):
+            with (mock.patch.object(session_send, "session_send_argv", return_value=command),
+                  mock.patch.object(service, "run_admission_sender", real_run_admission_sender)):
                 _ = fixture.run_pass()
                 connection = listener.accept()[0]
                 with connection, connection.makefile("rb") as output:
@@ -8061,7 +8063,8 @@ class ReadingAlertTests(unittest.TestCase):
                     return [sys.executable, "-c",
                             "import pathlib, sys; pathlib.Path(sys.argv[1]).touch()", str(started)]
 
-            with mock.patch.object(session_send, "session_send_argv", side_effect=command):
+            with (mock.patch.object(session_send, "session_send_argv", side_effect=command),
+                  mock.patch.object(service, "run_admission_sender", real_run_admission_sender)):
                 try:
                     with external_lock(late):
                         _ = fixture.run_pass()
