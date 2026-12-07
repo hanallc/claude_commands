@@ -14,7 +14,8 @@ from typing import cast
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / 'scripts/aws_target'
-TEMPLATES = (ROOT / 'docs/plans/builds-aws/cloudformation.json',)
+# The Hana stack stays in AWS until nate deletes it; its policy still grants the Hana disk check.
+TEMPLATES = (ROOT / 'docs/plans/builds-aws/cloudformation.json', ROOT / 'docs/plans/builds-aws/hana-cloudformation.json')
 CALL_METHODS = frozenset(('call', '_run', 'ec2_dry_run'))
 
 # Each AWS CLI operation of each module that runs with the scaler credentials (credentials_profile).
