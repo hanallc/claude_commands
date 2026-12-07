@@ -96,6 +96,7 @@ from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, gate_job_for_command, gate_job_from_process, gate_natedev_only_flag,
     gate_target_kind, read_step_names,
 )
+from scripts.lib.waiting_rows import matching_worktree_entries
 from scripts.lint import memory_admit
 from scripts.production import affected_modules, showrunners, staff  # noqa: E402
 from scripts.production.gate_modules import GateRefused, discover_test_modules, is_test_module, test_module_name
@@ -2844,70 +2845,30 @@ def promotion_edit_conflict(repo: Path, target: str, waiting: str = "") -> str:
     environment = dict(os.environ)
     _ = environment.pop("GIT_INDEX_FILE", None)
     environment["GIT_OPTIONAL_LOCKS"] = "0"
-    cwd = repo
 
-    def git(*arguments: str, index: str = "", data: bytes = b"") -> bytes:
-        return subprocess.run(["git", *arguments], cwd=cwd, input=data or None,
-                              env={**environment, **({"GIT_INDEX_FILE": index} if index else {})},
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
+    def paths(*arguments: str, index: str = "") -> set[str]:
+        found = subprocess.run(["git", *arguments], cwd=repo, capture_output=True, check=True,
+                               env={**environment, **({"GIT_INDEX_FILE": index} if index else {})}).stdout
+        return set(os.fsdecode(found).split("\0")) - {""}
 
-    diff = ("diff", "--no-ext-diff", "--no-renames", "-z")
+    diff = ("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z")
 
     try:
-        staged = set(git(*diff, "--cached", "--name-only", "HEAD", "--").split(b"\0"))
-        kept: set[bytes] = set(git(*diff, "--name-only", "HEAD", "--", waiting).split(b"\0")) if waiting else set()
-        records = git(*diff, "--raw", "--no-abbrev", "HEAD", target, "--").split(b"\0")[:-1]
-        promoted: dict[bytes, tuple[bytes, bytes]] = {}
-        for offset in range(0, len(records), 2):
-            metadata, name = records[offset:offset + 2]
-            _, mode, _, blob, _ = metadata.split()
-            promoted[name] = mode, blob
+        staged = paths(*diff, "--cached", "HEAD", "--")
+        kept = paths(*diff, "HEAD", "--", waiting) if waiting else set[str]()
+        promoted = paths(*diff, "HEAD", target, "--")
         # A fresh index exposes edits hidden by the live index flags.
         with tempfile.TemporaryDirectory(prefix="promotion-index-") as temporary:
             index = str(Path(temporary) / "index")
-            _ = git("read-tree", "HEAD", index=index)
-            files = set(git(*diff, "--name-only", "HEAD", "--", index=index).split(b"\0"))
-            conflicts = ((staged | files) & promoted.keys()) - kept
-            if not conflicts:
-                return ""
-            different_index: set[bytes] = (set(git(*diff, "--cached", "--name-only", target, "--").split(b"\0"))
-                                           if staged & conflicts else set())
-            cwd = Path(os.fsdecode(git("rev-parse", "--show-toplevel").removesuffix(b"\n")))
-            hashes: dict[bytes, bytes] = {}
-            links: set[bytes] = set()
-            for name in sorted(conflicts - (staged & different_index)):
-                mode, blob = promoted[name]
-                path = cwd / os.fsdecode(name)
-                if path.parent.resolve() != path.parent:
-                    continue
-                try:
-                    file_mode = path.lstat().st_mode
-                except (FileNotFoundError, NotADirectoryError):
-                    if mode == b"000000":
-                        conflicts.remove(name)
-                    continue
-                if mode == b"120000" and path.is_symlink():
-                    links.add(name)
-                elif mode in (b"100644", b"100755") and not path.is_symlink() and path.is_file():
-                    executable = bool(file_mode & 0o100)
-                    if executable == (mode == b"100755"):
-                        hashes[name] = blob
-            if links:
-                # Git compares link targets without opening the files they name.
-                _ = git("read-tree", target, index=index)
-                different_links = git(*diff, "--name-only", target, "--", index=index)
-                conflicts.difference_update(links - set(different_links.split(b"\0")))
-            if hashes:
-                # Git accepts C-quoted paths, including paths with line breaks.
-                paths = "".join('"' + "".join(f"\\{byte:03o}" for byte in name) + '"\n' for name in hashes)
-                actual = git("hash-object", "--stdin-paths", data=paths.encode("ascii")).splitlines()
-                if len(actual) != len(hashes):
-                    raise ValueError("Git returned an incomplete list of worktree hashes")
-                conflicts.difference_update(name for (name, expected), found in zip(hashes.items(), actual)
-                                            if expected == found)
+            _ = paths("read-tree", "HEAD", index=index)
+            files = paths(*diff, "HEAD", "--", index=index)
+        conflicts = ((staged | files) & promoted) - kept
+        different_index = (staged & paths(*diff, "--cached", target, "--")
+                           if staged & conflicts else set[str]())
+        conflicts.difference_update(matching_worktree_entries(repo, target, conflicts - different_index))
         if conflicts:
             return "promotion refused: tracked edits overlap promotion: " + "; ".join(
-                json.dumps(os.fsdecode(path)) for path in sorted(conflicts))
+                json.dumps(path) for path in sorted(conflicts))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         return "promotion refused: tracked edit check failed: " + str(error)
     return ""
@@ -2982,7 +2943,8 @@ def check_promotion(repo: Path, target: str) -> None:
 
 
 # Send the same function to a Mac without repository Python modules.
-PROMOTION_TRACKED_CHECK = ("import json, os, subprocess, sys, tempfile\nfrom pathlib import Path\n"
+PROMOTION_TRACKED_CHECK = ("import json, os, stat, subprocess, sys, tempfile\nfrom pathlib import Path\n"
+                           + inspect.getsource(matching_worktree_entries)
                            + inspect.getsource(promotion_edit_conflict)
                            + "reason = promotion_edit_conflict(Path.cwd(), *sys.argv[1:3])\n"
                            + "if reason: print(reason)\nraise SystemExit(bool(reason))\n")
