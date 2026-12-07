@@ -38,7 +38,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
 from time import monotonic, sleep, time, time_ns
-from typing import TYPE_CHECKING, Literal, TextIO, TypedDict, cast, final, override
+from typing import TYPE_CHECKING, Literal, NotRequired, TextIO, TypedDict, cast, final, override
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -49,7 +49,7 @@ from scripts.build_targets.gate_targets import (
     SSH_CONNECT_TIMEOUT_SECONDS as SSH_CONNECT_TIMEOUT_SECONDS, SSH_OPTIONS as SSH_OPTIONS,
 )
 from scripts.buildlog import machine_facts, sample as machine_sample, store
-from scripts.lib import atomic_file, build_copies, build_folders, conf, git_exclude, process_group, process_start
+from scripts.lib import atomic_file, build_copies, build_folders, cancellation, conf, git_exclude, process_group, process_start
 from scripts.lib.process_stat import PROC_ROOT
 from scripts.mac_test import claim_state, eligibility
 from scripts.mac_test.claim_state import (
@@ -59,13 +59,14 @@ from scripts.mac_test.claim_state import (
 )
 from scripts.production.gate_modules import GateRefused, discover_test_modules
 from scripts.production.gate_routes import (
-    AllModules, GateJobKind, GateResultUnknown, GateRun, GuestGateBlocked, ModuleCoverage, NoGateRecord,
+    AllModules, GateJobKind, GateResultUnknown, GateRun, GateStoppedOnRed, GuestGateBlocked, ModuleCoverage, NoGateRecord,
     RecordSelection, SuiteMode, TreeSelection,
 )
 from scripts.test_times import gate_record
 from scripts.test_times.gate_record import TYPE_CHECK_JOB
 
 if TYPE_CHECKING:
+    from scripts.aws_target.cloud_gate import ModuleProgress
     from scripts.build_queue.admission_protocol import DispatchStatus, ExecutionReport, Reply
     from scripts.build_queue.admission_wire import PlacementStatusRequest
     from scripts.build_queue.placement import AttemptCompleted, NoTerminalReport, Pending, PlacementAssignment, ProviderClaimReference, Settled
@@ -444,6 +445,7 @@ class GuestGateDispatch:
     folder_start_reports: ExitStack = field(default_factory=ExitStack, repr=False, compare=False)
     samples: GuestGateSamples | GuestGateSamplesUnavailable = GuestGateSamplesUnavailable()
     end_unproven: GuestEndUnproven | None = None
+    module_progress: ModuleProgress | None = None
 
 
 class GuestRunRequest(TypedDict):
@@ -462,6 +464,8 @@ class GuestRequest(GuestRunRequest):
     mode: str
     full: bool
     selection: list[str] | Literal['all']
+    named_modules: NotRequired[bool]
+    module_passes: NotRequired[list[gate_record.ReusedModuleRow]]
     type_dirs: list[str]
     # natedev's basedpyright as a pip requirement; the guest installs it, as the AWS box does.
     type_checker: str
@@ -2830,6 +2834,7 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
     stdout, stderr = bytearray(), bytearray()
     reply_line = bytearray()
     progress = cloud_gate.ModuleProgress()
+    dispatch.module_progress = progress
     last_counter: progress_profile.ProgressCounter | progress_profile.NoCounter = progress_profile.NoCounter()
     start_sample: GuestGateSample | None = None
 
@@ -2884,12 +2889,12 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
                 with suppress(ValueError, RecursionError):
                     record = cast(object, json.loads(reply_line[len(progress_prefix):]))
                     if isinstance(record, str):
+                        progress.observe(record)
                         with suppress(OSError):
                             print(GUEST_LOG_PREFIX + ' '.join(record.splitlines()), flush=True)
                     if sidecar:
                         with suppress(OSError, ValueError, RecursionError):
                             if isinstance(record, str):
-                                progress.observe(record)
                                 counter = progress.counter()
                                 if isinstance(counter, progress_profile.ProgressCounter) and counter != last_counter:
                                     progress_profile.publish_counter(Path(sidecar), counter)
@@ -3108,6 +3113,14 @@ def run_remote(repo: Path, settings: GuestSettings, source: CandidateSource, req
     assert end is not None
     if end.proven:
         dispatch.settled = True
+    progress = dispatch.module_progress
+    if (isinstance(first_error, (KeyboardInterrupt, SystemExit)) and request.get('named_modules')
+            and (dispatch.started == armed or (progress is not None and progress.finished))):
+        passed = progress.passed if progress is not None else {}
+        with cancellation.defer_cleanup_signals():
+            gate_record.write_pass_invalidations(
+                (suite, name) for _, suite, name in (path.split('/', 2) for path in source.modules)
+                if f'{suite}/{name}' not in passed)
     if isinstance(verdict, MacLinuxGateRun) and (first_error is None or isinstance(first_error, Exception)):
         if not end.proven:
             dispatch.end_unproven = end.unreachable()
@@ -3425,20 +3438,26 @@ def reply_run(reply: GuestReply, request: GuestRequest, source: CandidateSource)
         if row.get(key) != request[key]:
             raise GuestUnavailable(f'the guest result has a different {key}')
     run = gate_box.decode_run(row['gate'])
+    if run.reused_modules:
+        offered = {gate_record.reused_module(row) for row in request.get('module_passes', [])}
+        if not set(run.reused_modules) <= offered:
+            raise GuestUnavailable('the guest result changed the offered module passes')
     test_jobs = tuple(job for job in run.jobs if job.kind is GateJobKind.TEST_MODULE)
-    modules = tuple(f'scripts/{job.suite}/{job.module}' for job in test_jobs)
+    modules = run.test_module_paths()
     if len(modules) != len(source.modules) or frozenset(modules) != source.modules:
         raise GuestUnavailable('the guest result has a different module list')
     type_jobs = tuple((job.kind, job.suite, job.module) for job in run.jobs if job.kind is not GateJobKind.TEST_MODULE)
+    type_jobs += tuple((job.kind, *TYPE_CHECK_JOB) for job in run.deadline_waiting if job.kind is GateJobKind.TYPE_CHECK)
     expected = ((GateJobKind.TYPE_CHECK, *TYPE_CHECK_JOB),) if request['type_dirs'] else ()
     if type_jobs != expected:
         raise GuestUnavailable('the guest result has a different type-check job list')
     if row.get('verdict') != ('pass' if run.passed else 'fail'):
         raise GuestUnavailable('the guest result has an invalid verdict')
-    skips = {path: job.times['skipped'] for path, job in zip(modules, test_jobs, strict=True)
+    skips = {f'scripts/{job.name}': job.times['skipped'] for job in test_jobs
              if isinstance(job.times, dict)}
     return MacLinuxGateRun(run.jobs, run.seconds, run.peak_memory_mib, run.tests_reused, run.selection_certified,
-                           run.executions, run.time_limit_report, coverage=source.coverage,
+                           run.executions, run.time_limit_report, coverage=source.coverage, red_stop=run.red_stop,
+                           deadline_waiting=run.deadline_waiting, reused_modules=run.reused_modules,
                            bundle_bytes=reply.bundle_bytes, bundle_form=reply.bundle_form,
                            bundle_reason=reply.bundle_reason, module_skips=skips)
 
@@ -3454,8 +3473,9 @@ def record_guest_gate(repo: Path, source: CandidateSource, request: GuestRequest
                                          samples.end.at, request['mode'])
         # The guest uses a fixed time limit. Keep its rows out of the shared time limit history.
         _ = row.pop('vcpus')
+        if not run.time_limit_report and not isinstance(run.red_stop, GateStoppedOnRed):
+            row['reason'] = 'Mac Linux guest gate'
         row.update(checkout=str(repo), source=TARGET, dirty=source.commit != source.head, selection=record.name,
-                   reason='time limit' if run.time_limit_report else 'Mac Linux guest gate',
                    max_jobs=request['jobs'], mac_load_start=samples.start.mac_load,
                    mac_load_end=samples.end.mac_load)
         executions = gate_box.execution_records(run)
@@ -3633,6 +3653,8 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
                                type_checker=(gate.type_checker_requirement() or '') if relative_type_dirs else '',
                                module_time_limit_s=module_time_limit_s, run_time_limit_seconds=run_time_limit_seconds,
                                jobs=settings.jobs, unit=unit)
+        if isinstance(record, NoGateRecord) and isinstance(selected, TreeSelection) and selected.paths:
+            request['named_modules'] = True
         try:
             with reservation() as claim:
                 try:
@@ -4405,10 +4427,16 @@ def run_copy(request_path: Path, reply: int) -> None:
                 suites = gate.run_suites
                 if hasattr(gate, 'MacLinuxGuestGateParent'):
                     suites = partial(suites, suite_location=gate.MacLinuxGuestGateParent(gate_parent, home))
+                if selection == 'all':
+                    selected = ALL_MODULES
+                elif request.get('named_modules') is True and hasattr(gate, 'NamedModules'):
+                    selected = gate.NamedModules(tuple(selection))
+                else:
+                    selected = SelectedModules(tuple(selection))
                 with report_guest_memory(request['attempt'], reply, report.lock):
                     run = suites(repo, type_dirs=tuple(map(str, type_dirs)), full=request['full'],
                                  mode=SuiteMode(request['mode']), machine=machine,
-                                 selected=ALL_MODULES if selection == 'all' else SelectedModules(tuple(selection)),
+                                 selected=selected,
                                  module_time_limit_s=request['module_time_limit_s'],
                                  time_limit=GateTimeLimit(request['run_time_limit_seconds']))
             from scripts.aws_target import gate_box

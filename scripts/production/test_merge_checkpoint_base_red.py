@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS
 from scripts.production import checkpoint_gate, merge_checkpoint, staff
+from scripts.production.gate_routes import GateJobResult, GateRun, report_module_outcomes
 from scripts.production.merge_checkpoint_test_support import MergeCheckpointFixture, configure_test_environment
 from scripts.production.production_doc import ProductionDocument
 from scripts.review_links import new_item
@@ -24,6 +25,47 @@ def setUpModule() -> None:
 
 @final
 class RedNameTests(unittest.TestCase):
+    def test_main_probe_reads_both_attempts_from_an_older_mac_guest(self) -> None:
+        module = "lib/test_first.py"
+        modules = frozenset({module})
+        for first, retry, expected in (
+            ("first assertion", "second assertion", merge_checkpoint.MainRed(modules)),
+            ("killed: peak memory exceeds the limit", "second assertion", None),
+            ("first assertion", "killed: still running after 600 s, the module time limit", None),
+            ("first assertion", "test_first.py: a test read live memory /fixture", None),
+        ):
+            with self.subTest(first=first, retry=retry):
+                output = (f"Mac Linux guest gate failed\n--- {module} first run exit=1 ---\n{first}\n"
+                          f"--- {module} exit=1 ---\n{retry}\n")
+                self.assertEqual(merge_checkpoint.main_red(GATE, subprocess.CompletedProcess(GATE, 1, "", output),
+                                                          modules), expected)
+
+    def test_main_probe_requires_a_second_ordinary_failure(self) -> None:
+        failed = GateJobResult("lib", "test_first.py", 1, 1, "first failure")
+        stopped = GateJobResult("lib", "test_busy.py", 124, 10, "time limit", killed_for="time limit")
+        modules = frozenset({failed.name, stopped.name})
+        run = GateRun((failed, stopped), 10, 0, executions=(failed, stopped), time_limit_report="time limit")
+        self.assertEqual(run.module_outcomes()[failed.name], "unconfirmed")
+        probe = subprocess.CompletedProcess(GATE, 1, report_module_outcomes(run.module_outcomes()), "")
+        self.assertIsNone(merge_checkpoint.main_red(GATE, probe, modules))
+        legacy = subprocess.CompletedProcess(GATE, 1, f"--- {failed.name} exit=1 ---\nfirst failure\n", "")
+        self.assertIsNone(merge_checkpoint.main_red(GATE, legacy, modules))
+
+        retry = GateJobResult("lib", "test_first.py", 1, 2, "second failure")
+        run = GateRun((retry, stopped), 10, 0, executions=(failed, retry, stopped), time_limit_report="time limit")
+        probe = subprocess.CompletedProcess(GATE, 1, report_module_outcomes(run.module_outcomes()), "")
+        self.assertEqual(merge_checkpoint.main_red(GATE, probe, modules), merge_checkpoint.MainRed(frozenset({failed.name})))
+
+    def test_main_probe_does_not_classify_stopped_or_unstarted_modules_as_red(self) -> None:
+        stopped = frozenset({"lib/test_memory.py", "lib/test_waiting.py"})
+        output = ("--- lib/test_memory.py exit=1 ---\nkilled: peak memory exceeds the limit\n"
+                  "--- lib/test_waiting.py exit=124 ---\ndid not start before the time limit\n"
+                  "Module outcome: lib/test_memory.py stopped\n"
+                  "Module outcome: lib/test_waiting.py did-not-run\n")
+        probe = subprocess.CompletedProcess(GATE, 1, output, "")
+        self.assertIsNone(merge_checkpoint.main_red(GATE, probe, stopped))
+        self.assertEqual(checkpoint_gate.red_names(GATE, output), frozenset())
+
     def test_gate_names_leave_out_modules_green_on_rerun_alone(self) -> None:
         output = ("--- accounts/test_accounts.py exit=1 ---\n--- direct/test_claim.py exit=1 ---\n"
                   + "accounts: RED 391.25s\n--- accounts/test_accounts.py first run exit=1 ---\n"
@@ -127,6 +169,21 @@ class MacBaseRedTests(MergeCheckpointFixture):
     def set_gate_tests(self, *gates: str) -> None:
         self.executable(self.bin / "gate.py", "#!/bin/sh\nexit 0\n")
         self.production_doc(merge_tests_line="- **Merge tests:** " + ", ".join(f"`{cmd}`" for cmd in gates))
+
+    def test_mac_only_base_red_holds_when_a_candidate_module_did_not_run(self) -> None:
+        self.set_gate_tests("gate.py")
+        sha = self.checkpoint()
+        red = "Mac Linux guest gate failed\n--- build_targets/test_mac_linux.py exit=1 ---\n"
+        skipped = red + "Red module: build_targets/test_mac_linux.py\n1 modules did not run\n"
+        results = [subprocess.CompletedProcess(["gate.py"], 1, "", errors)
+                   for errors in (skipped, skipped, red)]
+        with (patch.object(checkpoint_gate, "run_test_command", side_effect=results),
+              patch.object(new_item, "file_bug", return_value="Bug 123") as file_bug):
+            result = self.run_checkpoint(sha)
+        self.assertEqual(result.process.returncode, 1, result.process.stdout + result.process.stderr)
+        self.assertIn("red: held", result.process.stdout)
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), result.before)
+        file_bug.assert_not_called()
 
     def test_mac_only_base_red_pushes_and_promotes_the_tested_tip(self) -> None:
         self.promotions = str(self.promote)

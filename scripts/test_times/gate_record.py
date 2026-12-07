@@ -1,7 +1,8 @@
 """Read module times and append gate runs to the build log."""
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections import Counter
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -39,12 +40,20 @@ class TestTime(TypedDict):
     status: TestStatus
 
 
+class ModuleReadAudit(TypedDict):
+    config_reads: list[str]
+    used_reads: list[str]
+
+
 class ModuleTimes(TypedDict):
     config_reads: NotRequired[list[str]]
     folder_scans: NotRequired[list[str]]
     content_reads: NotRequired[list[str]]
     # The files and folders (a folder ends with "/") that the module and its children used; List 780 measures it.
     used_reads: NotRequired[list[str]]
+    input_key: NotRequired[str]
+    read_audit: NotRequired[ModuleReadAudit]
+    read_audit_incomplete: NotRequired[bool]
     wall_s: float
     cpu_s: float
     tests_s: float
@@ -67,6 +76,9 @@ class ModuleRun(TypedDict):
     folder_scans: NotRequired[list[str]]
     content_reads: NotRequired[list[str]]
     used_reads: NotRequired[list[str]]
+    input_key: NotRequired[str]
+    reuse_evidence: NotRequired[Literal["clean", "unstable"]]
+    stop_reason: NotRequired[str]
     suite: str
     module: str
     attempt: int
@@ -83,6 +95,67 @@ class ModuleRun(TypedDict):
     restart: str
     times_missing: str
     log: str
+
+
+class ReusedModuleRow(TypedDict):
+    suite: str
+    module: str
+    source_run: str
+    input_key: str
+
+
+@dataclass(frozen=True)
+class ReusedModule:
+    suite: str
+    module: str
+    source_run: str
+    input_key: str
+
+    @property
+    def name(self) -> str:
+        return f"{self.suite}/{self.module}"
+
+    @property
+    def path(self) -> str:
+        return f"scripts/{self.name}"
+
+    def row(self) -> ReusedModuleRow:
+        return {"suite": self.suite, "module": self.module, "source_run": self.source_run,
+                "input_key": self.input_key}
+
+
+@dataclass(frozen=True)
+class ModulePass:
+    """The input key and recorded reads from one clean first attempt."""
+
+    module: ReusedModule
+    reads: ModuleReadAudit
+
+    def row(self) -> dict[str, object]:
+        return {**self.module.row(), **self.reads}
+
+
+def reused_module(row: Mapping[str, object]) -> ReusedModule:
+    suite, module, source_run, key = (row.get(field) for field in ("suite", "module", "source_run", "input_key"))
+    if (not isinstance(suite, str) or not isinstance(module, str) or not isinstance(source_run, str)
+            or not isinstance(key, str) or not valid_module_key(key)
+            or not source_run or any(char.isspace() for char in source_run)
+            or "/" in suite or not module.rsplit("/", 1)[-1].startswith("test_") or not module.endswith(".py")
+            or any(part in {"", ".", ".."} or "\x00" in part or "\r" in part or "\n" in part
+                   for part in (suite, *module.split("/")))):
+        raise ValueError("Invalid reused module")
+    return ReusedModule(suite, module, source_run, key)
+
+
+def read_strings(value: object) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in cast(list[object], value)):
+        raise ValueError("Expected a recorded read list")
+    return cast(list[str], value)
+
+
+def module_pass(row: Mapping[str, object]) -> ModulePass:
+    return ModulePass(reused_module(row), {"config_reads": read_strings(row.get("config_reads")),
+                                          "used_reads": read_strings(row.get("used_reads"))})
 
 
 class SuiteRun(TypedDict):
@@ -112,6 +185,15 @@ class GateFolderEnd(GateFolderOwner):
     end: GateEnd
 
 
+STOPPED_ON_RED_REASON = "stopped at a red module"
+
+
+class StoppedOnRedRecord(TypedDict):
+    red: list[str]
+    did_not_run: list[str]
+    exceeded_rerun_limit: NotRequired[int]
+
+
 class GateRun(TypedDict):
     vcpus: NotRequired[int]
     pid: NotRequired[int]
@@ -119,6 +201,8 @@ class GateRun(TypedDict):
     boot_id: NotRequired[str]
     suite_folders: NotRequired[list[str]]
     end: NotRequired[GateEnd]
+    stopped_on_red: NotRequired[StoppedOnRedRecord]
+    reused_modules: NotRequired[list[ReusedModuleRow]]
     step: str
     dirty_paths: list[str]
     dirty_path_count: int
@@ -386,6 +470,7 @@ class Execution:
     times: ModuleTimes | NoModuleTimes | TimingNotApplicable
     output: str
     wall_clock: WallClockSpan | WallClockNotRecorded = field(default=WallClockNotRecorded("not recorded"), kw_only=True)
+    stop_reason: str = field(default="", kw_only=True)
 
 
 def _fields(value: object) -> dict[str, object]:
@@ -466,10 +551,46 @@ def slow_test_s() -> float:
     return conf.read("test_times").number("slow_test_s")
 
 
+def valid_module_key(key: object) -> bool:
+    return isinstance(key, str) and re.fullmatch(r"[1-9][0-9]*:[0-9a-f]{64}", key) is not None
+
+
+def keep_module_read_audit(times: ModuleTimes, *, transport: bool) -> None:
+    if ("used_reads" not in times or "config_reads" not in times or len(times["tests"]) < times["tests_run"]
+            or any(test["status"] in FAILED_STATUSES for test in times["tests"])):
+        times["read_audit_incomplete"] = True
+    if transport and "used_reads" in times and "config_reads" in times:
+        # The Mac guest sends its audit before the controller builds the record.
+        times["read_audit"] = {"used_reads": times["used_reads"], "config_reads": times["config_reads"]}
+
+
+def module_reuse_evidence(job: Execution, attempts: int) -> Literal["clean", "unstable"] | None:
+    if (job.suite, job.module) == TYPE_CHECK_JOB or isinstance(job.times, TimingNotApplicable):
+        return None
+    if attempts > 1 or job.status or job.restart or job.stop_reason:
+        return "unstable"
+    times = job.times
+    if not isinstance(job.wall_clock, WallClockSpan):
+        # AWS can report a pass from a lost box without a record of the attempt.
+        return "unstable" if isinstance(times, dict) and "input_key" in times else None
+    if (job.wall_clock.ended_at < job.wall_clock.started_at or isinstance(times, NoModuleTimes)
+            or times.get("read_audit_incomplete") or times["failures"] or times["errors"]
+            or any(test["status"] in FAILED_STATUSES for test in times["tests"])):
+        return "unstable"
+    if "used_reads" in times and len(times["tests"]) < times["tests_run"]:
+        return "unstable"
+    if valid_module_key(times.get("input_key")):
+        if "read_audit" in times or ("used_reads" in times and "config_reads" in times):
+            return "clean"
+        return "unstable"
+    return None
+
+
 def module_runs(executions: Sequence[Execution], slow_test_s: float) -> list[ModuleRun]:
     """Keep each attempt and select its test times with one threshold."""
     from scripts.buildlog import store
 
+    totals = Counter((job.suite, job.module) for job in executions)
     attempts: dict[tuple[str, str], int] = {}
     modules: list[ModuleRun] = []
     for job in executions:
@@ -486,17 +607,27 @@ def module_runs(executions: Sequence[Execution], slow_test_s: float) -> list[Mod
         if isinstance(job.wall_clock, WallClockSpan):
             module["started_at"] = store.utc_iso(job.wall_clock.started_at)
             module["ended_at"] = store.utc_iso(job.wall_clock.ended_at)
+        if job.stop_reason:
+            module["stop_reason"] = job.stop_reason
+        if evidence := module_reuse_evidence(job, totals[key]):
+            module["reuse_evidence"] = evidence
         if not isinstance(job.times, (NoModuleTimes, TimingNotApplicable)):
             times = job.times
-            reads = module_read_record(times.get("config_reads"), times.get("folder_scans"), times.get("content_reads"))
+            audit = times.get("read_audit")
+            configs = audit["config_reads"] if audit is not None else times.get("config_reads")
+            reads = module_read_record(configs, times.get("folder_scans"), times.get("content_reads"))
             if isinstance(reads.config_reads, RecordedConfigReads):
                 module["config_reads"] = sorted(reads.config_reads.stems)
             if isinstance(reads.folder_scans, RecordedFolderScans):
                 module["folder_scans"] = folder_scan_strings(reads.folder_scans)
             if isinstance(reads.content_reads, RecordedContentReads):
                 module["content_reads"] = sorted(reads.content_reads.paths)
-            if "used_reads" in times:
+            if audit is not None:
+                module["used_reads"] = audit["used_reads"]
+            elif "used_reads" in times:
                 module["used_reads"] = times["used_reads"]
+            if "input_key" in times and valid_module_key(times["input_key"]):
+                module["input_key"] = times["input_key"]
             module.update(tests_run=times["tests_run"], failures=times["failures"],
                           errors=times["errors"], skipped=times["skipped"], tests_s=times["tests_s"],
                           tests=kept_tests(times, slow_test_s))
@@ -515,13 +646,29 @@ def report_not_written(error: BaseException, *, record_name: str = "gate run") -
     _report_record_error(f"{record_name} not written", error)
 
 
+def validate_attempts(modules: Sequence[ModuleRun], executions: Sequence[Execution]) -> None:
+    """Check the identity of each attempt before pairing its log with a record."""
+    if len(modules) != len(executions):
+        raise ValueError("The buildlog record names different attempts")
+    attempts: dict[tuple[str, str], int] = {}
+    for module, job in zip(modules, executions, strict=True):
+        key = job.suite, job.module
+        attempt = attempts.get(key, 0) + 1
+        attempts[key] = attempt
+        if (module["suite"] != job.suite or module["module"] != job.module or module["attempt"] != attempt
+                or module["status"] != job.status or module["restart"] != job.restart):
+            raise ValueError("The buildlog record names different attempts")
+
+
 def keep_failure_logs(record_id: str, host: str, epoch: float, modules: Sequence[ModuleRun],
                       executions: Sequence[Execution]) -> None:
     """Keep each failed attempt under the host that recorded the gate."""
     from scripts.buildlog import record
 
-    for module in modules:
+    for module, job in zip(modules, executions, strict=True):
         module["log"] = ""
+        if job.stop_reason:
+            module["stop_reason"] = job.stop_reason
     failures = [(module, job) for module, job in zip(modules, executions, strict=True)
                 if job.status != 0 and not job.restart]
     if failures:
@@ -568,6 +715,24 @@ def write_gate_run(run: GateRun, executions: Sequence[Execution]) -> None:
             if "boot_id" in run:
                 end["boot_id"] = run["boot_id"]
             write_gate_folder_event(end, report_failure=False)
+
+
+def write_pass_invalidations(modules: Iterable[tuple[str, str]]) -> None:
+    """Record failed or incomplete modules that have no timing record."""
+    failures = sorted(set(modules))
+    if not failures:
+        return
+    try:
+        from scripts.buildlog import record, store
+
+        epoch = time.time()
+        host = store.host_name()
+        store.append_line(store.host_file(host, epoch), {
+            "kind": "module_pass_invalidation", "v": record.RECORD_VERSION, "id": record.new_id(host, epoch),
+            "modules": [{"suite": suite, "module": module} for suite, module in failures],
+        })
+    except Exception as error:
+        report_not_written(error, record_name="module pass invalidation")
 
 
 def write_gate_folder_event(event: GateFolderStart | GateFolderEnd, *, report_failure: bool = True) -> None:
@@ -832,9 +997,10 @@ def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequ
     count = conf.read("test_times").whole("slowest.claude_commands.runs")
     if not targeted:
         walls = [float(row[0]) for row in cast(list[tuple[float]], connection.execute(
-            """SELECT wall_s FROM gate_runs
+            """SELECT wall_s FROM gate_runs AS run
                WHERE vcpus = ? AND max_jobs = ? AND status = 0 AND aborted = 0
                  AND selection = 'full' AND step = 'gate' AND wall_s > 0 AND modules_run > 0
+                 AND NOT EXISTS (SELECT 1 FROM gate_reused_modules AS reused WHERE reused.run_id = run.id)
                ORDER BY started_at DESC, id DESC LIMIT ?""", (vcpus, jobs, count)).fetchall())]
         if walls:
             return GateTimeLimit(factor * statistics.median(walls), factor)
@@ -857,14 +1023,16 @@ def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequ
 
 
 def used_reads_due(connection: sqlite3.Connection, day_start: datetime) -> bool:
-    """Tell whether an AWS merge gate records used reads: no green one started since the day start.
-
-    Each merge gate before the first green one of the day records, so that green run holds the record of the day.
-    """
+    """Request used reads until a passing AWS merge gate records them today."""
     return connection.execute(
-        """SELECT 1 FROM gate_runs
+        """SELECT 1 FROM gate_runs AS run
            WHERE source = ? AND step = 'gate' AND selection = 'full' AND status = 0 AND aborted = 0
-             AND modules_run > 0 AND started_at >= ? LIMIT 1""",
+             AND modules_run > 0 AND started_at >= ?
+             AND EXISTS (
+                 SELECT 1 FROM gate_modules AS module
+                 JOIN gate_read_sets AS reads ON reads.id = module.used_reads_set
+                 WHERE module.run_id = run.id AND reads.value != '[]'
+             ) LIMIT 1""",
         (CLOUD_GATE_SOURCE, day_start.astimezone(UTC).isoformat())).fetchone() is None
 
 

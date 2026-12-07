@@ -30,7 +30,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 from uuid import uuid4
 
-from scripts.aws_target import cloud_gate
+from scripts.aws_target import cloud_gate, gate_box
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, admission_service, admission_wire, execution_identity, first_step, mac_run, placement, progress_profile, queue_place, remote_use
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
@@ -56,8 +56,9 @@ from scripts.lib.gate_state_paths import DEFAULT_GATE_STATE_DIR
 from scripts.production import affected_modules, checkpoint_gate, gate
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import ALL_MODULES, AllModules, GateJobKind, GateResultUnknown, GateRun, GuestGateBlocked, ModuleCoverage, NoGateRecord, RecordSelection, SuiteMode, TreeSelection
+from scripts.production.gate_routes import GateStoppedOnRed, ModuleDidNotRun, ModuleOutcome
 from scripts.production.test_checkpoint_gate import GatePlacementFixture
-from scripts.test_times.gate_record import NoGateTimeLimit, WallClockSpan
+from scripts.test_times.gate_record import NoGateTimeLimit, ReusedModule, WallClockSpan
 
 
 CHECKOUT = Path(__file__).resolve().parents[2]
@@ -598,6 +599,10 @@ def run_suites(repo, *, type_dirs, full, mode, machine, selected, module_time_li
     paths = [(suite, path) for suite, path in discover_test_modules(repo)
              if not isinstance(selected, SelectedModules) or str(path.relative_to(repo)) in selected.paths]
     machine.module_progress('Runner: 3 modules, whole machine, 2 CPUs')
+    if scenario == 'named-cancel':
+        machine.module_progress('fixture/test_first.py exit=0 seconds=1.3')
+        machine.module_progress('fixture/test_second.py exit=1 seconds=1.3')
+        signal.pause()
     for suite, path in paths:
         machine.module_progress(f'{suite}/{path.name} exit=0 seconds=1.3')
     jobs = tuple(GateJobResult(suite, path.name, int(scenario == 'red'), 1.3, 'fixture module output',
@@ -623,7 +628,7 @@ REPORT_MODULE_RUNNER = '''import os
 from pathlib import Path
 import sys
 
-if sys.argv[-1] == 'test_first.py':
+if __name__ == '__main__' and sys.argv[-1] == 'test_first.py':
     case = os.environ['FIXTURE_GUEST_RESULT'] + '-' + os.environ.get('FIXTURE_REPORT_FAULT', '')
     first = Path('target/report-module-' + case)
     if not first.exists():
@@ -848,6 +853,84 @@ class GuestCheckoutTests(unittest.TestCase):
 
 
 class GuestEntryTests(unittest.TestCase):
+    def test_guest_deadline_preserves_a_type_check_that_did_not_start(self) -> None:
+        report = 'time limit: limit 3 s; elapsed 4.000 s; running modules: (none)'
+        check = gate.GateJobResult('types', 'basedpyright', 124, 0, report, killed_for=report,
+                                   kind=GateJobKind.TYPE_CHECK)
+        guest_run = GateRun((check,), 4, 0, time_limit_report=report)
+        request = mac_linux.GuestRequest(attempt='attempt', commit='commit', tree='tree', origin_main='main',
+                                        runner_commit='runner', mode='gate', full=True, selection=[],
+                                        type_dirs=['scripts'], type_checker='', module_time_limit_s=10,
+                                        run_time_limit_seconds=20, jobs=2, unit='fixture')
+        source = mac_linux.CandidateSource('head', 'commit', 'tree', 'main', 'origin', 'runner',
+                                           frozenset(), ModuleCoverage.SUBSET)
+        keys = {key: request[key] for key in ('attempt', 'commit', 'tree', 'origin_main')}
+        result = json.dumps({**keys, 'gate': gate_box.encode_run(guest_run), 'verdict': 'fail'})
+        reply = mac_linux.GuestReply(result, 1, mac_linux.BundleForm.FIRST, mac_linux.BundleReason.FIRST_RUN, '', True)
+        run = mac_linux.reply_run(reply, request, source)
+        self.assertFalse(run.passed)
+        self.assertEqual(run.jobs, ())
+        self.assertEqual(run.test_module_paths(), ())
+        self.assertEqual(run.module_outcomes(), {check.name: ModuleOutcome.DID_NOT_RUN})
+
+    def test_guest_result_preserves_only_offered_reuse_with_exact_coverage(self) -> None:
+        executed = gate.GateJobResult('fixture', 'test_run.py', 0, 1, '')
+        reused = ReusedModule('fixture', 'test_reused.py', 'previous', '6:' + 'a' * 64)
+        run = GateRun((executed,), 1, 0, executions=(executed,), reused_modules=(reused,))
+        request = mac_linux.GuestRequest(attempt='attempt', commit='commit', tree='tree', origin_main='main',
+                                        runner_commit='runner', mode='gate', full=True, selection='all',
+                                        type_dirs=[], type_checker='', module_time_limit_s=10,
+                                        run_time_limit_seconds=20, jobs=2, unit='fixture')
+        source = mac_linux.CandidateSource('head', 'commit', 'tree', 'main', 'origin', 'runner',
+                                           frozenset(run.test_module_paths()), ModuleCoverage.COMPLETE)
+        keys = {key: request[key] for key in ('attempt', 'commit', 'tree', 'origin_main')}
+        data = {**keys, 'gate': gate_box.encode_run(run), 'verdict': 'pass'}
+        reply = mac_linux.GuestReply(json.dumps(data), 1, mac_linux.BundleForm.FIRST,
+                                     mac_linux.BundleReason.FIRST_RUN, '', True)
+        with self.assertRaisesRegex(mac_linux.GuestUnavailable, 'offered module passes'):
+            _ = mac_linux.reply_run(reply, request, source)
+        request['module_passes'] = [replace(reused, source_run='other').row()]
+        with self.assertRaisesRegex(mac_linux.GuestUnavailable, 'offered module passes'):
+            _ = mac_linux.reply_run(reply, request, source)
+        request['module_passes'] = [reused.row()]
+        result = mac_linux.reply_run(reply, request, source)
+        self.assertTrue(result.passed)
+        self.assertCountEqual(result.test_module_paths(), source.modules)
+        self.assertEqual(result.reused_modules, (reused,))
+        for jobs in ((), (executed, executed)):
+            with self.subTest(jobs=len(jobs)), self.assertRaisesRegex(mac_linux.GuestUnavailable, 'module list'):
+                malformed = replace(run, jobs=jobs, executions=jobs)
+                _ = mac_linux.reply_run(replace(reply, result=json.dumps({**data, 'gate': gate_box.encode_run(malformed)})),
+                                        request, source)
+
+    def test_stopped_guest_gate_accepts_waiting_modules_and_preserves_the_result(self) -> None:
+        failed = gate.GateJobResult('fixture', 'test_red.py', 1, 1.0, 'failed')
+        stopped = gate.GateJobResult('fixture', 'test_busy.py', 1, 1.0, 'memory stop', memory_stopped=True)
+        waiting = ModuleDidNotRun('fixture/test_waiting.py')
+        guest_run = GateRun((failed, stopped), 2.0, 0.0, executions=(failed, stopped, failed),
+                           red_stop=GateStoppedOnRed((failed.name,), (waiting,)))
+        wire_run = gate_box.encode_run(guest_run)
+        request = mac_linux.GuestRequest(attempt='attempt', commit='commit', tree='tree', origin_main='main',
+                                        runner_commit='runner', mode='gate', full=True, selection='all',
+                                        type_dirs=[], type_checker='', module_time_limit_s=10.0,
+                                        run_time_limit_seconds=20, jobs=2, unit='fixture')
+        paths = frozenset(f'scripts/{name}' for name in (failed.name, stopped.name, waiting.name))
+        source = mac_linux.CandidateSource('head', 'commit', 'tree', 'main', 'origin', 'runner',
+                                           paths, ModuleCoverage.COMPLETE)
+        data = {key: request[key] for key in ('attempt', 'commit', 'tree', 'origin_main')}
+        result = json.dumps({**data, 'gate': wire_run, 'verdict': 'fail'})
+        reply = mac_linux.GuestReply(result, 1, mac_linux.BundleForm.FIRST, mac_linux.BundleReason.FIRST_RUN, '', True)
+        run = mac_linux.reply_run(reply, request, source)
+        self.assertFalse(run.passed)
+        self.assertEqual(gate_box.encode_run(run)['stopped_on_red'], wire_run['stopped_on_red'])
+        self.assertEqual(run.module_outcomes(), {failed.name: ModuleOutcome.RED, stopped.name: ModuleOutcome.STOPPED,
+                                                 waiting.name: ModuleOutcome.DID_NOT_RUN})
+        self.assertEqual([job.name for job in run.executions], [failed.name, stopped.name, failed.name])
+        self.assertEqual(run.module_skips, {})
+        wrong_paths = paths.difference({f'scripts/{waiting.name}'}) | {'scripts/fixture/test_other.py'}
+        with self.assertRaisesRegex(mac_linux.GuestUnavailable, 'different module list'):
+            _ = mac_linux.reply_run(reply, request, replace(source, modules=wrong_paths))
+
     def test_guest_memory_samples_only_the_gate_tree(self) -> None:
         proc = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for pid, parent, rss in ((10, 1, 20), (11, 10, 30), (12, 11, 40), (13, 1, 100)):
@@ -2901,6 +2984,28 @@ fi
             self.assertEqual(os.environ.get('BUILDLOG_PLACEMENT_SIDECAR'), str(sidecar))
         self.assertIsInstance(result, GateRun, result)
         self.assertEqual(progress_profile.read_counter(sidecar), progress_profile.ProgressCounter('modules', 2, 3))
+
+    def test_cancelled_named_guest_invalidates_modules_without_a_complete_pass(self) -> None:
+        third = self.repo / 'scripts/fixture/test_waiting.py'
+        third.touch()
+        _ = self.git('add', 'scripts/fixture/test_waiting.py')
+        _ = self.git('commit', '-qm', 'Add a waiting test')
+        modules = TreeSelection(tuple(f'scripts/fixture/test_{name}.py' for name in ('first', 'second', 'waiting')),
+                                self.git('rev-parse', 'HEAD^{tree}'))
+
+        def cancel_after_red(line: str = '', **_kwargs: object) -> None:
+            if line == mac_linux.GUEST_LOG_PREFIX + 'fixture/test_second.py exit=1 seconds=1.3':
+                raise KeyboardInterrupt
+
+        with (patch.dict(os.environ, {'BUILDLOG_PLACEMENT_SIDECAR': ''}),
+              patch('builtins.print', cancel_after_red), self.assertRaises(KeyboardInterrupt)):
+            _ = self.route('named-cancel', selected=modules)
+
+        rows = [row for path in Path(os.environ['BUILDLOG_DIR']).glob('*/*.jsonl') for row in store.locked_rows(path)]
+        invalidation, = [row for row in rows if row.get('kind') == 'module_pass_invalidation']
+        self.assertEqual(invalidation['modules'], [{'suite': 'fixture', 'module': 'test_second.py'},
+                                                  {'suite': 'fixture', 'module': 'test_waiting.py'}])
+        self.assertFalse(any(row.get('kind') == 'gate_run' for row in rows))
 
     def guest_dispatch(self) -> mac_linux.GuestGateDispatch:
         destination = self.placed.destination
@@ -6910,11 +7015,12 @@ with (patch.object(conf, 'read', read_config),
         runner.parent.mkdir()
         _ = runner.write_text(
             'from pathlib import Path\n'
-            + 'attempt = Path("target/fixture-rerun")\n'
-            + 'if not attempt.exists():\n'
-            + '    attempt.touch()\n'
-            + '    print("fixture first failure")\n'
-            + '    raise SystemExit(1)\n')
+            + 'if __name__ == "__main__":\n'
+            + '    attempt = Path("target/fixture-rerun")\n'
+            + '    if not attempt.exists():\n'
+            + '        attempt.touch()\n'
+            + '        print("fixture first failure")\n'
+            + '        raise SystemExit(1)\n')
         _ = self.git('add', '.')
         _ = self.git('commit', '-qm', 'Set the candidate rerun limit')
         tree = self.git('rev-parse', 'HEAD^{tree}')
@@ -6968,8 +7074,11 @@ with (patch.object(conf, 'read', read_config),
               redirect_stdout(io.StringIO()) as output,
               self.assertRaisesRegex(GateResultUnknown, 'fixture SSH dropped after the first failure')):
             _ = self.route('rerun-red')
-        self.assertIn('--- fixture/test_first.py exit=1 ---\nfixture first failure', output.getvalue())
-        self.assertNotIn('Gate tests:', output.getvalue())
+        streamed = output.getvalue()
+        self.assertIn('--- module attempt failure: fixture/test_first.py exit=1 ---\nfixture first failure', streamed)
+        self.assertIn('--- end module failure ---', streamed)
+        self.assertNotIn('Red module:', streamed)
+        self.assertNotIn('Gate tests:', streamed)
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def test_host_prints_structured_failures_with_missing_or_discarded_frames(self) -> None:

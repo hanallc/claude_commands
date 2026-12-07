@@ -128,7 +128,7 @@ class GateIndexTests(unittest.TestCase):
         self.assertCountEqual(table_rows("gate_suites"), expected_suites)
         expected_modules = [{**{key: value for key, value in module.items() if key not in {"tests", "started_at", "ended_at"}}, **child,
                              "module_started_at": module.get("started_at"), "module_ended_at": module.get("ended_at"),
-                             "used_reads_set": None}
+                             "used_reads_set": None, "input_key": None, "reuse_evidence": None}
                             for module in run["modules"]]
         self.assertCountEqual(table_rows("gate_modules"), expected_modules)
         expected_tests: list[Record] = []
@@ -220,9 +220,12 @@ class GateIndexTests(unittest.TestCase):
             self.assertEqual(table_rows(table), [], table)
 
     def test_forgetting_one_source_removes_its_run_and_all_children(self) -> None:
-        removed = self.write_run("remove", fixture_run(), host="first-host")
-        kept = self.write_run("keep", fixture_run(), host="second-host")
+        run = fixture_run()
+        run["reused_modules"] = [gate_record.ReusedModule("tools", "test_reused.py", "earlier", "6:" + "a" * 64).row()]
+        removed = self.write_run("remove", run, host="first-host")
+        kept = self.write_run("keep", run, host="second-host")
         self.assertEqual(index.update(), 2)
+        self.assertCountEqual([row["src"] for row in table_rows("gate_reused_modules")], [removed, kept])
         with closing(index.open_for_update(index.index_path())) as connection:
             index.forget(connection, removed)
         for table in GATE_TABLES:

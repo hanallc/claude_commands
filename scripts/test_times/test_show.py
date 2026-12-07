@@ -1259,6 +1259,29 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
         self.assertNotIn("other", suite)
         self.assertNotIn("123", suite)
 
+    def test_run_report_shows_the_source_and_excludes_reuse_from_module_history(self) -> None:
+        reused = gate_record.ReusedModule("tools", "test_beta.py", "original-run", "6:" + "a" * 64)
+        run: GateRun = {**gate_run(), "checkout": str(self.repo), "selection": "full", "status": 0,
+                        "dirty": False, "modules": [module_run("test_alpha.py", 8.0)],
+                        "reused_modules": [reused.row()]}
+        with mock.patch.object(record, "new_id", return_value="mixed-run"):
+            gate_record.write_gate_run(run, fixture_executions(run))
+        output = self.report("run", "mixed-run")
+        executed = self.line(output, "tools/test_alpha.py")
+        saved = self.line(output, "tools/test_beta.py")
+        self.assertEqual(self.cell(output, executed, "action"), "run")
+        self.assertEqual(self.cell(output, saved, "action"), "reused")
+        self.assertEqual(self.cell(output, saved, "source run"), "original-run")
+        self.assertIn("no gate runs recorded for module tools/test_beta.py", self.report("module", "tools/test_beta.py"))
+
+    def test_run_report_reads_executions_from_an_index_without_reuse_rows(self) -> None:
+        self.write_run([module_run("test_alpha.py", 8.0)])
+        _ = show.index.update()
+        with closing(sqlite3.connect(index_path_in(self.log))) as connection:
+            connection.execute("DROP TABLE gate_reused_modules").close()
+        output = self.report("run", f"history-{self.next_id}", update_index=False)
+        self.assertEqual(self.cell(output, self.line(output, "tools/test_alpha.py"), "action"), "run")
+
     def test_empty_reports_return_success_with_the_subject(self) -> None:
         for arguments, expected in zip(REPORT_COMMANDS, (
             "no modules recorded yet\nunmeasured: 3 live modules: tools/test_alpha.py, tools/test_beta.py, tools/test_missing.py",

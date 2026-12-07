@@ -35,7 +35,7 @@ from scripts.lib.build_steps import CLAIM_FAILURE_SUFFIX, MAC_LINUX_PRELAUNCH_RE
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test import claim_state
-from scripts.production import gate
+from scripts.production import checkpoint_gate, gate
 from scripts.copies import copies
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import ModuleCoverage, NoGateRecord, RecordSelection, SuiteMode, TreeSelection
@@ -497,21 +497,27 @@ class GateRouteSuitesTests(GateSuitesFixture):
         types = gate.GateJobResult("types", "basedpyright", 0, 1, "", kind=gate.GateJobKind.TYPE_CHECK)
         first = gate.GateJobResult("hooks", "test_first.py", 0, 1, "")
         second = gate.GateJobResult("lib", "test_first.py", 0, 1, "")
-        for status, dirty in ((0, False), (1, False), (0, True)):
+        for status, type_status, dirty in ((0, 0, False), (1, 0, False), (0, 1, False), (0, 0, True)):
             if dirty:
                 self.write(self.checkout / "uncommitted.txt", "Guest snapshot fixture.\n")
-            result = gate.GateRun((replace(first, returncode=status), second, types), 1673, 0)
-            with (self.subTest(status=status, dirty=dirty), mock.patch.object(mac_linux, "route", return_value=result),
+            result = gate.GateRun((replace(first, returncode=status), second, replace(types, returncode=type_status)),
+                                  1673, 0)
+            with (self.subTest(status=status, type_status=type_status, dirty=dirty),
+                  mock.patch.object(mac_linux, "route", return_value=result),
                   redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
                 run = gate.run_gate_suites(self.checkout, ("scripts",), mode=SuiteMode.TARGETED, full=True, target=target)
                 self.assertIs(run, result)
-                if status == 0:
+                if status == type_status == 0:
                     self.assertEqual(output.getvalue(),
                                      f"Mac Linux guest gate passed: 2 modules in 27 min 53 s (checkout HEAD {commit})\n")
                     self.assertEqual(errors.getvalue(), "")
                 else:
                     self.assertEqual(output.getvalue(), "")
                     self.assertIn("Mac Linux guest gate failed\n", errors.getvalue())
+                    if type_status:
+                        self.assertIn("basedpyright: RED\n", errors.getvalue())
+                        self.assertNotIn("Module outcome:", errors.getvalue())
+                        self.assertFalse(checkpoint_gate.red_names(["gate.py"], errors.getvalue()))
 
     @gate_suites("lib")
     def test_mac_linux_checks_types_in_the_guest_when_the_tests_are_reused(self) -> None:
