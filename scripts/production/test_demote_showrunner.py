@@ -8,24 +8,26 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Callable, Generator
+from contextlib import AbstractContextManager, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from functools import cached_property
 from datetime import datetime
 from pathlib import Path
 from typing import cast, final, override
 from unittest import mock
+from uuid import uuid4
 
 from scripts.accounts import accounts
 from scripts.herdr import herdr
-from scripts.lib import build_folders, conf
+from scripts.lib import build_folders, conf, models_registry, registry_rows
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.production import add_unit, demote_showrunner as demote, production_lifecycle, promote_showrunner, session_staff, showrunners, staff, transfer_unit, unit_config, unit_effort, unit_lookup, update_registration
 from scripts.production.production_doc import Production, read_production
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
-from scripts.production.staff_test_support import StaffTestCase, create_staff_launch_claude_account, fixture_member
+from scripts.production.staff_test_support import StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_session
 from scripts.agents import pane_record, remote, shutdown, stop_resume
 
 
@@ -112,7 +114,6 @@ class DemoteShowrunnerTests(StaffTestCase):
         _ = self.git("init", "--bare", "-q", str(self.root / "origin.git"))
         _ = self.git("remote", "add", "origin", str(self.root / "origin.git"))
         _ = self.worker
-        from scripts.production.staff_test_support import fixture_session
         fixture_session(self.child.current_session, staff.ClaudeBackend())
         self.events = []
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / "state"),
@@ -1001,6 +1002,317 @@ class PerformanceDemotionTests(DemoteShowrunnerTests):
     plan_relative: Path = Path("docs/hana/performance-plan.md")
     port: unit_config.AppPort | unit_config.NoAppPort = unit_config.AppPort(8123)
     style: bool = False
+
+
+class ProfileDemotionTests(unittest.TestCase):
+    @contextmanager
+    def fixture(self, *, named: bool = True) -> Generator[DemoteShowrunnerTests]:
+        case = DemoteShowrunnerTests()
+        if named:
+            prefix = f"i1716-{uuid4().hex}-2"
+            case.parent_name = f"{prefix}-parent"
+            case.child_name = f"{prefix}-child"
+        try:
+            case.setUp()
+            models = case.root / "models.conf"
+            _ = case.enterContext(cast(AbstractContextManager[object],
+                                      mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models)})))
+            defaults = (Path(__file__).resolve().parents[2] / "config/models.conf").read_text()
+            write_text_atomic(models, defaults)
+            yield case
+        finally:
+            case.doCleanups()
+
+    def test_group_profile_changes_recover_as_one_operation(self) -> None:
+        for direction, stop_at in (("demote", "registry"), ("demote", "staff"), ("restore", "registry"),
+                                   ("restore", "staff"), ("demote", "collision"), ("restore", "later edit"),
+                                   ("restore", "legacy destination"), ("restore", "no registry change"),
+                                   ("demote", "operator edit"), ("restore", "operator edit"),
+                                   ("demote", "session change"), ("restore", "session change")):
+            with self.subTest(direction=direction, stop_at=stop_at), self.fixture() as case:
+                session = case.child.current_session
+                names = (case.child_name + "-alpha", case.child_name + "-beta")
+                children = tuple(case.retired_unit(name, "missing-" + name) for name in names)
+                neighbor = fixture_member("showrunner", name=case.child_name + "-neighbor")
+                namesake = fixture_member("unit", name=names[0], parent=neighbor.id)
+                control = fixture_member("unit", name="retained-control", parent=neighbor.id)
+                old_keys = tuple(f"unit.{case.child_name}/{name}" for name in names)
+                new_keys = tuple(f"unit.{case.parent_name}/{name}" for name in names)
+                neighbor_key = f"unit.{neighbor.name}/{names[0]}"
+                worker_key = f"worker.{case.worker.id}"
+                triples = ("claude:sonnet:medium", "claude:opus:high")
+                models = models_registry.registry_path()
+                baseline = models.read_text() + "\n[roles]\nunit=claude:opus:high\n"
+                if stop_at not in ("legacy destination", "no registry change"):
+                    for key, value in zip(old_keys, triples, strict=True):
+                        baseline += f"{key}={value}\n"
+                baseline += f"{neighbor_key}=claude:opus:low\n{worker_key}=codex:sol:medium\n"
+                baseline += f"unit.{neighbor.name}/{control.name}=claude:sonnet:high\n"
+                if stop_at == "collision":
+                    baseline += f"{new_keys[1]}=claude:opus:high\n"
+                write_text_atomic(models, baseline)
+
+                if stop_at == "collision":
+                    code, _, errors = case.run_command()
+                    self.assertNotEqual(code, 0)
+                    self.assertIn(children[1].id, errors)
+                    self.assertEqual(tuple(staff.by_id(row.id) for row in children), children)
+                    self.assertEqual(models.read_text(), baseline)
+                    case.start.assert_not_called()
+                    continue
+
+                if direction == "restore":
+                    case.start.side_effect = None
+                    case.start.return_value = 2
+                    code, _, errors = case.run_command()
+                    self.assertEqual(code, 1, errors)
+                    self.assertIn(demote.restore_line(case.journal()), errors)
+                    if stop_at in ("legacy destination", "no registry change"):
+                        self.assertEqual(models.read_text(), baseline)
+                        journal = case.journal()
+                        fields = cast(dict[str, object], json.loads(journal.read_text()))
+                        self.assertIn("profile_operation", fields)
+                        receipt_dir = case.staff_file.with_name(case.staff_file.name + "-profiles")
+                        self.assertEqual(list(receipt_dir.glob("*.json")), [])
+                        if stop_at == "legacy destination":
+                            del fields["profile_operation"]
+                            write_text_atomic(journal, json.dumps(fields))
+                            edited = baseline + f"{old_keys[1]}=claude:opus:medium\n"
+                            write_text_atomic(models, edited)
+                            with (mock.patch.object(stop_resume, "stop") as stop,
+                                  self.assertRaisesRegex(staff.StaffRefused, str(children[1].id))):
+                                _ = demote.restore(journal)
+                            stop.assert_not_called()
+                            self.assertEqual(models.read_text(), edited)
+                            self.assertEqual(tuple(staff.by_id(row.id) for row in children),
+                                             tuple(replace(row, parent=staff.ReportsTo(case.parent.id)) for row in children))
+                        else:
+                            with (mock.patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(case.child.current_session)) as stop,
+                                  mock.patch.object(herdr, "shared_session", return_value="fixture"),
+                                  mock.patch.object(herdr, "launch_agent",
+                                                    return_value=herdr.AgentLaunched("w1:p2", herdr.PromptSubmissionNotRequired()))):
+                                self.assertEqual(demote.restore(journal), 0)
+                            self.assertEqual(tuple(staff.by_id(row.id) for row in children), children)
+                            self.assertEqual(models.read_text(), baseline)
+                            self.assertEqual(list(receipt_dir.glob("*.json")), [])
+                        continue
+                    self.assert_group_profiles(case, children, new_keys, old_keys, triples, case.parent.id)
+
+                target = staff.ProfilePublished if stop_at == "registry" else staff.ProfileComplete
+                save_stage = staff.record_profile_stage
+
+                def interrupt(identity: str, stage: staff.ProfilePublished | staff.ProfileComplete | staff.ProfileRejected) -> None:
+                    if isinstance(stage, target):
+                        raise OSError(f"interrupt after {stop_at}")
+                    save_stage(identity, stage)
+
+                if stop_at == "operator edit":
+                    before, after = (old_keys, new_keys) if direction == "demote" else (new_keys, old_keys)
+                    self.assert_group_profile_conflict_retry(case, direction, children, before[1])
+                    parent = case.parent.id if direction == "demote" else case.child.id
+                    self.assert_group_profiles(case, children, after, before, triples, parent)
+                elif direction == "demote":
+                    with mock.patch.object(staff, "record_profile_stage", side_effect=interrupt):
+                        code, _, errors = case.run_command()
+                    self.assertEqual(code, 1, errors)
+                    self.assertIn(f"interrupt after {stop_at}", errors)
+                    self.assert_group_profile_pending(children, old_keys, new_keys, control)
+                    if stop_at == "session change":
+                        session = staff.native_id(str(uuid4()))
+                        _ = staff.update_current_session(case.child.current_session, session)
+                        case.start.side_effect = None
+                        case.start.return_value = 0
+                    self.assertEqual(case.run_command()[0], 0)
+                    self.assertEqual(case.run_command()[0], 2)
+                    case.start.assert_called_once()
+                    self.assertIn(session, cast(list[str], case.start.call_args.args[0]))
+                    self.assert_group_profiles(case, children, new_keys, old_keys, triples, case.parent.id)
+                else:
+                    with (mock.patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(case.child.current_session)) as stop,
+                          mock.patch.object(herdr, "shared_session", return_value="fixture"),
+                          mock.patch.object(herdr, "launch_agent", side_effect=[
+                              herdr.AgentLaunched("w1:p2", herdr.AgentNotStarted("fixture restart failed")),
+                              herdr.AgentLaunched("w1:p2", herdr.PromptSubmissionNotRequired())]) as launch):
+                        if stop_at == "later edit":
+                            current = models.read_text().replace(f"{new_keys[1]}={triples[1]}",
+                                                                 f"{new_keys[1]}=claude:opus:medium")
+                            write_text_atomic(models, current)
+                            with self.assertRaisesRegex(staff.StaffRefused, str(children[1].id)):
+                                _ = demote.restore(case.journal())
+                            self.assertEqual(models.read_text(), current)
+                            self.assertEqual(tuple(staff.by_id(row.id) for row in children),
+                                             tuple(replace(row, parent=staff.ReportsTo(case.parent.id)) for row in children))
+                            launch.assert_not_called()
+                            stop.assert_not_called()
+                            continue
+                        with (mock.patch.object(staff, "record_profile_stage", side_effect=interrupt),
+                              self.assertRaisesRegex(OSError, f"interrupt after {stop_at}")):
+                            _ = demote.restore(case.journal())
+                        launch.assert_not_called()
+                        self.assert_group_profile_pending(children, new_keys, old_keys, control)
+                        if stop_at == "session change":
+                            journal = case.journal().read_bytes()
+                            code, _, errors = case.run_command()
+                            self.assertEqual(code, 2, errors)
+                            self.assertIn(demote.restore_line(case.journal()), errors)
+                            self.assertEqual(case.journal().read_bytes(), journal)
+                            session = staff.native_id(str(uuid4()))
+                            fixture_session(session, staff.ClaudeBackend())
+                            _ = staff.update_current_session(case.child.current_session, session)
+                        self.assertEqual(demote.restore(case.journal()), 1)
+                        self.assert_group_profiles(case, children, old_keys, new_keys, triples, case.child.id)
+                        self.assertEqual(demote.restore(case.journal()), 0)
+                        self.assertEqual(launch.call_count, 2)
+                        self.assertIn(session, cast(list[str], launch.call_args.args[6]))
+                    self.assert_group_profiles(case, children, old_keys, new_keys, triples, case.child.id)
+                    self.assertEqual(staff.by_id(case.child.id), replace(case.child, current_session=session))
+                self.assertEqual(staff.by_id(case.worker.id), case.worker)
+                self.assertEqual(staff.by_id(namesake.id), namesake)
+                saved = registry_rows.values(models.read_text())
+                self.assertEqual(saved[("roles", neighbor_key)], "claude:opus:low")
+                self.assertEqual(saved[("roles", worker_key)], "codex:sol:medium")
+                self.assertNotIn(("roles", f"showrunner.{case.child_name}"), saved)
+                self.assertNotIn(("roles", f"unit.{case.child_name}"), saved)
+
+        with self.fixture(named=False) as case:
+            child = case.retired_unit("retained", "missing-retained")
+            models = models_registry.registry_path()
+            text = models.read_text() + f"\n[roles]\nunit.{case.child_name}/{child.name}=claude:sonnet:medium\n"
+            write_text_atomic(models, text)
+            self.assertEqual(case.run_command()[0], 0)
+            self.assertEqual(staff.by_id(child.id), replace(child, parent=staff.ReportsTo(case.parent.id)))
+            self.assertEqual(models.read_text(), text)
+
+    def test_promote_unit_keeps_the_named_profile_for_a_test_unit(self) -> None:
+        for named in (True, False):
+            with self.subTest(named=named), self.fixture(named=named) as case:
+                name = f"{case.parent_name}-promoted"
+                candidate = fixture_member("unit", name=name, parent=case.parent.id)
+                worker = fixture_member("worker", name="review", parent=candidate.id)
+                path = models_registry.registry_path()
+                old, new = f"unit.{case.parent_name}/{name}", f"showrunner.{name}"
+                value = "claude:sonnet:medium"
+                text = path.read_text() + f"\n[roles]\n{old}={value}\n"
+                write_text_atomic(path, text)
+                doc = staff.LiveDoc("natedev", case.root / "promoted.md")
+                with case.machine("mac"):
+                    promoted = staff.promote_unit(candidate.id, name=name, parent=case.parent.id, doc=doc)
+                self.assertEqual(promoted, replace(candidate, kind="showrunner", doc=doc, unit_type=staff.NotUnit()))
+                self.assertEqual(staff.by_id(candidate.id), promoted)
+                self.assertEqual(staff.by_id(worker.id), worker)
+                if named:
+                    rows = registry_rows.values(path.read_text())
+                    self.assertEqual(rows["roles", new], value)
+                    self.assertNotIn(("roles", old), rows)
+                    owner = models_registry.resolve_profile_owner("showrunner", candidate.id, staff.snapshot())
+                    profile = models_registry.resolve_owned_profile(owner, models_registry.launch_snapshot())
+                    self.assertEqual((profile.key, profile.triple.value()), (new, value))
+                else:
+                    self.assertEqual(path.read_text(), text)
+
+    def assert_group_profile_conflict_retry(self, case: DemoteShowrunnerTests, direction: str,
+                                            children: tuple[staff.StaffRow, ...], key: str) -> None:
+        models = models_registry.registry_path()
+        original = models.read_text()
+        rows = tuple(staff.by_id(child.id) for child in children)
+        edited = registry_rows.replay(original, [registry_rows.RowChange("roles", key, f"{key}=claude:opus:medium")], False)
+        attempts: list[str] = []
+        publish = models_registry.publish_profile_ownership
+        record_stage = staff.record_profile_stage
+
+        def edit_before_publication(path: Path, transitions: tuple[staff.ProfileRowTransition, ...],
+                                    operation: str, members: tuple[str, ...], settled: Callable[[], bool]) -> str:
+            attempts.append(operation)
+            if len(attempts) == 1:
+                write_text_atomic(models, edited)
+            return publish(path, transitions, operation, members, settled)
+
+        def interrupt_after_staff(identity: str, stage: staff.ProfilePublished | staff.ProfileComplete | staff.ProfileRejected) -> None:
+            if isinstance(stage, staff.ProfileComplete):
+                raise OSError("interrupt the corrected attempt after the staff write")
+            record_stage(identity, stage)
+
+        def apply() -> tuple[int, str]:
+            if direction == "demote":
+                status, _, errors = case.run_command()
+                return status, errors
+            try:
+                return demote.restore(case.journal()), ""
+            except (staff.StaffRefused, OSError) as error:
+                return 1, str(error)
+
+        with (mock.patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(case.child.current_session)),
+              mock.patch.object(herdr, "shared_session", return_value="fixture"),
+              mock.patch.object(herdr, "launch_agent",
+                                return_value=herdr.AgentLaunched("w1:p2", herdr.PromptSubmissionNotRequired())),
+              mock.patch.object(models_registry, "publish_profile_ownership", side_effect=edit_before_publication)):
+            status, errors = apply()
+            self.assertNotEqual(status, 0)
+            for child in children:
+                self.assertIn(child.id, errors)
+            self.assertEqual(tuple(staff.by_id(child.id) for child in children), rows)
+            self.assertEqual(models.read_text(), edited)
+            _ = models_registry.save_registry(models, edited, original, "correct the operator edit")
+
+            with mock.patch.object(staff, "record_profile_stage", side_effect=interrupt_after_staff):
+                status, errors = apply()
+            self.assertNotEqual(status, 0)
+            self.assertIn("interrupt the corrected attempt after the staff write", errors)
+            status, errors = apply()
+            self.assertEqual(status, 0, errors)
+
+        rejected, corrected = attempts
+        self.assertNotEqual(rejected, corrected)
+
+    def assert_group_profile_pending(self, children: tuple[staff.StaffRow, ...],
+                                     old_keys: tuple[str, ...], new_keys: tuple[str, ...], control: staff.StaffRow) -> None:
+        found = registry_rows.values(models_registry.registry_path().read_text())
+        for child, old, new in zip(children, old_keys, new_keys, strict=True):
+            self.assertNotIn(("roles", old), found)
+            self.assertIn(("roles", new), found)
+            with self.assertRaisesRegex(models_registry.ProfileChangePending, str(child.id)):
+                _ = models_registry.resolve_profile_owner("unit", child.id, staff.snapshot())
+            selector = new.removeprefix("unit.")
+            with self.assertRaisesRegex(models_registry.ProfileChangePending, str(child.id)):
+                _ = models_registry.resolve_profile_owner("unit", selector, staff.snapshot())
+        models = models_registry.registry_path()
+        original = models.read_text()
+        with self.assertRaises(models_registry.ProfileChangePending):
+            _ = models_registry.save_registry(models, original,
+                                              original.replace(f"{new_keys[1]}=", f"{new_keys[1]}=edited-"), "edit")
+        self.assertEqual(models.read_text(), original)
+
+        record = staff.snapshot()
+        parent = record.parent_of(control)
+        assert parent is not None
+        selector = f"{parent.name}/{control.name}"
+        staff_path = Path(os.environ["STAFF_FILE"])
+        broken = staff_path.with_name(staff_path.name + "-profiles") / f"{uuid4().hex}.json"
+        write_text_atomic(broken, "invalid profile receipt")
+        try:
+            owner = models_registry.resolve_profile_owner("unit", selector, record)
+            resolved = models_registry.resolve_owned_profile(owner, models_registry.launch_snapshot())
+            self.assertEqual((resolved.key, resolved.triple.value()), (f"unit.{selector}", "claude:sonnet:high"))
+        finally:
+            broken.unlink()
+
+    def assert_group_profiles(self, case: DemoteShowrunnerTests, children: tuple[staff.StaffRow, ...],
+                              keys: tuple[str, ...], stale: tuple[str, ...], triples: tuple[str, ...],
+                              parent: staff.StaffId) -> None:
+        root = Path(__file__).resolve().parents[2]
+        result = subprocess.run(
+            [str(root / "scripts/lib/py"), "-c",
+             "import json, sys; from scripts.lib import models_registry as m; from scripts.production import staff; "
+             + "record, config = staff.snapshot(), m.launch_snapshot(); "
+             + "profiles = [m.resolve_owned_profile(m.resolve_profile_owner('unit', identity, record), config) "
+             + "for identity in sys.argv[1:]]; print(json.dumps([[p.key, p.triple.value()] for p in profiles]))",
+             *(row.id for row in children)], cwd=root, text=True, capture_output=True, check=True, timeout=15)
+        self.assertEqual(json.loads(result.stdout), [list(pair) for pair in zip(keys, triples, strict=True)])
+        found = registry_rows.values(models_registry.registry_path().read_text())
+        for row, previous in zip(children, stale, strict=True):
+            self.assertEqual(staff.by_id(row.id), replace(row, parent=staff.ReportsTo(parent)))
+            self.assertNotIn(("roles", previous), found)
+        self.assertEqual(staff.by_id(case.worker.id), case.worker)
 
 
 if __name__ == "__main__":
