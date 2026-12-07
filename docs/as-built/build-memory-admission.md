@@ -692,7 +692,7 @@ New starts have five seconds of spacing through `recovery_start_seconds`.
 
 An ended step with another planned step retains its slot until the next grant.
 The service restores a planned slot when a restart completes a saved release.
-A request with no plan retains its slot for `slot_gap_seconds`, currently ten seconds.
+A request with no plan retains its slot for `next_step_gap_seconds`, currently ten seconds.
 A continuation reuses that slot without start spacing, even under pressure.
 A larger continuation requests only the extra memory before waiting runs.
 That extra requires sufficient room and clear readable pressure.
@@ -833,7 +833,7 @@ The feed uses local files for AWS launch timing and prices.
 The Cost cell shows `—` when the launch time or price is missing.
 A named module gate that uses a parent reservation reports `GateTargets` from the gate process.
 The parent row shows natedev while the reporting socket is open.
-The Because field shows `the gate uses its parent reservation` for Mac Linux and AWS.
+The Because field shows `runs on the machine of its main run` for Mac Linux and AWS.
 The queue restores the parent's targets and reasons when the socket closes.
 The queue groups a wait for one remote gate target with that target.
 When memory holds the first step in line, its hover adds a `First in line` table.
@@ -2919,6 +2919,12 @@ A deferred request uses only a reading that starts at or after the request arriv
 An older reading leaves the request deferred.
 The reader sends exceptions to the loop and continues at the configured cadence.
 Direct test instances can supply a fixed reader.
+A second thread, `admission-memory-traces`, records program memory traces (`scripts/build_queue/memory_trace.py`).
+Admission writes one row for each traced local step in a trace table: at the grant, at the Hana test reserve, and at the release.
+Each write wakes the trace thread. The lock covers only a dict write or a copy, with no file or process reads.
+The release keeps the end time and the exit status in the row.
+Only the trace thread deletes an ended row, after it reads the row. A scope-loss expiry deletes its row under the lock.
+The thread samples each running step every `sample.seconds`. A step that ends before its first sample gets no trace.
 Persistence reuses each unchanged record's encoding.
 The state bytes, atomic writes, and lifecycle commit order stay the same.
 `query_timeout_seconds` stays 0.5.
@@ -3058,7 +3064,7 @@ If one hold is insufficient, the queue tests holds from largest to smallest unti
 After `EndStepPlanRequest`, the service saves the end of the plan until the caller exits.
 Steps that receive a grant after the plan ends leave no hold.
 The Stage column shows the next step and the count, such as `step 2 of 4`.
-With no plan, the slot lasts for `slot_gap_seconds`, currently 10 seconds.
+With no plan, the slot lasts for `next_step_gap_seconds`, currently 10 seconds.
 A timed hold records its expiry. A planned hold records the end time of the previous step.
 The codec keeps the old `expires_at` field and uses the saved plan to identify the lifetime.
 The slot keeps the caller name from the reservation, including when a continuation claims the slot.
@@ -3130,7 +3136,7 @@ On 2026-11-23, Nate approved the machine icons proposal of bob (List item 260): 
 - `aws` uses a plain cloud.
 - `claude-aws` uses the cloud with a small Tux badge.
 - Hana AWS runs use the cloud with a 🌸 badge on CPU machines and a ⚡ badge on GPU machines (List 2377).
-- If the machine type is unlisted, `hana-aws` keeps the 🌸 badge and `hana-gpu` keeps the ⚡ badge.
+- If the machine type is unlisted, `hana-gpu` keeps the ⚡ badge.
 
 The feed reads the Hana CPU and GPU type lists from `cloud_gate.conf`.
 A waiting or starting step uses the kind that Hana placement selects for its submitted Cargo command.
@@ -3199,7 +3205,7 @@ AWS uses a cloud icon. The `claude-aws` icon adds a Linux badge.
 The machine colors apply to SVG symbols and to machine names outside the tooltip.
 Emoji use their own colors.
 The `.machine` rules in `memory_live.html` are the one machine color map. `config/memory_feed.conf` sets the colors for `natedev`, `mac`, and `aws`.
-`mac-linux` is the Linux guest on the Mac, so it uses the `mac` color. `hana-aws` and `hana-gpu` are AWS boxes, so they use the `aws` color.
+`mac-linux` is the Linux guest on the Mac, so it uses the `mac` color. `claude-aws` and `hana-gpu` are AWS boxes, so they use the `aws` color.
 Every match in the map ignores case, so `AWS` uses the color for `aws`.
 The queued heading has space for its text and count. If the Free bar would cover them, it sits below them in the same header.
 The bar keeps the chart scale. The table moves right when there is room for more heading text.
@@ -3258,7 +3264,7 @@ The layout starts with compact gaps and a label width of up to 9 rem.
 It evaluates normal gaps and a label width of up to 12 rem.
 Each larger layout must fit the minimum chart width and preserve the Step width.
 The Machine column reserves one icon per machine family and space for the last badge.
-This fits a gate wait with natedev, mac-linux, and hana-aws.
+This fits a gate wait with natedev, mac-linux, and hana-gpu.
 The chart, the top bar and the axis start one even gap after the label column.
 The Waiting title row shows the free room as a bar and a `Free <amount>` label at the bar end (List 1092). There is no separate room row.
 `memory_page_proof.mjs` fails when the table leaves the chart's side, a Stage or Step cell is cut, or the label column is wider than its labels.

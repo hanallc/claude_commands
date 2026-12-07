@@ -5611,9 +5611,8 @@ class HerdrTests(unittest.TestCase):
         for relative in ("accounts/moves.py", "accounts/role_map.py", "accounts/worker_names.py",
                          "agents/member_launch.py", "agents/remote.py", "agents/staff_record.py", "agents/stop_results.py",
                          "agents/worker_lifecycle.py", "message/session_send.py", "whoami/note_file.py",
-                         "production/production_doc.py", "production/production_names.py",
-                         "production/showrunners.py", "production/staff.py", "production/development_roles.py",
-                         "production/behavior_check.py"):
+                         "production/development_roles.py", "production/production_doc.py", "production/production_names.py",
+                         "production/showrunners.py", "production/staff.py", "production/behavior_check.py"):
             destination = isolated.parent / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             _ = shutil.copy2(Path(herdr.__file__).resolve().parents[1] / relative, destination)

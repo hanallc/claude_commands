@@ -7,14 +7,13 @@ from decimal import Decimal
 import json
 from pathlib import Path
 import subprocess
-import time
 from typing import cast, override
 from unittest import mock
 
-from scripts.aws_target import gate_dispatch, hana_placement as hana, ledger as aws_ledger
+from scripts.aws_target import gate_dispatch, ledger as aws_ledger
 from scripts.aws_target.ledger_test_support import account_fixture_path, install_aws_fixture_settings, install_cost_settings
 from scripts.build_hold.owning_session import OwningSession
-from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service as service
+from scripts.build_queue import admission_protocol as wire, admission_service as service
 from scripts.build_queue import execution_identity, mac_run, placement
 from scripts.build_queue.admission_test_support import AdmissionFixture, ObservedAdmissionServer
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER
@@ -25,7 +24,7 @@ from scripts.build_targets.target_config import PinnedTarget, mac_linux_end_proo
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
-from scripts.mac_test import claim_state, eligibility, mac_test, offload
+from scripts.mac_test import claim_state, mac_test
 from scripts.mac_test.claim_state import RepositoryScope, WholeMacScope
 
 
@@ -266,40 +265,6 @@ def write_guest_launch(fixture: PlacementFixture, claim: placement.ProviderClaim
         mac_host=mac, guest_host=guest, guest_user=FIXTURE_GUEST_ROUTE.guest_user,
         guest_checkout={"machine_id": "guest-machine", "path": "/fixture"},
         holder={"pid": holder.pid, "start": holder.start_time})
-
-
-def hana_policy_request(fixture: PlacementFixture) -> tuple[wire.PlacementRequest, hana.HanaControlTransport]:
-    repository = fixture.root / "hana"
-    repository.mkdir()
-    settings = fixture.root / "hana_aws.conf"
-    _ = write_config_fixture(settings, f"repository_identity={HANA_REPOSITORY}\n")
-    _ = write_config_fixture(fixture.root / "build_targets.conf",
-        "targets=hana-aws\nkind.hana-aws=ssh\nplatform.hana-aws=linux\nsettings.hana-aws=hana_aws.conf\n"
-        + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
-    scope = RepositoryScope("hana", HANA_REPOSITORY)
-    destination = placement.PlacementDestination("ssh", "hana-aws", "aws-hana", scope, 1)
-    request = placement_request(fixture)
-    assert isinstance(request.profile, records.StepProfile)
-    request = replace(request, profile=replace(request.profile, step="check"), constraints=replace(
-        request.constraints, command=("cargo", "check"), command_kind="check", repository=str(repository),
-        candidates=(placement.PlacementCandidate(destination),)))
-    return request, hana.HanaControlTransport(settings, destination.host)
-
-
-def report_hana_refusal(fixture: PlacementFixture, transport: hana.HanaControlTransport,
-                        assignment: placement.PlacementAssignment, *, before_report: Callable[[], object],
-                        detail: str = "off") -> None:
-    controller = offload.ProcessController()
-    request = offload.OffloadRequest(fixture.root / "hana", "hana", "call", offload.NO_RESULT_FILE, (),
-        owner="fixture-adapter", holder_session=claim_state.session_id(assignment.session), verb="check",
-        kind="check", target=assignment.destination.target, placement=offload.AssignedOffloadRequest(assignment))
-    with mock.patch.object(eligibility, "repository_identity",
-                           return_value=eligibility.KnownRepository("hana", HANA_REPOSITORY)):
-        refused = offload.run_hana_offload(controller, transport, request, time.monotonic())
-    assert isinstance(refused, offload.DeclinedMacRun) and (refused.reason, refused.detail) == ("off", detail), refused
-    _ = before_report()
-    with fixture.serving():
-        offload.report_placement_result(controller, request, refused)
 
 
 def adopt_assignment(fixture: PlacementFixture, request: wire.PlacementRequest,

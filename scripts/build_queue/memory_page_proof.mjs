@@ -1714,13 +1714,13 @@ try {
           assert.match(fixtureCard.cargoShared, /Shared/);
           assert.match(fixtureCard.claudeTip, /Shared AWS gate limit<\/dt><dd>8<\/dd>/);
           assert.match(fixtureCard.cargoTip, /Shared AWS gate limit<\/dt><dd>8<\/dd>/);
-          assert.deepEqual(fixtureCard.hanaAws, ['1']);
+          assert.deepEqual(fixtureCard.hanaAws, ['0']);
           assert.deepEqual(fixtureCard.gpuAws, ['4']);
-          assert.deepEqual(fixtureCard.hanaMarks, ['1 running']);
+          assert.deepEqual(fixtureCard.hanaMarks, []);
           assert.deepEqual(fixtureCard.gpuMarks, []);
           assert.deepEqual(fixtureCard.gpuValues, ['3','4']);
           assert.equal(fixtureCard.gpuShared, false);
-          assert.deepEqual(fixtureCard.activeCpuMarks, ['1 running']);
+          assert.deepEqual(fixtureCard.activeCpuMarks, []);
           assert.deepEqual(fixtureCard.activeGpuValues, ['4']);
           assert.deepEqual(fixtureCard.activeGpuMarks, ['1 running']);
           assert.match(fixtureCard.hanaTip, /CPU limit/);
@@ -3141,10 +3141,10 @@ try {
             used:{kind:'RunUseUnavailable'},
             changes:'report/keep-all-long-tooltip-values-inside-the-builds-page-at-desktop-and-narrow-widths',
             machine:'mac-linux', machine_name:'mac-linux', guest_run:{target:'mac-linux',attempt:'82ba556d347749b08184ad3ab38ea22a'},
-            targets:['natedev','mac-linux','hana-aws'], runs_on:'natedev or mac-linux or hana-aws', title:{unit:'queue',step:'test all'}};
+            targets:['natedev','mac-linux','hana-gpu'], runs_on:'natedev or mac-linux or hana-gpu', title:{unit:'queue',step:'test all'}};
           // admin-console is longer than every running label, so its widest word sets the label column.
           Object.assign(waiting, {unit:'admin-console',showrunner:'builds',caller:'impl3',
-            title:{unit:'admin-console',step:'test affected'},targets:['natedev','hana-aws']});
+            title:{unit:'admin-console',step:'test affected'},targets:['natedev','hana-gpu']});
           const cloudWait = {...readings.cloud.waiters.find(row => row.kind === 'cloud'),
             key:'shot-aws-wait', targets:['aws']};
           const ci = {key:'shot-ci',name:'hana CI',ci_label:'hana CI',queued:true,started_at:reading.read_at-120,
@@ -3168,7 +3168,7 @@ try {
             reading.held_places = [{kind:'held', key:'proof-kept', unit:'admin-console',
               // List 834: the kept place of a gate run names its job, as the feed sends it, never "gate".
               position:1, failed_step:'test all', verify:'', step:'test all', kept_until:keptUntil,
-              targets:['natedev','hana-aws']}];
+              targets:['natedev','hana-gpu']}];
             reading.move_line = {revision:reading.move_revision, members:[waiting.move], kept_runs:['proof-kept']};
           }
           reading.queued_priority_units = [];
@@ -3199,7 +3199,6 @@ try {
             'mac-linux':['#machine-apple', '#machine-linux'],
             'aws':['#machine-cloud', null],
             'claude-aws':['#machine-cloud', '#machine-linux'],
-            'hana-aws':['#machine-cloud', '🌸'],
             'hana-gpu':['#machine-cloud', '⚡'],
           };
           const expectedIcon = name => [name, name, ...machineGraphics[name]];
@@ -3506,15 +3505,14 @@ try {
         if (machineFilterProof || !focusedProof) {
           const run = base.walk.find(row => row.queued && !row.ci);
           const wait = base.waiters.find(row => row.kind !== 'cloud');
-          const machines = ['natedev', 'mac', 'mac-linux', 'hana-aws'];
-          const running = [...machines, 'aws', 'claude-aws', 'hana-gpu', 'aws-hana'].map(machine =>
+          const machines = ['natedev', 'mac', 'mac-linux', 'hana-gpu'];
+          const running = [...machines, 'aws', 'claude-aws'].map(machine =>
             ({...run, machine, key:machine, name:machine}));
           const waiting = [
             ...machines.map(machine => ({...wait, place:undefined, key:machine, name:machine,
               machine:'natedev', targets:[machine]})),
             {...wait, place:undefined, key:'either', name:'either', targets:['natedev', 'mac-linux']},
             {...wait, place:undefined, key:'fallback', name:'fallback', targets:[], machine:'mac-linux'},
-            {...wait, place:undefined, key:'aws-hana', name:'aws-hana', targets:['aws-hana']},
           ];
           const reading = {...base, walk:running, waiters:waiting,
             held_places:[{kind:'held', key:'mac-kept', unit:'sample', position:2,
@@ -3524,12 +3522,11 @@ try {
             ['linux', ['natedev'], [['wait:natedev', '1'], ['wait:either', '6']]],
             ['mac', ['mac', 'mac-linux'],
               [['held:mac-kept', '2'], ['wait:mac', '3'], ['wait:mac-linux', '4'], ['wait:either', '6'], ['wait:fallback', '7']]],
-            ['cloud', ['hana-aws', 'aws', 'claude-aws', 'hana-gpu', 'aws-hana'],
-              [['wait:hana-aws', '5'], ['wait:aws-hana', '8']]],
+            ['cloud', ['hana-gpu', 'aws', 'claude-aws'],
+              [['wait:hana-gpu', '5']]],
           ];
           const allWaiting = [['wait:natedev', '1'], ['held:mac-kept', '2'], ['wait:mac', '3'],
-            ['wait:mac-linux', '4'], ['wait:hana-aws', '5'], ['wait:either', '6'], ['wait:fallback', '7'],
-            ['wait:aws-hana', '8']];
+            ['wait:mac-linux', '4'], ['wait:hana-gpu', '5'], ['wait:either', '6'], ['wait:fallback', '7']];
           const filterCenters = `(() => {
             const bounds = selector => document.querySelector(selector).getBoundingClientRect();
             const group = bounds('#machine-filter'), machine = bounds('#walk thead .machine'), title = bounds('#walk-title');
@@ -6415,7 +6412,7 @@ try {
                 dualTargets.waiters = structuredClone(readings.three_target_gate_wait.waiters);
                 await show(dualTargets);
                 assert.deepEqual(await evaluate(`[...document.querySelectorAll('tr.wait td.machine .machine-icon')]
-                  .map(icon => icon.dataset.machine)`), ['natedev','mac-linux','hana-aws']);
+                  .map(icon => icon.dataset.machine)`), ['natedev','mac-linux','hana-gpu']);
                 const threeIcons = await positions();
                 const columnsStay = withIcons => emptyQueue.every((column, index) =>
                   column.left === withIcons[index].left && column.width === withIcons[index].width);

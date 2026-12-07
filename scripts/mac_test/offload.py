@@ -40,7 +40,6 @@ from urllib.parse import quote
 
 
 from scripts.build_queue import execution_identity
-from scripts.aws_target import hana_protocol
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.mac_test import claim_state
 from scripts.mac_test.claim_state import WAIT_CLAIM_CHECK_PREFIX, ClaimReleaseDeadline, WaitClaimCheck, claim_worktree_path
@@ -68,7 +67,6 @@ from scripts.direct.step_selection import Pinned
 
 if TYPE_CHECKING:
     from scripts.copies import copies
-    from scripts.aws_target import hana_execution, hana_placement, hana_provider, hana_result, hana_transport
 from scripts.direct import result_environment
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
@@ -266,18 +264,6 @@ class MacSetupFailurePendingCleanup(MacCleanupUnconfirmed):
     detail: str = "nextest setup failed and its cleanup did not end"
 
 
-@dataclass(frozen=True)
-class HanaGuestEndedRun(LostMacRun):
-    """The guest ended the attempt without an accepted compiler result."""
-
-
-@dataclass(frozen=True)
-class HanaCommandAdmissionRefused:
-    """The Hana admission check refused the command."""
-    reason: str
-    seconds: float
-
-
 def _no_refusal_settings() -> records.NoRefusalSettings:
     from scripts.build_queue import admission_records
 
@@ -473,7 +459,7 @@ class AttemptEvidence:
 
 MacOffloadResult = (
     PassedOnMac | FailedOnMac | PassedOnTarget | FailedOnTarget | NoTestMatchedOnMac | LostMacRun | DeclinedMacRun
-    | BusyMacDecline | HanaCommandAdmissionRefused
+    | BusyMacDecline
 )
 
 
@@ -551,25 +537,6 @@ class PendingStartOperation:
 @dataclass(frozen=True)
 class AcknowledgedStartOperation:
     """The remote command acknowledged execution; its local child still runs."""
-
-
-@dataclass(frozen=True)
-class PendingHanaOperation:
-    """The Hana lifecycle or command still owns its exact provider claim."""
-    outcome: placement.AttemptOutcome = field(default_factory=lambda: placement.AttemptOutcomeUnavailable(
-        'The Hana dispatch or cleanup remains unresolved'))
-    reason: str = 'The Hana claim remains retained'
-
-
-@dataclass(frozen=True)
-class NoHanaSettlement:
-    """This controller has no settled Hana outcome."""
-
-
-@dataclass(frozen=True)
-class HanaCommandOutput:
-    stdout: bytes = b''
-    stderr: bytes = b''
 
 
 @dataclass(frozen=True)
@@ -1807,10 +1774,7 @@ class ProcessController:
         self.mirror_launch_refusal_key: str = ""
         self.mirror_launch_refusal: MirrorBusyRefusal | LegacyMirrorBusyRefusal | NoMirrorBusyRefusal = NoMirrorBusyRefusal()
         self.placement: DirectOffloadRequest | AssignedOffloadRequest = DirectOffloadRequest()
-        self.pending: SettledDispatchOperations | PendingClaimOperation | PendingStartOperation | AcknowledgedStartOperation | PendingHanaOperation = SettledDispatchOperations()
-        self.hana_output: HanaCommandOutput = HanaCommandOutput()
-        self.hana_record_writes: list[OffloadRecordWrite] = []
-        self.hana_settlement: hana_execution.HanaSettled | NoHanaSettlement = NoHanaSettlement()
+        self.pending: SettledDispatchOperations | PendingClaimOperation | PendingStartOperation | AcknowledgedStartOperation = SettledDispatchOperations()
         self.expected_claim: claim_state.ClaimIdentity | claim_state.NoClaimIdentity = claim_state.NO_CLAIM_IDENTITY
         self.claim_identity: claim_state.ClaimIdentity | claim_state.NoClaimIdentity = claim_state.NO_CLAIM_IDENTITY
         self.claim_settings: Path | DefaultMacSettings = eligibility.DEFAULT_MAC_SETTINGS
@@ -1857,7 +1821,7 @@ class ProcessController:
                 process.kill()
                 _ = process.wait()
         self.active = IDLE_PROCESS
-        if not isinstance(self.pending, (PendingStartOperation, PendingHanaOperation)):
+        if not isinstance(self.pending, PendingStartOperation):
             self.pending = SettledDispatchOperations()
 
     def defer_claim_interrupt(self, signal_number: int) -> bool:
@@ -2363,15 +2327,6 @@ def write_result(
             print(f"mac_test: this ran on {label}. Treat the failure as real. Fix it in the local worktree.")
         else:
             print("mac_test: this ran on the Mac (macOS). Treat the failure as real and fix it; " + advice)
-    elif isinstance(result, HanaCommandAdmissionRefused):
-        mac = "hana_command_admission_refused"
-        reason = result.reason
-        status = 75
-        if not isinstance(destination, ResultFile) or os.environ.get('BUILDLOG_PINNED_TARGET') != target:
-            from scripts.build_queue.admission_client import first_hana_image_notice
-
-            if reason != placement.HANA_IMAGE_STALE or first_hana_image_notice():
-                print(f"mac_test: The Hana command did not start on {label}. {reason}")
     elif isinstance(result, LostMacRun):
         mac = "lost"
         reason = result.detail if target else ""
@@ -2384,8 +2339,7 @@ def write_result(
                      or evidence is not None and evidence.launch_authorized and evidence.cleanup == "unconfirmed")):
             reason = "cleanup_unconfirmed"
             print(f"mac_test: the {label} {result.detail}. Cleanup remains unconfirmed.")
-        elif (not isinstance(result, HanaGuestEndedRun) or not isinstance(destination, ResultFile)
-                or os.environ.get('BUILDLOG_PINNED_TARGET') != target):
+        else:
             print(f"mac_test: the {label} {result.detail}; local fallback requires admission")
     elif isinstance(result, DeclinedMacRun) and result.reason == claim_state.MAC_HISTORY_KEY_UNAVAILABLE:
         mac = "prelaunch_failed"
@@ -4921,16 +4875,11 @@ def observe_cleanup(evidence: AttemptEvidence, checked: LeftoverCheckResult) -> 
 
 def claimed_run(
     controller: ProcessController,
-    config: OffloadConfig | hana_placement.HanaControlTransport,
+    config: OffloadConfig,
     request: OffloadRequest,
     repository: KnownRepository,
     started: float,
 ) -> MacOffloadResult:
-    from scripts.aws_target.hana_placement import HanaControlTransport
-
-    if isinstance(config, HanaControlTransport):
-        with ExitStack() as staging:
-            return hana_claimed_run(controller, config, request, repository, started, staging=staging)
     from scripts.copies import copies
 
     release_allowed = True
@@ -5314,452 +5263,14 @@ def finish_offload_claim(controller: ProcessController, target: str, *,
     return released
 
 
-def hana_source_key(source_root: Path) -> execution_identity.SourceIdentity:
-    """Read the caller's current source without installing a remote snapshot."""
-    key = read_tree_key(source_root)
-    return (execution_identity.SourceKeyKnown(key.value) if isinstance(key, KnownTreeKey)
-            else execution_identity.SourceKeyUnavailable('The caller source key is unavailable'))
-
-
-class NoHanaReceiverObservation:
-    """The receiver has supplied no observation since the last publication."""
-
-
-class MeasuredHanaObjects:
-    """Measure application bytes without changing execution or spending authority."""
-    def __init__(self, objects: hana_execution.ExecutionObjects, traffic: transfer_bytes.TransferLedger):
-        self.objects: hana_execution.ExecutionObjects = objects
-        self.traffic: transfer_bytes.TransferLedger = traffic
-        self.receiver_observation: hana_protocol.HanaExecutionObservation | NoHanaReceiverObservation = (
-            NoHanaReceiverObservation())
-
-    def boot_control_deadline(self, key: hana_result.HanaAttemptKey) -> int:
-        return self.objects.boot_control_deadline(key)
-
-    def execution_access(self, key: hana_result.HanaAttemptKey) -> hana_protocol.HanaExecutionAccess:
-        return self.objects.execution_access(key)
-
-    def publish_execution(self, content: bytes) -> None:
-        self.receiver_observation = NoHanaReceiverObservation()
-        row: transfer_bytes.TransferBytes = {'operation': 'hana-control-put', 'sent_bytes': len(content),
-            'received_bytes': 0, 'complete': False}
-        self.traffic.transfers.append(row)
-        self.objects.publish_execution(content)
-        row['complete'] = True
-
-    def observe_execution(self, key: hana_result.HanaAttemptKey, *,
-                          timeout_s: float | None = None) -> hana_protocol.HanaExecutionObservation:
-        from scripts.aws_target.hana_protocol import encode_observation
-
-        row: transfer_bytes.TransferBytes = {'operation': 'hana-observation-get', 'sent_bytes': 0,
-            'received_bytes': 0, 'complete': False}
-        self.traffic.transfers.append(row)
-        observation = self.objects.observe_execution(key, timeout_s=timeout_s)
-        row.update(received_bytes=len(encode_observation(observation)), complete=True)
-        self.receiver_observation = observation
-        return observation
-
-    def execution_result(self, key: hana_result.HanaAttemptKey) -> bytes:
-        row: transfer_bytes.TransferBytes = {'operation': 'hana-result-get', 'sent_bytes': 0,
-            'received_bytes': 0, 'complete': False}
-        self.traffic.transfers.append(row)
-        content = self.objects.execution_result(key)
-        row.update(received_bytes=len(content), complete=True)
-        return content
-
-
-class MeasuredHanaSource:
-    """Measure the immutable source body offered to the scoped source store."""
-    def __init__(self, objects: hana_transport.SourceObjects, traffic: transfer_bytes.TransferLedger):
-        self.objects: hana_transport.SourceObjects = objects
-        self.traffic: transfer_bytes.TransferLedger = traffic
-
-    def put_if_absent(self, sha256: str, source: Path) -> None:
-        row: transfer_bytes.TransferBytes = {'operation': 'hana-source-put', 'sent_bytes': source.stat().st_size,
-            'received_bytes': 0, 'complete': False}
-        self.traffic.transfers.append(row)
-        self.objects.put_if_absent(sha256, source)
-        row['complete'] = True
-
-    def signed_get(self, sha256: str) -> str:
-        return self.objects.signed_get(sha256)
-
-
-def run_hana_offload(controller: ProcessController, transport: hana_placement.HanaControlTransport,
-                     request: OffloadRequest, started: float) -> MacOffloadResult:
-    """Select Hana policy before any SSH probe, process scan, or mirror transfer."""
-    from scripts.aws_target import hana_placement as hana
-    from scripts.build_queue import admission_records, admission_wire
-
-    repository = eligibility.repository_identity(request.repo_root)
-    if not isinstance(repository, KnownRepository):
-        return declined('repo', started)
-    kind = request.kind or eligibility.verb_kind(request.verb)
-    refusal_settings: records.RefusalSettings | records.NoRefusalSettings = admission_records.NoRefusalSettings()
-    if isinstance(request.placement, AssignedOffloadRequest):
-        try:
-            # A settings edit between reads permits one retry if the new settings stay current.
-            refusal_settings = admission_records.RefusalSettings(admission_wire.placement_configuration_digest(
-                request.placement.assignment.destination.target, placement.ExplicitProviderSettings(transport.settings),
-                targets=target_config.read_targets(selected=request.placement.assignment.destination.target,
-                                                   purpose=target_config.RegistryRead.PLACEMENT),
-                transport_for=target_config.read_execution_transport, read_bytes=Path.read_bytes))
-        except (OSError, ValueError):
-            pass
-    policy = hana.fixed_policy(transport, str(request.repo_root), kind)
-    if isinstance(policy, hana.HanaStepRefused):
-        return DeclinedMacRun('off', elapsed_seconds(started), policy.reason, refusal_settings)
-    command = ('cargo', request.verb, *request.nextest_words)
-    step = hana.classify_command(request.verb, kind, command)
-    if (isinstance(step, hana.HanaStepRefused) or request.copy or isinstance(request.fetch, FetchFolder)
-            or not isinstance(request.source, RepositoryWorkingTree)):
-        return declined('target does not permit this command', started)
-    return claimed_run(controller, transport, request, repository, started)
-
-
-def hana_claimed_run(controller: ProcessController, transport: hana_placement.HanaControlTransport,
-                     request: OffloadRequest, repository: KnownRepository, started: float, *,
-                     staging: ExitStack) -> MacOffloadResult:
-    """Keep the checked remote waiter until exact command and lifecycle settlement."""
-    from scripts.aws_target import hana_box as box, hana_execution as execution, hana_placement as hana
-    from scripts.aws_target import hana_result, hana_transport
-    from scripts.build_queue import admission_client
-    from scripts.buildlog import record
-    from scripts.copies import copies
-
-    if not isinstance(request.placement, AssignedOffloadRequest):
-        return declined('state', started)
-    assignment = request.placement.assignment
-    owner = process_identity.process_start(os.getpid())
-    if not isinstance(owner, process_identity.Started):
-        return declined('state', started)
-    holder = placement.ClaimHolderIdentity(store.host_name(), os.getpid(), owner.start)
-    checked = hana.validate_assignment(assignment, holder)
-    if isinstance(checked, hana.HanaClaimRefused) or checked != transport:
-        return declined('state', started)
-    lifecycle = hana.controller_for(transport)
-    evidence = controller.attempt_evidence
-    evidence.slot = request.slot
-    evidence.cleanup = "unconfirmed"
-    evidence.unresolved_count = UnresolvedLeftoverCount()
-    evidence.evidence_at = 0.0
-    objects = MeasuredHanaObjects(cast(execution.ExecutionObjects, cast(object, lifecycle.provider)), evidence.traffic)
-    configuration = conf.read(transport.settings)
-    controller.placement = request.placement
-
-    def release() -> hana.HanaClaimRelease:
-        return hana.release_assigned(assignment, holder, lifecycle)
-
-    def remember_pending_refusal(reference: placement.ProviderClaimReference, reason: str
-                                 ) -> execution_identity.HanaCommandAdmissionRefused | hana_protocol.NoCommandAdmissionRefusal:
-        refusal = execution.read_claim_admission_refusal(lifecycle.directory, reference, require_release=False)
-        if isinstance(refusal, execution_identity.HanaCommandAdmissionRefused):
-            controller.pending = PendingHanaOperation(refusal, reason)
-            evidence.provider = reference
-            evidence.execution = execution_identity.ExecutionNotStarted()
-        return refusal
-
-    def close_prelaunch(reason: str) -> MacOffloadResult:
-        staging.close()
-        reference = placement.assigned_claim_reference(assignment)
-        refusal = execution_identity.HanaCommandAdmissionRefused(' '.join(reason.splitlines()))
-        closed = execution.settle_unpublished_claim(lifecycle.directory, reference, release_claim=release, reason=refusal)
-        if isinstance(closed, execution.HanaAdmissionRefusalSettled):
-            controller.hana_settlement = closed
-            controller.pending = SettledDispatchOperations()
-            evidence.provider = reference
-            evidence.execution = closed.evidence
-            return HanaCommandAdmissionRefused(closed.outcome.reason, elapsed_seconds(started))
-        if isinstance(closed, execution.HanaSettlementPending):
-            pending = remember_pending_refusal(reference, closed.reason)
-            if isinstance(pending, execution_identity.HanaCommandAdmissionRefused):
-                return HanaCommandAdmissionRefused(pending.reason, elapsed_seconds(started))
-        return DeclinedMacRun('state', elapsed_seconds(started), refusal.reason)
-
-    try:
-        hana_transport.check_inputs(request.source_root, configuration)
-    except (OSError, ValueError, RuntimeError, SyntaxError, TypeError, KeyError, subprocess.SubprocessError,
-            copies.CopyError) as error:
-        if not lifecycle.execution_bound(placement.assigned_claim_reference(assignment).claim_id):
-            label = ('The Hana source capture failed'
-                     if isinstance(error, subprocess.SubprocessError) or isinstance(error.__cause__, subprocess.SubprocessError)
-                     else 'The Hana payload could not be prepared')
-            reason = f'{label}: {error}'
-            refusal = execution_identity.HanaCommandAdmissionRefused(' '.join(reason.splitlines()))
-            controller.hana_settlement = execution.HanaAdmissionRefusalSettled(
-                refusal, execution_identity.ExecutionNotStarted())
-            evidence.execution = controller.hana_settlement.evidence
-            return HanaCommandAdmissionRefused(refusal.reason, elapsed_seconds(started))
-
-    controller.pending = PendingHanaOperation()
-    claim = hana.claim_assigned(assignment, holder, lifecycle, worktree=str(request.repo_root))
-    while isinstance(claim, hana.HanaClaimPending) and time.time() < claim.deadline:
-        evidence.provider = claim.reference
-        evidence.execution = execution_identity.ExecutionEvidenceUnavailable('The Hana lifecycle start remains pending', time.time())
-        time.sleep(configuration.whole('control_poll_seconds'))
-        claim = hana.claim_assigned(assignment, holder, lifecycle, worktree=str(request.repo_root))
-    if isinstance(claim, (hana.HanaClaimPending, hana.HanaClaimRetained)):
-        evidence.provider = claim.reference
-        return close_prelaunch('The Hana startup wait ended before command dispatch')
-    if isinstance(claim, hana.HanaClaimResourcesHeld):
-        controller.pending = SettledDispatchOperations()
-        controller.hana_settlement = execution.HanaAdmissionRefusalSettled(
-            execution_identity.HanaCommandAdmissionRefused(box.HANA_CLAIM_BUSY), execution_identity.ExecutionNotStarted())
-        return HanaCommandAdmissionRefused(box.HANA_CLAIM_BUSY, elapsed_seconds(started))
-    if isinstance(claim, hana.HanaClaimRefused):
-        return close_prelaunch(claim.reason)
-    evidence.provider = claim.reserved.claim.reference
-    command = ('cargo', request.verb, *request.nextest_words)
-    features: list[str] = []
-    for index, word in enumerate(request.nextest_words):
-        if word.startswith('--features='):
-            features.extend(word.removeprefix('--features=').replace(',', ' ').split())
-        elif word == '--features' and index + 1 < len(request.nextest_words):
-            features.extend(request.nextest_words[index + 1].replace(',', ' ').split())
-    try:
-        sender = hana_transport.SourceSender(MeasuredHanaSource(hana_transport.AwsSourceObjects(
-            cast('hana_provider.AwsHanaProvider', lifecycle.provider), configuration,
-            claim.generation.deployment, clock=time.time), evidence.traffic),
-            lifecycle.directory / 'hana' / 'source', configuration)
-        prepared = execution.prepare_execution(claim, sender, request.source_root, command,
-            hana_result.LogicalStepLink(request.call_id, assignment.episode),
-            current_source_key=lambda: hana_source_key(request.source_root), environment=dict(request.environment),
-            staging=staging, features=tuple(dict.fromkeys(features)))
-    except copies.SourceChangedDuringCapture as error:
-        return close_prelaunch(str(error))
-    except (OSError, ValueError, RuntimeError, SyntaxError, TypeError, KeyError, subprocess.SubprocessError,
-            copies.CopyError) as error:
-        label = ('The Hana source capture failed'
-                 if isinstance(error, subprocess.SubprocessError) or isinstance(error.__cause__, subprocess.SubprocessError)
-                 else 'The Hana payload could not be prepared')
-        return close_prelaunch(f'{label}: {error}')
-    if isinstance(prepared, (execution_identity.HanaCommandAdmissionRefused, execution.ExecutionPreparationRefused)):
-        return close_prelaunch(prepared.reason)
-    prepared, upload_source = prepared
-
-    admission_refusal: execution_identity.HanaCommandAdmissionRefused | hana_protocol.NoCommandAdmissionRefusal = (
-        hana_protocol.NoCommandAdmissionRefusal())
-
-    def permission() -> box.CommandPermission | box.ClaimRefused:
-        snapshot = lifecycle.inspect()
-        if isinstance(snapshot, box.HanaResourcesHeld):
-            return box.ClaimRefused(box.HANA_CLAIM_BUSY)
-        if not isinstance(snapshot, hana.HanaLifecycleEvidence) or not isinstance(snapshot.permit, box.DeliveredPermit):
-            return box.ClaimRefused('The Hana acknowledged permit is unavailable')
-        return lifecycle.permission(prepared.key.claim_id, prepared.key.generation.boot_id, snapshot.permit.generation)
-
-    cancelled = False
-    reason = 'The Hana execution result is unavailable'
-    accepted: hana_result.AcceptedHanaResult | hana_result.RejectedHanaResult = hana_result.RejectedHanaResult(reason)
-    settlement: execution.HanaSettlement = execution.HanaSettlementPending(reason)
-    remote_started_at = time.time()
-    source_update_sent = False
-    result_transfer_lost = False
-    control_timeout = configuration.whole('aws_timeout_s')
-    control_poll = configuration.whole('control_poll_seconds')
-    result_timeout = configuration.whole('result_transfer_timeout_s')
-    settlement_seconds = hana_protocol.fence_settlement_seconds(control_timeout, control_poll)
-    short_window_reason = (f'HanaResultDownloadWindowExpired: The control window cannot fit a result download of '
-                           + f'{result_timeout} s and {settlement_seconds} s for settlement')
-    try:
-        boot_deadline = objects.boot_control_deadline(prepared.key)
-        deadline = time.monotonic() + min(configuration.whole('control_url_seconds'), boot_deadline - time.time())
-    except (OSError, RuntimeError, ValueError):
-        deadline = time.monotonic()
-        short_window_reason = 'HanaResultDownloadWindowExpired: The Hana boot control deadline is unavailable'
-    if (time.monotonic() + 2 * control_timeout + settlement_seconds >= deadline
-            and not execution.execution_path(lifecycle.directory, prepared.key.claim_id).exists()):
-        return close_prelaunch(short_window_reason)
-    unpublished_refusal = False
-    try:
-        try:
-            state = execution.dispatch_execution(lifecycle.directory, prepared, claim, objects,
-                upload_source=upload_source, consume=admission_client.consume_permission,
-                current_permission=permission, current_source_key=lambda: hana_source_key(request.source_root))
-        finally:
-            staging.close()
-        if isinstance(state, execution_identity.HanaCommandAdmissionRefused):
-            if not execution.execution_path(lifecycle.directory, prepared.key.claim_id).exists():
-                unpublished_refusal = True
-                return close_prelaunch(state.reason)
-            admission_refusal = state
-        else:
-            evidence.execution = state.evidence
-        if isinstance(state, (execution.DispatchFenced, execution.DispatchSettled)):
-            accepted = execution.replay_accepted_result(lifecycle.directory, prepared)
-        with cancellation.deferred_stops():
-            while (not isinstance(state, (execution.DispatchFenced, execution.DispatchSettled,
-                                         execution_identity.HanaCommandAdmissionRefused))
-                    and execution.dispatch_publication_attempted(lifecycle.directory, prepared)):
-                cancellation.check()
-                evidence.launch_authorized = True
-                if time.monotonic() + control_timeout + settlement_seconds >= deadline:
-                    reason = short_window_reason
-                    result_transfer_lost = True
-                    break
-                evidence.execution = cancellation.interruptible(partial(
-                    execution.observe_execution, lifecycle.directory, prepared, objects))
-                observation = cancellation.interruptible(partial(
-                    execution.read_dispatch_observation, lifecycle.directory, prepared))
-                if (isinstance(observation, hana_protocol.HanaExecutionObservation)
-                        and isinstance(hana_protocol.command_admission_refusal(observation),
-                                       execution_identity.HanaCommandAdmissionRefused)):
-                    break
-                if isinstance(observation, hana_protocol.HanaCommandObservation) and observation.terminated and observation.lease_free:
-                    if (observation.accepted and not observation.fenced
-                            and isinstance(observation.evidence, execution_identity.ExecutionEvidenceUnavailable)
-                            and observation.evidence.reason.startswith((
-                                hana_result.RESULT_UPLOAD_TIMEOUT + ': ', hana_result.RESULT_UPLOAD_FAILED + ': '))):
-                        reason = observation.evidence.reason
-                        result_transfer_lost = True
-                        break
-                    if observation.source_updated:
-                        from scripts.aws_target.hana_protocol import SourceIdentity
-
-                        sender.acknowledge(SourceIdentity(prepared.manifest.repository, prepared.manifest.commit,
-                                                         prepared.manifest.toolchain))
-                        reason = 'The captured Hana source was repaired without another command'
-                        break
-                    basis = execution.missing_basis(observation, prepared)
-                    if isinstance(basis, execution.NoMissingBasis):
-                        pass
-                    elif source_update_sent:
-                        cancellation.interruptible(partial(time.sleep, control_poll))
-                        continue
-                    else:
-                        reason = 'The captured Hana source needs a complete bundle'
-                        source_update_sent = True
-                        try:
-                            with ExitStack() as repair:
-                                complete, upload = cancellation.interruptible(partial(
-                                    sender.retry_complete, request.source_root, prepared.manifest, basis, staging=repair))
-                                if not cancellation.interruptible(partial(
-                                        execution.publish_source_update, lifecycle.directory, prepared, complete, objects,
-                                        upload_source=upload)):
-                                    raise hana_protocol.SourceRefused('The Hana source update was not published')
-                        except (OSError, ValueError, RuntimeError, TypeError, KeyError, subprocess.SubprocessError,
-                                copies.CopyError) as error:
-                            label = ('The Hana source update publication is unresolved'
-                                     if isinstance(error, subprocess.SubprocessError)
-                                     or isinstance(error.__cause__, subprocess.SubprocessError)
-                                     else 'The Hana full-payload repair failed')
-                            cause = ' '.join(str(error).splitlines())
-                            admission_refusal = execution_identity.HanaCommandAdmissionRefused(f'{label}: {cause}')
-                            break
-                        cancellation.interruptible(partial(time.sleep, control_poll))
-                        continue
-                    if time.monotonic() + result_timeout + settlement_seconds >= deadline:
-                        reason = short_window_reason
-                        result_transfer_lost = True
-                        break
-                    try:
-                        content = cancellation.interruptible(partial(objects.execution_result, prepared.key))
-                        cancellation.check()
-                        decision = execution.accept_result(lifecycle.directory, prepared, content,
-                            transport.host, lambda: hana_source_key(request.source_root))
-                        accepted = decision
-                        reason = decision.reason if isinstance(decision, hana_result.RejectedHanaResult) else 'The Hana command completed'
-                    except hana_result.HanaResultDownloadTimedOut as error:
-                        reason = str(error)
-                        result_transfer_lost = True
-                    except (OSError, ValueError, RuntimeError, ConnectionError):
-                        reason = 'The Hana terminal result transfer failed'
-                    break
-                cancellation.interruptible(partial(time.sleep, control_poll))
-    except OffloadInterrupted:
-        cancelled = True
-        reason = 'The user cancelled the Hana command'
-        controller.stop()
-        raise
-    finally:
-        if not unpublished_refusal:
-            if cancelled and not execution.execution_path(lifecycle.directory, prepared.key.claim_id).exists():
-                settlement = execution.settle_unpublished_claim(lifecycle.directory, claim.reserved.claim.reference,
-                    release_claim=release, reason=reason, cancelled=True)
-            else:
-                fence_window = execution.FenceAcknowledgementWindow(
-                    min(deadline, time.monotonic() + settlement_seconds), control_poll)
-                settlement = execution.settle_execution(lifecycle.directory, prepared, objects, release_claim=release,
-                    reason=reason, fence_window=fence_window, cancelled=cancelled, result_transfer_lost=result_transfer_lost,
-                    admission_refusal=admission_refusal)
-            evidence.evidence_at = time.time()
-            if isinstance(settlement, execution.HanaSettled):
-                controller.hana_settlement = settlement
-                controller.pending = SettledDispatchOperations()
-                evidence.execution = settlement.evidence
-                observed = (execution.read_dispatch_observation(lifecycle.directory, prepared)
-                            if isinstance(objects.receiver_observation, NoHanaReceiverObservation)
-                            else objects.receiver_observation)
-                if (not isinstance(observed, execution.HanaObservationUnavailable) and observed.lease_free
-                        and observed.key == prepared.key and observed.slot == prepared.slot
-                        and (observed.terminated or observed.fenced and not observed.accepted)):
-                    evidence.cleanup = "confirmed"
-                    evidence.unresolved_count = 0
-            elif isinstance(settlement, execution.HanaCleanupPending) and isinstance(settlement.command.outcome,
-                    (placement.AttemptCompleted, execution_identity.HanaCommandAdmissionRefused)):
-                controller.pending = PendingHanaOperation(settlement.command.outcome, settlement.reason)
-                evidence.execution = settlement.command.evidence
-            elif isinstance(remember_pending_refusal(claim.reserved.claim.reference, settlement.reason),
-                            hana_protocol.NoCommandAdmissionRefusal):
-                controller.pending = (PendingHanaOperation(placement.AttemptOutcomeUnavailable(reason), settlement.reason)
-                                      if result_transfer_lost else PendingHanaOperation(reason=settlement.reason))
-    terminal = settlement.command if isinstance(settlement, execution.HanaCleanupPending) else settlement
-    completed = isinstance(terminal, execution.HanaSettled) and isinstance(terminal.outcome, placement.AttemptCompleted)
-    context = record.HanaStepContext(request.target, request.verb, repository.key, str(request.repo_root), '',
-                                     dict(request.environment))
-    charge = OffloadRecordWrite('the Hana attempt charge', partial(
-        execution.record_attempt_charge, lifecycle.directory, prepared, evidence.traffic.transfers,
-        remote_started_at, time.time()))
-    if completed and isinstance(accepted, hana_result.AcceptedHanaResult):
-        controller.hana_record_writes.extend((
-            OffloadRecordWrite('the Hana result', partial(record.publish_hana_result, accepted, prepared.link, context)),
-            charge,
-        ))
-        evidence.completion = 'confirmed'
-        result = accepted.result
-        controller.hana_output = HanaCommandOutput(result.stdout, result.stderr)
-        return PassedOnTarget(result.execution_seconds) if result.status == 0 else FailedOnTarget(result.status, result.execution_seconds)
-    if isinstance(settlement, execution.HanaSettled):
-        controller.hana_record_writes.append(charge)
-    if isinstance(settlement, execution.HanaSettlementPending):
-        if isinstance(terminal, execution.HanaGuestEndedWithoutResult):
-            return HanaGuestEndedRun(elapsed_seconds(started), terminal.outcome.reason)
-        if (isinstance(controller.pending, PendingHanaOperation)
-                and isinstance(refusal := controller.pending.outcome, execution_identity.HanaCommandAdmissionRefused)):
-            return HanaCommandAdmissionRefused(refusal.reason, elapsed_seconds(started))
-        if isinstance(state, execution_identity.HanaCommandAdmissionRefused):
-            return HanaCommandAdmissionRefused(state.reason, elapsed_seconds(started))
-        detail = f'{reason}. {settlement.reason}' if result_transfer_lost else settlement.reason
-        return LostMacRun(elapsed_seconds(started), detail)
-    if isinstance(settlement, (execution.HanaAdmissionRefusalSettled, execution.HanaGuestEndedWithoutResult)):
-        reason = settlement.outcome.reason
-    if evidence.launch_authorized:
-        placement_file = os.environ.get('BUILDLOG_PLACEMENT_FILE', '')
-        if placement_file:
-            controller.hana_record_writes.append(OffloadRecordWrite('the Hana fallback link', partial(
-                record.save_hana_fallback_link, Path(placement_file), prepared.key, prepared.link)))
-        controller.hana_record_writes.append(OffloadRecordWrite('the Hana loss', partial(
-            record.publish_hana_loss, prepared.key, prepared.link, context, transport.host,
-            remote_started_at, time.time(), reason)))
-    if isinstance(settlement.outcome, execution_identity.HanaCommandAdmissionRefused):
-        return HanaCommandAdmissionRefused(reason, elapsed_seconds(started))
-    if isinstance(settlement, execution.HanaGuestEndedWithoutResult):
-        return HanaGuestEndedRun(elapsed_seconds(started), reason)
-    return LostMacRun(elapsed_seconds(started), reason)
-
-
 def run_offload(
     controller: ProcessController,
-    config: OffloadConfig | hana_placement.HanaControlTransport,
+    config: OffloadConfig,
     request: OffloadRequest,
     started: float,
     *,
     cleanup_takeover: bool = True,
 ) -> MacOffloadResult:
-    from scripts.aws_target.hana_placement import HanaControlTransport
-
-    if isinstance(config, HanaControlTransport):
-        return run_hana_offload(controller, config, request, started)
     from scripts.copies import copies
 
     if not target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(request.target or "mac").platform):
@@ -6227,8 +5738,6 @@ def persist_attempt(request: OffloadRequest, result: MacOffloadResult,
     }
     if isinstance(result, LostMacRun):
         attempt["reason"] = result.detail
-    if isinstance(result, HanaCommandAdmissionRefused):
-        attempt["reason"] = result.reason
     if isinstance(result, (DeclinedMacRun, BusyMacDecline)):
         attempt["reason"] = (result.detail if isinstance(result, DeclinedMacRun) and result.detail
                              and not isinstance(result, MacFolderStateRefusal) else result.reason)
@@ -6245,11 +5754,10 @@ class DirectPlacementConstraintBuilder(Protocol):
 
 
 def submit_direct_placement(request: OffloadRequest, since: float,
-                            config: OffloadConfig | hana_placement.HanaControlTransport, *,
+                            config: OffloadConfig, *,
                             episode: str = "") -> OffloadRequest:
     """A direct caller keeps its fixed destination through queue placement."""
     from scripts.build_queue import admission_client, admission_protocol as wire, admission_records as records
-    from scripts.aws_target.hana_placement import HanaControlTransport
     start = process_identity.process_start(os.getpid())
     if not isinstance(start, process_identity.Started):
         raise wire.AdmissionUnavailable("the submitting process is unavailable")
@@ -6268,8 +5776,7 @@ def submit_direct_placement(request: OffloadRequest, since: float,
     constraints = builder(request.repo_root, request.package,
         cast(Literal["check", "lint", "doc", "test", "build", "example", "final"], request.kind or eligibility.verb_kind(request.verb)),
         command, session, source_key, selection=Pinned(request.target or "mac"),
-        provider_settings=placement.ExplicitProviderSettings(config.settings.resolve()) if isinstance(config, HanaControlTransport)
-            else placement.ExplicitProviderSettings(config.source.resolve()) if isinstance(config.source, Path)
+        provider_settings=placement.ExplicitProviderSettings(config.source.resolve()) if isinstance(config.source, Path)
             else placement.ConfiguredProviderSettings())
     submitted = wire.PlacementRequest(episode, placement.SubmittingOwner(store.host_name(), os.getpid(), start.start),
         since, local.profile, constraints, identity=local.identity, run=local.run,
@@ -6312,23 +5819,11 @@ def report_placement_result(controller: ProcessController, request: OffloadReque
             reason = result.reason if isinstance(result, (DeclinedMacRun, BusyMacDecline)) else "cleanup completed"
             _ = admission_client.claim_failure(wire.ClaimFailure(uuid.uuid4().hex, assigned, reason, provider))
         return
-    if not isinstance(controller.hana_settlement, NoHanaSettlement):
-        settled = controller.hana_settlement
-        reference = (placement.assigned_claim_reference(assigned) if isinstance(provider, placement.NoProviderClaim)
-                     else provider)
-        _ = admission_client.report_execution(wire.ExecutionReport(uuid.uuid4().hex, assigned, reference,
-            settled.evidence, settled.outcome, placement.DispatchPathSettled()))
-        return
     if isinstance(provider, placement.NoProviderClaim):
         reason = result.reason if isinstance(result, (DeclinedMacRun, BusyMacDecline)) else "claim unavailable"
         refusal_settings = result.refusal_settings if isinstance(result, DeclinedMacRun) else admission_records.NoRefusalSettings()
         _ = admission_client.claim_failure(wire.ClaimFailure(uuid.uuid4().hex, assigned, reason,
             refusal_settings=refusal_settings))
-        return
-    if isinstance(controller.pending, PendingHanaOperation):
-        _ = admission_client.report_execution(wire.ExecutionReport(uuid.uuid4().hex, assigned, provider,
-            evidence.execution, controller.pending.outcome,
-            placement.DispatchPathPending(controller.pending.reason)))
         return
     outcome: placement.AttemptOutcome
     if isinstance(result, (PassedOnMac, PassedOnTarget)):
@@ -6364,9 +5859,8 @@ def report_placement_result(controller: ProcessController, request: OffloadReque
 
 
 def write_attempt_records(controller: ProcessController, request: OffloadRequest, result: MacOffloadResult, started: float,
-                          hana_writes: Sequence[OffloadRecordWrite] = (), *, direct: bool = False) -> None:
+                          *, direct: bool = False) -> None:
     writes = (
-        *hana_writes,
         OffloadRecordWrite('the placement report', partial(report_placement_result, controller, request, result,
                                                           direct=direct)),
         OffloadRecordWrite('the attempt', partial(persist_attempt, request, result, controller.attempt_evidence, started)),
@@ -6376,21 +5870,12 @@ def write_attempt_records(controller: ProcessController, request: OffloadRequest
             _ = entry.write()
         except Exception as error:
             with suppress(Exception):
-                if entry in hana_writes:
-                    store.note_error(f'Could not record {entry.name}: {error}')
                 if sys.stderr is not None:
                     print(f'offload: Cannot record {entry.name} ({type(error).__name__}).', file=sys.stderr)
 
 
 def publish_offload_result(controller: ProcessController, request: OffloadRequest, result: MacOffloadResult) -> int:
     """Deliver the command output and publish the caller's result."""
-    output = controller.hana_output
-    if output.stdout:
-        _ = sys.stdout.buffer.write(output.stdout)
-        _ = sys.stdout.buffer.flush()
-    if output.stderr:
-        _ = sys.stderr.buffer.write(output.stderr)
-        _ = sys.stderr.buffer.flush()
     return write_result(result, request.result, request.last_decline, request.verb, request.target,
                         controller.attempt_evidence, request.fetch)
 
@@ -6413,11 +5898,8 @@ def report_offload_completion(controller: ProcessController, request: OffloadReq
         try:
             if published:
                 report_result_details(request, result)
-                if sys.stderr is not None and isinstance(controller.pending, PendingHanaOperation):
-                    print(f'offload: Hana cleanup pending. {controller.pending.reason}', file=sys.stderr)
         finally:
-            write_attempt_records(controller, request, result, started,
-                                  controller.hana_record_writes if published else (), direct=direct)
+            write_attempt_records(controller, request, result, started, direct=direct)
 
 
 def main() -> int:
@@ -6453,15 +5935,12 @@ def main() -> int:
             cli.error(f"--settings {Path(settings).expanduser().resolve()} differs from "
                       + f"--target {arguments.target} settings {target_settings}")
         settings = str(target_settings)
-    from scripts.aws_target import hana_placement as hana
-
     target = eligibility.configured_ssh_target(request.target or 'mac')
-    transport = hana.read_execution_transport(target)
-    if not isinstance(transport, hana.HanaControlTransport) and not target_config.uses_legacy_mac_layout(target.platform):
+    if not target_config.uses_legacy_mac_layout(target.platform):
         return write_result(declined(eligibility.LINUX_SSH_OFFLOAD_REFUSED, time.monotonic()),
                             request.result, request.last_decline, request.verb, request.target, fetch=request.fetch)
-    config: OffloadConfig | hana.HanaControlTransport = (transport if isinstance(transport, hana.HanaControlTransport)
-        else eligibility.read_config(Path(settings), target=target.name) if settings else eligibility.read_config())
+    config: OffloadConfig = (eligibility.read_config(Path(settings), target=target.name) if settings
+                             else eligibility.read_config())
     if isinstance(request.placement, AssignedOffloadRequest):
         request = replace(request, slot=request.placement.assignment.destination.slot or 1)
     controller = ProcessController()
@@ -6476,8 +5955,7 @@ def main() -> int:
         while True:
             with interrupt_handlers(controller), transfer_bytes.measure_transfers(controller.attempt_evidence.traffic):
                 result = run_offload(controller, config, request, started)
-            source_changed = (isinstance(result, DeclinedMacRun) and result.reason == "source_changed"
-                              and not isinstance(controller.pending, PendingHanaOperation))
+            source_changed = isinstance(result, DeclinedMacRun) and result.reason == "source_changed"
             restarted = isinstance(result, MacRunRestarted)
             if not direct or not (source_changed or restarted):
                 break

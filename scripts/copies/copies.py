@@ -1428,7 +1428,9 @@ def requested_source(source: Path, policy: SourcePolicy, merge: MergePolicy, *,
                      command_use: build_folders.CommandFolderUse = build_folders.ALLOCATE_FOLDER_ONLY) -> Generator[Path]:
     """Freeze the requested files for admission without taking a numbered copy."""
     with ExitStack() as lifetime, ExitStack() as claims:
-        folder = lifetime.enter_context(build_folders.tool_folder("copies-source", command_use=command_use))
+        # The snapshot is a full checkout, so it goes in the build root, not in the session temporary folder.
+        folder = lifetime.enter_context(build_folders.tool_folder("copies-source", build_folders.build_root(),
+                                                                  command_use=command_use))
         _ = claims.enter_context(snapshot_inputs(source, policy, movable=release is not None))
         tree = folder / "source"
         tree.mkdir()
@@ -1742,7 +1744,7 @@ def remote_step_source(source: Path, tree_id: str, caller: Path, trust: SshSourc
     """Keep a registered copy of the admitted tree while the SSH runner uses it."""
     from scripts.lib import scratch
 
-    with (_git_source_use(source),
+    with (recorder_source_publication(source), _git_source_use(source),
           build_folders.tool_folder("copies-ssh-source", copy_record.root()) as checkout):
         _ = prepare_requested_source(checkout, source, StagedSource(tree_id), NO_MERGE)
         if os.path.lexists(checkout / copy_record.RECORD):
@@ -4506,11 +4508,10 @@ def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
                 result = run()
             else:
                 try:
-                    result = run()
+                    result = admitted.run_gate(run, machine_failure_only=True)
                 except build_folders.CommandPublicationRefused:
                     admitted.preserve_exit_status = True
                     raise
-                admitted.preserve_exit_status = first_step.is_gate_placement_exit(result.returncode)
     if result.stderr:
         _ = sys.stderr.write(result.stderr)
     return result.returncode if result.returncode >= 0 else 128 - result.returncode
@@ -5092,9 +5093,20 @@ def detach_run(arguments: list[str]) -> int | None:
     return None
 
 
+def _descriptor_open(descriptor: int) -> bool:
+    try:
+        _ = os.fstat(descriptor)
+    except OSError:
+        return False
+    return True
+
+
 @contextmanager
-def recorder_source_publication(source: Path) -> Generator[None]:
-    """Use the source hold passed by Verify."""
+def recorder_source_publication(source: Path, *, when_passed: bool = False) -> Generator[None]:
+    """Use the source hold passed by Verify.
+
+    With when_passed, a caller that did not inherit the lease descriptors takes its own names.
+    """
     if str(source) != os.environ.get("COPIES_STEP_SOURCE"):
         yield
         return
@@ -5102,6 +5114,9 @@ def recorder_source_publication(source: Path) -> Generator[None]:
         descriptors = tuple(int(fd) for fd in os.environ.get("COPIES_COMMAND_LEASE_FDS", "").split(",") if fd)
     except ValueError as error:
         raise build_folders.CommandPublicationRefused("invalid command lease descriptors") from error
+    if when_passed and not all(_descriptor_open(fd) for fd in descriptors):
+        yield
+        return
     hold = build_folders.inherited_publication_hold((source,), descriptors)
     with build_folders.borrow_publication_hold(hold), _command_locks(descriptors):
         _ = build_folders.command_publication_hold((source,))
@@ -5127,7 +5142,9 @@ def main(argv: list[str] | None = None) -> int:
                 raise CopyError("hold requires --tree. Run verify.sh again.")
             source = Path(os.path.abspath(Path(args.repo or "").expanduser()))
             if not args.scratch:
-                return run_copy_step(source.resolve(), args)
+                # A step can run in a systemd scope that did not inherit the run's lease descriptors.
+                with recorder_source_publication(source, when_passed=True):
+                    return run_copy_step(source.resolve(), args)
             with (recorder_source_publication(source),
                   requested_source(source.resolve(), StagedSource(args.tree), NO_MERGE) as checkout):
                 if command := command_tail(args.command):

@@ -1,7 +1,6 @@
 """Check the Hana setup plan with private fixtures and a restricted AWS fake."""
-from collections.abc import Callable, Generator, Sequence
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from collections.abc import Callable, Sequence
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
@@ -12,13 +11,12 @@ from typing import Literal, cast, final, override
 from unittest import mock
 
 from scripts.aws_target.aws_cli import AwsUnavailable
-from scripts.aws_target import admin_secrets, aws_trial, deploy, gate_source, hana_box, hana_image, hana_placement, hana_render, hana_replacement, ledger, plan_identity, plan_run, test_deploy
+from scripts.aws_target import admin_secrets, aws_trial, deploy, gate_source, ledger, plan_identity, plan_run, test_deploy
 from scripts.aws_target.config import DeploymentSettings
 from scripts.aws_target.control_test_support import TestClock
-from scripts.aws_target.controller_lock import HanaCommandAccess, account_stack_lock, control_lock, hana_command_lock
+from scripts.aws_target.controller_lock import account_stack_lock
 from scripts.aws_target.test_machines import machine_entries
-from scripts.aws_target.ledger_test_support import CostFixture, text_setting
-from scripts.aws_target.test_hana_box import IDENTITY, FakeProvider, record_lifecycle_image, write_lifecycle_configuration
+from scripts.aws_target.ledger_test_support import CostFixture
 from scripts.lib import conf
 from scripts.lib.file_lock import LockResult
 
@@ -71,7 +69,7 @@ DELETE_CHANGE = ('cloudformation', 'delete-change-set')
 
 
 @final
-class PlanSetupTests(CostFixture):
+class PlanChangeTests(CostFixture):
     def __init__(self, methodName: str = 'runTest') -> None:
         super().__init__(methodName)
         self.calls: list[tuple[str, str]] = []
@@ -80,32 +78,15 @@ class PlanSetupTests(CostFixture):
         self.deleting = False
         self.failure = ''
         self.execution_status = 'AVAILABLE'
-        self.check_claim: Callable[[], None] = lambda: None
         self.confirmations = 0
-        self.region = ''
+        self.region = GATE_HOME
         self.change: dict[str, str] = {'Action': 'Modify', 'LogicalResourceId': 'ScalerPolicy',
                                       'ResourceType': 'AWS::IAM::ManagedPolicy', 'Replacement': 'False'}
-        self.parameters: dict[str, str] = {}
-        self.live_template: dict[str, object] = {}
-        self.expect_bucket_policy = True
-        self.image_description = ''
-        self.credentials_path = Path()
-        self.setup_path = Path()
 
     @override
     def setUp(self) -> None:
         super().setUp()
-        self.region = conf.read(conf.path('hana_aws')).text('region')
-        self.credentials_path = self.root / '.config/aws-build/credentials'
-        self.credentials_path.parent.mkdir(parents=True)
-        _ = self.credentials_path.write_text('[build-scaler]\naws_access_key_id = fixture-scaler-key\n')
-        self.credentials_path.chmod(0o600)
-        self.setup_path = self.state / 'hana/setup.json'
-        account = DeploymentSettings(self.region, 'fixture-admin', 'fixture-home', 'fixture-image',
-            'fixture-owner', 'fixture-release', self.region + 'a', 'fixture-vpc', 'fixture-subnet',
-            '/dev/xvda', 1, 2, 3, 1, 300, 'fixture-scaler')
         self.replace('stack_wait_timeout_s', '15')
-        _ = self.enterContext(mock.patch.object(deploy, 'read_deployment_settings', return_value=account))
         _ = self.enterContext(mock.patch.object(plan_identity, 'plan_credentials', return_value=CREDENTIAL))
         _ = self.enterContext(mock.patch.object(deploy, 'execute_command', new=self.execute))
         _ = self.enterContext(mock.patch.object(admin_secrets.AdminSecretSession, 'get',
@@ -114,7 +95,7 @@ class PlanSetupTests(CostFixture):
 
     @property
     def stack_arn(self) -> str:
-        return f'arn:aws:cloudformation:{self.region}:{OWNER.account}:stack/fixture-hana/fixture-stack'
+        return f'arn:aws:cloudformation:{self.region}:{OWNER.account}:stack/fixture-stack/fixture-stack-id'
 
     def run_plan(self, *arguments: str) -> tuple[int, str]:
         before = self.files()
@@ -125,35 +106,13 @@ class PlanSetupTests(CostFixture):
             status = deploy.main()
         self.assertEqual(self.files(), before)
         printed = output.getvalue()
-        for private in (OWNER.account, self.stack_arn, CREDENTIAL.access_key_id, 'fixture-private-physical',
-                        'fixture-scaler-key', 'fixture-instance', 'fixture-disk'):
+        for private in (OWNER.account, self.stack_arn, CREDENTIAL.access_key_id, 'fixture-private-physical'):
             self.assertNotIn(private, printed + errors.getvalue())
         return status, printed
 
     def files(self) -> dict[Path, bytes | None]:
         return {path.relative_to(self.root): path.read_bytes() if path.is_file() else None
                 for path in self.root.rglob('*')}
-
-    def prepare_hana(self) -> None:
-        workload = conf.path('hana_aws')
-        text = workload.read_text().replace('stack_name=' + conf.read(workload).text('stack_name'), 'stack_name=fixture-hana')
-        _ = workload.write_text(text)
-        self.live_template = test_deploy.HanaSetupFailureTests.stack_owned_hana_template()
-        self.parameters = dict.fromkeys(ledger.mapping(self.live_template['Parameters']), 'fixture-live-value')
-        self.parameters.update(DeploymentId=DEPLOYMENT, ScalerUser='fixture-scaler')
-        self.setup_path.parent.mkdir()
-        identity = hana_box.DeploymentIdentity(DEPLOYMENT, 'fixture-instance', 'fixture-request', self.region)
-        _ = self.setup_path.write_text(json.dumps({
-            'version': 1, 'requested': True, 'generation': 0, 'stack': 'fixture-hana', 'region': self.region,
-            'deployment': DEPLOYMENT, 'instance': identity.instance, 'spot_request': identity.spot_request,
-            'data_volume': 'fixture-disk', 'bucket': 'fixture-bucket', 'parameters_sha256': 'fixture',
-            'template_sha256': 'fixture',
-        }))
-        hana_box.HanaController(self.state, self.settings, workload, hana_box.ProviderNotInstalled()).register(identity)
-        digest = hana_render.guest_digest(workload)
-        self.image_description = 'Hana guest digest ' + digest.value
-        _ = hana_image.save(self.state, hana_image.RegisteredImage(
-            'fixture-image', 'ami-fixture-next', OWNER.account, 'fixture-vpc', 'fixture-subnet', digest))
 
     def run_change(self) -> tuple[int, str]:
         output = StringIO()
@@ -176,19 +135,6 @@ class PlanSetupTests(CostFixture):
         def option(name: str) -> str:
             return arguments[arguments.index(name) + 1]
 
-        if '--profile' in arguments:
-            service, operation = arguments[5:7]
-            self.calls.append((service, operation))
-            self.assertEqual((env or {}).get('AWS_SHARED_CREDENTIALS_FILE'), str(self.credentials_path))
-            self.assertNotIn('AWS_ACCESS_KEY_ID', env or {})
-            if (service, operation) == ('configure', 'export-credentials'):
-                reply = {'AccessKeyId': 'fixture-scaler-key', 'SecretAccessKey': 'fixture-scaler-secret'}
-            else:
-                self.assertEqual((service, operation), ('sts', 'get-caller-identity'))
-                self.assertIn(plan_run.action_name(service, operation), ALLOWED)
-                reply = {'Arn': OWNER.user_arn if self.failure == 'wrong-scaler' else SCALER, 'Account': OWNER.account}
-            return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
-
         self.assertEqual((env or {}).get('AWS_ACCESS_KEY_ID'), CREDENTIAL.access_key_id)
         self.assertNotIn('--dry-run', arguments)
         self.assertNotIn('--template-url', arguments)
@@ -209,23 +155,7 @@ class PlanSetupTests(CostFixture):
                 return error('AccessDenied', action)
             return None
 
-        if operation == 'get-caller-identity':
-            reply = {'Arn': OWNER.user_arn, 'Account': OWNER.account}
-        elif operation == 'describe-stacks':
-            outputs = {'Instance': 'fixture-instance', 'DataVolume': 'fixture-disk',
-                       'LaunchTemplate': 'fixture-template', 'ControlBucket': 'fixture-bucket'}
-            reply = {'Stacks': [{'StackId': self.stack_arn, 'StackStatus': 'CREATE_COMPLETE',
-                'Outputs': [{'OutputKey': key, 'OutputValue': value} for key, value in outputs.items()],
-                'Parameters': [{'ParameterKey': key, 'ParameterValue': value} for key, value in self.parameters.items()]}]}
-        elif operation == 'get-template':
-            self.check_claim()
-            reply = {'TemplateBody': self.live_template}
-        elif operation == 'describe-stack-resource':
-            self.assertEqual(option('--stack-name'), self.stack_arn)
-            self.assertEqual(option('--logical-resource-id'), 'ScalerPolicy')
-            reply = {'StackResourceDetail': {'ResourceType': 'AWS::IAM::ManagedPolicy',
-                      'LogicalResourceId': 'ScalerPolicy', 'PhysicalResourceId': POLICY}}
-        elif operation == 'create-change-set':
+        if operation == 'create-change-set':
             self.assertEqual(option('--stack-name'), self.stack_arn)
             self.assertEqual(option('--change-set-type'), 'UPDATE')
             self.change_name = option('--change-set-name')
@@ -257,7 +187,7 @@ class PlanSetupTests(CostFixture):
             reply = {'Status': 'DELETE_IN_PROGRESS' if self.deleting else 'CREATE_COMPLETE',
                      'ChangeSetName': self.change_name, 'ExecutionStatus': self.execution_status,
                      'Changes': [{'ResourceChange': self.change | {'PhysicalResourceId': POLICY}}],
-                     'Parameters': [{'ParameterKey': key, 'UsePreviousValue': True} for key in self.parameters]}
+                     'Parameters': []}
             if self.failure == 'wait-interrupt' and not self.deleting:
                 reply['Status'] = 'CREATE_IN_PROGRESS'
         elif operation == 'delete-change-set':
@@ -268,272 +198,9 @@ class PlanSetupTests(CostFixture):
                 return injected
             self.change_exists = self.failure == 'delete-lingers'
             reply = {}
-        elif operation == 'simulate-principal-policy':
-            model = Path((env or {})['AWS_DATA_PATH']) / 'iam/2010-05-08/service-2.sdk-extras.json'
-            self.assertTrue(model.is_file())
-            request = ledger.mapping(cast(object, json.loads(option('--cli-input-json'))))
-            self.assertEqual(request['PolicySourceArn'], SCALER)
-            self.assertEqual(request['PolicyExclusionList'], [{'PolicyArn': POLICY}])
-            document, = cast(list[str], request['PolicyInputList'])
-            self.assertNotIn('Fn::', document)
-            self.assertIn(f'arn:aws:ec2:{self.region}:{OWNER.account}:instance/*', document)
-            self.assertIn(f'arn:aws:s3:::fixture-bucket/control/{DEPLOYMENT}/*', document)
-            self.assertNotIn('"ec2:Attribute"', document)
-            action, = cast(list[str], request['ActionNames'])
-            if action == 's3:GetObject':
-                self.check_claim()
-            resource, = cast(list[str], request['ResourceArns'])
-            if action.startswith('s3:'):
-                if self.expect_bucket_policy:
-                    self.assertEqual(cast(object, json.loads(ledger.text(request, 'ResourcePolicy'))), BUCKET_POLICY)
-                else:
-                    self.assertNotIn('ResourcePolicy', request)
-                self.assertEqual(resource, f'arn:aws:s3:::fixture-bucket/control/{DEPLOYMENT}/setup-probe.json')
-                self.assertIn({'ContextKeyName': 'aws:SecureTransport', 'ContextKeyType': 'boolean',
-                               'ContextKeyValues': ['true']}, cast(list[object], request['ContextEntries']))
-            elif action in ('ec2:StartInstances', 'ec2:StopInstances', 'ec2:ModifyInstanceAttribute'):
-                self.assertEqual(resource, f'arn:aws:ec2:{self.region}:{OWNER.account}:instance/fixture-instance')
-            elif action == 'ec2:CreateReplaceRootVolumeTask':
-                self.assertIn(':' + self.region + ':', resource)
-                self.assertNotIn('*', resource)
-            else:
-                self.assertEqual(resource, '*')
-            self.calls[-1] = (service, action)
-            reply = {'EvaluationResults': [{'EvalActionName': action, 'EvalResourceName': resource,
-                     'EvalDecision': 'implicitDeny' if self.failure == action else 'allowed'}]}
-        elif operation == 'describe-instances':
-            instance = {'InstanceId': 'fixture-instance', 'LaunchTime': 'fixture-launch',
-                        'SpotInstanceRequestId': 'fixture-request', 'InstanceLifecycle': 'spot',
-                        'RootDeviceName': '/dev/xvda', 'RootDeviceType': 'ebs', 'ImageId': 'ami-fixture-prev',
-                        'CurrentInstanceBootMode': 'uefi', 'Architecture': 'x86_64', 'VirtualizationType': 'hvm',
-                        'PlatformDetails': 'Linux/UNIX', 'UsageOperation': 'RunInstances',
-                        'BlockDeviceMappings': [
-                            {'DeviceName': '/dev/xvda', 'Ebs': {'VolumeId': 'vol-fixture-old'}},
-                            {'DeviceName': '/dev/sdf', 'Ebs': {'VolumeId': 'fixture-disk', 'DeleteOnTermination': False}},
-                        ],
-                        'State': {'Name': 'running' if self.failure == 'running' else 'stopped'},
-                        'Tags': [{'Key': 'HanaDeployment', 'Value': DEPLOYMENT}, {'Key': 'Workload', 'Value': 'hana'}]}
-            reply = {'Reservations': [{'Instances': [instance]}]}
-        elif operation == 'describe-images':
-            reply = {'Images': [{'ImageId': 'ami-fixture-next', 'OwnerId': OWNER.account, 'Name': 'fixture-image',
-                'State': 'available', 'RootDeviceType': 'ebs', 'RootDeviceName': '/dev/xvda', 'BootMode': 'uefi',
-                'Description': self.image_description,
-                'Architecture': 'x86_64', 'VirtualizationType': 'hvm',
-                'PlatformDetails': 'Linux/UNIX', 'UsageOperation': 'RunInstances',
-                'BlockDeviceMappings': [{'DeviceName': '/dev/xvda',
-                    'Ebs': {'VolumeSize': 20, 'SnapshotId': 'snap-fixture-next'}}]}]}
-        elif operation == 'describe-volumes':
-            reply = {'Volumes': [{'VolumeId': 'fixture-disk', 'Attachments': [
-                {'InstanceId': 'fixture-instance', 'Device': '/dev/sdf', 'State': 'attached',
-                 'DeleteOnTermination': False, 'AttachTime': 'fixture-attach-time'}]}]}
         else:
             raise AssertionError(operation)
         return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
-
-    def test_registered_current_image_keeps_the_stale_notice_and_policy_plan(self) -> None:
-        self.prepare_hana()
-        status, output = self.run_plan('hana-setup')
-        self.assertEqual(status, 0, output)
-        self.assertTrue(output.startswith(hana_box.HANA_IMAGE_STALE + '\n'))
-        self.assertEqual(output.splitlines().count(hana_box.HANA_IMAGE_STALE), 1)
-        self.assertIn('Plan Hana: Keep the instance and the data volume.', output)
-        self.assertEqual(self.calls, [*PLAN_CALLS, *S3_SIMULATIONS, *REPLACEMENT_SIMULATIONS])
-
-    def test_stack_owned_plan_passes_with_the_current_allow_list(self) -> None:
-        self.prepare_hana()
-        status, output = self.run_plan('hana-setup')
-        self.assertEqual(status, 0, output)
-        self.assertEqual(self.calls, [*PLAN_CALLS, *S3_SIMULATIONS, *REPLACEMENT_SIMULATIONS])
-        self.assertIn('plan IAM: Modify ScalerPolicy AWS::IAM::ManagedPolicy replacement=False', output)
-        self.assertIn('ec2:DescribeInstanceAttribute simulation only', output)
-        self.assertIn('s3:PutObject allowed', output)
-        self.assertIn('s3:GetObject allowed', output)
-        self.assertNotIn('plan note:', output)
-        self.assertTrue(output.endswith('plan run: pass\n'))
-        self.assertFalse(self.change_exists)
-
-    def test_stack_owned_plan_accepts_the_explicit_hana_workload(self) -> None:
-        self.prepare_hana()
-        for invalid_timing in (False, True):
-            with self.subTest(invalid_timing=invalid_timing):
-                if invalid_timing:
-                    workload = conf.path('hana_aws')
-                    text_setting(workload, 'setup_idle_wait_timeout_s', 'invalid')
-                    text_setting(workload, 'setup_idle_heartbeat_s', 'invalid')
-                self.calls.clear()
-                self.deleting = False
-                self.confirmations = 0
-                status, output = self.run_plan('hana-setup', '--workload', 'hana')
-                self.assertEqual(status, 0, output)
-                self.assertEqual(self.calls, [*PLAN_CALLS, *S3_SIMULATIONS, *REPLACEMENT_SIMULATIONS])
-
-    def test_plan_blocks_claims_after_the_idle_check_and_through_the_last_simulation(self) -> None:
-        text_setting(conf.path('build_targets'), 'enabled.hana-aws', 'on')
-        workload = conf.path('hana_aws')
-        text_setting(workload, 'enabled', 'on')
-        self.prepare_hana()
-        controller = hana_box.HanaController(self.state, self.settings, workload, hana_box.ProviderNotInstalled())
-        blocked: list[str] = []
-
-        with ThreadPoolExecutor(max_workers=1) as worker:
-            def check_claim() -> None:
-                claim = worker.submit(controller.request, 'fixture-claim')
-                self.assertIsInstance(claim.result(timeout=5), hana_box.HanaResourcesHeld)
-                tick = worker.submit(controller.tick)
-                self.assertIsInstance(tick.result(timeout=5), hana_box.HanaResourcesHeld)
-                blocked.append(self.calls[-1][1])
-
-            self.check_claim = check_claim
-            status, output = self.run_plan('hana-setup')
-        self.assertEqual(status, 0, output)
-        self.assertEqual(blocked, ['get-template', 'simulate-principal-policy'])
-        with mock.patch.object(controller, 'image_is_current', return_value=True):
-            self.assertIsInstance(controller.request('fixture-claim'), hana_box.ClaimCommitted)
-
-    def test_hana_down_refuses_while_the_plan_holds_the_box(self) -> None:
-        self.prepare_hana()
-        subject = deploy.Deployment(self.settings, self.state, self.root / 'output', execute=self.execute)
-        refused: list[str] = []
-
-        def check_teardown() -> None:
-            before = list(self.calls)
-            with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.HanaControlRefused,
-                    r'^hana-down: Another command is using the Hana resources\. '
-                    + r'Run the same command again when that command ends\.$'):
-                _ = subject.hana_down(approve_destroy=True)
-            self.assertEqual(self.calls, before)
-            refused.append(before[-1][1])
-
-        self.check_claim = check_teardown
-        status, output = self.run_plan('hana-setup')
-        self.assertEqual(status, 0, output)
-        self.assertEqual(refused, ['get-template', 'simulate-principal-policy'])
-
-    def test_busy_controller_lock_refuses_before_aws(self) -> None:
-        self.prepare_hana()
-        with control_lock(self.state):
-            status, output = self.run_plan('hana-setup')
-        self.assertEqual(status, 1, output)
-        self.assertEqual(self.calls, [])
-        self.assertTrue(output.endswith('plan run: refused: The Hana controller holds the lock. '
-                                        + 'Run the same command again when the controller releases it.\n'))
-
-    def test_claimed_box_refuses_without_waiting_or_creating_a_change_set(self) -> None:
-        text_setting(conf.path('build_targets'), 'enabled.hana-aws', 'on')
-        workload = conf.path('hana_aws')
-        text_setting(workload, 'enabled', 'on')
-        self.prepare_hana()
-        controller = hana_box.HanaController(self.state, self.settings, workload, hana_box.ProviderNotInstalled())
-        with mock.patch.object(controller, 'image_is_current', return_value=True):
-            self.assertIsInstance(controller.request('existing-claim'), hana_box.ClaimCommitted)
-        with mock.patch.object(time, 'sleep') as pause:
-            status, output = self.run_plan('hana-setup')
-        self.assertEqual(status, 1, output)
-        self.assertEqual(self.calls, list(PLAN_CALLS[:1]))
-        self.assertTrue(output.endswith('plan run: refused: The Hana lifecycle is busy. '
-                                        + 'Run hana-setup again when the box is idle.\n'))
-        pause.assert_not_called()
-
-    def test_stack_owned_plan_passes_without_a_bucket_policy(self) -> None:
-        self.prepare_hana()
-        resources = ledger.mapping(self.live_template['Resources'])
-        del resources['ControlBucketPolicy']
-        self.expect_bucket_policy = False
-        status, output = self.run_plan('hana-setup')
-        self.assertEqual(status, 0, output)
-        self.assertEqual(self.calls, [*PLAN_CALLS, *S3_SIMULATIONS, *REPLACEMENT_SIMULATIONS])
-        self.assertIn('plan note: no bucket policy in the stack template', output)
-        self.assertTrue(output.endswith('plan run: pass\n'))
-
-    def test_stack_owned_plan_passes_with_an_unresolved_bucket_policy(self) -> None:
-        self.prepare_hana()
-        resources = ledger.mapping(self.live_template['Resources'])
-        policy = ledger.mapping(ledger.mapping(resources['ControlBucketPolicy'])['Properties'])
-        policy['PolicyDocument'] = {'Fn::GetAtt': ['UnreadResource', 'Policy']}
-        self.expect_bucket_policy = False
-        status, output = self.run_plan('hana-setup')
-        self.assertEqual(status, 0, output)
-        self.assertEqual(self.calls, [*PLAN_CALLS, *S3_SIMULATIONS, *REPLACEMENT_SIMULATIONS])
-        self.assertIn('plan note: bucket policy not simulated (ControlBucketPolicy)', output)
-        self.assertNotIn('plan note: no bucket policy in the stack template', output)
-        self.assertTrue(output.endswith('plan run: pass\n'))
-
-    def test_s3_simulation_denial_refuses_the_plan(self) -> None:
-        self.prepare_hana()
-        self.failure = 's3:PutObject'
-        status, output = self.run_plan('hana-setup')
-        self.assertEqual(status, 1, output)
-        self.assertEqual(self.calls, [*PLAN_CALLS, ('iam', 's3:PutObject')])
-        self.assertTrue(output.startswith(hana_box.HANA_IMAGE_STALE + '\n'))
-        self.assertTrue(output.endswith('plan run: refused: Hana scaler s3:PutObject denied.\n'))
-
-    def assert_unsupported(self, reason: str, *arguments: str) -> None:
-        status, output = self.run_plan(*arguments)
-        self.assertEqual(status, 1, output)
-        self.assertEqual(self.calls, [])
-        self.assertTrue(output.endswith(f'plan run: refused: no plan run exists for this state ({reason})\n'))
-
-    def test_first_setup_refuses_before_aws(self) -> None:
-        status, output = self.run_plan('hana-setup')
-        self.assertEqual(status, 1)
-        self.assertEqual(self.calls, [])
-        self.assertEqual(output, 'plan run: refused: Hana has no saved setup. Run deploy.py prepare --workload hana.\n')
-
-    def test_pending_setup_refuses_before_aws(self) -> None:
-        self.setup_path.parent.mkdir()
-        (self.state / 'controller.lock').touch()
-        for field in ('pending_launch', 'pending_volume', 'stop_pending'):
-            with self.subTest(field=field):
-                _ = self.setup_path.write_text(json.dumps({'version': 2, field: True}))
-                self.assert_unsupported('Hana setup has pending instance or volume work', 'hana-setup')
-
-    def test_no_image_refuses_before_aws(self) -> None:
-        self.prepare_hana()
-        (self.state / hana_image.RECORD).unlink()
-        status, output = self.run_plan('hana-setup')
-        self.assertEqual(status, 1)
-        self.assertEqual(output, hana_box.HANA_IMAGE_STALE + '\n' +
-                         'plan run: refused: Hana has no verified image registration. '
-                         + hana_replacement.REGISTER_IMAGE + '\n')
-        self.assertEqual(self.calls, [])
-
-    def test_direct_owned_setup_without_image_registration_refuses_before_aws(self) -> None:
-        self.setup_path.parent.mkdir()
-        (self.state / 'controller.lock').touch()
-        _ = self.setup_path.write_text(json.dumps({'version': 2, 'instance': 'fixture-instance'}))
-        status, output = self.run_plan('hana-setup')
-        self.assertEqual(status, 1)
-        self.assertEqual(self.calls, [])
-        self.assertEqual(output, hana_box.HANA_IMAGE_STALE + '\n' +
-                         'plan run: refused: Hana has no verified image registration. '
-                         + hana_replacement.REGISTER_IMAGE + '\n')
-
-    def test_credential_mode_refuses_before_aws(self) -> None:
-        self.prepare_hana()
-        self.credentials_path.chmod(0o644)
-        status, output = self.run_plan('hana-setup')
-        self.assertEqual(status, 1, output)
-        self.assertIn('credential_file must name a private mode 0600 file', output)
-        self.assertEqual(self.calls, [])
-
-    def test_wrong_scaler_profile_refuses_before_a_change_set(self) -> None:
-        self.prepare_hana()
-        self.failure = 'wrong-scaler'
-        status, output = self.run_plan('hana-setup')
-        self.assertEqual(status, 1, output)
-        self.assertEqual(self.calls, list(PLAN_CALLS[:7]))
-        self.assertIn('STS did not confirm the configured Hana scaler user', output)
-
-    def test_hana_plan_refuses_a_stack_disk_change_without_a_change_set(self) -> None:
-        self.prepare_hana()
-        resources = ledger.mapping(self.live_template['Resources'])
-        ledger.mapping(resources['DataVolume'])['Type'] = 'AWS::S3::Bucket'
-        status, output = self.run_plan('hana-setup')
-        self.assertEqual(status, 1)
-        self.assertEqual(self.calls, list(PLAN_CALLS[:6]))
-        self.assertEqual(output, hana_box.HANA_IMAGE_STALE + '\n' +
-                         'plan run: refused: The live template does not match the saved Hana setup.\n')
-        self.assertFalse(self.change_exists)
 
     def test_plan_deletes_the_change_set_when_description_fails(self) -> None:
         self.failure = 'describe'
@@ -650,13 +317,6 @@ class PlanSetupTests(CostFixture):
     def test_delete_succeeds_and_describe_still_lists_the_change_set(self) -> None:
         self.assert_delete_failed('delete-lingers')
 
-    def test_denied_scaler_action_refuses_the_plan(self) -> None:
-        self.prepare_hana()
-        self.failure = 'ec2:StartInstances'
-        status, output = self.run_plan('hana-setup')
-        self.assertEqual(status, 1)
-        self.assertTrue(output.endswith('plan run: refused: Hana scaler ec2:StartInstances denied.\n'))
-
     def test_plan_approval_flags_refuse_without_contacting_aws(self) -> None:
         status, output = self.run_plan('up', '--workload', 'gates', '--approve-resources')
         self.assertEqual(status, 1, output)
@@ -666,20 +326,10 @@ class PlanSetupTests(CostFixture):
     def test_inline_limit_refuses_before_a_change_set_exists(self) -> None:
         plan = plan_run.PlanRun(lambda: CREDENTIAL, self.execute, lambda _seconds: None)
         with self.assertRaisesRegex(plan_run.PlanRefused, '51,200-byte inline'), plan.change(
-            plan.api(self.region, 1), 'fixture-hana', b'x' * (plan_run.INLINE_TEMPLATE_LIMIT + 1), [], 1,
+            plan.api(self.region, 1), 'fixture-stack', b'x' * (plan_run.INLINE_TEMPLATE_LIMIT + 1), [], 1,
         ):
             self.fail('The plan accepted an oversized template.')
         self.assertEqual(self.calls, [])
-
-    def test_cold_plan_key_refuses_before_any_aws_call(self) -> None:
-        self.prepare_hana()
-        with mock.patch.object(plan_identity, 'plan_credentials',
-            side_effect=plan_identity.PlanAgentCold('Run github-warmup in a terminal on natedev.')):
-            status, output = self.run_plan('hana-setup')
-        self.assertEqual(status, 1, output)
-        self.assertEqual(self.calls, [])
-        self.assertTrue(output.endswith('plan run: refused: Run github-warmup in a terminal on natedev.\n'))
-
 
 GATE_HOME = 'us-east-2'
 GATE_REGION = 'us-west-2'
@@ -1047,72 +697,7 @@ shared_usd_per_month=1
                                  + 'Run the same command again when that command ends.\n')
         self.assertEqual(self.calls, [])
 
-    def test_gate_plan_can_run_during_a_hana_resource_hold(self) -> None:
-        with hana_command_lock(self.state) as access:
-            self.assertIs(access, HanaCommandAccess.ACQUIRED)
-            status, output = self.run_plan()
-        self.assertEqual(status, 0, output)
-
-    @contextmanager
-    def hana_activity(
-        self, directory: Path, claim: str, *, renew_on: str, release_on: str,
-    ) -> Generator[tuple[TestClock, Callable[[str], None]]]:
-        clock = TestClock()
-        workload = conf.path('hana_aws')
-        write_lifecycle_configuration(workload)
-        book = ledger.CostLedger(directory)
-        book.record_inventory(ledger.ResourceInventory(clock.now, (), 'private inventory', True))
-        book.observe(ledger.InstanceObservation(clock.now, 'terminated', 'private account inventory'))
-        provider = FakeProvider(directory, clock)
-        controller = hana_box.HanaController(directory, self.settings, workload, provider, clock=clock)
-        controller.register(IDENTITY)
-        _ = record_lifecycle_image(directory, workload)
-        self.assertIsInstance(controller.request(claim), hana_box.ClaimCommitted)
-        for _step in range(4):
-            clock.advance(1)
-            _ = controller.tick()
-        initial = controller.inspect_for_settlement()
-        assert isinstance(initial, hana_box.HanaLifecycleEvidence)
-        permit = initial.permit
-        assert isinstance(permit, hana_box.DeliveredPermit)
-        settled: list[str] = []
-
-        def renew_and_settle(operation: str) -> None:
-            if operation == renew_on:
-                clock.now = permit.expires - 100
-                self.assertEqual(controller.tick(), hana_box.Lifecycle.READY)
-                clock.advance(1)
-                self.assertEqual(controller.tick(), hana_box.Lifecycle.READY)
-                current = controller.inspect_for_settlement()
-                assert isinstance(current, hana_box.HanaLifecycleEvidence)
-                assert isinstance(current.permit, hana_box.DeliveredPermit)
-                self.assertGreater(current.permit.expires, permit.expires)
-                self.assertEqual(provider.published[-1].expected_generation, permit.generation)
-                settled.append('renewed')
-            if operation == release_on:
-                self.assertIsInstance(controller.release(claim), hana_placement.HanaClaimReleased)
-                self.assertIsInstance(controller.claim_status(claim), hana_box.ClaimRefused)
-                settled.append('released')
-
-        yield clock, renew_and_settle
-        self.assertEqual(settled, ['renewed', 'released'])
-
-    def test_gate_plan_renews_a_hana_permit_and_settles_the_claim_during_aws_calls(self) -> None:
-        with self.hana_activity(self.state, 'gate-plan-claim', renew_on='create-change-set',
-                                release_on='delete-change-set') as (_clock, observe):
-            def on_aws_call(region: str, service: str, operation: str) -> None:
-                if (region, service) == (GATE_HOME, 'cloudformation'):
-                    observe(operation)
-
-            self.on_aws_call = on_aws_call
-            self.write_gate_configuration()
-            plan = plan_run.PlanRun(lambda: CREDENTIAL, self.execute, lambda _seconds: None)
-            subject = deploy.Deployment(self.settings, self.state, self.root / 'output', execute=self.execute, mode=plan)
-            with redirect_stdout(StringIO()):
-                subject.gate_plan()
-        self.assertEqual(self.change_sets, {})
-
-    def test_account_stack_lock_excludes_writes_and_allows_hana_activity(self) -> None:
+    def test_account_stack_lock_excludes_writes(self) -> None:
         unexpected = mock.Mock(side_effect=AssertionError('Unexpected AWS call'))
         approved = deploy.Deployment(self.settings, self.state, self.root / 'output', execute=unexpected)
         operations: tuple[tuple[str, Callable[[], object]], ...] = (
@@ -1148,12 +733,12 @@ shared_usd_per_month=1
             ('gate-up', 'create-change-set', 'execute-change-set'),
             ('remove-images', 'get-template', 'delete-snapshot snap-old'),
         )
-        for command, renew_on, release_on in approved_rows:
+        for command, first, last in approved_rows:
             with self.subTest(command=command):
-                self.check_approved_gate_command(command, renew_on, release_on)
+                self.check_approved_gate_command(command, first, last)
 
     def check_approved_gate_command(
-        self, command: Literal['gate-up', 'remove-images'], renew_on: str, release_on: str,
+        self, command: Literal['gate-up', 'remove-images'], first: str, last: str,
     ) -> None:
         directory = self.root / 'approved' / command
         directory.mkdir(parents=True)
@@ -1164,39 +749,46 @@ shared_usd_per_month=1
             _ = images.manifest.write_text(json.dumps({'regions': [{'region': GATE_HOME, 'image': 'ami-old'}]}))
             (directory / 'gate-image').mkdir()
 
-        with self.hana_activity(directory, command, renew_on=renew_on, release_on=release_on) as (clock, observe):
-            def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
-                with account_stack_lock(directory) as access:
-                    self.assertIs(access, LockResult.BUSY)
-                operation = arguments[arguments.index('--region') + 3]
-                observe(operation + ' ' + arguments[arguments.index('--snapshot-id') + 1]
-                        if operation == 'delete-snapshot' else operation)
-                if operation == 'get-caller-identity':
-                    return subprocess.CompletedProcess(arguments, 0, json.dumps({'Account': OWNER.account}), '')
-                reply = images(arguments)
-                if operation == 'describe-stacks':
-                    body = ledger.mapping(cast(object, json.loads(reply.stdout)))
-                    stack, = ledger.rows(body, 'Stacks')
-                    stack['StackId'] = self.stack_id(GATE_HOME)
-                    outputs = {'GateBucket': GATE_BUCKET, 'GateLaunchTemplate': 'lt-fixture',
-                               'GateLaunchVersion': str(images.version), 'GateSecurityGroup': 'sg-fixture',
-                               'GateRoleId': 'fixture-role', 'ScalerUserName': 'fixture-scaler'}
-                    stack['Outputs'] = [{'OutputKey': key, 'OutputValue': value} for key, value in outputs.items()]
-                    reply.stdout = json.dumps(body)
-                return reply
+        clock = TestClock()
+        book = ledger.CostLedger(directory)
+        book.record_inventory(ledger.ResourceInventory(clock.now, (), 'private inventory', True))
+        book.observe(ledger.InstanceObservation(clock.now, 'terminated', 'private account inventory'))
+        clock.advance(1)
+        observed: list[str] = []
 
-            subject = deploy.Deployment(self.settings, directory, self.root / command, execute=execute, clock=clock)
-            credentials = admin_secrets.AdminCredentials('fixture-key', 'fixture-secret', 'fixture-id', 'fixture-oauth')
-            with (mock.patch.object(subject.admin, 'get', return_value=credentials), redirect_stdout(StringIO())):
-                if command == 'gate-up':
-                    with (mock.patch.object(aws_trial, 'host_nixpkgs_revision', return_value='fixture-revision'),
-                          mock.patch.object(gate_source, 'prepare_tools', return_value=('/nix/store/' + 'a' * 32 + '-fixture',)),
-                          mock.patch.object(deploy, 'gate_subnets', return_value=[{'id': 'subnet-fixture', 'zone': GATE_HOME + 'a'}]),
-                          mock.patch.object(subject, '_fill_prices'),
-                          mock.patch.object(subject, '_probe_gate_gpu', return_value=True)):
-                        self.assertTrue(subject.gate_up(approve_resources=True))
-                else:
-                    self.assertTrue(subject.remove_images(approve_destroy=True))
+        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            with account_stack_lock(directory) as access:
+                self.assertIs(access, LockResult.BUSY)
+            operation = arguments[arguments.index('--region') + 3]
+            observed.append(operation + ' ' + arguments[arguments.index('--snapshot-id') + 1]
+                            if operation == 'delete-snapshot' else operation)
+            if operation == 'get-caller-identity':
+                return subprocess.CompletedProcess(arguments, 0, json.dumps({'Account': OWNER.account}), '')
+            reply = images(arguments)
+            if operation == 'describe-stacks':
+                body = ledger.mapping(cast(object, json.loads(reply.stdout)))
+                stack, = ledger.rows(body, 'Stacks')
+                stack['StackId'] = self.stack_id(GATE_HOME)
+                outputs = {'GateBucket': GATE_BUCKET, 'GateLaunchTemplate': 'lt-fixture',
+                           'GateLaunchVersion': str(images.version), 'GateSecurityGroup': 'sg-fixture',
+                           'GateRoleId': 'fixture-role', 'ScalerUserName': 'fixture-scaler'}
+                stack['Outputs'] = [{'OutputKey': key, 'OutputValue': value} for key, value in outputs.items()]
+                reply.stdout = json.dumps(body)
+            return reply
+
+        subject = deploy.Deployment(self.settings, directory, self.root / command, execute=execute, clock=clock)
+        credentials = admin_secrets.AdminCredentials('fixture-key', 'fixture-secret', 'fixture-id', 'fixture-oauth')
+        with (mock.patch.object(subject.admin, 'get', return_value=credentials), redirect_stdout(StringIO())):
+            if command == 'gate-up':
+                with (mock.patch.object(aws_trial, 'host_nixpkgs_revision', return_value='fixture-revision'),
+                      mock.patch.object(gate_source, 'prepare_tools', return_value=('/nix/store/' + 'a' * 32 + '-fixture',)),
+                      mock.patch.object(deploy, 'gate_subnets', return_value=[{'id': 'subnet-fixture', 'zone': GATE_HOME + 'a'}]),
+                      mock.patch.object(subject, '_fill_prices'),
+                      mock.patch.object(subject, '_probe_gate_gpu', return_value=True)):
+                    self.assertTrue(subject.gate_up(approve_resources=True))
+            else:
+                self.assertTrue(subject.remove_images(approve_destroy=True))
+        self.assertLess(observed.index(first), observed.index(last))
 
     def test_plan_reuses_saved_regional_image_by_id(self) -> None:
         self.failure, self.failure_region = 'image', GATE_REGION

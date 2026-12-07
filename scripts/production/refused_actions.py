@@ -1,10 +1,11 @@
-"""Record classifier refusals and file questions for unresolved work."""
+"""Send permission refusal notices and handle the unit's response."""
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -21,11 +22,11 @@ from scripts.lib import conf, file_lock, transcripts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
 from scripts.message import rca, session_send
-from scripts.production import staff, update_registration
+from scripts.production import record_store, staff, update_registration
 
 _RECORD_MARKERS = (b'"tool_use"', b'"tool_result"')
 _MISSING_TRANSCRIPT_GRACE = 86400
-_NOTIFIER_TICK_DELAY = 16
+_COMMAND = "~/.claude/scripts/lib/py -m scripts.production.refused_actions"
 _DECODE_STALL_SECONDS = 120
 
 
@@ -33,6 +34,7 @@ class PendingRefusal(TypedDict):
     at: float
     label: str
     reason: str
+    notified: NotRequired[list[staff.StaffId]]
 
 
 class TranscriptPosition(TypedDict):
@@ -50,8 +52,6 @@ class UnitRefusals(TypedDict):
     positions: dict[str, TranscriptPosition]
     refusals: dict[str, PendingRefusal]
     resumed: dict[str, float]
-    first_at: float
-    announced: str
 
 
 @dataclass(frozen=True)
@@ -62,7 +62,7 @@ class RefusalScan:
     machine: str
     now: float
     deadline: float
-    delay: float
+    repair_seconds: float
 
 def _read_state(path: Path, now: float) -> tuple[UnitRefusals, bool]:
     """Load the refusal state and report whether the watch start needs a save."""
@@ -74,14 +74,13 @@ def _read_state(path: Path, now: float) -> tuple[UnitRefusals, bool]:
         raise ValueError("The refusal state needs an object.")
     fields = cast(dict[str, object], saved)
     starts_watch = "resumed_through" not in fields
-    if "first_at" not in fields:
-        cutoff = cast(float, fields.get("resumed_through", now))
-        return (UnitRefusals(sessions=cast(list[str], fields.get("sessions", [])), positions={}, refusals={},
-                             resumed={}, resumed_through=cutoff, first_at=0, announced=""), starts_watch)
+    _ = fields.setdefault("sessions", [])
+    _ = fields.setdefault("positions", {})
+    _ = fields.setdefault("refusals", {})
+    _ = fields.setdefault("resumed", {})
     state = cast(UnitRefusals, cast(object, fields))
     if starts_watch:
         _set_refusal_cutoff(state, now)
-        state["first_at"] = min((refusal["at"] for refusal in state["refusals"].values()), default=0)
     return state, starts_watch
 
 
@@ -110,9 +109,11 @@ def _locked_state(folder: Path, member: staff.StaffId, now: float) -> Generator[
 
 def _label(block: transcripts.ContentBlock) -> str:
     fields = block.get("input", {})
-    target = fields.get("command") or fields.get("file_path") or fields.get("notebook_path")
+    if isinstance(command := fields.get("command"), str):
+        return command
+    target = fields.get("file_path") or fields.get("notebook_path")
     name = block.get("name", "")
-    return f"{name} {rca.one_line(target)[:300]}".strip() if isinstance(target, str) else name
+    return f"{name} {target}".strip() if isinstance(target, str) else name
 
 
 def _classifier_reason(entry: transcripts.TranscriptEntry, block: transcripts.ContentBlock) -> str:
@@ -152,10 +153,8 @@ def _observe(state: UnitRefusals, position: TranscriptPosition, entry: transcrip
             continue
         if (pending := state["refusals"].get(identity)) is not None:
             pending["at"] = min(pending["at"], at)
-            state["first_at"] = min(state["first_at"] or at, at)
             continue
-        state["refusals"][identity] = PendingRefusal(at=at, label=label, reason=reason[:500])
-        state["first_at"] = min(state["first_at"] or at, at)
+        state["refusals"][identity] = PendingRefusal(at=at, label=label, reason=reason)
 
 
 def _source_key(path: Path, stat: os.stat_result) -> str:
@@ -336,9 +335,6 @@ def _prune_decoded(scan: RefusalScan) -> None:
 def _discard(state: UnitRefusals, identities: frozenset[str]) -> None:
     for key in identities:
         _ = state["refusals"].pop(key, None)
-    if not state["refusals"]:
-        state["first_at"] = 0
-        state["announced"] = ""
 
 
 def _set_refusal_cutoff(state: UnitRefusals, cutoff: float) -> None:
@@ -347,69 +343,85 @@ def _set_refusal_cutoff(state: UnitRefusals, cutoff: float) -> None:
 
 
 @dataclass(frozen=True)
-class OwnerNotice:
+class RefusalNotice:
     member: staff.StaffRow
-    session: str
-    question: str
-    key: str
+    identity: str
+    refusal: PendingRefusal
+    recipient: staff.StaffId
 
 
-def _send_notices(job: RefusalScan, notices: dict[staff.StaffId, OwnerNotice]) -> None:
+def _collect_notices(state: UnitRefusals, member: staff.StaffRow, members: staff.StaffSnapshot,
+                     notices: list[RefusalNotice]) -> None:
+    if not state["refusals"]:
+        return
+    recipients = [member.id]
+    try:
+        owner = update_registration.refusal_review_owner(member, members)
+    except (OSError, ValueError) as error:
+        _log_member_error(member, error)
+    else:
+        if owner.id != member.id:
+            recipients.append(owner.id)
+    for identity, refusal in state["refusals"].items():
+        notified = refusal.get("notified", [])
+        for recipient in recipients:
+            if recipient == member.id:
+                already_sent = member.id in notified
+            else:
+                already_sent = any(previous != member.id for previous in notified)
+            if not already_sent:
+                notices.append(RefusalNotice(member, identity, refusal, recipient))
+
+
+def _send_notice(job: RefusalScan, notice: RefusalNotice, deadline: float) -> None:
+    member = notice.member
+    with file_lock.exclusive(job.folder / f"{member.id}.notice.lock", wait=False) as lock:
+        if lock is file_lock.LockResult.BUSY:
+            return
+        with _locked_state(job.folder, member.id, job.now) as state:
+            refusal = state["refusals"].get(notice.identity)
+            if refusal is None or notice.recipient in refusal.get("notified", []):
+                return
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            return
+        identity = shlex.quote(notice.identity)
+        unit = member.name
+        words = (
+            f"{unit} had a permission refusal.\n\n"
+            f"Refusal ID: {notice.identity}\n"
+            f"Command: {notice.refusal['label']}\n"
+            f"Reason: {notice.refusal['reason']}\n\n"
+            f"If work continues, run this command in the {unit} session.\n"
+            f"{_COMMAND} resumed {identity}\n\n"
+            f"If work stops and needs Nate, run this command in the {unit} session.\n"
+            f'{_COMMAND} file {identity} --action "<action>" --why "<why>" '
+            '--answer "<answer>: <effect>" --answer "<answer>: <effect>"'
+        )
+        recipient = f"staff:{notice.recipient}"
+        command = session_send.send_argv(
+            "--to", recipient, "--recipient-key", recipient, "--from", "refused-actions",
+            "--once-per-key", "--key", notice.identity, "--text", words, send_script=job.send)
+        result = subprocess.run(command, capture_output=True, check=False, timeout=budget)
+        if result.returncode and not (result.returncode == 1 and (result.stdout or b"").startswith(b"QUEUED:")):
+            reason = (result.stderr or b"").decode(errors="replace").strip()
+            raise OSError(f"The refusal notice failed (exit {result.returncode}). {reason}")
+        with _locked_state(job.folder, member.id, job.now) as state:
+            if (refusal := state["refusals"].get(notice.identity)) is not None:
+                refusal.setdefault("notified", []).append(notice.recipient)
+
+
+def _send_notices(job: RefusalScan, notices: list[RefusalNotice]) -> None:
     if not notices:
         return
     deadline = time.monotonic() + rca.send_seconds()
-    for notice in notices.values():
-        member = notice.member
+    for notice in notices:
+        if time.monotonic() >= deadline:
+            return
         try:
-            with file_lock.exclusive(job.folder / f"{member.id}.notice.lock", wait=False) as lock:
-                if lock is file_lock.LockResult.BUSY:
-                    continue
-                with _locked_state(job.folder, member.id, job.now) as state:
-                    if not state["refusals"] or state["announced"] == notice.key:
-                        continue
-                budget = deadline - time.monotonic()
-                if budget <= 0:
-                    return
-                command = session_send.send_argv(
-                    "--to", f"session:{notice.session}", "--from", "refused-actions", "--once-per-key",
-                    "--text", f"For you has question {notice.question} about a permission refusal in {member.name}.",
-                    "--key", notice.key, send_script=job.send)
-                result = subprocess.run(command, capture_output=True, check=False, timeout=budget)
-                if result.returncode:
-                    reason = (result.stderr or b"").decode(errors="replace").strip()
-                    raise OSError(f"The owner notice failed (exit {result.returncode}). {reason}")
-                with _locked_state(job.folder, member.id, job.now) as state:
-                    if state["refusals"]:
-                        state["announced"] = notice.key
+            _send_notice(job, notice, deadline)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            _log_member_error(member, error)
-
-
-def _settle(state: UnitRefusals, member: staff.StaffRow, scan: RefusalScan,
-            notices: dict[staff.StaffId, OwnerNotice],
-            *, manual: bool = False) -> bool:
-    if not state["refusals"]:
-        return False
-    ready = manual or state["first_at"] + scan.delay <= scan.now
-    now = datetime.fromtimestamp(scan.now, user_zone())
-    reasons = {key: f"- {refusal['label']}. {refusal['reason']}" for key, refusal in state["refusals"].items()}
-    saved = update_registration.file_refusal_question(update_registration.RefusalOwnerFromStaff.CURRENT,
-                                                      member, now, reasons, ready=ready)
-    state["resumed"].update(dict.fromkeys(saved.closed_refusals & state["refusals"].keys(), scan.now))
-    _discard(state, saved.closed_refusals)
-    question = saved.open_question
-    if isinstance(question, update_registration.NoOpenRefusalQuestion):
-        return False
-    owner = staff.snapshot().by_id(question.owner)
-    if owner is not None and owner.current_session:
-        number = question.item.get("review_id", "")
-        reopened_by = question.item.get("permission_refusal_reopened_by", "")
-        key = f"permission-refusal:{question.owner}/{number}"
-        if reopened_by:
-            key += "/" + hashlib.sha256(reopened_by.encode()).hexdigest()
-        if state["announced"] != key:
-            notices[member.id] = OwnerNotice(member, owner.current_session, number, key)
-    return True
+            _log_member_error(notice.member, error)
 
 
 def _log_member_error(member: staff.StaffRow, error: Exception) -> None:
@@ -417,19 +429,33 @@ def _log_member_error(member: staff.StaffRow, error: Exception) -> None:
 
 
 def scan(job: RefusalScan, members: staff.StaffSnapshot) -> None:
-    """File known cases before the scan reads more transcripts."""
+    """Read refusals and send notices before repairing old questions."""
     if job.machine != staff.OWNER_MACHINE:
         return
     job.folder.mkdir(parents=True, exist_ok=True)
-    notices: dict[staff.StaffId, OwnerNotice] = {}
+    notices: list[RefusalNotice] = []
     with file_lock.exclusive(job.folder / ".scan.lock", wait=False) as lock:
         if lock is file_lock.LockResult.BUSY:
             return
         _scan_members(job, members, notices)
     _send_notices(job, notices)
+    _file_open_questions(members, time.monotonic() + job.repair_seconds)
 
 
-def _scan_members(job: RefusalScan, members: staff.StaffSnapshot, notices: dict[staff.StaffId, OwnerNotice]) -> None:
+def _file_open_questions(members: staff.StaffSnapshot, deadline: float) -> None:
+    """Complete Studio filing for open refusal records."""
+    for folder in record_store.owner_state_paths(record_store.state_root(), "questions"):
+        for path in folder.glob("question-*-refusal-*.md"):
+            if time.monotonic() >= deadline:
+                return
+            try:
+                record = update_registration.read_question_record(path, folder.parent.name)
+                update_registration.file_open_refusal_in_studio(record, members)
+            except (OSError, ValueError, update_registration.RegistrationFailure) as error:
+                print(f"refused-actions: cannot file an open refusal in Studio: {error}", file=sys.stderr)
+
+
+def _scan_members(job: RefusalScan, members: staff.StaffSnapshot, notices: list[RefusalNotice]) -> None:
     eligible = [member for member in members.rows if member.kind in ("unit", "showrunner", "producer")]
     cursor = job.folder / ".next-member"
     try:
@@ -438,51 +464,35 @@ def _scan_members(job: RefusalScan, members: staff.StaffSnapshot, notices: dict[
         following = ""
     index = next((i for i, row in enumerate(eligible) if row.id == following), 0)
     ordered = eligible[index:] + eligible[:index]
-    for member in ordered:
-        if time.monotonic() >= job.deadline:
-            write_text_atomic(cursor, member.id + "\n")
-            return
-        if not (job.folder / f"{member.id}.json").is_file():
-            continue
-        try:
-            with _locked_state(job.folder, member.id, job.now) as state:
-                _ = _settle(state, member, job, notices)
-        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError,
-                staff.StaffRefused, update_registration.RegistrationFailure) as error:
-            _log_member_error(member, error)
-
-    _prune_decoded(job)
     for offset, member in enumerate(ordered):
-        if staff.member_machine(member) not in ("", job.machine):
-            continue
         if time.monotonic() >= job.deadline:
             write_text_atomic(cursor, member.id + "\n")
             return
+        local = staff.member_machine(member) in ("", job.machine)
+        if not local and not (job.folder / f"{member.id}.json").is_file():
+            continue
         try:
             with _locked_state(job.folder, member.id, job.now) as state:
-                before = set(state["refusals"])
-                _ = _discover(state, member, job)
-                if set(state["refusals"]) != before and time.monotonic() < job.deadline:
-                    _ = _settle(state, member, job, notices)
-        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError,
-                staff.StaffRefused, update_registration.RegistrationFailure) as error:
+                if local:
+                    _ = _discover(state, member, job)
+                _collect_notices(state, member, members, notices)
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
             _log_member_error(member, error)
         if time.monotonic() >= job.deadline:
             next_member = eligible[(index + offset + 1) % len(eligible)].id
             write_text_atomic(cursor, next_member + "\n")
             return
     cursor.unlink(missing_ok=True)
+    _prune_decoded(job)
 
 
 def _job() -> RefusalScan:
     settings = conf.read_or_repository("stall_watch", missing_keys_from_repository=True)
     seconds = settings.number("refusal_scan_seconds")
-    interval = update_registration.REFUSAL_SCAN_INTERVAL_MINUTES * 60
-    delay = max(0, settings.whole("refusal_question_minutes") * 60 - 2 * interval - _NOTIFIER_TICK_DELAY - seconds)
     projects = Path(os.environ.get("STALL_WATCH_PROJECTS_DIR") or Path.home() / ".claude" / "projects")
     folder = Path(os.environ.get("STALL_WATCH_STATE_DIR") or Path.home() / ".local/state/stall-watch") / "refused-actions"
     send = Path(os.environ.get("STALL_WATCH_SEND") or session_send.SEND_SCRIPT)
-    return RefusalScan(projects, folder, send, local_machine(), time.time(), time.monotonic() + seconds, delay)
+    return RefusalScan(projects, folder, send, local_machine(), time.time(), time.monotonic() + seconds, seconds)
 
 
 class RefusalArguments(argparse.Namespace):
@@ -492,14 +502,45 @@ class RefusalArguments(argparse.Namespace):
     archive: Path = Path()
     source: str = ""
     cache: Path = Path()
+    action: str = ""
+    why: str = ""
+    answer: list[str] = []
+
+
+def _file_answers(options: RefusalArguments) -> tuple[tuple[str, str], ...]:
+    if not options.why.strip() or len(options.answer) < 2:
+        raise ValueError("Give --why and at least two --answer options.")
+    if not options.action.strip():
+        raise ValueError("Give --action in simple words.")
+    if not options.identity:
+        raise ValueError("Give a refusal ID from pending.")
+    if record_store.has_line_break(options.action):
+        raise ValueError("Give --action on one line.")
+    answers: list[tuple[str, str]] = []
+    for value in options.answer:
+        answer, _, effect = value.partition(":")
+        if not answer.strip() or not effect.strip() or record_store.has_line_break(value):
+            raise ValueError('Use --answer "<answer>: <what it does>" on one line.')
+        answers.append((answer.strip(), effect.strip()))
+    return tuple(answers)
+
+
+def _unknown_refusal(discovery: Discovery) -> ValueError:
+    if discovery is Discovery.INCOMPLETE:
+        return ValueError("The scan is incomplete. Retry after the scan reads more transcripts.")
+    return ValueError("Use pending to find a refusal ID for this staff row.")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    _ = commands.add_parser("scan", help="file questions for unresolved refusals")
+    _ = commands.add_parser("scan", help="send notices for permission refusals")
     _ = commands.add_parser("pending", help="list the current unit's refusal IDs")
-    _ = commands.add_parser("file", help="file a question when a refusal stops work")
+    file = commands.add_parser("file", help="file a question when a refusal stops work")
+    _ = file.add_argument("identity", nargs="?", default="", help="one refusal ID from pending")
+    _ = file.add_argument("--action", default="", help="the stopped action in simple words")
+    _ = file.add_argument("--why", default="", help="why the unit ran the command")
+    _ = file.add_argument("--answer", action="append", default=[], help="an answer and its effect, separated by a colon")
     decode = commands.add_parser("decode", help="decode an archive for the refusal scan service")
     _ = decode.add_argument("archive", type=Path)
     _ = decode.add_argument("source")
@@ -511,6 +552,9 @@ def main(argv: list[str] | None = None) -> int:
     options = parser.parse_args(argv, namespace=RefusalArguments())
     try:
         command = options.command
+        answers = _file_answers(options) if command == "file" else ()
+        if command == "resumed" and not options.all and not options.identity.strip():
+            raise ValueError("Give a refusal ID from pending.")
         if local_machine() != staff.OWNER_MACHINE:
             raise ValueError(f"Refusal questions are available on {staff.OWNER_MACHINE}.")
         if command == "decode":
@@ -524,9 +568,9 @@ def main(argv: list[str] | None = None) -> int:
         member = members.by_current_session(staff.caller_identity())
         if member is None or member.kind not in ("unit", "showrunner", "producer"):
             raise ValueError("Run this command in the staff session that owns the refusal.")
-        notices: dict[staff.StaffId, OwnerNotice] = {}
         with _locked_state(job.folder, member.id, job.now) as state:
             if command == "resumed" and options.all:
+                _ = update_registration.close_refusal_questions(member, datetime.fromtimestamp(job.now, user_zone()))
                 _set_refusal_cutoff(state, max(job.now, state["resumed_through"]))
                 return 0
             discovery = _discover(state, member, job)
@@ -534,16 +578,25 @@ def main(argv: list[str] | None = None) -> int:
                 for identity, refusal in state["refusals"].items():
                     print(f"{identity} {refusal['label']}")
             elif command == "file":
-                filed = _settle(state, member, job, notices, manual=True)
-                if not filed and discovery is Discovery.INCOMPLETE:
-                    raise ValueError("The scan is incomplete. Retry file after the scan reads more transcripts.")
+                refusal = state["refusals"].get(options.identity)
+                if refusal is None:
+                    raise _unknown_refusal(discovery)
+                draft = update_registration.RefusalQuestion(
+                    options.identity, options.action.strip(), refusal["label"], refusal["reason"],
+                    options.why.strip(), answers)
+                card = update_registration.file_refusal_question(member, datetime.fromtimestamp(job.now, user_zone()), draft)
+                print(card.item.get("review_id", card.path.stem))
             else:
-                targets = frozenset((options.identity,))
-                if targets - state["refusals"].keys() - state["resumed"].keys():
-                    raise ValueError("Use pending to find a refusal ID for this session.")
-                state["resumed"].update(dict.fromkeys(targets, job.now))
-                _discard(state, targets)
-        _send_notices(job, notices)
+                identity = options.identity
+                closed = update_registration.close_refusal_questions(
+                    member, datetime.fromtimestamp(job.now, user_zone()), identity)
+                if closed is update_registration.RefusalQuestionClose.CLOSED or identity in state["refusals"]:
+                    state["resumed"][identity] = job.now
+                    _discard(state, frozenset((identity,)))
+                elif closed is update_registration.RefusalQuestionClose.ALREADY_CLOSED or identity in state["resumed"]:
+                    print("unchanged")
+                else:
+                    raise _unknown_refusal(discovery)
         return 0
     except (OSError, ValueError, staff.StaffRefused, update_registration.RegistrationFailure, subprocess.SubprocessError) as error:
         print(f"refused-actions: {error}", file=sys.stderr)

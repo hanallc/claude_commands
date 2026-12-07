@@ -16,7 +16,7 @@
 - **Affected gate:** `~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run --repo . --commit HEAD -- ./scripts/lib/py scripts/production/gate.py --affected`.
 - **Invariants:** Preserve the hierarchy, identity, checkout and authorized work of each continuing member. Keep immediate hand moves and restart unfinished work for those members. See `docs/as-built/hierarchy.md:11–33` and `docs/direct/restart_takeover.md:14–33`.
 
-**Role lifetime.** Producers, showrunners, unit directors and ordinary workers can change family with history. Each unit keeps its named ordinary workers. Close their panes between assignments and resume them when needed. A producer, showrunner or unit director can start a designer or reviewer for one job. Each job starts a fresh conversation. Give it the plan or code, earlier findings and rulings, and Nate’s decisions. Keep the brief and reply as documents. The reviewer can read only. The designer can write only the plan files named in the brief.
+**Role lifetime.** Producers, showrunners, unit directors and ordinary workers can change family. The new session reads what the old session holds since its last compaction: the summary, where one exists, and the later turns. Each unit keeps its named ordinary workers. Close their panes between assignments and resume them when needed. A producer, showrunner or unit director can start a designer or reviewer for one job. Each job starts a fresh conversation. Give it the plan or code, earlier findings and rulings, and Nate’s decisions. Keep the brief and reply as documents. The reviewer can read only. The designer can write only the plan files named in the brief.
 
 **Test isolation for every phase.** Give each test member a fresh name and staff ID. Use a distinct `i1716-<run>-<phase>-<name>` prefix. Create its own staff row, private registry, configuration, account state, checkout and work queue. Use test parents and fixture transports on both hosts. Use a private console, List store, timers and message destinations. Refuse a group action, send, stop or write if any target falls outside the test IDs or private paths. Generate histories and pending work from test tasks. Real staff never serve as targets or controls.
 
@@ -65,7 +65,7 @@ In the Phase column, a bare number is a phase of this plan. A unit name with a n
 | 1 | Native events. `settings.json:111,332,403,415,448,482,509`. In `scripts/hooks/`, inspect `hook_dispatch.py:133–155`, `codex_hooks.py:118–145`, `session-start-direct-resume.py:49–66`, `session-start-pane-record.py:34`, `session-start-review-hold.py:19`, `showrunner-compaction.py:35`, and `stop-direct-continue.py:59`. |
 | 1, pugsley 4 | Runtime policy. `scripts/herdr/worker_panes.py:56–60,1456,1544–1560,1752,1942`. Under the active Codex home, inspect `AGENTS.md:60`, `config.toml:3,491`, `hooks.json:3,71,138,150`, and `rules/default.rules:1`. Check the installed Herdr state hook at `hooks/herdr-agent-state.sh:3–5`. |
 | 2, wednesday 1 | Normal CLI and ownership. `scripts/agents/shutdown.py:839–842,1062–1065,3899–3918`, `scripts/agents/set_model.py:493`, `scripts/agents/test_shutdown_cli.py:287,6185–6195`. |
-| 3, gomez 2 | History, retention and restart. `scripts/lib/transcripts.py:70–92`, `scripts/usage/transcript_retention.py:92–129,160`, `config/transcript_retention.conf:3–7`, `scripts/agents/catch_up.py:62,149,170,213`, `scripts/agents/stop_resume.py:164,2264`, `scripts/agents/restart.py:1368`. |
+| 3, gomez 2 | Restart catch-up. `scripts/agents/catch_up.py:62,149,170,213`, `scripts/agents/stop_resume.py:164,2264`, `scripts/agents/restart.py:1368`. |
 | 4, 5 | Accounts, Models, Tokens, Moves, Faults and quota. `scripts/review_links/accounts_page.py:316,374,909,1084,1262,1403,1468,1546,1884,2570,3197`, `scripts/review_links/serve.py:4246,4296`, `scripts/review_links/console.py:444,474`, `scripts/accounts/accounts.py:6502,8057`. |
 | 5, pugsley 3 | Branches, Rebuilds, Alerts, Mockups, Placement disk, Settings and shared controls. In `scripts/review_links/`, inspect `branch_page.py:137`, `change_browser.py:203`, `alerts_page.py:226`, `images.py:356,457`, `placement_disk.py:26`, `settings_page.py:385`, `page_frame.py:67,98`, `review_submissions.py:1646,1856`, and `serve.py:184,2055,2070`. |
 | 6 | Built footer, List 2401. Implementation `d9ec590d33:scripts/statusline/codex_footer.py:75,145–175,193` reads local assignment state and renders `statusline.jq` for its MCP resource. Gate revision `5e9a6c5f43` contains that implementation. Native model proof uses `scripts/lib/session_footer.py:27,63` and `scripts/agents/set_model.py:236`. |
@@ -74,16 +74,16 @@ In the Phase column, a bare number is a phase of this plan. A unit name with a n
 
 1. Measure one native switch and one matched account move in each direction before pricing the remaining pilot.
 2. Start both timers at the operator request. Stop each timer at the first verified action on the assigned work.
-3. Include configuration publication, host confirmation, indexing, stop, start and ownership proof. Record pane readiness separately.
-4. Run at least 20 matched pairs per direction. Match role, work, host, history length and starting state.
-5. Cover both hosts, remote and local history, cold and warm indexes, and busy and idle members.
+3. Include configuration publication, host confirmation, the catch-up read, stop, start and ownership proof. Record pane readiness separately.
+4. Run at least 20 matched pairs per direction. Match role, work, host, turns since the last compaction and starting state.
+5. Cover both hosts, busy and idle members, and members with and without a compaction.
 6. Require median and nearest-rank p95 times to equal or beat their matched account controls in each direction.
-7. Test the p90 and largest histories per direction on each host, with cold and warm indexes. Include remote cases.
-8. Require each long-history trial to meet its own matched control. For 20 trials, p95 uses result 19.
-9. Record failed and unproved attempts. Verify ownership, permissions, receipt counts and native history reads for the four continuing roles. For each ad hoc role, verify a fresh session, the document inputs, the write limits and one reply under each family.
+7. Per direction on each host, test the member with the most turns since its last compaction. Include a Codex member that moves directly after a compaction.
+8. Require each long trial to meet its own matched control. For 20 trials, p95 uses result 19.
+9. Record failed and unproved attempts. For the four continuing roles, verify ownership, permissions, receipt counts, and that the new session has the summary, where one exists, and the turns since the last compaction. For each ad hoc role, verify a fresh session, the document inputs, the write limits and one reply under each family.
 10. Compare matched work in two consecutive 24-hour windows after functional acceptance. Phase 6 test parents schedule fresh work for each window. Phase 7 reads their receipts.
 
-The December 4 sample contained 37 Claude histories. Median size was 89.14 MiB, p90 was 238.69 MiB, and maximum was 1,626.66 MiB. The 33 historical account successes had a 31.9-second median and 116.1-second p95. Their timer ended at the move result. Use fresh controls with an actual work receipt. Sources include `~/.local/state/accounts/move-progress/` and `~/.claude/projects/` on natedev.
+On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1-second p95. Their timer ended at the move result. Use fresh controls with an actual work receipt. The source is `~/.local/state/accounts/move-progress/` on natedev.
 
 ## Phases
 
@@ -163,11 +163,38 @@ wednesday phase 1 supplies the encoded row writer and public CLI. pugsley phase 
 
 **Depends on:** none
 
+`scripts/agents/catch_up.py` already prints the last blocks of a Claude or Codex transcript at each restart. A Claude compaction summary is one block. A Codex compaction summary is encrypted, so only its time shows.
+
 #### Work Order
 
-**Goal:** A member that changes model family reads what its session holds after a compaction: the summary and the turns since the last compaction. It uses the catch-up tool that each restart uses.
+**Goal:** A member that changes model family reads what its session holds after a compaction: the summary and the turns since the last compaction.
 
-The Spec follows brain's review of the design for a move from Codex to Claude.
+**Test roles.** Claude and Codex fixture transcripts with zero, one and two compactions.
+
+**Spec:**
+
+1. Add `catch_up.py NATIVE_ID --since-compaction`. Print every block after the last compaction record. For Claude, print the summary block first. For Codex, print the compaction time line first. With no compaction, print from the start. Use the configured message and tool line limits.
+2. When fewer than `blocks` blocks (`config/catch_up.conf`) follow the last compaction, also print the blocks before it, up to `blocks` in total. A Codex session that moves directly after a compaction then has turns to read.
+3. Read from the end in windows that double from `window_bytes`. Read from the start only when the file holds no compaction.
+4. Keep the default output and the `--user-prompts` mode unchanged.
+5. Test a Claude transcript with two compactions (only the second summary and its later turns print), a Codex transcript with one compaction, a transcript with no compaction, a compaction with few later blocks, and a compaction older than the first window.
+6. Document the option in `docs/as-built/shutdown-and-restart.md`.
+
+**Binds later work (gomez phase 2, the switch):** The new session reads `catch_up.py --since-compaction` in each direction. The switch sends no prompt to the old session before the move.
+
+**Files:**
+
+- `scripts/agents/catch_up.py` — impl owns the `--since-compaction` option.
+- `scripts/agents/test_catch_up.py` — impl owns its regressions.
+- `docs/as-built/shutdown-and-restart.md` — impl owns the option text.
+
+**Workers:** 1 writer
+
+- `impl` — hub: `scripts/agents/catch_up.py`. Own the option, its tests and its documentation.
+
+**Constraints from prior phases:** Add no new store, file or config key.
+
+**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.agents.test_catch_up` and the affected gate. Run the option on one real Claude transcript with a compaction and one real Codex rollout with a compaction, read-only, and check that the first printed block is the last compaction.
 
 ### Phase 4 — Use one Accounts move form  · status: done
 
@@ -251,7 +278,7 @@ gomez phase 3 restores reservations. pugsley phase 4 supplies fresh jobs, recove
 1. Verify the integration revision includes the built List 2401 footer. Exercise its read-only status resource. Compare observed native model and effort separately. Cover both families and both hosts.
    Before either publisher emits new role keys, install wednesday phase 7’s compatible decoder on natedev and the Mac. Keep both publishers in legacy mode. Feed each installed decoder isolated old and extended documents through its normal fetch path. Verify fresh cache replacement and both job roles on each host. Record the host, executable revision and tested formats. Enable extended publication only with both matching receipts. Keep legacy publication if either proof is missing. Before downgrading a decoder, restore legacy output on both hosts and refresh both caches with that format. Verify one fresh extended exchange in each direction separately from the form.
 2. Stage the accepted adapters in pilot launch paths on both hosts. Verify them against the installed registry revision. Restrict moves to the four continuing test roles. Give each ad hoc job a new test identity and an authorized caller. Use only new pilot staff rows and test work. Verify available capacity before any start. Keep group changes inside the private pilot configuration. Check each unit through console, roster and parent delivery. Check any existing bridge requirement for other pilot roles. Prove native completion and hook trust on the Mac for each role; the private role install passes on Linux only.
-3. Run steps 1–9 of Pilot acceptance in Delegation Context. Record every matched pair, receipt, missing trial and failure. Require the median, p95 and every long-history trial to meet their matched controls.
+3. Run steps 1–9 of Pilot acceptance in Delegation Context. Record every matched pair, receipt, missing trial and failure. Require the median, p95 and every long trial to meet their matched controls.
 4. For each continuing role, verify that the destination session receives the summary and the turns since the last compaction through the restart catch-up, and verify the owner, native permissions and receipt count. Through the CLI and Accounts, change each ad hoc role’s next-job profile. Start distinct jobs on both families. Record each job ID, document inputs, effective profile, allowed outputs and reply. Verify that the other job’s history never enters the new session.
 5. Have the test parents schedule matched work for each of the two observation windows. Start the first window after functional acceptance and schedule readiness on both hosts. Reserve distinct request IDs for each window. Record the host, role, caller, input digest, expected output, profile and scheduled time for each pair. Use equivalent private inputs and separate output paths.
 6. Measure local baselines on both hosts. Start a private designer, reviewer and ordinary `worker.review` on each host with opposite family assignments. Keep them active for the local view checks. Release the document jobs separately and keep the ordinary worker active. Record each observation with the job ID.
@@ -276,7 +303,7 @@ gomez phase 3 restores reservations. pugsley phase 4 supplies fresh jobs, recove
 
 **Constraints from prior phases:** Use the proved unit, recovery, ad hoc job, quota, console and HTTP contracts. Phase 5 integration alone cannot prove real transfers.
 
-**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.production.test_role_family_pilot` and the affected gate. Complete at least 20 matched pairs per direction. Apply the speed and history gates to the four continuing roles. Require the two document roles to pass the fresh-job and permission checks. Require both decoder receipts and fresh exchanges. Match each local display to its own active jobs and completion receipts with the peer unavailable. Verify both private schedules, their authorized callers and the observer’s read access before starting either window.
+**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.production.test_role_family_pilot` and the affected gate. Complete at least 20 matched pairs per direction. Apply the speed and long-trial gates to the four continuing roles. Require the two document roles to pass the fresh-job and permission checks. Require both decoder receipts and fresh exchanges. Match each local display to its own active jobs and completion receipts with the peer unavailable. Verify both private schedules, their authorized callers and the observer’s read access before starting either window.
 
 On each launch host, read installed Accounts status and Models. Render the installed form against those local results on the Mac without starting Studio. Require one increase per local role, account, model and effort. Match local session names. Count only the ordinary review worker under `workers`. Exclude a distinct peer-only job and its model. Disconnect the peer in the private transport and require identical displayed counts, models and names. After each document job finishes, require its local count to return to baseline.
 
@@ -535,14 +562,14 @@ Ledger references use `~/.local/state/plan-delegate/runs/`. A is `21e184f7-e493-
 |---|---|
 | Time | 100.90 worker-hours and 63.46 hours of parallel phase work. Add 48 hours of observation, native pilot trials and external waits. |
 | Tokens | The ledger gives about 2,076.8M worker input tokens, including 2,013.8M cached and 63.0M other input. Estimated worker output is 5.80M tokens. Claude implementation directors would use about 1,170.0M input and 3.35M output tokens. |
-| Disk | Three tracked checkouts × 84.24 MiB, eight 64-MiB traces, two 1,626.66-MiB history copies and 2 GiB of native logs total about 5.9 GiB. Each extra checkout adds about 84.24 MiB before artifacts. Add 16 GiB per host for Herdr inputs, temporary files and outputs. |
+| Disk | Three tracked checkouts × 84.24 MiB, eight 64-MiB traces and 2 GiB of native logs total about 2.7 GiB. Each extra checkout adds about 84.24 MiB before artifacts. Add 16 GiB per host for Herdr inputs, temporary files and outputs. |
 | CPU | 46 focused batches × 313.5 CPU-seconds = 4.01 core-hours. Nineteen gates × 16 cores × 10 minutes = 50.67 core-hours. Clients add (100.90 + 134.13) × 0.04 = 9.40 core-hours. Two package builds add 2.00 core-hours. The total is about 66.08 core-hours. |
 | Memory | Four Codex clients × 148.1 MiB and one Claude client × 478.6 MiB use about 1.05 GiB. Eight 128-MiB test processes bring one focused group to 2.05 GiB. Add 2–8 GiB per concurrent 16-process gate. Reserve 10 GiB per host for a four-job Herdr build. Scale peak capacity with concurrent groups. |
 | AWS | Local execution adds $0. Nineteen cloud gates at $0.483 per box-hour cost $1.53 for ten minutes each or $4.59 for thirty minutes each. The $76.21 monthly inventory floor has zero delta. Measure storage and network charges separately. |
 
 Use `docs/as-built/verify-test-cost.md:29–45`, `config/aws_target.conf:29,33`, `scripts/aws_target/run_cost.py:236`, and `/etc/nixos/modules/linux/jobserver.nix:116–123` for cost assumptions. Measure peak memory and disk separately on Linux and Darwin. The 31.70-hour account claim estimate includes historical contention. Actual lock wait, available units and host windows can change the critical path.
 
-**Pilot cost.** Warm local replay measured transport only. The Claude source had 93,472,092 bytes across 1,427 pages. It took 0.4758 wall seconds and 0.4537 CPU-seconds. The Codex source had 1,003,820 bytes across 16 pages. It took 0.0053 wall seconds and 0.0049 CPU-seconds. Both reconstructed digests matched. Sources were Claude `c1608874-f0b6-4c9e-a8bd-db6a365c7b81.jsonl:1` and Codex rollout `01a23f72-0843-70b2-a5f6-f17b485c604b:1`. A 16-KiB packet at four bytes per token adds about 4,096 input tokens before requested pages or instructions. Price continuing-role trials by measured switch-plus-control cost times the remaining pairs. Price ad hoc jobs by the measured fresh launches and document inputs. Measure cold, remote and long-history trials separately. Record actual native input, cache, output, bytes, pages, CPU and time to first safe work.
+**Pilot cost.** The catch-up read adds the turns since the last compaction as input tokens. Price continuing-role trials by measured switch-plus-control cost times the remaining pairs. Price ad hoc jobs by the measured fresh launches and document inputs. Measure long trials separately. Record actual native input, cache, output, CPU and time to first safe work.
 
 ## Daily effects
 
@@ -560,8 +587,8 @@ For half the unit work, the Codex estimate ranges from 8.780B to 10.465B per day
 
 | Resource | Daily effect at ten switches |
 |---|---|
-| Disk | Ten 16-KiB receipts use 160 KiB per copy or 320 KiB with one peer. Ten distinct median-size remote histories can add 891.4 MiB. Retention can defer another 891.4 MiB of cleanup per cohort. Deduplicate shared extents. |
-| CPU | Ten warm local reads of the measured 89.14-MiB history use about 4.54 CPU-seconds. Add indexing, remote transfer, native client work and retries. |
+| Disk | Ten 16-KiB receipts use 160 KiB per copy or 320 KiB with one peer. |
+| CPU | Ten catch-up reads, each limited to one context window. Measure their CPU. Add native client work and retries. |
 | Memory | Median sampled RSS was 280.7 MiB for Claude and 61.6 MiB for Codex. Ten concurrent replacements could release 2.14 GiB, or 51.4 GiB-hours over 24 hours. Verify peak PSS on each host. |
 | AWS | Equal builder use saves $0 per day. Each changed billed builder-hour changes cost by $0.483 at the repository rate. |
 | Time | Subtract added switch and repair minutes from avoided quota-blocked minutes. Five extra seconds per switch would cost 50 aggregate seconds. The baseline gives no blocked duration. |

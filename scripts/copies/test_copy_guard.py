@@ -17,7 +17,7 @@ from typing import ClassVar, cast, override
 from uuid import uuid4
 
 from scripts.copies import copies, copy_guard, shell_syntax
-from scripts.lib import conf, conf_fixture
+from scripts.lib import build_folders_test_support, conf, conf_fixture
 from scripts.production.cli_fixture import ImmutableGitSeed
 
 
@@ -461,7 +461,7 @@ class CopyGuardTests(unittest.TestCase):
         config.mkdir()
         _ = (config / "build_folders.conf").write_text(
             f"roots.workspace={workspace}\nroots.build={self.root / 'build'}\n"
-            + conf_fixture.worktree_build_root_settings(self.root / "build")
+            + build_folders_test_support.worktree_build_root_settings(self.root / "build")
             + conf_fixture.main_checkout_setting("origin", repository)
             + "# range: 0..1\nlocks.probe_wait_seconds=0.05\n# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n")
         copies_config = config / "copies.conf"

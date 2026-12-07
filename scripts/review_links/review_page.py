@@ -26,12 +26,13 @@ from scripts.lib import conf
 from scripts.for_you.action import ActionStore, ActionStoreError, REVIEW_PATH
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_review, change_routing, investigation, proposal_issue
-from scripts.production import delivery_state, record_store, staff, the_list, update_registration
+from scripts.production import delivery_state, producer_map, record_store, staff, the_list, update_registration
 from scripts.production.production_doc import Refusal as ProductionRefusal
 from scripts.production.record_store import FileStamp, state_root
 from scripts.rebuild import need
 from scripts.lib import urgency
 from scripts.review_links import change_browser, change_page, console, for_you, item_links, page_frame, page_version, record_table
+from scripts.review_links.for_you_page import requester_fields
 from scripts.review_links import answer_sources, image_store, pasted_image, reply_proofs, review_items, review_link
 from scripts.review_links import new_item_dialog, review_submissions
 from scripts.review_links import question_path, question_record, review_actions, review_events, review_save_bug, send_hold, settings_page, staff_names
@@ -562,7 +563,7 @@ def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission) -> str
     screenshot = review_submissions.PAGE_SCREENSHOT
     if isinstance(origin.page_state, new_item_dialog.BugPageState) and screenshot in images:
         page_data = origin.bug_page_data
-        title = origin.page_state.title or (page_data.title if page_data else 'the page')
+        title = origin.page_state.title or (page_data.title if page_data else '') or 'the page'
         body += submission_screenshot(key, title)
         images = tuple(image for image in images if image != screenshot)
     if images:
@@ -794,30 +795,12 @@ class PublishedListRecords:
     item_targets: Mapping[int, item_links.ItemLinkTarget]
 
 
-def item_link_targets(rows: Iterable[the_list.ScannedListRow],
-                      members: staff.StaffSnapshot) -> dict[int, item_links.ItemLinkTarget]:
-    """Prefer the main List. Link a number from another folder only when it is unique."""
-    keeper = record_store.configured_list_producer(conf.read_or_repository('console'), members)
-    main: dict[int, item_links.ItemLinkTarget] = {}
-    other: dict[int, item_links.ItemLinkTarget] = {}
-    ambiguous: set[int] = set()
-    for row in rows:
-        item = row.item
-        target = item_links.ItemLinkTarget(row.keeper, item.number, item.title, item.state is the_list.ItemState.CLOSED)
-        if keeper is not None and row.keeper == keeper.id:
-            main[item.number] = target
-        elif item.number in other:
-            ambiguous.add(item.number)
-        else:
-            other[item.number] = target
-    return {**{number: target for number, target in other.items() if number not in ambiguous}, **main}
-
-
 def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members: staff.StaffSnapshot,
                          zone: ZoneInfo, sources: ReviewSourceStamps) -> PublishedListRecords:
     """Read the List link targets and the missing keys that open List items use."""
     inputs = ReviewSourceStamps()
-    rows = the_list.display_list_records(include_closed=True, sources=inputs,
+    aliases: dict[Path, list[staff.StaffId]] = {}
+    rows = the_list.display_list_records(include_closed=True, sources=inputs, aliases=aliases,
                                         on_read_error=lambda path, error: inputs.skipped(path, '', error))
     keys = {key for row in rows if row.item.state is not the_list.ItemState.CLOSED
             for key in review_detail_keys(row.item)} - records.keys()
@@ -851,7 +834,7 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
     sources.notices.update(inputs.notices)
     return PublishedListRecords({item.key: item for item in items},
                                 frozenset(inputs.before_read.keys() - inputs.entries.keys()),
-                                item_link_targets(rows, members))
+                                item_links.item_link_targets(rows, members, folder_aliases=aliases))
 
 
 def build_snapshot(root: Path) -> ReviewSnapshot:
@@ -862,7 +845,7 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
     sources.extend((folder/change_browser.MANIFEST, staff.record_path(), state_root(),
                     change_review.lists_directory(), urgency.state_dir(), conf.path('review_links'), conf.path('production'), conf.path('statusline'),
                     conf.path('user_zone'), conf.path('change_review'), conf.path('console'), conf.path('machines'),
-                    reply_proofs.folder(), root / settings_page.SETTINGS_FILE))
+                    conf.path(producer_map.STEM), reply_proofs.folder(), root / settings_page.SETTINGS_FILE))
     zone = user_zone()
     token,initial = change_browser.browser_manifest(folder)
     sources.extend(for_you.source_paths())
@@ -888,8 +871,9 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
                 if len(sources.notices) == notices_before_handoffs and len(keys.reports) == len(items)
                 else NoSnapshotListHandoffs.UNAVAILABLE)
     action_folder = ActionStore().folder
+    native_keys = {item.key for item in items}
     for row in actions.rows:
-        if not row.question_href and row.status not in ('done', 'withdrawn'):
+        if not row.is_question_card and row.key not in native_keys and row.status not in ('done', 'withdrawn'):
             with guard_source(action_folder, sources, entry=row.key):
                 items.append(review_items.for_you_item(row, members, zone=zone))
     for item in items:
@@ -1154,6 +1138,30 @@ class ReviewSnapshotCache:
             self._initialization_requested = True
             self._generation += 1
             self._wake.set()
+
+    def studio_inline_body(self, snapshot: ReviewSnapshot, key: str, studio_item: str) -> tuple[bytes, str]:
+        """Read a filed refusal if the background snapshot still shows it as unfiled."""
+        try:
+            return snapshot.body(key, view=ReviewBodyView.STUDIO_INLINE, studio_item=studio_item), snapshot.version
+        except LookupError as unavailable:
+            if re.fullmatch(r'question/[^/]+/question-[^/]+-refusal-(?:[a-f0-9]{32}|[a-f0-9]{64})\.md', key) is None:
+                raise
+            with self._save_lock, self.staff_scope():
+                current = self.get()
+                members = staff.snapshot()
+                sources = ReviewSourceStamps(review_save_bug.file_source_failure)
+                try:
+                    retained = current.records.get(key) or review_items.read_reply_target(self.root, key, members)
+                    source = retained.source
+                    if not isinstance(source, review_items.QuestionSource) or 'permission_refusals' not in source.record.item:
+                        raise unavailable
+                    item = review_items.read_current(self.root, retained, members, sources=sources)
+                except review_items.ReviewRecordMissing as error:
+                    raise unavailable from error
+                if not studio_question_at(item, studio_item):
+                    raise unavailable
+                fresh = self.publish_item(current, key, item, members, stamps=sources.before_read)
+                return fresh.body(key, view=ReviewBodyView.STUDIO_INLINE, studio_item=studio_item), fresh.version
 
     def failure_card_label(self, key: str) -> str:
         """Use the card title when Review still has it."""
@@ -1809,19 +1817,21 @@ def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str) -> str:
 
 def for_you_details(item: ReviewItem, row: for_you.ForYouRow, inputs: ReviewBodyInputs) -> str:
     """Render the action in the shared Review card."""
-    requester = row.requested_by or 'Not recorded'
     rebuild = row.kind == 'rebuild'
-    asker = inputs.names.html(row.requester_reference, requester) if rebuild else inputs.names.html(item.owner, requester)
-    if rebuild and not row.requests:
-        asker = 'Found by the system check'
+    if rebuild:
+        asker = (inputs.names.html(row.requester_reference, row.requested_by or 'Not recorded')
+                 if row.requests else 'Found by the system check')
+        request_fields = [('Asked by', asker)]
+    else:
+        request_fields = requester_fields(row, inputs.names, inputs.item_targets)
+        request_fields.append(('Waiting work', html.escape(row.waits)))
     completion = 'Manual'
     if row.completion == 'automatic':
         completion = 'Automatic after rebuild' if rebuild else 'Automatic'
     fields = (
         ('Machine', html.escape(row.machine)),
         ('Working directory', html.escape(row.cwd or 'Not recorded')),
-        ('Asked by' if rebuild else 'Requester', asker),
-        *(() if rebuild else (('Waiting work', html.escape(row.waits)),)),
+        *request_fields,
         ('Completion', completion),
     )
     metadata = '<dl class="page-state">'+''.join(f'<dt>{label}</dt><dd>{text}</dd>' for label, text in fields)+'</dl>'
@@ -2872,9 +2882,6 @@ list-style:none;padding:0;margin:0}
 .review-drafts li+li{border-top:1px solid var(--line)}
 .review-drafts p{margin:4px 0 10px}
 .review-drafts p a{color:inherit;white-space:nowrap}
-#review-bug-dialog{width:min(1060px,calc(100vw - 32px))}
-#review-bug-dialog .review-bug-content{display:flex;padding:0}
-#review-bug-dialog iframe{width:100%;height:72dvh;border:0}
 .review-drafts label{display:block;font-weight:600}
 .review-drafts textarea{margin:4px 0 8px;resize:none;font-weight:400}
 .review-actions{margin-top:12px}
@@ -3096,7 +3103,9 @@ const reviewWaiting=entry=>entry.state==='Waiting' && entry.waitingWhy
  ? '<span class="review-waiting-why">'+escapeText(entry.waitingWhy)+'</span>' : '';
 function reviewCardSummary(entry,titleLimit,icon){
  const node=document.createElement('tbody'),panel=detailId(entry.key);
+ node.tabIndex=-1;
  Object.assign(node.dataset,{listItem:'',key:entry.key,cardId:entry.id,number:entry.id.toLowerCase(),title:entry.title.toLowerCase(),
+  listItemFocus:entry.key,
   owner:entry.owner,sourceOwner:entry.sourceOwner,sourceName:entry.sourceName,state:entry.state,type:entry.type,
   order:entry.order,updated:entry.updated,unreadAnswer:entry.unreadAnswer,parked:'false',
   sortValues:JSON.stringify(entrySortValues(entry))});
@@ -4647,28 +4656,8 @@ bind();
 const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds);
 const draftArea=document.querySelector('.review-drafts');
 const draftList=draftArea.querySelector('ul'),draftToggle=draftArea.querySelector('button');
-const bugDialog=document.getElementById('review-bug-dialog'),bugFrame=bugDialog.querySelector('iframe');
 const draftRows=new Map();
-let bugLink;
-bindConsoleDialog(bugDialog,()=>bugDialog.close());
-bugDialog.addEventListener('close',()=>{
- bugFrame.removeAttribute('src');
- bugLink?.focus({preventScroll:true});
- bugLink=null;
-});
-bugFrame.addEventListener('load',()=>bugFrame.contentDocument?.addEventListener('keydown',event=>{
- if(event.key==='Escape' && !event.defaultPrevented && !event.isComposing &&
-  !bugFrame.contentDocument.querySelector('dialog[open]')) bugDialog.close();
-}));
-draftList.addEventListener('click',event=>{
- const link=event.target.closest('a[data-review-bug-link]');
- if(!link || event.defaultPrevented || event.button!==0 || event.metaKey || event.ctrlKey ||
-  event.shiftKey || event.altKey) return;
- event.preventDefault();
- bugLink=link;
- bugFrame.src=link.href;
- bugDialog.showModal();
-});
+''' + page_frame.LIST_ITEM_DIALOG_SCRIPT + r'''
 let openingDraftKey='';
 function setDraftListOpen(open){
  draftList.hidden=!open;
@@ -4901,8 +4890,7 @@ SHELL_TABLE = (
 DRAFT_CONTROLS = (
     '<div class="review-drafts" hidden><ul id="review-draft-list" aria-label="Unsaved Review words" tabindex="0" hidden></ul>'
     + '<button type="button" data-review-draft-toggle aria-controls="review-draft-list" aria-expanded="false"></button></div>'
-    + page_frame.console_dialog('review-bug-dialog', 'review-bug-title', 'List item',
-                                '<iframe title="List item"></iframe>', body_class='review-bug-content'))
+    + page_frame.LIST_ITEM_DIALOG)
 SHELL_PARTS = (SHELL_SEARCH, SHELL_FILTERS, SHELL_NOTICES, SHELL_TABLE, record_table.render_inline_detail(), DRAFT_CONTROLS)
 VERSION_PARTS = (change_page.DOCUMENT_ASSETS, record_table.STYLE, record_table.DATE_TIME_STYLE,
                  STYLE, CARD_REQUEST_SCRIPT, *SHELL_PARTS, SCRIPT)

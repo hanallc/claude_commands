@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr
 from dataclasses import replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from io import StringIO
 import fcntl
@@ -25,7 +25,7 @@ from scripts.aws_target import admin_secrets, aws_page, aws_target, deploy, ledg
 from scripts.aws_target import config as aws_config
 from scripts.aws_target import plan_identity, quota_requests
 from scripts.aws_target.control_test_support import TestClock
-from scripts.aws_target.ledger_test_support import CostFixture, git_only, text_setting, write_settled_bill
+from scripts.aws_target.ledger_test_support import CostFixture, git_only, write_settled_bill
 from scripts.buildlog import aws_report
 from scripts.for_you import action
 from scripts.lib import atomic_file, conf
@@ -1468,48 +1468,6 @@ region_transfer_usd={"us-west-1":0.00015}
 
 
 
-class HanaBilledHoursTests(CostFixture):
-    def test_hana_billed_hours_reads_only_the_day_and_configured_spot_types(self) -> None:
-        configuration = self.root / 'hana_aws.conf'
-        text_setting(configuration, 'instance_type', 'm7a.4xlarge')
-        text_setting(configuration, 'fallback_instance_types', 'c7a.4xlarge')
-        text_setting(configuration, 'region', 'us-east-2')
-        day = date(2026, 1, 15)
-        start = int(datetime(day.year, day.month, day.day, tzinfo=UTC).timestamp())
-        directory = self.state / 'charges'
-        directory.mkdir()
-        path = directory / (day.isoformat() + '.json')
-        self.assertIsNone(run_cost.hana_billed_hours(self.state, day))
-
-        ignored = (
-            ledger.UsageTypeCost('USE1-SpotUsage:m7a.4xlarge', Decimal(0), Decimal(4), 'Hrs'),
-            ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal(0), Decimal(2), 'Hrs'),
-            ledger.UsageTypeCost('USE2-BoxUsage:m7a.4xlarge', Decimal(0), Decimal(3), 'Hrs'),
-        )
-        primary = ledger.UsageTypeCost('USE2-SpotUsage:m7a.4xlarge', Decimal(0), Decimal('0.490279'), 'Hrs')
-        fallback = ledger.UsageTypeCost('USE2-SpotUsage:c7a.4xlarge', Decimal(0), Decimal('0.25'), 'Hrs')
-        bill = ledger.ChargeRead(day.isoformat(), start + 86400, start, start + 86400,
-                                 Decimal(0), Decimal(0), Decimal(0))
-        for usage, expected in (
-            ((*ignored, primary), Decimal('0.490279')),
-            ((*ignored, primary, fallback), Decimal('0.740279')),
-            (ignored, Decimal('0.0')),
-        ):
-            with self.subTest(hours=expected):
-                _ = path.write_text(json.dumps(ledger.charge_record(replace(bill, usage_types=usage))))
-                self.assertEqual(run_cost.hana_billed_hours(self.state, day), expected)
-
-        next_day = replace(bill, at=start + 2 * 86400, period_start=start + 86400,
-                           period_end=start + 2 * 86400, usage_types=(primary,))
-        _ = path.write_text(json.dumps(ledger.charge_record(next_day)))
-        self.assertIsNone(run_cost.hana_billed_hours(self.state, day))
-
-        damaged = ledger.charge_record(bill)
-        damaged['at'] = 'invalid'
-        _ = path.write_text(json.dumps(damaged))
-        self.assertIsNone(run_cost.hana_billed_hours(self.state, day))
-
-
 class HoursCheckTests(CostFixture):
     """Billed Spot hours against the cost ledger's box hours, per type, region and UTC day."""
     clock: TestClock = TestClock()
@@ -1520,7 +1478,6 @@ class HoursCheckTests(CostFixture):
     limit: Decimal = Decimal(0)
     observations: list[ledger.InstanceObservation] = []
     reservations: list[ledger.GateReservation] = []
-    exposures: list[ledger.HanaComputeExposure] = []
     notice_commands: list[tuple[str, ...]] = []
 
     @override
@@ -1542,19 +1499,13 @@ class HoursCheckTests(CostFixture):
         self.home = configuration.text('region')
         self.other = 'us-east-2'
         self.size = machines.listed('cpu')[0]
-        workload = self.root / 'hana_aws.conf'
-        text_setting(workload, 'region', self.other)
-        text_setting(workload, 'instance_type', 'm7a.2xlarge')
-        text_setting(workload, 'fallback_instance_types', f'{self.size},m6a.4xlarge')
         self.builder = configuration.text('instance_type')
         self.observations = []
         self.limit = conf.decimal(configuration.text('billed_hours_gap_max_ratio'))
         self.reservations, self.notice_commands = [], []
-        self.exposures = []
 
         def evidence(_book: ledger.CostLedger) -> ledger.LedgerEvidence:
-            return ledger.LedgerEvidence(observations=list(self.observations), gate_reservations=list(self.reservations),
-                                         hana_compute=list(self.exposures))
+            return ledger.LedgerEvidence(observations=list(self.observations), gate_reservations=list(self.reservations))
 
         _ = self.enterContext(mock.patch.object(ledger.CostLedger, 'read_snapshot', evidence))
 
@@ -1637,7 +1588,7 @@ class HoursCheckTests(CostFixture):
         self.assertNotIn((self.size, self.home, self.day(0).date().isoformat()), checks)
         end = datetime.fromtimestamp(self.clock.now, UTC)
         window = run_cost.hours_checks(ledger.CostLedger(self.state), end - timedelta(days=3), end, self.home,
-                                       self.builder, run_cost.SpotHoursScope((self.size,), {}), self.limit,
+                                       self.builder, run_cost.SpotHoursScope((self.size,)), self.limit,
                                        settlement=aws_config.read_settings(self.settings))
         self.assertEqual(window[self.size, self.home],
                          run_cost.hours_check(within + above, Decimal(2), self.limit))
@@ -1671,25 +1622,6 @@ class HoursCheckTests(CostFixture):
         self.assertEqual(checks[self.size, self.other, self.day(2).date().isoformat()],
                          run_cost.HoursCheck(None, Decimal(1), None, False))
 
-    def test_hana_exposure_sets_the_upper_bound(self) -> None:
-        day = self.day(1)
-        at = int(day.timestamp())
-        stop = at + 11232
-        self.exposures.append(ledger.HanaComputeExposure(at, stop, 1, Decimal('.25'),
-            ledger.HanaExposureClosed(stop), self.size, region=self.other))
-        for billed, over in (('0.49', False), ('0', False), ('3.588', False), ('4.0', True)):
-            with self.subTest(billed=billed):
-                self.bill(day, {(self.size, self.other): Decimal(billed)} if billed != '0' else {})
-                check = self.checks()[self.size, self.other, day.date().isoformat()]
-                self.assertEqual((check.billed_hours, check.box_hours, check.hana_reserved_hours, check.hours_gap_over),
-                                 (Decimal(billed), Decimal(0), Decimal('3.12'), over))
-
-        self.gate(self.size, self.other, day, 3600)
-        self.bill(day, {(self.size, self.other): Decimal('.84')})
-        check = self.checks()[self.size, self.other, day.date().isoformat()]
-        self.assertTrue(check.hours_gap_over)
-        self.assertEqual(check.hours_gap_ratio, Decimal('.16'))
-
     def test_gate_only_hours_keep_both_limits(self) -> None:
         day = self.day(1)
         self.gate(self.size, self.home, day, 3600)
@@ -1706,78 +1638,6 @@ class HoursCheckTests(CostFixture):
         self.bill(day, {(self.size, self.home): Decimal('0.0003194444444444444444444444445')})
         check = self.checks()[self.size, self.home, day.date().isoformat()]
         self.assertTrue(check.hours_gap_over)
-
-    def test_hana_midnight_split_and_open_exposure_past_its_permit(self) -> None:
-        two, one = self.day(2), self.day(1)
-        midnight = int(one.timestamp())
-        self.exposures.extend((
-            ledger.HanaComputeExposure(midnight - 900, midnight + 900, 1, Decimal('.25'),
-                ledger.HanaExposureClosed(midnight + 900), self.size, region=self.other),
-            ledger.HanaComputeExposure(midnight + 22 * 3600, midnight + 22 * 3600 + 60, 2, Decimal('.25'),
-                instance_type=self.size, region=self.other),
-        ))
-        checks = self.checks()
-        self.assertEqual(checks[self.size, self.other, two.date().isoformat()].hana_reserved_hours, Decimal('.25'))
-        self.assertEqual(checks[self.size, self.other, one.date().isoformat()].hana_reserved_hours, Decimal('2.25'))
-
-    def test_hana_types_share_regional_hours_and_count_the_first_row_per_generation(self) -> None:
-        day = self.day(1)
-        at = int(day.timestamp())
-        primary, fallback, gate_only = 'm7a.2xlarge', 'm6a.4xlarge', 'm7a.8xlarge'
-        first = ledger.HanaComputeExposure(at, at + 3600, 1, Decimal('.25'),
-            ledger.HanaExposureClosed(at + 3600), primary, region=self.other)
-        self.exposures.extend((first, replace(first, state=ledger.HanaExposureClosed(at + 7200)),
-                               replace(first, generation=2, region=self.home),
-                               replace(first, generation=3, instance_type='')))
-        self.bill(day, {(primary, self.other): Decimal(1), (fallback, self.other): Decimal(1),
-                        (fallback, self.home): Decimal(1), (gate_only, self.other): Decimal(1)})
-        checks = self.checks()
-        for size in (primary, fallback, self.size):
-            check = checks[size, self.other, day.date().isoformat()]
-            self.assertEqual(check.hana_reserved_hours, Decimal(2))
-            self.assertFalse(check.hours_gap_over)
-        self.assertTrue(checks[fallback, self.home, day.date().isoformat()].hours_gap_over)
-        self.assertTrue(checks[gate_only, self.other, day.date().isoformat()].hours_gap_over)
-
-    def test_fallback_hana_type_outside_the_gate_list_sends_a_notice_with_reserved_hours(self) -> None:
-        fallback = 'm6a.4xlarge'
-        text_setting(self.root / 'hana_aws.conf', 'mount_timeout_seconds', 'invalid')
-        self.assertNotIn(fallback, aws_target.gate_sizes(conf.read(self.root / 'cloud_gate.conf')))
-        day = self.day(1)
-        at = int(day.timestamp())
-        self.exposures.append(ledger.HanaComputeExposure(at, at + 3600, 1, Decimal('.25'),
-            ledger.HanaExposureClosed(at + 3600), fallback, region=self.other))
-        self.bill(day, {(fallback, self.other): Decimal(2)})
-        self.assertEqual(self.notice_run(), 0)
-        command, = self.notice_commands
-        self.assertIn('The ledger also reserves 1.00 h of Hana box time in that region for that day.', command[-1])
-        claims = ledger.mapping(cast(object, json.loads((self.state / 'hours-gap-notices.json').read_text())))
-        self.assertEqual(claims['claimed'], [f'aws-hours-gap:{fallback}:{self.other}:{day.date().isoformat()}'])
-        table = spot_table.spot_tables(self.state, self.clock.now, conf.read_or_repository('cloud_gate'),
-            settings_path=self.settings).hours
-        assert isinstance(table, spot_table.HoursComparison)
-        row = next(row for row in table.rows if row.size == fallback)
-        self.assertTrue(row.check.hours_gap_over)
-        self.assertEqual(aws_page.hours_row_data(row)['cells'], [fallback, self.other, '2.0', '0.0', '+2.0', '1.0'])
-
-    def test_unusable_hana_size_setting_preserves_gate_notices_and_table(self) -> None:
-        text_setting(self.root / 'hana_aws.conf', 'fallback_instance_types', 'm6a.4xlarge,')
-        day = self.day(1)
-        at = int(day.timestamp())
-        self.gate(self.size, self.other, day, 3600)
-        self.exposures.append(ledger.HanaComputeExposure(at, at + 3600, 1, Decimal('.25'),
-            ledger.HanaExposureClosed(at + 3600), self.size, region=self.other))
-        self.bill(day, {(self.size, self.other): Decimal(2)})
-        self.assertEqual(self.notice_run(), 0)
-        command, = self.notice_commands
-        self.assertIn('The gap is 100%.', command[-1])
-        self.assertNotIn('Hana box time', command[-1])
-        table = spot_table.spot_tables(self.state, self.clock.now, conf.read_or_repository('cloud_gate'),
-            settings_path=self.settings).hours
-        assert isinstance(table, spot_table.HoursComparison)
-        row, = table.rows
-        self.assertTrue(row.check.hours_gap_over)
-        self.assertEqual(aws_page.hours_row_data(row)['cells'], [self.size, self.other, '2.0', '1.0', '+1.0', '—'])
 
     def test_gap_sends_one_staff_message_and_no_user_push(self) -> None:
         one = self.day(1)
@@ -1811,9 +1671,9 @@ class HoursCheckTests(CostFixture):
             settings_path=self.settings).hours
         assert isinstance(hours, spot_table.HoursComparison)
         self.assertEqual([aws_page.hours_row_data(row)['cells'] for row in hours.rows], [
-            [self.size, self.home, '1.3', '1.0', '+0.3', '—'],
-            [self.size, self.other, '0.0', '0.5', '-0.5', '—'],
-            [gpu, self.home, '—', '1.0', '—', '—'],
+            [self.size, self.home, '1.3', '1.0', '+0.3'],
+            [self.size, self.other, '0.0', '0.5', '-0.5'],
+            [gpu, self.home, '—', '1.0', '—'],
         ])
         self.assertEqual([row.check.hours_gap_over for row in hours.rows], [True, True, False])
 
@@ -1856,26 +1716,8 @@ class HoursCheckTests(CostFixture):
             settings_path=self.settings).hours
         assert isinstance(hours, spot_table.HoursComparison)
         row, = hours.rows
-        self.assertEqual(aws_page.hours_row_data(row)['cells'], [self.size, self.home, '—', '1.0', '—', '—'])
+        self.assertEqual(aws_page.hours_row_data(row)['cells'], [self.size, self.home, '—', '1.0', '—'])
         self.assertFalse(row.check.hours_gap_over)
-
-    def test_spot_table_keeps_gate_hours_and_shows_the_hana_allowance(self) -> None:
-        day = self.day(1)
-        at = int(day.timestamp())
-        self.gate(self.size, self.other, day, 3600)
-        self.exposures.append(ledger.HanaComputeExposure(at, at + 7200, 1, Decimal('.25'),
-            ledger.HanaExposureClosed(at + 7200), self.size, region=self.other))
-        fallback = 'm6a.4xlarge'
-        self.bill(day, {(self.size, self.other): Decimal(3), (fallback, self.other): Decimal('0.9')})
-        table = spot_table.spot_tables(self.state, self.clock.now, conf.read_or_repository('cloud_gate'),
-            settings_path=self.settings).hours
-        assert isinstance(table, spot_table.HoursComparison)
-        cells = {row.size: aws_page.hours_row_data(row)['cells'][1:] for row in table.rows}
-        self.assertEqual(cells, {
-            self.size: [self.other, '3.0', '1.0', '+2.0', '2.0'],
-            fallback: [self.other, '0.9', '0.0', '+0.9', '2.0'],
-        })
-        self.assertFalse(any(row.check.hours_gap_over for row in table.rows))
 
     def test_failed_notice_stays_pending_and_old_days_leave_the_claims(self) -> None:
         one = self.day(1)
