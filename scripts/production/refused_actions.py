@@ -22,7 +22,7 @@ from scripts.lib import conf, file_lock, transcripts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
 from scripts.message import rca, session_send
-from scripts.production import issues, record_store, staff, update_registration
+from scripts.production import record_store, staff, update_registration
 
 _RECORD_MARKERS = (b'"tool_use"', b'"tool_result"')
 _MISSING_TRANSCRIPT_GRACE = 86400
@@ -460,18 +460,28 @@ def filing_failure_limit() -> int:
     return conf.read_or_repository("the_list", missing_keys_from_repository=True).whole("refusal_repair.failed_scans")
 
 
-def retry_minutes() -> int | None:
+class RetryState(Enum):
+    OFF = "off"
+    UNKNOWN = "unknown"
+
+
+def retry_minutes() -> int | RetryState:
     """Read the repeat interval from the notifier that runs the scan."""
     root = Path(os.environ.get("NOTIFIER_STATE_DIR") or Path.home() / ".local/state/notifier")
+    folder = root / "refused-actions"
     try:
-        text = (root / "refused-actions/conf").read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        return None
-    every = next((line.removeprefix("EVERY=") for line in text.splitlines() if line.startswith("EVERY=")), "")
-    try:
-        return conf.positive_whole(every)
-    except ValueError:
-        return None
+        state = _notifier_values(folder / "state")
+        if state.get("ENABLED") == "0" or state.get("PAUSED") == "1":
+            return RetryState.OFF
+        if state.get("ENABLED") == "1":
+            return conf.positive_whole(_notifier_values(folder / "conf").get("EVERY", ""))
+    except (OSError, ValueError):
+        pass
+    return RetryState.UNKNOWN
+
+
+def _notifier_values(path: Path) -> dict[str, str]:
+    return dict(line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines() if "=" in line)
 
 
 def _file_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
@@ -498,50 +508,87 @@ def _read_repair_record(path: Path) -> update_registration.QuestionRecord | None
         return None
 
 
+def _remember_open(folder: Path, record: update_registration.QuestionRecord,
+                   stamp: record_store.FileStamp | None = None) -> None:
+    """Keep the source version for an open question."""
+    if record.status != "open":
+        return
+    if record.path.parent != record_store.default_question_folder(record.owner):
+        return
+    marker = folder / "open-questions" / record.owner / record.path.name
+    try:
+        if stamp is None:
+            stamp = record_store.file_stamp(record.path)
+        if stamp == record_store.MISSING_STAMP:
+            return
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(marker, repr(stamp) + "\n", new_file_mode=0o600)
+    except OSError as error:
+        print(f"refused-actions: cannot track an open question at {record.path}: {error}", file=sys.stderr)
+
+
 def _repair_questions(job: RefusalScan, members: staff.StaffSnapshot) -> None:
-    """File open refusals before checking a batch of closed refusals."""
+    """File known open refusals before checking other records."""
+    deadline = time.monotonic() + job.repair_seconds
+    opened = _repair_open_questions(job.folder, members, deadline)
+    if time.monotonic() >= deadline:
+        return
     settings = conf.read_or_repository("the_list", missing_keys_from_repository=True)
     limit = settings.whole("refusal_repair.closed_records")
-    budget = settings.number("refusal_repair.closed_seconds")
-    opened: list[update_registration.QuestionRecord] = []
-    closed: list[Path] = []
-    for folder in record_store.owner_state_paths(record_store.state_root(), "questions"):
-        for path in folder.glob("question-*-refusal-*.md"):
-            fields = issues.frontmatter(path, keys=frozenset({"status"}))
-            if fields.get("status") == ["closed"]:
-                closed.append(path)
-            elif (record := _read_repair_record(path)) is not None and record.status == "open":
-                opened.append(record)
-    deadline = time.monotonic() + job.repair_seconds
-    _repair_open_questions(opened, members, job.folder / ".next-open-refusal", deadline)
-    if closed and time.monotonic() < deadline:
-        _repair_closed_questions(closed, members, job.folder / ".last-closed-refusal", limit,
-                                 min(deadline, time.monotonic() + budget))
+    cutoff = min(deadline, time.monotonic() + settings.number("refusal_repair.closed_seconds"))
+    _repair_other_questions(job.folder, members, opened, limit, cutoff)
 
 
-def _repair_open_questions(records: list[update_registration.QuestionRecord], members: staff.StaffSnapshot,
-                           cursor: Path, deadline: float) -> None:
-    """Resume at the first open record that did not get a filing attempt."""
+def _repair_open_questions(folder: Path, members: staff.StaffSnapshot, deadline: float) -> set[Path]:
+    """Check sources that have the same version as a known open question."""
+    cursor = folder / ".next-open-refusal"
     try:
         following = Path(cursor.read_text(encoding="utf-8").rstrip("\n"))
     except FileNotFoundError:
         following = Path()
-    records.sort(key=lambda record: record.path)
-    start = next((index for index, record in enumerate(records) if record.path >= following), 0)
-    for record in (*records[start:], *records[:start]):
+    markers = sorted((folder / "open-questions").glob("*/*.md"))
+    paths = [record_store.default_question_folder(staff.StaffId(marker.parent.name)) / marker.name for marker in markers]
+    start = next((index for index, path in enumerate(paths) if path >= following), 0)
+    opened: set[Path] = set()
+    for offset in range(len(paths)):
+        index = (start + offset) % len(paths)
+        path, marker = paths[index], markers[index]
         if time.monotonic() >= deadline:
-            write_text_atomic(cursor, f"{record.path}\n")
-            return
-        _file_question(record, members)
+            write_text_atomic(cursor, f"{path}\n")
+            return opened
+        try:
+            kept = marker.read_text(encoding="ascii").strip()
+            stamp = record_store.file_stamp(path)
+            if kept != repr(stamp):
+                marker.unlink(missing_ok=True)
+                continue
+        except (OSError, UnicodeError):
+            continue
+        if time.monotonic() >= deadline:
+            write_text_atomic(cursor, f"{path}\n")
+            return opened
+        if (record := _read_repair_record(path)) is not None and record.status == "open":
+            opened.add(path)
+            _file_question(record, members)
+        else:
+            marker.unlink(missing_ok=True)
     cursor.unlink(missing_ok=True)
+    return opened
 
 
-def _repair_closed_questions(paths: list[Path], members: staff.StaffSnapshot, cursor: Path,
-                             limit: int, deadline: float) -> None:
+def _repair_other_questions(folder: Path, members: staff.StaffSnapshot, opened: set[Path],
+                            limit: int, deadline: float) -> None:
+    """Check closed records and discover open records in bounded batches."""
+    cursor = folder / ".last-closed-refusal"
     try:
         last = Path(cursor.read_text(encoding="utf-8").rstrip("\n"))
     except FileNotFoundError:
         last = Path()
+    paths: list[Path] = []
+    for questions in record_store.owner_state_paths(record_store.state_root(), "questions"):
+        if time.monotonic() >= deadline:
+            return
+        paths.extend(path for path in questions.glob("question-*-refusal-*.md") if path not in opened)
     paths.sort()
     start = next((index for index, path in enumerate(paths) if path > last), 0)
     latest = None
@@ -549,7 +596,17 @@ def _repair_closed_questions(paths: list[Path], members: staff.StaffSnapshot, cu
         if time.monotonic() >= deadline:
             break
         latest = paths[(start + offset) % len(paths)]
-        if (record := _read_repair_record(latest)) is not None:
+        try:
+            stamp = record_store.file_stamp(latest)
+        except OSError as error:
+            print(f"refused-actions: cannot stat a refusal question at {latest}: {error}", file=sys.stderr)
+            continue
+        if time.monotonic() >= deadline:
+            break
+        if (record := _read_repair_record(latest)) is not None and record.status in ("open", "closed"):
+            _remember_open(folder, record, stamp)
+            if time.monotonic() >= deadline:
+                break
             _file_question(record, members)
     if latest is not None:
         write_text_atomic(cursor, f"{latest}\n")
@@ -685,6 +742,7 @@ def main(argv: list[str] | None = None) -> int:
                     options.identity, options.action.strip(), refusal["label"], refusal["reason"],
                     options.why.strip(), answers)
                 card = update_registration.file_refusal_question(member, datetime.fromtimestamp(job.now, user_zone()), draft)
+                _remember_open(job.folder, card)
                 print(card.item.get("review_id", card.path.stem))
             else:
                 identity = options.identity

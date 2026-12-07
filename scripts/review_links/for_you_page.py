@@ -56,12 +56,14 @@ def _item_targets(rows: tuple[for_you.ForYouRow, ...],
 
 def question_link(row: for_you.ForYouRow) -> str:
     if not row.question_href and row.key.startswith("question/"):
-        if row.filing_failures >= refused_actions.filing_failure_limit():
-            return ('<p role="status">This question cannot be filed in Studio. '
-                    'Ask the showrunner to check the refusal scan, or close this item.</p>')
         minutes = refused_actions.retry_minutes()
-        retry = ("It is tried again each minute." if minutes == 1 else
-                 f"It is tried again every {minutes} minutes." if minutes is not None else
+        off = "The retry is off." if minutes is refused_actions.RetryState.OFF else ""
+        if row.filing_failures >= refused_actions.filing_failure_limit():
+            state = " " + off if off else ""
+            return ('<p role="status">This question cannot be filed in Studio. '
+                    f'Ask the showrunner to check the refusal scan, or close this item.{state}</p>')
+        retry = off or ("It is tried again each minute." if minutes == 1 else
+                 f"It is tried again every {minutes} minutes." if isinstance(minutes, int) else
                  "Ask the showrunner to check the refusal scan.")
         return f'<p role="status">This question is not ready to answer yet. {retry}</p>'
     address = urlsplit(row.question_href)

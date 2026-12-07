@@ -32,19 +32,32 @@ _ADDRESS_MARKER = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 _DIGITS = re.compile(r"[0-9]+")
+_INLINE_FORMAT = r"</?(?:b|em|i|mark|s|small|span|strong|u)(?=[\s>])" + _TAG_END
+_FORMATTED_SPACE = r"(?:[ \t*_~]++|" + _INLINE_FORMAT + r")++"
+_NON_ITEM_HASH = re.compile(
+    r"(?<![\w#&])(?:color|pr|attempt|bug|step|issues|tickets?|pull" + _FORMATTED_SPACE + r"requests?"
+    + r"|(?:github|[\w.-]+/[\w.-]+)" + _FORMATTED_SPACE + r"issue)"
+    + _FORMATTED_SPACE + r"(?P<hash>\#[0-9]+)(?!\w)",
+    re.IGNORECASE,
+)
+_CSS_DECLARATION = re.compile(
+    r"""
+    (?<![\w#&-])(?:(?:-[a-z]+-)?(?:background(?:-image)?|color|border(?:-[\w-]+)?|outline|fill|stroke
+        |column-rule|box-shadow|filter|text-(?:shadow|decoration|emphasis|stroke)|[\w-]+-color)|--[\w-]+)
+    [ \t]*:\s*
+    (?P<values>(?:(?!\b(?:and|or|see|read|item|list|issue)\b|\.(?:\s|$))
+        [\w#\s.,%()+/*~-]|""" + _INLINE_FORMAT + r""")*)
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+_CSS_HASH = re.compile(r"#[0-9]+(?!\w)")
 _REFERENCE = re.compile(
     r"""
     ^[ \t]*item[ \t]+(?P<heading>[0-9]+):
     | (?<![\w#&])(?:
         item[ \t]+[0-9]+[ \t]+of[ \t]+(?:the[ \t]+)?[0-9]+(?!\w)
         | list[ \t]+[0-9]+[ \t]+times\b
-        | (?:color|pr|attempt|bug|step|issues|tickets?|pull[ \t]+requests?)[ \t]+\#[0-9]+(?!\w)
-        | (?:github[ \t]+|[\w.-]+/[\w.-]+[ \t]+)issue[ \t]+\#[0-9]+(?!\w)
         | issue[ \t]+\#[0-9]+(?!\w)(?=[ \t]+and[ \t]+(?:pr|pull[ \t]+request)[ \t]+\#)
-        | (?:background|color|border(?:-[\w-]+)?|outline|fill|stroke|column-rule
-            | box-shadow|text-(?:shadow|decoration|emphasis)|[\w-]+-color|--[\w-]+)[ \t]*:[ \t]*
-            (?:(?:[+-]?(?:[0-9]*\.)?[0-9]+(?:[a-z]+|%)?|solid|dotted|dashed|double|inset|outset|groove|ridge)
-            [ \t]+)*\#[0-9]+(?!\w)
         | [\w:-]+[ \t]*=[ \t]*(?:["']|&(?:quot|apos|\#39|\#x27);)\#[0-9]+(?!\w)
         | (?<![.-])[\w-]+(?:\.[\w-]+)+[ \t]+l[0-9]+(?!\w)
         | l[0-9]+[ \t]+cache\b
@@ -212,6 +225,11 @@ def _text_segments(markup: str) -> Iterator[TextSegment]:
 
 
 def _references(markup: str) -> Iterator[ItemReference]:
+    excluded: set[int] = set()
+    if "#" in markup:
+        excluded.update(match.start("hash") for match in _NON_ITEM_HASH.finditer(markup))
+        for declaration in _CSS_DECLARATION.finditer(markup):
+            excluded.update(match.start() for match in _CSS_HASH.finditer(markup, *declaration.span("values")))
     segments = list(_text_segments(markup))
     spans = _code_spans([run for segment in segments
                          for run in _BACKTICK_RUN.finditer(markup, segment.start, segment.end)])
@@ -221,13 +239,15 @@ def _references(markup: str) -> Iterator[ItemReference]:
         start = segment.start
         while code is not None and code.start < segment.end:
             if start < code.start:
-                yield from _text_references(text, segment, start, code.start)
+                yield from (reference for reference in _text_references(text, segment, start, code.start)
+                            if reference.start not in excluded)
             start = max(start, code.end)
             if code.end > segment.end:
                 break
             code = next(spans, None)
         if start < segment.end:
-            yield from _text_references(text, segment, start, segment.end)
+            yield from (reference for reference in _text_references(text, segment, start, segment.end)
+                        if reference.start not in excluded)
 
 
 def reference_numbers(markup: str) -> Iterator[int]:

@@ -76,6 +76,7 @@ class ForYouTests(unittest.TestCase):
         timer = self.root / "notifier/refused-actions/conf"
         timer.parent.mkdir(parents=True)
         _ = timer.write_text("EVERY=1\n", encoding="utf-8")
+        _ = timer.with_name("state").write_text("ENABLED=1\n", encoding="utf-8")
         self.store = ActionStore(self.root / "actions")
         self.enterContext(patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.store.folder),
                                                "REBUILD_NEEDS_DIR": str(self.root / "needs"),
@@ -157,6 +158,22 @@ class ForYouTests(unittest.TestCase):
 
         self.assertIn("This question is not ready to answer yet. It is tried again every 3 minutes.",
                       for_you_page.card(row))
+
+    def test_unfiled_refusal_says_retry_is_off_when_the_scan_stops(self) -> None:
+        members, unit = self.refusal_members()
+        with (patch.object(staff, "snapshot", return_value=members),
+              patch.object(answer_sources, "file_saved_question")):
+            _ = self.file_refusal(unit, datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles")))
+        row, = for_you.read(self.config, members=members, include_running_revision=False).open_rows
+        timer = self.root / "notifier/refused-actions/state"
+        for state in ("ENABLED=0\n", "ENABLED=0\nPAUSED=1\n"):
+            with self.subTest(state=state):
+                _ = timer.write_text(state, encoding="utf-8")
+                markup = for_you_page.card(row)
+                self.assertIn("The retry is off.", markup)
+                self.assertNotIn("It is tried again", markup)
+        timer.unlink()
+        self.assertIn("Ask the showrunner to check the refusal scan.", for_you_page.card(row))
 
     def test_legacy_refusal_parked_until_delivered_still_appears_in_for_you(self) -> None:
         members, unit = self.refusal_members()

@@ -104,13 +104,20 @@ class ListPageTests(ListPageFixture):
                 moved = the_list.ExchangeDestination(investigation.ListDestination(DWIGHT.id, item.number), True)
                 with patch.object(the_list, "exchange_reservation", return_value=moved):
                     if action == "close":
-                        saved = the_list.close(MORTY.id, item.id, "Stopped in Studio.", source=the_list.PAGE_SOURCE)
+                        with patch.object(the_list, "now", return_value=NOW):
+                            saved = the_list.close(MORTY.id, item.id, "Stopped in Studio.", source=the_list.PAGE_SOURCE)
                         self.assertIs(saved.state, the_list.ItemState.CLOSED)
                         if not missing:
                             closed = update_registration.read_question_record(record.path, record.owner)
                             self.assertEqual(closed.status, "closed")
                             self.assertEqual(closed.item.get("closed_by"), the_list.PAGE_SOURCE)
                             self.assertEqual(closed.item.get("question"), record.item.get("question"))
+                            expected = record.item.copy()
+                            events = review_events.decode(expected.get("review_log", ""))
+                            event = review_events.ReviewLog(NOW, "nate", "Closed in Studio.")
+                            expected["review_log"] = review_events.encode(review_events.append(events, event))
+                            expected["closed_by"] = the_list.PAGE_SOURCE
+                            self.assertEqual(closed, replace(record, status="closed", item=expected))
                             with patch.object(answer_sources, "file_saved_question") as file:
                                 update_registration.file_open_refusal_in_studio(closed, staff.snapshot())
                             file.assert_not_called()

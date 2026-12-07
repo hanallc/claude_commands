@@ -10,15 +10,20 @@ from scripts.review_links import item_links, list_page
 class ItemLinkTests(unittest.TestCase):
     def test_only_the_issue_that_names_a_list_item_links(self) -> None:
         markup = ('<p>See issue #2461. Keep border: 1px solid #222, fill=&quot;#222&quot;, '
-                  'bug #12 and step #2. <svg fill="#222"></svg></p>')
+                  'bug #12 and step #2. Outline: medium solid #222. **bug** #12. '
+                  '<strong>bug</strong> #12. <em>step</em> <b>#2</b>. '
+                  'Use background-image: linear-gradient(45deg, #222, #222222). '
+                  'Use box-shadow: 0 1px var(--shadow, #222). '
+                  'Use outline: <strong>medium solid</strong> #222, see item #2461. '
+                  'Check pull <strong>request</strong> #12 and GitHub <em>issue</em> #12. <svg fill="#222"></svg></p>')
         targets = {number: item_links.ItemLinkTarget("keeper", number, f"Item {number}", False)
-                   for number in (2461, 222, 12, 2)}
+                   for number in (2461, 222, 222222, 12, 2)}
 
-        self.assertEqual(tuple(item_links.reference_numbers(markup)), (2461,))
+        self.assertEqual(tuple(item_links.reference_numbers(markup)), (2461, 2461))
         for location in item_links.ItemLinkLocation:
             with self.subTest(location=location):
                 linked = item_links.link_html(markup, targets.get, location)
-                self.assertEqual(re.findall(r'<a [^>]+>([^<]+)</a>', linked), ["#2461"])
+                self.assertEqual(re.findall(r'<a [^>]+>([^<]+)</a>', linked), ["#2461", "#2461"])
                 self.assertEqual(re.sub(r'<a [^>]+>([^<]+)</a>', r'\1', linked), markup)
 
     def test_hash_numbers_link_items_and_keep_css_issues_and_code_as_text(self) -> None:

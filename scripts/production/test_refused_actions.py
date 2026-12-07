@@ -16,12 +16,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import BinaryIO, cast, final, override
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from scripts.lib import file_lock, transcripts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import rca
-from scripts.production import investigation, refused_actions, staff, stall_watch, the_list, update_registration
+from scripts.production import investigation, issues, refused_actions, staff, stall_watch, the_list, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import answer_sources, review_events, review_items
 
@@ -443,6 +443,7 @@ class RefusedActionTests(RefusedActionFixture):
                     pass
         read = update_registration.read_question_record
         seen: list[Path] = []
+        open_times: list[float] = []
         clock = 0.0
         read_seconds = 0.3
         glob = Path.glob
@@ -458,14 +459,21 @@ class RefusedActionTests(RefusedActionFixture):
             seen.append(path)
             if path in closed:
                 clock += read_seconds
+            else:
+                open_times.append(clock)
             return read(path, owner)
 
         with (patch.object(Path, "glob", closed_paths_first),
               patch.object(time, "monotonic", side_effect=lambda: clock),
+              patch.object(issues, "frontmatter", wraps=issues.frontmatter) as probe_header,
               patch.object(update_registration, "read_question_record", side_effect=read_record),
               patch.object(update_registration, "file_open_refusal_in_studio")):
             self.scan()
         self.assertEqual(seen, [*opened, closed[0]])
+        self.assertEqual(open_times, [0.0, 0.0])
+        probed = [read.args[0] for read in probe_header.call_args_list]
+        for path in closed:
+            self.assertNotIn(path, probed)
         seen.clear()
         read_seconds = 0.01
         with (patch.object(Path, "glob", closed_paths_first),
@@ -474,6 +482,32 @@ class RefusedActionTests(RefusedActionFixture):
               patch.object(update_registration, "file_open_refusal_in_studio")):
             self.scan()
         self.assertEqual(seen, [*opened, *closed[1:]])
+
+    def test_scan_discovers_a_legacy_open_question_across_bounded_batches(self) -> None:
+        _ = (self.root / "config/the_list.conf").write_text(
+            "# whole: 1..\nrefusal_repair.closed_records=1\n", encoding="utf-8")
+        with patch.object(answer_sources, "file_saved_question"):
+            for tool in ("old-first", "old-second"):
+                self.call(tool, "mv old new", NOW - MINUTE)
+                self.file(tool)
+        first, second = sorted(self.questions(), key=lambda record: record.path)
+        for record in (first, second):
+            marker = self.folder / "open-questions" / record.owner / record.path.name
+            marker.unlink()
+        with (update_registration.wrap_question_locks(first.owner),
+              update_registration.save_studio_refusal_end(first, the_list.now(), the_list.PAGE_SOURCE)):
+            pass
+
+        with patch.object(update_registration, "file_open_refusal_in_studio") as file:
+            self.scan()
+            closed = update_registration.read_question_record(first.path, first.owner)
+            file.assert_called_once_with(closed, self.members)
+            file.reset_mock()
+            self.scan()
+            file.assert_called_once_with(second, self.members)
+            file.reset_mock()
+            self.scan()
+            self.assertEqual(file.call_args_list, [call(second, self.members), call(closed, self.members)])
 
     def test_scan_sends_new_notices_before_a_slow_studio_filing_fails(self) -> None:
         self.call("old", "mv old new", NOW - MINUTE)
