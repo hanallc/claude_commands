@@ -18,6 +18,7 @@ from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, c
 from scripts.aws_target.config import deployment_record
 from scripts.lib import conf, process_stop
 from scripts.lib.atomic_file import write_bytes_atomic, write_text_atomic
+from scripts.lib.file_lock import exclusive
 from scripts.mac_test import mac_test
 
 
@@ -625,6 +626,7 @@ def remove_regional_images(api: AwsCli, directory: Path,
 
 
 CPU_GATE_COPY_TAG = 'CpuGateCopyToken'
+CPU_GATE_IMAGE_PREFIX = 'nixos-cpu-gate-'
 
 
 def cpu_upload_snapshots(api: AwsCli, name: str) -> tuple[dict[str, object], ...]:
@@ -715,31 +717,39 @@ def cpu_snapshot_cost_name(region: str, release: str) -> str:
     return f'cpu-gate-snapshot:{region}:{release}'
 
 
+def hana_snapshot_cost_name(region: str, release: str) -> str:
+    return f'hana-snapshot:{region}:{release}'
+
+
 def record_cpu_snapshot_costs(directory: Path, clock: Callable[[], float], confirmed: Mapping[str, Decimal], *,
                               pause: Callable[[float], None] = time.sleep, legacy_image_removed: bool = False) -> None:
-    """Keep the cost of each confirmed CPU snapshot in the fixed inventory."""
-    path = directory / 'regional-images.json'
-    saved = remote.read_record(path) if path.exists() else {}
-    retained = {cpu_snapshot_cost_name(ledger.text(row, 'region'), ledger.text(row, 'release'))
-                for value in saved.values() if 'release' in (row := ledger.mapping(value))}
+    """Keep confirmed snapshot prices and remove prices for deleted CPU copies."""
     book = ledger.CostLedger(directory)
-    inventories = book.read_snapshot().inventories if book.path.exists() else []
-    if not inventories:
+    if not book.path.exists():
         return
-    previous = inventories[-1]
-    resources = {item.name: item.usd_per_month for item in previous.resources
-                 if (not item.name.startswith('cpu-gate-snapshot:') or item.name in retained)
-                 and not (legacy_image_removed and item.name == 'gate-image')}
-    resources.update(confirmed)
-    if resources != {item.name: item.usd_per_month for item in previous.resources}:
-        now = clock()
-        if previous.at == int(now):
-            # The ledger allows one inventory per second.
-            pause(previous.at + 1 - now)
-        book.record_inventory(ledger.ResourceInventory(int(clock()),
-            tuple(ledger.PricedResource(name, price) for name, price in resources.items()),
-            'gate image removed' if legacy_image_removed else 'gate deployment',
-            builder_removed=previous.builder_removed))
+    with exclusive(directory / 'image-snapshot-costs.lock'):
+        inventories = book.read_snapshot().inventories
+        if not inventories:
+            return
+        previous = inventories[-1]
+        path = directory / 'regional-images.json'
+        saved = remote.read_record(path) if path.exists() else {}
+        retained = {cpu_snapshot_cost_name(ledger.text(row, 'region'), ledger.text(row, 'release'))
+                    for value in saved.values() if 'release' in (row := ledger.mapping(value))}
+        original = {item.name: item.usd_per_month for item in previous.resources}
+        resources = {name: price for name, price in original.items()
+                     if (not name.startswith('cpu-gate-snapshot:') or name in retained)
+                     and not (legacy_image_removed and name == 'gate-image')}
+        resources.update(confirmed)
+        if resources != original:
+            now = clock()
+            if previous.at == int(now):
+                # The ledger allows one inventory per second.
+                pause(previous.at + 1 - now)
+            book.record_inventory(ledger.ResourceInventory(int(clock()),
+                tuple(ledger.PricedResource(name, price) for name, price in resources.items()),
+                'gate image removed' if legacy_image_removed else 'gate deployment',
+                builder_removed=previous.builder_removed))
 
 
 def _gate_image_folder_identity(folder: Path) -> tuple[int, int]:

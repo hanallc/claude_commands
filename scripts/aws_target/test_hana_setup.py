@@ -14,7 +14,7 @@ import time
 from typing import cast, final, override
 from unittest import mock
 
-from scripts.aws_target import aws_cli, deploy, hana_box, hana_image, hana_render, hana_replacement, hana_replacement_record, hana_spend, ledger, plan_run, remote
+from scripts.aws_target import aws_cli, deploy, hana_box, hana_image, hana_render, hana_replacement, hana_replacement_record, hana_spend, ledger, plan_run, remote, teardown
 from scripts.aws_target.control_test_support import TestClock
 from scripts.aws_target.config import DeploymentSettings
 from scripts.aws_target.ledger_test_support import CostFixture, text_setting, write_hana_config
@@ -1175,11 +1175,24 @@ class HanaSetupTests(CostFixture):
             if operation == 'describe-images':
                 if '--image-ids' in arguments or existing:
                     return {'Images': [{'ImageId': 'fixture-hana-image', 'OwnerId': 'fixture-owner', 'State': 'available',
-                        'Description': 'Hana guest digest ' + FIXTURE_GUEST_DIGEST.value}]}
+                        'Description': 'Hana guest digest ' + FIXTURE_GUEST_DIGEST.value,
+                        'BlockDeviceMappings': [{'Ebs': {'SnapshotId': 'fixture-snapshot'}}]}]}
                 return {'Images': []}
             if operation == 'describe-snapshots':
+                if arguments == ('--snapshot-ids', 'fixture-snapshot'):
+                    return {'Snapshots': [{'SnapshotId': 'fixture-snapshot', 'State': 'completed',
+                                           'StorageTier': 'standard', 'FullSnapshotSizeInBytes': 4 * 2**30}]}
                 return {'Snapshots': [{'SnapshotId': 'fixture-snapshot' if index == 0 else f'fixture-snapshot-{index}',
                                        'State': state} for index, state in enumerate(snapshot_states)]}
+            if operation == 'get-products':
+                self.assertEqual(service, 'pricing')
+                self.assertIn('Type=TERM_MATCH,Field=regionCode,Value=us-east-2', arguments)
+                return {'PriceList': [json.dumps({
+                    'product': {'attributes': {'regionCode': 'us-east-2', 'usagetype': 'USE2-EBS:SnapshotUsage'}},
+                    'terms': {'OnDemand': {'fixture': {'priceDimensions': {'fixture': {
+                        'unit': 'GB-Mo', 'beginRange': '0', 'endRange': 'Inf', 'pricePerUnit': {'USD': '0.05'},
+                    }}}}},
+                })]}
             if operation == 'register-image':
                 if registration_failure:
                     raise deploy.DeploymentRefused('fixture registration failure')
@@ -1217,6 +1230,9 @@ class HanaSetupTests(CostFixture):
             return authorized
         subject = deploy.Deployment(self.settings, self.state, self.root / 'output', execute=execute,
                                     clock=self.clock, notify=lambda _event: True)
+        def advance(_delay: float) -> None:
+            self.clock.advance(1)
+        subject.pause = advance
         built = self.built_image()
         result = built
         if retarget_result:
@@ -1247,6 +1263,17 @@ class HanaSetupTests(CostFixture):
         calls, local, _uploads = self.run_image(existing=False, retarget_result=True)
         self.assertIn(str(self.built_image() / 'nixos-image-amazon.vhd'), local[0])
         self.assertIn('Hana guest digest ' + FIXTURE_GUEST_DIGEST.value, dict(calls)['register-image'])
+
+    def test_image_records_its_monthly_snapshot_price_once(self) -> None:
+        calls, _, _ = self.run_image(existing=False)
+        self.assertIn(('describe-snapshots', ('--snapshot-ids', 'fixture-snapshot')), calls)
+        self.assertIn('get-products', dict(calls))
+        name = teardown.hana_snapshot_cost_name('us-east-2', hana_image.read_built(self.built_image()).name)
+        inventories = ledger.CostLedger(self.state).read_snapshot().inventories
+        self.assertEqual(inventories[-1].resources, (ledger.PricedResource(name, Decimal('0.20')),))
+        calls, _, _ = self.run_image(existing=True)
+        self.assertNotIn('get-products', dict(calls))
+        self.assertEqual(ledger.CostLedger(self.state).read_snapshot().inventories, inventories)
 
     def test_image_without_approval_makes_no_aws_call(self) -> None:
         fake = FakeAws(self.clock)
@@ -1296,8 +1323,8 @@ class HanaSetupTests(CostFixture):
 
     def test_completed_snapshot_with_the_image_description_is_registered_without_upload(self) -> None:
         calls, local, uploads = self.run_image(existing=False, snapshot_states=('completed',))
-        self.assertEqual(dict(calls)['describe-snapshots'], ('--owner-ids', 'self', '--filters',
-                         'Name=description,Values=nixos-hana-26.05.fixture-0123456789ab'))
+        self.assertIn(('describe-snapshots', ('--owner-ids', 'self', '--filters',
+                      'Name=description,Values=nixos-hana-26.05.fixture-0123456789ab')), calls)
         self.assertEqual([call[0] for call in local], ['nix'])
         self.assertEqual([call[3:] for call in uploads], [['wait', '--seconds-between-attempts', '15',
                                                         '--max-attempts', '240', 'fixture-snapshot']])
@@ -1310,7 +1337,7 @@ class HanaSetupTests(CostFixture):
         self.assertEqual(hana_image.saved(self.state), hana_image.PendingImageRegistration(
             'nixos-hana-26.05.fixture-0123456789ab', 'fixture-snapshot'))
         calls, local, uploads = self.run_image(existing=False)
-        self.assertNotIn('describe-snapshots', dict(calls))
+        self.assertNotIn('--owner-ids', dict(calls)['describe-snapshots'])
         self.assertEqual([call[0] for call in local], ['nix'])
         self.assertEqual([call[3:] for call in uploads], [['wait', '--seconds-between-attempts', '15',
                                                         '--max-attempts', '240', 'fixture-snapshot']])

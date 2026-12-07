@@ -71,7 +71,7 @@ HANA_CREATE_REFUSALS = frozenset((
     'VolumeLimitExceeded', 'VolumeTypeNotAvailableInZone', 'UnknownVolumeType',
     'UnsupportedOperation', 'TagPolicyViolation',
 ))
-CPU_GATE_IMAGE_PREFIX = 'nixos-cpu-gate-'
+CPU_GATE_IMAGE_PREFIX = teardown.CPU_GATE_IMAGE_PREFIX
 CPU_GATE_IMAGE_REGION = 'us-east-2'
 CPU_GATE_IMAGE_MONTHLY_LIMIT = Decimal('0.50')
 CPU_GATE_IMAGE_STATE = 'cpu-gate-image.json'
@@ -1761,6 +1761,7 @@ class Deployment:
             path = hana_image.save(self.directory, hana_image.RegisteredImage(
                 built.name, ledger.text(images[0], 'ImageId'), ledger.text(images[0], 'OwnerId'),
                 settings.vpc_id, str(subnets[0]['id']), digest))
+            self._record_hana_snapshot_cost(api, settings, built.name, images[0])
         print(f'Hana image ready. The record is in {path}.')
         return True
 
@@ -1898,6 +1899,19 @@ class Deployment:
         teardown.record_cpu_snapshot_costs(self.directory, self.clock, {
             teardown.cpu_snapshot_cost_name(region, release): monthly,
         }, pause=self.pause)
+
+    def _record_hana_snapshot_cost(self, api: AwsCli, settings: DeploymentSettings, name: str,
+                                   image: dict[str, object]) -> None:
+        key = teardown.hana_snapshot_cost_name(settings.region, name)
+        try:
+            inventories = ledger.CostLedger(self.directory).read_snapshot().inventories
+            if inventories and any(item.name == key for item in inventories[-1].resources):
+                return
+            snapshot, = teardown.image_snapshots((image,))
+            monthly = Decimal(cpu_gate_snapshot_bytes(api, snapshot)) / 2**30 * snapshot_monthly_rate(api, settings.region)
+            teardown.record_cpu_snapshot_costs(self.directory, self.clock, {key: monthly}, pause=self.pause)
+        except (AwsUnavailable, OSError, ValueError, KeyError, TypeError, ArithmeticError, subprocess.SubprocessError) as error:
+            print(f'hana-image: snapshot price unavailable: {self.admin.redact(str(error))}', file=sys.stderr)
 
     @staticmethod
     def _refuse_hana_stack_instance(api: AwsCli, stack: str) -> None:
@@ -3987,6 +4001,15 @@ def run_setup_plan(args: DeploymentArguments) -> int:
     return 0
 
 
+def _refresh_image_page(args: DeploymentArguments) -> None:
+    if (args.settings == conf.path('aws_target') and args.directory == target_config.ssh_target_state_directory('aws')):
+        from scripts.lib import main_publish
+
+        started = main_publish.reader_start_notice('aws-page')
+        if not started.started:
+            print(started.notice, file=sys.stderr)
+
+
 def main() -> int:
     if sys.argv[1:2] == ['aws-trial']:
         from scripts.aws_target import aws_trial
@@ -4065,7 +4088,10 @@ def main() -> int:
             with step('secrets', 'saving encrypted credentials', args.settings):
                 admin_secrets.configure(args.settings)
         elif args.command == 'up':
-            return 0 if deploy.gate_up(approve_resources=args.approve_resources) else 1
+            passed = deploy.gate_up(approve_resources=args.approve_resources)
+            if args.approve_resources:
+                _refresh_image_page(args)
+            return 0 if passed else 1
         elif args.command == 'down':
             if args.workload == 'hana':
                 return 0 if deploy.hana_down(approve_destroy=args.approve_destroy) else 1
@@ -4083,11 +4109,17 @@ def main() -> int:
         elif args.command == 'gate-image':
             if args.image is None:
                 raise DeploymentRefused('Use gate-image --image RESULT [--approve-resources]')
-            return 0 if deploy.cpu_gate_image(args.image, approve_resources=args.approve_resources) else 1
+            if deploy.cpu_gate_image(args.image, approve_resources=args.approve_resources):
+                _refresh_image_page(args)
+                return 0
+            return 1
         elif args.command == 'hana-image':
             if args.image is None:
                 raise DeploymentRefused('Use hana-image --image RESULT [--approve-resources]')
-            return 0 if deploy.hana_image(args.image, approve_resources=args.approve_resources) else 1
+            if deploy.hana_image(args.image, approve_resources=args.approve_resources):
+                _refresh_image_page(args)
+                return 0
+            return 1
         elif args.command == 'hana-setup':
             try:
                 return 0 if deploy.hana_setup(approve_resources=args.approve_resources) else 1

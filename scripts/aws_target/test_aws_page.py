@@ -1,6 +1,6 @@
 """Check the published AWS table and quota case instructions."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -20,6 +20,7 @@ from unittest import mock
 
 from scripts.aws_target import (
     aws_page, aws_target, cloud_gate, console_help, ledger, ledger_test_support, machines, quota_requests, run_cost, spot_table,
+    teardown,
 )
 from scripts.aws_target import spend as aws_spend
 from scripts.aws_target.test_machines import machine_entries
@@ -104,6 +105,112 @@ lifetime_minutes=30
 # whole: 1..
 gpu_spot_quota_request_vcpus=32
 """)
+
+
+class AwsImageStorageTests(PageCostFixture):
+    def fixture_images(self) -> tuple[int, AwsCli, list[tuple[str, ...]]]:
+        now = ledger_test_support.instant('2026-02-02T12:00:00Z')
+        workload = ledger_test_support.write_hana_config()
+        ledger_test_support.text_setting(workload, 'ami_id', '')
+        self.configure_gate('spot_candidate_regions=us-east-2 us-west-2 eu-west-1\n')
+        (self.state / 'hana').mkdir()
+        _ = (self.state / 'hana/image.json').write_text(json.dumps({'image': 'ami-hana-new'}))
+        _ = (self.state / 'gate-deployment.json').write_text(json.dumps(
+            {'regions': [{'region': 'us-west-2', 'cpu_image': 'ami-gate'}]}))
+        rows = (
+            ('us-east-2', 'hana-old', 'nixos-hana-old', '2026-01-31T10:00:00Z', 10),
+            ('us-east-2', 'hana-new', 'nixos-hana-new', '2026-02-01T10:00:00Z', 8),
+            ('us-west-2', 'gate', 'nixos-cpu-gate-new', '2026-01-30T09:00:00Z', 9),
+        )
+        book = ledger.CostLedger(self.state)
+        book.record_inventory(ledger.ResourceInventory(now, (
+            ledger.PricedResource(teardown.cpu_snapshot_cost_name('us-west-2', 'nixos-cpu-gate-new'), Decimal('0.62')),
+            ledger.PricedResource(teardown.hana_snapshot_cost_name('us-east-2', 'nixos-hana-old'), Decimal('0.28')),
+        ), 'Private snapshot costs'))
+        calls: list[tuple[str, ...]] = []
+
+        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            calls.append(tuple(arguments))
+            profile, region, service, operation = arguments[2], arguments[4], arguments[5], arguments[6]
+            self.assertEqual((profile, service), ('build-scaler', 'ec2'))
+            options = tuple(arguments[7:-2])
+            regional = [row for row in rows if row[0] == region]
+            if operation == 'describe-images':
+                if region == 'us-west-2' and 'Name=image-id,Values=ami-gate' in options:
+                    self.assertEqual(options, ('--owners', 'self', '--filters', 'Name=image-id,Values=ami-gate'))
+                else:
+                    self.assertEqual(options, ('--owners', 'self', '--filters', 'Name=tag:Project,Values=fixture-build'))
+                    if region == 'eu-west-1':
+                        return subprocess.CompletedProcess(arguments, 1, '', 'Private error')
+                    if region == 'us-west-2':
+                        regional = []
+                reply = {'Images': [
+                    {'Name': name, 'ImageId': 'ami-' + image, 'State': 'available', 'CreationDate': created,
+                     'BlockDeviceMappings': [{'Ebs': {'SnapshotId': 'snap-' + image}}]}
+                    for _, image, name, created, _ in regional]}
+            else:
+                self.assertEqual(operation, 'describe-snapshots')
+                snapshots = sorted(('snap-' + row[1], row[4]) for row in regional)
+                self.assertEqual(options, ('--owner-ids', 'self', '--snapshot-ids', *(name for name, _ in snapshots)))
+                reply = {'Snapshots': [{'SnapshotId': name, 'State': 'completed', 'StorageTier': 'standard',
+                                        'FullSnapshotSizeInBytes': size * 2**30}
+                                       for name, size in snapshots]}
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
+
+        return now, AwsCli('build-scaler', 'us-east-2', 1, execute), calls
+
+    def test_publisher_reads_image_copies_and_uses_recorded_snapshot_prices(self) -> None:
+        now, api, calls = self.fixture_images()
+
+        def publish(at: int) -> aws_page.ImageStorageData:
+            page = aws_page.publish(self.state, at, self.root / 'page', settings_path=self.settings, image_api=api)
+            raw = page.read_text().split('<script id="aws-prices-data" type="application/json">', 1)[1]
+            data = cast(aws_page.PageData, json.loads(raw.split('</script>', 1)[0]))
+            assert 'image_storage' in data
+            return data['image_storage']
+
+        data = publish(now)
+        self.assertEqual(len(calls), 6)
+        self.assertEqual(data['errors'], [{'region': 'eu-west-1', 'text': 'Image storage read failed.'}])
+        self.assertEqual(data['periods']['month'], ['2026-01-01', '2026-02-01'])
+        self.assertEqual(data['periods']['week'], ['2026-01-26', '2026-02-02'])
+        current, replaced, gate = data['rows']
+        self.assertEqual([(row['region'], row['name'], row['size_gib'], row['replaced']) for row in data['rows']],
+                         [('us-east-2', 'hana', '8', False), ('us-east-2', 'hana', '10', True),
+                          ('us-west-2', 'claude_commands', '9', False)])
+        self.assertEqual(current['costs']['month'], None)
+        self.assertEqual(replaced['costs']['month'], [1, 2])
+        self.assertEqual(gate['costs']['month'], [4, 4])
+        self.assertEqual(data, publish(now + 1))
+        self.assertEqual(len(calls), 6)
+        _ = (self.state / 'hana/image.json').write_text(json.dumps({'image': 'ami-hana-old'}))
+        updated = publish(now + 2)
+        self.assertEqual(len(calls), 12)
+        self.assertFalse(any(row['replaced'] for row in updated['rows']))
+
+    @unittest.skipUnless(shutil.which('google-chrome'), 'Chrome is required for the image table check')
+    def test_image_storage_period_controls_show_totals_and_missing_prices(self) -> None:
+        now, api, _ = self.fixture_images()
+        page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings, image_api=api)
+        proof = """
+<script>
+const card = document.getElementById("image-storage");
+const cells = selector => [...card.querySelectorAll(selector)].map(cell => cell.textContent);
+const monthly = cells("tfoot td").join() === "$0.05,$0.06" &&
+  cells("thead th").join() === "Region,Name,Image,Size,Age,Cost Jan 2026,Cost Feb 2026";
+const row = cells("tbody tr:first-child td").join();
+card.querySelector('[data-period="year"]').click();
+const annual = cells("tfoot td").join() === "$0.11" && cells("thead th").at(-1) === "Cost 2026";
+const errors = card.querySelector("tbody tr:last-child").textContent.includes("Image storage read failed");
+document.body.dataset.imageTest = String(monthly && annual && errors &&
+  row === "us-east-2,US East (Ohio),hana,8 GiB,1 d,no price,no price" && !card.hidden);
+</script>
+"""
+        _ = page.write_text(page.read_text().replace('</body>', proof + '</body>', 1))
+        result = chrome_page_dom('google-chrome', page.as_uri(), (1920, 1080),
+                                 arguments=('--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND'))
+        result.check_returncode()
+        self.assertIn('data-image-test="true"', result.stdout)
 
 
 class AwsGpuQuotaSummaryTests(PageCostFixture):

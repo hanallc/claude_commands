@@ -6,23 +6,32 @@ except FileNotFoundError:
     pass
 
 import argparse
+from calendar import monthrange
 from collections import defaultdict
 from collections.abc import Mapping, Sequence, Set
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 import json
 import os
+import subprocess
 import sys
 import time
-from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum, StrEnum
+from functools import partial
 from html import escape
 from pathlib import Path
 from statistics import median
 from typing import Literal, NotRequired, TypedDict
 
-from scripts.aws_target import cloud_gate, config as aws_config, console_help, ledger, quota_amounts, quota_requests, run_cost, spend as aws_spend, spot_table
-from scripts.lib import conf
+from scripts.aws_target import (
+    admin_secrets, aws_target, cloud_gate, config as aws_config, console_help, ledger,
+    quota_amounts, quota_requests, remote, run_cost, spend as aws_spend, spot_table, teardown,
+)
+from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, execute_command
+from scripts.lib import conf, user_zone
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import read_step_names
 from scripts.lib.file_lock import exclusive
@@ -288,6 +297,40 @@ class HoursComparisonUnavailableData(TypedDict):
     reason: str
 
 
+type ImagePeriod = Literal['day', 'week', 'month', 'year']
+type ImageRepository = Literal['hana', 'claude_commands']
+
+
+class StoredImage(TypedDict):
+    image: str
+    name: str
+    created_at: str
+    size_bytes: int
+
+
+class RegionalImageRead(TypedDict):
+    region: str
+    images: list[StoredImage]
+    error: str
+
+
+class ImageStorageRow(TypedDict):
+    region: str
+    name: ImageRepository
+    size_gib: str
+    age_days: int
+    replaced: bool
+    costs: dict[ImagePeriod, list[int] | None]
+
+
+class ImageStorageData(TypedDict):
+    last_read_at: str
+    last_read_label: str
+    periods: dict[ImagePeriod, list[str]]
+    rows: list[ImageStorageRow]
+    errors: list[SnapshotLine]
+
+
 class PageData(TypedDict):
     read_at: int
     render_seconds: float
@@ -296,6 +339,7 @@ class PageData(TypedDict):
     # A Spend line for each day that a late bill change put over the daily limit.
     limit_notes: list[str]
     late_bill: LateBillData
+    image_storage: NotRequired[ImageStorageData]
     # The configured regions for both filter rows.
     regions: list[str]
     region_names: dict[str, str]
@@ -776,7 +820,228 @@ def waiting_quota_requests(directory: Path, *, configured_regions: Set[str]) -> 
             + '</tr></thead><tbody>' + ''.join(rows) + '</tbody></table></div></section>')
 
 
-def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | None = None) -> Path:
+def _image_record(path: Path) -> dict[str, object]:
+    try:
+        return remote.read_record(path)
+    except (OSError, ValueError):
+        return {}
+
+
+def _image_repository(name: str) -> ImageRepository | None:
+    if name.startswith('nixos-hana-'):
+        return 'hana'
+    if name.startswith(teardown.CPU_GATE_IMAGE_PREFIX):
+        return 'claude_commands'
+    return None
+
+
+@dataclass(frozen=True)
+class ImageScope:
+    region: str
+    current: tuple[str, ...]
+    legacy_cpu_images: tuple[str, ...]
+    registered: tuple[str, ...]
+
+
+def _image_scopes(directory: Path, regions: tuple[str, ...]) -> tuple[ImageScope, ...]:
+    gate = _image_record(directory / 'gate-deployment.json')
+    hana = _image_record(directory / 'hana/image.json')
+    cpu = _image_record(directory / 'cpu-gate-image.json')
+    known: defaultdict[str, set[str]] = defaultdict(set)
+    current: defaultdict[str, set[str]] = defaultdict(set)
+    registered: defaultdict[str, set[str]] = defaultdict(set)
+    for saved in _image_record(directory / 'regional-images.json').values():
+        with suppress(ValueError):
+            row = ledger.mapping(saved)
+            if row.get('cpu_gate') is True and not row.get('deregistered') and 'image' in row:
+                known[ledger.text(row, 'region')].add(ledger.text(row, 'image'))
+    with suppress(ValueError):
+        for row in ledger.rows(gate, 'regions'):
+            if isinstance(image := row.get('cpu_image'), str) and image:
+                region = ledger.text(row, 'region')
+                current[region].add(image)
+                known[region].add(image)
+    if isinstance(image := cpu.get('image'), str):
+        for region, images in known.items():
+            if image in images:
+                registered[region].add(image)
+                if not current[region]:
+                    current[region].add(image)
+    with suppress(OSError, ValueError):
+        configuration = conf.read_or_repository('hana_aws')
+        region = configuration.text('region')
+        image = hana.get('image')
+        if isinstance(image, str) and image:
+            registered[region].add(image)
+        selected = configuration.values('ami_id').get('ami_id') or image
+        if isinstance(selected, str) and selected:
+            current[region].add(selected)
+    return tuple(ImageScope(region, tuple(sorted(current[region])), tuple(sorted(known[region])),
+                            tuple(sorted(registered[region]))) for region in regions)
+
+
+def _read_image_region(api: AwsCli, scope: ImageScope, tag: str) -> RegionalImageRead:
+    target = api.in_region(scope.region)
+    try:
+        found = ledger.rows(target.call('describe-images', '--owners', 'self', '--filters', tag), 'Images')
+        # CPU images from older deployments use the saved image IDs.
+        legacy = set(scope.legacy_cpu_images) - {ledger.text(row, 'ImageId') for row in found}
+        if legacy:
+            found += ledger.rows(target.call('describe-images', '--owners', 'self', '--filters',
+                'Name=image-id,Values=' + ','.join(sorted(legacy))), 'Images')
+        images = {ledger.text(row, 'ImageId'): row for row in found
+                  if _image_repository(ledger.text(row, 'Name')) is not None and row.get('State') == 'available'}
+        snapshots = {image: set(teardown.image_snapshots((row,))) for image, row in images.items()}
+        ids = sorted({snapshot for values in snapshots.values() for snapshot in values})
+        sizes: dict[str, int] = {}
+        if ids:
+            reply = target.call('describe-snapshots', '--owner-ids', 'self', '--snapshot-ids', *ids)
+            sizes = {ledger.text(row, 'SnapshotId'): ledger.nonnegative_integer(row, 'FullSnapshotSizeInBytes')
+                     for row in ledger.rows(reply, 'Snapshots')
+                     if row.get('State') == 'completed' and row.get('StorageTier') == 'standard'}
+        rows: list[StoredImage] = []
+        for image, row in images.items():
+            if not snapshots[image]:
+                raise ValueError('Image has no snapshot')
+            created = datetime.fromisoformat(ledger.text(row, 'CreationDate'))
+            if created.utcoffset() is None:
+                raise ValueError('Image date has no time zone')
+            rows.append({'image': image, 'name': ledger.text(row, 'Name'),
+                         'created_at': created.astimezone(UTC).isoformat(),
+                         'size_bytes': sum(sizes[snapshot] for snapshot in snapshots[image])})
+        return {'region': scope.region, 'images': rows, 'error': ''}
+    except (AwsUnavailable, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        print(f'aws_page: {scope.region}: image storage read failed ({type(error).__name__})', file=sys.stderr)
+        return {'region': scope.region, 'images': [], 'error': 'Image storage read failed.'}
+
+
+def _cached_image_reads(path: Path, signature: str, now: int) -> tuple[int, list[RegionalImageRead]] | None:
+    try:
+        saved = remote.read_record(path)
+        at = ledger.instant(saved, 'read_at')
+        if saved.get('signature') != signature or not 0 <= now - at < 86400:
+            return None
+        readings: list[RegionalImageRead] = []
+        for reading in ledger.rows(saved, 'readings'):
+            images: list[StoredImage] = [
+                {'image': ledger.text(row, 'image'), 'name': ledger.text(row, 'name'),
+                 'created_at': datetime.fromisoformat(ledger.text(row, 'created_at')).isoformat(),
+                 'size_bytes': ledger.nonnegative_integer(row, 'size_bytes')}
+                for row in ledger.rows(reading, 'images')]
+            error = reading.get('error')
+            if not isinstance(error, str):
+                return None
+            readings.append({'region': ledger.text(reading, 'region'), 'images': images, 'error': error})
+        return at, readings
+    except (OSError, ValueError):
+        return None
+
+
+def _image_period_end(period: ImagePeriod, start: date) -> date:
+    if period == 'year':
+        return date(start.year + 1, 1, 1)
+    if period == 'month':
+        return start + timedelta(days=monthrange(start.year, start.month)[1])
+    return start + timedelta(days=7 if period == 'week' else 1)
+
+
+def _image_periods(first: date, last: date) -> dict[ImagePeriod, list[date]]:
+    periods: dict[ImagePeriod, list[date]] = {}
+    starts: tuple[tuple[ImagePeriod, date], ...] = (
+        ('day', first), ('week', first - timedelta(days=first.weekday())),
+        ('month', first.replace(day=1)), ('year', first.replace(month=1, day=1)))
+    for period, start in starts:
+        days: list[date] = []
+        while start <= last:
+            days.append(start)
+            start = _image_period_end(period, start)
+        periods[period] = days
+    return periods
+
+
+def _image_period_cost(start: date, end: date, monthly_usd: Decimal) -> int:
+    """Prorate each calendar month and round the period to cents."""
+    total = Decimal(0)
+    while start < end:
+        days = monthrange(start.year, start.month)[1]
+        month_end = min(start.replace(day=1) + timedelta(days=days), end)
+        total += monthly_usd * (month_end - start).days / days
+        start = month_end
+    return round(total * 100)
+
+
+def _image_storage_data(directory: Path, at: int, now: int, scopes: Sequence[ImageScope],
+                        readings: Sequence[RegionalImageRead]) -> ImageStorageData:
+    prices: dict[str, Decimal] = {}
+    with suppress(ledger.LedgerUnavailable):
+        inventories = ledger.CostLedger(directory).read_snapshot().inventories
+        if inventories:
+            prices = {row.name: row.usd_per_month for row in inventories[-1].resources}
+    today = datetime.fromtimestamp(now, UTC).date()
+    tomorrow = today + timedelta(days=1)
+    first = min((datetime.fromisoformat(image['created_at']).date() for read in readings for image in read['images']),
+                default=today)
+    periods = _image_periods(min(first, today), today)
+    active = {scope.region: set(scope.current) for scope in scopes}
+    rows: list[ImageStorageRow] = []
+    errors: list[SnapshotLine] = []
+    for read in sorted(readings, key=lambda read: region_filter_key(read['region'])):
+        region = read['region']
+        if read['error']:
+            errors.append({'region': region, 'text': read['error']})
+        current = {_image_repository(image['name']): image['created_at'] for image in read['images']
+                   if image['image'] in active[region]}
+        for image in sorted(read['images'], key=lambda image: image['created_at'], reverse=True):
+            name = image['name']
+            repository = _image_repository(name)
+            if repository is None:
+                continue
+            created = datetime.fromisoformat(image['created_at']).date()
+            current_date = current.get(repository)
+            replaced = (current_date is not None and image['image'] not in active[region]
+                        and image['created_at'] <= current_date)
+            key = (teardown.hana_snapshot_cost_name(region, name) if repository == 'hana'
+                   else teardown.cpu_snapshot_cost_name(region, name))
+            monthly = prices.get(key)
+            costs: dict[ImagePeriod, list[int] | None] = {
+                period: [_image_period_cost(max(start, created), min(_image_period_end(period, start), tomorrow), monthly)
+                         for start in starts] if monthly is not None else None
+                for period, starts in periods.items()}
+            gib = Decimal(image['size_bytes']) / Decimal(1 << 30)
+            rows.append({'region': region, 'name': repository, 'size_gib': f'{gib:.3f}'.rstrip('0').rstrip('.'),
+                         'age_days': max(0, (today - created).days), 'replaced': replaced, 'costs': costs})
+    read_at = datetime.fromtimestamp(at, UTC)
+    label = user_zone.shown_time(read_at, UTC, labeled=True)
+    with suppress(OSError, ValueError):
+        label = user_zone.shown_time(read_at, labeled=True)
+    return {'last_read_at': read_at.isoformat(), 'last_read_label': label,
+            'periods': {period: [start.isoformat() for start in starts] for period, starts in periods.items()},
+            'rows': rows, 'errors': errors}
+
+
+def image_storage(directory: Path, now: int, regions: tuple[str, ...], configuration: conf.ConfigRead,
+                  api: AwsCli, *, force: bool = False) -> ImageStorageData:
+    """Read the image inventory once a day or when the published images change."""
+    scopes = _image_scopes(directory, regions)
+    tag = f"Name=tag:{configuration.text('cost_explorer_tag_key')},Values={configuration.text('cost_explorer_tag_value')}"
+    signature = json.dumps([tag, [(scope.region, scope.current, scope.legacy_cpu_images, scope.registered)
+                                  for scope in scopes]])
+    path = directory / 'image-storage.json'
+    cached = None if force else _cached_image_reads(path, signature, now)
+    if cached is None:
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            readings = list(workers.map(partial(_read_image_region, api, tag=tag), scopes))
+        try:
+            write_text_atomic(path, json.dumps({'read_at': now, 'signature': signature, 'readings': readings}) + '\n')
+        except OSError as error:
+            print(f'aws_page: could not save the image storage read ({type(error).__name__})', file=sys.stderr)
+        cached = now, readings
+    at, readings = cached
+    return _image_storage_data(directory, at, now, scopes, readings)
+
+
+def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | None = None,
+            image_api: AwsCli | None = None, force_image_read: bool = False) -> Path:
     """Write the page with the tables of the local snapshot and run ledger."""
     started = time.perf_counter()
     configuration = conf.read(settings_path) if settings_path else conf.read_or_repository('aws_target')
@@ -812,6 +1077,8 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
                      limit_notes=limit_notes, late_bill=late_bill_data(watched),
                      gate_switch=aws_config.cloud_gate_launch_switch(),
                      saved_amounts=saved_amounts)
+    if image_api is not None:
+        data['image_storage'] = image_storage(directory, now, region_list, configuration, image_api, force=force_image_read)
     comparisons = run_cost.gate_comparisons(directory, now, gate_configuration, configuration, gate_pricing=gate_pricing)
     gate_time_price = table_data(_table_in_regions(gate_time_price_table(comparisons), configured_regions))
     gate_time_data = {'table': gate_time_price, 'regions': data['regions']}
@@ -831,14 +1098,18 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
     return page_path
 
 
-def publish_configured() -> int:
-    """Publish the page from saved AWS readings and live configuration."""
+def publish_configured(*, force_image_read: bool = False) -> int:
+    """Publish the configured AWS page."""
     from scripts.build_targets.target_config import ssh_target_state_directory
 
     folder = output_folder()
     folder.mkdir(parents=True, exist_ok=True)
+    settings_path = conf.path('aws_target')
+    api = aws_target.scaler_snapshot_api(conf.read(settings_path), admin_secrets.credentials_file(),
+                                         execute_command, single_attempt=True)
     with exclusive(folder / '.aws-page.lock'):
-        _ = publish(ssh_target_state_directory('aws'), int(time.time()), folder, settings_path=conf.path('aws_target'))
+        _ = publish(ssh_target_state_directory('aws'), int(time.time()), folder, settings_path=settings_path,
+                    image_api=api, force_image_read=force_image_read)
     return 0
 
 

@@ -1492,12 +1492,28 @@ Month to date is the sum of the day cards of the month; the monthly limit counts
 The day is the UTC day.
 The hourly buildlog run collects AWS readings and publishes the page.
 `/tune`, main synchronization, publish setup and promotion start the AWS page reader when they change its configuration.
-The reader republishes from the saved readings.
+The reader uses saved data for the price, quota and spending tables.
 The reader uses `aws_page.conf`, `aws_target.conf`, `build_steps.conf`, `cloud_gate.conf`, `console.conf`, `hana_aws.conf` and `user_zone.conf`.
 Changes to `aws_target.conf`, `build_steps.conf` and `cloud_gate.conf` also request a Builds report refresh on its next feed cycle.
 After each push to main, `.claude/config/post_push.sh` publishes it again
 when the push changes the page code and the pushing checkout is at the pushed commit, as the promotion step's ~/.claude is.
-The Prices and quotas card follows the Spend card.
+The Image storage card follows the Spend card (List 2478).
+It shows each owned `hana` and `claude_commands` image in the configured Spot regions.
+It shows the region code, region name, snapshot size in GiB, and image age in UTC days.
+It marks an older copy as Replaced when the same region has a current image.
+The page uses the scaler to read images with the deployment tag and their Standard snapshots.
+It also reads legacy CPU gate images by their saved IDs.
+The publisher keeps the image read for 24 hours and reads again when the saved image IDs change.
+The hourly buildlog and image deployment commands start the publisher.
+The Last read time shows when the publisher read the images.
+A failed read shows an error for that region.
+Day, Week, Month and Year show costs by UTC period.
+The estimate divides the monthly snapshot price by the days in each month.
+The estimate counts the image's creation day through the current day.
+The Total sums the displayed costs.
+CPU gate deployment and Hana image registration record monthly prices from the AWS Price List in the cost ledger.
+A copy with no recorded cost shows `no price` in each cost column.
+The Prices and quotas card follows the Image storage card.
 Each successful regional Spot reading saves all requested instance types in `requested_types`.
 A failed read preserves the prior regional reading and its requested types.
 The card uses the regional snapshot's `requested_types` list to classify missing prices.
