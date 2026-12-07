@@ -30,7 +30,11 @@ def aws_module_tool_profile(repo: Path) -> module_run.ModuleToolProfile | module
     from scripts.test_times import module_run
 
     paths = tuple(os.environ.get("GATE_NIX_TOOL_PROFILE", "").split())
-    return module_run.read_module_tool_profile(repo, module_run.ModuleHostKind.AWS, nix_profile=paths)
+    controller = os.environ.get("GATE_CONTROLLER_INPUTS", "").split()
+    if len(controller) != 2:
+        return module_run.UnknownModuleInput.UNKNOWN
+    return module_run.read_module_tool_profile(repo, module_run.ModuleHostKind.AWS, nix_profile=paths,
+                                               controller=module_run.ControllerInputs(*controller))
 
 
 
@@ -1000,6 +1004,14 @@ fi
     production = bool(links.get('production'))
     overlap_source = (production and links['step'] == 'size' and 'request' in links
                       and 'source_sha256' not in links and 'paired' not in links)
+    controller = ''
+    if production:
+        try:
+            source_digest = sha256(Path(__file__).read_bytes()).hexdigest()
+        except OSError:
+            pass
+        else:
+            controller = f'{source_digest} {sha256(GUEST.encode()).hexdigest()}'
     # The boot script's 077 protects its files; tests expect the normal umask.
     session = '''set +x +v
 umask 022
@@ -1040,6 +1052,7 @@ tool_outputs=$(nix --extra-experimental-features "nix-command flakes" path-info 
     printf '</fontconfig>\\n'
 }} > "$box_dir/fonts.conf"
 unset GATE_NIX_TOOL_PROFILE
+export GATE_CONTROLLER_INPUTS={shlex.quote(controller)}
 if [ -n "$tool_outputs" ] && system_profile=$(readlink -f /run/current-system); then
     export GATE_NIX_TOOL_PROFILE="$system_profile $tool_folders $tool_outputs"
 fi

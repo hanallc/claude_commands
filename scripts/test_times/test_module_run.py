@@ -40,16 +40,38 @@ RUNNER = Path(__file__).with_name("module_run.py").resolve()
 
 
 class ModuleToolProfileTests(unittest.TestCase):
+    def test_profile_detects_launcher_edits_with_the_same_python_version(self) -> None:
+        repo = RUNNER.parents[2]
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        launcher = root / "wrapper"
+        _ = launcher.write_text("first implementation\n")
+        launcher.chmod(0o700)
+
+        def version(args: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args, 0, "same version", "")
+
+        with (patch.dict(os.environ, {"GATE_PYTHON": str(launcher)}),
+              patch.object(subprocess, "run", side_effect=version)):
+            host = module_run.ModuleHostKind.NATEDEV
+            before = module_run.read_module_tool_profile(repo, host)
+            self.assertIsInstance(before, module_run.ModuleToolProfile)
+            _ = launcher.write_text("second implementation\n")
+            after = module_run.read_module_tool_profile(repo, host)
+            self.assertIsInstance(after, module_run.ModuleToolProfile)
+            self.assertNotEqual(before, after)
+            launcher.unlink()
+            self.assertIs(module_run.read_module_tool_profile(repo, host), module_run.UnknownModuleInput.UNKNOWN)
+
     def test_profile_probes_the_bootstrap_python_with_an_override(self) -> None:
         repo = RUNNER.parents[2]
         bootstrap = str(repo / "scripts/lib/py")
-        versions = {"/fixture/python": "Python 3.13.1", bootstrap: "Python 3.12.1"}
+        versions = {sys.executable: "Python 3.13.1", bootstrap: "Python 3.12.1"}
 
         def version(args: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
             output = versions.get(args[0], "tool version")
             return subprocess.CompletedProcess(args, 0 if output else 1, output, "")
 
-        with (patch.dict(os.environ, {"GATE_PYTHON": "/fixture/python"}),
+        with (patch.dict(os.environ, {"GATE_PYTHON": sys.executable}),
               patch.object(subprocess, "run", side_effect=version) as probe):
             host = module_run.ModuleHostKind.NATEDEV
             first = module_run.read_module_tool_profile(repo, host)
@@ -63,7 +85,7 @@ class ModuleToolProfileTests(unittest.TestCase):
     def test_profile_uses_the_gate_launchers_and_refuses_a_failed_version(self) -> None:
         repo = RUNNER.parents[2]
         tools = {
-            "/fixture/python": "Python 3.13.1",
+            sys.executable: "Python 3.13.1",
             "git": "git version 2.51.0",
             "/fixture/checker": "basedpyright 1.31.0",
             "node": "v22.0.0",
@@ -78,12 +100,14 @@ class ModuleToolProfileTests(unittest.TestCase):
             output = bootstrap_version if tool == bootstrap else tools[tool]
             return subprocess.CompletedProcess(args, 0 if output else 1, output, "")
 
-        with (patch.dict(os.environ, {"GATE_PYTHON": "/fixture/python", "GATE_BASEDPYRIGHT": "/fixture/checker"}),
+        with (patch.dict(os.environ, {"GATE_PYTHON": sys.executable, "GATE_BASEDPYRIGHT": "/fixture/checker"}),
               patch.object(subprocess, "run", side_effect=version) as probe):
             host = module_run.ModuleHostKind.NATEDEV
             profile = module_run.read_module_tool_profile(repo, host)
-            self.assertEqual(profile, module_run.ModuleToolProfile(
-                host, module_run.ModuleToolVersions(*tools.values()), bootstrap_python=bootstrap_version))
+            assert isinstance(profile, module_run.ModuleToolProfile)
+            self.assertEqual(profile.versions, module_run.ModuleToolVersions(*tools.values()))
+            self.assertEqual(profile.bootstrap_python, bootstrap_version)
+            self.assertTrue(profile.complete())
             self.assertEqual(probe.call_count, len(tools) + 1)
             tools["node"] = ""
             self.assertIs(module_run.read_module_tool_profile(repo, host), module_run.UnknownModuleInput.UNKNOWN)
@@ -399,7 +423,25 @@ def run_fixture(root: Path, name: str, source: str) -> FixtureRun:
 
 
 class LiveConfigGuardTests(unittest.TestCase):
-    @unittest.skipUnless(sys.platform.startswith("linux"), "The used-read watch requires Linux")
+    def test_isolated_child_records_git_config_recovery(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        config = root / "demo.conf"
+        _ = config.write_text("value=7\n")
+        for args in (("init", "-q"), ("add", "demo.conf"),
+                     ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                      "commit", "-qm", "Valid configuration")):
+            _ = subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+        _ = config.write_text("value=invalid\n")
+        log = root / "config-reads"
+        code = (f"import sys; sys.path.insert(0, {str(RUNNER.parents[2])!r}); from scripts.lib import conf; "
+                "print(conf.read('demo').origin('value', int).value)")
+        environment = {**direct_test_fixture_environment(root), "CONF_DIR": str(root), "CONF_READ_LOG": str(log),
+                       "CONF_INPUT_SCOPE": json.dumps([str(RUNNER.parents[2]), str(root)])}
+        result = subprocess.run([sys.executable, "-I", "-c", code], cwd=root, env=environment,
+                                check=True, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.stdout.strip(), "7")
+        self.assertIn("@recovery", log.read_text().splitlines())
+
     def test_used_reads_refuse_config_recovery_from_git(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         config = root / "config"
@@ -412,8 +454,7 @@ class LiveConfigGuardTests(unittest.TestCase):
             _ = subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
         startup = root / "startup"
         startup.mkdir()
-        log = root / "used.log"
-        times = root / "times.json"
+        log = root / "config-reads"
         read = "from scripts.lib import conf; print(conf.read('demo').origin('value', int).value)"
         pinned = root / "demo.conf"
         _ = pinned.write_text("value=7\n")
@@ -426,11 +467,9 @@ with module_run.guard_live_config(Path({str(config)!r}), Path({str(startup)!r}),
     subprocess.run([sys.executable, '-c', sys.argv[1]], check=True)
 """
         environment = {**direct_test_fixture_environment(root), "CONF_DIR": str(config),
-                       module_run.USED_READS_LOG: str(log)}
-        watch = module_run.ChildReadWatch(root)
-        self.addCleanup(watch.close)
-        for case, value, command, keeps_reads in (("live", "7", read, True), ("recovered", "invalid", read, False),
-                                                  ("pinned", "7", read_pinned, False)):
+                       "CONF_READ_LOG": str(log), "CONF_INPUT_SCOPE": json.dumps([str(RUNNER.parents[2]), str(config)])}
+        for case, value, command, marker in (("live", "7", read, "@input "), ("recovered", "invalid", read, "@recovery"),
+                                             ("pinned", "7", read_pinned, "@unknown")):
             with self.subTest(case=case):
                 _ = live.write_text(f"value={value}\n")
                 if case == "recovered":
@@ -438,14 +477,12 @@ with module_run.guard_live_config(Path({str(config)!r}), Path({str(startup)!r}),
                                         "-c", "user.email=fixture@example.invalid", "commit", "-qam",
                                         "Invalid configuration"], check=True, capture_output=True)
                 _ = log.write_text("")
-                _ = times.write_text("{}\n")
                 result = subprocess.run([str(RUNNER.parents[1] / "lib/py"), "-c", runner, command], cwd=root,
                                         env=environment, capture_output=True, text=True, check=False,
                                         timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), "7")
-                module_run.add_used_reads(times, log, watch, RUNNER.parents[2])
-                self.assertEqual(module_run.TIMES_KEY in times.read_text(), keeps_reads)
+                self.assertTrue(any(row.startswith(marker) for row in log.read_text().splitlines()))
 
     def test_shift_log_covers_the_module_and_keeps_setup_and_test_logs(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

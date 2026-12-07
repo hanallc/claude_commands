@@ -33,7 +33,7 @@ import tempfile
 from time import monotonic
 from typing import TYPE_CHECKING, Final, cast
 
-from scripts.lib import cancellation, conf
+from scripts.lib import cancellation, conf, conf_reads
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.test_times.gate_record import (
     ListedDirectory, ModuleReadRecord, NoConfigReadRecord, NoContentReadRecord,
@@ -1218,7 +1218,7 @@ def folder_paths(folder: ListedDirectory | RecursiveDirectory | WholeRepository,
             return (path for path in changed if path == prefix or path.startswith(prefix + "/"))
 
 
-MODULE_INPUT_VERSION: Final = 2
+MODULE_INPUT_VERSION: Final = 3
 MODULE_RUNNER_FILES: Final = (
     "scripts/aws_target/gate_box.py",
     "scripts/lib/py",
@@ -1246,11 +1246,13 @@ class ModuleInputTree:
 
     entries: Mapping[str, TreeEntry]
     parents: Mapping[str, set[str]]
+    repository: Path
     config_directory: Path
     repository_config: Path
     _folder_hashes: dict[str, str] = field(default_factory=dict, init=False, repr=False, compare=False)
     _config_hashes: dict[Path, tuple[conf.ConfigurationStamp, str]] = field(
         default_factory=dict, init=False, repr=False, compare=False)
+    _config_blob_hashes: dict[str, str] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     @classmethod
     def read(cls, repo: Path, revision: str, config_directory: Path) -> ModuleInputTree | UnknownModuleInput:
@@ -1260,14 +1262,15 @@ class ModuleInputTree:
             return UnknownModuleInput.UNKNOWN
         try:
             entries = revision_entries(repo, revision, directories=True)
+            repository = repo.resolve()
             live = config_directory.resolve()
             fallback = (repo / "config").resolve()
-        except (GraphError, OSError, ValueError):
+        except (GraphError, OSError, RuntimeError, ValueError):
             return UnknownModuleInput.UNKNOWN
         parents: dict[str, set[str]] = defaultdict(set)
         for path in entries:
             parents[path.rpartition("/")[0] or "."].add(path)
-        return cls(entries, parents, live, fallback)
+        return cls(entries, parents, repository, live, fallback)
 
     def folder_hash(self, marker: str) -> str | UnknownModuleInput:
         from scripts.test_times.module_run import UnknownModuleInput
@@ -1298,12 +1301,38 @@ class ModuleInputTree:
             return NoLiveConfig.MISSING
         return live_config_hash(self.config_directory / filename, self._config_hashes)
 
+    def config_source_hash(self, source: conf_reads.ConfigInput) -> str | NoLiveConfig | UnknownModuleInput:
+        from scripts.test_times.module_run import UnknownModuleInput
+
+        path = source.path
+        if not _used_read_path(path):
+            return UnknownModuleInput.UNKNOWN
+        if source.location == "live":
+            if path != f"{source.stem}.conf":
+                return UnknownModuleInput.UNKNOWN
+            path = f"config/{path}"
+        entry = self.entries.get(path)
+        if entry is None or entry.mode not in {"100644", "100755"}:
+            return UnknownModuleInput.UNKNOWN
+        if source.location == "live" and self.config_directory != self.repository_config:
+            return self.config_hash(source.path)
+        if (digest := self._config_blob_hashes.get(entry.object)) is not None:
+            return digest
+        try:
+            blob = subprocess.run(["git", "-C", str(self.repository), "cat-file", "blob", entry.object],
+                                  capture_output=True, check=True)
+        except (OSError, subprocess.SubprocessError):
+            return UnknownModuleInput.UNKNOWN
+        digest = sha256(blob.stdout).hexdigest()
+        self._config_blob_hashes[entry.object] = digest
+        return digest
+
 
 def module_input_key(candidate: ModuleInputTree | UnknownModuleInput, module: str,
                      used_reads: object, config_reads: object, profile: ModuleToolProfile | UnknownModuleInput
                      ) -> ModuleInputKey | UnknownModuleInput:
     """Hash a module's recorded inputs on the candidate tree."""
-    from scripts.test_times.module_run import NoLiveConfig, UnknownModuleInput
+    from scripts.test_times.module_run import UnknownModuleInput
 
     unknown = UnknownModuleInput.UNKNOWN
     if (isinstance(candidate, UnknownModuleInput) or isinstance(profile, UnknownModuleInput)
@@ -1314,6 +1343,25 @@ def module_input_key(candidate: ModuleInputTree | UnknownModuleInput, module: st
     except ValueError:
         return unknown
     if not isinstance(reads.content_reads, RecordedContentReads) or not isinstance(reads.config_reads, RecordedConfigReads):
+        return unknown
+
+    policy = conf_reads.lookup_policy()
+    sources: list[conf_reads.ConfigInput] = []
+    stems: set[str] = set()
+    for row in sorted(reads.config_reads.stems):
+        if row.startswith(conf_reads.INPUT_PREFIX):
+            try:
+                source = conf_reads.parse_input(row)
+            except (ValueError, RecursionError):
+                return unknown
+            if source.policy != policy or candidate.config_source_hash(source) != source.digest:
+                return unknown
+            sources.append(source)
+        elif row.startswith("@"):
+            return unknown
+        else:
+            stems.add(row)
+    if {source.stem for source in sources} != stems:
         return unknown
 
     files: list[tuple[str, str, str]] = []
@@ -1331,7 +1379,7 @@ def module_input_key(candidate: ModuleInputTree | UnknownModuleInput, module: st
             files.append((path, entry.mode, entry.object))
 
     configs: list[tuple[str, str, str]] = []
-    for stem in sorted(reads.config_reads.stems):
+    for stem in sorted(stems):
         if (not _used_read_path(stem) or "/" in stem or stem.endswith(".conf")
                 or f"{stem.upper().replace('-', '_')}_CONFIG_FILE" in os.environ):
             return unknown
@@ -1340,12 +1388,13 @@ def module_input_key(candidate: ModuleInputTree | UnknownModuleInput, module: st
         if fallback is not None and fallback.mode not in {"100644", "100755"}:
             return unknown
         live = candidate.config_hash(filename)
-        if isinstance(live, UnknownModuleInput) or (isinstance(live, NoLiveConfig) and fallback is None):
+        if isinstance(live, UnknownModuleInput):
             return unknown
         configs.append((stem, live if isinstance(live, str) else "", fallback.object if fallback is not None else ""))
 
-    inputs = (MODULE_INPUT_VERSION, module, files, folders, configs, profile.host, profile.versions,
-              profile.bootstrap_python, profile.nix_profile)
+    inputs = (MODULE_INPUT_VERSION, module, files, folders, configs, sources, policy, profile.host, profile.versions,
+              profile.bootstrap_python, profile.python_launcher, profile.bootstrap_launcher, profile.nix_profile,
+              profile.controller)
     return ModuleInputKey(MODULE_INPUT_VERSION, sha256(json.dumps(inputs).encode()).hexdigest())
 
 

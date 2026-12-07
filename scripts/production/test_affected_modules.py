@@ -25,7 +25,7 @@ from unittest import mock
 from weakref import ref
 
 from scripts.buildlog import index as buildlog_index
-from scripts.lib import conf
+from scripts.lib import conf, conf_reads
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.production import affected_modules as affected
 from scripts.production import source_facts
@@ -43,6 +43,8 @@ POOL_PROCESSES = 3
 
 class ModuleInputKeyTests(unittest.TestCase):
     module: ClassVar[str] = "scripts/demo/test_example.py"
+    launcher: ClassVar[module_run.LauncherIdentity] = module_run.LauncherIdentity("scripts/lib/py", "a" * 64)
+    controller: ClassVar[module_run.ControllerInputs] = module_run.ControllerInputs("b" * 64, "c" * 64)
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -66,6 +68,7 @@ class ModuleInputKeyTests(unittest.TestCase):
             "data/listed/nested/deep.txt", "data/unread.txt", "config/demo.conf",
         ):
             self.write(path, "initial\n")
+        self.write("config/demo.conf", "value=initial\n")
 
     def git(self, *args: str) -> None:
         _ = subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, check=True)
@@ -79,6 +82,59 @@ class ModuleInputKeyTests(unittest.TestCase):
         self.git("add", ".")
         self.git("commit", "-qm", "Fixture changes")
 
+    def config_evidence(self, source: Path, *, registry: bool = False) -> list[str]:
+        from scripts.lib.models_registry import registry_text
+
+        log = self.config_dir.parent / "config-reads"
+        _ = log.write_bytes(b"")
+        scope = json.dumps([str(self.repo), str(self.config_dir)])
+        with mock.patch.dict(os.environ, {"CONF_INPUT_SCOPE": scope}), conf_reads.record_reads(log):
+            if registry:
+                _ = registry_text(source)
+            else:
+                _ = conf.read(source).text("value")
+        return log.read_text().splitlines()
+
+    def test_key_rejects_an_explicit_registry_outside_the_input_roots(self) -> None:
+        self.write("config/models.conf", "value=default\n")
+        self.write("data/models.conf", "value=tracked\n")
+        self.commit()
+        external = self.config_dir.parent / "models.conf"
+        _ = external.write_text("value=external\n")
+        self.assertIs(self.key(configs=self.config_evidence(external, registry=True)),
+                      module_run.UnknownModuleInput.UNKNOWN)
+        tracked = self.repo / "data/models.conf"
+        record = self.config_evidence(tracked, registry=True)
+        self.assertIsInstance(self.key(configs=record), affected.ModuleInputKey)
+        self.write("data/models.conf", "value=changed\n")
+        self.commit()
+        self.assertIs(self.key(configs=record), module_run.UnknownModuleInput.UNKNOWN)
+
+    def test_key_refuses_config_bytes_that_changed_after_the_read(self) -> None:
+        self.commit()
+        source = self.config_dir / "demo.conf"
+        _ = source.write_text("value=old\r\n")
+        record = self.config_evidence(source)
+        self.assertIsInstance(self.key(configs=record), affected.ModuleInputKey)
+        _ = source.write_text("value=new\r\n")
+        self.assertIs(self.key(configs=record), module_run.UnknownModuleInput.UNKNOWN)
+        self.assertIs(self.key(configs=["demo"]), module_run.UnknownModuleInput.UNKNOWN)
+
+    def test_config_lookup_policy_changes_the_key_with_the_same_bytes(self) -> None:
+        self.commit()
+        source = self.config_dir / "demo.conf"
+        _ = source.write_text("value=live\n")
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in {"CONF_DIR", conf.RECOVERY_REPOSITORY_FALLBACK_ENV}}
+        with mock.patch.dict(os.environ, environment, clear=True):
+            default = self.key(configs=self.config_evidence(source))
+        with mock.patch.dict(os.environ, {**environment, "CONF_DIR": str(self.config_dir)}, clear=True):
+            no_fallback = self.key(configs=self.config_evidence(source))
+        with mock.patch.dict(os.environ, {**environment, "CONF_DIR": str(self.config_dir),
+                                          conf.RECOVERY_REPOSITORY_FALLBACK_ENV: "1"}, clear=True):
+            fallback = self.key(configs=self.config_evidence(source))
+        self.assertEqual(len({default, no_fallback, fallback}), 3)
+
     def key(self, reads: object = (), configs: object = (),
             profile: module_run.ModuleToolProfile | None = None, *, candidate: affected.ModuleInputTree | None = None
             ) -> affected.ModuleInputKey | module_run.UnknownModuleInput:
@@ -86,6 +142,7 @@ class ModuleInputKeyTests(unittest.TestCase):
         tools = profile if profile is not None else module_run.ModuleToolProfile(
             module_run.ModuleHostKind.NATEDEV,
             module_run.ModuleToolVersions("3.13.1", "2.51.0", "1.31.0", "22.0.0", "141.0.0"),
+            python_launcher=self.launcher,
         )
         return affected.module_input_key(tree, self.module, [] if reads == () else reads,
                                          [] if configs == () else configs, tools)
@@ -140,7 +197,8 @@ class ModuleInputKeyTests(unittest.TestCase):
         self.commit()
         versions = module_run.ModuleToolVersions("3.13", "2.51", "1.31", "22", "141")
         tools = module_run.ModuleToolProfile(module_run.ModuleHostKind.AWS, versions,
-                                             ("/nix/store/system", "/nix/store/tools/bin"))
+                                             ("/nix/store/system", "/nix/store/tools/bin"),
+                                             python_launcher=self.launcher, controller=self.controller)
         before = self.key(profile=tools)
         self.assertIsInstance(before, affected.ModuleInputKey)
         self.write("scripts/aws_target/gate_box.py", "changed fonts\n")
@@ -152,44 +210,52 @@ class ModuleInputKeyTests(unittest.TestCase):
     def test_config_file_override_gives_no_key_for_the_read_stem(self) -> None:
         self.write("config/models.conf", "value=repository\n")
         self.commit()
-        before = self.key(configs=["models"])
+        record = self.config_evidence(self.repo / "config/models.conf")
+        demo = self.config_evidence(self.repo / "config/demo.conf")
+        before = self.key(configs=record)
         self.assertIsInstance(before, affected.ModuleInputKey)
         override = self.config_dir.parent / "models.conf"
         _ = override.write_text("value=pinned\n")
         with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(override)}):
-            self.assertIs(self.key(configs=["models"]), module_run.UnknownModuleInput.UNKNOWN)
-            self.assertIsInstance(self.key(configs=["demo"]), affected.ModuleInputKey)
+            self.assertIs(self.key(configs=record), module_run.UnknownModuleInput.UNKNOWN)
+            self.assertIsInstance(self.key(configs=demo), affected.ModuleInputKey)
 
     def test_config_fallback_and_live_override_each_change_the_key(self) -> None:
         self.commit()
-        baseline = self.key(configs=["demo"])
+        source = self.repo / "config/demo.conf"
+        record = self.config_evidence(source)
+        baseline = self.key(configs=record)
         self.assertIsInstance(baseline, affected.ModuleInputKey)
         self.write("config/demo.conf", "value=new fallback\n")
-        self.assertEqual(self.key(configs=["demo"]), baseline)
+        self.assertEqual(self.key(configs=record), baseline)
         self.commit()
-        fallback = self.key(configs=["demo"])
+        fallback = self.key(configs=self.config_evidence(source))
         self.assertNotEqual(fallback, baseline)
-        _ = (self.config_dir / "demo.conf").write_text("value=live\n")
-        live = self.key(configs=["demo"])
+        live_source = self.config_dir / "demo.conf"
+        _ = live_source.write_text("value=live\n")
+        live_record = self.config_evidence(live_source)
+        live = self.key(configs=live_record)
         self.assertIsInstance(live, affected.ModuleInputKey)
         self.assertNotEqual(live, fallback)
         self.write("config/demo.conf", "value=third fallback\n")
         self.commit()
-        self.assertNotEqual(self.key(configs=["demo"]), live)
+        self.assertNotEqual(self.key(configs=live_record), live)
 
     def test_live_config_digest_checks_the_stamp_before_reuse(self) -> None:
         self.commit()
         source = self.config_dir / "demo.conf"
         _ = source.write_text("value=first\n")
+        record = self.config_evidence(source)
         candidate = affected.ModuleInputTree.read(self.repo, "HEAD", self.config_dir)
         assert isinstance(candidate, affected.ModuleInputTree)
         with mock.patch.object(conf, "read_bytes", wraps=conf.read_bytes) as read_bytes:
-            before = self.key(configs=["demo"], candidate=candidate)
+            before = self.key(configs=record, candidate=candidate)
             self.assertIsInstance(before, affected.ModuleInputKey)
-            self.assertEqual(self.key(configs=["demo"], candidate=candidate), before)
+            self.assertEqual(self.key(configs=record, candidate=candidate), before)
             self.assertEqual(read_bytes.call_count, 1)
             _ = source.write_text("value=second\n")
-            after = self.key(configs=["demo"], candidate=candidate)
+            self.assertIs(self.key(configs=record, candidate=candidate), module_run.UnknownModuleInput.UNKNOWN)
+            after = self.key(configs=self.config_evidence(source, registry=True), candidate=candidate)
             self.assertIsInstance(after, affected.ModuleInputKey)
             self.assertNotEqual(after, before)
             self.assertEqual(read_bytes.call_count, 2)
@@ -197,7 +263,7 @@ class ModuleInputKeyTests(unittest.TestCase):
     def test_tool_versions_host_kind_and_nix_profile_change_the_key(self) -> None:
         self.commit()
         versions = module_run.ModuleToolVersions("3.13.1", "2.51.0", "1.31.0", "22.0.0", "141.0.0")
-        tools = module_run.ModuleToolProfile(module_run.ModuleHostKind.NATEDEV, versions)
+        tools = module_run.ModuleToolProfile(module_run.ModuleHostKind.NATEDEV, versions, python_launcher=self.launcher)
         original = self.key(profile=tools)
         self.assertIsInstance(original, affected.ModuleInputKey)
         for index, field in enumerate(("python", "git", "basedpyright", "node", "chromium")):
@@ -205,15 +271,18 @@ class ModuleInputKeyTests(unittest.TestCase):
                 changed = module_run.ModuleToolVersions(*(
                     "changed" if position == index else value for position, value in enumerate(versions)))
                 self.assertNotEqual(self.key(profile=replace(tools, versions=changed)), original)
-        bootstrap = replace(tools, bootstrap_python="3.12.1")
+        bootstrap = replace(tools, bootstrap_python="3.12.1", bootstrap_launcher=self.launcher)
         self.assertNotEqual(self.key(profile=bootstrap), original)
         mac = replace(tools, host=module_run.ModuleHostKind.MAC_LINUX)
         self.assertNotEqual(self.key(profile=mac), original)
-        aws = replace(tools, host=module_run.ModuleHostKind.AWS, nix_profile=("/nix/store/a-system", "/nix/store/b-tools/bin"))
+        aws = replace(tools, host=module_run.ModuleHostKind.AWS, controller=self.controller,
+                      nix_profile=("/nix/store/a-system", "/nix/store/b-tools/bin"))
         aws_key = self.key(profile=aws)
         self.assertIsInstance(aws_key, affected.ModuleInputKey)
         self.assertNotEqual(aws_key, original)
         self.assertNotEqual(self.key(profile=replace(aws, nix_profile=("/nix/store/a-system", "/nix/store/c-tools/bin"))),
+                            aws_key)
+        self.assertNotEqual(self.key(profile=replace(aws, controller=module_run.ControllerInputs("b" * 64, "d" * 64))),
                             aws_key)
 
     def test_unread_inputs_and_listing_contents_keep_the_key(self) -> None:

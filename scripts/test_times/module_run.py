@@ -27,13 +27,14 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import Enum, StrEnum
 from functools import wraps
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from inspect import currentframe, getsource, signature
 from pathlib import Path
 import re
 import resource
 import select
 import signal
+import shutil
 import stat
 import struct
 import subprocess
@@ -97,16 +98,41 @@ class ModuleToolVersions(NamedTuple):
     chromium: str
 
 
+class LauncherIdentity(NamedTuple):
+    path: str
+    digest: str
+    invocation: str = ""
+
+    def complete(self) -> bool:
+        return bool(self.path) and re.fullmatch(r"[0-9a-f]{64}", self.digest) is not None
+
+
+class ControllerInputs(NamedTuple):
+    source_digest: str
+    guest_digest: str
+
+    def complete(self) -> bool:
+        return all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in self)
+
+
 @dataclass(frozen=True)
 class ModuleToolProfile:
     host: ModuleHostKind
     versions: ModuleToolVersions
     nix_profile: tuple[str, ...] = ()
     bootstrap_python: str | None = None
+    python_launcher: LauncherIdentity | None = None
+    bootstrap_launcher: LauncherIdentity | None = None
+    controller: ControllerInputs | None = None
 
     def complete(self) -> bool:
         return (all(version.strip() for version in self.versions)
-                and (self.bootstrap_python is None or bool(self.bootstrap_python.strip()))
+                and self.python_launcher is not None and self.python_launcher.complete()
+                and ((self.bootstrap_python is None and self.bootstrap_launcher is None)
+                     or (bool(self.bootstrap_python and self.bootstrap_python.strip())
+                         and self.bootstrap_launcher is not None and self.bootstrap_launcher.complete()))
+                and (self.controller is None if self.host is not ModuleHostKind.AWS
+                     else self.controller is not None and self.controller.complete())
                 and _known_nix_profile(self.host, self.nix_profile))
 
 
@@ -117,29 +143,79 @@ def _known_nix_profile(host: ModuleHostKind, paths: tuple[str, ...]) -> bool:
             and all(re.fullmatch(r"/nix/store/[^/\s]+(?:/bin)?", path) for path in paths[1:]))
 
 
-def read_module_tool_profile(repo: Path, host: ModuleHostKind, *, nix_profile: tuple[str, ...] = ()
+class ObservedLauncher(NamedTuple):
+    invoked: Path
+    resolved: Path
+    stamp: conf.ConfigurationStamp
+    identity: LauncherIdentity
+
+    def unchanged(self) -> bool:
+        from scripts.lib import conf
+
+        return self.invoked.resolve(strict=True) == self.resolved and conf.file_stamp(self.resolved) == self.stamp
+
+
+def _observe_launcher(repo: Path, launcher: str) -> ObservedLauncher | None:
+    from scripts.lib import conf
+
+    if not launcher:
+        return None
+    if "/" in launcher:
+        invoked = repo / launcher
+    else:
+        search = os.pathsep.join(str(repo / folder) for folder in os.get_exec_path())
+        command = shutil.which(launcher, path=search)
+        if command is None:
+            return None
+        invoked = Path(command)
+    if not invoked.is_file() or not os.access(invoked, os.X_OK):
+        return None
+    resolved = invoked.resolve(strict=True)
+    with resolved.open("rb") as stream:
+        stamp = conf.ConfigurationStamp.from_stat(os.fstat(stream.fileno()))
+        digest = file_digest(stream, "sha256").hexdigest()
+    path = str(resolved.relative_to(repo) if resolved.is_relative_to(repo) else resolved)
+    invocation = launcher.removeprefix(str(repo) + "/")
+    return ObservedLauncher(invoked, resolved, stamp, LauncherIdentity(path, digest, "" if invocation == path else invocation))
+
+
+def read_module_tool_profile(repo: Path, host: ModuleHostKind, *, nix_profile: tuple[str, ...] = (),
+                             controller: ControllerInputs | None = None
                              ) -> ModuleToolProfile | UnknownModuleInput:
     """Read the versions once on the machine that runs the modules."""
-    if not _known_nix_profile(host, nix_profile):
+    if (not _known_nix_profile(host, nix_profile)
+            or (host is ModuleHostKind.AWS and (controller is None or not controller.complete()))):
         return UnknownModuleInput.UNKNOWN
-    bootstrap = str(repo / "scripts/lib/py")
+    bootstrap = str(repo.absolute() / "scripts/lib/py")
     python = os.environ.get("GATE_PYTHON", bootstrap)
     commands = (python, "git", os.environ.get("GATE_BASEDPYRIGHT", "basedpyright"), "node", "google-chrome")
     if python != bootstrap:
         commands += (bootstrap,)
     versions: list[str] = []
-    for command in commands:
-        try:
+    try:
+        root = repo.resolve()
+        launcher = _observe_launcher(root, python)
+        if launcher is None:
+            return UnknownModuleInput.UNKNOWN
+        boot_launcher = None
+        if python != bootstrap:
+            boot_launcher = _observe_launcher(root, bootstrap)
+            if boot_launcher is None:
+                return UnknownModuleInput.UNKNOWN
+        for command in commands:
             probe = subprocess.run([command, "--version"], cwd=repo, stdin=subprocess.DEVNULL,
                                    capture_output=True, text=True, timeout=5, check=False)
-        except (OSError, ValueError, subprocess.SubprocessError):
+            version = (probe.stdout.strip() or probe.stderr.strip())
+            if probe.returncode or not version:
+                return UnknownModuleInput.UNKNOWN
+            versions.append(version)
+        if not launcher.unchanged() or (boot_launcher is not None and not boot_launcher.unchanged()):
             return UnknownModuleInput.UNKNOWN
-        version = (probe.stdout.strip() or probe.stderr.strip())
-        if probe.returncode or not version:
-            return UnknownModuleInput.UNKNOWN
-        versions.append(version)
-    bootstrap_version = versions.pop() if python != bootstrap else None
-    return ModuleToolProfile(host, ModuleToolVersions(*versions), nix_profile, bootstrap_version)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return UnknownModuleInput.UNKNOWN
+    bootstrap_version = versions.pop() if boot_launcher is not None else None
+    return ModuleToolProfile(host, ModuleToolVersions(*versions), nix_profile, bootstrap_version, launcher.identity,
+                             boot_launcher.identity if boot_launcher is not None else None, controller)
 
 
 def live_config_hash(source: Path, digests: dict[Path, tuple[conf.ConfigurationStamp, str]]
@@ -346,7 +422,7 @@ WATCH_MASK: Final = IN_CLOSE_NOWRITE | IN_CREATE | IN_MOVED_TO
 EVENT_HEADER: Final = struct.Struct("iIII")
 
 
-def install_used_read_log(roots: tuple[str, ...], log: str, config_folders: tuple[str, ...] = ()) -> None:
+def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
     """Log each repository or temporary path that this process reads, imports, lists or starts.
 
     The function holds its own imports, because the Python child startup file holds a copy of its source.
@@ -360,8 +436,8 @@ def install_used_read_log(roots: tuple[str, ...], log: str, config_folders: tupl
     read_link, current_directory = os.readlink, os.getcwd
     file_status, is_regular, decode = os.stat, stat.S_ISREG, os.fsdecode
     normalize, join = os.path.normpath, os.path.join
-    realpath, dirname = os.path.realpath, os.path.dirname
     prefixes = tuple(root.rstrip("/") + "/" for root in roots)
+    config_inputs = bool(os.environ.get("CONF_INPUT_SCOPE") and os.environ.get("CONF_READ_LOG"))
     written: set[str] = set()
     state = {"descriptor": -1, "device": -1, "inode": -1}
     write_flags = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC | os.O_EXCL
@@ -371,6 +447,8 @@ def install_used_read_log(roots: tuple[str, ...], log: str, config_folders: tupl
         return path.startswith(prefixes) or path in roots
 
     def emit(kind: str, path: str) -> None:
+        if "\n" in path or "\r" in path:
+            kind, path = "unknown", "unsupported pathname"
         entry = f"{kind}\t{path}"
         if entry in written:
             return
@@ -419,12 +497,13 @@ def install_used_read_log(roots: tuple[str, ...], log: str, config_folders: tupl
             del frame
         return copy, imports
 
-    def in_config_reader(*functions: str) -> bool:
+    def in_config_reader() -> bool:
         frame = sys._getframe(2)  # pyright: ignore[reportPrivateUsage]  # documented CPython API
         try:
             while frame is not None:
                 code = frame.f_code
-                if code.co_name in functions and code.co_filename.endswith("/scripts/lib/conf.py"):
+                if ((code.co_name == "_read_config_input" and code.co_filename.endswith("/lib/conf.py"))
+                        or (code.co_name == "read_text" and code.co_filename.endswith("/lib/conf_reads.py"))):
                     return True
                 frame = frame.f_back
             return False
@@ -442,10 +521,10 @@ def install_used_read_log(roots: tuple[str, ...], log: str, config_folders: tupl
                         or isinstance(mode, str) and (not mode.startswith("r") or "+" in mode)):
                     return
                 path = absolute(arguments[0], cwd)
-                if (config_folders and path.endswith(".conf") and in_config_reader("_read_file", "_read_repository")
-                        and realpath(dirname(path)) not in config_folders):
-                    emit("unknown", "config path")
                 if not under_roots(path) or not is_file(path):
+                    return
+                if (config_inputs and path.endswith(".conf") and "\r" not in path and "\n" not in path
+                        and in_config_reader()):
                     return
                 copy, _ = frames()
                 if not copy:
@@ -453,8 +532,6 @@ def install_used_read_log(roots: tuple[str, ...], log: str, config_folders: tupl
             elif event == "subprocess.Popen":
                 command = arguments[1]
                 values: list[object] = [*command] if isinstance(command, (list, tuple)) else [command]
-                if values and values[0] == "git" and "rev-parse" in values and in_config_reader("_committed_files"):
-                    emit("unknown", "config recovery")
                 directory = absolute(arguments[2], cwd) if arguments[2] is not None else cwd
                 for value in values:
                     if not isinstance(value, (str, bytes, os.PathLike)):
@@ -495,7 +572,7 @@ def log_imports(roots: tuple[str, ...], log: str) -> None:
     """Add the loaded modules to the log, also those that the runner loaded before the hook."""
     with open(log, "a", encoding="utf-8", errors="surrogateescape") as output:
         for file in imported_files(roots):
-            _ = output.write(f"f\t{file}\n")
+            _ = output.write("unknown\tunsupported pathname\n" if "\r" in file or "\n" in file else f"f\t{file}\n")
 
 
 @final
@@ -589,7 +666,8 @@ def repository_path(path: str, repository: str, temporary: str, *, folder: bool)
                          if exists(os.path.join(repository, *parts[start:]))), "")
         if not relative:
             return None
-    if relative.split("/", 1)[0] in {"config", ".git"} or not exists(os.path.join(repository, relative)):
+    first = relative.split("/", 1)[0]
+    if first == ".git" or (first == "config" and not in_repository) or not exists(os.path.join(repository, relative)):
         return None
     return relative.rstrip("/") + "/" if folder else relative
 
@@ -612,7 +690,7 @@ def used_paths(entries: Iterable[str], watched: Iterable[str], repository: str, 
     return sorted(used)
 
 
-def add_used_reads(times: Path, log: Path, watch: ChildReadWatch, repository: Path) -> None:
+def add_used_reads(times: Path, log: Path, watch: ChildReadWatch, repository: Path, config_log: Path | None = None) -> None:
     """Add the record to the module times; leave the times unchanged when the record can be incomplete."""
     temporary = ""
     try:
@@ -622,10 +700,15 @@ def add_used_reads(times: Path, log: Path, watch: ChildReadWatch, repository: Pa
         decoded = cast(object, json.loads(times.read_text(encoding="utf-8")))
         if not isinstance(decoded, dict):
             return
-        entries = log.read_text(encoding="utf-8", errors="surrogateescape").splitlines() if log.is_file() else []
-        if any(line.startswith("unknown\t") for line in entries):
+        entries = log.read_bytes().decode("utf-8", "surrogateescape").split("\n") if log.is_file() else []
+        if (any(line and ("\r" in line or line.partition("\t")[0] not in {"f", "d", "r"}) for line in entries)
+                or any("\r" in path or "\n" in path for path in watch.reads)):
             return
         record = cast_record(cast(dict[object, object], decoded))
+        if config_log is not None:
+            if not config_log.is_file():
+                return
+            record["config_reads"] = sorted(set(config_log.read_text(encoding="utf-8").splitlines()))
         record[TIMES_KEY] = used_paths(entries, watch.reads, os.path.realpath(repository),
                                        os.path.realpath(watch.root))
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=times.parent,
@@ -748,14 +831,8 @@ def guard_live_config(folder: Path, startup_folder: Path, violation_log: Path) -
     used_log = os.environ.get(USED_READS_LOG, "")
     repository = Path(__file__).absolute().parents[2]
     roots = record_roots(repository, Path(os.environ.get("TMPDIR", "/tmp")))
-    config_folders: tuple[str, ...] = ()
-    used_hook = ""
-    if used_log:
-        from scripts.lib import conf
-
-        config_folders = (os.path.realpath(repository / "config"), os.path.realpath(conf.directory()))
-        used_hook = ("\n" + getsource(install_used_read_log)
-                     + f"\ninstall_used_read_log({roots!r}, {used_log!r}, {config_folders!r})\n")
+    used_hook = ("\n" + getsource(install_used_read_log)
+                 + f"\ninstall_used_read_log({roots!r}, {used_log!r})\n") if used_log else ""
     _ = hook.write_text(
         """from __future__ import annotations
 import fcntl
@@ -787,7 +864,7 @@ if spec is not None and spec.loader is not None:
     install_live_config_guard(str(folder), str(violation_log), str(hook))
     try:
         if used_log:
-            install_used_read_log(roots, used_log, config_folders)
+            install_used_read_log(roots, used_log)
         yield
     finally:
         if previous is None:
@@ -1299,7 +1376,15 @@ def main(owner: RunnerFolderOwner, run_root: Path) -> None:
         TimedResult.select_shift_log = conf_reads.set_shift_read_log
         previous = conf_reads.set_shift_read_log(str(log.parent / "shift-module"))
         _ = cleanup.callback(conf_reads.set_shift_read_log, previous)
-        with conf_reads.record_reads(log), preserve_child_shift_log(conf_reads.shift_child_environment):
+        scope = None
+        if os.environ.get(USED_READS_LOG):
+            from scripts.lib import conf
+
+            scope = conf_reads.ConfigInputScope(Path(__file__).absolute().parents[2], conf.directory().absolute())
+        elif os.environ.get(conf_reads.CONF_INPUT_SCOPE):
+            conf_reads.unresolved_input()
+            _ = os.environ.pop(conf_reads.CONF_INPUT_SCOPE, None)
+        with conf_reads.record_reads(log, scope), preserve_child_shift_log(conf_reads.shift_child_environment):
             run_module(log, run_root, violation_log)
 
 
@@ -1476,7 +1561,7 @@ def run_with_descendant_cleanup(
     exit_code = os.waitstatus_to_exitcode(status)
     if isinstance(watch, ChildReadWatch):
         add_used_reads(Path(os.environ["TEST_TIMES_OUT"]), run_root / "used-reads.log", watch,
-                                  Path(__file__).absolute().parents[2])
+                       Path(__file__).absolute().parents[2], watch.root / "config-reads" / "reads")
         watch.close()
     cleanup.close()
     if received or exit_code < 0:

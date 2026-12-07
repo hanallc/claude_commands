@@ -6,6 +6,7 @@ import base64
 from contextlib import ExitStack
 from datetime import UTC, datetime
 import gzip
+from hashlib import sha256
 import inspect
 import json
 import os
@@ -48,24 +49,40 @@ def unpack_boot_script(script: str) -> tuple[str, str]:
 
 
 class GateBoxTests(unittest.TestCase):
+    def test_boot_carries_the_controller_source_and_guest_payload_identity(self) -> None:
+        links = {"step": "size", "production": "1", "expires": "2000000000"}
+        source = Path(self.enterContext(tempfile.TemporaryDirectory())) / "gate_box.py"
+        for controller, guest in ((b"controller source", "first guest"), (b"edited controller", "first guest"),
+                                  (b"edited controller", "second guest")):
+            with self.subTest(guest=guest):
+                _ = source.write_bytes(controller)
+                with mock.patch.multiple(gate_box, __file__=str(source), GUEST=guest):
+                    script = gate_box.user_data(links, "f" * 40, 20, 5, 1800)
+                session = trial_tests.boot_session(script)
+                expected = shlex.quote(f"{sha256(controller).hexdigest()} {sha256(guest.encode()).hexdigest()}")
+                self.assertIn(f"export GATE_CONTROLLER_INPUTS={expected}", session)
+
     def test_module_tool_profile_uses_the_boot_profile_order(self) -> None:
         script = gate_box.user_data({'step': 'size'}, 'f' * 40, 20, 5, 1800)
         session = trial_tests.boot_session(script)
         self.assertIn('export GATE_NIX_TOOL_PROFILE="$system_profile $tool_folders $tool_outputs"', session)
         self.assertLess(session.index('export GATE_NIX_TOOL_PROFILE='), session.index('runuser -u gate-trial'))
-        repo = Path("/fixture/repo")
+        repo = ROOT
         profile = ("/nix/store/a-system", "/nix/store/c-tools/bin", "/nix/store/b-tools/bin",
                    "/nix/store/d-fonts")
         host = module_run.ModuleHostKind.AWS
+        controller = module_run.ControllerInputs("a" * 64, "b" * 64)
+        launcher = module_run.LauncherIdentity("scripts/lib/py", sha256((repo / "scripts/lib/py").read_bytes()).hexdigest())
         expected = module_run.ModuleToolProfile(host, module_run.ModuleToolVersions("3.13", "2.51", "1.31", "22", "141"),
-                                               profile)
-        with (mock.patch.dict(os.environ, {"GATE_NIX_TOOL_PROFILE": "  ".join(profile)}),
+                                               profile, python_launcher=launcher, controller=controller)
+        environment = {"GATE_CONTROLLER_INPUTS": " ".join(controller), "GATE_PYTHON": str(repo / "scripts/lib/py")}
+        with (mock.patch.dict(os.environ, {**environment, "GATE_NIX_TOOL_PROFILE": "  ".join(profile)}),
               mock.patch.object(subprocess, "run", side_effect=[
                   subprocess.CompletedProcess([], 0, version, "") for version in expected.versions
               ]) as probe):
             self.assertEqual(gate_box.aws_module_tool_profile(repo), expected)
             self.assertEqual(probe.call_count, 5)
-        with (mock.patch.dict(os.environ, {"GATE_NIX_TOOL_PROFILE": "/nix/store/a-system /usr/bin"}),
+        with (mock.patch.dict(os.environ, {**environment, "GATE_NIX_TOOL_PROFILE": "/nix/store/a-system /usr/bin"}),
               mock.patch.object(subprocess, "run") as probe):
             self.assertIs(gate_box.aws_module_tool_profile(repo), module_run.UnknownModuleInput.UNKNOWN)
             probe.assert_not_called()
