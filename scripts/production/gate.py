@@ -4993,7 +4993,9 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             if outcome.time_limit_report:
                 print(outcome.time_limit_report, file=sys.stderr, flush=True)
             for job in outcome.jobs:
-                if job.returncode:
+                if job.returncode and job.kind is GateJobKind.TYPE_CHECK:
+                    print(f"basedpyright: RED\n{job.output}", file=sys.stderr, flush=True)
+                elif job.returncode:
                     first = first_failures.get(job.name)
                     if first is not None and first != job:
                         print(f"--- {job.suite}/{job.module} first run exit={first.returncode} ---\n{first.output}",
@@ -5002,8 +5004,10 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                           file=sys.stderr, flush=True)
             if isinstance(outcome.red_stop, GateStoppedOnRed):
                 print(outcome.red_stop.report(), file=sys.stderr, flush=True)
-            if outcomes:
-                print(report_module_outcomes(outcomes), file=sys.stderr, flush=True)
+            reported_outcomes = {name: verdict for name, verdict in outcomes.items()
+                                 if verdict is not ModuleOutcome.PASSED}
+            if reported_outcomes:
+                print(report_module_outcomes(reported_outcomes), file=sys.stderr, flush=True)
         else:
             if first_failures and outcomes:
                 print(report_module_outcomes(outcomes), flush=True)
