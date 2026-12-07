@@ -614,18 +614,21 @@ class SessionLaunchTests(RestartTestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         registry = root / "models.conf"
         _ = write_registry(registry)
+        _ = (root / "cli.conf").write_text("[interactive]\n")
         snapshot_key = models_registry.OPERATION_ENVIRONMENT[0]
+        fixture = {"CONF_DIR": str(root), "MODELS_CONFIG_FILE": str(registry),
+                   "MODELS_CONFIG_TIER_ONLY": "1", snapshot_key: ""}
+        expected = models_registry.launch_configuration(fixture).environment({})
         directories = [str(root / "postmaster"), str(root / "second plugin")]
         entry = pane_record.launch("w1:p2", "saved", str(root), {},
             ["claude", "--plugin-dir", directories[0], "--plugin-dir=" + directories[1]])
         with (patch.object(pane_record, "RECORD_DIR", root / "panes"),
               patch.object(restart, "named_account_environment", return_value={"CLAUDE_CONFIG_DIR": "/account"}),
-              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), snapshot_key: ""})):
+              patch.dict(os.environ, fixture)):
             pane_record.write("agents", entry)
             kind, environment, arguments = restart.session_launch("saved", "current-name")
         self.assertEqual(kind, "claude")
-        self.assertEqual(environment, {"CLAUDE_CONFIG_DIR": "/account",
-                                       snapshot_key: json.dumps([str(registry), registry.read_text()])})
+        self.assertEqual(environment, {**expected, "CLAUDE_CONFIG_DIR": "/account"})
         parsed = pane_record.parse_claude_arguments(["claude", *arguments])
         self.assertEqual(parsed.plugin_directories, tuple(directories))
         self.assertEqual(parsed.values["--resume"], "saved")

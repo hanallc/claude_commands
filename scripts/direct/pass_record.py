@@ -30,6 +30,7 @@ from typing import Literal, NamedTuple, NoReturn, TypedDict, cast
 from scripts.direct import recorder_state
 from scripts.lib import unit_runs
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.operation_environment import decode_model_configuration
 from scripts.production import staff
 
 def now_epoch() -> float:
@@ -267,11 +268,7 @@ def _config_path() -> Path:
 
 def inherited_registry_text(encoded: str) -> str:
     """Read the exact inherited registry text without opening a publication path."""
-    match cast(object, json.loads(encoded)):
-        case [str(), str() as text]:
-            return text
-        case _:
-            raise ValueError("invalid model configuration; start a new operation")
+    return decode_model_configuration(encoded).text
 
 
 def config_digest() -> str:

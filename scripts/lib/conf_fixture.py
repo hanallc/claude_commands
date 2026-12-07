@@ -61,6 +61,34 @@ def worktree_build_root_settings(root: Path) -> str:
     return f"roots.build.{host}={root}\nremoval.path_templates.{host}={templates}\n"
 
 
+APPROVED_MODEL_PROFILES = """
+[roles]
+producer=claude:fable:high
+showrunner=claude:opus:high
+unit=claude:opus:xhigh
+worker.implement=codex:sol:high
+worker.test=codex:sol:high
+worker.fix=codex:sol:high
+worker.review=codex:sol:high
+designer=codex:astra:xhigh
+reviewer=codex:astra:xhigh
+"""
+
+APPROVED_CLI_CHOICES = """
+# one of: claude, codex
+family=claude
+
+# one of: claude, codex
+merge_branch.family=codex
+
+# agent: codex
+merge_branch.codex.model=gpt-test:medium
+
+# one of: default, fast, flex, pace
+merge_branch.codex.service_tier=fast
+"""
+
+
 _SESSION_RETRIES_FIXTURE = """# whole: 1..
 registry_reads=4
 
