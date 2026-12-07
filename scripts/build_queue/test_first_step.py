@@ -208,6 +208,7 @@ class FirstStepTests(unittest.TestCase):
                 nightly = (*GATE_COMMAND[:2], "--nightly", "--merge-branch", "main", "--unit", "fixture")
                 candidates = (cloud, mac_linux_candidate(), local)
                 names = tuple(candidate.destination.target for candidate in candidates)
+                # The default request offers AWS alone while AWS is on; named targets keep all three (List 2521).
                 for command in (named, nightly):
                     with self.subTest(command=command):
                         submit.reset_mock()
@@ -215,7 +216,7 @@ class FirstStepTests(unittest.TestCase):
                             grant_for_gate = admitted.grant
                             assert isinstance(grant_for_gate, first_step.OwnedGatePlacement)
                             self.assertEqual(grant_for_gate.grant.assignment.destination, local.destination)
-                            self.assertEqual(grant_for_gate.request.constraints.candidates, candidates)
+                            self.assertEqual(grant_for_gate.request.constraints.candidates, (cloud,))
                         submit.assert_called_once()
                         with first_step.admitted_run(command, source, targets=names) as admitted:
                             mixed_grant = admitted.grant
@@ -230,8 +231,9 @@ class FirstStepTests(unittest.TestCase):
     def check_gate_mode_candidates(self, *, register_aws: bool) -> None:
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
-            cloud = (register_scaler(fixture),) if register_aws else ()
-            expected = (*cloud, mac_linux_candidate(), local_candidate(fixture))
+            local = local_candidate(fixture)
+            # While AWS can start the gate, AWS is the only default target (List 2521).
+            expected = (register_scaler(fixture),) if register_aws else (mac_linux_candidate(), local)
             requests: list[wire.PlacementRequest] = []
             wait_for_grant = cast(Callable[[wire.PlacementRequest], wire.Assignment | wire.LocalPlacementGranted],
                                   getattr(first_step, "_placement_grant"))
