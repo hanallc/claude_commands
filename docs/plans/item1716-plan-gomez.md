@@ -129,46 +129,21 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 
 ### Phase 3 — Keep Berth reservations and parent operations  · status: done
 
-**Depends on:** Phase 2
+#### As-built
 
-Phase 2 supplies the transfer claim and verified destination. It already includes morticia phase 2’s parent and rename transactions.
-
-#### Work Order
-
-**Goal:** Keep each open phase’s reservation and parent authority after a live switch.
-
-**Test roles.** Two parent showrunners, child director and workers with two open phase reservations.
-
-**Spec:**
-
-1. Before source stop, enumerate recorder-open and held phases. Save phase instance, repository, checkout, original Berth key, reservation, coordination run, baseline and lifecycle. Include bare-session fallbacks and pending releases. Distinguish absent enrollment from a missing required mapping.
-2. Verify all pairs. Bind the new native generation to each original key under the claim. Pass that key through CARGO_BERTH_SESSION_ID for edits, sibling checks, repair, checkpoint, merge and release. Keep the source native ID out of destination agent variables. Derive each new phase key once. Never reacquire an existing reservation. A conflict keeps all work fenced.
-3. Use the morticia phase 2 owner transaction for transfer, promotion and demotion while reservations are open. Verify both parents’ namesakes resolve their saved profiles after recovery. Exercise rename, pause, reboot and restoration through the existing entry points. Preserve parent authority and detached work.
+- Before the source stop, a test-role switch saves each recorder-open and held phase: instance ID, repository, checkout, original Berth key, reservation, coordination run, baseline and lifecycle. A missing run directory keeps the switch fenced.
+- The handoff checks each pair against the phase instance and the reservation holder's checkout, then binds the original keys to the new native generation.
+- The bound key reaches edits (`pre-tool-use-berth.py`, `berth_pre_edit.sh`), native and worker launch (`pane_launch.py`, `worker_panes.py`, `herdr.py`), checkpoint and merge release (`commands/unit/checkpoint.md`, `merge_checkpoint.py`). A worker inherits it only when its own name has the `i1716-` prefix. Each release proves its own checkpoint commit. Reverse-order release works in one checkout.
+- Promotion and demotion accept a bound Claude or Codex director and keep both open reservations. Codex demotion restore keeps its journal until the pane proves the session. Rename, pause, reboot and effort keep the parent, run and detached work. `add_unit.py` and `add_showrunner.py` pass the known staff row.
+- Live members take the e010e59051 path: no new read in the hooks, launch, merge or promotion journal.
 
 **Files:**
 
-- `scripts/direct/prepare_session.sh` — impl owns export the bound Berth session key.
-- `scripts/direct/phase_reservation.py` — impl owns restore all original phase reservations.
-- `scripts/direct/test_phase_reservation.py` — impl owns regression coverage for phase reservation.
-- `scripts/herdr/pane_launch.py` — impl owns the native launch Berth key.
-- `scripts/hooks/codex_hooks.py` — impl owns the Berth hook key resolution.
-- `scripts/production/merge_checkpoint.py` — impl owns original reservation release.
-- `scripts/production/unit_move.py` — test owns transfer parent authority.
-- `scripts/production/promote_showrunner.py` — test owns promotion after transfer.
-- `scripts/production/demote_showrunner.py` — test owns demotion after transfer.
-- `scripts/production/unit_effort.py` — test owns apply effort to the verified owner.
-- `scripts/agents/shutdown.py` — test owns member rename and lifecycle recovery.
-- `scripts/agents/reboot.py` — test owns restore the original job and parent.
-- `scripts/production/test_unit_move.py` — test owns regression coverage for unit move.
+- `scripts/direct/phase_reservation.py`, `scripts/herdr/pane_launch.py`, `scripts/herdr/worker_panes.py`, `scripts/herdr/herdr.py`, `scripts/hooks/pre-tool-use-berth.py`, `scripts/berth/install/hooks/berth_pre_edit.sh`, `scripts/production/merge_checkpoint.py`, `commands/unit/checkpoint.md`, `scripts/agents/restart.py`, `scripts/agents/stop_resume.py` — reservation save, binding and release.
+- `scripts/production/promote_showrunner.py`, `scripts/production/demote_showrunner.py`, `scripts/production/add_unit.py`, `scripts/production/add_showrunner.py` — parent operations with open reservations.
+- `scripts/direct/test_phase_reservation.py`, `scripts/production/test_unit_move.py`, `scripts/production/test_demote_showrunner.py` — two-phase switch, retry, reverse release, parent and lifecycle tests.
 
-**Workers:** 2 writers
-
-- `impl` — hub: `scripts/direct/phase_reservation.py`. Own the files marked impl for reservation binding and merge release.
-- `test` — opens as impl. Own the files marked test for parent and lifecycle operations.
-
-**Constraints from prior phases:** Use Phase 2’s claim and generation. Reuse morticia phase 2’s named-row and parent receipts during lifecycle recovery. `prepare_session.sh` creates a run in a child shell, and `phase_reservation.py` refuses a key that already has a phase suffix: the reservation writer takes the native launch (`scripts/herdr/pane_launch.py`) and the Codex Berth hook (`scripts/hooks/codex_hooks.py`) paths and resolves each original key before work is released. Transfer, promotion, demotion and rename stay in morticia phase 2; the lifecycle lane here only integrates them with open reservations, through the Phase 2 recovery registration point. These are on `familyplan-worktree` before this phase starts: morticia phase 2.
-
-**Acceptance gate:** Switch with two open phases. Edit and checkpoint each. Merge and release in reverse order. Retry release. Repeat after one binding and with one pending release. Verify both original run IDs and exactly one release each. Transfer, promote and demote a member with open reservations, and verify both parents' namesakes resolve their saved profiles after recovery. Run `./scripts/lib/py -m unittest scripts.direct.test_phase_reservation scripts.production.test_unit_move` and the affected gate. Both phases use their own keys for edits, sibling checks, repair and reverse-order release. Run `scripts.hooks.test_berth_hook`, `scripts.production.test_unit_move` and the existing demotion and rename tests in the gate.
+**Binds later work:** Phase 5 item 9 holds the two Phase 3 review minors.
 
 ### Phase 4 — Confine move claims to test roles  · status: done
 
