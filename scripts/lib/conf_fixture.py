@@ -52,15 +52,6 @@ def host_account_home(home: Path) -> Generator[None]:
         yield
 
 
-def worktree_build_root_settings(root: Path) -> str:
-    """Set a private build root and its removal templates for the current host."""
-    from scripts.lib import conf, removal_guard
-
-    host = conf.local_host_key_name()
-    templates = " ".join(str(root.joinpath(*form.value)) for form in removal_guard.Form)
-    return f"roots.build.{host}={root}\nremoval.path_templates.{host}={templates}\n"
-
-
 APPROVED_MODEL_PROFILES = """
 [roles]
 producer=claude:fable:high
