@@ -7377,6 +7377,7 @@ function bindStudioQuestion(item,card,form,view){
     saved=true;
     if(closes) clearLaterRequest();
     confirmReviewDraft(draftKey,submittedDraft,confirmedReviewWords(data,result),form);
+    if(action==='answer' && result.words_saved && parent!==window) parent.postMessage('for-you-completed',location.origin);
    },
    saved:()=>{},
    refused:code=>{if(action==='later' && code==='parking-deadline-passed') clearLaterRequest();},

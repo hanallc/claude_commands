@@ -22,7 +22,7 @@ from scripts.lib import file_lock, transcripts
 from scripts.message import rca
 from scripts.production import investigation, refused_actions, staff, stall_watch, the_list, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
-from scripts.review_links import review_events, review_items
+from scripts.review_links import answer_sources, review_events, review_items
 
 NOW = datetime(2026, 12, 5, 14, tzinfo=timezone.utc).timestamp()
 MINUTE = 60
@@ -305,6 +305,35 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertIn("Cannot read the List.", errors.getvalue())
         self.assertEqual(output.getvalue(), "")
         self.assertIn(self.identity("move"), self.pending())
+        saved, = self.questions()
+
+        self.file("move")
+        self.file("move")
+
+        self.assertEqual(self.questions(), [saved])
+        route = the_list.exchange_reservation(review_items.question_record_key(saved))
+        assert isinstance(route, the_list.ExchangeDestination)
+        filed, = the_list.records(route.destination.keeper, include_closed=True)
+        self.assertEqual(filed.number, route.destination.number)
+
+    def test_scan_files_an_old_open_question_once(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        with patch.object(answer_sources, "file_saved_question"):
+            self.file("move")
+        saved, = self.questions()
+        key = review_items.question_record_key(saved)
+        self.assertIs(the_list.exchange_reservation(key), the_list.NextNumber.AVAILABLE)
+
+        with patch.object(answer_sources, "file_saved_question", wraps=answer_sources.file_saved_question) as file:
+            self.scan()
+            self.scan()
+        file.assert_called_once_with(saved, self.members, required=True)
+        self.assertEqual(self.questions(), [saved])
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        filed, = the_list.records(route.destination.keeper, include_closed=True)
+        self.assertEqual(filed.number, route.destination.number)
+        self.assertTrue(the_list.has_open_question_to_nate(filed))
 
     def test_resume_retries_studio_filing_after_the_source_closes(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
@@ -328,6 +357,36 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual([event.words for event in review_events.decode(
             self.questions()[0].item.get("review_log", ""))], ["work resumed"])
         self.assertEqual(self.pending(), "")
+
+    def test_resume_all_closes_new_work_if_an_old_studio_update_fails(self) -> None:
+        self.call("old", "mv old new", NOW - MINUTE)
+        self.file("old")
+        old, = self.questions()
+        self.call("new", "mv draft archive", NOW - 30)
+        self.file("new")
+        new, = [record for record in self.questions() if record.path != old.path]
+        with (patch.object(answer_sources, "file_saved_question", side_effect=OSError("Cannot update the old item.")),
+              redirect_stderr(io.StringIO())):
+            with staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW):
+                self.assertEqual(refused_actions.main(["resumed", self.identity("old")]), 1)
+        self.assertEqual(update_registration.read_question_record(old.path, old.owner).status, "closed")
+        file = answer_sources.file_saved_question
+
+        def fail_old(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *, required: bool = False) -> None:
+            if record.path == old.path:
+                raise OSError("Cannot update the old item.")
+            file(record, members, required=required)
+
+        with (patch.object(answer_sources, "file_saved_question", side_effect=fail_old),
+              redirect_stderr(io.StringIO()) as errors):
+            self.run_command("resumed", "--all")
+        self.assertIn("Cannot update the old item.", errors.getvalue())
+        self.assertEqual(update_registration.read_question_record(new.path, new.owner).status, "closed")
+        self.assertEqual(self.pending(), "")
+        route = the_list.exchange_reservation(review_items.question_record_key(new))
+        assert isinstance(route, the_list.ExchangeDestination)
+        self.assertIs(the_list.load(route.destination.keeper, f"L{route.destination.number}").state,
+                      the_list.ItemState.CLOSED)
 
     def test_file_requires_the_action_why_and_two_answers_on_one_error_line(self) -> None:
         valid = self.file_words("move")

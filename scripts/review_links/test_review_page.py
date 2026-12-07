@@ -391,7 +391,28 @@ class ReviewPageTests(unittest.TestCase):
         snapshot = review_page.build_snapshot(self.root)
         self.assertIsInstance(snapshot.records[key].source, review_items.QuestionSource)
         self.assertEqual(sum(entry['key'] == key for entry in snapshot.entries), 1)
-        self.assertTrue(any('The question has no Studio reservation.' in notice for notice in snapshot.action_notices))
+        self.assertFalse(any('Studio' in notice or question.path.name in notice for notice in snapshot.action_notices))
+
+    def test_studio_opens_a_refusal_before_the_snapshot_sees_the_filing(self) -> None:
+        with patch.object(answer_sources, 'file_saved_question'):
+            question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        retained = cache.get()
+        update_registration.file_open_refusal_in_studio(question, staff.snapshot())
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        address = f'{route.destination.keeper}/L{route.destination.number}'
+        self.assertFalse(review_page.studio_question_open(retained.records[key]))
+
+        with self.assertRaises(LookupError):
+            _ = cache.studio_inline_body(retained, key, f'{route.destination.keeper}/L999')
+        body, version = cache.studio_inline_body(retained, key, address)
+
+        self.assertIn(b'value="answer"', body)
+        self.assertEqual(cache.get().version, version)
+        self.assertTrue(review_page.studio_question_at(cache.get().records[key], address))
 
     def test_refusal_question_answer_reaches_a_standalone_unit(self) -> None:
         producer = fixture_member('producer', name='standalone-producer')

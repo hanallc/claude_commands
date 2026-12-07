@@ -22,6 +22,7 @@ from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import change_page, for_you, for_you_page, item_links, page_frame, review_submissions
 from scripts.review_links.list_page_test_support import ListPageFixture, NOW, OWNER
 from scripts.review_links.test_page_frame import window_probe_results
+from scripts.statusline import rebuild_row
 
 
 class ForYouPageTests(unittest.TestCase):
@@ -297,7 +298,9 @@ class ForYouStudioTests(ListPageFixture):
         snapshot = for_you.read(self.root / "config/statusline.conf", include_running_revision=False)
         row, = [row for row in snapshot.open_rows if row.is_question_card]
         self.assertTrue(row.question_href)
-        with (patch.object(for_you, "read_for_console", return_value=for_you.ForYouSnapshot((row,), (), members=members)),
+        with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
+                                      "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
               patch.object(change_page, "send_to_staff", return_value="sent"),
               patch.object(review_submissions, "move_reply_proofs"), self.studio_review_server() as origin):
             browser = self.firefox()
@@ -374,6 +377,17 @@ form.querySelector('textarea').value='Keep the draft beside the source.';
 form.querySelector('[value="answer"]').click();
 """
                 self.assertEqual(run(submit), 200)
+                removed = r"""
+const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
+const observer=new MutationObserver(check);
+const timer=setTimeout(()=>{observer.disconnect();done(false);},10000);
+function check(){
+ if(cards.querySelector('[data-action^="question/"]') || cards.dataset.count!=='0') return;
+ clearTimeout(timer);observer.disconnect();done(true);
+}
+observer.observe(cards,{childList:true,attributes:true});check();
+"""
+                self.assertIs(run(removed), True)
         closed = update_registration.read_question_record(question.path, question.owner)
         self.assertEqual(closed.status, "closed")
         self.assertIn("Keep the draft beside the source.", closed.item.get("review_log", ""))

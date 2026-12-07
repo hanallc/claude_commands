@@ -51,6 +51,8 @@ def _item_targets(rows: tuple[for_you.ForYouRow, ...],
 
 
 def question_link(row: for_you.ForYouRow) -> str:
+    if not row.question_href and row.key.startswith("question/"):
+        return '<p role="status">The Studio question is not ready.</p>'
     address = urlsplit(row.question_href)
     if not (address.netloc or address.scheme) and address.path in ("/console/list.html", page_frame.STUDIO_PAGE_PATH):
         item = parse_qs(address.fragment).get("item", [""])[0]
@@ -65,7 +67,7 @@ def question_link(row: for_you.ForYouRow) -> str:
             target = item_links.ItemLinkTarget(keeper, int(number[1:]), row.title, closed=False)
             href = page_frame.STUDIO_PAGE_PATH + target.fragment(only_item=True)
             label = "Open Go ask" if row.key.startswith("list-go/") else "Open question"
-            return f'<a data-review-item-link="" aria-haspopup="dialog" href="{html.escape(href, quote=True)}">{label}</a>'
+            return item_links.studio_dialog_link(href, label, review_overlay=True)
     return '<p role="status">The Studio item is unavailable.</p>'
 
 
@@ -350,7 +352,8 @@ SCRIPT = r'''(() => {
  cards.querySelector('[data-for-you-retry]').addEventListener('click',()=>live.refresh());
  addEventListener('focus',()=>live.refresh());
  addEventListener('message',event=>{
-  if(event.source===parent && event.origin===location.origin && event.data==='for-you-completed') live.refresh(true);
+  if(event.origin===location.origin && event.data==='for-you-completed' &&
+     (event.source===parent || event.source===bugFrame.contentWindow)) live.refresh(true);
  });
  drawCards();
 })();'''

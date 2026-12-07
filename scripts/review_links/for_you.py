@@ -453,8 +453,6 @@ def _refusal_question_paths(sources: list[Path], unavailable: list[UnavailableSo
 
 def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
                            unavailable: list[UnavailableSource]) -> list[ForYouRow]:
-    from scripts.production import the_list
-
     rows: list[ForYouRow] = []
     for path in _refusal_question_paths(sources, unavailable):
         try:
@@ -467,16 +465,13 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
         key = update_registration.staff_question_source_key(question)
         href = ""
         try:
-            route = the_list.exchange_reservation(key)
-            if isinstance(route, the_list.ExchangeDestination):
-                destination = route.destination
+            saved = update_registration.refusal_studio_item(question, sources=sources)
+            if saved is not None:
+                destination, _ = saved
                 href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(
                     destination.keeper, destination.number, only_item=True)
-            else:
-                unavailable.append(UnavailableSource(
-                    f"Studio destination for {path.name}", "The question has no Studio reservation.", partial=True))
-        except (OSError, ValueError) as error:
-            unavailable.append(UnavailableSource(f"Studio destination for {path.name}", str(error), partial=True))
+        except (OSError, ValueError):
+            unavailable.append(UnavailableSource("Studio", "The question link could not be read."))
         rows.append(ForYouRow(key, "action", question.item["text"], "", "", "",
                               names.get(question.asker, question.asker), question.item.get("question", ""),
                               "", question.item["since"], "open", "automatic", "",
@@ -821,7 +816,7 @@ def read(config: Path | None = None, *,
     count = _open_count(actions_count, requests_count, compared_count)
     if not isinstance(count, UnavailableOpenCount):
         count = replace(count, value=count.value - len(cleared) + len(refusal_rows))
-        if refusal_failures:
+        if any(failure.partial for failure in refusal_failures):
             parts = count.affected_parts if isinstance(count, PartialOpenCount) else (
                 count.kept_parts if isinstance(count, StaleOpenCount) else ())
             count = PartialOpenCount(count.value, (*parts, ForYouCountPart.REFUSAL_QUESTIONS))

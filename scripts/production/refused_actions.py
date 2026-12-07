@@ -436,8 +436,22 @@ def scan(job: RefusalScan, members: staff.StaffSnapshot) -> None:
     with file_lock.exclusive(job.folder / ".scan.lock", wait=False) as lock:
         if lock is file_lock.LockResult.BUSY:
             return
+        _file_open_questions(job, members)
         _scan_members(job, members, notices)
     _send_notices(job, notices)
+
+
+def _file_open_questions(job: RefusalScan, members: staff.StaffSnapshot) -> None:
+    """File open refusal records that do not have a Studio item."""
+    for folder in record_store.owner_state_paths(record_store.state_root(), "questions"):
+        for path in folder.glob("question-*-refusal-*.md"):
+            if time.monotonic() >= job.deadline:
+                return
+            try:
+                record = update_registration.read_question_record(path, folder.parent.name)
+                update_registration.file_open_refusal_in_studio(record, members)
+            except (OSError, ValueError, update_registration.RegistrationFailure) as error:
+                print(f"refused-actions: cannot file an open refusal in Studio: {error}", file=sys.stderr)
 
 
 def _scan_members(job: RefusalScan, members: staff.StaffSnapshot, notices: list[RefusalNotice]) -> None:

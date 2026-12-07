@@ -221,9 +221,10 @@ def reference_numbers(markup: str) -> Iterator[int]:
         yield reference.number
 
 
-def studio_dialog_link(href: str, label: str, *, title: str = "", style: str = "") -> str:
+def studio_dialog_link(href: str, label: str, *, title: str = "", style: str = "", review_overlay: bool = False) -> str:
     """Render a link that opens a Studio item in a dialog."""
-    return (f'<a{style} data-list-linked-card aria-haspopup="dialog" href="{html.escape(href, quote=True)}"'
+    hook = 'data-review-item-link=""' if review_overlay else 'data-list-linked-card'
+    return (f'<a{style} {hook} aria-haspopup="dialog" href="{html.escape(href, quote=True)}"'
             + (f' title="{html.escape(title, quote=True)}"' if title else '') + f'>{label}</a>')
 
 

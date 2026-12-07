@@ -29,7 +29,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff, the_list, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.rebuild import need
-from scripts.review_links import change_browser, change_page, console, for_you, for_you_page, page_frame, review_items, review_page, staff_names
+from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, for_you_page, page_frame, review_items, review_page, staff_names
 from scripts.statusline import for_you_count, rebuild_row
 from scripts.whoami import github_unlock
 
@@ -106,8 +106,20 @@ class ForYouTests(unittest.TestCase):
         staff_file = self.root / "staff.json"
         _ = staff_file.write_text(json.dumps({"schema": 1, "rows": [member.to_json() for member in members.rows]}))
         now = datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles"))
+        with (patch.object(staff, "snapshot", return_value=members),
+              patch.object(answer_sources, "file_saved_question")):
+            old = self.file_refusal(unit, now)
+        waiting = for_you.read(self.config, members=members, include_running_revision=False)
+        self.assertEqual(waiting.open_count, for_you.KnownOpenCount(1))
+        self.assertEqual(waiting.unavailable, ())
+        markup = for_you_page._render(waiting, 0, 0, "", 15, 15).decode()  # pyright: ignore[reportPrivateUsage]
+        self.assertIn('data-count="1" data-count-confirmed', markup)
+        self.assertIn('The Studio question is not ready.', markup)
+        self.assertIn('data-for-you-partial role="status" hidden', markup)
+        self.assertIn('data-for-you-sources role="status" hidden', markup)
         with patch.object(staff, "snapshot", return_value=members):
             question = self.file_refusal(unit, now)
+        self.assertEqual(question, old)
         snapshot = for_you.read(self.config, members=members, include_running_revision=False)
         row, = snapshot.open_rows
         self.assertEqual(snapshot.open_count, for_you.KnownOpenCount(1))
