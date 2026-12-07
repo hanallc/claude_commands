@@ -4370,9 +4370,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(503, reply)
         elif isinstance(result, accounts_page.ContextWindowSaved):
             self.json_response(200, {"state": "saved", "window": result.window, "notice": result.notice})
+        elif isinstance(result, accounts_page.MoveCapacityRefused):
+            self.accounts_post_failure(400, result.reason, {"state": "capacity-refused", "reason": result.reason})
         elif isinstance(result, (accounts_page.Refused, accounts_page.SaveFailed)):
             status = 400 if isinstance(result, accounts_page.Refused) else 503
-            if action == move_fields and not isinstance(result, accounts_page.MoveCapacityRefused):
+            if action == move_fields:
                 self.accounts_post_failure(status, result.reason, {})
             elif action in (move_fields, save_fields, reset_fields, clear_fields, clear_moves_fields, context_fields):
                 self.accounts_post_failure(status, result.reason, {"reason": result.reason})

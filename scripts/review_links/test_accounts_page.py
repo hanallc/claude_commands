@@ -5044,6 +5044,7 @@ const realFetch=fetch;
 const posts=[];
 window.fetch=(path,options)=>options?.method==='POST'
  ? (posts.push(options),Promise.resolve({ok:false,status:400,json:async()=>({
+  state:'capacity-refused',
   reason:'claude4 has 0% left this week. The showrunners cannot move to it now.'
  })})) : realFetch(path,options);
 </script>"""
@@ -5077,12 +5078,13 @@ window.fetch=(path,options)=>options?.method==='POST'
   check(meters.querySelector('.move-all').textContent==='0.4%' &&
    meters.querySelector('.move-fable').textContent==='0.4%','both meters show positive balances below 1%');
   save.click();await new Promise(resolve=>setTimeout(resolve,0));
-  check(posts.length===1 && field('[data-move-error]').textContent===
-   'claude4 has 0% left this week. The showrunners cannot move to it now.',
-   'a stale page shows the server refusal');
-  check(save.disabled,'the stale Move now stays disabled');
+  blocked('claude4 has 0% left this week. The showrunners cannot move to it now.',
+   'a stale page shows the server refusal in the hint');
+  check(posts.length===1 && field('[data-move-error]').hidden,'the server refusal appears once');
   save.click();check(posts.length===1,'Save does not repeat the refused request');
-  timing('reset').click();check(!save.disabled,'the same target can still be scheduled');
+  timing('reset').click();
+  check(!save.disabled && field('[data-move-error]').hidden && hint.textContent.includes('resets.'),
+   'changing timing clears the refusal for the same target');
   timing('now').click();check(save.disabled,'the refusal applies when returning to Move now');
   field('[data-move-cancel]').click();start('producers');
   target('claude3').click();timing('now').click();

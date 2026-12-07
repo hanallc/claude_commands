@@ -17,7 +17,7 @@ import sys
 import time
 from typing import Literal, TypedDict, cast
 
-from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, role_activity, session_state
+from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, refusals, role_activity, session_state
 from scripts.hooks import context_usage
 from scripts.lib import atomic_file, autocompact, conf, file_lock, live_settings, models_registry, registry_rows, waiting_rows
 from scripts.production import staff
@@ -1013,10 +1013,11 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             "enabled": 1 if credit_use else None,
         }
         if row.tool == "claude":
+            empty_families: frozenset[refusals.ModelFamily] = frozenset({refusals.FABLE_FAMILY}) if fable == 0 else frozenset()
             denied: dict[accounts.ClaudeGroup, str] = {
                 group: refusal.reason for group in accounts.CLAUDE_GROUPS
                 if (refusal := accounts.hand_move_capacity_refusal(group, label, row.weekly_left_percent == 0,
-                                                                   fable == 0, role_families.get(group, frozenset())))
+                                                                   empty_families, role_families.get(group, frozenset())))
             }
             if denied:
                 move_refusals[label] = denied
@@ -3869,6 +3870,7 @@ async function submitMoveDialog(){
  for(const control of controls) control.disabled=true;
  let accepted=false;
  let busy=false;
+ let capacityRefused=false;
  let reason='';
  try{
   const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
@@ -3878,7 +3880,8 @@ async function submitMoveDialog(){
   accepted=response.ok && result?.state==='saved';
   if(!response.ok && (!now || response.status===400) && typeof result?.reason==='string'){
    reason=result.reason;
-   if(now) (moveRefusals[target] ??= {})[group]=reason;
+   capacityRefused=now && result.state==='capacity-refused';
+   if(capacityRefused) (moveRefusals[target] ??= {})[group]=reason;
   }
  }catch{
   // Use the action's message for a failed request.
@@ -3887,6 +3890,7 @@ async function submitMoveDialog(){
   updateMoveWhen();
   moveSaving=false;moveForm.removeAttribute('aria-busy');
   if(accepted){closeMoveDialog();void updates.refresh(true);}
+  else if(capacityRefused){positionMoveDialog();moveWhenChoice('now').focus({preventScroll:true});}
   else showMoveFailure(now,busy,focused,reason);
  }
 }

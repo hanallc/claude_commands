@@ -11217,6 +11217,70 @@ class PickerTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), before)
         move.assert_not_called()
 
+    def test_mac_console_move_checks_capacity_before_reusing_a_selection(self) -> None:
+        path = self.groups()
+        selected = accounts.set_group_account("units", "claude3", why="another move selected the target")
+        reading = accounts.read_role_map(fresh=True)
+        before = path.read_bytes()
+        self.reading("Claude", "third@example.invalid", 0, 1)
+        target = accounts.MoveTargetReady(accounts.NamedAccount("claude3", accounts.account_dir("claude3")))
+        requests: list[tuple[str, ...]] = []
+
+        def remote(arguments: tuple[str, ...]) -> str:
+            if arguments[0] in ("group-completion-paused", "member-pins-current"):
+                return "no"
+            self.assertEqual(arguments[0], "role-map-write")
+            requests.append(arguments)
+            with patch.object(role_map, "is_role_map_host", return_value=True):
+                code, output, error = self.group_cli(*arguments)
+            self.assertEqual((code, error), (0, ""))
+            return output
+
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=remote),
+              patch.object(accounts, "read_role_map", return_value=reading),
+              patch.object(accounts, "check_move_target", return_value=target),
+              patch.object(accounts, "group_move_members") as members,
+              patch.object(moves, "record_console_group_refusal") as record):
+            result = accounts.move_group("units", "claude3", initiator=moves.MoveInitiator.CONSOLE)
+        reason = "claude3 has 0% left this week. The units cannot move to it now."
+        self.assertEqual(result, accounts.MoveRefused(reason))
+        self.assertEqual([request[2:] for request in requests],
+                         [("--check-move-capacity", "--reuse-move-selection", selected.move_id)])
+        self.assertEqual(path.read_bytes(), before)
+        members.assert_not_called()
+        record.assert_called_once_with("units", "claude3", reason)
+
+    def test_mac_console_move_returns_a_refusal_when_the_forwarded_write_times_out(self) -> None:
+        path = self.groups()
+        reading = accounts.read_role_map(fresh=True)
+        before = path.read_bytes()
+        target = accounts.MoveTargetReady(accounts.NamedAccount("claude3", accounts.account_dir("claude3")))
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=subprocess.TimeoutExpired("ssh", 20)) as ssh,
+              patch.object(accounts, "read_role_map", return_value=reading),
+              patch.object(accounts, "check_move_target", return_value=target),
+              patch.object(accounts, "register_group_batch"),
+              patch.object(accounts, "finish_group_batch"),
+              patch.object(accounts, "group_move_members") as members,
+              patch.object(moves, "record_console_group_refusal") as record):
+            result = accounts.move_group("units", "claude3", initiator=moves.MoveInitiator.CONSOLE)
+        reason = "accounts: natedev refused units → claude3"
+        self.assertEqual(result, accounts.MoveRefused(reason))
+        ssh.assert_called_once()
+        self.assertEqual(ssh.call_args.args[0][2:], ("--check-move-capacity",))
+        self.assertEqual(path.read_bytes(), before)
+        members.assert_not_called()
+        record.assert_called_once_with("units", "claude3", reason)
+
+    def test_console_move_matches_an_empty_meter_to_the_roles_model_family(self) -> None:
+        opus = refusals.ModelFamily("opus")
+        empty = frozenset({opus})
+        self.assertIsNone(accounts.hand_move_capacity_refusal("units", "claude3", False, empty,
+                                                             frozenset({refusals.FABLE_FAMILY})))
+        self.assertEqual(accounts.hand_move_capacity_refusal("units", "claude3", False, empty, empty),
+                         accounts.MoveRefused("claude3 has no Opus capacity left (0%). The units run on Opus and cannot move to it now."))
+
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_status_starts_with_the_table_and_keeps_groups_in_role_cells(self) -> None:
         _ = self.groups()

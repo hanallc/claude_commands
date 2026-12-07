@@ -19309,7 +19309,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
 
     def test_accounts_move_now_refuses_the_latest_empty_quota_for_the_roles_model(self) -> None:
         from scripts.accounts import accounts, next_moves
-        from scripts.agents import stop_resume
+        from scripts.agents import pane_record, restart, stop_resume
 
         directory = self.root / ".claude2"
         registry = self.root / "models.conf"
@@ -19329,18 +19329,26 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
               patch.object(next_moves, "read_next_moves", return_value=()),
               patch.object(stop_resume, "detach", return_value=self.root / "move.log") as detach,
               redirect_stderr(StringIO())):
+            producer = fixture_member("producer", name="active-producer")
             for group, model, left, reason in (
                 ("showrunners", "opus", 0, "claude2 has 0% left this week. The showrunners cannot move to it now."),
                 ("producers", "opus", 60, "claude2 has no Fable capacity left (0%). The producers run on Fable and cannot move to it now."),
                 ("showrunners", "fable", 60, "claude2 has no Fable capacity left (0%). The showrunners run on Fable and cannot move to it now."),
             ):
                 with self.subTest(group=group, model=model, left=left):
-                    _ = registry.write_text("[claude.families]\nfable=fable\nopus=opus\n\n[roles]\n"
-                                            + f"producer=claude:fable:medium\nshowrunner=claude:{model}:high\n")
+                    _ = registry.write_text(
+                        "[claude.families]\nfable=fable\nopus=opus\n[claude.agents]\nfable=medium\nopus=high\n"
+                        + "[producer_defaults]\nmodel=claude:fable:medium\n[roles]\n"
+                        + f"producer.active-producer=claude:opus:high\nshowrunner=claude:{model}:high\n")
+                    if group == "producers":
+                        entry = pane_record.launch("w1:p1", str(producer.current_session), str(self.root), {},
+                                                   ["claude", "--model", "opus"])
+                        _, _, arguments = restart.producer_resume(producer, entry)
+                        self.assertEqual(arguments[arguments.index("--model") + 1], "fable")
                     usage_store.write({store_key: {"weekly": {**weekly, "left": left},
                                                    "weekly_fable": {**weekly, "left": 0}}})
                     status, body = self.post(accounts_page.PAGE_PATH, f"group={group}&move_now=claude2", origin=origin)
-                    self.assertEqual((status, json.loads(body)), (400, {"reason": reason}))
+                    self.assertEqual((status, json.loads(body)), (400, {"state": "capacity-refused", "reason": reason}))
             detach.assert_not_called()
 
             _ = registry.write_text("[claude.families]\nfable=fable\nopus=opus\n\n[roles]\nshowrunner=claude:opus:high\n")
@@ -19360,7 +19368,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                     status, body = self.post(accounts_page.PAGE_PATH, "group=showrunners&move_now=claude2", origin=origin)
                     self.assertEqual(status, expected_status)
                     if expected_status == 400:
-                        self.assertEqual(json.loads(body), {"reason":
+                        self.assertEqual(json.loads(body), {"state": "capacity-refused", "reason":
                             "claude2 has no Fable capacity left (0%). The showrunners run on Fable and cannot move to it now."})
                         detach.assert_not_called()
                     else:

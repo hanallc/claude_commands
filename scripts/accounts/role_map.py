@@ -782,6 +782,14 @@ def _recover_locked_role_history(history: Path) -> None:
             _ = worker_names.migrate_locked_journal(source, history)
 
 
+def forward_role_map_write(change: RoleMapChange, *options: str) -> str:
+    """Send a selection request to the authority and report transport failures."""
+    try:
+        return ssh_role_map(("role-map-write", json.dumps(_change_document(change), sort_keys=True), *options))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise RoleMapWriteRefused(f"accounts: {ROLE_MAP_HOST} refused {change.role} → {change.label}") from error
+
+
 def write_role_map(
     change: RoleMapChange | WorkersClaudeRouteChange, *,
     resolve_legacy_group_source: LegacyGroupSourceResolver = _no_legacy_group_source,
@@ -792,10 +800,7 @@ def write_role_map(
         return
     source = named_move_source(change.role, change.cause, change.why)
     if not is_role_map_host():
-        try:
-            _ = ssh_role_map(("role-map-write", json.dumps(_change_document(change), sort_keys=True)))
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            raise RoleMapWriteRefused(f"accounts: {ROLE_MAP_HOST} refused {change.role} → {change.label}") from error
+        _ = forward_role_map_write(change)
     else:
         history = groups_file().with_name("roles.jsonl")
         try:
