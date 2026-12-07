@@ -25,7 +25,7 @@ from uuid import UUID, uuid4
 
 from scripts.accounts import accounts
 from scripts.agents import worker_lifecycle
-from scripts.production import add_showrunner, production_doc
+from scripts.production import add_showrunner
 from scripts.production.production_doc import ProductionDocument, read_new_production, read_production
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.production import showrunners
@@ -35,7 +35,7 @@ from scripts.herdr import herdr, herdr_types
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.herdr.fake_herdr import CommandResponse
 
-from scripts.production.add_showrunner_test_support import AddShowrunnerFixture, SCRIPT, write_guard_proof
+from scripts.production.add_showrunner_test_support import AddShowrunnerFixture, SCRIPT
 from scripts.production.add_unit_test_support import LINUX_LAUNCHER_CLI, fixture_claude_pane_launch
 
 
@@ -217,8 +217,6 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         native = fixture_runtime_id(f"{name}-starting") if recorded_owner else "cfc4564d-fed3-5803-9a4c-e3119733bb53"
         document = self.doc(name)
         host = "natedev"
-        if recorded_owner:
-            write_guard_proof(self.root, Path(self.env["SHOWRUNNER_STATE_DIR"]), document.parent)
         self.starts(native, registers=name)
         class NativeCallbackInterrupted(BaseException):
             """The backend was observed before this launcher process ended."""
@@ -231,7 +229,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         before = self.staff.staff_file.read_bytes()
         interruption = (patch.object(staff, "set_home", side_effect=NativeCallbackInterrupted("stopped after saving launch"))
                         if home_write_fails else patch.object(add_showrunner, "ensure_staff_showrunner", side_effect=interrupted))
-        with interruption, patch.object(production_doc, "GUARD_REPOSITORY", document.parent):
+        with interruption:
             with self.assertRaisesRegex(NativeCallbackInterrupted, "stopped after saving launch"):
                 first = self.run_command(name)
                 self.fail(first.stdout + first.stderr)
@@ -268,8 +266,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             transcript = identity.config_dir / "projects/fixture" / f"{identity.session_id}.jsonl"
             transcript.parent.mkdir(parents=True, exist_ok=True)
             write_text_atomic(transcript, '{}\n')
-        with patch.object(production_doc, "GUARD_REPOSITORY", document.parent):
-            recovered = self.run_command(name)
+        recovered = self.run_command(name)
         self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
         starts = self.claude_arguments()
         self.assertEqual(len(starts), 2, recovered.stdout + recovered.stderr)
