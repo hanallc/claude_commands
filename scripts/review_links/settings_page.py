@@ -13,7 +13,7 @@ from math import ceil
 from typing import TypedDict, cast
 
 from scripts.lib import atomic_file, conf, file_lock, user_zone
-from scripts.review_links import console_theme, console_tune, page_frame, record_table, send_hold, setting_controls
+from scripts.review_links import console_theme, console_tune, page_frame, record_table, send_hold, setting_controls, settings_zone
 from scripts.whoami import github_unlock
 
 PAGE_PATH = "/console/settings.html"
@@ -400,17 +400,17 @@ def render(root: Path, config: conf.ConfigRead, token: str) -> bytes:
     form = (f'<form method="post" action="{PAGE_PATH}" class="card" id="undo-time">'
             + f'<input type="hidden" name="token" value="{html.escape(token, quote=True)}">'
             + control + page_frame.action_failure("settings-error") + '</form>')
-    return _document(_theme_form(theme(root), token) + form + _studio_closed_form(studio_shows_closed(root), token)
-                     + unlock_card(),
+    return _document(_theme_form(theme(root), token) + settings_zone.form(PAGE_PATH, token)
+                     + form + _studio_closed_form(studio_shows_closed(root), token) + unlock_card(),
                      page_frame.HELD_SEND_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + THEME_SCRIPT
-                     + setting_controls.SCRIPT + SCRIPT + STUDIO_CLOSED_SCRIPT + UNLOCK_SCRIPT)
+                     + settings_zone.SCRIPT + setting_controls.SCRIPT + SCRIPT + STUDIO_CLOSED_SCRIPT + UNLOCK_SCRIPT)
 
 
 def _document(content: str, script: str = "") -> bytes:
     return ('''<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Settings</title><style>'''
             + console_theme.CSS + page_frame.STYLE + '</style>' + record_table.STYLE + '<style>'
-            + setting_controls.STYLE + STYLE
+            + setting_controls.STYLE + STYLE + settings_zone.STYLE
             + '</style></head><body><main><h1 class="page-title">Settings</h1>'
             + content + '</main><script>' + script
             + page_frame.CONSOLE_READY_SCRIPT + '</script></body></html>').encode("utf-8")

@@ -29,6 +29,8 @@ import shlex
 import subprocess
 import sys
 import unicodedata
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from zoneinfo import ZoneInfo, available_timezones
@@ -190,25 +192,45 @@ def drain(checkout: Path | None, *, pulled: PurePosixPath | None) -> list[str]:
     return [f"mac: took the {change.label} change queued at {change.since}; message {summary}"]
 
 
-def set_zone(name: str) -> int:
-    """Write the zone live on both machines and tell every session; the row waits for main."""
+@dataclass(frozen=True)
+class ZoneChange:
+    """The active zone, the zone it replaced, and the notice result."""
+
+    current: str
+    previous: str
+    delivered: bool
+
+
+class ZoneChanged(Refusal):
+    """Another change replaced the zone before Undo."""
+
+
+def change_zone(name: str, *, report: Callable[[str], None], expected: str = "") -> ZoneChange:
+    """Save the zone now, notify the sessions, and leave the row for main."""
     if platform.system() == "Darwin":
         raise Refusal("run /zone on natedev: the Mac pulls ~/.claude main from there")
     zone = resolve(name)
     checkout = checkout_of(config.path(STEM))
-    print(f"zone: {describe(zone)}")
+    report(f"zone: {describe(zone)}")
     delivered = True
     label = datetime.now(ZoneInfo(zone)).tzname() or zone
     message = f"{SUBJECT}{zone}): set with /zone ({label})"
-    saved = live_settings.stage_save(live_settings.WaitingChange(STEM, KEY, zone, message))
+    def undo_message(current: str) -> str:
+        if current != expected:
+            raise ZoneChanged("The time zone changed again. Select a city to change it.")
+        return message
+
+    saved = live_settings.stage_save(live_settings.WaitingChange(STEM, KEY, zone, message),
+                                     describe=undo_message if expected else None)
+    before = zone
     if isinstance(saved, live_settings.UnchangedSave):
-        print("was: the same; nothing to change")
+        report("was: the same; nothing to change")
     else:
         before = saved.replaced_value
-        print(f"was: {before}")
-        print(f"live now: {KEY}={zone}")
+        report(f"was: {before}")
+        report(f"live now: {KEY}={zone}")
         mac = live_settings.write_mac(STEM, KEY, zone, order=saved.order)
-        print(mac)
+        report(mac)
         if not isinstance(mac, live_settings.MacWriteSuperseded):
             text = notice(zone, before)
             if mac.startswith("mac: live now"):
@@ -218,12 +240,17 @@ def set_zone(name: str) -> int:
                 queue(main_publish.PendingMacPull(label=zone, text=text, since=since, reason=mac))
                 _ = mac_wake.start()
                 delivered, summary = broadcast(text, here=True)
-            print(f"broadcast: {summary}")
+            report(f"broadcast: {summary}")
     if not isinstance(saved, live_settings.UnchangedSave):
-        print("main: waiting; the next merge or the notes timer adds this row")
+        report("main: waiting; the next merge or the notes timer adds this row")
     for line in drain(checkout, pulled=None):
-        print(line)
-    return 0 if delivered else 1
+        report(line)
+    return ZoneChange(zone, before, delivered)
+
+
+def set_zone(name: str) -> int:
+    """Save the zone and return the CLI status."""
+    return 0 if change_zone(name, report=print).delivered else 1
 
 
 def show() -> int:

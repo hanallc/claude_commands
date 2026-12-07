@@ -131,6 +131,50 @@ class ThemeTests(TestCase):
         self.assertIn(':root[data-theme="contrast"] a{color:var(--accent);text-decoration:underline}', console_theme.TOKENS)
 
 
+class TimeZoneMenuTests(TestCase):
+    def test_ordered_city_letters_filter_the_menu_and_enter_chooses_the_first_match(self) -> None:
+        config = conf.read(Path(__file__).resolve().parents[2] / "config/review_links.conf")
+        with (TemporaryDirectory() as folder, patch.dict(os.environ, {"USER_ZONE": "America/New_York"}),
+              patch.object(settings_page, "unlock_card", return_value="")):
+            page = settings_page.render(Path(folder), config, "fixture-token")
+        probe = br"""<script>
+(async()=>{
+ const failures=[], picker=document.getElementById('time-zone-picker');
+ try{
+  let selected;
+  const realFetch=window.fetch;
+  window.fetch=async(url,options)=>{
+   if(!url.endsWith('/console/settings.html')) return realFetch(url,options);
+   selected=new URLSearchParams(options.body).get('zone');
+   return {ok:true,json:async()=>({zone:selected,remaining_seconds:0,processing_seconds:0})};
+  };
+  picker.click();
+  const search=document.getElementById('time-zone-search');
+  const visible=()=>Array.from(document.querySelectorAll('#time-zone-cities button:not([hidden])'));
+  const filter=value=>{search.value=value; search.dispatchEvent(new Event('input'));};
+  if(document.activeElement!==search) failures.push('The search did not receive focus.');
+  filter('Ls ngls');
+  const first=visible()[0];
+  if(first?.dataset.zone!=='America/Los_Angeles') failures.push('The ordered letters did not match Los Angeles.');
+  if(!/^\d{2}:\d{2}\s+\S+/.test(first?.querySelector('time').textContent)) failures.push('The result has no local time.');
+  filter('zzzzzz');
+  if(visible().length || document.getElementById('time-zone-empty').hidden) failures.push('The list did not clear.');
+  filter('Ls ngls');
+  search.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+  await new Promise(requestAnimationFrame);
+  if(selected!=='America/Los_Angeles' || picker.dataset.zone!==selected) failures.push('Enter did not choose the first city.');
+  picker.click();
+  filter('nw yrk');
+  visible()[0]?.click();
+  await new Promise(requestAnimationFrame);
+  if(selected!=='America/New_York' || picker.dataset.zone!==selected) failures.push('The city button did not choose its zone.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe + b"</body>")), [[]])
+
+
 class GitHubUnlockCardTests(TestCase):
     def test_the_card_shows_the_days_slider_and_each_machine(self) -> None:
         home = Path(self.enterContext(TemporaryDirectory()))

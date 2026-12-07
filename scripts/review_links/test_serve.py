@@ -85,7 +85,8 @@ from scripts.review_links import (
     placement_disk, review_actions, review_events, review_later, review_page, review_items, review_save_bug, send_hold, serve,
     settings_page, studio_page, test_review_page,
 )
-from scripts.lib import atomic_file, conf, file_lock, models_registry, process_group, process_start, scratch, session_folder, user_zone
+from scripts.lib import atomic_file, conf, file_lock, live_settings, models_registry, process_group, process_start, scratch, session_folder, user_zone, zone
+from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.process_group import run_process_group
 from scripts.lib.socket_test_support import browser_socket_environment
 from scripts.lib.process_supervisor import launch as launch_process
@@ -1888,6 +1889,52 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.held_http("POST", recent)[::2], (200, {"outcome": "undone"}))
             self.assertEqual(self.held_http("POST", recent)[::2], (200, {"outcome": "undone"}))
             self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 7)
+
+    def test_settings_chooses_a_time_zone_and_undo_restores_it(self) -> None:
+        before, chosen = "America/New_York", "America/Los_Angeles"
+        checkout = self.root.parent
+        git_env = fixture_git_environment(checkout)
+        _ = subprocess.run(["git", "-C", str(checkout), "init", "-q"], check=True, env=git_env,
+                           timeout=TEST_HANG_GUARD_SECS)
+        _ = write_config_fixture(conf.path("user_zone"), f"zone={before}\n")
+        _ = commit_repository(checkout, "Set the fixture zone", "config/user_zone.conf", env=git_env)
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+        token = self.server.new_item_token
+
+        def choose(name: str, token: str) -> tuple[int, dict[str, object]]:
+            body = urlencode({"zone": name, "token": token}).encode()
+            status, _, saved = self.held_http("POST", settings_page.PAGE_PATH, body, headers=form)
+            return status, saved
+
+        with (patch.dict(os.environ, {"USER_ZONE": "", "GIT_CONFIG_GLOBAL": git_env["GIT_CONFIG_GLOBAL"],
+                                     "GIT_CONFIG_NOSYSTEM": "1"}),
+              patch("platform.system", return_value="Linux"),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(live_settings, "write_mac", return_value="mac: live now") as relay,
+              patch.object(zone, "broadcast", return_value=(True, "2 sent")) as broadcast,
+              patch.object(zone, "drain", return_value=[])):
+            page = self.request(settings_page.PAGE_PATH)
+            self.assertEqual(page.status, 200, page.body)
+            self.assertLess(page.body.index(b'id="theme"'), page.body.index(b'id="time-zone"'))
+            self.assertLess(page.body.index(b'id="time-zone"'), page.body.index(b'id="undo-time"'))
+            self.assertIn(b'id="time-zone-picker" data-zone="America/New_York"', page.body)
+            self.assertEqual(choose(chosen, "bad")[0], 403)
+            self.assertEqual(choose("Los Angeles", token)[0], 400)
+            relay.assert_not_called()
+            status, saved = choose(chosen, token)
+            self.assertEqual((status, saved.get("zone"), saved.get("previous")), (200, chosen, before), saved)
+            self.assertEqual(user_zone.user_zone_name(), chosen)
+            self.assertIn(b'id="time-zone-picker" data-zone="America/Los_Angeles"',
+                          self.request(settings_page.PAGE_PATH).body)
+            undo = f'{send_hold.HOLD_PATH}/{saved["hold"]}/undo'
+            self.assertEqual(self.held_http("POST", undo)[::2], (200, {"outcome": "undone"}))
+            self.assertEqual(self.held_http("POST", undo)[::2], (200, {"outcome": "undone"}))
+            self.assertEqual(user_zone.user_zone_name(), before)
+            self.assertEqual(relay.call_args_list, [
+                call("user_zone", "zone", chosen, order=ANY), call("user_zone", "zone", before, order=ANY)])
+            self.assertEqual(broadcast.call_count, 2)
+            self.assertIn(before, live_settings.journal_path().read_text(encoding="utf-8"))
 
     def test_settings_confirms_visible_state_after_folder_sync_failure(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")

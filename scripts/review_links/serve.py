@@ -44,7 +44,7 @@ from scripts.accounts import moves
 from scripts.disks import disks_page, sessions
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
-from scripts.lib import atomic_file, conf, models_registry, scratch, session_folder, tailscale
+from scripts.lib import atomic_file, conf, models_registry, scratch, session_folder, tailscale, zone
 from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
 from scripts.lib.user_zone import user_zone
@@ -52,7 +52,7 @@ from scripts.production import change_routing, change_review, investigation, rec
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import for_you_page, org_chart
+from scripts.review_links import for_you_page, org_chart, settings_zone
 from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
@@ -4218,7 +4218,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         self.json_response(200, {"state": "read"})
 
     def settings_post(self, query: str) -> None:
-        """Save the selected Undo time, theme or Studio closed-items switch from the console form."""
+        """Save a choice from the Settings form."""
         started = time.monotonic()
         if not self.same_origin(required=True):
             self.json_response(403, {"reason": "Open Settings on this console."})
@@ -4250,6 +4250,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     self.browser_failure(503, "The switch could not be saved.", error)
                 else:
                     self.json_response(200, {"show_closed": shown})
+                return
+            if set(fields) == {"zone"} and len(fields["zone"]) == 1:
+                try:
+                    seconds = settings_page.undo_seconds(server.store_folder, conf.read("review_links"))
+                    choice = server.zone_settings.choose(fields["zone"][0], seconds)
+                except zone.Refusal as error:
+                    self.json_response(400, {"reason": str(error)})
+                except OSError as error:
+                    self.browser_failure(503, "The time zone could not be saved.", error)
+                else:
+                    self.json_response(200, {**choice, "processing_seconds": time.monotonic() - started})
                 return
             if set(fields) != {"seconds"} or len(fields["seconds"]) != 1:
                 raise ValueError("Choose one Undo time.")
@@ -4962,6 +4973,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if not isinstance(holds, FixtureSendHolds):
                 if outcome is send_hold.UndoResult.MISSING:
                     outcome = settings_page.undo(server.store_folder, hold_id)
+                if outcome is send_hold.UndoResult.MISSING:
+                    try:
+                        outcome = server.zone_settings.undo(hold_id)
+                    except (zone.Refusal, OSError, ValueError) as error:
+                        self.browser_failure(503, "The previous time zone could not be restored.", error)
+                        return
+                    if outcome is send_hold.UndoResult.ALREADY_SENT:
+                        self.json_response(409, {"reason": "The time zone change can no longer be undone."})
+                        return
                 if outcome is send_hold.UndoResult.UNDONE:
                     server.review_attempts.undo(hold_id)
         except settings_page.SettingsSyncUnconfirmed as error:
@@ -5450,6 +5470,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self.studio_build, self.studio_inputs, warm_start=initialize_review and mode is ServerMode.LIVE,
             report=journal_line if initialize_review and mode is ServerMode.LIVE else None)
         self.new_item_token: str = secrets.token_urlsafe()
+        self.zone_settings: settings_zone.ZoneSettings = settings_zone.ZoneSettings()
         self.kill_actions: kill_action.KillActions = kill_action.KillActions(
             self.store_folder, memory_feed.live_outside_kill_targets)
         self.capture_slot: threading.BoundedSemaphore = threading.BoundedSemaphore()
