@@ -1356,10 +1356,8 @@ Then it deletes copied images, the Ohio CPU gate image, and their snapshots.
 `remove-images` switches the home gates to the official image and deletes the Ohio CPU image and snapshot.
 It keeps regional stacks and copied images. The next approved `up` removes those CPU copies unless it selects replacements.
 Copied image records permit cleanup after an interrupted deployment.
-`down --workload hana` removes the old Hana machine from the identity in `hana/setup.json`. It never reads or changes the gate target.
-Without `--approve-destroy` it only lists the Spot request, box, data disk, stack, control bucket, and `nixos-hana-*` images with their live state.
-With approval it cancels the Spot request, ends the box, and deletes the disk, stack, bucket, images, and snapshots in that order.
-It then deletes the local `hana` records. A rerun skips each part that is already gone.
+`remove-images --workload hana` lists unused images from the former Hana deployment.
+With `--approve-destroy`, it removes the listed images and their unshared snapshots.
 
 ### Deploy the CPU gate image
 

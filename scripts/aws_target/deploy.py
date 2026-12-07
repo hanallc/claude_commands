@@ -36,7 +36,7 @@ from uuid import uuid4
 
 
 from scripts.aws_target.controller_lock import account_stack_lock, control_lock
-from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_retirement, hana_image, hana_removal, ledger, machines, plan_identity, plan_run, quota_requests, remote, teardown
+from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_retirement, hana_image, ledger, machines, plan_identity, plan_run, quota_requests, remote, teardown
 from scripts.aws_target.quota_amounts import REGION as REGION_NAME
 from scripts.aws_target.aws_cli import aws_error_code, command_arguments
 from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, execute_command, fetch_account_charges, fetch_spot_prices, spot_quota, largest_gate_vcpus as largest_gate_vcpus, snapshot as read_price_snapshot
@@ -1290,33 +1290,6 @@ class Deployment:
                 removed = teardown.remove_builder_image(api, self.directory) or removed
         print('remove-images: done; gates boot from the official image in the home region; no saved image remains there'
               if removed else 'remove-images: nothing to remove; gates boot from the official image in the home region')
-        return True
-
-    def hana_down(self, *, approve_destroy: bool = False) -> bool:
-        """List the old Hana parts, or remove them with approval; the gate target stays."""
-        command = 'down --workload hana'
-        self._check_credentials()
-        values = conf.read(self.settings_path)
-        try:
-            parts = hana_removal.saved_parts(self.directory, values.text('stack_name'))
-        except (OSError, ValueError) as error:
-            print(f'{command}: refused: {error}')
-            return False
-        if parts is None:
-            print(f'{command}: no Hana deployment is saved')
-            return True
-        api = self._api(replace(read_deployment_settings(self.settings_path), region=parts.region))
-        tag = (values.text('cost_explorer_tag_key'), values.text('cost_explorer_tag_value'))
-        try:
-            if not approve_destroy:
-                hana_removal.list_parts(api, parts, tag)
-                return True
-            with self._require_account_stack(command):
-                hana_removal.remove(api, parts, tag, self.directory, wait_s=values.whole('stack_wait_timeout_s'))
-        except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
-            print(f'{command}: refused: ' + self.admin.redact(str(error)))
-            return False
-        print(f'{command}: done')
         return True
 
     def remove_hana_images(self, *, approve_destroy: bool = False) -> bool:
@@ -2636,7 +2609,8 @@ def main() -> int:
     _ = parser.add_argument('--trial-instance-types-only', action='store_true',
                             help='Change only the CPU trial types. Omit the types to remove both temporary permissions.')
     _ = parser.add_argument('--image', type=Path)
-    _ = parser.add_argument('--workload', choices=('gates', 'hana', 'plan-identity'), default='gates')
+    _ = parser.add_argument('--workload', choices=('gates', 'hana', 'plan-identity'), default='gates',
+                            help='Use hana only with remove-images.')
     _ = parser.add_argument('--settings', type=Path)
     _ = parser.add_argument('--directory', type=Path)
     _ = parser.add_argument('--output', type=Path)
@@ -2646,6 +2620,8 @@ def main() -> int:
     _ = parser.add_argument('--check', action='store_true', help='Verify the saved plan or test identity without a prompt.')
     _ = parser.add_argument('--dry-run', action='store_true', help='Print the CloudTrail export plan without making AWS calls.')
     args = parser.parse_args(namespace=DeploymentArguments())
+    if args.workload == 'hana' and args.command != 'remove-images':
+        parser.error('Use --workload hana only with remove-images.')
     if args.trial_instance_type and not args.trial_instance_types_only:
         parser.error('Use --trial-instance-type with --trial-instance-types-only.')
     if args.trial_instance_types_only and (args.command != 'up' or args.workload != 'gates' or args.plan):
@@ -2701,12 +2677,8 @@ def main() -> int:
                 _refresh_image_page(args)
             return 0 if passed else 1
         elif args.command == 'down':
-            if args.workload == 'hana':
-                return 0 if deploy.hana_down(approve_destroy=args.approve_destroy) else 1
             return 0 if deploy.down(approve_destroy=args.approve_destroy) else 1
         elif args.command == 'retire-gate-regions':
-            if args.workload == 'hana':
-                raise DeploymentRefused('retire-gate-regions requires the gates workload.')
             deploy.retire_gate_regions(approve_destroy=args.approve_destroy)
         elif args.command == 'remove-images':
             remove = deploy.remove_hana_images if args.workload == 'hana' else deploy.remove_images
