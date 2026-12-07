@@ -5981,6 +5981,7 @@ def _sweep_mac_unused_folders() -> None:
     from scripts.lib import waits
 
     timeout = waits.read(waits.WaitSize.MAXIMUM).seconds
+    cleanup_timeout = waits.read(waits.WaitSize.SHORT).seconds
     scripts = Path(__file__).resolve().parents[1]
     # The queue checks the installed script path.
     mac_queue_run = worktree_records.main_checkout_path("claude") / "scripts/mac_test/mac_queue_run.py"
@@ -5989,13 +5990,22 @@ def _sweep_mac_unused_folders() -> None:
             "--kind", "run", "--what", "Sweep unused Mac build folders", "--package", "claude",
             "--worktree", str(scripts.parent), "--caller-fd", str(caller), "--", "/bin/zsh", "-c",
             '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lint/sweep.py" --unused-folders']
-    with (os.fdopen(caller, "rb"), os.fdopen(lifetime, "wb"), admission_records.default_owner("nightly"),
-          subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                           pass_fds=(caller,), start_new_session=True) as process):
+    with (os.fdopen(caller, "rb"), os.fdopen(lifetime, "wb") as caller_lifetime,
+          admission_records.default_owner("nightly")):
+        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   pass_fds=(caller,), start_new_session=True)
         try:
             stdout, stderr = process.communicate(timeout=timeout)
         except BaseException:
-            process_group.stop_process_group(process)
+            # Closing the pipe lets the queue clean up its remote run.
+            caller_lifetime.close()
+            try:
+                with suppress(subprocess.TimeoutExpired, ChildProcessError):
+                    process_group.wait_for_group_leader_exit(process, cleanup_timeout)
+            finally:
+                process_group.stop_process_group(process)
+                with suppress(subprocess.TimeoutExpired):
+                    _ = process.wait(timeout=cleanup_timeout)
             raise
         subprocess.CompletedProcess(argv, process.returncode, stdout, stderr).check_returncode()
 

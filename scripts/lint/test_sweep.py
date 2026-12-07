@@ -534,26 +534,66 @@ class AllMachineSweepTests(unittest.TestCase):
 
     def test_mac_queue_timeout_stops_the_group_and_alerts_builds(self) -> None:
         limit = waits.WaitLimit(waits.WaitSize.MAXIMUM, 900)
+        cleanup = waits.WaitLimit(waits.WaitSize.SHORT, 30)
         queue = self.process()
         cast(mock.Mock, queue.communicate).side_effect = subprocess.TimeoutExpired(
             "mac_queue_run.py", limit.seconds, output=b"Waiting for a readable Mac block record\n")
         sender = self.process()
         with (mock.patch.object(sweep, "main", return_value=0),
               mock.patch.object(worktree_records, "main_checkout_path", return_value=Path("/fixture/installed")),
-              mock.patch.object(waits, "read", return_value=limit) as read_limit,
+              mock.patch.object(waits, "read", side_effect=[limit, cleanup]) as read_limit,
+              mock.patch.object(process_group, "wait_for_group_leader_exit"),
               mock.patch.object(process_group, "stop_process_group") as stop,
               mock.patch.object(switch, "allowed", return_value=True),
               mock.patch.object(send_budget, "seconds", return_value=5),
               mock.patch.object(subprocess, "Popen", side_effect=[queue, sender]),
               redirect_stdout(io.StringIO()) as output):
             self.assertEqual(sweep.sweep_unused_folders_all_machines(), 1)
-        read_limit.assert_called_once_with(waits.WaitSize.MAXIMUM)
+        self.assertEqual(read_limit.call_args_list, [mock.call(waits.WaitSize.MAXIMUM), mock.call(waits.WaitSize.SHORT)])
         cast(mock.Mock, queue.communicate).assert_called_once_with(timeout=limit.seconds)
         stop.assert_called_once_with(queue)
         detail = output.getvalue().strip()
         self.assertIn("timed out after 900", detail)
         self.assertIn("Waiting for a readable Mac block record", detail)
         cast(mock.Mock, sender.communicate).assert_called_once_with(detail, timeout=5)
+
+    def test_mac_queue_timeout_closes_caller_pipe_before_group_stop(self) -> None:
+        limit = waits.WaitLimit(waits.WaitSize.MAXIMUM, 900)
+        cleanup = waits.WaitLimit(waits.WaitSize.SHORT, 30)
+        queue = self.process()
+        cast(mock.Mock, queue.communicate).side_effect = subprocess.TimeoutExpired("mac_queue_run.py", limit.seconds)
+        cast(mock.Mock, queue.wait).side_effect = subprocess.TimeoutExpired("mac_queue_run.py", cleanup.seconds)
+        caller_fds: list[int] = []
+        stopped_after_eof: list[bool] = []
+
+        def start(argv: list[str], **options: object) -> mock.MagicMock:
+            del options
+            caller_fds.append(int(argv[14]))
+            return queue
+
+        def stop(process: object) -> None:
+            self.assertIs(process, queue)
+            caller, = caller_fds
+            ready, _, _ = select.select([caller], [], [], 0)
+            stopped_after_eof.append(ready == [caller] and os.read(caller, 1) == b"")
+
+        with (mock.patch.object(sweep, "main", return_value=0),
+              mock.patch.object(worktree_records, "main_checkout_path", return_value=Path("/fixture/installed")),
+              mock.patch.object(waits, "read", side_effect=[limit, cleanup]),
+              mock.patch.object(process_group, "wait_for_group_leader_exit",
+                                side_effect=subprocess.TimeoutExpired("mac_queue_run.py", cleanup.seconds)) as grace,
+              mock.patch.object(process_group, "stop_process_group", side_effect=stop),
+              mock.patch.object(switch, "allowed", return_value=True),
+              mock.patch.object(send_budget, "seconds", return_value=5),
+              mock.patch.object(subprocess, "Popen", side_effect=start),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as sender,
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(sweep.sweep_unused_folders_all_machines(), 1)
+        self.assertEqual(stopped_after_eof, [True])
+        grace.assert_called_once_with(queue, cleanup.seconds)
+        cast(mock.Mock, queue.wait).assert_called_once_with(timeout=cleanup.seconds)
+        cast(mock.Mock, queue.__exit__).assert_not_called()
+        sender.assert_called_once()
 
     def test_passes_the_mac_queue_command_and_returns_zero(self) -> None:
         scripts = Path(sweep.__file__).resolve().parents[1]
