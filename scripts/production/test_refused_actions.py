@@ -20,9 +20,9 @@ from unittest.mock import patch
 
 from scripts.lib import file_lock, transcripts
 from scripts.message import rca
-from scripts.production import investigation, refused_actions, staff, stall_watch, update_registration
+from scripts.production import investigation, refused_actions, staff, stall_watch, the_list, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
-from scripts.review_links import review_events, review_items
+from scripts.review_links import answer_sources, review_events, review_items
 
 NOW = datetime(2026, 12, 5, 14, tzinfo=timezone.utc).timestamp()
 MINUTE = 60
@@ -58,7 +58,7 @@ class RefusedActionFixture(unittest.TestCase):
         _ = (config / "stall_watch.conf").write_text(
             "# whole: 1..\nrefusal_question_minutes=60\n# range: 0.001..\nrefusal_scan_seconds=10\n")
         _ = (config / "rca.conf").write_text("# range: 0.001..\nsend_seconds=10\n")
-        _ = (config / "console.conf").write_text(f"owner.default={OWNER.id}\n")
+        _ = (config / "console.conf").write_text(f"owner.default={OWNER.id}\npage.list.owner={PRODUCER.id}\n")
         self.enterContext(patch.dict(os.environ, {"USER_ZONE": "UTC", "CONF_DIR": str(config),
             "SHOWRUNNER_STATE_DIR": str(self.root / "production"), "NOTIFY_STATE_DIR": str(self.root / "notify"),
             "NOTIFIER_STATE_DIR": str(self.root / "notifier"), "REVIEW_LINKS_ROOT": str(self.root / "links"),
@@ -133,6 +133,39 @@ class RefusalWatchStartTests(RefusedActionFixture):
         self.scan()
         question, = self.questions()
         self.assertEqual(question.item.get("permission_refusals"), [f"{UNIT.id}/{UNIT.current_session}/new"])
+
+    def test_refusal_files_and_reopens_a_studio_question(self) -> None:
+        _ = self.enterContext(patch.object(self, "members", staff.StaffSnapshot((OWNER, UNIT, PRODUCER))))
+        _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [
+            row.to_json() for row in self.members.rows]}))
+        self.scan(NOW - 61 * MINUTE)
+        self.call("move", "mv draft.md archive/", NOW - 60 * MINUTE)
+        self.call("check", "cat report.md", NOW - 60 * MINUTE)
+        self.scan()
+        question, = self.questions()
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        item = the_list.load(destination.keeper, f"L{destination.number}")
+        self.assertEqual(item.native_question, the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, key))
+        self.assertTrue(the_list.has_open_question_to_nate(item))
+        exchange, = item.filed_exchanges
+        self.assertEqual(exchange.question, question.item.get("question"))
+        when = datetime.fromtimestamp(NOW, timezone.utc)
+        answer = update_registration.question_review_event(question.item, when, "nate", "answer: Keep the draft.")
+        closed = replace(question, status="closed", item={**question.item, "review_log": review_events.encode((answer,))})
+        update_registration.write_question_record(closed)
+        with staff.supplied_snapshot(self.members):
+            answer_sources.file_saved_question(closed, self.members)
+        self.call("again", "mv draft.md old/", NOW + MINUTE)
+        self.scan(NOW + 61 * MINUTE)
+        self.assertEqual(the_list.exchange_reservation(key), route)
+        reopened = the_list.load(destination.keeper, item.id)
+        self.assertTrue(the_list.has_open_question_to_nate(reopened))
+        self.assertIn("mv draft.md old/", reopened.filed_exchanges[-1].question)
+        self.assertEqual(reopened.filed_exchanges[0].answer,
+                         answer_sources.ExchangeAnswer("Keep the draft.", when, answer_sources.AnswerRead.NOT_TRACKED))
 
     def test_withdrawn_refusal_question_stays_closed_for_old_refusals(self) -> None:
         watch_start = NOW - 61 * MINUTE

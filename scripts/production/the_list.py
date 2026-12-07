@@ -4400,8 +4400,18 @@ def _unread_exchange(exchange: list_exchange.Exchange) -> bool:
 
 
 def _native_prompt[Prompt: list_exchange.Exchange](exchanges: Sequence[Prompt]) -> Prompt:
+    for exchange in reversed(exchanges):
+        if is_refusal_reopening(exchange):
+            return exchange
     return next((exchange for exchange in exchanges if exchange.direction is list_exchange.Direction.QUESTION_TO_NATE),
                 exchanges[0])
+
+
+def is_refusal_reopening(exchange: list_exchange.Exchange) -> bool:
+    """Identify a new opening on a saved refusal question."""
+    return (exchange.source is list_exchange.Source.STAFF_QUESTION
+            and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
+            and exchange.exchange_id.startswith("refusal:"))
 
 
 _NO_ACKNOWLEDGED_EXCHANGES: frozenset[ReturnedAnswerId] = frozenset()
@@ -4547,6 +4557,12 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
     if not any(exchange.source_key == origin.source_key for exchange in exchanges):
         return changed
     if origin.kind is QuestionItemKind.TO_NATE:
+        prompt = _native_prompt(native)
+        if is_refusal_reopening(prompt) and prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN:
+            moment = now()
+            move = QuestionMove.REOPEN if changed.state is ItemState.CLOSED else QuestionMove.FILE
+            changed = _move_question(changed, move, ItemState.NEW, moment, PAGE_SOURCE)
+            return _record_marks(changed, changed.marks | {ItemMark.NEEDS_ME}, moment, PAGE_SOURCE)
         if _waits_for_question_followup(changed):
             if changed.state is ItemState.ANSWERED:
                 return _move_question(changed, QuestionMove.FOLLOW_UP, ItemState.WORKING, now(), PAGE_SOURCE)

@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from scripts.for_you.action import ActionStore, WordDecision
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.review_links import for_you, for_you_page
+from scripts.review_links import for_you, for_you_page, page_frame
 from scripts.review_links.test_page_frame import window_probe_results
 
 
@@ -19,15 +19,55 @@ class ForYouPageTests(unittest.TestCase):
     def test_refusal_cards_link_to_their_source(self) -> None:
         row = for_you.ForYouRow("question/fixture", "action", "How should the unit proceed?", "", "", "",
                                "fixture", "The permission check refused the action.", "", "", "open", "automatic", "")
-        for key, href, label in (("question/fixture", "/console/review.html?body=q&view=card", "Open question"),
-                                 ("list-go/fixture/L1/A1", "/console/list.html#item=L1", "Open Go ask")):
+        for key, href, label in (("question/fixture", "/console/studio.html#item=fixture%2FL1", "Open question"),
+                                 ("list-go/fixture/L1/A1", "/console/list.html#item=fixture%2FL1", "Open Go ask")):
             with self.subTest(key=key):
                 markup = for_you_page.card(replace(row, key=key, command=href, question_href=href))
                 self.assertIn(f'class="for-you-card" data-action="{key}"', markup)
-                self.assertIn(f'<a href="{href.replace("&", "&amp;")}" target="_top">{label}</a>', markup)
+                self.assertIn(f'href="/console/studio.html#item=fixture%2FL1">{label}</a>', markup)
+                self.assertIn('data-list-linked-card aria-haspopup="dialog"', markup)
+                self.assertNotIn('target=', markup)
+                self.assertNotIn('/console/review.html', markup)
                 self.assertNotIn("data-clear-id", markup)
                 self.assertNotIn("data-for-you-clear", markup)
                 self.assertNotIn("data-copy-code", markup)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")
+    def test_escape_returns_from_the_studio_item_to_for_you(self) -> None:
+        place = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment("fixture", 1, only_item=True)
+        row = for_you.ForYouRow("question/fixture", "action", "How should the unit proceed?", "", "", "",
+                               "fixture", "The permission check refused the action.", "", "", "open", "automatic", "",
+                               question_href=place)
+        heading = page_frame.title("For you", "review", for_you_page.SCRIPT_VERSION, status_options={
+            "roundTripLimit": 1, "renderLimit": 1, "readingDelay": 1, "ageLimit": 45,
+        })
+        page = for_you_page._render(for_you.ForYouSnapshot((row,), ()), 0, 0, heading, 120, 15)  # pyright: ignore[reportPrivateUsage]
+        probe = br"""<script>
+(async()=>{
+ const failures=[], link=document.querySelector('[data-list-linked-card]');
+ const dialog=document.querySelector('#for-you-item'), frame=dialog.querySelector('iframe');
+ const url=location.href;
+ const check=(ok,message)=>{if(!ok) failures.push(message);};
+ const ready=new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+ link.focus();link.click();
+ await ready;
+ check(dialog.open,'The Studio item opens in a dialog.');
+ check(frame.contentWindow.location.pathname==='/console/studio.html','The frame opens Studio.');
+ check(new URL(frame.src).searchParams.get('item')==='fixture/L1','The frame requests the linked item.');
+ const editor=frame.contentDocument.querySelector('textarea');
+ check(editor,'The viewer can enter an answer.');
+ editor.focus();
+ editor.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ await new Promise(resolve=>requestAnimationFrame(resolve));
+ check(!dialog.open,'Escape closes the dialog.');
+ check(location.href===url && document.activeElement===link,'For you keeps the page and restores focus.');
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = page.replace(b"</body>", probe + b"</body>", 1)
+        studio = b"<!doctype html><head><title>Studio</title></head><body><main><textarea></textarea></main>"
+        self.assertEqual(window_probe_results({for_you_page.PAGE_PATH: page, page_frame.STUDIO_PAGE_PATH: studio},
+                                             for_you_page.PAGE_PATH, "firefox"), [[]])
 
     def test_each_kind_shows_its_close_line_next_to_clear(self) -> None:
         row = for_you.ForYouRow("action/fixture", "action", "Restore GitHub access", "github-warmup", "mac", "",

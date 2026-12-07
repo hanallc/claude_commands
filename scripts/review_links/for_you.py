@@ -17,15 +17,15 @@ from ipaddress import IPv4Address
 from pathlib import Path
 from threading import Lock
 from typing import Literal, cast
-from urllib.parse import urlencode
 
 from scripts.for_you.action import (
-    PRICE_READ_REQUESTER, REVIEW_PATH, ActionClearCheck, ActionStore, ActionStoreError, UserAction, WordDecision, action_id,
+    PRICE_READ_REQUESTER, ActionClearCheck, ActionStore, ActionStoreError, UserAction, WordDecision, action_id,
 )
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, file_lock, tailscale
 from scripts.production import record_store, staff, update_registration
 from scripts.rebuild import need
+from scripts.review_links import page_frame
 from scripts.statusline import rebuild_row
 from scripts.whoami import github_unlock
 
@@ -377,6 +377,7 @@ def _refusal_question_paths(sources: list[Path], unavailable: list[UnavailableSo
     paths: list[Path] = []
     root = record_store.state_root()
     sources.append(root)
+    sources.append(root / ".list-exchanges")
     try:
         owners = list(root.iterdir())
     except FileNotFoundError:
@@ -401,6 +402,8 @@ def _refusal_question_paths(sources: list[Path], unavailable: list[UnavailableSo
 
 def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
                            unavailable: list[UnavailableSource]) -> list[ForYouRow]:
+    from scripts.production import the_list
+
     rows: list[ForYouRow] = []
     for path in _refusal_question_paths(sources, unavailable):
         try:
@@ -411,12 +414,19 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
         if question.status != "open" or "permission_refusals" not in question.item:
             continue
         key = f"question/{question.owner}/{path.name}"
-        href = REVIEW_PATH + "?" + urlencode({"body": key, "view": "card"})
-        rows.append(ForYouRow(key, "action", question.item["text"], href, "", "",
+        href = ""
+        try:
+            route = the_list.exchange_reservation(key)
+            if isinstance(route, the_list.ExchangeDestination):
+                destination = route.destination
+                href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(
+                    destination.keeper, destination.number, only_item=True)
+        except (OSError, ValueError) as error:
+            unavailable.append(UnavailableSource(f"Studio destination for {path.name}", str(error), partial=True))
+        rows.append(ForYouRow(key, "action", question.item["text"], "", "", "",
                               names.get(question.asker, question.asker), question.item.get("question", ""),
                               "", question.item["since"], "open", "automatic", "",
-                              requester_reference=question.asker, card_kind=CardKind(direction="Open the question in Review."),
-                              question_href=href))
+                              requester_reference=question.asker, question_href=href))
     return rows
 
 

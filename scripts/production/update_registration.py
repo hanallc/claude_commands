@@ -1532,16 +1532,22 @@ def _refusal_owner(asker: staff.StaffRow, members: staff.StaffSnapshot) -> staff
 
 def file_refusal_question(owner: staff.StaffRow | RefusalOwnerFromStaff, asker: staff.StaffRow, now: datetime,
                           refusals: dict[str, str], *, ready: bool) -> RefusalQuestionRead:
-    """Resolve and save the unit's question under the staff and Review locks."""
+    """Save the unit's question and file it in Studio."""
     if isinstance(owner, staff.StaffRow):
-        return _save_refusal_question(owner, asker, now, refusals, ready=ready, members=staff.snapshot())
-    with staff.slot_operation(asker.id, asker.name):
         members = staff.snapshot()
-        current = members.by_id(asker.id)
-        if current is None:
-            raise ValueError(f"The staff row for {asker.name} is unavailable.")
-        return _save_refusal_question(_refusal_owner(current, members), current, now, refusals,
-                                      ready=ready, members=members)
+        saved = _save_refusal_question(owner, asker, now, refusals, ready=ready, members=members)
+    else:
+        with staff.slot_operation(asker.id, asker.name):
+            members = staff.snapshot()
+            current = members.by_id(asker.id)
+            if current is None:
+                raise ValueError(f"The staff row for {asker.name} is unavailable.")
+            saved = _save_refusal_question(_refusal_owner(current, members), current, now, refusals,
+                                           ready=ready, members=members)
+    if isinstance(saved.open_question, QuestionRecord):
+        # Filing takes the question lock again and can retry after a partial save.
+        _file_list_exchange(saved.open_question, members)
+    return saved
 
 
 def _save_refusal_question(owner: staff.StaffRow, asker: staff.StaffRow, now: datetime,

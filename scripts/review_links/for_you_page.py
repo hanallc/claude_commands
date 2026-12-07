@@ -4,18 +4,32 @@ from __future__ import annotations
 import hashlib
 import html
 import time
+from urllib.parse import parse_qs, urlsplit
 
 from scripts.lib import conf
-from scripts.review_links import change_page, for_you, page_frame, page_version
+from scripts.review_links import change_page, for_you, item_links, page_frame, page_version
 
 PAGE_PATH = "/console/for-you.html"
 CLEAR_PATH = "/console/for-you-clear"
 READ_ERROR = "Some actions could not be read."
 PARTIAL_READ = "At least one record could not be read."
+ITEM_DIALOG = page_frame.console_dialog(
+    "for-you-item", "for-you-item-title", "", '<iframe title="Studio item"></iframe>',
+)
+
+
+def question_link(row: for_you.ForYouRow) -> str:
+    label = "Open Go ask" if row.key.startswith("list-go/") else "Open question"
+    address = urlsplit(row.question_href)
+    if not (address.netloc or address.scheme) and address.path in ("/console/list.html", page_frame.STUDIO_PAGE_PATH):
+        if parse_qs(address.fragment).get("item"):
+            return item_links.studio_dialog_link(page_frame.STUDIO_PAGE_PATH + "#" + address.fragment, label)
+    return '<p role="status">The Studio item is unavailable.</p>'
 
 
 def card(row: for_you.ForYouRow) -> str:
     """Show the action details and the command in two columns."""
+    question_card = bool(row.question_href) or row.key.startswith(("question/", "list-go/"))
     if (decision := row.decision) is not None:
         sentences = (("You approve:", decision.approves), ("After you say go:", decision.after_go),
                      ("If you do nothing:", decision.if_nothing))
@@ -28,10 +42,8 @@ def card(row: for_you.ForYouRow) -> str:
         details = f'<p>{html.escape(reason)}</p>'
     body = f'<div><h2>{html.escape(row.title)}</h2>{details}'
     clear_attr = ""
-    if row.question_href:
-        label = "Open Go ask" if row.key.startswith("list-go/") else "Open question"
-        href = html.escape(row.question_href, quote=True)
-        body += f'</div><div><a href="{href}" target="_top">{label}</a></div>'
+    if question_card:
+        body += f'</div><div>{question_link(row)}</div>'
     else:
         where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
                  or ("Run " + for_you.machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
@@ -103,7 +115,7 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
             + f'<p data-for-you-read-error role="status"{read_error_hidden}>{READ_ERROR}</p>'
             + f'<p data-for-you-sources role="status"{sources_hidden}>{html.escape(source_notice)}</p>'
             + '<button type="button" class="button-outline" data-for-you-retry>Retry</button></div>'
-            + cards + '</div>'
+            + cards + '</div>' + ITEM_DIALOG
             + '<script>' + page_frame.REFRESH_SCRIPT + page_frame.HELD_SEND_SCRIPT + SCRIPT + '</script>')
     return page_frame.rendered(change_page.document(body, "For you"), started, read_at)
 
@@ -116,6 +128,8 @@ main{max-width:none}
 padding:20px 22px;border-radius:12px;border:1px solid var(--line);background:var(--card)}
 .for-you-card h2{font-size:18px;margin:0 0 6px}
 .for-you-card p{margin:0;color:var(--ink-2)}
+#for-you-item{width:min(980px,calc(100vw - 32px))}
+#for-you-item iframe{display:block;width:100%;height:min(690px,calc(100dvh - 135px));border:0}
 .for-you-facts{display:grid;gap:5px}
 .for-you-facts strong{color:var(--ink)}
 .for-you-notice{margin:16px 0 0;color:var(--warn,var(--ink))}
@@ -138,6 +152,35 @@ SCRIPT = r'''(() => {
  const sources=unavailable.querySelector('[data-for-you-sources]');
  const notice=document.querySelector('[data-for-you-notice]');
  const pending=new Set(),cleared=new Set();
+ const itemDialog=document.querySelector('#for-you-item');
+ const itemFrame=itemDialog.querySelector('iframe');
+ let itemOpener;
+ function closeItemDialog(){
+  itemDialog.close();
+  itemFrame.removeAttribute('src');
+  const key=itemOpener?.closest('[data-action]')?.dataset.action;
+  const link=itemOpener?.isConnected ? itemOpener : key &&
+   cards.querySelector('[data-action="'+CSS.escape(key)+'"] [data-list-linked-card]');
+  link?.focus({preventScroll:true});
+  itemOpener=null;
+  void live.refresh();
+ }
+ bindConsoleDialog(itemDialog,closeItemDialog);
+ itemFrame.addEventListener('load',()=>{
+  const page=itemFrame.contentDocument;
+  if(!itemDialog.open || !page) return;
+  const style=page.createElement('style');
+  style.textContent=`main{padding:0!important}
+   .page-top,[data-record-filters],.list-top-bands,[data-list] thead,[data-list-counts-url],
+   [data-list] [data-linked-item]>h2{display:none!important}`;
+  page.head.append(style);
+  page.addEventListener('keydown',event=>{
+   if(event.key==='Escape' && !event.defaultPrevented && !event.isComposing && !page.querySelector('dialog[open]')){
+    event.preventDefault();
+    closeItemDialog();
+   }
+  });
+ });
  function drawCards(){
   let hidden=0;
   for(const card of cards.querySelectorAll('[data-clear-id]')){
@@ -239,6 +282,17 @@ SCRIPT = r'''(() => {
  cards.addEventListener('click',event=>{
   const button=event.target.closest('[data-for-you-clear]');
   if(button) void clearCard(button);
+  const link=event.target.closest('[data-list-linked-card]');
+  if(!link || event.defaultPrevented || event.button!==0) return;
+  event.preventDefault();
+  const target=new URL(link.href);
+  const key=new URLSearchParams(target.hash.slice(1)).get('item');
+  target.search=new URLSearchParams({item:key,reveal:'1'});
+  target.hash=new URLSearchParams({item:key,key});
+  itemOpener=link;
+  itemDialog.querySelector('h2').textContent=link.closest('[data-action]').querySelector('h2').textContent;
+  itemFrame.src=target.href;
+  itemDialog.showModal();
  });
  cards.querySelector('[data-for-you-retry]').addEventListener('click',()=>live.refresh());
  addEventListener('focus',()=>live.refresh());
@@ -248,5 +302,5 @@ SCRIPT = r'''(() => {
  drawCards();
 })();'''
 
-SCRIPT_VERSION = page_version.script_version(change_page.DOCUMENT_ASSETS, STYLE, READ_ERROR, PARTIAL_READ,
+SCRIPT_VERSION = page_version.script_version(change_page.DOCUMENT_ASSETS, STYLE, READ_ERROR, PARTIAL_READ, ITEM_DIALOG,
                                              page_frame.REFRESH_SCRIPT, page_frame.HELD_SEND_SCRIPT, SCRIPT)

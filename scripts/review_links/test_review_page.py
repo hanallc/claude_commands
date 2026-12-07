@@ -349,7 +349,23 @@ class ReviewPageTests(unittest.TestCase):
         self.assertIn('.list-toggle{white-space:nowrap}', body)
         self.assertIn('<col style="width:17%">', body)
 
-    def test_refusal_question_keeps_its_native_review_answer(self) -> None:
+    def refusal_studio_body(self, snapshot: review_page.ReviewSnapshot, key: str) -> tuple[bytes, str]:
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        studio_item = f'{destination.keeper}/L{destination.number}'
+        body = snapshot.body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=studio_item)
+        return body, page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(
+            destination.keeper, destination.number, only_item=True)
+
+    def refusal_answer(self, snapshot: review_page.ReviewSnapshot, key: str, words: str) -> str:
+        body, _ = self.refusal_studio_body(snapshot, key)
+        self.assertIn(b'value="answer"', body)
+        revision = re.search(rb'name="revision" value="([^"]+)"', body)
+        assert revision is not None
+        return self.body(key, 'answer', words) + '&' + urlencode({'revision': revision[1].decode()})
+
+    def test_refusal_question_has_one_native_studio_answer(self) -> None:
         members = staff.snapshot()
         owner = next(row for row in members.rows if row.name == 'page-owner')
         unit = self.fixture.unit
@@ -359,9 +375,10 @@ class ReviewPageTests(unittest.TestCase):
         assert isinstance(question, update_registration.QuestionRecord)
         key = review_items.question_record_key(question)
         snapshot = review_page.build_snapshot(self.root)
-        self.assertEqual(sum(entry['key'] == key for entry in snapshot.entries), 1)
+        self.assertEqual(sum(entry['key'] == key for entry in snapshot.entries), 0)
         self.assertIsInstance(snapshot.records[key].source, review_items.QuestionSource)
-        self.assertIn('value="answer"', snapshot.linked_card(self.root, key).decode())
+        body, _ = self.refusal_studio_body(snapshot, key)
+        self.assertEqual(body.count(b'value="answer"'), 1)
 
     def test_refusal_question_answer_reaches_a_standalone_unit(self) -> None:
         producer = fixture_member('producer', name='standalone-producer')
@@ -375,9 +392,8 @@ class ReviewPageTests(unittest.TestCase):
         assert isinstance(question, update_registration.QuestionRecord)
         key = review_items.question_record_key(question)
         snapshot = review_page.build_snapshot(self.root)
-        self.assertIn('value="answer"', snapshot.linked_card(self.root, key).decode())
         words = 'Keep both files.'
-        delivery, _ = review_page.submit(self.root, self.card_body(snapshot, key, 'answer', words),
+        delivery, _ = review_page.submit(self.root, self.refusal_answer(snapshot, key, words),
                                          self.status, snapshot=snapshot)
         assert isinstance(delivery, change_page.MessageDelivery)
         self.assertEqual(delivery.recipients, (unit.id,))
@@ -400,8 +416,7 @@ class ReviewPageTests(unittest.TestCase):
         def answer(question: update_registration.QuestionRecord) -> None:
             key = review_items.question_record_key(question)
             snapshot = review_page.build_snapshot(self.root)
-            self.assertIn('value="answer"', snapshot.linked_card(self.root, key).decode())
-            delivery, _ = review_page.submit(self.root, self.card_body(snapshot, key, 'answer', words),
+            delivery, _ = review_page.submit(self.root, self.refusal_answer(snapshot, key, words),
                                              self.status, snapshot=snapshot)
             assert isinstance(delivery, change_page.MessageDelivery)
             self.assertEqual(delivery.recipients, (unit.id,))
@@ -430,9 +445,10 @@ class ReviewPageTests(unittest.TestCase):
             self.assertEqual(reopened.item.get('review_log'), closed.item.get('review_log'))
             self.assertFalse(first.path.exists())
             rows = for_you.read(members=current).open_rows
-            link, = [row.question_href for row in rows if row.question_href]
-            self.assertIn(runner.id, link)
-            self.assertIn(reopened.path.name, link)
+            refusal, = [row for row in rows if row.key.startswith('question/')]
+            self.assertEqual(refusal.key, f'question/{runner.id}/{reopened.path.name}')
+            _body, href = self.refusal_studio_body(review_page.build_snapshot(self.root), refusal.key)
+            self.assertEqual(refusal.question_href, href)
             answer(reopened)
             update_registration.record_review_log(reopened.path, 'answer: ' + words, owner=reopened.owner)
 
