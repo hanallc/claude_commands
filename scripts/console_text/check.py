@@ -292,9 +292,10 @@ def settle(text: str, kind: Kind, *, key: review.QuestionKey) -> Settled:
     result = check(text, kind, key=key)
     if isinstance(result, review.QuestionReviewUnavailable):
         return Settled(text, result.reason)
-    if not refusal_reason(result, kind):
+    reason = refusal_reason(result, kind)
+    if not reason:
         return Settled(text)
-    rewrite = simple_form(text, kind, key)
+    rewrite = simple_form(text, kind, key, reason)
     if not rewrite:
         return Settled(text)
     try:
@@ -306,10 +307,11 @@ def settle(text: str, kind: Kind, *, key: review.QuestionKey) -> Settled:
     return Settled(rewrite)
 
 
-def simple_form(text: str, kind: Kind, key: review.QuestionKey) -> str:
+def simple_form(text: str, kind: Kind, key: review.QuestionKey, reason: str) -> str:
     """Return the reader's rewrite of a failed draft when it passes the check once, else ""."""
     try:
-        rewrite = review.rewrite_question(review.QuestionKey(key.name + "/simple-form", key.text), text).strip()
+        rewrite = review.rewrite_question(review.QuestionKey(key.name + "/simple-form", key.text), text, kind,
+                                          failures=reason).strip()
     except (OSError, ValueError):
         return ""
     if not rewrite or rewrite == text.strip():
