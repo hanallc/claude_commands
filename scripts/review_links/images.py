@@ -14,7 +14,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
 from importlib import import_module
@@ -28,8 +28,11 @@ from scripts.notify.review import CaptionLayout
 
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.user_zone import shown_time
+from scripts.message import review_hold, send_result
+from scripts.message.address import STAFF_PREFIX
 from scripts.production.delivery_state import QuestionSendState
-from scripts.production import new_item_answer, record_store, staff, the_list
+from scripts.production.development_roles import is_test_role
+from scripts.production import new_item_answer, record_store, staff, the_list, unrouted_alert
 from scripts.review_links import pasted_image, picture_links, staff_names
 from scripts.review_links import question_record
 from scripts.review_links import change_browser, change_page, console, image_store, page_frame, page_question, page_version
@@ -69,6 +72,7 @@ class AnswerNotSent(Exception):
 @dataclass(frozen=True)
 class ImageAnswerSent:
     draft_confirmed: bool = False
+    paused_recipients: tuple[staff.StaffId, ...] = ()
 
 
 class ImageRecipientReading(Enum):
@@ -466,7 +470,7 @@ def card(record: image_store.ImageRecord, token: str, members: staff.StaffSnapsh
          names: staff_names.StaffNames | staff_names.NameReading = staff_names.NameReading.CURRENT, *,
          open_questions: Mapping[str, QuestionSendState] = NO_OPEN_QUESTIONS, directory: Path | None = None,
          list_records: ImageListRecords | None = None, confirmed: ConfirmedDrafts | None = None,
-         linked_picture: bool = False) -> str:
+         linked_picture: bool = False, removed_attempts: str = "") -> str:
     """Render an image card. A link to a hidden card shows the picture and its details."""
     pair = "before" in record
     if "sequence" in record:
@@ -488,18 +492,19 @@ def card(record: image_store.ImageRecord, token: str, members: staff.StaffSnapsh
         actions = _answer_form(record["id"], image_token, feedback_round(answered_question_ids(record)), feedback_rows,
                                receiver=answer_receiver, question_receiver=receiver, routes=routes)
     linked = ' data-linked-picture' if linked_picture else ''
-    return (f'<article id="image-{record["id"]}"{' class="pair"' if pair else ''} data-image="{record["id"]}" '
-            + f'data-owner="{html.escape(record["owner"], quote=True)}" data-owner-name="{html.escape(name, quote=True)}"'
-            + f'{linked}>'
-            + _card_heading(record) + '<dl class="image-details">'
+    removed = f' data-removed-image="{record["id"]}"' if removed_attempts else ''
+    details = ('<dl class="image-details">'
             + f'<dt>Owner:</dt><dd>{shown_owner}</dd>'
             + f'<dt>For  :</dt><dd>{html.escape(record["subject"])}</dd>'
             + f'<dt>Added:</dt><dd><time datetime="{html.escape(record["registered_at"], quote=True)}">'
             + f'{shown_time(added)}</time></dd></dl>'
             + (f'<div class="image-pair" data-image-zoom-group>{pictures}</div>' if pair else pictures)
-            + question_history_html(record, open_questions)
-            + actions
-            + '</article>')
+            + question_history_html(record, open_questions))
+    if removed_attempts:
+        details = '<div data-linked-picture-details>' + details + '</div>'
+    return (f'<article id="image-{record["id"]}"{' class="pair"' if pair else ''} data-image="{record["id"]}" '
+            + f'data-owner="{html.escape(record["owner"], quote=True)}" data-owner-name="{html.escape(name, quote=True)}"'
+            + f'{linked}{removed}>' + _card_heading(record) + details + actions + removed_attempts + '</article>')
 
 
 def _linked_image_keeper(record: image_store.ImageReference, identity: str) -> staff.StaffId:
@@ -648,16 +653,22 @@ def add_confirmed_drafts(directory: Path, image_token: str, saved: image_store.I
             confirmed.setdefault(image_token, []).append((draft.action, draft.round_id, draft.words))
 
 
-def _pending_answer_cards(root: Path, token: str, members: staff.StaffSnapshot,
-                          list_records: ImageListRecords, held: frozenset[str],
-                          confirmed: ConfirmedDrafts, unavailable: set[str]) -> list[str]:
+@dataclass(frozen=True)
+class PendingRemovedAnswers:
+    heading: str
+    attempts: str
+
+
+def _pending_answer_sections(root: Path, token: str, members: staff.StaffSnapshot,
+                             list_records: ImageListRecords, held: frozenset[str],
+                             confirmed: ConfirmedDrafts, unavailable: set[str]) -> dict[str, PendingRemovedAnswers]:
     directory = images_root(root)
-    cards: list[str] = []
+    sections: dict[str, PendingRemovedAnswers] = {}
     try:
         deleted = image_store.deleted_answer_ids(directory, include_removed=True)
     except (OSError, ValueError):
         unavailable.add('removed image answers')
-        return cards
+        return sections
     for identity in deleted:
         if identity in held:
             continue
@@ -673,6 +684,7 @@ def _pending_answer_cards(root: Path, token: str, members: staff.StaffSnapshot,
         heading = saved.get("heading")
         details = (_card_heading(heading) + f'<p>{removed}</p>' if heading is not None
                    else _card_heading({"title": removed, "look_for": []}))
+        attempts: list[str] = []
         for key, answer in saved["attempts"].items():
             pending = pending_answer_recipients(answer)
             if answer["recipients"] and not pending:
@@ -693,16 +705,18 @@ def _pending_answer_cards(root: Path, token: str, members: staff.StaffSnapshot,
             retry = page_frame.send_button("Retry", receiver, 'type="submit" name="action" value="retry"'
                                            + _recipient_attributes(pending))
             words = html.escape(answer.get("words", answer["message"]))
-            cards.append(f'<article>{details}'
-                         + f'<p class="image-answer-words">{words}</p>'
-                         + '<form method="post" data-image-form>'
-                         + f'<input type="hidden" name="image" value="{identity}">'
-                         + f'<input type="hidden" name="token" value="{image_token}">'
-                         + f'<input type="hidden" name="retry_key" value="{html.escape(key, quote=True)}">'
-                         + '<span role="status" data-image-status>Not sent yet</span>'
-                         + f'<div>{retry}</div>'
-                         + '</form></article>')
-    return cards
+            attempts.append('<section data-saved-image-answer>'
+                            + f'<p class="image-answer-words">{words}</p>'
+                            + '<form method="post" data-image-form>'
+                            + f'<input type="hidden" name="image" value="{identity}">'
+                            + f'<input type="hidden" name="token" value="{image_token}">'
+                            + f'<input type="hidden" name="retry_key" value="{html.escape(key, quote=True)}">'
+                            + '<span role="status" data-image-status>Not sent yet</span>'
+                            + f'<div>{retry}</div>'
+                            + '</form></section>')
+        if attempts:
+            sections[identity] = PendingRemovedAnswers(details, "".join(attempts))
+    return sections
 
 
 def held_images(token: str, bodies: tuple[bytes, ...]) -> frozenset[str]:
@@ -773,15 +787,28 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                         add_confirmed_drafts(directory, image_token, saved, confirmed)
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
             unavailable.add(f'image {identity}')
+    pending_answers = _pending_answer_sections(root, token, members, list_records, held, confirmed, unavailable)
     if linked_destination and all(record["id"] != linked_destination for record in registered):
         folder = directory / linked_destination
         try:
             if image_store.is_removed(folder):
                 record = image_store.read_record(folder)
-                cards.append(card(record, token, members, rows, names, linked_picture=True))
+                pending = pending_answers.get(linked_destination)
+                cards.append(card(record, token, members, rows, names, linked_picture=True,
+                                  removed_attempts=pending.attempts if pending is not None else ""))
+                _ = pending_answers.pop(linked_destination, None)
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
             unavailable.add(f'image {linked_destination}')
-    cards.extend(_pending_answer_cards(root, token, members, list_records, held, confirmed, unavailable))
+    for identity, pending in pending_answers.items():
+        history = ""
+        try:
+            history = question_history_html(image_store.read_record(directory / identity), NO_OPEN_QUESTIONS)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            unavailable.add(f'image {identity}')
+        cards.append(f'<article data-removed-image="{identity}">'
+                     + pending.heading + history + pending.attempts + '</article>')
     read_status = ('<p role="status">Unavailable sources · ' + html.escape(', '.join(sorted(unavailable)))
                    + '. <button type="button" data-retry-image-read>Retry</button></p>') if unavailable else ''
     refresh_seconds = settings.number("page_refresh_seconds")
@@ -791,6 +818,7 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                              if complete_registration_read else '')
     content = (STYLE + page_frame.title("Mockups", "images", SCRIPT_VERSION)
                + page_frame.action_failure("image-action-failure")
+               + '<p hidden data-image-pause-notice role="status"></p>'
                + f'<p hidden data-image-waiting role="status">{waiting_text}</p>'
                + '<div data-image-layout><nav data-image-groups data-page-top-offset aria-label="Image groups"></nav>'
                + f'<div><div data-images data-refresh-seconds="{refresh_seconds}"'
@@ -803,10 +831,9 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                + f' data-confirmed-drafts="{html.escape(json.dumps(confirmed), quote=True)}"'
                + f' data-waiting-images="{" ".join(waiting)}">'
                + f'{read_status}{"".join(cards)}</div><p hidden data-empty></p></div></div>'
+               + '<section hidden data-image-draft-notices aria-label="Draft notices"></section>'
                + '<template data-image-draft-template><article><h2 class="image-title"></h2>'
-               + _answer_form("", "", "", rows, question=False) + '</article>'
-               + page_frame.send_button("Delete", page_frame.SendWithoutName.UNAVAILABLE,
-                                        'type="button" data-discard-image-draft') + '</template>'
+               + _answer_form("", "", "", rows, question=False) + '</article></template>'
                + '<noscript>Enable JavaScript to answer on an image.</noscript>'
                + f'<script>{SCRIPT}</script>')
     return page_frame.rendered(change_page.document(content, "Mockups"), started, read_at, sequence=sequence)
@@ -1057,6 +1084,110 @@ def _recipient_name(members: staff.StaffSnapshot, identity: str) -> str:
     return members.page_name(identity)
 
 
+def _pause_handoff(detail: str, recipient: staff.StaffId) -> bool:
+    _, marker, path = detail.partition(" is paused; held in ")
+    return bool(marker) and Path(path).name == review_hold.PauseFiles(recipient, "").path.name
+
+
+def _local_answer_delivery_recorded(recipient: staff.StaffId, key: str) -> bool:
+    """Match the recipient's repeat timestamp to a send or pause handoff."""
+    from scripts.message import send
+
+    entry = send.read_key_states().get(key)
+    if entry is None or (stamp := entry["last"].get(recipient)) is None:
+        return False
+    key_bytes, stamp_bytes = key.encode(), stamp.encode()
+    try:
+        with (send.STATE / "log.jsonl").open("rb") as log:
+            end = log.seek(0, os.SEEK_END)
+            partial = b""
+            while end:
+                start = max(0, end - 256 * 1024)
+                _ = log.seek(start)
+                block = log.read(end - start) + partial
+                end = start
+                if start:
+                    partial, _, block = block.partition(b"\n")
+                if key_bytes not in block or stamp_bytes not in block:
+                    continue
+                for line in reversed(block.splitlines()):
+                    if key_bytes not in line or stamp_bytes not in line:
+                        continue
+                    try:
+                        record = cast(object, json.loads(line))
+                    except ValueError:
+                        continue
+                    match record:
+                        case {"time": str(at), "key": str(saved_key), "outcome": str(outcome), "detail": str(detail)}:
+                            if at == stamp and saved_key == key:
+                                return outcome == "sent" or (outcome == "kept" and _pause_handoff(detail, recipient))
+                        case _:
+                            pass
+    except OSError:
+        pass
+    return False
+
+
+@dataclass(frozen=True)
+class ImageAnswerDelivery(change_page.OutboundReviewMessage):
+    paused_recipients: set[staff.StaffId] = field(default_factory=set, compare=False)
+
+    @override
+    def send(self, recipient: staff.StaffId, sender: str, key: str) -> change_page.DeliveryOutcome:
+        members = staff.snapshot()
+        row = members.by_id(recipient)
+        if row is None:
+            raise RuntimeError(f"no staff record for {recipient}")
+        if is_test_role(row.name):
+            members = staff.authority_snapshot()
+        owner = page_frame.console_owner(members, recipient)
+        if isinstance(owner, staff.LegacyOwner):
+            address = f"session:{owner.row.current_session}"
+            if not isinstance(owner.row.paused, staff.Paused) and not isinstance(owner.row.resume_pending, staff.ResumePending):
+                result = change_page.send_message(address, sender, self.text, key=key, recipient_key=recipient)
+                if result != "pending":
+                    return change_page.DeliveryConfirmed(already_accepted=result == "skipped")
+                return self._check_sender_record(recipient, key)
+            options: tuple[str, ...] = ()
+        elif isinstance(owner, staff.StaffOwner):
+            address = f"{STAFF_PREFIX}{recipient}"
+            options = ("--delivery-id", key)
+        else:
+            result = self._check_sender_record(recipient, key)
+            if isinstance(result, change_page.DeliveryConfirmed):
+                return result
+            if isinstance(owner, (staff.OwnerFenced, staff.OwnerStopped)) and staff.delivery_recorded(recipient, key):
+                return result
+            raise change_page.FinalSendFailure(owner.reason)
+        outcome, error = unrouted_alert.message_outcome(
+            address, sender, self.text, *change_page.review_send_options(key, recipient, urgent=True), *options)
+        if isinstance(outcome, send_result.ConfirmedSendOutcome):
+            header = outcome.header
+            detail = header.detail.partition(": ")[2] if header.detail.startswith("on ") else header.detail
+            if header.outcome == "kept" and _pause_handoff(detail, recipient):
+                self.paused_recipients.add(recipient)
+                return change_page.DeliveryConfirmed()
+            if header.outcome == "sent":
+                return change_page.DeliveryConfirmed()
+            if header.outcome == "skipped":
+                if detail.startswith("postmaster confirmed delivery of entry "):
+                    return change_page.DeliveryConfirmed(already_accepted=True)
+                return self._check_sender_record(recipient, key)
+            if header.outcome in ("failed", "refused", "replaced", "closed", "absent"):
+                if isinstance(owner, staff.StaffOwner):
+                    recorded = self._check_sender_record(recipient, key)
+                    if isinstance(recorded, change_page.DeliveryConfirmed):
+                        return recorded
+                raise change_page.FinalSendFailure(error)
+            return change_page.DeliveryUnconfirmed()
+        return self._check_sender_record(recipient, key)
+
+    def _check_sender_record(self, recipient: staff.StaffId, key: str) -> change_page.DeliveryOutcome:
+        if _local_answer_delivery_recorded(recipient, key):
+            return change_page.DeliveryConfirmed(already_accepted=True)
+        return change_page.DeliveryUnconfirmed()
+
+
 def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_id: str | None = None,
                 retry_key: str | None = None, draft: _AnswerDraft | None = None,
                 shown_producer: staff.StaffId | ImageRecipientReading = ImageRecipientReading.CURRENT,
@@ -1083,10 +1214,11 @@ def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_
     delivery_key = key.partition("/")[0]
     remaining = route.recipients
     failures: list[change_page.DeliveryFailure] = []
+    outbound = ImageAnswerDelivery(attempt["message"])
     if remaining:
         settings = conf.read("review_links")
         failures = change_page.send_with_retries(
-            SENDER, remaining, attempt["message"], settings.whole("delivery_tries"),
+            SENDER, remaining, lambda: outbound, settings.whole("delivery_tries"),
             settings.number("delivery_pause_seconds"), key=delivery_key, confirm=True)
     failed = {failure.recipient for failure in failures}
     with file_lock.exclusive(lock):
@@ -1098,18 +1230,20 @@ def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_
             image_store.write_answers(directory, current)
         missing = set(delivery["recipients"]) - set(confirmed)
         if not missing:
+            paused = tuple(recipient for recipient in remaining if recipient in outbound.paused_recipients)
             try:
                 record = None if image_store.is_removed(folder) else image_store.read_record(folder)
             except FileNotFoundError:
                 record = None
             if record is None:
                 return ImageAnswerSent(
-                    draft_confirmed=draft is not None and draft.key(folder, saved["registered_at"]) == delivery_key)
+                    draft_confirmed=draft is not None and draft.key(folder, saved["registered_at"]) == delivery_key,
+                    paused_recipients=paused)
             if (record["registered_at"] == saved["registered_at"] and record["owner"] == saved["owner"]
                     and "feedback_at" not in record and not answered_question_ids(record) - set(delivery["answered"])):
                 record["feedback_at"] = datetime.now(UTC).isoformat(timespec="seconds")
                 image_store.write_record(folder, record)
-            return ImageAnswerSent()
+            return ImageAnswerSent(paused_recipients=paused)
     members = staff.snapshot()
     reasons = [f"{_recipient_name(members, failure.recipient)} did not get the message ({failure.error})."
                for failure in failures if isinstance(failure.recipient, str) and failure.recipient in missing]
@@ -1133,13 +1267,15 @@ STYLE = "<style>" + page_frame.COUNTED_FOLD_STYLE + """[hidden]{display:none!imp
 .image-details{display:grid;grid-template-columns:max-content 1fr;column-gap:1ch;margin:0 0 12px;font:14px/1.45 ui-monospace,monospace;opacity:.8}
 .image-details dt{white-space:pre}.image-details dd{margin:0}
 [data-images] form{display:grid;gap:8px;margin-top:12px}
-[data-images] textarea{font:inherit;width:100%;box-sizing:border-box;color:CanvasText;background:Canvas}
+[data-images] textarea,[data-image-draft-notices] textarea{font:inherit;width:100%;box-sizing:border-box;color:CanvasText;background:Canvas}
+[data-image-draft-notices]{max-width:680px;margin:20px auto}
+[data-image-draft-notices] textarea{display:block;margin:8px 0}
+[data-saved-image-answer]+[data-saved-image-answer]{margin-top:12px}
 [data-image-form] .review-actions button{margin:0}
 .page-question p,.image-answer-words{white-space:pre-wrap;overflow-wrap:anywhere}
 [data-images] .list-log-toggle{margin-top:4px}
 [data-images] .list-log-fold>.page-question+.page-question{margin-top:36px;padding-top:28px;border-top:1px solid var(--line)}
-@media (max-width:480px){[data-image-form] .review-actions button{font-size:15px;padding:6px 8px}
-[data-unsent-image-draft] .image-title{font-size:14px}}
+@media (max-width:480px){[data-image-form] .review-actions button{font-size:15px;padding:6px 8px}}
 [data-image-layout]{display:grid;grid-template-columns:max-content minmax(0,680px);gap:32px;align-items:start}
 [data-image-layout]>div{grid-column:2}
 [data-image-groups]{position:sticky;
@@ -1183,11 +1319,12 @@ SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame
           + page_frame.ACTION_STATUS_SCRIPT + page_frame.COUNTED_FOLD_SCRIPT) + r"""(() => {
 const empty = document.querySelector('[data-empty]');
 const actionFailure = document.getElementById('image-action-failure');
+const draftNotices = document.querySelector('[data-image-draft-notices]');
 const groups = document.querySelector('[data-image-groups]');
 const layout = document.querySelector('[data-image-layout]');
 const waiting = document.querySelector('[data-image-waiting]');
 let list = document.querySelector('[data-images]');
-const questionFolds = createCountedFolds(button => button.closest('[data-image]')?.dataset.image);
+const questionFolds = createCountedFolds(button => button.getAttribute('aria-controls'));
 const motion = createCardMotion(() => list);
 let refreshRequest = 0;
 const pendingAnswers = () => [...pictureStates.values()].filter(state => state.answer);
@@ -1207,7 +1344,12 @@ function apply() {
   const image = linkedImage();
   layout.hidden = Boolean(image) && list.dataset.waitingImages.split(' ').includes(image);
   waiting.hidden = !layout.hidden;
-  for (const card of list.querySelectorAll('[data-linked-picture]')) card.hidden = card.id !== 'image-' + image;
+  for (const card of list.querySelectorAll('[data-linked-picture]')) {
+    const picture = card.querySelector('[data-linked-picture-details]');
+    const selected = card.id === 'image-' + image;
+    if (picture) picture.hidden = !selected;
+    card.hidden = !selected && (!picture || !card.querySelector('[data-image-form]'));
+  }
   empty.hidden = Boolean(list.querySelector('article:not([hidden],[data-send-held])'));
   showGroups();
   empty.textContent = 'No images registered.';
@@ -1255,9 +1397,11 @@ function pictureState(image) {
   return pictureStates.get(image);
 }
 try {
-  for (const [image, {words, token, round, retryAction, retryRound}] of
+  for (const [image, {words, token, round, retryAction, retryRound, title, error}] of
        JSON.parse(sessionStorage.getItem(draftStorageKey) || '[]')) {
-    pictureState(image).draft = {words, token, round, retryAction, retryRound};
+    const state = pictureState(image);
+    state.draft = {words, token, round, retryAction, retryRound, title};
+    state.draftError = typeof error === 'string' ? error : '';
   }
 } catch { /* The browser may block storage. */ }
 function preventDraftLoss(event) {
@@ -1266,8 +1410,8 @@ function preventDraftLoss(event) {
 }
 function saveDrafts() {
   const drafts = [];
-  for (const [image, {draft}] of pictureStates) {
-    if (draft && (draft.words || draft.retryAction)) drafts.push([image, draft]);
+  for (const [image, {draft, draftError}] of pictureStates) {
+    if (draft && (draft.words || draft.retryAction || draftError)) drafts.push([image, {...draft, error: draftError}]);
   }
   try {
     if (drafts.length) sessionStorage.setItem(draftStorageKey, JSON.stringify(drafts));
@@ -1287,10 +1431,13 @@ function readEdit(form, state, edited = false) {
   const {feedback, token, feedback_round: round} = form.elements;
   const changed = feedback.value !== (state.draft?.words ?? '');
   if (edited || changed) state.revision++;
-  state.draft = {...(changed ? null : state.draft), words: feedback.value, token: token.value, round: round.value};
+  const title = state.draft?.title || form.closest('article').querySelector('h2')?.textContent;
+  state.draft = {...(changed ? null : state.draft), words: feedback.value, token: token.value, round: round.value, title};
 }
 function restoreForms(root, previous = []) {
   const editable = new Map(), attempts = new Set();
+  const removed = new Map([...root.querySelectorAll('[data-removed-image]')].map(card => [card.dataset.removedImage, card]));
+  const notices = new Set();
   const suppressed = new Set((root.dataset.suppressDrafts || '').split(' '));
   const inactive = new Set((root.dataset.inactiveDrafts || '').split(' '));
   const registration = root.dataset.registeredImageTokens;
@@ -1335,45 +1482,36 @@ function restoreForms(root, previous = []) {
       const template = document.querySelector('[data-image-draft-template]').content;
       const removedWithoutRetry = registered && !registered.has(draft.token) && !suppressed.has(draft.token) &&
         !draft.retryAction && !state.attempts.size;
-      if (inactive.has(draft.token) || confirmed[draft.token]?.length || removedWithoutRetry) {
-        if (draft.words) {
-          const card = template.firstElementChild.cloneNode(true);
-          card.setAttribute('data-unsent-image-draft', '');
-          const {feedback} = card.querySelector('form').elements;
-          card.querySelector('h2').textContent = 'Unsent feedback for picture ' + image;
-          feedback.value = draft.words;
-          feedback.readOnly = true;
-          feedback.id = 'feedback-' + image;
-          feedback.setAttribute('aria-label', card.querySelector('h2').textContent);
-          const discard = template.querySelector('[data-discard-image-draft]').cloneNode(true);
-          discard.id = 'discard-' + image;
-          discard.addEventListener('click', () => {
-            clearDraft(state);
-            card.remove();
-            apply();
-          });
-          card.querySelector('form').replaceWith(feedback, discard);
-          root.append(card);
-        }
+      const savedCard = removed.get(image);
+      if (inactive.has(draft.token) || (!savedCard && confirmed[draft.token]?.length) || removedWithoutRetry) {
+        if (draft.words || state.draftError) notices.add(image);
         continue;
       }
       if (suppressed.has(draft.token)) continue;
       const previousForm = previousEdits.get(image);
       const linkedSequence = root.dataset.linkedImage === image &&
         root.querySelector('[data-linked-picture] [data-image-sequence]');
-      const original = linkedSequence ? template.firstElementChild
+      const original = linkedSequence || savedCard || previousForm?.closest('[data-image-draft]') ? template.firstElementChild
         : previousForm?.closest('article') ?? template.firstElementChild;
       const card = original.cloneNode(true);
       card.id = 'image-draft-' + image;
       if (original === template.firstElementChild) card.querySelector('h2').textContent = 'Picture ' + image;
-      if (linkedSequence && previousForm) card.querySelector('form').replaceWith(previousForm.cloneNode(true));
+      if (original === template.firstElementChild && previousForm) card.querySelector('form').replaceWith(previousForm.cloneNode(true));
       form = card.querySelector('form');
       form.elements.image.value = image;
       form.elements.token.value = draft.token;
       form.elements.feedback_round.value = draft.round;
       form.elements.feedback.id = 'feedback-' + image;
       form.querySelector('label').htmlFor = form.elements.feedback.id;
-      root.append(card);
+      if (savedCard) {
+        const edit = document.createElement('div');
+        edit.id = card.id;
+        edit.dataset.imageDraft = '';
+        edit.append(form);
+        savedCard.append(edit);
+      } else {
+        root.append(card);
+      }
     }
     if (form) {
       if (draft) form.elements.feedback.value = draft.words;
@@ -1383,6 +1521,44 @@ function restoreForms(root, previous = []) {
     }
   }
   if (cleared) saveDrafts();
+  showDraftNotices(notices);
+}
+function showDraftNotices(notices) {
+  const existing = new Map([...draftNotices.children].map(notice => [notice.dataset.imageDraftNotice, notice]));
+  for (const image of notices) {
+    const state = pictureState(image), draft = state.draft;
+    let notice = existing.get(image);
+    if (!notice) {
+      notice = document.createElement('div');
+      notice.dataset.imageDraftNotice = image;
+      const status = document.createElement('p');
+      status.setAttribute('role', 'status');
+      const words = document.createElement('textarea');
+      words.id = 'feedback-' + image;
+      words.readOnly = true;
+      words.rows = 3;
+      const discard = document.createElement('button');
+      discard.type = 'button';
+      discard.textContent = 'Discard draft';
+      discard.onclick = () => {
+        clearDraft(state);
+        notice.remove();
+        draftNotices.hidden = !draftNotices.children.length;
+      };
+      notice.append(status, words, discard);
+      draftNotices.append(notice);
+    }
+    existing.delete(image);
+    const [status, words] = notice.children;
+    const title = draft.title || 'Picture ' + image;
+    const message = title + '. ' + (state.draftError || 'The picture is no longer open. Your draft was kept.');
+    if (status.textContent !== message) status.textContent = message;
+    words.setAttribute('aria-label', 'Draft for ' + title);
+    if (words.value !== draft.words) words.value = draft.words;
+    words.hidden = !draft.words;
+  }
+  for (const notice of existing.values()) notice.remove();
+  draftNotices.hidden = !draftNotices.children.length;
 }
 function setPictureSubmitting(image, submitting) {
   for (const form of forms(list)) {
@@ -1541,14 +1717,20 @@ async function submit(event) {
       throw new Error(reason || 'HTTP ' + response.status);
     }
     const result = question ? {} : await response.json().catch(() => ({}));
+    if (result.pause_notice) {
+      const notice = document.querySelector('[data-image-pause-notice]');
+      notice.textContent = result.pause_notice;
+      notice.hidden = false;
+    }
     if (edit && edit.elements.feedback.value !== (state.draft?.words ?? '')) {
       readEdit(edit, state);
       saveDrafts();
     }
-    if (state.active === request && state.revision === request.revision
-        && (!request.key || result.draft_confirmed === true)) {
+    const draftConfirmed = state.active === request && state.revision === request.revision
+        && (!request.key || result.draft_confirmed === true);
+    if (draftConfirmed) {
       clearDraft(state, edit);
-      if (request.key) edit?.closest('article').remove();
+      if (request.key) (edit?.closest('[data-image-draft]') ?? edit?.closest('article'))?.remove();
     }
     if (question) {
       card.remove();
@@ -1556,7 +1738,13 @@ async function submit(event) {
       apply();
     } else {
       if (request.key) state.attempts.delete(request.key);
-      if (hold.restore()) {
+      const submitted = form.closest('[data-saved-image-answer], [data-image-draft]');
+      if (submitted && (card.hasAttribute('data-linked-picture') ||
+          card.querySelectorAll('[data-saved-image-answer], [data-image-draft]').length > 1)) {
+        hold.restore();
+        if (request.key || draftConfirmed) submitted.remove();
+        apply();
+      } else if (hold.restore()) {
         card.remove();
         apply();
       } else await motion.removeCard(card, apply);
@@ -1577,8 +1765,8 @@ async function submit(event) {
       if (!checkingSend && (!retryable || undone) && !question && state.revision === request.revision) {
         state.draft.retryAction = undone ? retryAction : undefined;
         state.draft.retryRound = undone ? retryRound : undefined;
-        saveDrafts();
       }
+      saveDrafts();
     }
     showActionFailure(status, message);
     apply();
