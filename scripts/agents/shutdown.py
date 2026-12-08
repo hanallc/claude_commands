@@ -1069,6 +1069,9 @@ def main(argv: list[str] | None = None) -> int:
         except (RetirementDeferred, *RETIREMENT_IO_ERRORS) as error:
             print(error)
             return 1
+    if len(arguments) == 2 and arguments[0] == "_retire-check-mirrors":
+        with check_retirement_registries(staff.StaffId(arguments[1]), RetirementRegistries.HERE) as checked:
+            return MIRROR_CHECK_PENDING if checked is RetirementResult.PENDING else checked.code
     if len(arguments) == 2 and arguments[0] == "_retired-retry-journal":
         return retry_retirement_journal_here(arguments[1])
     if len(arguments) == 3 and arguments[0] == "_keep-workers-check":
@@ -1619,6 +1622,14 @@ class RetirementResult(Enum):
 class RetirementRun(Enum):
     CHECK = "retire-check"
     RETIRE = "retire"
+
+
+class RetirementRegistries(Enum):
+    HERE = "here"
+    BOTH = "both"
+
+
+MIRROR_CHECK_PENDING = 2
 
 
 class RetirementDeferred(Exception):
@@ -3118,9 +3129,39 @@ def retirement_list_ownership(previous: staff.StaffId, owner: staff.StaffId, *, 
                 _ = the_list.move_owner(entry.keeper, entry.item.id, previous, owner, source=producer_lifecycle.RETIRE_SOURCE)
 
 
+def read_peer_retirement_mirrors(identity: staff.StaffId) -> tuple[int, str]:
+    seconds = min(remote.STANDARD_TIME_LIMIT["seconds"], retirement_seconds_remaining())
+    return run_remote(["_retire-check-mirrors", identity], limit={"kind": "time limit", "seconds": seconds})
+
+
+@contextmanager
+def check_retirement_registries(identity: staff.StaffId, registries: RetirementRegistries
+                               ) -> Generator[RetirementResult]:
+    """Check the selected registries and hold the local mirror leases."""
+    with ExitStack() as locks:
+        checked = RetirementResult.COMPLETE
+        try:
+            _ = locks.enter_context(copies.hold_retirement_mirror_leases(str(identity)))
+            if registries is RetirementRegistries.BOTH:
+                status, output = read_peer_retirement_mirrors(identity)
+                if status in (MIRROR_CHECK_PENDING, 255):
+                    raise copies.RemoteHostUnreachable("the peer mirror check is incomplete")
+                if status:
+                    raise copies.RemoteMirrorKept(output.strip().removeprefix("refused: ")
+                                                  or "the peer mirror check failed")
+        except copies.RemoteHostUnreachable:
+            print(f"Retirement is pending. Run agents retire {identity} again.")
+            checked = RetirementResult.PENDING
+        except copies.RemoteMirrorKept as error:
+            print(f"refused: {error}")
+            checked = RetirementResult.REFUSED
+        yield checked
+
+
 def retire_local_unit(unit: RetiringUnit, *, settings: conf.ConfigRead,
                       record: staff.StaffSnapshot, saved: dict[str, object],
-                      kept_work: str = "", run: RetirementRun = RetirementRun.RETIRE) -> RetirementResult:
+                      kept_work: str = "", run: RetirementRun = RetirementRun.RETIRE,
+                      registries: RetirementRegistries = RetirementRegistries.HERE) -> RetirementResult:
     row = unit.staff_member
     pane_only = saved.get("pane_only") is True
     if not pane_only and isinstance(row.worktree, staff.RemovedWorktree) and os.path.lexists(unit.worktree):
@@ -3151,16 +3192,9 @@ def retire_local_unit(unit: RetiringUnit, *, settings: conf.ConfigRead,
     parent = record.parent_of(row)
     assert parent is not None
     retirement_list_ownership(row.id, parent.id, write=False)
-    with ExitStack() as locks:
-        if not pane_only:
-            try:
-                _ = locks.enter_context(copies.hold_retirement_mirror_leases(str(row.id)))
-            except copies.RemoteHostUnreachable:
-                print(f"Retirement is pending. Run agents retire {row.id} again.")
-                return RetirementResult.PENDING
-            except copies.RemoteMirrorKept as error:
-                print(f"refused: {error}")
-                return RetirementResult.REFUSED
+    with check_retirement_registries(row.id, registries) as checked_mirrors:
+        if checked_mirrors is not RetirementResult.COMPLETE:
+            return checked_mirrors
         _ = retirement_staff(row, record, before_publish=True)
         if run is RetirementRun.CHECK:
             return RetirementResult.COMPLETE
@@ -3327,13 +3361,23 @@ def retirement_retire(unit: RetiringUnit, *, settings: conf.ConfigRead,
                 saved = retry_journal.facts
             else:
                 saved = active_retirement(row, current)
-            retirement = retire_local_unit(unit, settings=settings, record=current, saved=saved)
+            retirement = retire_local_unit(unit, settings=settings, record=current, saved=saved,
+                                           registries=RetirementRegistries.BOTH)
             if retirement is not RetirementResult.COMPLETE:
                 return retirement.code
     else:
-        checked = unit_remote_command(RetirementRun.CHECK.value, row, record, merge_branch=unit.production.merge_branch)
-        if checked["code"] or checked.get("cleanup_pending"):
-            return checked["code"]
+        return retire_forwarded_unit(unit, record)
+    return retirement_complete(row)
+
+
+def retire_forwarded_unit(unit: RetiringUnit, record: staff.StaffSnapshot) -> int:
+    row = unit.staff_member
+    checked = unit_remote_command(RetirementRun.CHECK.value, row, record, merge_branch=unit.production.merge_branch)
+    if checked["code"] or checked.get("cleanup_pending"):
+        return checked["code"]
+    with check_retirement_registries(row.id, RetirementRegistries.HERE) as checked_mirrors:
+        if checked_mirrors is not RetirementResult.COMPLETE:
+            return checked_mirrors.code
         journal = retirement_journal(row)
         journal_exists = os.path.lexists(journal)
         save_retirement_completion(unit, {})

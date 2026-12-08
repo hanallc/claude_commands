@@ -1299,20 +1299,25 @@ class PublicationNameHeld(BlockingIOError):
 
 @contextmanager
 def _publication_lock(state: Path, path: Path, *, exclusive: bool, wait: bool,
-                      busy: BlockingIOError) -> Generator[int]:
-    with build_folder_lock.open_folder_parent(path, state, create=True) as directory:
-        descriptor = build_folder_lock.open_lock(path, directory, create=True)
+                      busy: BlockingIOError, create: bool) -> Generator[int | None]:
+    with ExitStack() as held:
         try:
-            mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-            timing = _probe_timing(wait=True) if wait else build_folder_lock.NO_WAIT
-            if not build_folder_lock.take_lock(descriptor, mode, timing):
-                raise busy
-            current = os.stat(path.name + ".lock", dir_fd=directory, follow_symlinks=False)
-            if not os.path.samestat(os.fstat(descriptor), current):
-                raise ValueError("a staff publication lock changed")
-            yield descriptor
-        finally:
-            os.close(descriptor)
+            directory = held.enter_context(build_folder_lock.open_folder_parent(path, state, create=create))
+            descriptor = build_folder_lock.open_lock(path, directory, create=create)
+        except FileNotFoundError:
+            if create:
+                raise
+            yield None
+            return
+        _ = held.callback(os.close, descriptor)
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        timing = _probe_timing(wait=True) if wait else build_folder_lock.NO_WAIT
+        if not build_folder_lock.take_lock(descriptor, mode, timing):
+            raise busy
+        current = os.stat(path.name + ".lock", dir_fd=directory, follow_symlinks=False)
+        if not os.path.samestat(os.fstat(descriptor), current):
+            raise ValueError("a staff publication lock changed")
+        yield descriptor
 
 
 type _RootRecord = list[int | str]
@@ -1349,12 +1354,20 @@ def _record_from_an_earlier_boot(recorded: _RootRecord) -> bool:
     return len(recorded) == 3 and recorded[2] != _current_boot()
 
 
-def _check_publication_roots(state: Path, names: Collection[VerifiedPublicationName], *, bind: bool) -> None:
+class _PublicationRootMode(Enum):
+    BIND = "bind"
+    CHECK = "check"
+    VERIFY_BOUND = "verify bound"
+
+
+def _check_publication_roots(state: Path, names: Collection[VerifiedPublicationName], *,
+                             mode: _PublicationRootMode) -> None:
     roots = {name.key.root: (name.root_device, name.root_inode) for name in names}
     path = state / "roots.json"
-    lock = (_publication_lock(state, state / "roots", exclusive=True, wait=True,
+    bind = mode is _PublicationRootMode.BIND
+    lock = (_publication_lock(state, state / "roots", exclusive=True, wait=bind, create=bind,
                              busy=BlockingIOError("the staff publication root record is held"))
-            if bind else nullcontext())
+            if mode is not _PublicationRootMode.VERIFY_BOUND else nullcontext())
     with lock:
         try:
             fields = cast(dict[str, _RootRecord], json.loads(path.read_text(encoding="utf-8")))
@@ -1365,7 +1378,7 @@ def _check_publication_roots(state: Path, names: Collection[VerifiedPublicationN
             recorded = fields.get(str(root))
             if recorded is not None and _record_from_an_earlier_boot(recorded):
                 recorded = None
-                if bind:
+                if mode is not _PublicationRootMode.VERIFY_BOUND:
                     del fields[str(root)]
                     changed = True
             if recorded is not None and recorded[:2] == list(identity):
@@ -1381,7 +1394,7 @@ def _check_publication_roots(state: Path, names: Collection[VerifiedPublicationN
                     + "Drain holders and settle pending publications. "
                     + f"Verify the replacement before updating {path}.",
                 )
-            if not bind:
+            if mode is _PublicationRootMode.VERIFY_BOUND:
                 if identity[1]:
                     raise ValueError(f"{root}: the publication root identity is unrecorded")
                 continue
@@ -1395,7 +1408,7 @@ def _check_publication_roots(state: Path, names: Collection[VerifiedPublicationN
                 boot = _memory_root_boot(root)
                 fields[str(root)] = [*identity] if boot is None else [*identity, boot]
                 changed = True
-        if changed:
+        if bind and changed:
             atomic_file.write_locked_atomic(path, json.dumps(fields, sort_keys=True), mode=0o600)
 
 
@@ -1607,7 +1620,7 @@ def _checked_inherited_publication_hold(paths: tuple[Path, ...], descriptors: It
     if state is not None:
         if state.resolve(strict=True) != state:
             raise CommandPublicationRefused(f"{state}: the publication state must identify a private directory")
-        _check_publication_roots(state, names.values(), bind=False)
+        _check_publication_roots(state, names.values(), mode=_PublicationRootMode.VERIFY_BOUND)
     if directories or names:
         checkout_info = checkout.stat(follow_symlinks=False)
         if not any(os.path.samestat(checkout_info, info) for info in directories):
@@ -1647,7 +1660,7 @@ def pin_publication_checkout(checkout: Path, *outputs: Path) -> Generator[int]:
             if names:
                 _check_publication_roots(_publication_state(tuple(name.root for name in names),
                                                             paths=tuple(name.path for name in names)), names.values(),
-                                         bind=True)
+                                         mode=_PublicationRootMode.BIND)
                 _recheck_publication_names(names)
             if not os.path.samestat(checkout.stat(follow_symlinks=False), os.fstat(descriptor)):
                 raise ValueError(f"{checkout}: the publication checkout changed")
@@ -1659,21 +1672,23 @@ def pin_publication_checkout(checkout: Path, *outputs: Path) -> Generator[int]:
 @contextmanager
 def hold_publication_names(names: Collection[PublicationName], *, wait: bool = False,
                            borrow: bool = True, extend: bool = False,
-                           shared: Collection[PublicationName] = ()) -> Generator[PublicationHold]:
-    """Hold changed names exclusively. Hold shared names and ancestors shared."""
+                           shared: Collection[PublicationName] = (), check_only: bool = False
+                           ) -> Generator[PublicationHold]:
+    """Hold changed names exclusively. Check mode creates no locks or records."""
     requested = (*names, *shared)
     state = (_publication_state(tuple(name.root for name in requested), paths=tuple(name.path for name in requested))
              if requested else None)
     if state is not None:
         # Create the namespace before checking ancestors it can create.
-        state.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if state.resolve(strict=True) != state:
+        if not check_only:
+            state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if state.resolve(strict=not check_only) != state:
             raise ValueError(f"{state}: the publication state must identify a private directory")
     verified = {name: _publication_name(name) for name in requested}
     keys = frozenset(name.key for name in verified.values())
     exclusive = frozenset(verified[name].key for name in names)
-    outer = _publication_hold.get()
-    if borrow and outer is not None:
+    outer = _publication_hold.get() if borrow and not check_only else None
+    if outer is not None:
         missing = keys.difference(key for key in keys if outer.covers(key))
         if missing and not extend:
             raise ValueError("the publication needs names outside its outer hold")
@@ -1686,6 +1701,9 @@ def hold_publication_names(names: Collection[PublicationName], *, wait: bool = F
         keys = missing
     if not keys:
         hold = EmptyPublicationHold()
+        if check_only:
+            yield hold
+            return
         token = _publication_hold.set(hold)
         try:
             yield hold
@@ -1693,17 +1711,22 @@ def hold_publication_names(names: Collection[PublicationName], *, wait: bool = F
             _publication_hold.reset(token)
         return
     assert state is not None
-    retained = outer if borrow and isinstance(outer, LockedPublicationHold) else None
-    _check_publication_roots(state, verified.values(), bind=True)
-    prefixes = {PublicationKey(key.root, key.components[:length]) for key in keys
-                for length in range(1, len(key.components) + 1)}
+    retained = outer if isinstance(outer, LockedPublicationHold) else None
+    root_mode = _PublicationRootMode.CHECK if check_only else _PublicationRootMode.BIND
+    _check_publication_roots(state, verified.values(), mode=root_mode)
+    prefixes = {prefix for key in keys for prefix in _publication_ancestors(key)}
     with ExitStack() as held:
         descriptors = list(retained.descriptors) if retained is not None else []
         for key in sorted(prefixes, key=lambda prefix: (prefix.root, len(prefix.components), prefix.components)):
             lock = _publication_lock_path(state, key)
-            descriptors.append(held.enter_context(_publication_lock(
-                state, lock, exclusive=key in exclusive, wait=wait, busy=PublicationNameHeld(key))))
+            descriptor = held.enter_context(_publication_lock(
+                state, lock, exclusive=key in exclusive, wait=wait, busy=PublicationNameHeld(key), create=not check_only))
+            if descriptor is not None:
+                descriptors.append(descriptor)
         _recheck_publication_names(verified)
+        if check_only:
+            yield EmptyPublicationHold()
+            return
         held_keys = exclusive | retained.keys if retained is not None else exclusive
         locked = LockedPublicationHold(held_keys, state, tuple(descriptors))
         token = _publication_hold.set(locked)

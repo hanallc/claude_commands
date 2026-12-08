@@ -3940,7 +3940,8 @@ def mirror_publication_names(tree: Path, *paths: Path, build: Path | None = None
 
 @contextmanager
 def hold_mirror_removal(tree: Path, parent: build_folders.AuthorizedRemovalParent, *extra: Path,
-                        removing: bool = False) -> Generator[tuple[Path, Path | None, build_folders.PublicationHold]]:
+                        removing: bool = False, mode: MirrorRemovalMode = MirrorRemovalMode.REMOVE
+                        ) -> Generator[tuple[Path, Path | None, build_folders.PublicationHold]]:
     """Hold the mirror, its stages, and its records before the subject locks."""
     from scripts.lib import scratch
     from scripts.mac_test import floor_claims
@@ -3969,7 +3970,8 @@ def hold_mirror_removal(tree: Path, parent: build_folders.AuthorizedRemovalParen
             if gate_saved is not None:
                 paths.append(gate_saved)
     names = mirror_publication_names(tree, *paths, build=parent.build_root)
-    with build_folders.hold_publication_names(names, extend=True) as publication:
+    with build_folders.hold_publication_names(
+            names, extend=True, check_only=mode is MirrorRemovalMode.CHECK) as publication:
         if names:
             location, _ = mirror_removal_location(tree)
             parent.recheck(location)
@@ -4068,19 +4070,17 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
             return 0
         enclosing, outer_name = opened.enter_context(_mirror_lease_parent(tree, parent))
         in_scratch = parent.path == copy_record.root().resolve()
-        stage = gate_stage = None
         mode = MirrorRemovalMode.CHECK if args.check else MirrorRemovalMode.REMOVE
-        if args.check:
-            lease = probe_mirror_removal(tree, parent, enclosing, outer_name)
-        else:
+        if mode is MirrorRemovalMode.REMOVE:
             try:
                 _ = opened.enter_context(build_folders.mac_mirror_hold(
                     tree, build_folders.MacMirrorHold.EXCLUSIVE, removal_parent=parent))
             except BlockingIOError as error:
                 raise CopyError(f"{tree}: busy; a Mac run or the floor sweep holds the mirror") from error
-            stage, gate_stage, _ = opened.enter_context(hold_mirror_removal(
-                tree, parent, enclosing.path / outer_name, removing=True))
-            lease = _hold_checked_mirror_lease(tree, parent, enclosing, outer_name)
+        stage, gate_stage, _ = opened.enter_context(hold_mirror_removal(
+            tree, parent, enclosing.path / outer_name, removing=True, mode=mode))
+        lease = (probe_mirror_removal(tree, parent, enclosing, outer_name) if mode is MirrorRemovalMode.CHECK
+                 else _hold_checked_mirror_lease(tree, parent, enclosing, outer_name))
         with lease, mirror_metadata_locks(tree, parent=parent, mode=mode) as claims:
             check_mirror_removal(tree, parent)
             if args.cleanup_token or args.cleanup_machine:
@@ -4128,7 +4128,6 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
                 raise CopyError(f"{tree}: remote mirror belongs to another owner or repository")
             if args.check:
                 return 0
-            assert stage is not None
             if parent.contains(authority.name):
                 pending = _read_checked_mirror_record(parent, authority.name)
                 recover_mirror_stage(tree, pending, parent)

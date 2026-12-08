@@ -1180,6 +1180,59 @@ class LeaseMaker:
 
 
 class RemoteMirrorLeaseTests(unittest.TestCase):
+    def test_mirror_removal_check_validates_the_publication_root(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        mirror = root / "scratch" / "repo"
+        mirror.mkdir(parents=True)
+        copies.mark_mirror(mirror, "alpha", "repo", "mirror-session")
+        args = copies.CopyArguments(owner="alpha", repository="repo", check=True)
+        with (mock.patch.dict(os.environ, {**private_copy_config(root).environment, "TMPDIR": str(root)}),
+              mock.patch.object(floor_claims, "read_claims", return_value=floor_claims.ClaimSnapshot(frozenset())),
+              mock.patch.object(copies, "scan_mirror_processes",
+                                return_value=copies.MirrorProcessScan(tmp_sweep.ProcessUsesKnown([]), frozenset()))):
+            names = copies.mirror_publication_names(mirror, mirror)
+            self.assertEqual(len(names), 1)
+            unbound = sorted(root.rglob("*"))
+            self.assertEqual(copies.remove_leased_mirror(mirror, args), 0)
+            self.assertEqual(sorted(root.rglob("*")), unbound)
+            with build_folders.hold_publication_names(names):
+                pass
+            (record,) = root.rglob("roots.json")
+            before = sorted(root.rglob("*"))
+            with self.subTest("held root"), (record.parent / "roots.lock").open("rb") as lease:
+                fcntl.flock(lease.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(BlockingIOError, "publication root record is held"):
+                    _ = copies.remove_leased_mirror(mirror, args)
+            invalid = json.dumps({str(names[0].root): [0, 0]})
+            _ = record.write_text(invalid, encoding="utf-8")
+            with self.subTest("changed root"), self.assertRaisesRegex(ValueError, "publication root identity changed"):
+                _ = copies.remove_leased_mirror(mirror, args)
+            self.assertEqual(record.read_text(encoding="utf-8"), invalid)
+            self.assertEqual(sorted(root.rglob("*")), before)
+
+    def test_mirror_removal_check_refuses_a_held_publication_name(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        scratch_root = root / "scratch"
+        mirror = scratch_root / "group" / "repo"
+        mirror.mkdir(parents=True)
+        stage = mirror.parent / ".removing-1-0123456789abcdef"
+        copies.mark_mirror(mirror, "alpha", "repo", "mirror-session")
+        args = copies.CopyArguments(owner="alpha", repository="repo", check=True)
+        with (mock.patch.dict(os.environ, {**private_copy_config(root).environment, "TMPDIR": str(root)}),
+              mock.patch.object(build_folders, "removal_stage_path", return_value=stage),
+              mock.patch.object(floor_claims, "read_claims", return_value=floor_claims.ClaimSnapshot(frozenset())),
+              mock.patch.object(copies, "scan_mirror_processes",
+                                return_value=copies.MirrorProcessScan(tmp_sweep.ProcessUsesKnown([]), frozenset()))):
+            for path in (mirror, stage, mirror.parent):
+                with self.subTest(path=path):
+                    names = copies.mirror_publication_names(mirror, path)
+                    self.assertEqual(len(names), 1)
+                    with build_folders.hold_publication_names(names):
+                        before = sorted(root.rglob("*"))
+                        with self.assertRaisesRegex(OSError, "publication name is held"):
+                            _ = copies.remove_leased_mirror(mirror, args)
+                        self.assertEqual(sorted(root.rglob("*")), before)
+
     def test_mirror_removal_check_reads_claims_and_processes_without_writes(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         config = private_copy_config(root)
@@ -1293,8 +1346,9 @@ class RemoteMirrorLeaseTests(unittest.TestCase):
 
             @contextmanager
             def independent_hold(changes: Collection[build_folders.PublicationName], *,
-                                 extend: bool = False) -> Generator[build_folders.PublicationHold]:
-                with hold(changes, extend=extend, borrow=False) as acquired:
+                                 extend: bool = False, check_only: bool = False
+                                 ) -> Generator[build_folders.PublicationHold]:
+                with hold(changes, extend=extend, borrow=False, check_only=check_only) as acquired:
                     yield acquired
 
             with (hold(names), mock.patch.object(build_folders, "hold_publication_names", independent_hold),

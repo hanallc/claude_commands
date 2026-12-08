@@ -2902,6 +2902,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         _ = self.enterContext(mock.patch.object(shutdown, "MAC_CLAIMS", self.root / "claims"))
         _ = self.enterContext(mock.patch.object(shutdown, "retirement_production_of", production_of))
         _ = self.enterContext(mock.patch.object(shutdown, "retirement_run", self.fake_run))
+        _ = self.enterContext(mock.patch.object(shutdown, "read_peer_retirement_mirrors", side_effect=self.peer_mirror_call))
         _ = self.enterContext(mock.patch.object(stop_resume, "stop", self.stop_session))
         _ = self.enterContext(mock.patch.object(unit_move, "processes_inside", nothing_inside))
         _ = self.enterContext(mock.patch.object(shutdown, "retirement_reservations", no_reservations))
@@ -2974,6 +2975,14 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         output = io.StringIO()
         with redirect_stdout(output), redirect_stderr(output):
             code = shutdown.main(["retire", reference or str(self.unit_staff_id), *arguments])
+        return code, output.getvalue()
+
+    def peer_mirror_call(self, identity: staff.StaffId) -> tuple[int, str]:
+        self.assertEqual(identity, self.unit_staff_id)
+        output = io.StringIO()
+        with (mock.patch.object(copies, "remote_registry", return_value=self.root / "peer-mirrors"),
+              redirect_stdout(output)):
+            code = shutdown.main(["_retire-check-mirrors", identity])
         return code, output.getvalue()
 
     def remote_call(self, args: list[str], stdin: str = "", limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT, *,
@@ -5015,9 +5024,43 @@ fi
 
     def test_remote_retirement_refuses_a_busy_mirror_without_writing_a_forwarding_journal(self) -> None:
         row = self.move_to_other_machine()
-        self.check_busy_mirror_refusal(row)
-        journal = self.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json"
-        self.assertFalse(journal.exists())
+        registry = self.root / "caller-mirrors"
+        remote_registry = self.root / "worktree-mirrors"
+        remote_registry.mkdir()
+
+        def registry_for_host() -> Path:
+            return remote_registry if remote.local_machine() == "mac" else registry
+
+        with mock.patch.object(copies, "remote_registry", side_effect=registry_for_host):
+            self.check_busy_mirror_refusal(row)
+        self.assertEqual(list(remote_registry.glob("*.json")), [])
+        self.assertFalse((self.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json").exists())
+
+    def test_local_mac_retirement_refuses_a_busy_mirror_in_the_natedev_registry(self) -> None:
+        row = staff.by_id(self.unit_staff_id)
+        assert row is not None
+        row = staff.set_worktree(row.id, staff.PresentWorktree("mac", self.worktree), expected=row.worktree)
+        before = staff.authority_snapshot()
+        sessions_before = self.claude.copy()
+        mirror = copies.RemoteMirror(str(row.id), copies.SelectedRepository("hana"), "mac", "mirror/alpha", "alpha-session")
+        with (ExitStack() as held, mock.patch.object(shutdown, "local_machine", return_value="mac"),
+              mock.patch.object(shutdown, "other_machine", return_value="natedev"),
+              mock.patch.object(shutdown, "retirement_move_list_items") as move_items):
+            with mock.patch.object(copies, "remote_registry", return_value=self.root / "peer-mirrors"):
+                copies.register_remote(mirror)
+                _ = held.enter_context(copies.remote_lease(mirror))
+                registration = copies.remote_record_path(mirror)
+            code, output = self.retire()
+        self.assertEqual(code, 1, output)
+        self.assertIn("alpha-session", output)
+        self.assertIn("mirror/alpha", output)
+        self.assertEqual(staff.authority_snapshot(), before)
+        self.assertEqual(self.claude, sessions_before)
+        self.assertEqual(self.stops(), [])
+        self.assertFalse(shutdown.retirement_journal(row).exists())
+        self.assertTrue(self.worktree.exists())
+        self.assertTrue(registration.is_file())
+        move_items.assert_not_called()
 
     def check_busy_mirror_refusal(self, row: staff.StaffRow) -> None:
         staff_before = staff.authority_snapshot()

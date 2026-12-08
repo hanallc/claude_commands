@@ -217,7 +217,7 @@ class ChildPublicationTests(unittest.TestCase):
         path = root / "checkout"
         path.mkdir()
         command = ("true",)
-        environment = {"HOME": str(root), copy_record.ROOT_ENV: str(root)}
+        environment = {"HOME": str(root), "CONF_DIR": str(root), copy_record.ROOT_ENV: str(root)}
         with mock.patch.dict(os.environ, environment), folders.independent_publications():
             with folders.hold_path_changes((path,)) as hold:
                 with mock.patch.object(subprocess, "Popen") as start:
