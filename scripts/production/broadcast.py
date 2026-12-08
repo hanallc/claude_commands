@@ -885,10 +885,14 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
         if candidate == delivery_id or (not delivery_id and re.fullmatch(r"[0-9a-f]{32}", candidate)):
             peer_id = candidate
     announcement = message_kind is SessionMessageKind.USER_ANNOUNCEMENT
+    machine_failure = f"{host}: NOT sent: "
     sent = 0
     for line in done.stdout.splitlines():
         if announcement:
             if line.startswith(NOT_REACHED_SUMMARY):
+                continue
+            if line.startswith(machine_failure):
+                deliveries.append(_machine_not_sent(host, line.removeprefix(machine_failure), message_kind))
                 continue
             count = line.removeprefix(INACTIVE_WORKERS).removesuffix(INACTIVE_WORKERS_SUFFIX)
             if line == f"{INACTIVE_WORKERS}{count}{INACTIVE_WORKERS_SUFFIX}" and count.isascii() and count.isdecimal():
@@ -959,6 +963,9 @@ def _orchestrate(
         if Producers() in here_texts and isinstance(membership, staff.StaffUnreadable):
             deliveries.append(_producer_failure(membership))
             _ = here_texts.pop(Producers(), None)
+        elif (here_texts and message_kind is SessionMessageKind.USER_ANNOUNCEMENT
+              and isinstance(membership, staff.StaffUnreadable)):
+            deliveries.append(_machine_not_sent(roster.machine_name(), f"staff membership: {membership}", message_kind))
         deliveries.extend(_broadcast(sender, here_texts, entries, scope, producer_names, message_kind, delivery_id,
                                      identity, retry_only=retry_only))
         if peer is not None:

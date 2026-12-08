@@ -1578,12 +1578,36 @@ class BroadcastTests(unittest.TestCase):
         self.assertNotIn("producers - NOT sent", output)
         self.assertEqual(set(self.sent_texts()), {"session:id-hana"})
 
-    def test_announcement_all_reports_unreadable_staff_as_a_roster_diagnostic(self) -> None:
+    def test_announcement_all_reports_local_roster_failure_and_keeps_peer_deliveries(self) -> None:
         self.rows = []
+        self.peer_rows = [replace(entry(name, f"session:{name}"), machine="mac") for name in ("peer-a", "peer-b")]
         with patch.object(staff, "initial_snapshot", side_effect=staff.StaffUnreadable("unreadable staff")):
-            code, output, errors = self.run_main("--announcement", "--all", "Update", roster_reads=1)
-        self.assertEqual((code, output), (0, "Sent to 0 sessions.\n"))
-        self.assertEqual(errors, "broadcast: roster: staff membership: unreadable staff\n")
+            for here, sent in ((True, 0), (False, 2)):
+                with self.subTest(here=here):
+                    code, output, errors = self.run_main("--announcement", "--all", "Update", here=here, roster_reads=1)
+                    self.assertEqual(code, 1, output + errors)
+                    self.assertEqual([line for line in output.splitlines() if line.startswith(broadcast.NOT_REACHED_SUMMARY)],
+                                     ["Sessions not reached - fixture (staff membership: unreadable staff)"])
+                    self.assertEqual(output.splitlines()[-1], f"Sent to {sent} sessions.")
+                    self.assertNotIn("producers - NOT sent", output)
+                    self.assertEqual(errors, "broadcast: roster: staff membership: unreadable staff\n")
+        self.assertEqual(self.sends(), [])
+        self.assertCountEqual([command[1] for command in self.peer_sends()], ["session:peer-a", "session:peer-b"])
+
+    def test_announcement_all_reports_peer_roster_failure_and_keeps_local_deliveries(self) -> None:
+        self.rows = [entry("local", "session:local")]
+        staff_file = self.root / "staff.json"
+        _ = staff_file.write_text("{", encoding="utf-8")
+        with patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(())):
+            code, output, errors = self.run_main("--announcement", "--all", "Update", here=False,
+                                                 STAFF_FILE=str(staff_file))
+        self.assertEqual(code, 1, output + errors)
+        summary = [line for line in output.splitlines() if line.startswith(broadcast.NOT_REACHED_SUMMARY)]
+        self.assertEqual(len(summary), 1, output)
+        self.assertTrue(summary[0].startswith("Sessions not reached - mac (staff membership: "), output)
+        self.assertNotIn("producers - NOT sent", output)
+        self.assertEqual(output.splitlines()[-1], "Sent to 1 sessions.")
+        self.assertEqual([command[1] for command in self.sends()], ["session:local"])
 
     def test_announcement_reaches_workers_that_start_on_either_machine(self) -> None:
         first = entry("first", "worker:run/first", role="worker", kind="codex",
