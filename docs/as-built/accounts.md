@@ -864,6 +864,8 @@ The Accounts page shows a Lucide warning triangle or urgent octagon beside the w
 The warning value must be greater than the urgent value.
 The **left** and **Fable left** columns use the same two settings for their colors.
 The urgent boundary counts as yellow in these columns.
+The status board and the **empty at** forecast use the same bands for the stored weekly percentage.
+They show the blend range in yellow.
 The Accounts entry shows the most urgent active icon during the console count refresh.
 The row, the sidebar and Clear use stored weekly readings for accounts that are currently signed in.
 Select a row icon to read the alert and clear it for that account.

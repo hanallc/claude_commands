@@ -1778,9 +1778,10 @@ The key is in `config/review_links.conf` and starts at 1. The dim cell's title n
 Both quota columns use the percentage they show to select the color (List 2571).
 They show red below `accounts_quota_urgent_percent` and yellow from that value through `accounts_quota_warning_percent`.
 Above the warning value, the color blends from yellow to green.
-The blend ends at 25% when the warning value is below 25%.
-For a warning value of 25% or more, the blend ends 15 percentage points above it, up to 100%.
-At a warning value of 100%, no quota exceeds the warning value.
+Green starts at 25% or one percentage point above the warning value, whichever is greater, up to 100%.
+If the warning value is 100%, the yellow band includes 100%.
+The move editor uses the same bands for the shown percentages and shows the blend range in yellow.
+If the thresholds are unavailable, the percentages use the default text color.
 The light theme uses a darker green so the blend colors have at least 4.5:1 contrast against the card.
 The role swatch column is between **role** and **next**.
 At desktop widths, the Accounts card can extend to the right of the main column.

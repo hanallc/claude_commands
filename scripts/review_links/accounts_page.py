@@ -18,6 +18,7 @@ import time
 from typing import Literal, TypedDict, cast
 
 from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, role_activity, session_state
+from scripts.accounts.accounts import InvalidQuotaThresholds as InvalidQuotaThresholds
 from scripts.hooks import context_usage
 from scripts.lib import atomic_file, autocompact, conf, file_lock, live_settings, models_registry, registry_rows, waiting_rows
 from scripts.production import staff
@@ -99,35 +100,13 @@ class NavQuota(TypedDict):
     name: str
 
 
-class InvalidQuotaThresholds(ValueError):
-    """The warning threshold must exceed the urgent threshold."""
-
-
 class UnreadableQuotaState(ValueError):
     """The clear records could not be read or parsed."""
 
 
-@dataclass(frozen=True, kw_only=True)
-class QuotaThresholds:
-    warning: int
-    urgent: int
-
-    @property
-    def green_at(self) -> int:
-        return 25 if self.warning < 25 else min(self.warning + 15, 100)
-
-
-def _quota_thresholds(settings: conf.ConfigRead) -> QuotaThresholds:
-    warning = settings.whole("accounts_quota_warning_percent")
-    urgent = settings.whole("accounts_quota_urgent_percent")
-    if warning <= urgent:
-        raise InvalidQuotaThresholds("accounts_quota_warning_percent must be greater than accounts_quota_urgent_percent.")
-    return QuotaThresholds(warning=warning, urgent=urgent)
-
-
 def quota_alert_settings() -> QuotaAlertSettings:
     settings = conf.read("review_links")
-    thresholds = _quota_thresholds(settings)
+    thresholds = accounts.quota_thresholds(settings)
     return QuotaAlertSettings(thresholds.warning, thresholds.urgent, settings.whole("accounts_quota_same_window_seconds"))
 
 
@@ -900,24 +879,16 @@ def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: acc
 
 
 def _quota_percent_span(text: str, left: float, tone: accounts.BoardTone,
-                        thresholds: QuotaThresholds | conf.UnavailableValue,
+                        thresholds: accounts.QuotaThresholds | conf.UnavailableValue,
                         *, dim_title: str = "") -> str:
     css = f"{tone} fable-dim" if dim_title else tone
     title = f' title="{dim_title}"' if dim_title else ""
     style = ""
-    if isinstance(thresholds, QuotaThresholds):
-        green_at = thresholds.green_at
-        if left < thresholds.urgent:
-            color = "var(--error)" if tone != "error" else ""
-        elif left <= thresholds.warning:
-            color = "var(--warning)" if tone != "warning" else ""
-        elif left >= green_at:
-            color = "var(--quota-green)"
-        else:
-            green = 100 * (left - thresholds.warning) / (green_at - thresholds.warning)
-            color = f"color-mix(in srgb,var(--quota-green) {green:.8g}%,var(--warning))"
-        if color:
-            style = f' style="color:{color}"'
+    if tone == "success":
+        style = ' style="color:var(--quota-green)"'
+    elif tone == "warning" and isinstance(thresholds, accounts.QuotaThresholds) and left > thresholds.warning:
+        green = 100 * (left - thresholds.warning) / (thresholds.green_at - thresholds.warning)
+        style = f' style="color:color-mix(in srgb,var(--quota-green) {green:.8g}%,var(--warning))"'
     return f'<span class="{css}"{title}{style}>{text}</span>'
 
 
@@ -928,15 +899,9 @@ FABLE_DIM_TITLE = "Dimmed: this account has {limit}% or less left."
 def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, list[accounts.BoardRow]],
                     labels: dict[str, accounts.BoardSpan], alerts: Mapping[str, QuotaAlert],
                     colors: Mapping[str, str],
-                    role_arrivals: Sequence[run_out.RoleArrival]) -> str:
+                    role_arrivals: Sequence[run_out.RoleArrival], *, fable_dim_left: int,
+                    thresholds: accounts.QuotaThresholds | conf.UnavailableValue) -> str:
     settings = conf.read("accounts")
-    page_settings = conf.read("review_links")
-    fable_dim_left = page_settings.whole(FABLE_DIM_LEFT_KEY)
-    thresholds: QuotaThresholds | conf.UnavailableValue
-    try:
-        thresholds = _quota_thresholds(page_settings)
-    except (InvalidQuotaThresholds, conf.Unusable) as error:
-        thresholds = conf.UnavailableValue(str(error))
     now = reading.checked_at
     rate_inputs = accounts.read_account_usage_rate_inputs(reading.rows, now, account_config=settings,
                                                          role_arrivals=role_arrivals)
@@ -954,13 +919,13 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     for label, lines in rows_by_account.items():
         row, cells = facts[label], lines[0]["cells"]
         dot = "Current reading" if cells["dot"][0]["tone"] == "success" else "Reading unavailable or stale"
-        left_tone = cells["left"][0]["tone"]
+        measured_left_tone = cells["left"][0]["tone"]
         fable = row.fable_left_percent if row.tool == "claude" and isinstance(row.fable_left_percent, (int, float)) else None
         shown_fable = _shown_fable_left(row, fable, rate_inputs) if fable is not None else None
         fable_left = f"{shown_fable}%" if shown_fable is not None else "—"
         fable_text = "" if row.tool == "codex" else DASH
-        if fable is not None and shown_fable is not None:
-            fable_tone = "success" if fable > 0 else "error" if fable == 0 else "default"
+        fable_tone = accounts.weekly_left_tone(shown_fable, thresholds) if shown_fable is not None else "default"
+        if shown_fable is not None:
             dim = (isinstance(row.weekly_left_percent, (int, float)) and row.weekly_left_percent <= fable_dim_left)
             fable_text = _quota_percent_span(fable_left, shown_fable, fable_tone, thresholds,
                                             dim_title=FABLE_DIM_TITLE.format(limit=fable_dim_left) if dim else "")
@@ -998,14 +963,17 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             forecast, rate, empty_title = run_out.NoUsageRate(), None, ""
             if isinstance(empty, run_out.RunOutAt):
                 empty = run_out.weekly_run_out(forecast, reset, current, now)
-        empty_text = _empty_cell(empty, reading.zone, now, tone=left_tone, title=empty_title)
+        empty_text = _empty_cell(empty, reading.zone, now, tone=measured_left_tone, title=empty_title)
         rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
         if weekly_left is None:
             weekly_text = "".join(span["text"] for span in cells["left"])
             left = _spans(cells["left"])
+            left_tone = measured_left_tone
         else:
             weekly_text = f"{weekly_left:.1f}%"
-            left = _quota_percent_span(weekly_text, round(weekly_left, 1), left_tone, thresholds)
+            shown_weekly = round(weekly_left, 1)
+            left_tone = accounts.weekly_left_tone(shown_weekly, thresholds)
+            left = _quota_percent_span(weekly_text, shown_weekly, left_tone, thresholds)
         if alert := alerts.get(label):
             left = _quota_button(label, alert) + left
         rate_title = _usage_rate_title(forecast, reading.zone)
@@ -1043,15 +1011,15 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             weekly_reset = row.resets_at if isinstance(row.resets_at, datetime) and row.resets_at > now else None
             targets.append((label, weekly_text,
                             color.css if isinstance(color, accounts.AccountColor) else "", left_tone,
-                            fable_left,
-                            accounts.weekly_left_tone(fable) if fable is not None else "default",
+                            fable_left, fable_tone,
                             weekly_reset.isoformat() if weekly_reset else "",
                             _reset_text(weekly_reset, reading.zone) if weekly_reset else ""))
         name = _spans(cells["label"], title=_account_login_title(row.login))
+        fable_cell = _cell(fable_text, "right fable-positive" if fable is not None and fable > 0 else "right")
         account_start = (
             _cell(f'<span title="{dot}" aria-label="{dot}">{_spans(cells["dot"])}</span>')
             + f'<td class="left" data-account-name>{name}</td>'
-            + _cell(_swatch(cells["label"])) + _cell(left, "right") + _cell(fable_text, "right")
+            + _cell(_swatch(cells["label"])) + _cell(left, "right") + fable_cell
             + _cell(rate_text, "right", title=rate_title) + _cell(empty_text, "right")
         )
         enabled = (setting_controls.switch(f"Credit use for {label}", on=credit_use,
@@ -1474,7 +1442,10 @@ def _document_role_row(row: accounts.StatusRow, sessions: DocumentJobSessions) -
 
 def _board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | None,
            role_arrivals: Sequence[run_out.RoleArrival], context: RoleContextWindows | RoleCountsOnly) -> str:
-    lines = accounts.status_board(reading, include_empty_total=True)["rows"]
+    settings = conf.read("review_links")
+    thresholds = accounts.quota_tone_thresholds(settings)
+    fable_dim_left = settings.whole(FABLE_DIM_LEFT_KEY)
+    lines = accounts.status_board(reading, include_empty_total=True, thresholds=thresholds)["rows"]
     rows_by_account: dict[str, list[accounts.BoardRow]] = {}
     labels: dict[str, accounts.BoardSpan] = {}
     groups: dict[str, list[tuple[str, accounts.BoardRow]]] = {}
@@ -1491,7 +1462,8 @@ def _board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | N
     selected = {row.label: row.selected_roles for row in reading.rows}
     colors = accounts.role_colors()
     samples = role_activity.read(reading.checked_at)
-    return (_accounts_table(reading, rows_by_account, labels, alerts or {}, colors, role_arrivals)
+    return (_accounts_table(reading, rows_by_account, labels, alerts or {}, colors, role_arrivals,
+                            fable_dim_left=fable_dim_left, thresholds=thresholds)
             + _roles_table(reading, groups, labels, selected, lines[-1], colors, samples, context))
 
 
@@ -2444,6 +2416,7 @@ background:var(--bg);color:var(--ink);cursor:pointer}
 .color-swatch:focus-visible,.color-picker :focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 /* A thin red or amber digit falls under 4.5:1; the heavier stroke keeps it at the token contrast. */
 .error,.warning{font-weight:600}
+.fable-positive > :is(.error,.warning){font-weight:inherit}
 .next-cell{white-space:nowrap}.next-muted{color:var(--ink-2)}
 .next-button{display:inline-flex;vertical-align:middle;margin-left:5px;padding:2px;border:0;border-radius:4px;
 background:transparent;color:var(--ink-2);cursor:pointer}

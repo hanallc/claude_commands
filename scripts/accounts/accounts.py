@@ -6739,16 +6739,55 @@ def _count_cells(count: RoleSessionCounts | NoRoleCount | UnknownRoleCounts | No
             "exited": str(count.exited), "total": str(count.total)}
 
 
-def weekly_left_tone(left: float) -> BoardTone:
+QUOTA_GREEN_PERCENT = 25
+
+
+class InvalidQuotaThresholds(ValueError):
+    """The warning threshold must exceed the urgent threshold."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class QuotaThresholds:
+    warning: int
+    urgent: int
+
+    @property
+    def green_at(self) -> int:
+        return min(100, max(QUOTA_GREEN_PERCENT, self.warning + 1))
+
+
+def quota_thresholds(review_config: conf.ConfigRead) -> QuotaThresholds:
+    warning = review_config.whole("accounts_quota_warning_percent")
+    urgent = review_config.whole("accounts_quota_urgent_percent")
+    if warning <= urgent:
+        raise InvalidQuotaThresholds("accounts_quota_warning_percent must be greater than accounts_quota_urgent_percent.")
+    return QuotaThresholds(warning=warning, urgent=urgent)
+
+
+def quota_tone_thresholds(review_config: conf.ConfigRead) -> QuotaThresholds | conf.UnavailableValue:
+    """Keep the readings visible if the thresholds are unavailable."""
+    try:
+        return quota_thresholds(review_config)
+    except (InvalidQuotaThresholds, conf.Unusable) as error:
+        return conf.UnavailableValue(str(error))
+
+
+def weekly_left_tone(left: float, thresholds: QuotaThresholds | conf.UnavailableValue) -> BoardTone:
     """Color a known weekly percent left."""
-    return "error" if left < 10 else "warning" if left < 25 else "success"
+    if isinstance(thresholds, conf.UnavailableValue):
+        return "default"
+    if left < thresholds.urgent:
+        return "error"
+    if left <= thresholds.warning or left < thresholds.green_at:
+        return "warning"
+    return "success"
 
 
 def _account_board_rows(row: StatusRow, reading: StatusReading, *, account_config: conf.ConfigRead,
-                        colors: dict[str, str]) -> list[BoardRow]:
+                        colors: dict[str, str], thresholds: QuotaThresholds | conf.UnavailableValue) -> list[BoardRow]:
     weekly = row.weekly_left_percent
     known = not isinstance(weekly, (StatusUnavailable, WeeklyNotReadSince))
-    tone: BoardTone = weekly_left_tone(weekly) if known else "default"
+    tone: BoardTone = weekly_left_tone(weekly, thresholds) if known else "default"
     left = f"{round(weekly)}%" if known else "—"
     reset = (compact_account_time(next_moves.reset_minute(row.resets_at), reading.zone, reading.checked_at)
              if isinstance(row.resets_at, datetime) else "")
@@ -6888,11 +6927,12 @@ def account_board_sort_orders(reading: StatusReading, board: Board) -> dict[str,
 
 
 def status_board(reading: StatusReading, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
-                 include_empty_total: bool = False) -> Board:
+                 include_empty_total: bool = False,
+                 thresholds: QuotaThresholds | conf.UnavailableValue | None = None) -> Board:
     """The accounts board: one line per role of each account, then the total line."""
     account_config = read_account_settings(account_config)
     return _status_board(reading, account_config=account_config, colors=role_colors(),
-                         include_empty_total=include_empty_total)
+                         include_empty_total=include_empty_total, thresholds=thresholds)
 
 
 MODEL_COUNT_COLUMNS = (*MODEL_ROLES, "total")
@@ -7014,15 +7054,19 @@ def models_board(reading: StatusReading, colors: dict[str, str]) -> ModelsBoard:
 
 
 def _status_board(reading: StatusReading, *, account_config: conf.ConfigRead, colors: dict[str, str],
-                  include_empty_total: bool = False) -> Board:
+                  include_empty_total: bool = False,
+                  thresholds: QuotaThresholds | conf.UnavailableValue | None = None) -> Board:
     rows = sorted(reading.rows, key=lambda row: row.label.casefold())
     # The reset text changes at the next local midnight.
     today = reading.checked_at.astimezone(reading.zone).date()
     stale_at = datetime.combine(today + timedelta(days=1), datetime.min.time(), reading.zone).astimezone(timezone.utc).isoformat()
     if not rows and not include_empty_total:
         return Board(columns=list(BOARD_COLUMNS), rows=[], stale_at=stale_at)
+    if thresholds is None:
+        thresholds = quota_tone_thresholds(conf.read_or_repository("review_links"))
     lines = account_details_in_row_order([
-        line for row in rows for line in _account_board_rows(row, reading, account_config=account_config, colors=colors)])
+        line for row in rows for line in _account_board_rows(row, reading, account_config=account_config, colors=colors,
+                                                             thresholds=thresholds)])
     role_counts = [count for row in rows for count in row.role_counts]
     known = [count for count in role_counts if isinstance(count, RoleSessionCounts)]
     unknown = reading.claude_registry_unreadable or any(isinstance(count, UnknownRoleCounts) for count in role_counts)

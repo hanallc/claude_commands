@@ -231,7 +231,7 @@ def accounts_reader_calls(source: str) -> dict[str, set[str]]:
     tree = ast.parse(source)
     configured_names = {"account_config"}
     for node in ast.walk(tree):
-        if (isinstance(node, ast.arg) and isinstance(node.annotation, ast.Attribute)
+        if (isinstance(node, ast.arg) and node.arg != "review_config" and isinstance(node.annotation, ast.Attribute)
                 and isinstance(node.annotation.value, ast.Name)
                 and node.annotation.value.id == "conf" and node.annotation.attr == "ConfigRead"):
             configured_names.add(node.arg)
@@ -328,6 +328,7 @@ class AccountsConfigurationTests(unittest.TestCase):
         self.assertEqual(readers["usage_stale_minutes"], {"whole", "words"})
         self.assertNotEqual(readers, accounts_reader_calls(source))
         self.assertNotIn("unrelated", accounts_reader_calls('other.words("unrelated")'))
+        self.assertNotIn("accounts_quota_warning_percent", accounts_reader_calls(source))
 
         original_read = Path.read_text
 
@@ -11905,6 +11906,18 @@ class PickerTests(unittest.TestCase):
 
 @final
 class StoredWeeklyQuotaTests(unittest.TestCase):
+    def test_weekly_tone_uses_configured_boundaries_and_keeps_unavailable_values_neutral(self) -> None:
+        configuration = Path(self.enterContext(tempfile.TemporaryDirectory())) / "review_links.conf"
+        _ = write_config_fixture(configuration,
+                                 "accounts_quota_warning_percent=30\naccounts_quota_urgent_percent=7\n")
+        thresholds = accounts.quota_tone_thresholds(conf.read(configuration))
+        self.assertEqual([accounts.weekly_left_tone(left, thresholds) for left in (6.9, 7, 30, 30.5, 31)],
+                         ["error", "warning", "warning", "warning", "success"])
+        _ = write_config_fixture(configuration, "accounts_quota_warning_percent=7\n")
+        unavailable = accounts.quota_tone_thresholds(conf.read(configuration))
+        self.assertIsInstance(unavailable, conf.UnavailableValue)
+        self.assertEqual(accounts.weekly_left_tone(6.9, unavailable), "default")
+
     def test_quota_lookup_reads_both_tools_and_skips_an_ended_window(self) -> None:
         now = datetime(2026, 11, 18, tzinfo=timezone.utc)
         reset = now + timedelta(days=1)

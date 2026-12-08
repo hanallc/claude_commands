@@ -1596,6 +1596,10 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
             _ = write_config_fixture(conf.path("review_links"),
                 f"accounts_quota_warning_percent={warning}\naccounts_quota_urgent_percent={urgent}\n")
             page = accounts_page.board(reading)
+            encoded = re.search(r'data-move-targets="([^"]+)"', page)
+            assert encoded is not None
+            targets = {target[0]: target for target in cast(
+                list[accounts_page.MoveTarget], json.loads(html.unescape(encoded[1])))}
             for index, (percent_texts, color) in enumerate(zip((
                 ("9.5%", "9.5%"), ("5.0%", "5.0%"), ("3.0%", "3%"), ("40.0%", "40%"),
                 ("12.0%", "12%"), ("10.0%", "10%"),
@@ -1608,6 +1612,9 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                         assert span is not None, cell
                         self.assertEqual(span[3], text)
                         self.assertEqual(span[2] or class_colors[span[1]], color)
+                tone = "error" if color == red else "success" if color == green else "warning"
+                target = targets[f"claude{index}"]
+                self.assertEqual((target[3], target[5]), (tone, tone))
             for label, expected in (("claude7", '<span class="error">0%</span>'),
                                     ("claude8", '<span class="next-muted">—</span>')):
                 row = page.split(f'data-account-row="{label}">', 1)[1].split("</tr>", 1)[0]
@@ -1616,23 +1623,30 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
     def test_quota_columns_blend_above_a_high_warning_threshold(self) -> None:
         yellow, green = "var(--warning)", "var(--quota-green)"
         for warning, cases in (
-            (25, ((25, yellow), (26, "6.6666667"), (40, green))),
-            (30, ((30, yellow), (31, "6.6666667"), (45, green))),
-            (98, ((98, yellow), (99, "50"), (100, green))),
+            (24, ((24, yellow), (24.5, "50"), (25, green))),
+            (25, ((25, yellow), (25.5, "50"), (26, green))),
+            (98, ((98, yellow), (98.5, "50"), (99, green))),
+            (99, ((99, yellow), (99.5, "50"), (100, green))),
             (100, ((100, yellow),)),
         ):
             _ = write_config_fixture(conf.path("review_links"), f"accounts_quota_warning_percent={warning}\n")
             for left, color in cases:
                 with self.subTest(warning=warning, left=left):
                     row = replace(status_row("claude1"), weekly_left_percent=left, fable_left_percent=left)
-                    page = accounts_page.board(replace(sort_reading(), rows=(row,)))
+                    with patch.object(accounts_page, "_shown_fable_left", return_value=left):
+                        page = accounts_page.board(replace(sort_reading(), rows=(row,)))
                     markup = page.split('data-account-row="claude1">', 1)[1].split("</tr>", 1)[0]
                     cells = [match[1] for match in re.finditer(r"<td[^>]*>(.*?)</td>", markup)][3:5]
-                    if color not in (yellow, green):
-                        color = f"color-mix(in srgb,var(--quota-green) {color}%,var(--warning))"
+                    if color == yellow:
+                        attributes = 'class="warning"'
+                    elif color == green:
+                        attributes = 'class="success" style="color:var(--quota-green)"'
+                    else:
+                        attributes = ('class="warning" style="color:color-mix(in srgb,'
+                                      f'var(--quota-green) {color}%,var(--warning))"')
                     self.assertEqual(len(cells), 2)
                     for cell in cells:
-                        self.assertIn(f'style="color:{color}"', cell)
+                        self.assertTrue(cell.startswith(f"<span {attributes}>"), cell)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser contrast")
     def test_light_quota_gradient_colors_contrast_with_the_card(self) -> None:
@@ -3353,8 +3367,10 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
 
     def test_empty_at_uses_the_weekly_reset_format_and_left_color(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
-        for after, expected, left, tone in ((timedelta(hours=12), "22:00", 7, "error"),
-                                            (timedelta(days=6), "Sat 10:00", 18, "warning"),
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "accounts_quota_warning_percent=18\naccounts_quota_urgent_percent=3\n")
+        for after, expected, left, tone in ((timedelta(hours=12), "22:00", 2, "error"),
+                                            (timedelta(days=6), "Sat 10:00", 8, "warning"),
                                             (timedelta(days=7), "22 Nov", 60, "success")):
             with self.subTest(after=after, left=left):
                 at = AT + after
@@ -3363,7 +3379,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 with patch.object(run_out, "weekly_run_out", return_value=run_out.RunOutAt(at)):
                     markup = accounts_page.board(reading)
                 line = markup.split('data-account-row="codex1"', 1)[1].split("</tr>", 1)[0]
-                self.assertIn(f'<span class="{tone}">{left:.1f}%</span>', line)
+                self.assertRegex(line, fr'<span class="{tone}"(?: style="[^"]+")?>{left}\.0%</span>')
                 self.assertIn(f'<td class="right"><time datetime="{at.isoformat()}" class="{tone}" '
                               + f'title="At this rate, quota lasts until the weekly reset.">{expected}</time></td>', line)
                 self.assertIn(f">{expected}</span></span></td>", line)
@@ -4342,7 +4358,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_role_sort_preserves_the_empty_at_color(self) -> None:
-        row = replace(status_row("claude1"), roles=("units", "showrunners"), weekly_left_percent=18)
+        row = replace(status_row("claude1"), roles=("units", "showrunners"), weekly_left_percent=8)
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         forecast = run_out.RunOutAt(AT + timedelta(hours=3))
         with (patch.object(accounts, "read_status", return_value=reading),
@@ -4793,7 +4809,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         # A reset at the reading time has passed, so claude2 offers no reset.
         targets = json.dumps([["claude1", "60.0%", "#af875f", "success", "—", "default",
                                "2026-11-16T15:00:00+00:00", "Mon 11-16 15:00 UTC"],
-                              ["claude2", "12.4%", "#b294bb", "warning", "8%", "error", "", ""]])
+                              ["claude2", "12.4%", "#b294bb", "warning", "8%", "warning", "", ""]])
         self.assertIn('data-move-percent="0"', markup)
         self.assertIn(f'data-move-targets="{html.escape(targets, quote=True)}"', markup)
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
