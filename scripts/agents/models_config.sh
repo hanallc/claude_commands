@@ -1245,11 +1245,6 @@ _agents_set_worker_assignments() {
             fi
         fi
     done
-    [[ -n "$edits" ]] || return 0
-    tmp_file="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")"
-    models_registry_text > "$tmp_file"
-    _models_apply_role_edits "$tmp_file" "$edits" || return $?
-    _models_apply_role_edits "$tmp_file" "$saved_codex" direct.codex || return $?
     # Legacy recovery leaves the CLI family on Claude.
     if [[ "$family" == claude && -z "$(_agents_pinned_family cli)" ]]; then
         while IFS= read -r row; do
@@ -1257,12 +1252,16 @@ _agents_set_worker_assignments() {
             [[ "$assignment" == cli || "$assignment" == cli.* ]] || continue
             cli_edits+="$assignment=claude"$'\n'
         done < <(_models_config_section_values assignments)
-        if [[ -n "$cli_edits" ]]; then
-            _models_apply_role_edits "$tmp_file" "$cli_edits" assignments || return $?
-        elif _agents_cli_function_family >/dev/null; then
+        if [[ -z "$cli_edits" ]] && _agents_cli_function_family >/dev/null; then
             cli_changes=(family-sweep claude)
         fi
     fi
+    [[ -n "$edits$cli_edits${cli_changes[0]:-}" ]] || return 0
+    tmp_file="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")"
+    models_registry_text > "$tmp_file"
+    _models_apply_role_edits "$tmp_file" "$edits" || return $?
+    _models_apply_role_edits "$tmp_file" "$saved_codex" direct.codex || return $?
+    _models_apply_role_edits "$tmp_file" "$cli_edits" assignments || return $?
     _models_registry_store_with_cli "$tmp_file" "set worker assignments to $family" set "${cli_changes[@]}"
 }
 

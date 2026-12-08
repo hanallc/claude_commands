@@ -772,15 +772,18 @@ NO_RESTORATION_ACCOUNT = NoRestorationAccount()
 
 class SwitchBack(NamedTuple):
     moved: list[str]
-    # Re-assigned by someone since the switch, so left alone.
+    # Assignments that keep their current family.
     kept: list[str]
     # "key (why)" for each the editor refused.
     failed: list[str]
     restored_account: agent_accounts.KnownCodexAccount | NoRestorationAccount = NO_RESTORATION_ACCOUNT
 
     def describe(self) -> str:
+        cli_kept = [key for key in self.kept if key in _CLI_QUOTA_KEYS]
+        reassigned = [key for key in self.kept if key not in _CLI_QUOTA_KEYS]
         parts = [f"moved back from Claude to Codex: {', '.join(self.moved)}" if self.moved else "",
-                 f"left alone, re-assigned since the switch: {', '.join(self.kept)}" if self.kept else "",
+                 f"left alone, re-assigned since the switch: {', '.join(reassigned)}" if reassigned else "",
+                 f"kept the current CLI family: {', '.join(cli_kept)}" if cli_kept else "",
                  f"could not move back: {', '.join(self.failed)}" if self.failed else ""]
         return "; ".join(part for part in parts if part)
 
@@ -1231,7 +1234,8 @@ def local_time(stamp: str) -> str:
 
 def registry_assignments() -> dict[str, str]:
     """Read the family for each assignment and canonical role profile."""
-    rows = registry_rows.configuration_rows(models_registry.registry_text())
+    text = models_registry.registry_text()
+    rows = registry_rows.configuration_rows(text)
     assignments = {row.key: row.value for row in rows if row.section == "assignments" and row.key}
     exact_worker_tasks = {row.key: row.value for row in rows if row.section == models_registry.LEGACY_QUOTA_OVERRIDES}
     for row in rows:
@@ -1244,6 +1248,9 @@ def registry_assignments() -> dict[str, str]:
                 _ = assignments.setdefault(key, family)
                 if exact_worker_tasks.get(task) == key or task in assignments:
                     assignments[task] = family
+        if models_registry.roles_configured(text):
+            cli_families = models_registry.switchable_cli_families(models_registry.current_launch_snapshot(), _CLI_QUOTA_TASKS)
+            assignments.update((f"cli.{task}.family", family) for task, family in cli_families.items())
     return assignments
 
 
@@ -1251,6 +1258,8 @@ _WORKER_ASSIGNMENT_KEYS = {
     task: profile.removesuffix(".model") for profile, task in models_registry.ROLE_LAUNCH_TASKS.items()
     if task.startswith("direct.")
 }
+_CLI_QUOTA_TASKS = ("interactive", "merge_branch")
+_CLI_QUOTA_KEYS = tuple(f"cli.{task}.family" for task in _CLI_QUOTA_TASKS)
 
 
 def _has_worker_profile(assignments: dict[str, str]) -> bool:
@@ -1265,18 +1274,22 @@ def codex_work(assignments: dict[str, str], *, switchable_only: bool = False) ->
     """Find Codex work that can use Claude."""
     text = models_registry.registry_text()
     sections = models_registry.parse_registry(text)
-    if switchable_only and models_registry.roles_configured(text) and _has_worker_profile(assignments):
+    role_workers = models_registry.roles_configured(text) and _has_worker_profile(assignments)
+    cli = [key for key in _CLI_QUOTA_KEYS if role_workers and assignments.get(key) == "codex"]
+    if switchable_only and role_workers:
         claude = sections.get("direct.claude", {})
         return [key for task, key in _WORKER_ASSIGNMENT_KEYS.items()
                 if claude.get(task.removeprefix("direct."))
-                and _worker_assignment_family(assignments, task, key) == "codex"]
+                and _worker_assignment_family(assignments, task, key) == "codex"] or cli
     profiles = {row.key.removesuffix(".model") for row in registry_rows.configuration_rows(text)
                 if row.section == "roles" and row.key.endswith(".model")}
     installed = sections.get("assignments", {})
     return [key for key, family in assignments.items()
             if family == "codex"
+            and not (role_workers and (key == "direct" or key in _CLI_QUOTA_KEYS))
             and ((f"{key.partition('.')[0]}.claude" in sections and (not switchable_only or installed.get(key) == "codex"))
-                 or (not switchable_only and key in profiles and key.startswith("worker.")))]
+                 or (not switchable_only and key.startswith("worker.")
+                     and (key in profiles or role_workers and key in _WORKER_ASSIGNMENT_KEYS.values())))] + cli
 
 
 def edit_registry(editor: str, *args: str) -> str | None:
@@ -1407,7 +1420,7 @@ def switch_to_claude(state: State, note: AgentNote, stamp: str, owner: agent_acc
             legacy_worker_keys = None
             if "direct" in on_codex and any(task in assignments for task in _WORKER_ASSIGNMENT_KEYS):
                 legacy_worker_keys = tuple(key for task, key in _WORKER_ASSIGNMENT_KEYS.items() if task not in assignments)
-            worker_switch = on_codex[0].startswith("worker.")
+            worker_switch = on_codex[0].startswith("worker.") or on_codex[0] in _CLI_QUOTA_KEYS
             if worker_switch:
                 # Retain exact assignment keys for legacy recovery.
                 exact = {key: task for task, key in _WORKER_ASSIGNMENT_KEYS.items() if task in assignments}
@@ -1596,7 +1609,7 @@ def switch_back(
         legacy_worker_keys = fallback.legacy_worker_keys if isinstance(fallback, AccountCodexQuotaFallback) else None
         for key in _restoration_keys(fallback.moved, current, legacy_worker_keys):
             arguments = ("worker", "codex", "--quota-worker", key) if key in _WORKER_ASSIGNMENT_KEYS.values() else (key, "codex")
-            if current.get(key) != "claude":
+            if key in _CLI_QUOTA_KEYS or current.get(key) != "claude":
                 back.kept.append(key)
             elif error := edit_registry("agents_set_assignment", *arguments):
                 failed_keys.append(key)

@@ -1225,6 +1225,19 @@ def cli_family(key: str, configuration: LaunchModelConfiguration | RegistryEditB
     return family
 
 
+def switchable_cli_families(configuration: LaunchModelConfiguration, tasks: tuple[str, ...]) -> dict[str, str]:
+    """Read the family of each CLI task with a model on both families."""
+    keys = _cli_config(configuration).keys()
+    families: dict[str, str] = {}
+    for task in tasks:
+        if f"{task}.claude.model" in keys and f"{task}.codex.model" in keys:
+            try:
+                families[task] = cli_family(task, configuration)
+            except ValueError:
+                continue
+    return families
+
+
 def worker_registry_tier(text: str) -> str:
     """Return the worker default without a pass override."""
     configuration = ConfigurationSources(registry_path(), text, registry_rows.configuration_rows(text))

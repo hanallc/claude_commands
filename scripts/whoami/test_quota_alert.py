@@ -1077,6 +1077,7 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                         "cli.hand_made": "claude"}
         all_codex = ("direct.impl", "direct.test", "direct.fix", "direct.review")
         except_test = ("direct.impl", "direct.fix", "direct.review")
+        all_claude_overrides = "\n".join(("direct=codex", *(f"{task}=claude" for task in all_codex)))
         cases = (
             ("inherited worker defaults", "direct=codex", "cli=codex", all_codex, (),
              ("named producer", "historical", "migrated", "migrate after switch")),
@@ -1088,6 +1089,10 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
              ("partial roles", "migrated", "migrate after switch", "legacy pending", "migrate with pending switch")),
             ("Codex override on Codex group", "direct=codex\ndirect.test=codex", "cli=codex", except_test, ("direct.test",),
              ("partial roles", "migrated", "migrate after switch")),
+            ("CLI default with all passes on Claude", all_claude_overrides, "cli=codex", (), (),
+             ("partial roles", "migrated")),
+            ("CLI task assignments with all passes on Claude", all_claude_overrides,
+             "cli.interactive=codex\ncli.merge_branch=codex", (), (), ("partial roles", "migrated")),
         )
         at = self.now
         with (mock.patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0", "CODEX_MODELS_CACHE_FILE": str(cache)}),
@@ -1134,6 +1139,14 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                                             refused.lines)
                         switched = selections()
                         self.assertEqual(switched, after_switch)
+                        if label == "Claude override" and variant == "partial roles":
+                            repeat = at + timedelta(minutes=1)
+                            refused = quota_alert.blocked([self.note(1)], owner, repeat, selection=self.readings(repeat),
+                                                         window=refusals.KnownWindow("weekly"))
+                            self.assertIn(f"{owner.label} refused work for quota; assignments already use Claude",
+                                          refused.lines)
+                            self.assertFalse(any(line.startswith("switched to claude for ") for line in refused.lines),
+                                             refused.lines)
                         if variant in ("migrate after switch", "migrate with pending switch"):
                             install(migrate(models_registry.ConfigurationPair(registry.read_text(), cli_path.read_text())))
                             self.assertEqual(selections(), switched)
