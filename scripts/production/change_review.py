@@ -4,7 +4,7 @@
 A visible trailer requires three fields and a final image <id>, with optional after <step> before the image.
 An invisible change uses Change-Review: none — <reason>.
 Every supplied review line must parse, whatever the commit subject.
-Only checkpoints that change more than Markdown require a review line.
+Each incoming non-merge commit requires a review line unless every changed file is Markdown or matches a test path.
 See commands/change_review.md for actions, list selection, urgency, verdicts, and scratch folders.
 
 An open Production cell holds its unit's fixed staff id or its showrunner's fixed staff id.
@@ -72,7 +72,9 @@ from scripts.production.production_doc import (
     EnrolledPaths, LegacyProduction, ProductionDocument, ProductionPathsError, Refusal, production_field,
     resolve_production_paths,
 )
-from scripts.review_links import image_store, question_path, review_events, review_later
+from scripts.review_links import image_store, question_path, review_events, review_keys, review_later
+from scripts.review_links.review_keys import CHANGE_ROW as _NUMBER
+from scripts.review_links.review_keys import split_row_key as split_row_key
 from scripts.agents import remote
 
 if TYPE_CHECKING:
@@ -82,9 +84,8 @@ if TYPE_CHECKING:
 TRAILER = "Change-Review"
 COVERS = f"{TRAILER}-Covers"
 WORK_ITEM_TRAILER = f"{TRAILER}-Item"
-HELD_NEXT_STEP = (f"commit a checkpoint (a plain commit, not a merge: a merge may carry only `{TRAILER}: none` lines) "
-                  + f"whose {TRAILER} lines describe the change and that names each "
-                  + f"listed commit in a `{COVERS}: <hash>` line, push it, and send its hash")
+HELD_NEXT_STEP = (f"Make a plain commit with {TRAILER} lines that describe the change. "
+                  + f"Add a `{COVERS}: <hash>` line for each listed commit. Push the commit and send its hash")
 LIST_HEADER = "- **Change review:**"
 SECTION = "## To review"
 REVIEWED = "## Reviewed"
@@ -121,7 +122,6 @@ _WORK_ITEM_LINE = re.compile(rf"^{WORK_ITEM_TRAILER}:[ \t]*(.*)$", re.MULTILINE)
 _FAST_TRACK_SUBJECT = re.compile(r"^fast-track\(([^)]+)\): ([^\n]*)")
 _COVERS = re.compile(rf"^{COVERS}:\s*(?P<sha>[0-9a-f]{{7,40}})\s*$", re.MULTILINE)
 _BODY_TRAILER = re.compile(r"(?m)^[\w.-]+[ \t]*:[^\n]*(?:\n[ \t]+[^\n]*)*")
-_NUMBER = re.compile(r"^\| C(\d+) \|", re.MULTILINE)
 _ROW = re.compile(r"^[A-Z]\d+$")
 _LANDS = re.compile(r"^\s*(?:(?:okay|ok)\s+)?(?:c\d+\s+)?(?:works|fine)\b", re.IGNORECASE)
 # A cell boundary is a `|` that _cell did not escape.
@@ -150,7 +150,7 @@ TRY_FOLDER_NOT_CHECKED = "try folder not checked:"
 # A verdict intent stays for a retry while a line starts with one of these.
 RETRY_PREFIXES = (SCRATCH_NOT_REMOVED, TRY_FOLDER_NOT_CHECKED)
 lists_directory = change_routing.lists_directory
-PREFIX = "change-review - "
+PREFIX = review_keys.CHANGE_LIST_PREFIX
 FENCE = "---"
 PRODUCTIONS = "productions"
 JOINED_ROWS = "joined_rows"
@@ -293,9 +293,20 @@ def checkpoint_changes(message: str) -> tuple[str, ...]:
     return tuple(item.change for item in entries(message) if isinstance(item, Visible))
 
 
-def needs_trailer(subject: str, files: tuple[str, ...]) -> bool:
-    """A checkpoint(...) commit needs one unless every file it changes is Markdown."""
-    return subject.startswith("checkpoint(") and not (files and all(name.endswith(".md") for name in files))
+def _test_path(name: str) -> bool:
+    *folders, filename = name.split("/")
+    return ((filename.startswith("test_") and filename.endswith(".py"))
+            or filename.endswith(("_test_support.py", ".fixture"))
+            or any(folder in ("fixtures", "test_fixtures", "testdata") for folder in folders))
+
+
+def needs_trailer(_subject: str, files: tuple[str, ...]) -> bool:
+    """Require a line unless every changed file is Markdown or matches a test path."""
+    return not files or any(not name.endswith(".md") and not _test_path(name) for name in files)
+
+
+def refusal_summary(refused: list[str]) -> str:
+    return f"commits without a {TRAILER} line: " + "; ".join(refused)
 
 
 def _work_item(value: str, field: str) -> WorkListItem:
@@ -3889,14 +3900,6 @@ def _backfill_locks(paths: Sequence[Path], review_folder: Path) -> Generator[Non
         yield
 
 
-def split_row_key(key: str) -> tuple[str, str] | None:
-    """Read the owner and row from a change review key."""
-    owner, separator, row = key.rpartition("/")
-    if not separator or not owner or "/" in owner or not _NUMBER.fullmatch(f"| {row} |"):
-        return None
-    return owner, row
-
-
 _held_review_locks: ContextVar[frozenset[Path]] = ContextVar("held_review_locks", default=frozenset())
 
 
@@ -5683,7 +5686,8 @@ def _changes(text: str) -> list[dict[str, str]]:
 
 
 def _files(repo: Path, sha: str) -> tuple[str, ...]:
-    return tuple(_git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", sha).split())
+    paths = _git(repo, "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", sha)
+    return tuple(filter(None, paths.split("\0")))
 
 
 class CommandLine(argparse.Namespace):

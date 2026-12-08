@@ -9,19 +9,19 @@ import subprocess
 import tempfile
 import time
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Generator, Iterator
 from dataclasses import replace
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import BinaryIO, cast, final, override
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from scripts.lib import file_lock, transcripts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import rca
-from scripts.production import investigation, record_store, refused_actions, staff, stall_watch, the_list, update_registration
+from scripts.production import investigation, issues, record_store, refused_actions, staff, stall_watch, the_list, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import answer_sources, review_events, review_items
 
@@ -339,7 +339,7 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(output.getvalue(), "")
         saved, = self.questions()
         self.assertEqual(saved.item.get("studio_filing_error"), "The List file could not be read.")
-        self.assertIsNone(update_registration.refusal_studio_item(saved))
+        self.assertIsNone(the_list.refusal_studio_item(saved))
         self.assertFalse(the_list.exchange_filing_started(review_items.question_record_key(saved)))
 
         self.file("move")
@@ -347,7 +347,7 @@ class RefusedActionTests(RefusedActionFixture):
         repaired, = self.questions()
         self.assertEqual(repaired.path, saved.path)
         self.assertNotIn("studio_filing_error", repaired.item)
-        self.assertIsNotNone(update_registration.refusal_studio_item(repaired))
+        self.assertIsNotNone(the_list.refusal_studio_item(repaired))
 
     def test_file_and_scan_repair_a_missing_receipt_on_the_same_studio_item(self) -> None:
         def refuse_receipt(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
@@ -407,7 +407,7 @@ class RefusedActionTests(RefusedActionFixture):
         new = update_registration.read_question_record(path, old.owner)
         self.assertEqual(new.item.get("permission_refusals"), [self.identity("new")])
         self.assertNotIn("review_id", new.item)
-        self.assertIsNotNone(update_registration.refusal_studio_item(new))
+        self.assertIsNotNone(the_list.refusal_studio_item(new))
 
     def test_retry_refuses_an_unreadable_question_for_the_requested_refusal(self) -> None:
         self.call("move", "mv old archive", NOW - MINUTE)
@@ -449,7 +449,7 @@ class RefusedActionTests(RefusedActionFixture):
         path, = [path for path in old.parent.glob("*.md") if path != old]
         new = update_registration.read_question_record(path, question.owner)
         self.assertEqual(new.item.get("permission_refusals"), [self.identity("new")])
-        self.assertIsNotNone(update_registration.refusal_studio_item(new))
+        self.assertIsNotNone(the_list.refusal_studio_item(new))
 
     def test_review_can_open_a_refusal_when_its_folder_registry_is_damaged(self) -> None:
         self.call("move", "mv old archive", NOW - MINUTE)
@@ -535,6 +535,161 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertFalse(the_list.has_open_question_to_nate(repaired))
         self.assertIs(repaired.state, the_list.ItemState.CLOSED)
         self.assertEqual(self.questions(), [closed])
+
+    def test_scan_files_open_refusals_before_rotating_through_a_bounded_closed_batch(self) -> None:
+        _ = (self.root / "config/the_list.conf").write_text(
+            "# whole: 1..\nrefusal_repair.closed_records=4\n" + "# range: 0.001..\nrefusal_repair.closed_seconds=1.0\n",
+            encoding="utf-8")
+        with patch.object(answer_sources, "file_saved_question"):
+            for tool in ("open", *(f"closed-{index}" for index in range(6))):
+                self.call(tool, "mv old new", NOW - MINUTE)
+                self.file(tool)
+        records = self.questions()
+        opened, = (record for record in records if record.item.get("permission_refusals") == [self.identity("open")])
+        closed = [record for record in records if record.path != opened.path]
+        for record in closed:
+            with (update_registration.wrap_question_locks(record.owner),
+                  update_registration.save_studio_refusal_end(record, the_list.now(), the_list.PAGE_SOURCE)):
+                pass
+
+        paths = sorted(record.path for record in closed)
+        visited: list[Path] = []
+        file = update_registration.file_open_refusal_in_studio
+        clock = 0.0
+        slow_closed = True
+
+        def monotonic() -> float:
+            return clock
+
+        def record_filing(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
+            nonlocal clock
+            visited.append(record.path)
+            if record.status == "closed" and slow_closed:
+                clock += 11
+            file(record, members)
+
+        with (patch.object(time, "monotonic", monotonic),
+              patch.object(update_registration, "file_open_refusal_in_studio", record_filing)):
+            self.scan()
+            self.assertEqual(visited, [opened.path, paths[0]])
+            self.assertIsInstance(the_list.exchange_reservation(review_items.question_record_key(opened)),
+                                  the_list.ExchangeDestination)
+            slow_closed = False
+            for expected in (paths[1:5], [paths[5], *paths[:3]]):
+                visited.clear()
+                self.scan()
+                self.assertEqual(visited, [opened.path, *expected])
+
+    def test_scan_reads_open_records_before_the_configured_closed_batch(self) -> None:
+        config = self.root / "config/the_list.conf"
+        _ = config.write_text("# whole: 1..\nrefusal_repair.closed_records=2\n"
+                              + "# range: 0.001..\nrefusal_repair.closed_seconds=0.25\n", encoding="utf-8")
+        with patch.object(answer_sources, "file_saved_question"):
+            for tool in ("closed-a", "closed-b", "closed-c", "open-a", "open-b"):
+                self.call(tool, "mv old new", NOW - MINUTE)
+                self.file(tool)
+        records = self.questions()
+        closed = sorted(record.path for record in records
+                        if any("/closed-" in key for key in record.item.get("permission_refusals", [])))
+        opened = sorted(record.path for record in records if record.path not in closed)
+        self.assertEqual((len(closed), len(opened)), (3, 2))
+        for record in records:
+            if record.path in closed:
+                with (update_registration.wrap_question_locks(record.owner),
+                      update_registration.save_studio_refusal_end(record, the_list.now(), the_list.PAGE_SOURCE)):
+                    pass
+        read = update_registration.read_question_record
+        seen: list[Path] = []
+        open_times: list[float] = []
+        clock = 0.0
+        read_seconds = 0.3
+
+        def read_record(path: Path, owner: str = "") -> update_registration.QuestionRecord:
+            nonlocal clock
+            seen.append(path)
+            if path in closed:
+                clock += read_seconds
+            else:
+                open_times.append(clock)
+            return read(path, owner)
+
+        with (patch.object(time, "monotonic", side_effect=lambda: clock),
+              patch.object(issues, "frontmatter", wraps=issues.frontmatter) as probe_header,
+              patch.object(update_registration, "read_question_record", side_effect=read_record),
+              patch.object(update_registration, "file_open_refusal_in_studio")):
+            self.scan()
+        self.assertEqual(seen, [*opened, closed[0]])
+        self.assertEqual(open_times, [0.0, 0.0])
+        probed = [read.args[0] for read in probe_header.call_args_list]
+        for path in closed:
+            self.assertNotIn(path, probed)
+        seen.clear()
+        read_seconds = 0.01
+        with (patch.object(time, "monotonic", side_effect=lambda: clock),
+              patch.object(update_registration, "read_question_record", side_effect=read_record),
+              patch.object(update_registration, "file_open_refusal_in_studio")):
+            self.scan()
+        self.assertEqual(seen, [*opened, *closed[1:]])
+
+    def test_scan_stops_a_slow_question_listing_at_the_closed_deadline(self) -> None:
+        _ = (self.root / "config/the_list.conf").write_text(
+            "# range: 0.001..\nrefusal_repair.closed_seconds=0.25\n", encoding="utf-8")
+        with patch.object(answer_sources, "file_saved_question"):
+            self.call("open", "mv old new", NOW - MINUTE)
+            self.file("open")
+        opened, = self.questions()
+        questions = opened.path.parent
+        for index in range(6):
+            _ = (questions / f"unrelated-{index}.md").touch()
+        clock = 0.0
+        listed: list[str] = []
+        scandir = os.scandir
+
+        def slow_entries(entries: Iterator[os.DirEntry[str]]) -> Iterator[os.DirEntry[str]]:
+            nonlocal clock
+            for entry in entries:
+                listed.append(entry.name)
+                clock += 0.1
+                yield entry
+
+        @contextmanager
+        def scan_directory(path: Path) -> Generator[Iterator[os.DirEntry[str]]]:
+            with scandir(path) as entries:
+                yield slow_entries(entries) if path == questions else entries
+
+        with (patch.object(os, "scandir", side_effect=scan_directory),
+              patch.object(time, "monotonic", side_effect=lambda: clock),
+              patch.object(update_registration, "file_open_refusal_in_studio") as file):
+            self.scan()
+        file.assert_called_once_with(opened, self.members)
+        self.assertEqual(len(listed), 3)
+        self.assertAlmostEqual(clock, 0.3)
+
+    def test_scan_discovers_a_legacy_open_question_across_bounded_batches(self) -> None:
+        _ = (self.root / "config/the_list.conf").write_text(
+            "# whole: 1..\nrefusal_repair.closed_records=1\n", encoding="utf-8")
+        with patch.object(answer_sources, "file_saved_question"):
+            for tool in ("old-first", "old-second"):
+                self.call(tool, "mv old new", NOW - MINUTE)
+                self.file(tool)
+        first, second = sorted(self.questions(), key=lambda record: record.path)
+        for record in (first, second):
+            marker = self.folder / "open-questions" / record.owner / record.path.name
+            marker.unlink()
+        with (update_registration.wrap_question_locks(first.owner),
+              update_registration.save_studio_refusal_end(first, the_list.now(), the_list.PAGE_SOURCE)):
+            pass
+
+        with patch.object(update_registration, "file_open_refusal_in_studio") as file:
+            self.scan()
+            closed = update_registration.read_question_record(first.path, first.owner)
+            file.assert_called_once_with(closed, self.members)
+            file.reset_mock()
+            self.scan()
+            file.assert_called_once_with(second, self.members)
+            file.reset_mock()
+            self.scan()
+            self.assertEqual(file.call_args_list, [call(second, self.members), call(closed, self.members)])
 
     def test_scan_sends_new_notices_before_a_slow_studio_filing_fails(self) -> None:
         self.call("old", "mv old new", NOW - MINUTE)

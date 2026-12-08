@@ -238,12 +238,21 @@ class ListWindowAssignee(Enum):
     RECIPIENT = "recipient"
 
 
+class NewItemAuthor(Enum):
+    DECIDING_USER = "nate"
+
+
 @dataclass(frozen=True)
 class InitialDelivery:
     """File a console item and send its first message."""
 
     evidence_origin: str = ""
     list_assignee: ListCommandAssignee | ListWindowAssignee = ListWindowAssignee.RECIPIENT
+    author: staff.StaffRow | NewItemAuthor = NewItemAuthor.DECIDING_USER
+
+    def command_source(self) -> str:
+        name = self.author.name if isinstance(self.author, staff.StaffRow) else self.author.value
+        return f"{name} via /new_item"
 
 
 @dataclass(frozen=True)
@@ -397,6 +406,7 @@ class ListDraftSend:
     check_first_send: Callable[[], None] = lambda: None
     preview: ListPreviewRequest = NoRequestedListPreview.ABSENT
     title_refusal: FreshTitleRefusal | None = None
+    verify_author: Callable[[], staff.StaffRow] | NewItemAuthor = NewItemAuthor.DECIDING_USER
 
 
 @dataclass(frozen=True)
@@ -1412,6 +1422,7 @@ class ListFilingRoute(TypedDict):
     unit: str
     source: str
     unit_id: NotRequired[staff.StaffId]
+    author: NotRequired[staff.StaffId]
 
 
 @dataclass(frozen=True)
@@ -1422,6 +1433,7 @@ class PendingProducerFiling:
     producer: staff.StaffId
     unit: str
     source: str
+    author: staff.StaffId | NewItemAuthor = NewItemAuthor.DECIDING_USER
 
 
 @dataclass(frozen=True)
@@ -1511,8 +1523,11 @@ def _plan_producer_filing(filing: PendingProducerFiling,
     keeper = list_producer(conf.read_or_repository("console"), members)
     if isinstance(keeper, PageOwnerUnavailable):
         return ListFilingUnavailable("The List has no active producer.", filing)
-    return ListFilingRoute(keeper=keeper.id, owner=filing.owner, producer=filing.producer,
-                           unit=filing.unit, source=filing.source)
+    route = ListFilingRoute(keeper=keeper.id, owner=filing.owner, producer=filing.producer,
+                            unit=filing.unit, source=filing.source)
+    if isinstance(filing.author, str):
+        route["author"] = filing.author
+    return route
 
 
 @dataclass(frozen=True)
@@ -1535,6 +1550,8 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
     values = cast(dict[str, object], fields)
     if isinstance(values.get("skipped"), str):
         return NoListFiling()
+    author_field = values.get("author")
+    author = staff.StaffId(author_field) if isinstance(author_field, str) else NewItemAuthor.DECIDING_USER
     reason = values.get("unavailable")
     if isinstance(reason, str):
         if "owner" in values:
@@ -1544,7 +1561,7 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
                     and isinstance(unit, str) and isinstance(source, str)):
                 raise OSError(f"Invalid List route for request {saved.request_id}.")
             return ListFilingUnavailable(reason, PendingProducerFiling(
-                staff.StaffId(owner), staff.StaffId(producer), unit, source))
+                staff.StaffId(owner), staff.StaffId(producer), unit, source, author))
         assignee = (list_command_assignee(values["assignee"]) if "assignee" in values
                     else ListWindowAssignee.RECIPIENT)
         return ListFilingUnavailable(reason, assignee)
@@ -1555,6 +1572,8 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
         raise OSError(f"Invalid List route for request {saved.request_id}.")
     route = ListFilingRoute(keeper=staff.StaffId(keeper), owner=staff.StaffId(owner), producer=staff.StaffId(producer),
                            unit=unit, source=source)
+    if isinstance(author, str):
+        route["author"] = author
     if "unit_id" in values:
         unit_id = values["unit_id"]
         if not isinstance(unit_id, str) or not unit_id:
@@ -1743,7 +1762,7 @@ def page_owners(page: str, settings: conf.ConfigRead, members: staff.StaffSnapsh
     # A page outside the console navigation, such as rebuilds, has no label setting.
     label = values.get(label_key) or label_page.replace("_", " ").title()
     route = _page_owner_route(label, designated, default, members)
-    shown = members.rows_by_id.get(designated)
+    shown = page_frame.owner_row(members, designated) if designated in members.rows_by_id else None
     if shown is not None and shown.kind in ("unit", "showrunner", "producer") and _page_owner_is_active(shown, members):
         return PageOwners(shown, route)
     return PageOwners(route.row if isinstance(route, PageOwnerRoute) else route, route)
@@ -1805,7 +1824,7 @@ def _default_owner_cause(label: str, designated: staff.StaffId, owner: staff.Sta
 
 def _available_page_owner(identity: staff.StaffId, members: staff.StaffSnapshot, *,
                           allow_producer: bool) -> staff.StaffRow | PageOwnerUnavailable:
-    row = members.rows_by_id.get(identity)
+    row = page_frame.owner_row(members, identity) if identity in members.rows_by_id else None
     if row is not None and _page_owner_is_active(row, members) and (
             row.kind == "showrunner" or row.kind == "producer" and allow_producer):
         return row
@@ -2544,6 +2563,9 @@ def _submit_list_draft(send: ListDraftSend, members: staff.StaffSnapshot | None,
         if isinstance(capture_target, ScopedSubmissionKey):
             raise SubmissionConflict("This screenshot belongs to another item.")
         send.check_first_send()
+        if callable(send.verify_author):
+            assert isinstance(initial_delivery, InitialDelivery)
+            initial_delivery = replace(initial_delivery, author=send.verify_author())
         filing = send.prepare(limits)
         request = filing.request
         if not new_item_dialog.is_list_submission_page(request.page) or request.request_id != send.request_id:
@@ -2863,10 +2885,12 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
             if producer_route:
                 member = assigned_member(request.assignment, recipient, current)
                 if isinstance(initial_delivery, InitialDelivery):
-                    source = ("nate via /new_item" if isinstance(notice, new_item_dialog.SubmissionNotice)
+                    source = (initial_delivery.command_source() if isinstance(notice, new_item_dialog.SubmissionNotice)
                               and notice.from_command else "nate via New item")
                     unit = member.name if member.kind == "unit" else ""
-                    route = _plan_producer_filing(PendingProducerFiling(member.id, recipient.id, unit, source), current)
+                    author = initial_delivery.author
+                    route = _plan_producer_filing(PendingProducerFiling(
+                        member.id, recipient.id, unit, source, author.id if isinstance(author, staff.StaffRow) else author), current)
             elif list_page_request and isinstance(initial_delivery, InitialDelivery):
                 route = _plan_list_filing(initial_delivery.list_assignee, recipient, current)
             pending_file = folder / "pending.json"
@@ -2919,6 +2943,8 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                         fields["assignee"] = retry.id
                     elif isinstance(retry, PendingProducerFiling):
                         fields.update(owner=retry.owner, producer=retry.producer, unit=retry.unit, source=retry.source)
+                        if isinstance(retry.author, str):
+                            fields["author"] = retry.author
                     _write_request_file(folder / "list-filing.json", fields)
                 if isinstance(list_preview, RequestedListPreview) and isinstance(screenshot, new_item_dialog.PageScreenshot):
                     _write_request_file(folder / "list-preview.json",

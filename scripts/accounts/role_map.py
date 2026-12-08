@@ -33,6 +33,32 @@ Role = ClaudeGroup | Literal["workers"]
 RecordedRefusalWindow = Literal["weekly", "five_hour", "weekly_fable", "unknown"]
 
 
+def member_account_role(group: ClaudeGroup, family: Literal["claude", "codex"]) -> Role:
+    """Select the group that owns the member's account pin."""
+    return "workers" if family == "codex" else group
+
+
+class StoredMemberPin(TypedDict):
+    group: Role
+    selection: object
+    label: str
+
+
+def member_family_pins(value: object) -> dict[str, object]:
+    """Read the family map or infer the family of a legacy flat pin."""
+    if not isinstance(value, dict):
+        return {}
+    fields = cast(dict[str, object], value)
+    label = fields.get("label")
+    if isinstance(label, str) and isinstance(account := parse_account_label(label), NumberedAccountLabel):
+        return {account.tool: fields}
+    return fields.copy()
+
+
+LIVE_MEMBER_PINS = "member_pins"
+TEST_MEMBER_PINS = "test_member_pins"
+
+
 @dataclass(frozen=True)
 class RecordedTransitionReason:
     text: str

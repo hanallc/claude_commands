@@ -83,9 +83,6 @@ _NON_LAUNCH_LINES = {
     "scripts/agents/member_launch.py": {  # The Codex command builder and its shell handoff.
         ('codex_command', 'effort = ["-c", f"model_reasoning_effort={json.dumps(settings.effort)}"] if settings.effort else []'),
         ('codex_command', 'tier = ["-c", f"service_tier={json.dumps(settings.service_tier)}"] if settings.service_tier else []'),
-        ('codex_command', 'options = ["--model", settings.model, "-c", f"model_reasoning_effort={json.dumps(settings.effort)}",'),
-        ('codex_command', 'effort = ["-c", f"model_reasoning_effort={json.dumps(settings.effort)}"]'),
-        ('codex_command', 'tier = ["-c", f"service_tier={json.dumps(settings.service_tier)}"] if settings.service_tier else []'),
         ('codex_command', 'options[:0] = ["--model", settings.model, "--sandbox", sandbox, "--ask-for-approval", "never",'),
         ('codex_command', 'options[:0] = models_registry.codex_model_arguments(settings)'),
         ('codex_command', 'options = ["exec", *options, "--ephemeral", "--sandbox", sandbox, "-C", working_dir, "-o", output, "-"]'),
@@ -791,6 +788,13 @@ class CodexCommandTests(unittest.TestCase):
             self.assertIn("gpt-fixture", command.arguments)
             self.assertIn('model_reasoning_effort="high"', command.arguments)
             self.assertIn('service_tier="fast"', command.arguments)
+        configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label("codex2", "codex"),
+            member_launch.ModelId(settings.model), member_launch.Effort(""))
+        for command in (member_launch.codex_command(settings=configured),
+                        member_launch.codex_command(settings=settings._replace(effort=""), sandbox="read-only")):
+            with self.subTest(arguments=command.arguments):
+                self.assertIn("gpt-fixture", command.arguments)
+                self.assertFalse(any(option.startswith("model_reasoning_effort=") for option in command.arguments))
 
     def test_shell_exec_keeps_the_extra_arguments_and_reads_the_prompt_from_stdin(self) -> None:
         settings = models_registry.LaunchSettings("codex", "gpt-fixture", "", "flex")
@@ -1149,6 +1153,7 @@ class ConfiguredLaunchTests(unittest.TestCase):
     def test_nix_codex_exec_uses_the_configured_producer_account_and_settings(self) -> None:
         row = replace(self.row, kind="producer")
         _ = self.registry.write_text("[producer_defaults]\nmodel=codex:gpt-6.2-sol:medium\n"
+                                     + f"[roles]\nproducer.{row.name}.model=claude:opus:xhigh\n"
                                      + "[codex.agents]\ngpt-6.2-sol=medium\n")
         program = self.root / "codex"
         _ = program.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
@@ -1304,12 +1309,39 @@ class ConfiguredLaunchTests(unittest.TestCase):
         self.assertEqual(direct, [("accounts/accounts.py", "_exec_program")])
 
     def test_a_member_pin_expires_when_its_group_moves(self) -> None:
-        moves.pin_member(self.row.id, "units", "claude3")
+        _ = moves.pin_member(self.row.id, "units", "claude3", test_pin=False)
         self.assertEqual(member_launch.configured_launch(self.row.id).account.label, "claude3")
         document = cast(dict[str, object], json.loads(self.groups.read_text()))
         document["units"] = {"label": "claude2", "move_id": "next-move"}
         _ = self.groups.write_text(json.dumps(document))
         self.assertEqual(member_launch.configured_launch(self.row.id).account.label, "claude2")
+
+    def test_a_test_role_launch_reads_the_base_pin_on_an_old_authority(self) -> None:
+        row = replace(self.row, name="i1716-gomez-6-launch-director", id=staff.StaffId(self.conversation))
+        base_read = ("member-pin-read", row.id, "units")
+        test_read = (*base_read, "test-role")
+        _ = self.groups.write_text(json.dumps({"units": "claude2", "member_pins": {row.id: {
+            "group": "units", "label": "claude3", "selection": "claude2",
+        }}}))
+        requests: list[tuple[str, ...]] = []
+
+        def old_authority(arguments: tuple[str, ...]) -> str:
+            requests.append(arguments)
+            if arguments == test_read:
+                raise role_map.RemoteCommandRefused("accounts: invalid member pin request")
+            self.assertEqual(arguments, base_read)
+            with (patch.object(role_map, "is_role_map_host", return_value=True),
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(accounts.main(list(arguments)), 0)
+            return output.getvalue()
+
+        with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,))) as read,
+              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=old_authority)):
+            launch = member_launch.configured_launch(row.id)
+        self.assertEqual(launch.account.label, "claude3")
+        self.assertEqual(requests, [test_read, base_read])
+        read.assert_called_once_with()
 
     def test_a_staff_role_without_effort_refuses_a_start(self) -> None:
         _ = self.registry.write_text("[production.claude]\ndirector=opus\n[claude.agents]\nopus=xhigh\n")

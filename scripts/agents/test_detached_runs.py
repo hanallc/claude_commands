@@ -67,6 +67,7 @@ from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.message.repeat_guard_test_support import install_guard_test_budget
 from scripts.production import staff, session_staff, test_worker, unit_lookup, worker, worker_admission
+from scripts.production.production_doc import EnrolledPaths
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_session
 from scripts.whoami import usage_store
 
@@ -4731,14 +4732,14 @@ class PaneRunDeliveryTests(unittest.TestCase):
                     self.assertIn(f"; pass {dispatch_id}", agent.notices[0])
                     self.assertNotIn(pane, self.fixture.world.locations)
 
-    def begin_pane_pass(self, row: staff.StaffRow) -> tuple[str, Path]:
+    def begin_pane_pass(self, row: staff.StaffRow, *, history: Path | None = None) -> tuple[str, Path]:
         prompt = self.fixture.root / "assignment.txt"
         reply = self.fixture.root / "reply.txt"
         write_text_atomic(prompt, "Run the private command.")
         state = self.run_dir / unit_runs.STATE_FILE
         write_text_atomic(state, json.dumps({
             "owner_staff_id": self.fixture.parent.id,
-            "history_file": str(self.fixture.root / "history.jsonl"),
+            "history_file": str(history or self.fixture.root / "history.jsonl"),
             "open_phases": [{"id": "40", "instance_id": "private-phase", "status": "active"}],
         }))
         dispatch = progress_history.begin_dispatch(self.run_dir, slot=row.name, phase="40", role="impl",
@@ -4747,6 +4748,116 @@ class PaneRunDeliveryTests(unittest.TestCase):
         progress_history.save_dispatch_delivery(self.run_dir, dispatch,
             pass_recorder.DispatchDelivery(str(prompt), dispatch, str(reply)))
         return dispatch, reply
+
+    def showrunner_result(self, role: staff.WorkerRole, *, with_pass: bool = False,
+                          parked: bool = False) -> Path:
+        main = self.fixture.root / "main"
+        paths = EnrolledPaths(main, main / "production-live.md", main / "LOG.md", main / "notes",
+                              self.fixture.root / "integration")
+        _ = self.enterContext(patch.object(worker_panes, "resolve_production_paths", return_value=paths))
+        _ = staff.clear_run(self.fixture.parent.id, self.run_dir)
+        owner = fixture_member("showrunner", name="review-showrunner", doc=staff.LiveDoc("natedev", paths.live_doc))
+        self.fixture.parent_id = owner.id
+        owner = staff.set_run(owner.id, staff.OpenRun(self.run_dir))
+        self.fixture.world.add(owner, "w2:p0", workspace="w2", tab="w2:t0")
+        write_text_atomic(self.run_dir / unit_runs.STATE_FILE, json.dumps({"owner_staff_id": owner.id}))
+        row = self.fixture.worker("review-fixture", family="codex")
+        pane = "w2:p1"
+        self.fixture.world.add(row, pane, family="codex", workspace="w2", tab="w2:t0")
+        dispatch = ""
+        if with_pass or parked:
+            dispatch, _ = self.begin_pane_pass(row, history=self.run_dir / "history.jsonl")
+        row = staff.set_worker_role(row.id, staff.KnownWorkerRole(role))
+        if parked:
+            stage = progress_history.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
+            test_worker.DispatchAgent(self.fixture).append(pane, "user", stage.line)
+            launch = progress_history.ParkedWorkerLaunch(row.current_session, "codex", "fixture-model", "", "", "", "")
+            self.assertTrue(progress_history.record_worker_park(self.run_dir, row.id, dispatch, stage.completion_id,
+                                                                launch=launch))
+            self.fixture.world.remove_pane(pane)
+        record = self.record(row)
+        record.update(pane_dispatch_id=dispatch, pid=DEAD_PID, exit_code=0)
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        return path
+
+    def assert_showrunner_result_relay(self, path: Path, reason: str) -> None:
+        self.assertEqual(self.inputs, [])
+        self.assertEqual(len(self.notices), 1)
+        (target, text), = self.notices
+        self.assertEqual(target, f"session:{self.fixture.parent.current_session}")
+        self.assertIn(f"Detached run: {path.stem}", text)
+        self.assertIn(reason, text)
+        self.assertIn("private verification output", text)
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], "sent: holder received the result")
+
+    def reap_showrunner_result_at_start(self, path: Path) -> None:
+        with (patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": self.fixture.parent.current_session}),
+              patch.object(treekey, "tree_key", return_value="private-tree"),
+              patch.object(detached_runs, "_launch_supervisor", return_value=SimpleNamespace(pid=0)),
+              patch.object(detached_runs, "_resume_orphan_result") as resume):
+            self.assertEqual(detached_runs.main(["start", "--session-dir", str(self.run_dir), "--", "next-check"]), 0)
+        self.assertEqual(self.inputs, [])
+        resume.assert_called_once_with(path, replay_completion=True)
+        self.assertEqual(detached_runs.main(["deliver-deferred", str(path), "--complete"]), 0)
+
+    def test_restore_relays_an_orphan_result_for_a_showrunner_impl(self) -> None:
+        path = self.showrunner_result("impl")
+        owner = self.fixture.parent
+        report = worker.RestoreReport()
+        code = worker.restore(owner.id, runs={str(owner.current_session): [str(self.run_dir)]}, report=report)
+        self.assertEqual(code, worker.ExitCode.UNCERTAIN)
+        (_, refusal), = report.failures.values()
+        self.assertIn("only review and astra-reviewer can run here", refusal)
+        self.assert_showrunner_result_relay(path, "only review and astra-reviewer can run here")
+
+    def test_start_reap_relays_a_showrunner_result_with_artifacts_outside_the_run(self) -> None:
+        path = self.showrunner_result("review", with_pass=True)
+        self.reap_showrunner_result_at_start(path)
+        self.assert_showrunner_result_relay(path, "orders and replies must stay in the run directory")
+
+    def test_reap_relays_an_orphan_result_before_a_parked_showrunner_impl_resumes(self) -> None:
+        path = self.showrunner_result("impl", parked=True)
+        with patch.object(worker, "restore_parked_worker", return_value=False) as restore:
+            self.assertEqual(detached_runs.main(["reap", "--session-dir", str(self.run_dir)]), 0)
+        restore.assert_not_called()
+        self.assert_showrunner_result_relay(path, "only review and astra-reviewer can run here")
+
+    def test_start_reap_relays_a_showrunner_impl_result(self) -> None:
+        path = self.showrunner_result("impl")
+        self.reap_showrunner_result_at_start(path)
+        self.assert_showrunner_result_relay(path, "only review and astra-reviewer can run here")
+
+    def test_reap_relays_a_showrunner_impl_result_without_a_readable_transcript(self) -> None:
+        path = self.showrunner_result("impl", with_pass=True)
+        with patch.object(worker_admission, "open_transcript", side_effect=OSError("worker transcript is unreadable")):
+            self.assertEqual(detached_runs.main(["reap", "--session-dir", str(self.run_dir)]), 0)
+        self.assert_showrunner_result_relay(path, "only review and astra-reviewer can run here")
+
+    def test_reap_does_not_relay_a_showrunner_impl_result_the_worker_received(self) -> None:
+        path = self.showrunner_result("impl")
+        test_worker.DispatchAgent(self.fixture).append("w2:p1", "user", detached_result_input(path))
+
+        self.assertEqual(detached_runs.main(["reap", "--session-dir", str(self.run_dir)]), 0)
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], f"already delivered: {path.stem}")
+        self.assertEqual(self.inputs, [])
+        self.assertEqual(self.notices, [])
+
+    def test_delivery_does_not_relay_a_showrunner_impl_result_covered_by_done(self) -> None:
+        path = self.showrunner_result("impl", with_pass=True)
+        record = worker_lifecycle.read_json_object(path)
+        record.update(status="finished", finished_at=datetime.now(timezone.utc).isoformat())
+        write_text_atomic(path, json.dumps(record))
+        row, = staff.snapshot().find(kind="worker", parent=self.fixture.parent.id)
+        stage = progress_history.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
+        agent = test_worker.DispatchAgent(self.fixture)
+        agent.append("w2:p1", "user", stage.line)
+        agent.append("w2:p1", "assistant", f"DONE {stage.completion_id}")
+
+        self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], detached_runs.COVERED_BY_DONE)
+        self.assertEqual(self.inputs, [])
+        self.assertEqual(self.notices, [])
 
     def test_result_from_an_earlier_pass_does_not_reach_the_holder(self) -> None:
         row = self.fixture.worker("impl", family="codex")
@@ -6831,8 +6942,13 @@ class PaneRunDeliveryTests(unittest.TestCase):
         parent = self.fixture.parent
         with worker_panes.worker_lock(parent.id, staff.WorkerName.parse(case.row.name)) as hold:
             assert isinstance(hold, worker_panes.WorkerLockHold)
-            self.assertEqual(turn_end.recover_completion(case.row, parent, self.run_dir, hold,
-                record=staff.snapshot(), pane=worker.KeepCompletedPane.KEEP), worker.CompletionRecovery.NO_PENDING_NOTICE)
+            self.assertEqual(
+                turn_end.recover_completion(
+                    case.row, parent, self.run_dir, hold,
+                    record=staff.snapshot(), pane=worker_panes.KeepCompletedPane.KEEP,
+                ),
+                worker.CompletionRecovery.NO_PENDING_NOTICE,
+            )
             self.assertEqual(self.saved_diagnostics(case.dispatch, case.diagnostics), {first_message: False})
         self.assertEqual(self.saved_diagnostics(case.dispatch, case.diagnostics), {first_message: True})
         self.assertEqual(case.agent.notices[1:], [later_message, first_message])

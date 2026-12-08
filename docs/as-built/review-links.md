@@ -867,9 +867,10 @@ The console badge can show a partial count from readable sources.
 Review requests For you rows with `for-you=1` on index requests.
 The server omits those rows from index responses to older tabs.
 
-`/console/review.html` replaces the Changes, Questions and Investigations navigation pages.
-The old addresses redirect to Review with the corresponding type filter.
+`/console/review.html` is the Review navigation page.
+Old Questions and Investigations addresses redirect to Review with their type filter.
 The redirect retains the owner, filters, sort and open item.
+The old Changes address redirects to Review. A Changes address with a record key opens its card.
 Legacy `row` fields become `item` fields.
 Old Investigations links with `show=not-read`, `show=answer ready`, or `show=read` select Open.
 Old Investigations links with `show=open` select Open.
@@ -969,7 +970,9 @@ A page never shows a staff id code.
 These questions have the state Open and retain their previous count totals.
 They have no answer control until an owner becomes available.
 
-The Type row has All, For you, Changes, Investigations, Proposals and Efficiencies.
+The Type row has All, For you, Investigations, Proposals and Efficiencies.
+Review omits Changes from the table and its counts.
+Change links by key open standalone cards. The saved records and links remain available to For you, Studio and List items.
 The Studio shows filed questions and answers. Review retains unresolved legacy replies under All.
 An old Question or Response filter link still selects that filter for legacy records.
 Legacy Bug records remain visible under All and in searches by ID.
@@ -1276,7 +1279,7 @@ An address with only `item` selects All and clears the filters.
 The default order uses the existing urgency levels and age.
 Questions use a violet circle-help icon.
 Responses use a gold inbox icon and a gold card border.
-Changes use a blue diff icon.
+Standalone change cards use a blue diff icon.
 Investigations use a teal microscope icon.
 Proposals use a pink lamp icon.
 Efficiencies use a lime zap icon.
@@ -1462,7 +1465,7 @@ Each server that handles scoped replies needs the proof store for the records it
 
 #### Other Review actions
 
-Changes offer Works and Does not work in the closing group.
+Standalone change cards offer Works and Does not work in the closing group.
 Ask showrunner to check, Ask question and Send feedback transfer the change to the showrunner.
 Investigations offer Mark read and Send feedback in that group.
 Proposals and efficiencies offer Approve, Decline and Send feedback in that group.
@@ -2739,7 +2742,7 @@ If Mark read requests the next step, it adds the words to that request.
 Opening a row leaves its unread state and status chip unchanged.
 This rule also applies to direct links, refreshes, and reloads.
 A newer update stays unread if it arrives before the read saves.
-After the item is read, the log shows “Question Q<n> — nate” and “Answer — <producer>” at their recorded times.
+After the item is read, the log shows “Question — nate” and “Answer — <producer>” at their recorded times.
 Each of these rows has a left bar in the Review question color and a bold Question or Answer label.
 The List and Review use the same question color rule.
 Mark read restores the List queue for the saved item state and its active parking condition.
@@ -3179,6 +3182,22 @@ Search and the count line move below the tabs when the row has no room.
 The Top priority band follows these filters and scrolls with the page.
 The band has 20 px of space above it and 20 px below it.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
+
+Studio reads and saves linked cards at `/console/studio/card`.
+An inline Question read also supplies the key of its List item.
+The shared card save checks the token and revision before it writes the native record.
+Studio shows the saved replies in the exchange.
+Studio and Review use the same Waiting reason label and style.
+Staff commands still read and write the native records.
+
+The Studio dialog and the New item command use `/console/studio/new-item`.
+The Studio also uses this route when its page is unavailable.
+When the receipt verifies a List item, its link opens the item in Studio and keeps the other console frames.
+New filings save the Studio card URL as evidence.
+The URL opens the card inside the console.
+Details uses the same URL form for saved Review links in Notes and other fields.
+A failed Studio card save records the Studio page and card in the Bug.
+The shared attachment handler serves saved images at `/console/attachment` and accepts the original attachment URLs.
 
 Each row shows the item type as one icon before the title (item 941).
 The Studio defines the type icons once. Rows and Type chips reference those SVG symbols.
@@ -4767,6 +4786,7 @@ Both machines import `/etc/nixos/modules/common/review-links.nix`. It defines th
 - The configured sweep deletes expired snapshots.
   A session end deletes nothing.
 - The skill gives a link only after `curl` on the same machine returns `200`, and only for the review-links service, never for a hand-run server.
+- Pages and messages show no I, C, Q, P or E number (List 2304). A change with a List item shows the item as `#2290`. A change with no item shows no number. The change details show `item: #2290` and the For you Item field shows `#2290`. Commands in messages keep the row and question ids, so an agent can act on them.
 
 ## Gotchas
 

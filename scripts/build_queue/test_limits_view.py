@@ -206,7 +206,7 @@ class BuildLimitsTests(unittest.TestCase):
                                      "repo": "cargo-liner", "repo_identity": origin}
         clone: records.Reservation = {**fixture_reservation(102, 0, step="gate"),
                                       "repo": "cargo-liner-port", "repo_identity": origin}
-        policy = records.RepositoryRunLimits({"natedev.cargo-liner": 1, "natedev.cargo-liner-port": None})
+        policy = records.RepositoryRunLimits({"natedev.cargo-liner": 1, "natedev.cargo-liner-port": 99})
         reading = replace(base, explanation=replace(base.explanation,
             policy=replace(base.explanation.policy, repository_runs=policy),
             local_occupancy=records.LocalAdmissionOccupancy((gate, clone, clone), {})))
@@ -216,6 +216,13 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertEqual((row.natedev.used, row.natedev.limit, row.natedev.other_used), (1, 1, 0))
         self.assertEqual(shown.natedev.unattributed, 1)
         self.assertFalse(any("cargo-liner" in meter.label for meter in shown.natedev.shared))
+
+    def test_a_step_on_a_lane_of_zero_names_the_closed_lane(self) -> None:
+        wait = records.RunLimitWait(0, 0, "bevy_brp", "natedev")
+        self.assertEqual(limits_view.wait_words(wait).one, "1 run waits because the bevy_brp lane on natedev is 0.")
+        self.assertEqual(records.run_limit_text(wait), "the bevy_brp lane on natedev is 0")
+        self.assertEqual(limits_view.wait_words(records.RunLimitWait(1, 1, "bevy_brp", "natedev")).one,
+                         "1 run waits because the run limit for bevy_brp on natedev is full.")
 
     def test_a_check_outside_the_repository_lane_counts_in_the_machine_heading(self) -> None:
         base = head_reading()
@@ -322,7 +329,6 @@ class BuildLimitsTests(unittest.TestCase):
             for value, limit, policy in (
                 ("4", 4, limits_view.CellPolicy.CONFIGURED),
                 ("0", 0, limits_view.CellPolicy.CONFIGURED),
-                ("unlimited", None, limits_view.CellPolicy.NO_LIMIT),
             ):
                 with self.subTest(value=value):
                     _ = write_config_fixture(root / "build_targets.conf",
@@ -464,7 +470,6 @@ class BuildLimitsTests(unittest.TestCase):
         cases = (
             ("on", "0", target_config.ClosedLane(), 0, ""),
             ("on", "4", target_config.CappedLane(4), 4, ""),
-            ("on", "unlimited", target_config.UnlimitedLane(), None, limits_view.PAGE_WORDS["no_limit"]),
             ("off", "4", limits_view.CloudGateDisabled(), 0, ""),
         )
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"CONF_DIR": directory}):
@@ -1018,7 +1023,7 @@ class BuildLimitsTests(unittest.TestCase):
         cell = project_row.natedev
         self.assertEqual((cell.used, cell.limit, cell.runs, cell.merge_above), (2, 1, ["regular"], ["merge-owner"]))
         self.assertEqual(wait_names(cell.waits), {"1 run waits because the run limit for project on natedev is full.": ["Run limit"]})
-        self.assertEqual(quiet.natedev, limits_view.Cell(used=0, policy=limits_view.CellPolicy.NO_LIMIT))
+        self.assertEqual(quiet.natedev, limits_view.Cell())
         self.assertEqual(shown.natedev.unattributed, 1)
         self.assertEqual(shown.natedev.waits, {})
         self.assertEqual(shown.mac.waits, {})
@@ -1032,7 +1037,7 @@ class BuildLimitsTests(unittest.TestCase):
                 local_occupancy=records.LocalAdmissionOccupancy((*reservations, check_quiet), {}))))
             self.assertEqual(running.natedev.unattributed, 2)
             known = next(row.natedev for row in running.repositories if row.name == "quiet")
-            self.assertEqual((known.used, known.runs), (0, []))
+            self.assertEqual((known.used, known.runs), (None, []))
         unbound = show(replace(queue, view=replace(queue.view, waiting=unbound_waits),
             explanation=replace(explanation,
                 local_occupancy=records.LocalAdmissionOccupancy((*reservations, unbound_reservation), {}))))
@@ -1309,7 +1314,7 @@ class BuildLimitsTests(unittest.TestCase):
         quiet = next(row for row in table.findall(".//tbody/tr") if row.findtext("th") == "quiet")
         cells = quiet.findall("td")
         self.assertEqual([cell.findtext(".//span[@class='build-limit-value']") for cell in cells],
-                         ["∞", "—", quiet_aws_limit])
+                         ["—", "—", quiet_aws_limit])
         self.assertEqual(len(quiet.findall(".//button[@disabled]")), 6)
 
     def check_cache_expiry(self) -> None:

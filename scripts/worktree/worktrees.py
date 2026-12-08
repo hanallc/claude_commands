@@ -33,7 +33,7 @@ from enum import Enum
 from functools import cached_property, partial
 from importlib import import_module
 from itertools import chain
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from uuid import uuid4
 
@@ -297,6 +297,8 @@ def output_record(repo: str, unit: str, short_name: str) -> RecordedWorktreeOutp
 
 
 UNIT_WORKTREE_NAME = "worktree"
+# A merge checkpoint writes this file in the Git directory of the gate checkout that it keeps between merges.
+CHECKPOINT_GATE_OWNER = "checkpoint-gate-owner"
 
 
 def main_unit_branch(unit: str) -> str:
@@ -784,6 +786,25 @@ def check_origin_landing(record: WorktreeRecord, origin: CheckedOriginTip) -> Ch
     if ancestor.returncode:
         raise Refused(1, ancestor.stderr.strip())
     return origin
+
+
+# Ignored entries that a build or a tool makes again: caches, the direnv cache and the output link.
+_REGENERATED_IGNORED_FOLDERS = frozenset({"__pycache__", ".pytest_cache", ".direnv"})
+
+
+def ignored_files_check(path: Path) -> Kept | Clean:
+    """Keep a checkout with ignored files that no build or tool makes again; a removal would delete them."""
+    entries = git(path, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--ignored=matching",
+                  "--untracked-files=all").stdout.split("\0")
+    kept = [name for entry in entries if entry.startswith("!! ")
+            if not _regenerated_ignored_entry(name := entry.removeprefix("!! "))]
+    return Kept(path, "ignored files that only the worktree holds: " + " ".join(kept)) if kept else Clean()
+
+
+def _regenerated_ignored_entry(name: str) -> bool:
+    if name == "target":
+        return True
+    return name.endswith("/") and PurePosixPath(name).name in _REGENERATED_IGNORED_FOLDERS
 
 
 def dirty_check(path: Path, *, all_untracked: bool = False) -> Kept | Clean:

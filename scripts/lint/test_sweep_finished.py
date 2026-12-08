@@ -5,6 +5,7 @@ import fcntl
 import io
 import json
 import os
+import re
 import select
 import shutil
 import subprocess
@@ -16,7 +17,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import cast, override
+from typing import ClassVar, cast, override
 from unittest import mock
 from uuid import uuid4
 
@@ -32,7 +33,7 @@ from scripts.lint.test_removal_bwrap import CANARY
 from scripts.mac_test import floor_claims
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
-from scripts.worktree import finished_worktrees
+from scripts.worktree import finished_worktrees, worktrees
 
 # This exceeds the highest assignable PID on Linux and macOS.
 FIRST_FIXTURE_PID = 2**22
@@ -722,6 +723,34 @@ class FinishedWorktreeTests(unittest.TestCase):
         records = "".join(path.read_text() for path in (self.base / "buildlog").rglob("*.jsonl"))
         self.assertIn('"finished worktree"', records)
 
+    def ignore(self, *patterns: str) -> Path:
+        exclude = self.source / ".git/info/exclude"
+        exclude.parent.mkdir(exist_ok=True)
+        with exclude.open("a", encoding="utf-8") as output:
+            _ = output.write("".join(f"{pattern}\n" for pattern in patterns))
+        return self.workspace / "proof/unit/landed"
+
+    def test_remove_mode_keeps_a_worktree_with_an_ignored_file_that_no_tool_makes_again(self) -> None:
+        landed = self.ignore("handoff.md")
+        _ = (landed / "handoff.md").write_text(CANARY)
+        printed = self.sweep("remove")
+        self.assertNotIn(f"removed worktree {str(landed)!r}", printed)
+        self.assertNotIn(f"{landed} (sweep, finished worktree)", printed)
+        self.assertEqual((landed / "handoff.md").read_text(), CANARY)
+        self.assertEqual(worktrees.ignored_files_check(landed),
+                         worktrees.Kept(landed, "ignored files that only the worktree holds: handoff.md"))
+
+    def test_remove_mode_removes_a_worktree_with_only_regenerated_ignored_files(self) -> None:
+        landed = self.ignore("__pycache__/", ".pytest_cache/", ".direnv/", "/target")
+        for folder in ("scripts/__pycache__", ".pytest_cache", ".direnv"):
+            (landed / folder).mkdir(parents=True)
+            _ = (landed / folder / "cache").write_text("cache")
+        (landed / "target").symlink_to(self.base / "output")
+        self.assertIsInstance(worktrees.ignored_files_check(landed), worktrees.Clean)
+        printed = self.sweep("remove")
+        self.assertIn(f"removed worktree {str(landed)!r}", printed)
+        self.assertFalse(landed.exists())
+
     def test_remove_mode_keeps_a_worktree_that_became_a_unit_home_after_the_list(self) -> None:
         units = self.workspace / "proof/unit"
         listed = sweep.finished_worktree_rows
@@ -787,6 +816,8 @@ class FinishedWorktreeTests(unittest.TestCase):
 
 
 class FinishedNumberedCopyTests(unittest.TestCase):
+    # The bubblewrap test clears this flag, so its inner run uses the real process check.
+    fixed_process_check: ClassVar[bool] = True
     root: Path = Path()
     source: Path = Path()
     settings: Path = Path()
@@ -806,8 +837,9 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         staff_file = self.root / "staff.json"
         _ = staff_file.write_text(staff.StaffSnapshot(()).encode())
         _ = self.enterContext(isolated_staff_file(staff_file, {}))
-        _ = self.enterContext(mock.patch.object(
-            tmp_sweep, "removal_process_paths", return_value=tmp_sweep.ProcessUsesKnown([])))
+        if self.fixed_process_check:
+            _ = self.enterContext(mock.patch.object(
+                tmp_sweep, "removal_process_paths", return_value=tmp_sweep.ProcessUsesKnown([])))
         _ = self.enterContext(private_mac_process_reads())
         self.source = self.root / "proof"
         self.source.mkdir()
@@ -955,6 +987,33 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertEqual((path / "source.txt").read_bytes(), before[0])
         self.assertEqual(build_folders.lease_path(path).read_bytes(), before[1])
         self.assertNotIn('"copy release"', self.records())
+
+    def test_remove_mode_gives_a_removed_copy_no_kept_verdict_and_no_manual_row(self) -> None:
+        path = self.idle_copy(1)
+        status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertIn(f"listed for removal: {path} (sweep, expired build folder)\n", printed)
+        self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
+        self.assertNotIn(f"kept for a manual removal list: {path}", printed)
+        self.assertNotIn(f"kept {str(path)!r}", printed)
+        lists = list((self.root / removal_guard.LIST_DIRECTORY).glob("*.jsonl"))
+        self.assertEqual(len(lists), 1)
+        self.assertNotIn(str(path), lists[0].read_text())
+
+    def test_a_second_sweep_stops_while_one_runs(self) -> None:
+        path = self.idle_copy(1)
+        lock_path = tmp_sweep.state_dir() / "unused-folders.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a") as running:
+            fcntl.flock(running, fcntl.LOCK_EX)
+            status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertEqual(printed, "lint sweep: another unused-folder sweep runs; this sweep stops\n")
+        self.assertTrue(path.is_dir())
+        self.assertNotIn('"copy release"', self.records())
+        status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertFalse(path.exists())
 
     def test_remove_mode_removes_an_idle_numbered_copy_and_records_it(self) -> None:
         path = self.idle_copy(1)
@@ -1160,6 +1219,9 @@ import unittest
 
 sys.path.insert(0, sys.argv.pop(1))
 os.environ["PATH"] = sys.argv.pop(1) + os.pathsep + os.environ["PATH"]
+from scripts.lint.test_sweep_finished import FinishedNumberedCopyTests
+
+FinishedNumberedCopyTests.fixed_process_check = False
 unittest.main(module=None)
 """,
             str(LINUX_CHECKOUT), str(Path(git).resolve().parent),
@@ -1201,6 +1263,14 @@ BUSY = {
 }
 
 
+def set_removal_mode(settings: Path, mode: str) -> None:
+    """Set the removal mode in a sandbox copy of the settings, whatever the live value is."""
+    text, count = re.subn(r"(?m)^removal\.mode=.*$", f"removal.mode={mode}", settings.read_text())
+    if count != 1:
+        raise AssertionError(f"{settings} has {count} removal.mode lines, not one")
+    _ = settings.write_text(text)
+
+
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class FinishedFolderProofTests(unittest.TestCase):
     def run_sweep(self, mode: str) -> tuple[RemovalSandbox, dict[str, Path], str]:
@@ -1208,10 +1278,7 @@ class FinishedFolderProofTests(unittest.TestCase):
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-finished-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
-        settings = sandbox.host_path(sandbox.home / "config/build_folders.conf")
-        text = settings.read_text()
-        self.assertIn("\nremoval.mode=report\n", text)
-        _ = settings.write_text(text.replace("\nremoval.mode=report\n", f"\nremoval.mode={mode}\n"))
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), mode)
         outside = sandbox.outside.read_bytes()
         build = sandbox.host_path(Path("/build"))
         sandbox.host_path(sandbox.home / "worktrees/proof/unit/merged").mkdir(parents=True)
@@ -1270,6 +1337,7 @@ class FinishedFolderProofTests(unittest.TestCase):
 
 
 WORKTREE_PROOF = """
+import fcntl
 import os
 from pathlib import Path
 import subprocess
@@ -1301,8 +1369,16 @@ for name in ("landed", "changed", "fresh"):
 git(units / "landed", "commit", "-q", "--allow-empty", "-m", "Land the work")
 git(units / "landed", "push", "-q", "origin", "HEAD:main")
 (units / "changed/new.txt").write_text("keep")
-result = subprocess.run([str(Path(checkout) / "scripts/lib/py"), str(Path(checkout) / "scripts/lint/sweep.py"),
-                         "--unused-folders"], capture_output=True, text=True)
+# A merge gate checkout and a checkout whose lock a gate holds are landed and clean, but in use.
+for name in ("gate", "held"):
+    git(source, "worktree", "add", "-q", "--detach", str(units / name), git(home / "proof.git", "rev-parse", "main"))
+    git(units / name, "commit", "-q", "--allow-empty", "-m", f"Land the {name} work")
+    git(units / name, "push", "-q", "origin", "HEAD:main")
+(Path(git(units / "gate", "rev-parse", "--absolute-git-dir")) / "checkpoint-gate-owner").write_text("merge\\n")
+with open(units / "held.lock", "w") as held:
+    fcntl.flock(held, fcntl.LOCK_EX)
+    result = subprocess.run([str(Path(checkout) / "scripts/lib/py"), str(Path(checkout) / "scripts/lint/sweep.py"),
+                             "--unused-folders"], capture_output=True, text=True)
 print(result.stdout, end="")
 print(result.stderr, end="", file=sys.stderr)
 raise SystemExit(result.returncode)
@@ -1311,14 +1387,11 @@ raise SystemExit(result.returncode)
 
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class FinishedWorktreeProofTests(unittest.TestCase):
-    def test_remove_mode_removes_only_the_finished_worktree(self) -> None:
+    def test_remove_mode_removes_only_the_finished_worktree_and_keeps_gate_checkouts(self) -> None:
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-worktree-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
-        settings = sandbox.host_path(sandbox.home / "config/build_folders.conf")
-        text = settings.read_text()
-        self.assertIn("\nremoval.mode=report\n", text)
-        _ = settings.write_text(text.replace("\nremoval.mode=report\n", "\nremoval.mode=remove\n"))
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
         keep = sandbox.host_path(sandbox.home / "keep.txt")
         _ = keep.write_text(CANARY)
         outside = sandbox.outside.read_bytes()
@@ -1332,6 +1405,9 @@ class FinishedWorktreeProofTests(unittest.TestCase):
         local = sandbox.host_path(units)
         self.assertFalse((local / "landed").exists())
         self.assertTrue((local / "fresh" / ".git").exists())
+        for name in ("gate", "held"):
+            self.assertTrue((local / name / ".git").exists(), printed)
+            self.assertNotIn(f"removed worktree {str(units / name)!r}", printed)
         self.assertEqual((local / "changed" / "new.txt").read_text(), "keep")
         self.assertEqual(keep.read_text(), CANARY)
         self.assertEqual(sandbox.outside.read_bytes(), outside)
