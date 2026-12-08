@@ -884,9 +884,42 @@ def dispatch_receipt(row: staff.StaffRow, line: str, dispatch_id: str, *,
     return reply
 
 
+def _cancellation_supersedes_delivery(row: staff.StaffRow, run: Path,
+                                     delivery: pass_recorder.DispatchDelivery) -> bool:
+    """Check the retained cancellation when an older slot still names the worker."""
+    record = staff.local_snapshot()
+    passed = worker_panes.worker_pass(row, run, record=record)
+    if passed.get("status") != "interrupted" or pass_recorder.dispatch_delivery(passed) != delivery:
+        return False
+    started = pass_recorder.number(passed.get("started_at"), float("inf"))
+    retained = pass_recorder.retained_passes(worker_panes.run_state(run))
+    no_pass: dict[str, object] = {}
+    newer = max((item for item in retained.values() if item.get("worker_id") == row.id),
+                key=lambda item: pass_recorder.number(item.get("started_at")), default=no_pass)
+    if newer.get("status") != "canceled" or pass_recorder.number(newer.get("started_at")) <= started:
+        return False
+    instance = newer.get("instance_id")
+    parent = record.parent_of(row)
+    if parent is None or not isinstance(worker_panes.observe_worker(parent.id, row, record), worker_panes.StoppedWorker):
+        return False
+    for receipt in progress_history.stopped_pass_receipts(run, row.id):
+        if receipt.instance_id != instance or receipt.worker_session != row.current_session:
+            continue
+        stopped = dispatch_receipt(row, receipt.line, receipt.completion_id, run=run, require_transcript=True,
+                                   pane_pass=receipt)
+        return isinstance(stopped, (DispatchNotSubmitted, DispatchSubmitted)) and all(
+            isinstance(progress_history.active_dispatch(row.id, directory, record=record), progress_history.NoActiveDispatch)
+            and not detached_runs.live_runs(directory / detached_runs.DETACHED_RUNS_DIR, row.name, identity=row.id)
+            for directory in worker_panes.worker_pass_runs(row, run, record)
+        )
+    return False
+
+
 def completion_close_evidence(row: staff.StaffRow, delivery: pass_recorder.DispatchDelivery, *,
                               run: Path, reply_file: str) -> worker_panes.CloseAllowed | worker_panes.Kept:
     receipt = dispatch_receipt(row, delivery.line, delivery.completion_id, run=run, require_transcript=True)
+    if isinstance(receipt, (DispatchNotSubmitted, DispatchSubmitted)) and _cancellation_supersedes_delivery(row, run, delivery):
+        return worker_panes.CloseAllowed()
     return _saved_reply_evidence(receipt, reply_file)
 
 
