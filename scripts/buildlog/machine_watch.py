@@ -188,6 +188,15 @@ def read_block_notice(path: Path) -> SavedBlockNotice | NoSavedNotice:
     return {"since": float(cast(float, since)), "sent": cast(list[str], sent)}
 
 
+def off_on_purpose(machine: str) -> bool:
+    """The user turned the machine off. The Linux guest runs on the Mac, so a Mac that is off turns it off too."""
+    from scripts.mac_test import mac_test
+    from scripts.mac_test.eligibility import MAC_LINUX_CLAIM_TARGET, MAC_LINUX_TARGET
+
+    machines = (machine, MAC_LINUX_CLAIM_TARGET) if machine == MAC_LINUX_TARGET else (machine,)
+    return any(isinstance(mac_test.machine_off_on_purpose(name), mac_test.OffOnPurpose) for name in machines)
+
+
 def notice_seconds(machine: str, settings: conf.ConfigRead) -> float:
     """Read the machine key, else the key for all machines.
 
@@ -595,7 +604,6 @@ def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float)
 def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, settings: conf.ConfigRead) -> None:
     """Apply the one rule to one machine."""
     from scripts.build_targets.target_config import SshTarget, uses_legacy_mac_layout
-    from scripts.mac_test import mac_test
     from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
     notice = notice_seconds(target.name, settings)
@@ -606,7 +614,7 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
             # A failed block check must not stop the outage notice below.
             print(f"Machine watch: {target.name} block check failed: {error}", file=sys.stderr)
     path = paths.state / f"{target.name}.json"
-    if isinstance(mac_test.machine_off_on_purpose(target.name), mac_test.OffOnPurpose):
+    if off_on_purpose(target.name):
         # A machine that the user turned off ends a sent notice, so a new outage sends again when it is in use.
         path.unlink(missing_ok=True)
         return
@@ -666,11 +674,10 @@ def watch_once(paths: WatchPaths, now: float) -> None:
 
 
 def cleared(machine: str, since: float) -> bool:
-    """The clear check of a phone push: the machine is off on purpose, or the saved push outage ended."""
-    from scripts.mac_test import mac_test
+    """The clear check of a phone push: the machine or its Mac is off on purpose, or the saved push outage ended."""
     from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
-    if isinstance(mac_test.machine_off_on_purpose(machine), mac_test.OffOnPurpose):
+    if off_on_purpose(machine):
         return True
     path = watch_paths().state / f"{machine}.json"
     if not path.exists():

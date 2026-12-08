@@ -319,6 +319,16 @@ class MachineWatchTests(NotificationGuardedTestCase):
                 self.assertFalse((self.paths.state / f"{name}.json").exists())
                 self.assertIsInstance(mac_test.machine_off_on_purpose(name), mac_test.OffOnPurpose)
 
+    def test_a_mac_that_is_off_sends_no_text_for_its_linux_guest(self) -> None:
+        _ = write_config_fixture(self.root / "config/build_targets.conf", "enabled.mac=off\n")
+        self.make_unusable("mac-linux")
+        self.step("waiting", step_record.StepState.WAITING_SSH, ("mac-linux",), selected="mac-linux")
+        for now in (START, START + HOUR, START + 2 * HOUR):
+            self.unusable_pass("mac-linux", now)
+        self.assertEqual(self.commands, [])
+        self.assertFalse((self.paths.state / "mac-linux.json").exists())
+        self.assertTrue(machine_watch.cleared("mac-linux", START))
+
     def test_hana_blocked_by_a_unit_is_off_on_purpose(self) -> None:
         since = datetime.fromtimestamp(START, timezone.utc)
         write_block(target_config.ssh_target_state_directory("hana-aws") / "block.json", mac_test.ActiveMacBlock(
