@@ -27,7 +27,7 @@ from tempfile import TemporaryDirectory
 from typing import cast
 
 from scripts.accounts import moves
-from scripts.agents import remote, worker_lifecycle
+from scripts.agents import remote
 from scripts.agents.stop_resume import ProfileSwitchJournal, ProfileSwitchStep
 from scripts.agents.stop_results import shutdown_state_root
 from scripts.agents.staff_record import valid_staff_id
@@ -38,7 +38,7 @@ from scripts.herdr import herdr, herdr_types
 from scripts.lib import file_lock, machines, unit_runs
 from scripts.lib.atomic_file import sync_folder, write_bytes_atomic
 from scripts.mac_test import eligibility
-from scripts.production import session_staff, staff, worker_admission
+from scripts.production import staff, worker_admission
 from scripts.production.development_roles import is_test_role
 
 
@@ -530,18 +530,12 @@ def export_member(member: staff.StaffRow, profiles: list[dict[str, object]]) -> 
     fields = member.to_json()
     owner_fields = ("id", "name", "kind", "parent", "current_session", "role", "run", "worktree", "doc",
                     *staff.OWNERSHIP_FIELDS, "owner_receipts", "delivery_ids", "pending_deliveries")
-    inbox = session_staff.inbox_path(member.id)
-    try:
-        messages = read_object(approved_file(inbox, staff.record_path().absolute().parent.resolve()), "staff inbox")
-    except FileNotFoundError:
-        messages = {}
     return {
         "owner": {key: fields[key] for key in owner_fields if key in fields},
         "profiles": profiles,
         "claim_generation": claims.generation,
         "claim": admitted,
         "pending_request": pending,
-        "messages": messages,
     }
 
 
@@ -988,35 +982,6 @@ def _restore_run_artifacts(recovery: VerifiedRecovery, run: Path, paths: Mapping
             raise BackupRefused(f"{target}: the run artifact has different bytes")
 
 
-def _restore_inboxes(revision: VerifiedRevision, members: tuple[staff.StaffRow, ...]) -> None:
-    root = staff.record_path().absolute().parent.resolve()
-    for row in members:
-        saved = read_object(revision.files[f"members/{row.id}.json"], "saved member")
-        incoming = pass_record.object_dict(saved.get("messages"))
-        if incoming is None:
-            raise BackupRefused(f"{row.id}: no saved inbox")
-        if not incoming:
-            continue
-        path = session_staff.inbox_path(row.id)
-        if not path.parent.resolve().is_relative_to(root):
-            raise BackupRefused("the recovery file is outside its approved folder")
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with worker_lifecycle.locked_state(path):
-            try:
-                current = read_object(approved_file(path, root), "staff inbox")
-            except FileNotFoundError:
-                current = {}
-            merged = {**incoming, **current}
-            for key, value in incoming.items():
-                if isinstance(value, list) and isinstance(existing := current.get(key), list):
-                    newer = cast(list[object], existing)
-                    merged[key] = [*newer, *(item for item in cast(list[object], value) if item not in newer)]
-            if merged != current:
-                write_bytes_atomic(path, json_bytes(merged), mode=0o600)
-            if read_object(approved_file(path, root), "staff inbox") != merged:
-                raise BackupRefused(f"{row.id}: the inbox import is unproved")
-
-
 def _check_recovery_claims(operation: str, generations: Mapping[staff.StaffId, int]) -> frozenset[staff.StaffId]:
     """Check the generations and return the members without admitted claims."""
     no_claim: set[staff.StaffId] = set()
@@ -1080,7 +1045,6 @@ def _import_member_only_recovery(revision: VerifiedRevision, members: tuple[staf
             result = staff.import_assignment_delivery(row.id, delivery, entry)
             if result is staff.DeliveryEvidenceUnavailable.ROLE_CHANGED:
                 raise BackupRefused(result.value)
-    _restore_inboxes(revision, fenced)
 
 
 def _import_verified_recovery(recovery: VerifiedRecovery, members: VerifiedOperationMembers, run: Path,
@@ -1104,7 +1068,6 @@ def _import_verified_recovery(recovery: VerifiedRecovery, members: VerifiedOpera
     if not progress_history.has_peer_revision(run, digest, keys):
         raise BackupRefused("the recorder does not prove the complete recovery revision")
     _restore_run_artifacts(recovery, run, paths)
-    _restore_inboxes(recovery.revision, fenced)
     return tuple(restored)
 
 
@@ -1239,8 +1202,17 @@ def export_for_switch(*, operation: str, members: tuple[staff.StaffId, ...]) -> 
     """Export the stopped test members before the switch starts a destination."""
     try:
         record = staff.authority_snapshot()
-        if any((row := record.by_id(identity)) is None or not is_test_role(row.name) for identity in members):
-            return
+        other_members: list[str] = []
+        for identity in members:
+            row = record.by_id(identity)
+            if row is None:
+                other_members.append(identity)
+            elif not is_test_role(row.name):
+                other_members.append(row.name)
+        if other_members:
+            if len(other_members) == len(members):
+                return
+            raise BackupRefused(f"the switch mixes test roles with live or unknown members: {', '.join(other_members)}")
         _check_recovery_members(members)
         mode = ManagedPeerExport(operation)
         destination = peer_destination()
