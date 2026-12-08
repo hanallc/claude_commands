@@ -596,7 +596,7 @@ def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings
     role_first = models_registry.roles_configured(configuration)
     if (role_first and role.kind in ("unit", "showrunner") and target.kind == "codex"
             and not any(row.section == "production.claude" for row in configuration.rows)):
-        raise ValueError("'production' runs only on claude.")
+        raise ValueError("units and showrunners start only on Claude until the pilot ends")
     if role.kind == "worker":
         passes = ORDINARY_WORKER_ROLES if target.kind == "claude" else staff.WORKER_ROLES
         names = role.worker_roles or passes
@@ -616,7 +616,7 @@ def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings
 def _apply_default(role_name: str, role: Role, model: str, target: models_registry.LaunchSettings,
                    configuration: models_registry.RegistryEditBase, record: staff.StaffSnapshot, *,
                    revalidate: bool = False) -> int:
-    rows = role_rows(record, role)
+    rows = [row for row in role_rows(record, role) if not _active_document_job(row)]
     if models_registry.roles_configured(configuration) and role.kind == "worker" and target.kind == "claude":
         names = role.worker_roles or ORDINARY_WORKER_ROLES
         rows = [row for row in rows if isinstance(row.role, staff.KnownWorkerRole) and row.role.value in names]
@@ -861,6 +861,18 @@ def _preview_key(key: str, role_first: bool) -> str:
     return key.removesuffix(".model") if role_key.setting == "model" else key
 
 
+def _active_document_job(row: staff.StaffRow) -> bool:
+    return is_test_role(row.name) and isinstance(row.job_binding, staff.DocumentJobBinding)
+
+
+def _require_continuing_profile_member(record: staff.StaffSnapshot, member: str, role: Role) -> None:
+    if member and role.kind == "worker":
+        selected = record.resolve_member_reference(member)
+        if isinstance(selected, staff.StaffRow) and _active_document_job(selected):
+            raise ValueError(f"{selected.name}: the active document job keeps its saved profile\n" +
+                             "The job receipt records the model, effort, and account for this launch.")
+
+
 def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarget, request_id: str,
                           preview_id: str = "", *, test_worker_group: bool = True,
                           member_record: staff.StaffSnapshot | None = None) -> PreparedProfileMove:
@@ -874,9 +886,12 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
     group_scope = test_worker_group and role.kind == "worker" and bool(request_id) and not member and not ad_hoc_role
     record = member_record if member_record is not None else (
         staff.initial_snapshot() if (member and not ad_hoc_role) or group_scope else staff.StaffSnapshot(()))
+    if not ad_hoc_role:
+        _require_continuing_profile_member(record, member, role)
     owner = models_registry.resolve_profile_owner(profile_role, member, record)
     if isinstance(owner, (models_registry.EnrolledProfileOwner, models_registry.AdHocProfileOwner)) and not is_test_role(owner.name):
         raise ValueError(f"{owner.name}: --member requires a test role")
+    enrolled = record.by_id(staff.StaffId(owner.staff_id)) if isinstance(owner, models_registry.EnrolledProfileOwner) else None
     actual = models_registry.resolve_owned_profile(owner, configuration)
     request = ModelRequest(scope, model, effort, account, request_id, remove_override)
     edit = None
@@ -897,7 +912,6 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
     source_key = edit.result.key if edit is not None else actual.key if ad_hoc_role and not role_first else profile_key
     key = edit.rows.changes[-1].key if edit is not None else _preview_key(profile_key, role_first)
     source = key if source_key == profile_key else _preview_key(source_key, role_first)
-    enrolled = record.by_id(staff.StaffId(owner.staff_id)) if isinstance(owner, models_registry.EnrolledProfileOwner) else None
     native_family = (enrolled.ownership.family if enrolled is not None and
                      isinstance(enrolled.ownership, staff.RecordedOwnership) else actual.settings.kind)
     actual_account = _profile_member_account(enrolled, native_family) if enrolled is not None else ""
@@ -915,7 +929,8 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
     elif group_scope:
         for row in role_rows(record, role):
             if (not is_test_role(row.name) or not isinstance(row.role, staff.KnownWorkerRole)
-                    or row.role.value not in ORDINARY_WORKER_ROLES or isinstance(row.design_claim, staff.DesignWorkerClaim)):
+                    or row.role.value not in ORDINARY_WORKER_ROLES or isinstance(row.design_claim, staff.DesignWorkerClaim)
+                    or _active_document_job(row)):
                 continue
             worker = models_registry.resolve_profile_owner("worker", row.id, record)
             current = models_registry.resolve_owned_profile(worker, configuration)
@@ -1812,6 +1827,7 @@ def run(role_name: str, model: str, effort: str, *, member: str = "", account: s
     if test_member and not request_id and not dry_run and not _profile_role(role_name)[1]:
         member_record = staff.initial_snapshot()
         role, _ = _profile_role(role_name)
+        _require_continuing_profile_member(member_record, member, role)
         owner = models_registry.resolve_profile_owner(next(iter(role.worker_roles), role.kind), member, member_record)
         if isinstance(owner, models_registry.EnrolledProfileOwner) and is_test_role(owner.name):
             claim = moves.read_member_move_claims(staff.StaffId(owner.staff_id)).admitted

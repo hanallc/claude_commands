@@ -36,11 +36,12 @@ from scripts.accounts import accounts, login_sittings, moves, next_moves, role_a
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents import remote, shutdown_record, stop_resume
 from scripts.agents.test_support import write_machine_config
+from scripts.astra import astra_work
 from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.lib import atomic_file, conf, conf_reads, live_settings, machines, main_publish, models_registry, tune, waiting_rows
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import session_records, sessions
-from scripts.production import staff, worker_admission
+from scripts.production import document_job, staff, worker_admission
 from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import (
@@ -5594,20 +5595,40 @@ window.accountsMoveAdapter={
             self.assertIsInstance(admitted.row.ownership, staff.LegacyOwnership)
             return staff.set_worker_role(admitted.row.id, staff.KnownWorkerRole(role))
 
-        def bind_job(member: staff.StaffRow, role: str) -> staff.StaffRow:
+        def bind_job(member: staff.StaffRow, role: staff.DocumentJobRole, *, completed: bool = False) -> staff.StaffRow:
+            brief = astra_work.DocumentBrief(director.id, member.id, role, "", str(self.review_root),
+                                            "Read the plan.", (), ())
+            job_id = astra_work.document_job_id(brief.caller, brief.request_id)
+            job_folder = (astra_work.job_folder(job_id) if role == "designer"
+                          else self.review_root.parent / "review-jobs" / job_id)
+            job = astra_work.reserve_document_job(job_folder, brief,
+                astra_work.JobProfile("codex", "gpt-6.2-astra", "xhigh", "", "codex1"))
+            launch = astra_work.JobLaunchProved("natedev", AT.isoformat(), "fixture", str(folder),
+                                               member.current_session, "pane", "terminal", "", 1)
+            astra_work.write_document_job(job_folder, replace(job, launch=launch))
+            pending = astra_work.document_jobs_root() / "pending" / job_id
+            pending.parent.mkdir(parents=True, exist_ok=True)
+            _ = pending.write_text(f"{job_folder}\n", encoding="utf-8")
+            if completed:
+                self.assertTrue(document_job.save_document_job_outcome(job_folder, member.current_session,
+                                                                        f"Done.\nDONE {job_id}"))
             return replace(member, ownership=staff.RecordedOwnership(1, "codex", "natedev"),
-                unknown_fields={"job_binding": {"job_id": str(member.id), "role": role, "owner_generation": 1}})
+                           job_binding=staff.DocumentJobBinding(job_id, role, 1))
 
         designer = bind_job(worker("pass", "review"), "designer")
         reviewer = replace(bind_job(worker("review-job", "review"), "reviewer"),
                            paused=staff.Paused(AT.isoformat(), "fixture", "test"))
         ordinary = worker("pass", "review", second_director)
         peer = bind_job(worker("peer-design", "astra-designer"), "designer")
+        completed_jobs = (bind_job(worker("completed-design", "review"), "designer", completed=True),
+                          bind_job(worker("completed-review", "review"), "reviewer", completed=True))
         finished = replace(bind_job(worker("finished", "astra-designer"), "designer"),
                            exited=staff.Exited(AT.isoformat(), "fixture", "Job finished."))
         unbound = worker("unbound", "astra-reviewer")
         membership = staff.StaffSnapshot((showrunner, director, second_director, designer, reviewer, ordinary,
-                                          finished, unbound))
+                                          finished, unbound, *completed_jobs))
+        for member in completed_jobs:
+            self.assertIsInstance(staff.resolve_document_job(membership, member.current_session), staff.ActiveDocumentJob)
         _ = staff_file.write_text(replace(membership, rows=(*membership.rows, peer)).encode(), encoding="utf-8")
 
         astra = accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh")
@@ -5615,19 +5636,20 @@ window.accountsMoveAdapter={
         non_job_model = accounts.ObservedSessionModel("gpt-6.2-sol", "medium")
         states: dict[str, session_state.SessionState] = {
             member.current_session: "paused" if member == reviewer else "busy"
-            for member in (designer, reviewer, ordinary, finished, unbound)}
+            for member in (designer, reviewer, ordinary, finished, unbound, *completed_jobs)}
         fixture = replace(status_row("codex1"), tool="codex", folder=str(folder), roles=("workers",),
                           selected_roles=("workers",),
-                          role_counts=(accounts.RoleSessionCounts(4, 0, 1, 0),))
+                          role_counts=(accounts.RoleSessionCounts(6, 0, 1, 0),))
         panes_by_member = ((designer, "w1:p1"), (reviewer, "w1:p2"), (finished, "w1:p3"),
-                           (unbound, "w1:p4"), (ordinary, "w1:p5"))
+                           (unbound, "w1:p4"), (completed_jobs[0], "w1:p5"),
+                           (completed_jobs[1], "w1:p6"), (ordinary, "w1:p7"))
         observed = accounts.LocalRoleSessions(
             counts={(folder, "workers"): states},
             members={}, inputs=(), session_lines=(), continuation_lines=(), claude_registry_unreadable=False,
             running_claude_sessions=frozenset(),
             models={(folder, designer.current_session): astra, (folder, reviewer.current_session): astra,
-                    (folder, ordinary.current_session): sol, (folder, finished.current_session): non_job_model,
-                    (folder, unbound.current_session): non_job_model},
+                    (folder, ordinary.current_session): sol,
+                    **{(folder, member.current_session): non_job_model for member in (finished, unbound, *completed_jobs)}},
             model_session_names={(folder, member.current_session): member.name for member, _ in panes_by_member},
             document_workers={designer.current_session: accounts.DocumentJobSession("designer", designer.name),
                               reviewer.current_session: accounts.DocumentJobSession("reviewer", reviewer.name)})
@@ -5757,7 +5779,8 @@ window.accountsMoveAdapter={
                 self.assertIn(f'id="model-count-{model.model}-{model.effort}-{role}" tabindex="0"'
                               + f' aria-label="1: {member.name}" data-model-sessions="{member.name}"', markup)
         self.assertNotIn("held", markup.casefold())
-        self.assertIn(f'aria-label="2: {finished.name}, {unbound.name}"', markup)
+        non_jobs = ", ".join(sorted(member.name for member in (finished, unbound, *completed_jobs)))
+        self.assertIn(f'aria-label="4: {non_jobs}"', markup)
         for role in ("designer", "reviewer"):
             self.assertNotIn(f'id="model-count-{non_job_model.model}-{non_job_model.effort}-{role}"', markup)
         self.assertIn(f"1 paused ({reviewer.name})", available)

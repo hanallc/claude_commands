@@ -2451,7 +2451,7 @@ class ImageQuestionTests(ImagesFixture):
                 self.assertIn(f'data-image="{record["id"]}"', content)
                 self.assertIn(f'data-image="{other["id"]}"', content)
                 self.assertNotIn('Question not delivered.', content)
-                self.assertIn('<h3>Question Q1 — waiting for an answer</h3><p>Which check passed?</p>', content)
+                self.assertIn('<h3>Question — waiting for an answer</h3><p>Which check passed?</p>', content)
                 self.assertEqual(images.waiting_images(console.NewsRequest(self.root)),
                                  frozenset((record['id'], other['id'])))
 

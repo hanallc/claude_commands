@@ -8165,24 +8165,24 @@ class LocalRoleSessions:
 
 
 def _observed_document_jobs(membership: staff.StaffSnapshot, identities: set[str]) -> dict[str, DocumentJobSession]:
+    from scripts.astra import astra_work
     from scripts.production import staff
 
     jobs: dict[str, DocumentJobSession] = {}
-    for identity, row in membership.rows_by_current_session.items():
-        if identity not in identities or row.kind != "worker":
+    for identity in identities:
+        active = staff.resolve_document_job(membership, identity)
+        if not isinstance(active, staff.ActiveDocumentJob) or active.owner.row.kind != "worker":
             continue
-        # Read the binding from the saved row format.
-        binding = row.to_json().get("job_binding")
-        if not isinstance(binding, dict):
+        job_id = active.binding.job_id
+        try:
+            # The pending record also locates reviews stored outside the standard job folder.
+            pending = astra_work.job_folder(job_id).parent / "pending" / job_id
+            folder = Path(pending.read_text(encoding="utf-8").strip())
+            job = astra_work.read_document_job(folder)
+        except (OSError, ValueError, KeyError, TypeError):
             continue
-        fields = cast(dict[str, object], binding)
-        role, job_id, generation = fields.get("role"), fields.get("job_id"), fields.get("owner_generation")
-        if (role not in ("designer", "reviewer") or not isinstance(job_id, str) or not job_id
-                or type(generation) is not int or generation < 1):
-            continue
-        owner = staff.resolve_native_owner(membership, identity)
-        if isinstance(owner, staff.StaffOwner) and owner.generation == generation:
-            jobs[identity] = DocumentJobSession(role, row.name)
+        if job.id == job_id and isinstance(job.outcome, astra_work.JobStillRunning):
+            jobs[identity] = DocumentJobSession(active.binding.role, active.owner.row.name)
     return jobs
 
 

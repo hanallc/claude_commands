@@ -450,6 +450,46 @@ def claude_measurement(record: dict[str, object], agent: ClaudeSession | ClaudeS
                           token_count(usage.get("output_tokens"))), not edit_seen, activity)
 
 
+def document_usage_complete(source: Path, family: Literal["claude", "codex"], measured: set[str]) -> bool:
+    if not measured:
+        return False
+    size = source.stat().st_size
+    end = 0
+    codex_turn_open = False
+    codex_usage = False
+    codex_turns = 0
+    with source.open("rb") as stream:
+        for offset, line in complete_lines(stream):
+            end = offset + len(line)
+            fields = json_fields(line)
+            if not fields:
+                return False
+            if family == "claude" and fields.get("type") == "assistant":
+                try:
+                    key = claude_turn_key(fields)
+                except ValueError:
+                    return False
+                if key not in measured:
+                    return False
+            if family != "codex" or fields.get("type") != "event_msg":
+                continue
+            event = object_fields(fields.get("payload")).get("type")
+            if event == "task_started":
+                if codex_turn_open:
+                    return False
+                codex_turn_open, codex_usage = True, False
+            elif codex_turn_open and event == "token_count" and codex_key(source.name, offset) in measured:
+                codex_usage = True
+            elif event == "task_complete":
+                if not codex_turn_open or not codex_usage:
+                    return False
+                codex_turn_open = False
+                codex_turns += 1
+            elif event == "turn_aborted":
+                return False
+    return end == size and (family == "claude" or (codex_turns > 0 and not codex_turn_open))
+
+
 def claude_turn_key(record: dict[str, object]) -> str:
     message_id = object_fields(record.get("message")).get("id")
     if not isinstance(message_id, str) or not message_id:
