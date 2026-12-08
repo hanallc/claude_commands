@@ -1409,11 +1409,12 @@ class NewItemServerTests(unittest.TestCase):
                     self.assertIs(item.state, the_list.ItemState.NEW)
                     snapshot = cache.get()
                     self.assertFalse(any(entry["key"] == key for entry in snapshot.entries))
-                    origin = review_items.submission_origin(snapshot.records[key])
+                    record = snapshot.records[key]
+                    origin = review_items.submission_origin(record)
                     assert isinstance(origin, new_item_dialog.ReviewSubmission)
                     image, = origin.images
-                    attachment = review_page.attachment_url(key, image)
                     if kind == new_item_dialog.SubmissionKind.BUG:
+                        attachment = review_page.attachment_url(key, image)
                         card = snapshot.body(key)
                         self.assertIn(b"Open List item", card)
                         self.assertNotIn(b"Mark as read", card)
@@ -1425,7 +1426,10 @@ class NewItemServerTests(unittest.TestCase):
                         self.assertEqual(fields["studio_report"], studio_url)
                         detail = server.studio_detail(keeper.id, item).body
                         self.assertIn(words.encode(), detail)
-                        self.assertIn(attachment.encode(), detail)
+                        evidence = detail.partition(b"<aside data-list-report-evidence>")[2].partition(b"</aside>")[0]
+                        attachment = review_page.attachment_url(key, image, list_copy=review_page.list_review_copy(record))
+                        self.assertIn(f'<a href="{attachment}"'.encode(), evidence)
+                        self.assertIn(f'src="{attachment}"'.encode(), evidence)
                         self.assertNotIn(b"data-review-form", detail)
                     connection = HTTPConnection("127.0.0.1", server.port, timeout=5)
                     self.addCleanup(connection.close)
@@ -1437,7 +1441,7 @@ class NewItemServerTests(unittest.TestCase):
                     self.assertEqual((primary.args[0], copy.args[0]), (keeper.id, owner.id))
                     self.assertIn("Evidence on the List", cast(str, primary.args[2]))
                     self.assertIn(words, cast(str, copy.args[2]))
-                    source = snapshot.records[key].source
+                    source = record.source
                     assert isinstance(source, review_items.InvestigationSource)
                     scoped = new_item_dialog.read_submission_key(source.record.submission_scope)
                     self.assertTrue(investigation.answer_submission(
