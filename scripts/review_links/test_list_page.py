@@ -6798,10 +6798,11 @@ window.fetch=()=>new Promise(resolve=>{
  const details=await openRow(row(1));
  const link=details.querySelector('.list-field-latest_status a.item-url');
  check(link && !link.hasAttribute('data-list-review-card'),'The link comes from pasted text.');
- const copy=new URL(link.href).searchParams.get('list-copy');
+ const place=new URL(link.href).searchParams.get('at.studio');
+ const copy=new URL(place,link.href).searchParams.get('list-copy');
  const doc=await open(link);
- check(copy && new URL(doc.URL).searchParams.get('list-copy')===copy,'The pasted link keeps its copy.');
-""")
+ check(copy===EXPECTED_COPY && new URL(doc.URL).searchParams.get('list-copy')===copy,'The pasted link keeps its copy.');
+""".replace('EXPECTED_COPY', json.dumps(copy)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_resolves_a_pasted_review_key_for_its_list_item(self) -> None:

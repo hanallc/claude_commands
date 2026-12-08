@@ -161,7 +161,10 @@ def studio_review_href(match: ItemUrlMatch) -> str:
             if len(key) != 1:
                 return match.text
             shown_id = field == "item" and fragment.get("item-kind", query.get("item-kind")) == ["id"]
-            card = urlsplit(review_actions.studio_card_place(key[0], shown_id=shown_id))
+            place = review_actions.studio_card_url(key[0], shown_id=shown_id)
+            if field == "body" and query.get("view") == ["card"] and (copy := query.get("list-copy")):
+                place += "&" + urlencode({"list-copy": copy[0]})
+            card = urlsplit(console.place_url("studio", place))
             return saved._replace(path=card.path, query=card.query, fragment="").geturl()
     return match.text
 
