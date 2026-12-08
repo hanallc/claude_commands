@@ -706,26 +706,36 @@ _agents_resolve_task() {
 }
 
 _agents_resolve_task_from_table() {
-    local mode="$1" task="$2" family="${3:-}" key="${4:-}" default_key="${5:-}" unique_name="${6:-0}"
+    local mode="$1" task="$2" family="${3:-}" key="${4:-}" default_key="${5:-}" unique_name="${6:-0}" index
     local _role_profile_task="" _role_profile_family="" _role_profile_pair="" _role_profile_key="" _role_profile_tier=""
     local -a arguments=(--task "$task")
-    if [[ "$mode" == --launch || ( "${local_role_profile_checked:-0}" != 1 &&
-        ( -n "$key" || -n "$(_agents_role_key_from_table "$task")" ) ) ]]; then
-        if [[ "$mode" == --launch ]]; then
-            arguments+=(--launch)
-        else
-            arguments+=(--registry "$MODELS_REGISTRY_PATH")
-        fi
-        [[ -z "$family" ]] || arguments+=(--family "$family")
-        [[ -z "$key" ]] || arguments+=(--role-key "$key" --role-default-key "$default_key")
-        [[ "$unique_name" != 1 ]] || arguments+=(--unique-name)
-        _models_registry_command role-profile "${arguments[@]}" || return 1
-        task="${_role_profile_task:-$task}"
+    [[ -z "$family" ]] || arguments+=(--family "$family")
+    [[ -z "$key" ]] || arguments+=(--role-key "$key" --role-default-key "$default_key")
+    [[ "$unique_name" != 1 ]] || arguments+=(--unique-name)
+    if [[ "$mode" == --launch ]]; then
+        _models_registry_parse --launch "${arguments[@]}" || return 1
+    elif [[ "${local_role_profile_checked:-0}" != 1 ]] && _models_config_roles_configured &&
+        [[ -n "$key" || -n "$(_agents_role_key_from_table "$task")" ]]; then
+        _models_registry_command role-profile --registry "$MODELS_REGISTRY_PATH" "${arguments[@]}" || return 1
+    fi
+    if [[ -n "$_role_profile_task" ]]; then
+        task="$_role_profile_task"
         local local_role_service_tier="$_role_profile_tier"
         if [[ -n "$_role_profile_family" ]]; then
             _agents_resolve_pair "$task" "$_role_profile_family" "$_role_profile_pair" "$_role_profile_key"
             return $?
         fi
+    elif [[ -n "$key" ]]; then
+        default_key="${default_key:-${key%%.*}}"
+        default_key="${default_key%.model}.model"
+        key="${key%.model}.model"
+        for index in "${!_models_role_keys[@]}"; do
+            if [[ "${_models_role_keys[index]}" == "$key" || "${_models_role_keys[index]}" == "$default_key" ]]; then
+                task="${_models_legacy_tasks[index]}"
+                break
+            fi
+        done
+        [[ -n "$task" ]] || return 1
     fi
     if [[ -n "$family" ]]; then
         _agents_resolve_in_family_from_table "$task" "$family"
@@ -846,7 +856,7 @@ _agents_stored_service_tier() {
 }
 
 _agents_stored_service_tier_from_table() {
-    local function="$1" subtask="$2" key="${3:-}" tier _role_profile_tier
+    local function="$1" subtask="$2" key="${3:-}" tier default_key _role_profile_tier
     local -a role_args=()
     if [[ "$function" == cli ]]; then
         if [[ "${local_cli_service_tier+x}" == x ]]; then
@@ -861,13 +871,23 @@ _agents_stored_service_tier_from_table() {
         printf '%s' "$local_role_service_tier"
         return 0
     fi
-    if [[ -n "$key" ]] || { [[ -n "$(_agents_role_key_from_table "$function.$subtask")" ]] \
-            && { _models_config_roles_configured || _models_config_has_section role_service_tiers; }; }; then
+    default_key="$(_agents_role_key_from_table "$function.$subtask")"
+    if _models_config_roles_configured && [[ -n "$key" || -n "$default_key" ]]; then
         [[ -z "$key" ]] || role_args=(--role-key "$key")
         _models_registry_command role-profile --task "$function.$subtask" --registry "$MODELS_REGISTRY_PATH" \
             ${role_args[@]+"${role_args[@]}"} || return 1
         printf '%s' "$_role_profile_tier"
         return 0
+    fi
+    if [[ -n "$default_key" ]]; then
+        tier="$(_models_registry_get roles "${default_key%.model}.service_tier")"
+        if [[ -z "$tier" && "$default_key" == worker.* ]]; then
+            tier="$(_models_registry_get roles worker.service_tier)"
+        fi
+        if [[ -n "$tier" ]]; then
+            printf '%s' "$tier"
+            return 0
+        fi
     fi
     tier="$(_models_registry_get "$function.options" "codex_service_tier.$subtask")"
     [[ -n "$tier" ]] || tier="$(_models_registry_get "$function.options" codex_service_tier)"
@@ -1575,7 +1595,6 @@ _agents_role_tier_edits() {
     local scope="$1" value="$2" section="$3" index model_key key task workers=0
     local suffix=".service_tier"
     if [[ "$section" == role_service_tiers ]]; then
-        _models_config_has_section role_service_tiers || return 0
         suffix=""
     fi
     for index in "${!_models_role_keys[@]}"; do

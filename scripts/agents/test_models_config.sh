@@ -1001,6 +1001,7 @@ test_installed_default_models_output() (
     local baseline_ref="${MODELS_TEST_BASELINE:-refs/remotes/origin/main}"
     local failure_bin="$TEST_DIR/failed-mktemp" scenario command_path config_file
     local expected_status command_args baseline_status current_status
+    local process_probe="$TEST_DIR/registry-process-probe" checkout command unit_key
     local -a args=()
     CONF_DIR="$TEST_DIR/installed-format"
     unset MODELS_LAUNCH_CONFIGURATION MODELS_REGISTRY_EDIT_BASE
@@ -1030,6 +1031,76 @@ exit 1
 EOF
     chmod +x "$failure_bin/mktemp"
     cp "$baseline/models.conf" "$baseline/cli.conf" "$current/"
+
+    mkdir -p "$process_probe"
+    cat > "$process_probe/sitecustomize.py" <<'PYTHON'
+import os
+import sys
+
+if os.path.basename(sys.argv[0]) == "models_registry.py":
+    with open(os.environ["TEST_REGISTRY_PROCESSES"], "a", encoding="utf-8") as trace:
+        print(sys.argv[1], file=trace)
+PYTHON
+    cp "$baseline/models.conf" "$baseline/cli.conf" "$CONF_DIR/"
+    write_test_registry "$CONF_DIR/models.conf" --update role_service_tiers/worker=flex production.claude/director=opus:medium
+    for command in default_models.sh agents_resolve_print agents_resolve profile-fresh profile-loaded profile-legacy-fallback; do
+        for checkout in "$baseline" "$current"; do
+            local agents_dir="$checkout/scripts/agents"
+            unit_key=unit
+            if [[ "$checkout" == "$current" ]]; then
+                agents_dir="$SCRIPT_DIR"
+                unit_key=unit.model
+            fi
+            : > "$checkout/processes"
+            (
+                export PYTHONPATH="$process_probe${PYTHONPATH:+:$PYTHONPATH}"
+                export TEST_REGISTRY_PROCESSES="$checkout/processes" MODELS_CONFIG_TIER_ONLY=1
+                case "$command" in
+                    default_models.sh) bash "$agents_dir/default_models.sh" ;;
+                    agents_resolve_print)
+                        bash -c 'source "$1/models_config.sh"; agents_resolve_print direct.test' bash "$agents_dir"
+                        ;;
+                    agents_resolve)
+                        bash -c 'source "$1/models_config.sh" && agents_resolve direct.test &&
+                            printf "%s:%s:%s tier=%s\n" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT" "$AGENT_SERVICE_TIER"' \
+                            bash "$agents_dir"
+                        ;;
+                    profile-fresh|profile-loaded|profile-legacy-fallback)
+                        bash -c '
+                            source "$1/models_config.sh" || exit 1
+                            case "$2" in
+                                profile-fresh) agents_resolve_profile "$3" || exit 1 ;;
+                                profile-loaded) _models_registry_scope --launch agents_resolve_profile "$3" || exit 1 ;;
+                                profile-legacy-fallback) agents_resolve_profile unit.example unit 1 || exit 1 ;;
+                            esac
+                            printf "%s:%s:%s\n" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT"
+                        ' bash "$agents_dir" "$command" "$unit_key"
+                        ;;
+                esac
+            ) > "$checkout/stdout" 2> "$checkout/stderr" || fail "$command failed on $checkout"
+            grep -Fxq shell "$checkout/processes" || fail "$command did not record its registry process"
+        done
+        for config_file in stdout stderr processes; do
+            cmp "$baseline/$config_file" "$current/$config_file" \
+                || fail "$command changed installed $config_file"
+        done
+        if [[ "$command" == profile-* && "$(< "$current/stdout")" != claude:opus:medium ]]; then
+            fail "$command did not resolve unit.model to claude:opus:medium"
+        fi
+    done
+
+    cp "$CONF_DIR/models.conf" "$CONF_DIR/role-first.conf"
+    write_test_registry "$CONF_DIR/role-first.conf" --update roles/worker.test.model=claude:opus:medium
+    : > "$current/processes"
+    (
+        export PYTHONPATH="$process_probe${PYTHONPATH:+:$PYTHONPATH}"
+        export TEST_REGISTRY_PROCESSES="$current/processes" MODELS_CONFIG_TIER_ONLY=1
+        export MODELS_CONFIG_FILE="$CONF_DIR/role-first.conf"
+        bash -c 'source "$1/models_config.sh" && agents_resolve direct.test &&
+            printf "%s:%s:%s\n" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT"' bash "$SCRIPT_DIR"
+    ) > "$current/stdout" || fail "fresh role-first resolve failed"
+    [[ "$(< "$current/stdout")" == claude:opus:medium ]] || fail "fresh resolve missed the role-first profile"
+    printf '%s\n' shell | cmp - "$current/processes" || fail "fresh role-first resolve must start one shell helper"
 
     while IFS='|' read -r expected_status command_args scenario; do
         read -r -a args <<< "$command_args"

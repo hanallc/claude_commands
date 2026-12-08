@@ -576,7 +576,8 @@ Each producer uses its own tab in the `producers` workspace of the shared herdr 
 It takes the family, model, and effort from the current producer profile.
 `pane_launch` reads `--effort` and `--autocompact` as options with a value.
 
-Claude launches read the role's `.compact_window` setting from `[roles]` in `config/models.conf`.
+Until the 6b publication, Claude launches read the role window from `[compact_windows]` in `config/models.conf`.
+After publication, Claude launches read the role's `.compact_window` setting from `[roles]`.
 The role window applies on start, restart, account move, relaunch, transfer, and resume.
 The unit session's recorded window takes precedence over its role setting.
 An absent key or the value `auto` leaves the window to Claude.
@@ -592,10 +593,13 @@ First admission binds the new conversation to the existing producer row.
 A retry uses the saved admission record to complete the launch or bind the live conversation.
 If an interruption occurs after tab creation and before the admission write, a retry can leave an extra shell tab open.
 
-`producer.model` in `[roles]` sets the default producer profile as `family:model:effort`.
-`agents set-model producers` writes it.
-`models_registry.producer_launch_settings()` validates it for each producer start, restart, resume, move, transfer, and clone.
-A named producer profile uses `producer.instance.model`.
+`agents set-model producers` saves the default producer profile as `family:model:effort`.
+Until the 6b publication, the command writes `model` in `[producer_defaults]`.
+After publication, the command writes `producer.model` in `[roles]`.
+`models_registry.producer_launch_settings()` validates the profile for each producer start, restart, resume, move, transfer, and clone.
+A named producer profile in `[roles]` uses `producer.instance.model`.
+
+After the 6b publication, the default row has this form.
 
 ```ini
 [roles]

@@ -818,7 +818,7 @@ def _unit_rekey_rows(owner: ProspectiveUnitOwner, snapshot: LaunchModelConfigura
             if len(owner.existing_unit_keys) != 1:
                 raise ValueError(f"ambiguous role key {bare}: {', '.join(owner.competing_units)}")
             changes = tuple(registry_rows.move_role_rows(snapshot.text, parsed,
-                registry_rows.parse_role_key(owner.existing_unit_keys[0])))
+                registry_rows.parse_role_key(owner.existing_unit_keys[0]), role_first=roles_configured(snapshot)))
     return ConditionalProfileRows(RegistryEditBase(*snapshot), ProfileEditScope(keys, (ROLE_LAUNCH_TASKS["unit.model"],), ()),
                                   changes)
 
@@ -1856,9 +1856,6 @@ def preview_role_migration(repo: Path, base: str = "HEAD") -> RoleMigrationPrevi
     source = registry_rows.without_sections(before.models, frozenset(("role_service_tiers", COMPACT_WINDOWS)))
     replacements = [registry_rows.RowChange("roles", key, f"{key}={value}") for (section, key), value in canonical.items()
                     if section == "roles" and (section, key) not in rows and (section, key) not in edits]
-    for row in registry_rows.records(source):
-        if row.section == "roles" and row.key and (key := registry_rows.role_row_key(row)) is not None and row.key != key.encoded():
-            replacements.append(registry_rows.RowChange(row.section, row.key, ""))
     for key in ROLE_LAUNCH_TASKS:
         if ("roles", key) not in canonical:
             edits["roles", key] = selections[key.removesuffix(".model")].profile.value()
@@ -2666,13 +2663,16 @@ def main() -> int:
                 os.environ, OPERATION_ENVIRONMENT[0], arguments.registry))
             print(_role_launch_tier(configuration, arguments.task, arguments.role_key))
             return 0
-        if arguments.command == "role-profile":
+        if arguments.command == "role-profile" or (arguments.command == "shell" and arguments.launch):
             variable = OPERATION_ENVIRONMENT[0]
             environment = ({**os.environ, variable: sys.stdin.read()} if arguments.launch_configuration_stdin
                            else os.environ)
             configuration = LaunchModelConfiguration(*_snapshot(
                 environment, variable, arguments.registry, synchronize=arguments.launch))
-            profile = _shell_role_profile(configuration, arguments)
+            resolve_role = arguments.command == "role-profile" or (
+                roles_configured(configuration)
+                and (bool(arguments.role_key) or arguments.task in ROLE_LAUNCH_TASKS.values()))
+            profile = _shell_role_profile(configuration, arguments) if resolve_role else ""
             if arguments.launch:
                 print(configuration_shell(configuration), end="")
             print(profile, end="")
@@ -2701,10 +2701,7 @@ def main() -> int:
             print(" ".join(compact_window_arguments("worker", configuration=configuration)))
             return 0
         if arguments.command == "shell":
-            if arguments.launch:
-                configuration = LaunchModelConfiguration(*_snapshot(
-                    os.environ, OPERATION_ENVIRONMENT[0], arguments.registry, synchronize=True))
-            elif arguments.edit:
+            if arguments.edit:
                 configuration = RegistryEditBase(*_snapshot(
                     os.environ, OPERATION_ENVIRONMENT[1], arguments.registry, synchronize=True))
             else:

@@ -235,7 +235,7 @@ merge_branch.claude.model=opus:high
     def test_role_migration_refuses_worker_settings_that_change_hold_scope(self) -> None:
         registry = write_registry(self.repo / "config/models.conf", {
             "producer_defaults": {"model": "claude:opus:high"},
-            "roles": {"worker.implement": "claude:opus:high"},
+            "roles": {"worker.implement.model": "claude:opus:high"},
         })
         self.seed()
         before = registry.read_bytes()
@@ -261,7 +261,7 @@ merge_branch.claude.model=opus:high
                     "producer_defaults": {"model": "claude:opus:high"},
                     "assignments": {"direct": "codex"},
                     "direct.codex": {"impl": "gpt-test:high"},
-                    "roles": {f"worker.{worker_id}": "codex:gpt-test:high"},
+                    "roles": {f"worker.{worker_id}.model": "codex:gpt-test:high"},
                     section: {key: tier},
                 })
                 self.seed()
@@ -450,19 +450,25 @@ merge_branch.claude.model=opus:high
                 self.assertIn(f"named {role} profiles require a test role", result.stderr)
                 self.assertEqual(path.read_bytes(), before)
 
-    def test_role_store_saves_the_default_with_local_or_deferred_publication(self) -> None:
-        path = write_registry(self.repo / "config/models.conf", {"roles": {"designer": "codex:gpt-test:medium"}})
+    def test_role_store_saves_profiles_with_local_or_deferred_publication(self) -> None:
+        path = write_registry(self.repo / "config/models.conf", {"roles": {"designer.model": "codex:gpt-test:medium"}})
         self.seed()
         initial_tip = self.git("rev-parse", "origin/main").stdout
-        for publish, value in (("0", "codex:gpt-test:high"), ("later", "codex:gpt-test:medium")):
-            with self.subTest(publish=publish), patch.object(models_registry, "DEFAULT_PATH", path):
+        for publish, key, value in (
+            ("0", "designer.model", "codex:gpt-test:high"),
+            ("later", "designer.model", "codex:gpt-test:medium"),
+            ("0", "designer.i1716-registry-11-layout.model", "codex:gpt-test:high"),
+        ):
+            with self.subTest(publish=publish, key=key), patch.object(models_registry, "DEFAULT_PATH", path):
+                if key != "designer.model":
+                    _ = write_registry(path, {})
                 environment = {**self.environment, "CONF_DIR": str(path.parent),
                                "XDG_STATE_HOME": str(self.root / "state"),
                                "MODELS_CONFIG_PUBLISH": publish, "MODELS_CONFIG_TIER_ONLY": "1"}
                 result = invoke_cli(models_registry, models_registry.main,
-                                    ["role-store", "--task", "designer.model", "--value", value], environment, self.repo)
+                                    ["role-store", "--task", key, "--value", value], environment, self.repo)
                 self.assertEqual((result.returncode, result.stderr), (0, ""))
-                self.assertEqual(models_registry.parse_registry(path.read_text())["roles"], {"designer.model": value})
+                self.assertEqual(models_registry.parse_registry(path.read_text())["roles"], {key: value})
                 self.assertEqual(self.git("rev-parse", "origin/main").stdout, initial_tip)
 
     def test_profile_edit_preserves_a_changed_remote_fallback(self) -> None:
@@ -989,9 +995,11 @@ class LaunchSettingsTests(unittest.TestCase):
         self.assertEqual(self.unit_profile(west).settings, before.settings)
 
     def test_snapshot_refuses_a_malformed_role_key_in_an_incomplete_registry(self) -> None:
-        _ = write_registry(self.path, {"roles": ExactRows({"unit%2Epilot": "claude:opus:high"})})
-        with self.assertRaisesRegex(ValueError, "invalid role key 'unit%2Epilot"):
-            _ = models_registry.preview_snapshot()
+        for key, value in (("unit%2Epilot", "claude:opus:high"), ("unit.compact_windw", "300000")):
+            with self.subTest(key=key):
+                _ = write_registry(self.path, {"roles": ExactRows({key: value})})
+                with self.assertRaisesRegex(ValueError, f"invalid role key {re.escape(repr(key))}"):
+                    _ = models_registry.preview_snapshot()
 
     def test_role_keys_round_trip_canonical_addresses(self) -> None:
         cases: tuple[tuple[str, registry_rows.RoleKind, tuple[str, ...], registry_rows.RoleSettingName], ...] = (
