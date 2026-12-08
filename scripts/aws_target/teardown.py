@@ -59,11 +59,14 @@ class ImageRemovalList:
     def allows(self, name: str, region: str) -> bool:
         if name and name in self.names:
             return True
+        self.report_kept(name, region, 'not in the image removal list')
+        return False
+
+    def report_kept(self, name: str, region: str, reason: str) -> None:
         label = name or 'unknown image name'
         if (region, label) not in self.kept:
             self.kept.add((region, label))
-            print(f'kept: {label} in {region}: not in the image removal list', flush=True)
-        return False
+            print(f'kept: {label} in {region}: {reason}', flush=True)
 
 @dataclass(frozen=True)
 class RemovalIdentity:
@@ -437,8 +440,13 @@ class TargetRemoval:
     def _kept_image(self) -> None:
         path = self.directory / 'image.json'
         if path.exists():
-            print('down: image kept: ' + ledger.text(ledger.mapping(cast(object, json.loads(path.read_text()))), 'image_id')
-                  + '; next up starts from it')
+            record = remote.read_record(path)
+            try:
+                name = saved_image_name(self.api, {**record, 'image': ledger.text(record, 'image_id')})
+            except AwsUnavailable:
+                name = ''
+            label = name or 'unknown image name'
+            print(f'down: image kept: {label} in {self.api.region}. The next up can use it.')
 
     def run(self) -> bool:
         stages = (('routing-off', self.routing), ('tailscale-device', self.devices), ('regional-gates', self.regional_gates), ('scaler-keys', self.scaler),
@@ -613,7 +621,7 @@ def remove_regional_gates(api: AwsCli, directory: Path, approval: ImageRemovalLi
 
 
 def remember_deployed_cpu_images(directory: Path, manifest: dict[str, object], home: str) -> None:
-    """Keep image identities when down removes the launch record."""
+    """Save the identities of deployed and registered CPU images."""
     path = directory / 'regional-images.json'
     saved = remote.read_record(path) if path.exists() else {}
     registration = directory / CPU_GATE_IMAGE_STATE
@@ -665,8 +673,14 @@ def remove_regional_images(api: AwsCli, directory: Path,
             continue
         row = ledger.mapping(images[identity])
         region = ledger.text(row, 'region')
-        if isinstance(scope, HomeCpuImages) and (row.get('cpu_gate') is not True or region != api.region):
-            continue
+        if isinstance(scope, HomeCpuImages):
+            if row.get('cpu_gate') is not True:
+                continue
+            if region != api.region:
+                name = saved_image_name(api.in_region(region), row)
+                if approval.allows(name, region):
+                    approval.report_kept(name, region, 'outside the home region')
+                continue
         if isinstance(scope, SupersededCpuImages) and (
                 row.get('cpu_gate') is not True or (region, str(row.get('image', ''))) in scope.keep
                 or region not in replacement_regions):

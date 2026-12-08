@@ -208,8 +208,10 @@ elif operation == 'describe-images' and '--filters' in args and '"tag:' in args[
                            'BlockDeviceMappings': [{'Ebs': {'SnapshotId': 'snap-gate'}}]}]})
     else:
         reply({'Images': []})
-elif operation == 'describe-images' and '--owners' in args and args[args.index('--owners') + 1] == 'self':
-    reply({'Images': [{'ImageId': 'ami-cache', 'State': 'available', 'BlockDeviceMappings': [{'DeviceName': '/dev/xvda', 'Ebs': {'SnapshotId': 'snap-cache'}}]}]})
+elif operation == 'describe-images' and ('ami-cache' in args or
+        '--owners' in args and args[args.index('--owners') + 1] == 'self'):
+    reply({'Images': [{'ImageId': 'ami-cache', 'Name': 'builder-cache', 'State': 'available',
+                       'BlockDeviceMappings': [{'DeviceName': '/dev/xvda', 'Ebs': {'SnapshotId': 'snap-cache'}}]}]})
 elif operation == 'describe-images':
     reply({'Images': [{'ImageId': 'ami-fixture', 'OwnerId': '123456789012', 'Architecture': 'x86_64',
                        'State': 'available', 'Name': 'nixos-26.05-x86_64', 'RootDeviceName': '/dev/xvda'}]})
@@ -1218,7 +1220,8 @@ sys.exit(7)
     def test_remove_images_preserves_regional_stacks_and_copied_images(self) -> None:
         for cpu in ('', 'ami-home-cpu'):
             with self.subTest(cpu=cpu):
-                subject, fake = self.gate_image_fixture(cpu, image_removal=frozenset(('gate-old', 'builder-old', 'home-cpu')))
+                subject, fake = self.gate_image_fixture(cpu, image_removal=frozenset(
+                    ('gate-old', 'builder-old', 'home-cpu', 'west-cpu')))
                 manifest = aws_config.gate_deployment(fake.manifest, 'us-east-1')
                 home = ledger.rows(manifest, 'regions')[0]
                 regional: dict[str, object] = {'region': 'us-west-2', 'stack': 'fixture-west', 'image': 'ami-west'}
@@ -1237,7 +1240,8 @@ sys.exit(7)
                     fake.snapshots['snap-home-cpu'] = {'SnapshotId': 'snap-home-cpu', 'Tags': []}
                     images: dict[str, object] = {
                         **records['regional-images.json'],
-                        'west-cpu': {'region': 'us-west-2', 'image': 'ami-west-cpu', 'cpu_gate': True},
+                        'west-cpu': {'region': 'us-west-2', 'image': 'ami-west-cpu', 'cpu_gate': True, 'name': 'west-cpu'},
+                        'west-old': {'region': 'us-west-2', 'image': 'ami-west-old', 'cpu_gate': True, 'name': 'west-old'},
                     }
                     before['regional-images.json'] = json.dumps(images).encode() + b'\n'
                     images['home-cpu'] = {'region': 'us-east-1', 'image': cpu, 'cpu_gate': True, 'name': 'home-cpu',
@@ -1246,12 +1250,14 @@ sys.exit(7)
                     write_text_atomic(registration, json.dumps({'image': cpu}))
                 manifest['regions'] = [home, regional]
                 write_text_atomic(fake.manifest, json.dumps(manifest))
-                with redirect_stdout(StringIO()):
+                with redirect_stdout(StringIO()) as output:
                     self.assertTrue(subject.remove_images(approve_destroy=True))
                 self.assertEqual(ledger.rows(remote.read_record(fake.manifest), 'regions')[1], regional)
                 self.assertEqual({name: (subject.directory / name).read_bytes() for name in records}, before)
                 self.assertTrue(all(command[command.index('--region') + 1] == 'us-east-1' for command in fake.commands))
                 if cpu:
+                    self.assertIn('kept: west-cpu in us-west-2: outside the home region', output.getvalue())
+                    self.assertIn('kept: west-old in us-west-2: not in the image removal list', output.getvalue())
                     self.assertEqual(fake.region_images, 'arn:aws:ec2:us-west-2::image/ami-west-cpu')
                     self.assertNotIn('cpu_image', ledger.rows(remote.read_record(fake.manifest), 'regions')[0])
                     self.assertEqual((fake.images, fake.snapshots), ({}, {}))
@@ -1580,6 +1586,44 @@ sys.exit(7)
             'terms': {'OnDemand': {'fixture': {'priceDimensions': {'fixture': quote}}}},
         })]}
 
+    def test_gate_image_proof_counts_only_ec2_images_that_are_available(self) -> None:
+        subject, _commands = self.gate_fixture()
+        result, name, tools = self.cpu_gate_artifact()
+        east, west, europe = 'us-east-2', 'us-west-2', 'eu-west-1'
+        text_setting(self.root / 'cloud_gate.conf', 'regions', f'{east} {west} {europe}')
+        write_text_atomic(self.state / deploy.CPU_GATE_IMAGE_STATE, json.dumps({
+            'image': 'ami-east', 'name': name, 'tools': tools,
+        }))
+        write_text_atomic(self.state / 'gate-deployment.json', json.dumps({
+            'cpu_gate_packages': tools['packages'],
+            'regions': [{'region': west, 'cpu_image': 'ami-west'}, {'region': europe, 'cpu_image': 'ami-europe'}],
+        }))
+        reads: list[tuple[str, str]] = []
+
+        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            args = list(arguments)
+            region_index = args.index('--region')
+            self.assertEqual(args[region_index + 2:region_index + 4], ['ec2', 'describe-images'])
+            image = args[args.index('--image-ids') + 1]
+            region = args[region_index + 1]
+            reads.append((region, image))
+            if region == europe:
+                return subprocess.CompletedProcess(args, 1, '',
+                    'An error occurred (InvalidAMIID.NotFound) when calling the DescribeImages operation: fixture gone')
+            state = 'available' if region == east else 'pending'
+            return subprocess.CompletedProcess(args, 0, json.dumps({'Images': [{'ImageId': image, 'State': state}]}), '')
+
+        api = aws_target.AwsCli('fixture', east, 1, execute=execute)
+        with mock.patch.object(subject, '_api', return_value=api), redirect_stdout(StringIO()) as output:
+            self.assertFalse(subject.cpu_gate_image(result))
+        self.assertEqual(reads, [(east, 'ami-east'), (west, 'ami-west'), (europe, 'ami-europe')])
+        self.assertEqual(output.getvalue().splitlines()[-4:], [
+            f'CPU gate image: {east}: available',
+            f'CPU gate image: {west}: none (no registration: run the image step)',
+            f'CPU gate image: {europe}: none (no registration: run the image step)',
+            'CPU gate images: 1 of 3 regions',
+        ])
+
     def test_gate_up_prices_replacement_images_before_copy_and_removes_old_images_after_publication(self) -> None:
         west = 'us-west-2'
         east = 'us-east-2'
@@ -1589,7 +1633,8 @@ sys.exit(7)
         result, name, tools = self.cpu_gate_artifact()
         images = self.state / 'regional-images.json'
         old_release = 'nixos-cpu-gate-old'
-        subject.image_removal = teardown.ImageRemovalList(frozenset((old_release, name)))
+        omitted_release = 'nixos-cpu-gate-omitted'
+        subject.image_removal = teardown.ImageRemovalList(frozenset((old_release, name, omitted_release)))
         write_text_atomic(images, json.dumps({
             f'{east}:ami-old-east': {'region': east, 'image': 'ami-old-east', 'cpu_gate': True,
                                     'snapshots': ['snap-old-east'], 'release': old_release},
@@ -1874,7 +1919,7 @@ sys.exit(7)
                                                   'copy_token': orphan_token, 'release': old_release}
             omitted = 'us-west-1'
             omitted_copy = {'region': omitted, 'cpu_gate': True, 'image': 'ami-omitted',
-                            'snapshots': ['snap-omitted']}
+                            'release': omitted_release, 'snapshots': ['snap-omitted']}
             saved[f'{omitted}:ami-omitted'] = omitted_copy
             write_text_atomic(images, json.dumps(saved))
             attempts[orphan_token] = 'ami-orphan'
@@ -2294,10 +2339,11 @@ sys.exit(7)
 
     def test_gate_up_warns_and_continues_when_it_cannot_write_regional_times(self) -> None:
         subject, _commands = self.gate_fixture()
+        subject.image_removal = teardown.ImageRemovalList(frozenset(('old-cpu-image',)))
         text_setting(self.root / 'cloud_gate.conf', 'regions', 'us-east-2 us-west-2')
         (self.state / 'gate-region-times.json').mkdir()
         images = self.state / 'regional-images.json'
-        saved = {'us-west-2:ami-old': {'region': 'us-west-2', 'image': 'ami-old',
+        saved = {'us-west-2:ami-old': {'region': 'us-west-2', 'image': 'ami-old', 'release': 'old-cpu-image',
                                        'cpu_gate': True, 'snapshots': ['snap-old']}}
         write_text_atomic(images, json.dumps(saved))
         network = deploy.RegionalNetwork('us-west-2', 'fixture-vpc', [], 'fixture-image')
@@ -3746,24 +3792,34 @@ sys.exit(7)
     def test_gate_up_grants_every_cpu_type(self) -> None:
         subject, commands = self.gate_fixture()
         text_setting(self.root / 'cloud_gate.conf', 'machines', 'm7a.8xlarge cpu 32, c7a.4xlarge cpu 16')
-        images = self.state / 'regional-images.json'
-        write_text_atomic(images, json.dumps({'old': {'region': 'us-east-2', 'image': 'ami-old',
-            'cpu_gate': True, 'release': 'nixos-cpu-gate-old', 'snapshots': ['snap-old']}}))
-        before = images.read_bytes()
         with redirect_stdout(StringIO()) as output:
             self.assertFalse(subject.gate_up(approve_resources=True))
-        self.assertIn('kept: nixos-cpu-gate-old in us-east-2: not in the image removal list', output.getvalue())
         self.assertEqual(output.getvalue().splitlines()[-2:], [
             'CPU gate image: us-east-2: none (no registration: run the image step)',
             'CPU gate images: 0 of 1 regions'])
-        self.assertEqual(images.read_bytes(), before)
-        self.assertFalse(any('deregister-image' in args or 'delete-snapshot' in args for args in commands))
         arguments = next(args for args in commands if 'create-change-set' in args)
         parameters = ledger.rows({'rows': cast(object, json.loads(arguments[arguments.index('--parameters') + 1]))}, 'rows')
         by_name = {ledger.text(row, 'ParameterKey'): row for row in parameters}
         self.assertEqual(by_name['GateInstanceTypes']['ParameterValue'], 'm7a.8xlarge,c7a.4xlarge')
         self.assertEqual(remote.read_record(self.state / 'gate-deployment.json')['instance_types'],
                          ['m7a.8xlarge', 'c7a.4xlarge'])
+
+    def test_gate_up_refuses_if_only_the_regional_image_record_lists_a_cpu_image(self) -> None:
+        subject, commands = self.gate_fixture()
+        images = self.state / 'regional-images.json'
+        write_text_atomic(images, json.dumps({'old': {'region': 'us-east-2', 'image': 'ami-old',
+            'cpu_gate': True, 'release': 'nixos-cpu-gate-old', 'snapshots': ['snap-old']}}))
+        before = images.read_bytes()
+        with (redirect_stdout(StringIO()) as output,
+              self.assertRaisesRegex(deploy.DeploymentRefused, 'no registration.*gate-image.*--image-removal-list')):
+            _ = subject.gate_up(approve_resources=True)
+        self.assertIn('kept: nixos-cpu-gate-old in us-east-2: not in the image removal list', output.getvalue())
+        self.assertEqual(output.getvalue().splitlines()[-2:], [
+            'CPU gate image: us-east-2: none (no registration: run the image step)',
+            'CPU gate images: 0 of 1 regions'])
+        self.assertEqual(images.read_bytes(), before)
+        self.assertFalse((self.state / 'gate-deployment.json').exists())
+        self.assertEqual(commands, [])
 
     def test_gate_up_refuses_to_drop_a_cpu_image_without_its_name_on_the_list(self) -> None:
         subject, commands = self.gate_fixture()
@@ -3807,6 +3863,7 @@ sys.exit(7)
             'CPU gate images: 1 of 2 regions',
         ])
         self.assertNotIn('cloud-gate: deployed', output.getvalue())
+        self.assertIn(f'kept: nixos-cpu-gate-fixture in {east}: not in the image removal list', output.getvalue())
         self.assertFalse(any('deregister-image' in args or 'delete-snapshot' in args for args in commands))
 
     def test_gate_up_keeps_the_cpu_image_that_a_region_uses(self) -> None:
@@ -4694,7 +4751,8 @@ sys.exit(7)
         write_text_atomic(regional, json.dumps(saved))
         success, output = self.down_output()
         self.assertTrue(success, output)
-        self.assertIn('down: image kept: ami-cache; next up starts from it', output)
+        self.assertIn('down: image kept: builder-cache in us-east-1. The next up can use it.', output)
+        self.assertNotIn('ami-cache', output)
         self.assertIn('kept: legacy-gate in us-east-1: not in the image removal list', output)
         self.assertIn('kept: cpu-image in us-east-2: not in the image removal list', output)
         self.assertEqual(remote.read_record(regional), saved)

@@ -716,7 +716,7 @@ class Deployment:
             try:
                 return self._register_cpu_gate_image(settings, result, current_tools, approve_resources)
             finally:
-                self._print_registered_cpu_images(settings.region, current_tools)
+                self._print_registered_cpu_images(settings, current_tools)
 
     def _register_cpu_gate_image(self, settings: DeploymentSettings, result: Path, current_tools: dict[str, object],
                                  approve_resources: bool) -> bool:
@@ -764,20 +764,32 @@ class Deployment:
                           json.dumps({'image': image, 'name': name, 'tools': tools}) + '\n')
         return True
 
-    def _print_registered_cpu_images(self, home: str, current_tools: dict[str, object]) -> None:
+    def _print_registered_cpu_images(self, settings: DeploymentSettings, current_tools: dict[str, object]) -> None:
         path = self.directory / 'gate-deployment.json'
         deployment = remote.read_record(path) if path.exists() else {}
         rows = ledger.rows(deployment, 'regions') if 'regions' in deployment else ()
-        statuses = {
-            ledger.text(row, 'region'): ('' if deployment.get('cpu_gate_packages') == current_tools['packages']
-                                        else CPU_GATE_PACKAGES_DIFFER)
+        copies = {
+            ledger.text(row, 'region'): (ledger.text(row, 'cpu_image'),
+                                        deployment.get('cpu_gate_packages') == current_tools['packages'])
             for row in rows if row.get('cpu_image')
         }
         registration = self.directory / CPU_GATE_IMAGE_STATE
         if registration.exists():
-            tools = ledger.mapping(remote.read_record(registration)['tools'])
-            statuses[home] = '' if tools == current_tools else CPU_GATE_PACKAGES_DIFFER
-        print_cpu_gate_images(gate_regions(home), statuses)
+            registered = remote.read_record(registration)
+            copies[settings.region] = (ledger.text(registered, 'image'), registered.get('tools') == current_tools)
+        regions = gate_regions(settings.region)
+        statuses: dict[str, str] = {}
+        if copies:
+            api = self._api(settings)
+            for region in regions:
+                if region in copies:
+                    image, packages_match = copies[region]
+                    available = cpu_gate_image_available(api.in_region(region), image)
+                    if not packages_match:
+                        statuses[region] = CPU_GATE_PACKAGES_DIFFER
+                    elif available:
+                        statuses[region] = ''
+        print_cpu_gate_images(regions, statuses)
 
     def _cpu_gate_upload(self, api: AwsCli, built: hana_image.BuiltImage, name: str, revision: str, timeout: int) -> str:
         path = self.directory / 'regional-images.json'
@@ -1251,6 +1263,7 @@ class Deployment:
             api = self._api(settings)
             deployment = gate_deployment(self.directory / 'gate-deployment.json', settings.region)
             home = ledger.rows(deployment, 'regions')[0]
+            teardown.remember_deployed_cpu_images(self.directory, deployment, settings.region)
             image_path = self.directory / 'regional-images.json'
             records = remote.read_record(image_path) if image_path.exists() else {}
             home_cpu = str(home.get('cpu_image', ''))
@@ -1261,12 +1274,6 @@ class Deployment:
                 if row.get('cpu_gate') is True and row.get('region') == settings.region and row.get('image'):
                     if self.image_removal.allows(teardown.saved_image_name(api, row), api.region):
                         home_images.add(ledger.text(row, 'image'))
-            if home_cpu and not any(ledger.mapping(value).get('image') == home_cpu
-                                    and ledger.mapping(value).get('region') == settings.region for value in records.values()):
-                name = teardown.saved_image_name(api, {'image': home_cpu})
-                if self.image_removal.allows(name, api.region):
-                    self._record_cpu_gate_image(settings.region, home_cpu, home_cpu, name, ())
-                    home_images.add(home_cpu)
             switch_home = home_image != settings.ami_id and self.image_removal.allows(
                 teardown.saved_image_name(api, {'image': home_image}), api.region)
             stack_id = ledger.text(deployment_record(self.directory), 'stack_id')
@@ -2154,33 +2161,46 @@ class Deployment:
                                 image_status: dict[str, str]) -> dict[str, str]:
         path = self.directory / 'regional-images.json'
         records = remote.read_record(path) if path.exists() else {}
-        retained: dict[str, str] = {}
-        missing: dict[str, object] = {}
-        refusal = ''
-        for row in previous:
-            if not row.get('cpu_image'):
+        saved: dict[tuple[str, str], dict[str, object]] = {}
+        saved_cpu: set[tuple[str, str]] = set()
+        for value in records.values():
+            record = ledger.mapping(value)
+            if not record.get('image'):
                 continue
-            region = ledger.text(row, 'region')
-            image = ledger.text(row, 'cpu_image')
-            matching = tuple(saved for item in records.values()
-                             if (saved := ledger.mapping(item)).get('region') == region and saved.get('image') == image)
-            recorded = next((saved for saved in matching if teardown.recorded_image_name(saved)), missing)
-            source = {'name': registered['name']} if registered.get('image') == image else {}
+            key = (ledger.text(record, 'region'), ledger.text(record, 'image'))
+            if key not in saved or teardown.recorded_image_name(record):
+                saved[key] = record
+            if record.get('cpu_gate') is True and not record.get('deregistered'):
+                saved_cpu.add(key)
+        active = dict.fromkeys((ledger.text(row, 'region'), ledger.text(row, 'cpu_image'))
+                              for row in previous if row.get('cpu_image'))
+        candidates = active.copy()
+        source = (regions[0], ledger.text(registered, 'image')) if registered.get('image') else None
+        if source is not None:
+            candidates[source] = None
+        if registration_reason:
+            candidates.update(dict.fromkeys(sorted(saved_cpu)))
+        retained: dict[str, str] = {}
+        refusal = ''
+        for region, image in candidates:
+            key = (region, image)
+            recorded = saved.get(key, {})
+            identity: dict[str, object] = {'image': image, **recorded}
+            if key == source and registered.get('name'):
+                identity['name'] = registered['name']
             target = api.in_region(region)
-            name = teardown.saved_image_name(target, {'image': image, **source, **recorded})
+            name = teardown.saved_image_name(target, identity)
+            if key == source and key not in active and not registration_reason:
+                if self.image_removal.allows(name, region):
+                    self.image_removal.report_kept(name, region, 'current CPU gate registration')
+                continue
             if self.image_removal.allows(name, region):
-                if not matching:
+                if not recorded:
                     self._record_cpu_gate_image(region, image, image, name, ())
                 continue
             reason = registration_reason or (CPU_GATE_PACKAGES_DIFFER if not packages_match else '')
             if not reason and region in regions:
-                try:
-                    copies = ledger.rows(target.call('describe-images', '--image-ids', image, '--owners', 'self'), 'Images')
-                except AwsUnavailable as error:
-                    if aws_error_code(error, operation='DescribeImages') != 'InvalidAMIID.NotFound':
-                        raise
-                    copies = ()
-                if any(copy.get('ImageId') == image and copy.get('State') == 'available' for copy in copies):
+                if cpu_gate_image_available(target, image):
                     retained[region] = image
                     image_status[region] = ''
                     continue
@@ -2480,6 +2500,16 @@ def remove_gpu_input_buckets(api: AwsCli, identity: teardown.RemovalIdentity) ->
             print(f'removed: regional GPU bucket {bucket}')
     if refused:
         raise ValueError('\n'.join(refused))
+
+
+def cpu_gate_image_available(api: AwsCli, image: str) -> bool:
+    try:
+        copies = ledger.rows(api.call('describe-images', '--image-ids', image, '--owners', 'self'), 'Images')
+    except AwsUnavailable as error:
+        if aws_error_code(error, operation='DescribeImages') != 'InvalidAMIID.NotFound':
+            raise
+        return False
+    return any(copy.get('ImageId') == image and copy.get('State') == 'available' for copy in copies)
 
 
 def print_cpu_gate_images(regions: tuple[str, ...], statuses: Mapping[str, str], *, absent_reason: str = '') -> None:

@@ -1353,12 +1353,12 @@ The plan identity policy grants both read actions in `ReadSetupInputs`.
 It terminates boxes before it deletes their regional stacks.
 Image removal requires `--image-removal-list FILE`.
 Put one approved EC2 image name on each line.
-The command prints `kept: <image name> in <region>: not in the image removal list` for each image it keeps.
+The command prints the image name, region, and reason for each image it keeps.
 It saves the records for kept images and records the snapshots before it deregisters an image.
 Run `down` again with the list to remove a kept gate image after the stacks are gone.
 `remove-images` switches the home gates to the official image if the list names the current home image.
 It removes the named home gate and former builder images and their snapshots.
-It keeps regional stacks and copied images.
+It keeps regional stacks and reports each CPU image it keeps outside the home region.
 
 ### Deploy the CPU gate image
 
@@ -1388,7 +1388,8 @@ The AWS Price List provides each regional rate.
 
 Approved `up` uses the existing regional image copy path for each configured region outside Ohio.
 It keeps the CPU image that a region uses unless the removal list names that image.
-If the registration is missing or the packages differ, `up` refuses before it changes AWS resources when an active CPU image lacks approval.
+If the registration is missing or the packages differ, `up` checks both the launch record and the saved image records.
+It refuses before it changes AWS resources if the removal list omits a saved CPU image.
 Run the image step or include the old image name in the removal list.
 The scaler policy permits both images until the regional stacks are ready and the launch record names the replacement.
 Then the command removes the old permissions and removes the named superseded CPU images and their snapshots.
@@ -1396,7 +1397,7 @@ The fixed inventory includes the cost of every recorded snapshot until cleanup.
 Run the same approved `up` command again if a copy or deletion stops before completion.
 Running instances retain their own root volumes during this cleanup.
 Both image steps print the image status of each configured region and the total available.
-`gate-image` reports the Ohio registration and the copies in the deployment record.
+`gate-image` counts the Ohio registration and deployed copies only when EC2 reports them as available for the live packages.
 `up` exits with status 1 when any configured region lacks a CPU image for the live packages.
 The launch templates keep the official image for paired trials, GPU trials, and CPU gates without a recorded copy.
 If the package list changes, CPU gates fetch the configured tools until the new image is deployed.
