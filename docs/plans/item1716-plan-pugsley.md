@@ -169,6 +169,16 @@ gomez's switch review found three blockers in `restore_for_switch`. Fix them in 
 2. A local unit switch restores into its own open run; any other overlap still refuses.
 3. Restore holds no staff row lock during import, so an account move never waits.
 
+### Phase 3d — Short export locks and inbox import  · status: todo
+
+**Depends on:** Phase 3c (`8f9b2de6aa`). Branch `pugsley-w3d`. brain requires it before the live pilot.
+
+1. Managed export holds member row locks only for the fence write.
+2. Inbox import takes the inbox writers' lock around each read-merge-write.
+3. A test moves the same row during the import.
+4. The destination host compare uses `staff.worktree_host()`.
+5. `state-backup.md` says that only `restore_for_switch` publishes each worker after its own destination is live; `peer-restore` proves all members first.
+
 ### Phase 4 — Resolve console owners and attribute usage  · status: done
 
 **As built:** on branch `pugsley-w4` (`b52d1ef39c`) from `32f2ce4370`. All new owner paths are for test roles; live console routes and the live usage report behave as on main.
