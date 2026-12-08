@@ -853,9 +853,13 @@ addEventListener('load',async()=>{
    await new Promise(resolve=>view.requestAnimationFrame(()=>view.requestAnimationFrame(resolve)));
    check(!studio.hidden && studio.contentDocument===page,'Studio must keep its document for item '+number+'.');
    check(view.history.length===historyLength+1,'Studio must add one history entry for item '+number+'.');
-   const box=row(number)?.getBoundingClientRect(),header=page.querySelector('.page-top').getBoundingClientRect();
-   check(box?.height>0 && box.top>=header.bottom && box.bottom<=view.innerHeight,
-    'Studio must show the row for item '+number+' between the frozen header and the viewport bottom.');
+   const rowPlace=()=>{
+    const box=row(number)?.getBoundingClientRect(),header=page.querySelector('.page-top').getBoundingClientRect();
+    return {top:box?.top,bottom:box?.bottom,height:box?.height,header:header.bottom,view:view.innerHeight,scroll:view.scrollY};
+   };
+   const shown=({top,bottom,height,header,view})=>height>0 && top>=header && bottom<=view;
+   check(shown(rowPlace()),'Studio must show the row for item '+number+
+    ' between the frozen header and the viewport bottom: '+JSON.stringify(rowPlace()));
    if(number===2264){
     check(place().get('show')==='new','The matching Show filter must remain.');
     check(place().get('q')==='','The conflicting search filter must clear.');
