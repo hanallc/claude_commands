@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import cast
 from unittest import mock
 
+from scripts.agents import stop_results
 from scripts.lib import conf, file_lock
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.process_stop import ProcessLifetime
@@ -472,7 +473,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         with quota_alert.state_file() as state:
             self.assertNotIn("pending_claude_workers_move", state)
 
-    def test_refused_claude_pane_move_allows_the_next_workers_entry(self) -> None:
+    def test_claude_pane_move_exception_allows_the_next_workers_entry(self) -> None:
         _ = (self.root / ".claude.json").write_text("{}")
         _ = (self.root / "claude4.md").write_text("---\nlogin: workers@example.invalid\n---\n")
         self.assertEqual(accounts.setup("claude4"), [])
@@ -482,13 +483,15 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         second = next_moves.add_next_move("workers", 1, "codex2")
         readings = self.readings(self.now, left=1, spare_left=80)
 
-        with mock.patch.object(accounts, "move_workers", side_effect=accounts.AccountsError("fixture pane refused")) as move:
+        error = subprocess.SubprocessError("fixture pane move failed")
+        with mock.patch.object(accounts, "move_workers", side_effect=error) as move:
             _ = quota_alert.run_workers_next_moves(readings, self.now)
             with quota_alert.state_file() as state:
                 self.assertNotIn("pending_claude_workers_move", state)
             failed, = (row for row in moves.read_moves() if row["kind"] == "failed")
-            self.assertEqual((failed.get("request_id"), failed["reason"]), (first.id, "fixture pane refused"))
-            self.assertTrue(any("fixture pane refused" in text for text in self.relayed_texts()))
+            self.assertEqual((failed.get("request_id"), failed["reason"]), (first.id, str(error)))
+            self.assertEqual(set(self.relayed_texts()), {
+                "The worker family changed to Claude on claude4. The pane move failed. Worker status is unknown."})
             self.assertEqual(quota_alert.registry_assignments()["direct"], "claude")
             _ = quota_alert.run_workers_next_moves(readings, self.now)
             self.assertEqual(next_moves.read_next_moves(), (second,))
@@ -497,6 +500,50 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
         self.swap.assert_called_once()
         self.assertEqual(self.swap.call_args.args, ("workers", "codex2"))
+
+    def test_claude_pane_failure_notice_names_only_unmoved_workers(self) -> None:
+        self._check_claude_pane_failure_notice(interrupted=False)
+
+    def test_resumed_claude_pane_failure_sends_one_notice(self) -> None:
+        self._check_claude_pane_failure_notice(interrupted=True)
+
+    def _check_claude_pane_failure_notice(self, *, interrupted: bool) -> None:
+        _ = (self.root / ".claude.json").write_text("{}")
+        _ = (self.root / "claude4.md").write_text("---\nlogin: workers@example.invalid\n---\n")
+        self.assertEqual(accounts.setup("claude4"), [])
+        _ = (accounts.account_dir("claude4") / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": "workers@example.invalid"}}))
+        runner = fixture_member("showrunner", name="runner")
+        unit = fixture_member("unit", name="unit", parent=runner.id)
+        unmoved = fixture_member("worker", name="fix", parent=unit.id)
+        moved = fixture_member("worker", name="impl", parent=unit.id)
+        entry = next_moves.add_next_move("workers", 1, "claude4")
+        readings = self.readings(self.now, left=1)
+        failure = accounts.GroupMoveStartFailed((moved.id, unmoved.id), "claude4", "", "pane refused", 1,
+            outcomes=(stop_results.MoveHandedOff(moved.id), accounts.SessionMoveRefused(unmoved.id, "pane refused")))
+        if interrupted:
+            with mock.patch.object(accounts, "move_workers", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    _ = quota_alert.run_workers_next_moves(readings, self.now)
+            self.assertEqual(self.relayed_texts(), [])
+            with quota_alert.state_file() as state:
+                pending = state.get("pending_claude_workers_move")
+                assert pending is not None
+                self.assertEqual(pending["phase"], "routing")
+
+        with mock.patch.object(accounts, "move_workers", return_value=failure) as move:
+            for minute in range(3):
+                _ = quota_alert.run_workers_next_moves(readings, self.now + timedelta(minutes=minute + 1))
+        move.assert_called_once()
+        expected = "The worker family changed to Claude on claude4. These workers did not move: runner/unit/fix."
+        self.assertEqual(set(self.relayed_texts()), {expected})
+        recipients = [cast(str, call.args[0]) for call in self.relay.call_args_list]
+        self.assertEqual(len(recipients), len(set(recipients)))
+        requested, failed = moves.read_moves()
+        self.assertEqual((requested.get("request_id"), failed.get("request_id")), (entry.id, entry.id))
+        self.assertEqual(failed["kind"], "failed")
+        self.assertEqual(quota_alert.registry_assignments()["direct"], "claude")
+        self.assertEqual(next_moves.read_next_moves(), ())
 
     def test_operator_codex_move_replaces_a_pending_claude_pane_move(self) -> None:
         request = moves.RequestedMove(kind="requested", scope="group", at=self.now.isoformat(), tool="claude",

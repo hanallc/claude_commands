@@ -44,7 +44,7 @@ from scripts.production import codex_hard_stop, development_roles
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.message import send_result, send_budget, session_send
-from scripts.agents import remote
+from scripts.agents import remote, stop_results
 from scripts.whoami import mac_fallback_token, note_file, token_expiry
 
 from scripts.lib import conf, file_lock, models_registry, registry_rows  # noqa: E402
@@ -463,6 +463,7 @@ class PendingClaudeWorkersMove(TypedDict):
     phase: Literal["preparing", "routing", "recording"]
     previous_route: NotRequired[role_map.WorkersClaudeRouteDocument]
     failure: NotRequired[moves.FailedMove]
+    unmoved_workers: NotRequired[list[str]]
 
 
 class State(TypedDict):
@@ -1420,13 +1421,18 @@ class TargetPreparationRefused:
 
 
 @dataclass(frozen=True)
+class ClaudePaneMoveFailed:
+    workers: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class TargetIsCurrentAccount:
     """The head targets the account already selected for this group."""
 
 
 BlockedHeadReason = (TargetReadingUnavailable | TargetAccountUnavailable | TargetAtOrBelowThreshold
                      | TargetUnresolvedRefusal | TargetPreparationRefused | TargetIsCurrentAccount
-                     | TargetLoginRenewalFailed | TargetHeldByShutdown)
+                     | TargetLoginRenewalFailed | TargetHeldByShutdown | ClaudePaneMoveFailed)
 
 
 def blocked_next_move_reason_key(reason: BlockedHeadReason) -> str:
@@ -1444,6 +1450,11 @@ def blocked_next_move_line(group: str, target: str, _entry_id: str, reason: Bloc
                 f"({reason.detail}). {claude_login.step(target)}")
     if isinstance(reason, TargetIsCurrentAccount):
         return f"{group} 1 → {target} due, {target} is already the current account"
+    if isinstance(reason, ClaudePaneMoveFailed):
+        changed = f"The worker family changed to Claude on {target}."
+        if reason.workers:
+            return f"{changed} These workers did not move: {', '.join(reason.workers)}."
+        return f"{changed} The pane move failed. Worker status is unknown."
     if isinstance(reason, TargetReadingUnavailable):
         detail = ("no reading" if isinstance(reason.last_read, NoTargetReading)
                   else f"no fresh reading since {reason.last_read.astimezone(user_zone()):%H:%M}")
@@ -1487,17 +1498,20 @@ def _queued_workers_entries(entries: tuple[next_moves.NextMove, ...]) -> list[ne
 
 def _workers_head_blocked(entry: next_moves.WorkersMove, reason: BlockedHeadReason,
                           now: datetime) -> None:
+    _workers_move_blocked(next_moves.target_label(entry), entry.id, reason, now)
+
+
+def _workers_move_blocked(target: str, entry_id: str, reason: BlockedHeadReason, now: datetime) -> None:
     fingerprint = blocked_next_move_reason_key(reason)
     with state_file() as state:
         notices = state.setdefault("workers_move_notices", {})
-        if notices.get(entry.id) == fingerprint:
+        if notices.get(entry_id) == fingerprint:
             return
-        _ = notices.pop(entry.id, None)
-    target = next_moves.target_label(entry)
-    print(blocked_next_move_line("workers", target, entry.id, reason))
-    if notify_blocked_next_move("workers", target, entry.id, reason, now):
+        _ = notices.pop(entry_id, None)
+    print(blocked_next_move_line("workers", target, entry_id, reason))
+    if notify_blocked_next_move("workers", target, entry_id, reason, now):
         with state_file() as state:
-            state.setdefault("workers_move_notices", {})[entry.id] = fingerprint
+            state.setdefault("workers_move_notices", {})[entry_id] = fingerprint
 
 
 def _workers_request_replay(history: moves.RecordedAutoEntries, rows: Sequence[moves.MoveEntry]
@@ -1573,13 +1587,12 @@ def _swap_quota_workers(label: str, *, why: str, cause: moves.MoveCause, **optio
 def _resume_quota_worker_moves(journal: Sequence[moves.MoveEntry]) -> None:
     from scripts.accounts import accounts
 
-    test_role = quota_test_role()
-    requests = accounts._pending_workers_requests(journal)  # pyright: ignore[reportPrivateUsage]
-    if not test_role and not any(row.get("cause") == "by hand" for row in requests.values()):
+    if not quota_test_role():
         accounts.resume_worker_moves(journal)
         return
     with accounts._workers_move_lock("schedule"):  # pyright: ignore[reportPrivateUsage]
         pending = accounts._read_pending_worker_moves()  # pyright: ignore[reportPrivateUsage]
+        requests = accounts._pending_workers_requests(journal)  # pyright: ignore[reportPrivateUsage]
         if isinstance(pending, accounts.NoPendingWorkerMoves) and not requests:
             return
         target = accounts._current_workers_target()  # pyright: ignore[reportPrivateUsage]
@@ -1589,11 +1602,7 @@ def _resume_quota_worker_moves(journal: Sequence[moves.MoveEntry]) -> None:
                 return
             accounts._queue_worker_moves(target, journal)  # pyright: ignore[reportPrivateUsage]
         why = request["why"] if request else "retry workers move"
-        cause = "by hand" if request and request.get("cause") == "by hand" else "auto"
-        if test_role:
-            _launch_quota_worker_move(target, why, cause)
-        else:
-            accounts._launch_worker_moves(target, why, cause=cause, user_command=False)  # pyright: ignore[reportPrivateUsage]
+        _launch_quota_worker_move(target, why, "auto")
 
 
 @dataclass(frozen=True)
@@ -1636,7 +1645,29 @@ def _claude_workers_failure(request: moves.RequestedMove, reason: str, *, retire
     return failure
 
 
-def _complete_claude_workers_move(*, superseded_by: str = "") -> moves.FailedMove | None:
+def _unmoved_claude_workers(outcomes: Sequence[accounts.SessionMoveOutcome]) -> list[str]:
+    from scripts.accounts import accounts
+    from scripts.production import staff
+
+    members = [outcome.session_id for outcome in outcomes
+               if isinstance(outcome, (stop_results.ResumePending, moves.MoveWaitingForRow))
+               or isinstance(outcome, accounts.SessionMoveRefused) and outcome.returncode != 0]
+    if not members:
+        return []
+    try:
+        record = staff.local_snapshot()
+        return [record.qualified_name(row) if (row := record.by_member_reference(member)) else member
+                for member in members]
+    except (OSError, ValueError, staff.StaffRefused, RecursionError):
+        return members
+
+
+class QueuedClaudeWorkersMoveFailed(ValueError):
+    """The move recorded its failure and attempted the blocked notice."""
+
+
+def _complete_claude_workers_move(*, superseded_by: str = "",
+                                 notice_at: datetime | None = None) -> moves.FailedMove | None:
     from scripts.accounts import accounts
 
     with state_file() as state:
@@ -1678,9 +1709,11 @@ def _complete_claude_workers_move(*, superseded_by: str = "") -> moves.FailedMov
             if isinstance(result, accounts.MoveRefused):
                 raise accounts.AccountsError(result.reason)
             if isinstance(result, accounts.GroupMoveStartFailed):
+                pending["unmoved_workers"] = _unmoved_claude_workers(result.outcomes)
                 raise accounts.AccountsError(result.stderr or "Claude workers could not move")
-        except (accounts.AccountsError, OSError, ValueError) as error:
-            pending["failure"] = _claude_workers_failure(request, str(error), retire_entry=True)
+        except Exception as error:
+            _ = pending.setdefault("unmoved_workers", [])
+            pending["failure"] = _claude_workers_failure(request, str(error) or type(error).__name__, retire_entry=True)
 
     with state_file() as state:
         state["pending_claude_workers_move"] = pending
@@ -1691,6 +1724,13 @@ def _complete_claude_workers_move(*, superseded_by: str = "") -> moves.FailedMov
         failure = pending.get("failure")
         moves.append_move(failure if failure is not None else moves.ConfirmedMove(
             kind="confirmed", at=request["at"], tool="claude", subject="workers", move_id=request["move_id"]))
+    if failure is not None and notice_at is not None and not failure["reason"].startswith("superseded by "):
+        if "unmoved_workers" in pending or "request_id" in failure:
+            reason = ClaudePaneMoveFailed(tuple(pending.get("unmoved_workers", [])))
+        else:
+            reason = TargetPreparationRefused(failure["reason"])
+        _workers_move_blocked(label, request.get("request_id", request["move_id"]), reason, notice_at)
+    with state_file() as state:
         del state["pending_claude_workers_move"]
     return failure
 
@@ -1725,7 +1765,9 @@ def _move_workers_now(target: WorkersMoveTarget, initiator: str | ScheduledWorke
                 route = routes.workers_claude
                 pending["previous_route"] = role_map.WorkersClaudeRouteDocument(label=route.label, until=route.until.isoformat())
             state["pending_claude_workers_move"] = pending
-        if (failure := _complete_claude_workers_move()) is not None:
+        if (failure := _complete_claude_workers_move(notice_at=queue.now if queue is not None else None)) is not None:
+            if queue is not None:
+                raise QueuedClaudeWorkersMoveFailed(failure["reason"])
             raise accounts.AccountsError(failure["reason"])
         return
 
@@ -1798,7 +1840,7 @@ def _workers_next_move_pass(readings: CodexAlertPassReadings, now: datetime) -> 
         return WorkersNextMovePass(readings, history, evidence.entries)
     try:
         with next_moves.next_moves_lock():
-            if (failure := _complete_claude_workers_move()) is not None:
+            if (failure := _complete_claude_workers_move(notice_at=now)) is not None:
                 print(f"account moves: workers move failed: {failure['reason']}")
             with state_file() as state:
                 journal_ready = _retry_pending_move_journal(state)
@@ -1890,6 +1932,8 @@ def _workers_next_move_pass(readings: CodexAlertPassReadings, now: datetime) -> 
                         continue
                 try:
                     move_workers_now(entry.to, ScheduledWorkersMove(entry.id, now, owner.label, journal, pending_requests))
+                except QueuedClaudeWorkersMoveFailed:
+                    continue
                 except (accounts.AccountsError, ValueError) as error:
                     _workers_head_blocked(entry, TargetPreparationRefused(str(error)), now)
                     continue
@@ -3690,6 +3734,7 @@ def _route_refusal(refusing_account: agent_accounts.RefusingCodexAccount,
                 mapped = role_map.read_role_map(fresh=True).workers
                 owns_role = mapped == workers.label or (mapped == "default" and workers.home == Path.home() / ".codex")
             except role_map.RoleMapUnavailable:
+                # The saved reading can outlive a move. Require current ownership before changing the workers role.
                 owns_role = False
         if owns_role and not isinstance(workers, NoWorkersHome):
             readiness = codex_can_work(selected_codex_report(readings, now), now,
