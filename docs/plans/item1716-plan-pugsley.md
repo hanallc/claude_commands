@@ -150,6 +150,10 @@ Stopped by nate's order of 08:49 PST. Its `/quota_refresh` part is in Phase 6e.
 
 **As built:** on branch `pugsley-qk` (`6519a31b9a`) on top of `d754c44efd`, nate's order (List 2399, 08:49 PST Dec 8). Codex workers never move to Claude by themselves. The fallback state, `switch_back`, the restore and `codex_workers.move_to_claude` are gone. An empty Codex pool keeps the family, starts no-worker mode and sends nate's push. `move_workers_now(target, initiator)` in `scripts/whoami/quota_alert.py` is the one entry for direct and scheduled worker moves to a Codex or a Claude account; it records the move as nate's, sets no hold and makes no return at the weekly reset. Moves between Codex accounts and test-role isolation stay. `/quota_refresh` ends no-worker mode at once.
 
+### Phase 6f — Repair of Phase 6e: failed moves and the refusal handler  · status: todo
+
+brain's repair round 1 of 3 on `6519a31b9a` (10:24 PST). A failed worker move rolls back fully or never stops the pass, and a new move of nate replaces a pending one. The refusal handler reads `readings.workers`. Fix the minors and remove the leftovers brain named. Keep the `move_workers_now` name and signature.
+
 ### Phase 6a — `/default_models` writes for the role tables  · status: done
 
 **As built:** Phase 6 specs 16 and 17, on branch `pugsley-w6a` (`1c278dfdb9`, brain text fix `547c93b16f`) from join `52d8c5eb2e`. Role-table writes apply only to tasks the role tables resolve; installed-format output matches main byte for byte. `commands/default_models.md` keeps main's text and adds only the after-migration lines; the full new text goes in with the 6b publication. The drain of stale operator editors (spec 16) is a publication step.
