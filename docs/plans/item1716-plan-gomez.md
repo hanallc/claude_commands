@@ -350,3 +350,31 @@ familyplan 21:29 EST Dec 7, brain review of 38dde6dc7e: "fix these and only thes
 - `scripts/agents/test_models_config.sh`, `scripts/lib/test_models_registry.py` and the modules whose private fixtures moved to `.model` keys — tests.
 
 **Binds later work:** brain's list of old readers for 6b went to wednesday for its 6b section.
+
+### Phase 12 — Make the preview key equal the written key  · status: done
+
+**Depends on:** Phase 11 (45f70a88e8)
+
+familyplan 22:20 EST Dec 7: brain's go for Phases 9 and 11 (natemerge order 21) with two notes, no block.
+
+#### Work Order
+
+**Goal:** The `set-model` preview names the same registry key that the write uses.
+
+**Spec:**
+
+1. `scripts/agents/set_model.py` `_preview_key` (near 817) removes `.model` when `[roles]` is absent, but the first named row is written as `<key>.model`. Derive the preview key from the same address function the writer uses, so the preview key always equals the written key. A role default on an installed file keeps its installed key, so the 0f87c0ce99 `designer` dry-run JSON and preview ID stay the same.
+2. Tests: a first named row on an installed file previews and writes `<key>.model`; a role default on an installed file previews and writes the installed key; a `[roles]` file previews and writes `<key>.model`.
+3. Note 2 (no old-form `[roles]` row in any test-role registry copy) was checked by the director on Dec 7 22:25 EST: none of the 7979 `models.conf` copies on natedev has a `[roles]` row. No code change.
+
+**Files:**
+
+- `scripts/agents/set_model.py` — impl.
+- `scripts/agents/test_set_model.py` — test.
+
+**Workers:** 2 writers
+
+- `impl` — hub: `scripts/agents/set_model.py`. Own the files marked impl.
+- `test` — opens as impl. Own the files marked test.
+
+**Acceptance gate:** The three cases in Spec 2 pass; the installed `designer` dry-run JSON and preview ID equal 0f87c0ce99; the affected gate passes.
