@@ -542,10 +542,12 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
     phases that cite it and add it to the plan's `> **Issues:**` line; your
     run marks it active and its end-of-run as-built pass closes it
     (`/showrunner:proposal`).
-17. **Change review.** Every change the user can see or check carries a
-    `Change-Review:` line in its checkpoint (`/unit:checkpoint`). A change
-    outside a checkpoint goes on the list through `/change_review add`. Never
-    ask the user to check something directly.
+17. **Change review.** Each incoming non-merge commit needs a `Change-Review:` line.
+    A commit that changes only Markdown or only tests can omit the line.
+    Use `Change-Review: none — <reason>` for a commit with no visible result.
+    Every supplied line must follow the format in `commands/change_review.md`.
+    Use `/change_review add` for a ready change with no automatic row.
+    Never ask the user to check something directly.
     A row requires a change the user can check now, merged where they run it and live after rebuild, restart or deploy.
     Until then, add no row.
     Merge callers share `list_ready`, which fetches `origin main` before it adds missing rows.

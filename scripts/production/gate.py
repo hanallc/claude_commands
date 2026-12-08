@@ -26,7 +26,8 @@ The nightly run sends type diagnostics to the units that changed the code.
 The user receives a push after the nightly run or after sdlc assigns the fix.
 A failure before the checks start sends the reason and the next run time.
 Silence keeps the newest result.
-A unit checkpoint commit without its Change-Review line is refused before the merge. After the
+Before the merge, the gate requires a Change-Review line on each incoming non-merge commit.
+A commit that changes only Markdown or only tests can omit the line. After the
 push, each visible change becomes a row in the change-review list that --change-review names, or
 the production's top-level showrunner keeps (`change_review.list_path`), with the doc stamped into
 its frontmatter; the first row creates a missing list, and the list commits itself in its vault.
@@ -3289,8 +3290,7 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
     except change_review.ChangeReviewError as error:
         raise GateRefused(str(error)) from error
     if refused := change_review.missing(commits):
-        raise GateRefused(f"checkpoint commits without a {change_review.TRAILER} line: "
-                          + "; ".join(refused) + "; " + change_review.HELD_NEXT_STEP)
+        raise GateRefused(f"{change_review.refusal_summary(refused)}. {change_review.HELD_NEXT_STEP}")
     producer = change_review.unit_producer(args.unit)
     if review_list is not None:
         try:
