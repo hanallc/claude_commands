@@ -2385,7 +2385,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.html_response(400, change_page.document("<p>Use the answer form on the review page.</p>"))
             return
         if route.path in CARD_SAVE_PATHS:
-            self._write_post(self.card_post)
+            self._write_post(self.review_post)
             return
         if route.path == images.PAGE_PATH:
             if self.headers.get(send_hold.REPLAY_HEADER) == "1":
@@ -3866,7 +3866,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except (OSError, ValueError) as error:
             print(f"review-links Review save report: {error}", file=sys.stderr)
 
-    def card_post(self) -> None:
+    def review_post(self) -> None:
         server = cast(ReviewLinksServer, self.server)
         replay = self.headers.get(send_hold.REPLAY_HEADER) == '1'
         attempt = self.review_save_attempt()

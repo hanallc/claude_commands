@@ -456,9 +456,9 @@ class ReviewLinksServerTests(unittest.TestCase):
 
         class ReviewFixtureHandler(serve.ReviewLinksHandler):
             @override
-            def card_post(self) -> None:
+            def review_post(self) -> None:
                 with review_posts.running():
-                    super().card_post()
+                    super().review_post()
 
             @override
             def review_delivery_retry_post(self, query: str) -> None:
@@ -13804,7 +13804,7 @@ addEventListener('DOMContentLoaded', async () => {
     def without_review_page(self) -> Generator[None]:
         handler = cast(type[serve.ReviewLinksHandler], self.server.RequestHandlerClass)
         send_head = handler.send_head
-        card_post = handler.card_post
+        review_post = handler.review_post
 
         def head(request: serve.ReviewLinksHandler) -> BinaryIO | None:
             if urlsplit(request.path).path == review_page.PAGE_PATH:
@@ -13816,9 +13816,9 @@ addEventListener('DOMContentLoaded', async () => {
             if urlsplit(request.path).path == review_page.PAGE_PATH:
                 request.send_error(404)
                 return
-            card_post(request)
+            review_post(request)
 
-        with patch.object(handler, "send_head", head), patch.object(handler, "card_post", post):
+        with patch.object(handler, "send_head", head), patch.object(handler, "review_post", post):
             yield
 
     def test_studio_picture_delete_uses_the_item_token_and_keeps_the_file(self) -> None:
