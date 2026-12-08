@@ -10,7 +10,6 @@ from dataclasses import dataclass
 import json
 import io
 import os
-import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -26,7 +25,7 @@ from scripts.accounts.nix_env_fake import installed_program
 from scripts.lib.helper_tree_test_support import copy_helpers
 
 from scripts.direct import worker_state
-from scripts.lib import models_registry, nix_env, session_folder
+from scripts.lib import build_folders, models_registry, nix_env, session_folder
 from scripts.direct import claude_worker
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import sessions
@@ -37,6 +36,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.socket_test_support import ShortUnixSocket
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.lint.memory_test_support import FixtureConfigValues, config_environment
 
 
 BACKEND = '''import json, os, sys, socket
@@ -74,7 +74,7 @@ if os.environ.get("FIXTURE_REFUSE_PUBLICATION"):
     lock = path.with_name(path.name + ".lock")
     lock.unlink(missing_ok=True)
     lock.mkdir()
-print("backgrounded · " + os.environ["FIXTURE_NATIVE_ID"][:8] + " · fresh-impl")
+print("backgrounded · " + os.environ["FIXTURE_NATIVE_ID"][:8] + " · " + sys.argv[sys.argv.index("--name") + 1])
 '''
 
 SEND = '''import json, os, sys, socket
@@ -135,6 +135,7 @@ def worker_command(name: str, run: Path, cwd: Path, prompt: Path, summary: Path,
 @dataclass
 class ClaudeWorkerFixture:
     unit: staff.StaffRow
+    name: str
     identity: str
     work: Path
     run_dir: Path
@@ -219,7 +220,8 @@ class NativeClaudeWorkerTests(StaffTestCase):
     @cached_property
     def fixture(self) -> ClaudeWorkerFixture:
         _, unit, _ = self.tree()
-        identity = fixture_runtime_id("background-Claude-native")
+        name = f"claude-worker-{self.root.name}"
+        identity = fixture_runtime_id(name)
         home = Path.home()
         _ = copy_helpers(home)
         self.write_json(home / ".claude.json", {"oauthAccount": {"emailAddress": "fixture@example.invalid"}})
@@ -242,20 +244,20 @@ class NativeClaudeWorkerTests(StaffTestCase):
         sent = self.root / "sent.json"
         registry = Path(os.environ["NOTIFIER_SESSIONS_DIR"]) / f"{os.getpid()}.json"
         record: dict[str, object] = {"pid": os.getpid(), "procStart": sessions.process_start(os.getpid()),
-                  "sessionId": identity, "name": "fresh-impl", "entrypoint": "cli",
+                  "sessionId": identity, "name": name, "entrypoint": "cli",
                   "messagingSocketPath": "", "updatedAt": 1, "formerNames": [], "tmux": ""}
         config = self.root / "config"
-        _ = shutil.copytree(CHECKOUT / "config", config)
+        config_env = config_environment(config, values=FixtureConfigValues.EXACT)
         _ = write_registry(config / "models.conf")
-        environment = {**os.environ, "CODEX_THREAD_ID": unit.id, "UNIT_RUN_DIR": str(run_dir),
-            "CONF_DIR": str(config), "UNIT_WORKER_POLL_SECS": "0",
+        environment = {**os.environ, **config_env, "CODEX_THREAD_ID": unit.id, "UNIT_RUN_DIR": str(run_dir),
+            "UNIT_WORKER_POLL_SECS": "0",
             "CLAUDE_BIN": str(backend), "CLAUDE_WORKER_SEND_SCRIPT": str(sender),
             "FIXTURE_CHECKOUT": str(CHECKOUT), "FIXTURE_NATIVE_ID": identity,
             "FIXTURE_BACKEND_LOG": str(backend_log), "FIXTURE_SENT": str(sent),
             "FIXTURE_REGISTRY_PATH": str(registry), "FIXTURE_REGISTRY_RECORD": json.dumps(record)}
         _ = environment.pop("CLAUDE_CONFIG_DIR", None)
 
-        return ClaudeWorkerFixture(unit, identity, work, run_dir, prompt, backend_log, sent, registry, environment)
+        return ClaudeWorkerFixture(unit, name, identity, work, run_dir, prompt, backend_log, sent, registry, environment)
 
     def clear_worker(self, row: staff.StaffRow) -> None:
         self.fixture.registry.unlink()
@@ -265,7 +267,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
         path.unlink(missing_ok=True)
 
     def command(self) -> list[str]:
-        return worker_command("fresh-impl", self.fixture.run_dir, self.fixture.work,
+        return worker_command(self.fixture.name, self.fixture.run_dir, self.fixture.work,
                               self.fixture.prompt, self.root / "summary", self.root / "log", role="impl")
 
     def launch(self, **environment: str) -> subprocess.CompletedProcess[str]:
@@ -277,11 +279,22 @@ class NativeClaudeWorkerTests(StaffTestCase):
     def backend_calls(self) -> list[dict[str, object]]:
         return [cast(dict[str, object], json.loads(line)) for line in self.fixture.backend_log.read_text().splitlines()]
 
+    def test_fresh_worker_uses_a_separate_staff_name(self) -> None:
+        earlier = fixture_worker("fresh-impl", self.fixture.unit.id)
+
+        result = self.launch()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(staff.by_id(earlier.id), earlier)
+        current = staff.by_current_session(self.fixture.identity)
+        assert current is not None
+        self.assertNotEqual(current.name, earlier.name)
+
     def test_a_log_directory_uses_the_fallback_summary(self) -> None:
         log = self.root / "log-directory"
         log.mkdir()
         summary = self.root / "summary"
-        turn = claude_worker.ClaudeTurn("fresh-impl", self.fixture.run_dir, self.fixture.work,
+        turn = claude_worker.ClaudeTurn(self.fixture.name, self.fixture.run_dir, self.fixture.work,
             self.fixture.prompt, summary, log, "", "", "", "", False, self.fixture.environment)
         backend = self.root / "claude"
         _ = backend.write_text(backend.read_text().replace(
@@ -291,10 +304,10 @@ class NativeClaudeWorkerTests(StaffTestCase):
         self.assertIsInstance(delivered, claude_worker.Delivered)
         assert isinstance(delivered, claude_worker.Delivered)
         self.assertEqual(claude_worker.wait_for_turn(turn, delivered), 0)
-        self.assertEqual(summary.read_text(), "The background agent fresh-impl produced no summary.\n")
+        self.assertEqual(summary.read_text(), f"The background agent {self.fixture.name} produced no summary.\n")
 
     def test_transcript_counts_ignore_null_messages_and_json_lists(self) -> None:
-        turn = claude_worker.ClaudeTurn("fresh-impl", self.fixture.run_dir, self.fixture.work,
+        turn = claude_worker.ClaudeTurn(self.fixture.name, self.fixture.run_dir, self.fixture.work,
             self.fixture.prompt, self.root / "summary", self.root / "log", "", "", "", "", False,
             self.fixture.environment)
         self.assertIsInstance(claude_worker.open_worker(turn), claude_worker.Delivered)
@@ -322,7 +335,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
                 environment = {"TEST_WORKER_ROLE": "impl"}
                 if switched:
                     backend = staff.CodexBackend(self.root / "source-codex")
-                    source = fixture_worker("fresh-impl", self.fixture.unit.id, backend=backend)
+                    source = fixture_worker(self.fixture.name, self.fixture.unit.id, backend=backend)
                     _ = transcript_fixture(source, backend)
                     modules = stopped_worker_module(self.root / "source-stop-modules")
                     environment.update(CODEX_HOME=str(backend.codex_home),
@@ -361,7 +374,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
         for cancel in (False, True):
             with (self.subTest(cancel=cancel), ShortUnixSocket() as gate):
                 backend = staff.CodexBackend(self.root / "source-codex")
-                old = fixture_worker("fresh-impl", self.fixture.unit.id, backend=backend)
+                old = fixture_worker(self.fixture.name, self.fixture.unit.id, backend=backend)
                 old = staff.set_worker_role(old.id, staff.KnownWorkerRole("impl"))
                 source, evidence = transcript_fixture(old, backend)
                 before = self.staff_file.read_bytes()
@@ -407,7 +420,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
                             launcher.send_group_signal(signal.SIGKILL)
                             _ = launcher.communicate(timeout=TEST_HANG_GUARD_SECS)
                     self.assertEqual(launcher.returncode, 143 if cancel else 0, output + errors)
-                path = worker_admission.switch_record_path(self.fixture.run_dir, "fresh-impl")
+                path = worker_admission.switch_record_path(self.fixture.run_dir, self.fixture.name)
                 record = cast(dict[str, object], json.loads(path.read_text()))
                 self.assertEqual(record["dispatch_state"], "sending" if cancel else "accepted")
                 row = staff.by_current_session(self.fixture.identity)
@@ -431,6 +444,8 @@ class NativeClaudeWorkerTests(StaffTestCase):
                 self.clear_worker(row)
 
     def test_fresh_claude_publication_precedes_work_for_each_parent_state(self) -> None:
+        with patch.dict(os.environ, self.fixture.environment):
+            self.assertEqual(build_folders.build_root(), self.root / "config/build")
         _ = write_registry(models_registry.registry_path(self.fixture.environment),
                            {"compact_windows": {"worker": "200k"}}, update=True)
         root = self.root / "worker-session-folders"
@@ -444,7 +459,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 row = staff.by_id(staff.StaffId(self.fixture.identity))
                 assert row is not None
-                self.assertEqual((row.name, row.parent), ("fresh-impl", staff.ReportsTo(self.fixture.unit.id)))
+                self.assertEqual((row.name, row.parent), (self.fixture.name, staff.ReportsTo(self.fixture.unit.id)))
                 sent = cast(dict[str, object], json.loads(self.fixture.sent.read_text()))
                 self.assertEqual(sent["row"], row.to_json())
                 self.assertEqual(cast(list[str], sent["arguments"])[:2], ["--to", "session:" + self.fixture.identity])
@@ -458,7 +473,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
                 self.assertEqual(arguments[arguments.index("--autocompact") + 1], "200k")
                 self.assertEqual(calls[-1]["STAFF_ID"], "")
                 self.assertEqual(calls[-1]["folder_lock_fds"], [])
-                folder = root / ("fresh-impl" if count == 1 else "fresh-impl-2")
+                folder = root / (self.fixture.name if count == 1 else f"{self.fixture.name}-2")
                 self.assertEqual(calls[-1]["session_folder"], str(folder))
                 self.assertEqual(session_folder.folder_for(root, row.current_session), folder)
                 record = session_folder.read_record(folder)
@@ -473,7 +488,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
     def test_unreadable_registry_refuses_the_worker_start(self) -> None:
         registry = self.root / "unreadable-models.conf"
         registry.mkdir()
-        command = worker_command("fresh-impl", self.fixture.run_dir, self.fixture.work, self.fixture.prompt,
+        command = worker_command(self.fixture.name, self.fixture.run_dir, self.fixture.work, self.fixture.prompt,
                                  self.root / "summary", self.root / "log", model="supplied-model", role="impl")
         result = subprocess.run(command, cwd=self.fixture.work,
                                 env={**self.fixture.environment, "MODELS_CONFIG_FILE": str(registry)},
@@ -484,7 +499,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
         self.assertFalse(self.fixture.backend_log.exists())
 
     def test_background_worker_uses_the_configured_role_and_account(self) -> None:
-        command = worker_command("fresh-impl", self.fixture.run_dir, self.fixture.work, self.fixture.prompt,
+        command = worker_command(self.fixture.name, self.fixture.run_dir, self.fixture.work, self.fixture.prompt,
                                  self.root / "summary", self.root / "log", model="fable", role="impl")
         registry = Path(self.fixture.environment["CONF_DIR"]) / "models.conf"
         _ = write_registry(registry, {"direct.claude": {"impl": "opus:xhigh"}}, update=True)
@@ -536,7 +551,7 @@ if len(sys.argv) > 1 and sys.argv[0] == "-c":
         self.assertEqual(reads.read_text().splitlines(), ["empty", "empty", "ready"])
         row = staff.by_id(staff.StaffId(self.fixture.identity))
         assert row is not None
-        self.assertEqual((row.name, row.parent), ("fresh-impl", staff.ReportsTo(self.fixture.unit.id)))
+        self.assertEqual((row.name, row.parent), (self.fixture.name, staff.ReportsTo(self.fixture.unit.id)))
         self.assertTrue(self.fixture.sent.exists())
         self.assertEqual(len(self.backend_calls()), 1)
 
