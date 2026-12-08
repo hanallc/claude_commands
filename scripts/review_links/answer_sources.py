@@ -207,7 +207,7 @@ def _terminal_boundary(event: ReviewLog) -> bool:
     return (words.partition(": ")[0] in ("approve", "decline", "answer", "superseded followup")
             or words.startswith("approved, assigned to ")
             or (words.startswith("user chose ") and words.endswith("; superseded the previous wait."))
-            or (words.startswith("review ") and " superseded the " in words
+            or (words.startswith(("review ", "change review")) and " superseded the " in words
                 and words.endswith(" before the answer arrived.")))
 
 

@@ -195,6 +195,17 @@ def find_worker(record: staff.StaffSnapshot, owner: staff.StaffId, name: str) ->
     return next((row for row in record.find(kind="worker", parent=owner) if name in (row.name, row.id)), None)
 
 
+def document_job_caller(record: staff.StaffSnapshot, native: str) -> staff.StaffRow:
+    """Admit an active test producer, showrunner or unit director."""
+    from scripts.production.development_roles import is_test_role
+
+    owner = staff.resolve_native_owner(record, native)
+    if (isinstance(owner, (staff.StaffOwner, staff.LegacyOwner)) and is_test_role(owner.row.name)
+            and owner.row.kind in ("producer", "showrunner", "unit")):
+        return owner.row
+    raise AdmissionRefused("The caller has no active test producer, showrunner or unit record.")
+
+
 def admit(name: str, run: Path, *, reference: str = "") -> WorkerStartAllowed:
     """Refuse before starting a backend or taking lifecycle, inbox or roster locks."""
     try:
@@ -228,9 +239,10 @@ def admit_switch_worker(expected: staff.StaffRow, run: Path) -> WorkerStartAllow
                 != (expected.name, expected.current_session, expected.ownership, expected.role, expected.parent,
                     expected.design_claim, expected.paused, expected.exited)):
             raise AdmissionRefused(f"{expected.id}: worker owner changed")
-        if (isinstance(row.design_claim, staff.DesignWorkerClaim)
+        if (isinstance(row.job_binding, staff.DocumentJobBinding) or isinstance(row.design_claim, staff.DesignWorkerClaim)
                 or isinstance(row.role, staff.KnownWorkerRole) and row.role.value in ("astra-designer", "astra-reviewer")):
-            raise AdmissionRefused(f"{row.name}: document jobs keep their family")
+            raise AdmissionRefused(f"{row.name}: document jobs keep their family\n" +
+                                   "The saved launch and document access rules use that family.")
         if not isinstance(row.role, staff.KnownWorkerRole):
             raise AdmissionRefused(f"{row.name}: dispatch role is unavailable")
         if not isinstance(row.parent, staff.ReportsTo) or record.by_id(row.parent.id) is None:

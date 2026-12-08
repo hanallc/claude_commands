@@ -390,3 +390,21 @@ familyplan 00:04 PST Dec 8, showrunner order after brain's go for bddea0c034. Bu
 - `scripts/agents/test_set_model.py`, `scripts/agents/test_stop_resume.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/backup/test_state_backup.py` — tests.
 
 **Binds later work:** deferred minor: a worker that pauses after staging and before the group export can still start, because the pause write does not share the export lock.
+
+### Phase 15 — Clean up after the phase 14 review  · status: done
+
+familyplan 01:21 PST Dec 8, brain notes on 530ceb9c7e ("reviewed, go"). Checkpoint 0f242fffe5.
+
+#### As-built
+
+- Deferred recovery removes the old journal and work file after the claim points to the new operation.
+- `moves.replace_admitted_member_move_request` replaces the admitted request under the claim lock. `stop_resume` calls no private `moves` function.
+- The profile switch journal types live in `scripts/agents/profile_switch_journal.py`. `stop_resume` and `state_backup_peer` import them from there, so the two modules have no import cycle.
+- A test covers deferred recovery from `STOPPED`.
+
+**Files:**
+
+- `scripts/accounts/moves.py`, `scripts/agents/stop_resume.py`, `scripts/agents/profile_switch_journal.py`, `scripts/backup/state_backup_peer.py` (one import line), `docs/as-built/staff-accessors.md` — the code and its accessor entry.
+- `scripts/agents/test_stop_resume.py`, `scripts/accounts/test_moves.py` — tests.
+
+**Binds later work:** deferred minor: a power loss right after the old journal removal can restore the old files, and Retry does not repeat the cleanup.
