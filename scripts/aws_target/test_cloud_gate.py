@@ -7453,6 +7453,12 @@ print('200', end='')
             self.assertNotIn("module_passes", dirty)
 
     def test_evidence_result_invalidates_the_saved_pass_and_alerts_bob(self) -> None:
+        self.check_evidence_result()
+
+    def test_evidence_result_alerts_bob_when_the_index_refresh_fails(self) -> None:
+        self.check_evidence_result(index_error=PermissionError('Fixture index permission denied'))
+
+    def check_evidence_result(self, *, index_error: OSError | None = None) -> None:
         (suite, module), (other_suite, second) = self.modules
         key = '6:' + 'a' * 64
         now = time.time()
@@ -7501,9 +7507,16 @@ print('200', end='')
                 ).fetchall(), [(key,)])
 
         with (mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(self.root / 'state')}),
-              mock.patch.object(cloud_gate, 'alert_gate_fault', side_effect=check_invalidation) as alert):
-            outcome = cloud_gate.run_service(self.repo, folder, request, (), lambda _: 0, ledger.CostLedger(self.state))
+              mock.patch.object(cloud_gate, 'alert_gate_fault',
+                                side_effect=check_invalidation if index_error is None else None) as alert,
+              redirect_stderr(StringIO()) as errors):
+            with mock.patch.object(index, 'update', wraps=index.update, side_effect=index_error) as update:
+                outcome = cloud_gate.run_service(self.repo, folder, request, (), lambda _: 0, ledger.CostLedger(self.state))
+            update.assert_called_once()
+            if index_error is not None:
+                self.assertIn(f'build log index not written: {index_error}', errors.getvalue())
             self.assertIsInstance(outcome, cloud_gate.CloudCompleted, outcome)
+            self.assertEqual(cloud_gate.read(folder / 'imported.json')['id'], 'gate-evidence')
             found = active.active()[registry.EVIDENCE_RUN_ALERT]
             self.assertEqual(found.sent_to, 'bob')
             self.assertIn(proof.module.name, found.happened)

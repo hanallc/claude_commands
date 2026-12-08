@@ -15,7 +15,7 @@ from scripts.lint.memory_test_support import (
 
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 import hashlib
@@ -8471,26 +8471,62 @@ class AwsGateReportingTests(unittest.TestCase):
 
 class CloudAdmissionTests(unittest.TestCase):
     def test_evidence_placement_uses_evidence_history(self) -> None:
-        from scripts.build_queue.placement_test_support import PlacementFixture, aws_gate_request
-        from scripts.production.gate_routes import SuiteMode
+        from scripts.build_queue import queue_place
+        from scripts.build_queue.placement_test_support import PlacementFixture, register_scaler
+        from scripts.buildlog import treekey
+        from scripts.lib import build_folders
+        from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+        from scripts.production import gate as production_gate
+        from scripts.production.gate_test_support import nightly_child_checkout
 
         with PlacementFixture() as fixture:
-            request = aws_gate_request(fixture)
-            destination = request.constraints.candidates[0].destination
-            key = fixture.server.host_evidence_key(request, destination)
+            target = register_scaler(fixture).destination.target
+            write_memory_config(fixture.root / 'build_admission.conf', **{'program_first_peak_gib.gate': '4'})
+            repo = fixture.root / 'checkout'
+            repo.mkdir()
+            environment = fixture_git_environment(repo)
+            _ = subprocess.run(['git', 'init', '-q', str(repo)], check=True, env=environment)
+            commit = commit_repository(repo, 'Evidence checkout', allow_empty=True, env=environment)
+            args = ['--evidence', '--repo', str(repo), '--nightly-copy-commit', commit]
+            mode = production_gate.SuiteMode.EVIDENCE
 
-            def availability(mode: SuiteMode, *_args: object) -> service.ScalerEligibility:
-                return (placement.AllowedHost() if mode is SuiteMode.EVIDENCE
+            def availability(requested: production_gate.SuiteMode, *_args: object) -> service.ScalerEligibility:
+                return (placement.AllowedHost() if requested is mode
                         else placement.TemporaryExclusion('The last merge gate expired'))
 
-            with mock.patch.object(service, 'scaler_availability', side_effect=availability) as check:
-                merge = fixture.read_host_evidence(replace(key, step=SuiteMode.GATE.value))
-                evidence = fixture.read_host_evidence(replace(key, step=SuiteMode.EVIDENCE.value))
-            assert isinstance(merge, placement.FreshHostEvidence)
-            assert isinstance(evidence, placement.FreshHostEvidence)
-            self.assertIsInstance(merge.eligibility, placement.TemporaryExclusion)
-            self.assertIsInstance(evidence.eligibility, placement.AllowedHost)
-            self.assertEqual([call.args[0] for call in check.call_args_list], [SuiteMode.GATE, SuiteMode.EVIDENCE])
+            def place(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
+                decoded = wire.parse_request(wire.encode_request(request).encode())
+                assert isinstance(decoded, wire.PlacementRequest)
+                destination, = (item.destination for item in decoded.constraints.candidates)
+                self.assertEqual(decoded.constraints.command, ('gate.py', *args))
+                self.assertEqual(decoded.identity.job, StepJob(mode.value, branch='main'))
+                key = fixture.server.host_evidence_key(decoded, destination)
+                evidence = fixture.read_host_evidence(key)
+                assert isinstance(evidence, placement.FreshHostEvidence), evidence
+                self.assertIsInstance(evidence.eligibility, placement.AllowedHost)
+                self.assertEqual(key.step, mode.value)
+                return wire.Assignment(placement.PlacementAssignment(decoded.episode, 'attempt', destination,
+                    decoded.constraints.source_key, decoded.owner, decoded.constraints.session, decoded.since))
+
+            def status(_episode: str, _attempt: str) -> status_wire.PlacementStatusReply:
+                assignment = status_wire.read_assignment(fixture.root / 'assignment.json').assignment
+                return status_wire.PlacementStatusReply(status_wire.KnownPlacementStatus(
+                    assignment, placement.CurrentAssignment(), placement.NoProviderClaim()))
+
+            finished = production_gate.GateRun((production_gate.GateJobResult('fixture', 'test_main.py', 0, 1, ''),), 1, 1)
+            with (nightly_child_checkout(repo),
+                  mock.patch.dict(os.environ, {'BUILDLOG_GATE_TARGETS': target, 'CLAUDE_SESSION_NAME': 'gate-fixture'}),
+                  mock.patch.object(build_folders, 'tool_folder', return_value=nullcontext(fixture.root)),
+                  mock.patch.object(treekey, 'tree_key', return_value='fixture-source'),
+                  mock.patch.object(queue_place, 'wait_for_placement', side_effect=place) as request,
+                  mock.patch.object(client, 'placement_status', side_effect=status),
+                  mock.patch.object(client, 'cancel_placement'),
+                  mock.patch.object(service, 'scaler_availability', side_effect=availability) as check,
+                  mock.patch.object(production_gate, 'run_gate_suites', return_value=finished) as suites):
+                self.assertEqual(production_gate.main(args), 0)
+            request.assert_called_once()
+            self.assertEqual([call.args[0] for call in check.call_args_list], [mode])
+            suites.assert_called_once()
 
     def test_aws_grant_requires_a_registered_enabled_scaler_with_slots_and_daily_room(self) -> None:
         from scripts.aws_target import ledger

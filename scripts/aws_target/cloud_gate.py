@@ -2329,7 +2329,10 @@ def import_record(folder: Path, row: dict[str, object]) -> None:
             store.append_locked(handle, gate_record.row_with_kept_read_sets(record, destination.parent))
     if record.get('step') == gate.SuiteMode.EVIDENCE.value:
         if run.false_evidence:
-            _ = buildlog_index.update()
+            try:
+                _ = buildlog_index.update()
+            except Exception as error:
+                gate_record.report_not_written(error, record_name='build log index')
         report_evidence_result(run, record_id, ledger.text(record, 'sha'))
     from scripts.buildlog.record import keep_result
     imported: dict[str, object] = {'id': record_id}
