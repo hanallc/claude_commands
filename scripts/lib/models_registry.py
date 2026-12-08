@@ -35,6 +35,7 @@ from scripts.lib.operation_environment import OPERATION_ENVIRONMENT as OPERATION
 from scripts.lib.operation_environment import UncapturedCliConfiguration as UncapturedCliConfiguration
 from scripts.lib.operation_environment import agent_environment as agent_environment
 from scripts.lib.operation_environment import decode_model_configuration
+from scripts.lib.operation_environment import PROMPT_DELIVERY_ENV
 from scripts.lib.atomic_file import write_text_atomic
 
 if TYPE_CHECKING:
@@ -162,8 +163,28 @@ def _environment(environment: Mapping[str, str], variable: str,
     return {**environment, variable: _encoded(configuration)}
 
 
+_saved_code_mode = ContextVar("saved_code_mode", default=False)
+
+
+@contextmanager
+def use_saved_code_mode() -> Generator[None]:
+    """Read only the other launch settings during an account move."""
+    token = _saved_code_mode.set(True)
+    try:
+        yield
+    finally:
+        _saved_code_mode.reset(token)
+
+
+def _launch_sources(environment: Mapping[str, str], variable: str, path: Path, *,
+                    synchronize: bool = False) -> ConfigurationSources:
+    include_code_mode = not (_saved_code_mode.get() or environment.get(PROMPT_DELIVERY_ENV) == "pane")
+    return _snapshot(environment, variable, path, synchronize=synchronize, include_code_mode=include_code_mode)
+
+
 def _snapshot(environment: Mapping[str, str], variable: str, path: Path, *,
-              synchronize: bool = False, frozen_catalog: bool = False) -> ConfigurationSources:
+              synchronize: bool = False, frozen_catalog: bool = False,
+              include_code_mode: bool = True) -> ConfigurationSources:
     if encoded := environment.get(variable, ""):
         path, text, cli, frozen = decode_model_configuration(encoded)
         if isinstance(cli, UncapturedCliConfiguration):
@@ -175,7 +196,8 @@ def _snapshot(environment: Mapping[str, str], variable: str, path: Path, *,
         if synchronize and (marker is None or not marker.exists()):
             _sync_catalog(path, environment)
         text, cli = _read_configuration_pair(path, cli_path, marker)
-    return ConfigurationSources(path, text, registry_rows.configuration_rows(text), cli, frozen_catalog)
+    rows = registry_rows.configuration_rows(text, include_code_mode=include_code_mode)
+    return ConfigurationSources(path, text, rows, cli, frozen_catalog)
 
 
 def _cli_path(environment: Mapping[str, str]) -> Path:
@@ -255,7 +277,7 @@ def _committed_pair(checkout: Path, cli_path: Path) -> tuple[str, CliConfigurati
 
 def launch_configuration(environment: Mapping[str, str], *, registry: Path | None = None) -> LaunchModelConfiguration:
     """Use the parent's operation configuration, or read a new configuration."""
-    return LaunchModelConfiguration(*_snapshot(
+    return LaunchModelConfiguration(*_launch_sources(
         environment, OPERATION_ENVIRONMENT[0], registry or registry_path(environment), synchronize=True))
 
 
@@ -313,7 +335,7 @@ def codex_model_arguments(settings: LaunchSettings) -> list[str]:
 def claude_model(model: str, environment: Mapping[str, str], *, timeout: float | None = None) -> str:
     """Resolve a model with the selected launch account's catalog."""
     try:
-        configuration = LaunchModelConfiguration(*_snapshot(
+        configuration = LaunchModelConfiguration(*_launch_sources(
             environment, OPERATION_ENVIRONMENT[0], registry_path(environment)))
         return _resolve_claude_model(model, configuration, environment, timeout=timeout)
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -1094,13 +1116,13 @@ def producer_profile_is_bound(name: str, configuration: LaunchModelConfiguration
 
 def launch_snapshot(environment: Mapping[str, str] | None = None) -> LaunchModelConfiguration:
     """Read the configuration of one launch: the inherited operation snapshot, or models.conf once."""
-    return LaunchModelConfiguration(*_snapshot(
+    return LaunchModelConfiguration(*_launch_sources(
         os.environ if environment is None else environment, OPERATION_ENVIRONMENT[0], registry_path(environment)))
 
 
 def current_launch_snapshot() -> LaunchModelConfiguration:
     """Read the current registry from disk for a configured staff start."""
-    return LaunchModelConfiguration(*_snapshot(os.environ, "", registry_path()))
+    return LaunchModelConfiguration(*_launch_sources(os.environ, "", registry_path()))
 
 
 def optional_launch_snapshot(environment: Mapping[str, str] | None = None) -> LaunchModelConfiguration:

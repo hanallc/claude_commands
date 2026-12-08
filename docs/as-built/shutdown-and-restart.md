@@ -1179,8 +1179,10 @@ The record holds only rows that a restart starts:
   Code Mode starts omit Remote Control.
 - Director starts and explicit restarts use the role setting.
   A resume reads the mode from the saved launch.
-  If there is no saved launch, it can read the transcript.
+  If a managed resume has no saved launch, it can read the transcript.
   A saved launch with `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` keeps Code Mode during restart, resume, and account move.
+  An account move ignores registry Code Mode rows.
+  If a replacement already runs, the move binds it and leaves any pending prompt for an explicit resume.
   A Code Mode conversation keeps its session ID.
   When the setting is true, an ordinary conversation starts a new Code Mode session on the same staff row.
   The opening prompt names the old session, its transcript, and the run folder.
@@ -1190,6 +1192,7 @@ The record holds only rows that a restart starts:
   When Code Mode is on, they pass an ordinary conversation to the takeover in Herdr.
   Managed `--continue` and `-c` select the director's current session.
   Relaunch preserves the producer's Remote Control arguments.
+  A standalone resume with no saved launch keeps the supplied command.
   With `--resume` or `-r`, a session ID selects the transcript and an omitted ID opens Claude's picker.
   Headless `accounts exec --print` uses its usual launch.
 - Promotion and demotion use the destination role setting.

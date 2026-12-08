@@ -25,11 +25,20 @@ from scripts.agents import code_mode, member_launch, pane_record, remote
 from scripts.agents.launch_names import LaunchNames
 from scripts.lib.agent_program import resolve_program
 from scripts.lib.models_registry import agent_environment, claude_arguments
+from scripts.lib.operation_environment import PROMPT_DELIVERY_ENV
 from scripts.lib.resume_message import NO_WORKERS, ResumeWorkers, WorkersHeld, resume_message, worker_mode
 from scripts.whoami.account import NAMED_ACCOUNT_VARIABLES
 
 HOLD_SECONDS = 300
 POLL_SECONDS = 0.5
+
+
+def _local_staff() -> staff.StaffSnapshot:
+    """Read local membership when it is available."""
+    try:
+        return staff.local_snapshot()
+    except staff.StaffUnreadable:
+        return staff.StaffSnapshot(())
 
 
 def restored_launch(argv: list[str], environment: dict[str, str], *,
@@ -50,16 +59,12 @@ def restored_launch(argv: list[str], environment: dict[str, str], *,
                                 environment.get("HERDR_PANE_ID", ""))
         entry = pane_record.matching_launch(place, identity)
     if entry is None:
-        if selected_mode is not None or environment.get("RELAUNCH_PROMPT_DELIVERY") == "pane":
+        if selected_mode is not None or environment.get(PROMPT_DELIVERY_ENV) == "pane":
             return argv, environment
-        home = Path(environment.get("CLAUDE_CONFIG_DIR") or Path(environment.get("HOME") or Path.home()) / ".claude")
-        record = staff.initial_snapshot()
-        owner = record.by_current_session(identity)
-        publication = pane_record.publication_for_session(identity, record=record)
-        saved = publication.entry["environment"] if publication is not None else None
-        if saved is None and code_mode.CODE_MODE_ENV in environment:
-            saved = environment
-        mode = code_mode.resume_mode(owner, identity, saved, home)
+        publication = pane_record.publication_for_session(identity, record=_local_staff())
+        if publication is None:
+            return argv, environment
+        mode = code_mode.resume_mode(None, identity, publication.entry["environment"])
         return argv, code_mode.launch_environment(mode, environment)
     names = LaunchNames.read()
     restored = {**environment, **names.environment(entry)}
@@ -67,10 +72,10 @@ def restored_launch(argv: list[str], environment: dict[str, str], *,
     owner = names.tab_record.by_current_session(identity)
     mode = selected_mode
     if mode is None:
-        saved = environment if environment.get("RELAUNCH_PROMPT_DELIVERY") == "pane" else entry["environment"]
+        saved = environment if environment.get(PROMPT_DELIVERY_ENV) == "pane" else entry["environment"]
         mode = code_mode.resume_mode(owner, identity, saved)
     restored = code_mode.launch_environment(mode, restored)
-    if not parsed.has_prompt and environment.get("RELAUNCH_PROMPT_DELIVERY") != "pane":
+    if not parsed.has_prompt and environment.get(PROMPT_DELIVERY_ENV) != "pane":
         workers: ResumeWorkers | WorkersHeld = NO_WORKERS
         pause: staff.Paused | staff.Active = staff.Active()
         row: staff.StaffRow | None = None
@@ -197,24 +202,22 @@ def run(argv: list[str]) -> int:
     selected_mode: staff.CodeMode | staff.NoCodeMode | None = None
     arguments = argv[1:]
     identity = pane_record.parse_claude_arguments(argv).value(pane_record.RESUME_FLAGS) if family == "claude" else ""
-    if (family == "claude" and environment.get("RELAUNCH_PROMPT_DELIVERY") != "pane"
+    if (family == "claude" and environment.get(PROMPT_DELIVERY_ENV) != "pane"
             and not code_mode.print_command(arguments) and (identity or code_mode.continue_command(arguments))):
-        try:
-            record = staff.local_snapshot()
-        except staff.StaffAbsent:
-            record = staff.StaffSnapshot(())
-        commands = code_mode.director_commands()
-        folder = Path.cwd()
-        row = (commands.resume_owner(identity, record) if identity else
-               member_launch.launch_member("claude", arguments, environment, folder, remote.local_machine()))
-        if isinstance(row, staff.StaffRow) and row.kind in ("unit", "showrunner"):
-            prepared = commands.director_command(row, record, arguments, environment, folder)
-            if isinstance(prepared, code_mode.DirectorTakeoverStarted):
-                print(f"{row.name}: resumed in Herdr pane {prepared.pane}")
-                return 0
-            arguments, environment = prepared
-            argv = [argv[0], *arguments]
-            selected_mode = staff.CodeMode() if environment.get(code_mode.CODE_MODE_ENV) == "1" else staff.NoCodeMode()
+        record = _local_staff()
+        if record.rows:
+            commands = code_mode.director_commands()
+            folder = Path.cwd()
+            row = (commands.resume_owner(identity, record) if identity else
+                   member_launch.launch_member("claude", arguments, environment, folder, remote.local_machine()))
+            if isinstance(row, staff.StaffRow) and row.kind in ("unit", "showrunner"):
+                prepared = commands.director_command(row, record, arguments, environment, folder)
+                if isinstance(prepared, code_mode.DirectorTakeoverStarted):
+                    print(f"{row.name}: resumed in Herdr pane {prepared.pane}")
+                    return 0
+                arguments, environment = prepared
+                argv = [argv[0], *arguments]
+                selected_mode = staff.CodeMode() if environment.get(code_mode.CODE_MODE_ENV) == "1" else staff.NoCodeMode()
     argv, environment = (child_launch(argv, environment) if selected_mode is None
                          else child_launch(argv, environment, selected_mode=selected_mode))
     environment = agent_environment({**environment, "RELAUNCH_SUPERVISED": "1"})

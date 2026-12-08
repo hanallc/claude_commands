@@ -43,7 +43,7 @@ from scripts.production.add_unit_test_support import AddUnitTestCase, LINUX_LAUN
 from scripts.production import staff
 from scripts.production import completion_receipt
 from scripts.production.fake_unit_host import process as write_process
-from scripts.lib import models_registry, operation_deadline, script_prompts
+from scripts.lib import models_registry, nix_env, operation_deadline, script_prompts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import sessions
@@ -56,7 +56,16 @@ class RoleCodeModeUnitTests(AddUnitTestCase):
     def test_a_new_unit_uses_its_role_setting_without_a_staff_mark(self) -> None:
         write_main_checkout_fixture(Path(self.env["CONF_DIR"]), "origin", self.checkout)
         _ = write_registry(self.agent_config, {"roles": {"unit.code_mode": "true"}}, update=True)
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
+
+        def load(directory: Path, environment: dict[str, str]) -> nix_env.Loaded:
+            self.assertEqual(environment[code_mode.CODE_MODE_ENV], "1")
+            loaded = dict(environment, IN_NIX_SHELL="pure")
+            del loaded[code_mode.CODE_MODE_ENV]
+            return nix_env.Loaded(loaded, directory / ".envrc")
+
+        with patch.object(nix_env, "ensure", side_effect=load) as shell:
+            _ = self.successful("alpha", "--plan", "docs/plans/given.md")
+        shell.assert_called()
         self.assertNotIn("--remote-control", self.agent_arguments())
         self.assertEqual(self.pane_environment()[code_mode.CODE_MODE_ENV], "1")
         with patch.dict(os.environ, self.env):

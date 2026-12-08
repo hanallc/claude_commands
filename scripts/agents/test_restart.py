@@ -6132,13 +6132,10 @@ class CodeModeTakeoverTests(RestartTestCase):
         row = fixture_member("showrunner", name=name, doc=staff.LiveDoc(remote.local_machine(), self.document))
         account = accounts.NamedAccount("claude2", self.account)
         claude = models_registry.LaunchSettings("claude", "opus", "high", "")
-        codex = models_registry.LaunchSettings("codex", "gpt-test", "high", "")
         key = f"showrunner.{name}.code_mode"
         _ = write_registry(models_registry.registry_path(), {"roles": {key: "true"}}, update=True)
         with (patch.object(shutdown_record, "launch_folder", return_value=(remote.local_machine(), self.folder)),
               patch.object(accounts, "check_profile_switch_account", return_value=account)):
-            with self.assertRaisesRegex(ValueError, "Code Mode role requires Claude"):
-                _ = restart.prepare_profile_switch(row, staff.initial_snapshot(), codex, "codex2", "fixture")
             launch = restart.prepare_profile_switch(row, staff.initial_snapshot(), claude, "claude2", "fixture")
             self.assertEqual(launch.environment[code_mode.CODE_MODE_ENV], "1")
             self.assertNotIn("--remote-control", launch.arguments)

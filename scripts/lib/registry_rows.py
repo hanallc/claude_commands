@@ -137,12 +137,14 @@ def validate_code_mode(text: str) -> None:
             _validate_role_value(row, parse_role_key(row.key))
 
 
-def configuration_rows(text: str) -> tuple[RegistryRow, ...]:
+def configuration_rows(text: str, *, include_code_mode: bool = True) -> tuple[RegistryRow, ...]:
     """Read the installed and current settings at their current addresses."""
     other: list[RegistryRow] = []
     role_rows: dict[str, RegistryRow] = {}
     current: set[str] = set()
     for row in records(text):
+        if not include_code_mode and row.section == "roles" and row.key.endswith(".code_mode"):
+            continue
         key = role_row_key(row) if row.key else None
         if key is None:
             other.append(row)

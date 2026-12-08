@@ -3526,6 +3526,42 @@ class AccountsTests(unittest.TestCase):
     def test_exec_resumes_an_ordinary_director_with_a_code_mode_takeover(self) -> None:
         self.check_exec_code_mode_takeover()
 
+    def test_move_exec_keeps_the_pane_marker_and_mode_after_loading_the_shell(self) -> None:
+        from scripts.agents import code_mode
+        from scripts.lib import nix_env
+        from scripts.lib.operation_environment import PROMPT_DELIVERY_ENV
+        from scripts.production.staff_test_support import fixture_runtime_id
+
+        self.login_directory("claude3", "director@example.invalid")
+        identity = fixture_runtime_id("accounts-move-shell")
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                environment = {**os.environ, PROMPT_DELIVERY_ENV: "pane"}
+                if enabled:
+                    environment[code_mode.CODE_MODE_ENV] = "1"
+                else:
+                    _ = environment.pop(code_mode.CODE_MODE_ENV, None)
+                loaded = {**environment, "IN_NIX_SHELL": "pure"}
+                _ = loaded.pop(PROMPT_DELIVERY_ENV)
+                if enabled:
+                    _ = loaded.pop(code_mode.CODE_MODE_ENV)
+                else:
+                    loaded[code_mode.CODE_MODE_ENV] = "1"
+                with (patch.dict(os.environ, environment, clear=True),
+                      patch.object(accounts, "import_module", side_effect=imports_with_nix_loader(nix_env)),
+                      patch.object(nix_env, "ensure", return_value=nix_env.Loaded(loaded, self.root / ".envrc")) as shell,
+                      patch.object(code_mode, "director_commands",
+                                   side_effect=AssertionError("selected mode was checked again")),
+                      patch.object(code_mode, "ensure_launch",
+                                   side_effect=AssertionError("move settings were checked again")),
+                      patch.object(sys.stdin, "isatty", return_value=False),
+                      patch.object(os, "execvpe") as launch):
+                    self.assertEqual(self.run_cli("exec", "claude3", "--resume", identity), (0, "", ""))
+                shell.assert_called_once()
+                variables = cast(dict[str, str], launch.call_args.args[2])
+                self.assertEqual(variables[PROMPT_DELIVERY_ENV], "pane")
+                self.assertEqual(variables.get(code_mode.CODE_MODE_ENV), "1" if enabled else None)
+
     def test_exec_takeover_preserves_launch_option_values(self) -> None:
         self.check_exec_code_mode_takeover(launch_options=("--disallowedTools", "Edit", "Write", "--tools=Read"),
                                           prompt="Read the fixture log.")

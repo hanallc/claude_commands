@@ -16,7 +16,7 @@ import shlex
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -1545,6 +1545,7 @@ def launch_session(
     mode = unit_launch_mode(request, record, configuration)
     if isinstance(mode, staff.CodeMode):
         environment = code_mode.launch_environment(mode, environment)
+        configured = replace(configured, enable_code_mode=True)
     elif (isinstance(intent, member_launch.NoUnitLaunchIntent)
           or isinstance(read_pilot_approval(launch_intent_path(request)), NoPilotLaunch)):
         arguments.extend(["--remote-control", session_name])

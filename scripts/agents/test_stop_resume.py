@@ -4562,6 +4562,52 @@ class StopResumeTests(unittest.TestCase):
         ensure.assert_called_once_with({code_mode.CODE_MODE_ENV: "1"})
         start_agent.assert_not_called()
 
+    def test_profile_switch_to_codex_ignores_the_claude_role_mode(self) -> None:
+        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
+
+        name = "i1716-gomez-8-codex-role-mode"
+        machine = remote.local_machine()
+        document = self.root / "production.md"
+        _ = document.write_text("# Fixture production\n")
+        row = fixture_member("showrunner", name=name, doc=staff.LiveDoc(machine, document))
+        row = staff.set_home(row.id, staff.SessionHome(self.root / ".claude3"))
+        row = staff.publish_owner(row, row.current_session, "claude", machine,
+                                  started_at=datetime.now(timezone.utc))
+        registry = models_registry.registry_path()
+        _ = write_registry(registry, {"roles": {"showrunner.code_mode": "true"}},
+                           base_text=registry.read_text() + APPROVED_MODEL_PROFILES)
+        role_map.write_role_map(role_map.RoleMapChange("workers", "codex1", "Fixture pool.",
+                                                      datetime.now(timezone.utc).isoformat()))
+        account = accounts.CodexWorkersAccount("codex1", self.root / ".codex1")
+        target = models_registry.LaunchSettings("codex", "gpt-test", "high", "")
+        successor = staff.native_id(fixture_runtime_id(name))
+
+        def start(launch: restart.ProfileSwitchLaunch, pane: str, _client: herdr.Herdr, *,
+                  started_at: datetime) -> restart.ProvedSwitchDestination:
+            self.assertEqual(launch.settings, target)
+            self.assertNotIn(code_mode.CODE_MODE_ENV, launch.environment)
+            return restart.ProvedSwitchDestination(successor, pane, staff.NativeOwnerStart("codex", machine, started_at))
+
+        with (patch.object(session_staff, "production_session_directory", return_value=self.root),
+              patch.object(accounts, "check_profile_switch_account", return_value=account),
+              patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(row.current_session, 123)) as stop,
+              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              patch.object(restart, "profile_switch_pane", return_value="w1:p6"),
+              patch.object(restart, "start_profile_destination", side_effect=start) as launched,
+              patch.object(restart, "resume_profile_work", return_value=herdr.PromptSubmitted(datetime.now(timezone.utc))),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+            command = ["set-model", "showrunners", "gpt-test", "high", "--member", name,
+                       "--account", account.label, "--request-id", name]
+            self.assertEqual(shutdown.main([*command, "--dry-run"]), 0, errors.getvalue())
+            preview = cast(dict[str, str], json.loads(output.getvalue()))
+            status = shutdown.main([*command, "--preview-id", preview["preview_id"]])
+        self.assertEqual(status, 0, output.getvalue() + errors.getvalue())
+        current = staff.by_id(row.id)
+        assert current is not None
+        self.assertEqual(current.current_session, successor)
+        stop.assert_called_once_with(row.current_session, "claude")
+        launched.assert_called_once()
+
     def check_profile_source_recovery(self, failure: str) -> None:
         from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
 
@@ -7242,8 +7288,9 @@ class StopResumeTests(unittest.TestCase):
         _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
         home = self.root / ".claude3"
         row = self.paused_move_unit(home)
-        _ = write_registry(models_registry.registry_path(), {"roles": {f"unit.demo/{row.name}.code_mode": "true"}},
-                           update=True)
+        _ = write_registry(models_registry.registry_path(), {"roles": {
+            f"unit.demo/{row.name}.code_mode": "true", "showrunner.code_mode": "invalid",
+        }}, update=True)
         source = home / "projects/fixture" / f"{row.current_session}.jsonl"
         _ = source.write_text('{"type":"repl-mode","replMode":false}\n', encoding="utf-8")
         abandoned = staff.native_id(fixture_runtime_id("stopped-paused-move-takeover"))
@@ -7255,6 +7302,21 @@ class StopResumeTests(unittest.TestCase):
               self.assertRaises(InterruptedError)):
             _ = opening.before_prompt(herdr.SessionTranscript(home, abandoned))
 
+        prepare = herdr.prepare_session_environment
+
+        def load_shell(identity: str, folder: str, environment: dict[str, str],
+                       unset: frozenset[str]) -> herdr.PreparedAgentEnvironment | herdr.nix_env.Refused:
+            prepared = prepare(identity, folder, environment, unset)
+            if isinstance(prepared, herdr.PreparedAgentEnvironment):
+                environment = dict(prepared.env)
+                del environment[code_mode.CODE_MODE_ENV]
+                del environment["RELAUNCH_PROMPT_DELIVERY"]
+                prepared = replace(prepared, env=environment,
+                                   unset_environment=prepared.unset_environment | {
+                                       code_mode.CODE_MODE_ENV, "RELAUNCH_PROMPT_DELIVERY",
+                                   })
+            return prepared
+
         def launch(session: str, destination: herdr.ExistingPane | herdr.NewTab,
                    prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
                    notice: herdr.OpeningPrompt, timeout: int, **options: object) -> herdr.AgentLaunched:
@@ -7262,6 +7324,10 @@ class StopResumeTests(unittest.TestCase):
             self.assertNotIn("--resume", arguments)
             self.assertGreater(timeout, 0)
             self.assertIsInstance(destination, (herdr.ExistingPane, herdr.NewTab))
+            self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
+            self.assertEqual(prepared.env["RELAUNCH_PROMPT_DELIVERY"], "pane")
+            self.assertNotIn(code_mode.CODE_MODE_ENV, prepared.unset_environment)
+            self.assertNotIn("RELAUNCH_PROMPT_DELIVERY", prepared.unset_environment)
             selected_home = Path(prepared.env["CLAUDE_CONFIG_DIR"])
             transcript = herdr.SessionTranscript(selected_home, replacement)
             _ = notice.before_prompt(transcript)
@@ -7272,6 +7338,7 @@ class StopResumeTests(unittest.TestCase):
         with (patch.dict(os.environ, {"HERDR_PANE_ID": ""}),
               patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
               patch.object(code_mode, "transcript_mode", side_effect=AssertionError("parsed during pending move")),
+              patch.object(herdr, "prepare_session_environment", side_effect=load_shell),
               patch.object(herdr, "launch_prepared_agent", side_effect=launch) as started,
               patch.object(self.client, "remember_row_tab"),
               patch.object(restart, "_restore_workers", return_value=()) as restore,
@@ -7309,6 +7376,13 @@ class StopResumeTests(unittest.TestCase):
         with (patch.object(staff, "update_current_session", side_effect=InterruptedError("before staff binding")),
               self.assertRaises(InterruptedError)):
             _ = opening.before_prompt(herdr.SessionTranscript(home, replacement))
+        if replacement_live:
+            transcript = home / "projects" / "fixture" / f"{replacement}.jsonl"
+            _ = transcript.write_text("{\n", encoding="utf-8")
+            entry = pane_record.launch(pane, replacement, str(self.root), {
+                "CLAUDE_CONFIG_DIR": str(home), code_mode.CODE_MODE_ENV: "1",
+            }, ["claude", "--resume", replacement])
+            pane_record.write("agents", entry)
 
         def live(identity: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
             if replacement_live and identity == replacement:
@@ -7327,7 +7401,8 @@ class StopResumeTests(unittest.TestCase):
                    if restore_fails else nullcontext())
         with (patch.object(herdr, "read_conversation", side_effect=conversation),
               patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", pane)),
-              patch.object(self.client, "composer", return_value=herdr.ComposerInput("")),
+              patch.object(stop_resume, "DirectorTakeoverCursor", side_effect=AssertionError("read the pending transcript")),
+              patch.object(self.client, "composer") as composer,
               patch.object(self.client, "remember_row_tab"),
               patch.object(herdr, "launch_prepared_agent") as launch,
               restore, redirect_stderr(io.StringIO()) as errors):
@@ -7348,8 +7423,11 @@ class StopResumeTests(unittest.TestCase):
         self.assertIn("runs on claude3", result.reason)
         self.assertIn("claude4", result.reason)
         self.assertEqual((current.current_session, current.home), (replacement, staff.SessionHome(home)), repr(result))
-        self.assertEqual(stop_resume.pending_director_opening(current), code_mode.DirectorOpeningDelivery.COMPLETE)
-        self.assertEqual([target for target, _opening in self.client.prompts], [pane])
+        pending = stop_resume.pending_director_opening(current)
+        assert isinstance(pending, code_mode.PendingDirectorOpening)
+        self.assertEqual(pending.session, replacement)
+        self.assertEqual(self.client.prompts, [])
+        composer.assert_not_called()
         request, outcome = moves.read_moves()
         self.assertEqual(request["kind"], "requested")
         assert outcome["kind"] == "failed"
@@ -7373,17 +7451,18 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["requested", "confirmed"])
 
     def test_move_keeps_the_id_and_mode_with_an_unreadable_transcript(self) -> None:
-        cases = (("true", False), ("false", True), ("", True))
-        for configured, saved_code_mode in cases:
-            with self.subTest(configured=configured, saved_code_mode=saved_code_mode), ExitStack() as scope:
+        cases = (("true", False, "false"), ("false", True, "false"), ("", True, "invalid"))
+        for configured, saved_code_mode, unrelated in cases:
+            with self.subTest(configured=configured, saved_code_mode=saved_code_mode, unrelated=unrelated), ExitStack() as scope:
                 case = set_up_fixture(scope.callback, StopResumeTests())
                 row = case._code_mode_move_director()
                 home = case.root / ".claude3"
                 transcript = home / "projects/fixture" / f"{row.current_session}.jsonl"
                 _ = transcript.write_text("{\n", encoding="utf-8")
+                roles = {"unit.code_mode": unrelated}
                 if configured:
-                    _ = write_registry(models_registry.registry_path(),
-                        {"roles": {f"showrunner.{row.name}.code_mode": configured}}, update=True)
+                    roles[f"showrunner.{row.name}.code_mode"] = configured
+                _ = write_registry(models_registry.registry_path(), {"roles": roles}, update=True)
                 if saved_code_mode:
                     case.entry["environment"][code_mode.CODE_MODE_ENV] = "1"
                     pane_record.write("agents", case.entry)

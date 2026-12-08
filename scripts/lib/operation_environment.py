@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import NamedTuple, cast
 
 OPERATION_ENVIRONMENT = ("MODELS_LAUNCH_CONFIGURATION", "MODELS_REGISTRY_EDIT_BASE")
+PROMPT_DELIVERY_ENV = "RELAUNCH_PROMPT_DELIVERY"
 
 
 class CliConfiguration(NamedTuple):

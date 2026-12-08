@@ -29,7 +29,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -349,6 +349,7 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
             if opening is not source_opening:
                 arguments = [*code_mode.fresh_arguments(arguments), "-n", name]
         environment = code_mode.launch_environment(mode, environment)
+        configured = replace(configured, enable_code_mode=True)
         code_mode.ensure_launch(environment)
     host = herdr.shared_session()
     _ = herdr.start_server(host, 90_000)

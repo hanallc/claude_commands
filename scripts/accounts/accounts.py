@@ -51,6 +51,7 @@ from scripts.herdr import herdr_types  # noqa: E402
 from scripts.whoami.account import ResolvedHistoryLabel as ResolvedHistoryLabel, HistoricalAccountUnresolved as HistoricalAccountUnresolved  # noqa: E402
 from scripts.lib import atomic_file, conf, file_lock, machines, models_registry, process_start, registry_rows, session_folder, session_footer  # noqa: E402
 from scripts.lib.agent_program import resolve_program as resolve_program
+from scripts.lib.operation_environment import PROMPT_DELIVERY_ENV
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
 from scripts.lib.user_zone import user_zone
@@ -1616,11 +1617,16 @@ def launch_shell_environment(directory: Path) -> dict[str, str]:
         return base_env
     if isinstance(result, (loader.Loaded, loader.NoEnvrc)):
         environment = dict(result.env)
-        # The folder's shell must not change the launcher's account home.
-        if "HOME" in base_env:
-            environment["HOME"] = base_env["HOME"]
-        else:
-            _ = environment.pop("HOME", None)
+        protected = ["HOME", PROMPT_DELIVERY_ENV]
+        if base_env.get(PROMPT_DELIVERY_ENV) == "pane":
+            from scripts.herdr.pane_launch import CODE_MODE_ENV
+
+            protected.append(CODE_MODE_ENV)
+        for key in protected:
+            if key in base_env:
+                environment[key] = base_env[key]
+            else:
+                _ = environment.pop(key, None)
         return environment
     account_anomaly("nix shell helper returned an unsupported result")
     return base_env
@@ -1836,7 +1842,7 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
             _ = environment.pop(name, None)
         return _exec_program("claude", program, ["auth", claude_login_cli.COMMAND],
                              models_registry.agent_environment(environment))
-    if starts_session and not probe and environment.get("RELAUNCH_PROMPT_DELIVERY") != "pane":
+    if starts_session and not probe and environment.get(PROMPT_DELIVERY_ENV) != "pane":
         from scripts.agents import code_mode
         from scripts.herdr import herdr_types
         from scripts.lib import claude_flags
@@ -1956,14 +1962,17 @@ def prepared_worker_exec_command(role: staff.KnownWorkerRole | staff.WorkerRoleU
 
 def configured_launch_environment(launch: member_launch.ConfiguredLaunch) -> dict[str, str]:
     """Set the account variables for a configured staff start."""
-    if isinstance(launch.bound_home, Path):
-        if launch.account.tool == "claude":
-            return account.named_account_environment(launch.bound_home)
-        return member_launch.codex_command(codex_home=launch.bound_home).environment
     label = launch.account.label
     if launch.account.tool == "claude":
-        return account.named_account_environment(claude_account_dir(label))
-    return member_launch.codex_command(codex_home=_codex_move_target(label).home).environment
+        home = launch.bound_home if isinstance(launch.bound_home, Path) else claude_account_dir(label)
+        environment = account.named_account_environment(home)
+        if launch.enable_code_mode:
+            from scripts.herdr.pane_launch import CODE_MODE_ENV
+
+            environment[CODE_MODE_ENV] = "1"
+        return environment
+    home = launch.bound_home if isinstance(launch.bound_home, Path) else _codex_move_target(label).home
+    return member_launch.codex_command(codex_home=home).environment
 
 
 def configured_launch_account(launch: member_launch.ConfiguredLaunch) -> AccountSelection:
@@ -2074,7 +2083,7 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                     and session_folder.claude_starts_session(arguments)):
                 from scripts.agents import code_mode
 
-                if environment.get(PROBE_ENV) != "1" and environment.get("RELAUNCH_PROMPT_DELIVERY") != "pane":
+                if environment.get(PROBE_ENV) != "1" and environment.get(PROMPT_DELIVERY_ENV) != "pane":
                     code_mode.ensure_launch(environment)
                 launch = session_folder.claude_launch(arguments)
                 environment = scope.enter_context(session_folder.prepare_launch(launch, environment, Path.cwd(), member=member))

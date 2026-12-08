@@ -38,6 +38,7 @@ class ConfiguredLaunch:
     model: ModelId
     effort: Effort
     bound_home: Path | LaunchHomeFromAccount = LAUNCH_HOME_FROM_ACCOUNT
+    enable_code_mode: bool = False
 
     def arguments(self) -> list[str]:
         if self.account.tool == "claude":

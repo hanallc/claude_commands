@@ -56,6 +56,25 @@ class FinishedChild:
 
 
 class UnitResumeCommandTests(StaffTestCase):
+    def test_standalone_resume_keeps_the_command_when_staff_is_unreadable(self) -> None:
+        from scripts.agents import code_mode, pane_record
+
+        identity = fixture_runtime_id("standalone-with-unreadable-staff")
+        arguments = ["claude", "--resume", identity, "--remote-control", "fixture", "--", "Continue."]
+        staff_file = self.root / "unreadable-staff.json"
+        _ = staff_file.write_text("{\n")
+        with (patch.dict(os.environ, {"STAFF_FILE": str(staff_file), "RELAUNCH_AGENT_TOOL": "claude",
+                                      "HERDR_ENV": "", "RELAUNCH_PROMPT_DELIVERY": ""}),
+              patch.object(pane_record, "RECORD_DIR", self.root / "unrecorded-panes"),
+              patch.object(code_mode, "transcript_mode", side_effect=AssertionError("parsed an unrecorded resume")),
+              patch.object(relaunch, "resolve_program", return_value="/fixture/claude"),
+              patch.object(subprocess, "Popen", return_value=FinishedChild()) as child):
+            self.assertEqual(relaunch.main(["run", "--", *arguments]), 23)
+        gate = Path(accounts.__file__).resolve()
+        self.assertEqual(child.call_args.args[0], [sys.executable, str(gate), "exec-prepared", "claude",
+                                                  "/fixture/claude", *arguments[1:]])
+        self.assertNotIn(code_mode.CODE_MODE_ENV, cast(dict[str, str], child.call_args.kwargs["env"]))
+
     def test_terminal_relaunch_preserves_or_replaces_the_director_conversation(self) -> None:
         self.check_terminal_director_relaunch()
 

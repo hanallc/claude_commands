@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 from scripts.herdr.pane_launch import CODE_MODE_ENV as CODE_MODE_ENV
 from scripts.lib import atomic_file, file_lock
+from scripts.lib.operation_environment import PROMPT_DELIVERY_ENV
 from scripts.lib.transcripts import config_dirs, transcript_lines, transcript_paths
 from scripts.production import development_roles, staff
 
@@ -297,6 +298,21 @@ def launch_environment(mode: staff.CodeMode | staff.NoCodeMode, environment: Map
     else:
         _ = selected.pop(CODE_MODE_ENV, None)
     return selected
+
+
+def restore_prepared_mode(prepared: herdr.PreparedAgentEnvironment, selected: Mapping[str, str]
+                          ) -> herdr.PreparedAgentEnvironment:
+    """Apply the selected mode after the shell loads."""
+    environment = dict(prepared.env)
+    unset = prepared.unset_environment
+    for key in (CODE_MODE_ENV, PROMPT_DELIVERY_ENV):
+        if key in selected:
+            environment[key] = selected[key]
+            unset -= {key}
+        elif key in environment:
+            del environment[key]
+            unset |= {key}
+    return replace(prepared, env=environment, unset_environment=unset)
 
 
 def launch_form(mode: staff.CodeMode | staff.NoCodeMode, name: str, *, remote_control: bool) -> list[str]:

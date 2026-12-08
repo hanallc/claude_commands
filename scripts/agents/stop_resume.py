@@ -45,6 +45,7 @@ from scripts.whoami import account as account_reader
 from scripts.whoami import agent_accounts, note_file
 from scripts.lib import agent_program, build_folders, conf, file_lock, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, session_folder
 from scripts.lib.probe_session import PROBE_ENV
+from scripts.lib.operation_environment import PROMPT_DELIVERY_ENV
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import open_transcript, transcript_paths
@@ -289,9 +290,9 @@ class DirectorTakeoverCursor(herdr.TranscriptCursor):
         return isinstance(self.readability, herdr.TranscriptReadable)
 
 
-def confirm_director_opening(row: StaffRow, pending: code_mode.PendingDirectorOpening, live: herdr.LiveConversation,
-                             client: herdr.Herdr) -> str:
-    """Prove takeover delivery in the new session's pane."""
+def bind_live_director_opening(row: StaffRow, pending: code_mode.PendingDirectorOpening, live: herdr.LiveConversation,
+                               client: herdr.Herdr) -> str:
+    """Bind a live replacement to its proved pane."""
     for pid in live.pids:
         place = herdr.herdr_place_of(pid)
         if not isinstance(place, herdr.HerdrPlace) or place.session != client.session:
@@ -314,24 +315,30 @@ def confirm_director_opening(row: StaffRow, pending: code_mode.PendingDirectorOp
                 admitted = staff.update_current_session(row.current_session, pending.session,
                     home=staff.SessionHome(pending.home.absolute()))
                 _ = pane_launch.staff_admitted(admitted)
-        transcript = herdr.SessionTranscript(pending.home, pending.session)
-        cursor = DirectorTakeoverCursor(transcript, pending.since)
-        text = script_prompt(pending.text)
-        if isinstance(cursor.submitted_prompt(text), herdr.PromptSubmitted):
-            return place.pane
-        if isinstance(cursor.readability, herdr.TranscriptUnreadable):
-            raise OSError(f"{pending.session}: the takeover transcript is unreadable")
-        composer = client.composer(place.pane)
-        draft = isinstance(composer, herdr.ComposerInput) and bool(composer.text.strip())
-        if draft and isinstance(composer, herdr.ComposerInput) and not composer.matches(text):
-            raise OSError(f"{pending.session}: the pane contains other input")
-        opening = herdr.OpeningPrompt(pending.text, transcript, cursor=cursor, may_type=not draft, resend_once=not draft)
-        proof = _submit_fresh_opening(client, place.pane, opening, pending.since,
-                                      f"opening prompt of {row.name}: not confirmed")
-        if isinstance(proof, herdr.PromptNotSubmitted):
-            raise OSError(proof.reason)
         return place.pane
     raise OSError(f"{row.name}: no proved pane for the pending takeover prompt")
+
+
+def confirm_director_opening(row: StaffRow, pending: code_mode.PendingDirectorOpening, live: herdr.LiveConversation,
+                             client: herdr.Herdr) -> str:
+    """Prove takeover delivery in the new session's pane."""
+    pane = bind_live_director_opening(row, pending, live, client)
+    transcript = herdr.SessionTranscript(pending.home, pending.session)
+    cursor = DirectorTakeoverCursor(transcript, pending.since)
+    text = script_prompt(pending.text)
+    if isinstance(cursor.submitted_prompt(text), herdr.PromptSubmitted):
+        return pane
+    if isinstance(cursor.readability, herdr.TranscriptUnreadable):
+        raise OSError(f"{pending.session}: the takeover transcript is unreadable")
+    composer = client.composer(pane)
+    draft = isinstance(composer, herdr.ComposerInput) and bool(composer.text.strip())
+    if draft and isinstance(composer, herdr.ComposerInput) and not composer.matches(text):
+        raise OSError(f"{pending.session}: the pane contains other input")
+    opening = herdr.OpeningPrompt(pending.text, transcript, cursor=cursor, may_type=not draft, resend_once=not draft)
+    proof = _submit_fresh_opening(client, pane, opening, pending.since, f"opening prompt of {row.name}: not confirmed")
+    if isinstance(proof, herdr.PromptNotSubmitted):
+        raise OSError(proof.reason)
+    return pane
 
 
 def _submit_fresh_opening(client: herdr.Herdr, pane: str, opening: herdr.OpeningPrompt,
@@ -2206,7 +2213,7 @@ def _pane_environment(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
         unset.append("CLAUDE_CONFIG_DIR")
         environment = implicit.environment(environment)
     environment = {**environment, "HERDR_PANE_ID": tab.pane_id,
-                   "HERDR_WORKSPACE_ID": pane["workspace_id"], "RELAUNCH_PROMPT_DELIVERY": "pane"}
+                   "HERDR_WORKSPACE_ID": pane["workspace_id"], PROMPT_DELIVERY_ENV: "pane"}
     return unset, environment, mode
 
 
@@ -3811,6 +3818,7 @@ def _confirm_move_start(result: ClaudeUp, requester: str, why: str) -> ClaudeUp 
     return ResumeFailed(identity, failure) if failure else result
 
 
+@models_registry.use_saved_code_mode()
 def _resume_move(identity: str, target: str, requester: str, why: str, began: float,
                  client: herdr.Herdr, deadline: float) -> ResumeResult | MoveTargetNotReached:
     scope = _move_resume.get()
@@ -4448,6 +4456,7 @@ def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.Pan
     _ = _send_move_push(push, f"account-move:{group}:{batch.target}")
 
 
+@models_registry.use_saved_code_mode()
 def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: int = 0,
                   requester: str = "", cause: moves.MoveCause = "by hand",
                   source_accounts: Mapping[str, str] = _NO_SOURCE_ACCOUNTS,

@@ -39,6 +39,7 @@ from scripts.production.development_roles import is_test_role
 from scripts.accounts import accounts, moves
 from scripts.lib import conf, limit_stops, models_registry, nix_env, operation_deadline, session_folder, session_footer, unit_runs, resume_message
 from scripts.lib.atomic_file import create_text_atomic
+from scripts.lib.operation_environment import PROMPT_DELIVERY_ENV
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START, script_prompt
 from scripts.lib.transcripts import codex_transcript_homes, open_transcript, transcript_paths
 from scripts.agents import code_mode, member_account, member_launch, shutdown_record, pane_record
@@ -234,14 +235,13 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
     configuration = models_registry.current_launch_snapshot()
     resume_source = bool(source_session)
     mode: staff.CodeMode | staff.NoCodeMode = staff.NoCodeMode()
-    if not resume_source:
-        mode = code_mode.member_mode(row, record, configuration)
-    elif settings.kind == "claude":
-        publication = pane_record.publication_for_session(source_session, record=record)
-        mode = code_mode.resume_mode(row, source_session,
-            publication.entry["environment"] if publication is not None else None)
-    if isinstance(mode, staff.CodeMode) and settings.kind != "claude":
-        raise ValueError("the current Code Mode role requires Claude")
+    if settings.kind == "claude":
+        if resume_source:
+            publication = pane_record.publication_for_session(source_session, record=record)
+            mode = code_mode.resume_mode(row, source_session,
+                publication.entry["environment"] if publication is not None else None)
+        else:
+            mode = code_mode.member_mode(row, record, configuration)
     machine, directory = shutdown_record.launch_folder(row, record)
     if machine != remote.local_machine():
         raise ValueError(f"{row.name}: the profile switch must run on {machine}")
@@ -364,6 +364,7 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
         if isinstance(environment, nix_env.Refused):
             raise ValueError(str(environment))
         if launch.settings.kind == "claude":
+            environment = code_mode.restore_prepared_mode(environment, launch.environment)
             try:
                 code_mode.ensure_launch(environment.env)
             except OSError as error:
@@ -1215,6 +1216,8 @@ class MemberLifecycle(Protocol):
                                 ) -> herdr.OpeningPrompt: ...
     def confirm_director_opening(self, row: staff.StaffRow, pending: code_mode.PendingDirectorOpening,
                                  live: herdr.LiveConversation, client: herdr.Herdr) -> str: ...
+    def bind_live_director_opening(self, row: staff.StaffRow, pending: code_mode.PendingDirectorOpening,
+                                   live: herdr.LiveConversation, client: herdr.Herdr) -> str: ...
     def detach(self, arguments: list[str], task: str, *, program: Path, log: Path | None = None,
                log_fd: int | None = None) -> Path: ...
     def notify_ready(self, ready_fd: int | None, *, systemd: bool) -> None: ...
@@ -1640,7 +1643,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                        if isinstance(resume_checks, DirectorResumeChecks) else _restore_workers)
 
     def finish_start(pane: str, check: DirectorResumeCheck | NoDirectorResumeChecks = NoDirectorResumeChecks.CURRENT,
-                     *, takeover_confirmed: bool = False) -> str:
+                     *, replacement_started: bool = False) -> str:
         try:
             client.remember_row_tab(str(row.id), pane)
             if present:
@@ -1655,7 +1658,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 _ = (restore_workers(row, record) if observed is None else
                      restore_workers(row, record, observed=observed))
             except Exception as error:
-                if not takeover_confirmed or takeover_mode is PendingTakeoverMode.STANDARD:
+                if not replacement_started or takeover_mode is PendingTakeoverMode.STANDARD:
                     raise
                 _anomaly(row, f"worker restore failed: {moves.move_failure_reason(_error_reason(error))}")
         if success_report is RestartSuccessReport.START_ROW:
@@ -1665,7 +1668,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
     def finish_takeover(pane: str, pending: code_mode.PendingDirectorOpening,
                         check: DirectorResumeCheck | NoDirectorResumeChecks = NoDirectorResumeChecks.CURRENT) -> str:
         finish_takeover_source(row, record, client, pending, pane, resume_checks)
-        result = finish_start(pane, check, takeover_confirmed=True)
+        result = finish_start(pane, check, replacement_started=True)
         pending.confirm()
         return result
 
@@ -1684,6 +1687,9 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 raise OSError(f"{row.name}: the source session and the pending takeover both run")
             if isinstance(pending_live, herdr.LiveConversation) and (
                     pending.session == row.current_session or isinstance(live, herdr.StoppedConversation)):
+                if preserve_mode:
+                    pane = stop_resume.bind_live_director_opening(row, pending, pending_live, client)
+                    return finish_start(pane, replacement_started=True)
                 pane = stop_resume.confirm_director_opening(row, pending, pending_live, client)
                 return finish_takeover(pane, pending)
             if (takeover_mode is PendingTakeoverMode.ACCOUNT_MOVE
@@ -1764,7 +1770,9 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         replacing = retry_takeover is not None or isinstance(switch, code_mode.CodeModeSwitch)
         if kind == "claude" and not replacing and saved_opening is None:
             _place_conversation(row, Path(folder))
-        mode = (staff.CodeMode() if replacing or saved_opening is not None
+        pending_code_mode = (saved_opening is not None and (
+            not preserve_mode or projected is None or projected["written_at"] < saved_opening.since.isoformat()))
+        mode = (staff.CodeMode() if replacing or pending_code_mode
                 or (kind == "claude" and isinstance(role_mode, staff.CodeMode))
                 or environment.get(code_mode.CODE_MODE_ENV) == "1" else staff.NoCodeMode())
         if kind == "claude" and isinstance(role_mode, staff.CodeMode) and not replacing and saved_opening is None:
@@ -1808,7 +1816,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             remove = frozenset({"CLAUDE_CONFIG_DIR"})
         if kind == "claude":
             if preserve_mode or takeover_mode is not PendingTakeoverMode.STANDARD:
-                environment["RELAUNCH_PROMPT_DELIVERY"] = "pane"
+                environment[PROMPT_DELIVERY_ENV] = "pane"
             if isinstance(mode, staff.NoCodeMode) and code_mode.CODE_MODE_ENV in environment.keys() | os.environ.keys():
                 remove |= {code_mode.CODE_MODE_ENV}
             environment = code_mode.launch_environment(mode, environment)
@@ -1870,11 +1878,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             prepared = replace(prepared, env=implicit.environment(prepared.env), claude_home=implicit,
                                unset_environment=(prepared.unset_environment | remove) - {"HOME"})
         if kind == "claude":
-            launch_environment = code_mode.launch_environment(mode, prepared.env)
-            unset = prepared.unset_environment
-            if code_mode.CODE_MODE_ENV in prepared.env and code_mode.CODE_MODE_ENV not in launch_environment:
-                unset |= {code_mode.CODE_MODE_ENV}
-            prepared = replace(prepared, env=launch_environment, unset_environment=unset)
+            prepared = code_mode.restore_prepared_mode(prepared, environment)
         target: herdr.NewTab | herdr.ExistingPane = destination
         source_pane: pane_launch.ResumeSourcePane | pane_launch.ResumeSourceAbsent = pane_launch.ResumeSourceAbsent.CURRENT
         exiting_source: RetainedRestartPane | pane_launch.ResumeSourceAbsent = pane_launch.ResumeSourceAbsent.CURRENT
@@ -2024,6 +2028,9 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             current = herdr.read_conversation(pending.session, "claude")
             if not isinstance(current, herdr.LiveConversation):
                 raise OSError(f"{row.name}: cannot prove the restarted takeover session {pending.session}")
+            if preserve_mode:
+                pane = stop_resume.bind_live_director_opening(row, pending, current, client)
+                return finish_start(pane, replacement_started=True)
             pane = stop_resume.confirm_director_opening(row, pending, current, client)
             return finish_takeover(pane, pending)
         if replacing:
