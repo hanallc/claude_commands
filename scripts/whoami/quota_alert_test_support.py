@@ -77,10 +77,23 @@ def manual_role_name(role: str) -> str:
     return f"i1716-{uuid4().hex[:8]}-1-{role}"
 
 
+def set_workers_move_to_claude(setting: Literal["on", "off"]) -> None:
+    path = conf.path("accounts")
+    assert path.resolve().is_relative_to(Path.home().resolve())
+    _ = write_config_fixture(path, f"# one of: on, off\ncodex_workers.move_to_claude={setting}\n")
+
+
 @contextmanager
 def manual_quota_role(name: str) -> Generator[None]:
     with mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": name}):
-        yield
+        assert quota_alert.quota_test_role() == name
+        path = conf.path("accounts")
+        original = path.read_bytes()
+        set_workers_move_to_claude("off")
+        try:
+            yield
+        finally:
+            _ = path.write_bytes(original)
 
 
 def seed_legacy_family_change(owner: agent_accounts.KnownCodexAccount, at: datetime,
@@ -319,7 +332,7 @@ def fixture_configuration(root: Path) -> dict[str, str]:
         + "write the code, run the tests and do the reviews directly. Keep to this rule until the workers-back notice arrives.\n"
         + "no_worker_mode_off=Codex workers are up again. Use workers again. This notice ends no-worker mode.\n"
         + "no_worker_mode_fyi=morty dwight\nusage_stale_minutes=10\nrefusal_reset_wait_minutes=20\n"
-        + "half_point_pace_minutes=30\nhold_default_minutes=40\n")
+        + "half_point_pace_minutes=30\nhold_default_minutes=40\ncodex_workers.move_to_claude=on\n")
     return environment
 
 
