@@ -8818,7 +8818,7 @@ def director_batch_message(message: Message, options: Options, membership: staff
         return review_hold.NoBatchWait.DIRECT
     saved = review_hold.DirectorReviewMessage(message.shown_sender, started.timestamp(),
         delivery_preview(message.text, urgent=False), sender_native_id(stamp), sender_staff_id=source.id)
-    if len(review_hold.director_batch_text((saved,)).encode("utf-8")) > review_hold.director_batch_bytes():
+    if review_hold.director_batch_notice_bytes((saved,)) > review_hold.director_batch_bytes():
         return review_hold.NoBatchWait.DIRECT
     return saved
 

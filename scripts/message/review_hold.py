@@ -800,10 +800,20 @@ def director_batch_text(messages: tuple[ReviewMessage, ...]) -> str:
     return "Grouped messages\n\n" + numbered_entries(messages, fallback_utc=True)
 
 
+# The delivery adds these lines to the group text: a sender block, a Sent line and a receipt line.
+DIRECTOR_BATCH_ENVELOPE = "\nSender native id: unavailable\nShown sender: send.py\n\nBatch receipt: " + "0" * 32
+
+
+def director_batch_notice_bytes(messages: tuple[ReviewMessage, ...]) -> int:
+    """Measure the full notice the director gets, with the delivery lines, in UTF-8 bytes."""
+    stamp = sent_line(datetime.now(timezone.utc)) or "\nSent: 00:00 UTC"
+    return len((director_batch_text(messages) + DIRECTOR_BATCH_ENVELOPE + stamp).encode("utf-8"))
+
+
 def director_batch_fits(key: BatchRecipientKey, message: ReviewMessage) -> bool:
     with _locked(key.state_path):
         state = _read_state(key.state_path)
-    return len(director_batch_text((*state.messages, message)).encode("utf-8")) <= director_batch_bytes()
+    return director_batch_notice_bytes((*state.messages, message)) <= director_batch_bytes()
 
 
 def held_notice(count: int, path: Path, header: str) -> str:

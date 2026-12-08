@@ -303,5 +303,15 @@ class ProducerBatchTests(unittest.TestCase):
                         self.assertEqual([item.text for item in batch.messages].count(report), 1)
 
 
+
+class DirectorBatchNoticeSizeTests(unittest.TestCase):
+    def test_the_size_counts_the_delivery_lines_and_multibyte_text(self) -> None:
+        message = review_hold.ReviewMessage("ünit · résumé", FIRST_AT, "Grüße — 完了", "native")
+        text = review_hold.director_batch_text((message,))
+        size = review_hold.director_batch_notice_bytes((message,))
+
+        self.assertGreater(size, len(text.encode("utf-8")) + len(review_hold.DIRECTOR_BATCH_ENVELOPE))
+        self.assertGreater(len(text.encode("utf-8")), len(text))
+
 if __name__ == "__main__":
     _ = unittest.main()
