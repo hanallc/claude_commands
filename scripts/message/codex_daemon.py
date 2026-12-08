@@ -13,7 +13,7 @@ import os
 import socket
 import struct
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
@@ -362,7 +362,7 @@ def loaded_sessions(
 
 
 def _queue_socket(socket_path: Path, thread_id: str, text: str, timeout: float,
-                  *, message_id: str = "") -> QueueResult:
+                  *, message_id: str = "", before_request: Callable[[], None] | None = None) -> QueueResult:
     deadline = _OperationDeadline.starting_now(timeout)
     client: _DaemonClient | None = None
     before_queue: int | None = None
@@ -374,11 +374,15 @@ def _queue_socket(socket_path: Path, thread_id: str, text: str, timeout: float,
         })
         client.notify("initialized")
         before_queue = client.writes
-        _ = client.call("thread/queue/add", {
+        request = {
             "threadId": thread_id,
             "clientUserMessageId": message_id or f"message-{os.urandom(16).hex()}",
             "input": [{"type": "text", "text": text}],
-        })
+        }
+        if before_request is not None:
+            _ = deadline.remaining_seconds()
+            before_request()
+        _ = client.call("thread/queue/add", request)
         _ = deadline.remaining_seconds()
         return Queued()
     except (OSError, ValueError) as error:
@@ -407,9 +411,13 @@ def queue(
     timeout: float | ConfiguredQueueTimeout = ConfiguredQueueTimeout.CURRENT,
     *,
     message_id: str = "",
+    before_request: Callable[[], None] | None = None,
 ) -> QueueResult:
     """Queue only through the live daemon that supplied the recipient's row."""
     seconds = queue_timeout_seconds() if isinstance(timeout, ConfiguredQueueTimeout) else timeout
+    if before_request is not None:
+        return _queue_socket(daemon.socket, thread_id, text, seconds, message_id=message_id,
+                             before_request=before_request)
     if message_id:
         return _queue_socket(daemon.socket, thread_id, text, seconds, message_id=message_id)
     return _queue_socket(daemon.socket, thread_id, text, seconds)

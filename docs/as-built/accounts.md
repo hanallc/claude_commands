@@ -1132,6 +1132,9 @@ The Claude Stop dispatcher repeats the check if startup ran before staff bound t
 `staff.record_start()` checks the process generation and clears an older exit for the current session under the row lock.
 A resume in the current pane clears the exit before exec and restores it if exec fails.
 A confirmed producer resume or bulk restart also clears the producer's exit.
+An active producer records a dated start from a native hook only when its staff name starts with `i1716-`.
+The Claude takeover checks the saved owner generation only for a test director.
+For a live director, confirmation updates the staff row only when the current session changes.
 
 A live member has one flat account pin in `groups.json` under `member_pins`.
 The pin uses the staff ID and the current group selection.
