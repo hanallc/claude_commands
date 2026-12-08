@@ -6671,6 +6671,35 @@ class MacMirrorHoldTests(unittest.TestCase):
                 with folders.mac_mirror_hold(mirror, folders.MacMirrorHold.EXCLUSIVE) as held:
                     self.assertIsInstance(held, int)
 
+    def test_the_removal_probe_holds_existing_locks_without_creating_files(self) -> None:
+        from scripts.mac_test import floor_claims
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        mirror = root / "repository"
+        target = mirror / "nested" / "checkout"
+        target.mkdir(parents=True)
+        parent = self.enterContext(folders.authorized_removal_parent(target, root=root))
+        mode = folders.MacMirrorHold.CHECK_REMOVAL
+        lease = floor_claims.mirror_lock_path(mirror)
+
+        with folders.mac_mirror_hold(target, mode, root=root, removal_parent=parent) as checked:
+            self.assertIs(checked, folders.MacFloorRemovalProbe.CLEAR)
+            self.assertEqual(list(root.iterdir()), [mirror])
+
+        for kind in folders.MacFloorLeaseFile:
+            lock = lease.with_name(lease.name + kind.value)
+            with self.subTest(kind=kind), lock.open("w+") as holder:
+                fcntl.flock(holder, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                with (self.assertRaises(BlockingIOError),
+                      folders.mac_mirror_hold(target, mode, root=root, removal_parent=parent)):
+                    self.fail("the removal probe accepted a held lock")
+                fcntl.flock(holder, fcntl.LOCK_UN)
+                with folders.mac_mirror_hold(target, mode, root=root, removal_parent=parent):
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(holder, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            lock.unlink()
+        self.assertEqual(list(root.iterdir()), [mirror])
+
     def test_upgrade_without_the_shared_hold_of_the_caller_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             mirror = Path(directory) / "mirror" / "repository"

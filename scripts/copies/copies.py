@@ -4037,19 +4037,15 @@ def probe_mirror_removal(tree: Path, parent: build_folders.AuthorizedRemovalPare
 
     with ExitStack() as locks:
         try:
-            mirror = build_folders.mac_mirror_folder(tree, removal_parent=parent)
-            if isinstance(mirror, Path):
-                group_parent = parent
-                while group_parent.path != mirror.parent:
-                    group_parent = locks.enter_context(group_parent.enclosing_parent())
-                floor_lock = floor_claims.mirror_lock_path(mirror)
-                for kind in build_folders.MacFloorLeaseFile:
-                    probe_mirror_lock(locks, group_parent, floor_lock.name + kind.value)
+            _ = locks.enter_context(build_folders.mac_mirror_hold(
+                tree, build_folders.MacMirrorHold.CHECK_REMOVAL, removal_parent=parent))
             location, root = parent.canonical(tree), parent.build_root
-            for folder in reversed((location, *location.parents)):
-                if folder != root and folder.is_relative_to(root):
-                    _ = locks.enter_context(build_folders.build_folder_claim_lock(
-                        folder, root, exclusive=False, create=False, checked_parent=parent))
+            with cancellation.deferred_stops():
+                for folder in reversed((location, *location.parents)):
+                    cancellation.check()
+                    if folder != root and folder.is_relative_to(root):
+                        _ = locks.enter_context(build_folders.build_folder_claim_lock(
+                            folder, root, exclusive=False, create=False, checked_parent=parent))
             probe_mirror_lock(locks, enclosing, outer_name)
             probe_mirror_lock(locks, parent, floor_claims.mirror_lock_path(tree).name)
             _check_held_mirror_processes(tree, parent, ignore_system_processes=False)
