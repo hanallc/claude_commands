@@ -494,6 +494,9 @@ class ForYouTests(unittest.TestCase):
                 self.assertEqual(set(rows), {key, other})
                 self.assertIn("<dt>Requested</dt><dd>Not recorded</dd>", for_you_page.card(rows[key]))
                 self.assertIn('<dt>Requested</dt><dd><time datetime="', for_you_page.card(rows[other]))
+                status = for_you.read_for_status_line(self.config)
+                self.assertEqual(status.open_count, for_you.UnavailableOpenCount())
+                self.assertIs(status.status_line_actions().other_count, for_you.OtherActionCountUnavailable.UNAVAILABLE)
 
     def complete_need(self, machine: need.Machine = "natedev", *, commit: str = "c" * 40,
                       reason: str = "Apply completed settings.", at: str = "2026-11-17T12:00:00Z") -> Path:

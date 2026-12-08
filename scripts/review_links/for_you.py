@@ -593,7 +593,7 @@ def complete_github_actions(store: ActionStore, records: tuple[UserAction, ...])
 
 
 def _read_actions(watch: need.SourceWatch | None, unavailable: list[UnavailableSource],
-                  skipped_action: Callable[[Path, Exception], None] | None = None, *, check_github: bool = False
+                  skipped_action: Callable[[Path, Exception], None] | None = None, *, for_console: bool = False
                   ) -> tuple[tuple[UserAction, ...], CountPartRead[int]]:
     try:
         store = ActionStore()
@@ -610,23 +610,30 @@ def _read_actions(watch: need.SourceWatch | None, unavailable: list[UnavailableS
 
     with _actions_lock:
         folder = store.folder.absolute()
+        source_watch = watch.watch if watch is not None else None
         try:
-            records = store.list(watch=watch.watch if watch is not None else None,
-                                 skipped=skip_action if skipped_action is not None else None,
-                                 allow_invalid_created_at=True)
+            if for_console:
+                records = store.list(watch=source_watch, skipped=skip_action, allow_invalid_created_at=True)
+            elif skipped_action is not None:
+                records = store.list(watch=source_watch, skipped=skip_action)
+            else:
+                records = store.list() if source_watch is None else store.list(watch=source_watch)
         except (OSError, ValueError, RecursionError) as error:
             unavailable.append(UnavailableSource("actions", str(error)))
             if folder in _confirmed_open_actions:
                 return (), KeptCountPart(_confirmed_open_actions[folder])
             return (), MissingCountPart()
-        if check_github:
+        # The retained count requires valid creation times.
+        confirm_count = not for_console or all(record.created_at for record in records)
+        if for_console:
             records = complete_github_actions(store, records)
         records = tuple(record for record in records if not record.dedupe_key.startswith("permission-refusals:"))
         count = sum(record.status == "open" for record in records)
         if skipped:
             # A skipped action file can hold an open action, so the count is a partial count.
             return records, ReadableCountPart(count)
-        _confirmed_open_actions[folder] = count
+        if confirm_count:
+            _confirmed_open_actions[folder] = count
         return records, CurrentCountPart(count)
 
 
@@ -714,7 +721,7 @@ def read(config: Path | None = None, *,
          rebuild: rebuild_row.RebuildAnswer | None = None, members: staff.StaffSnapshot | None = None,
          include_running_revision: bool = True, include_status_reasons: bool = False,
          watch: need.SourceWatch | None = None,
-         skipped_action: Callable[[Path, Exception], None] | None = None, check_github: bool = False
+         skipped_action: Callable[[Path, Exception], None] | None = None, for_console: bool = False
          ) -> ForYouSnapshot:
     """Read both stores and the comparison cache."""
     config = conf.path(rebuild_row.DEFAULT_CONFIG) if config is None else config
@@ -756,7 +763,7 @@ def read(config: Path | None = None, *,
         work_by_reference[reference] = f"{name}: {work}"
         return work_by_reference[reference]
 
-    records, actions_count = _read_actions(watch, unavailable, skipped_action, check_github=check_github)
+    records, actions_count = _read_actions(watch, unavailable, skipped_action, for_console=for_console)
     rows = [action_row(record, names.get(record.requested_by, record.requested_by)) for record in records]
     sources: list[Path] = []
     refusal_failures: list[UnavailableSource] = []
@@ -869,8 +876,7 @@ def read(config: Path | None = None, *,
 
 def read_for_console(*, include_running_revision: bool = False) -> ForYouSnapshot:
     """Read the cards and count for the console. Skip unreadable action records."""
-    return read(include_running_revision=include_running_revision, skipped_action=lambda _path, _error: None,
-                check_github=True)
+    return read(include_running_revision=include_running_revision, for_console=True)
 
 
 def read_for_status_line(config: Path | None = None, *,
