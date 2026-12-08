@@ -511,6 +511,8 @@ class AllMachineSweepTests(unittest.TestCase):
     def setUp(self) -> None:
         # The live Mac switch must not decide a test. A test that needs it off patches it again.
         _ = self.enterContext(mock.patch.object(sweep, "_mac_switched_off", return_value=False))
+        # The daily scratch sweep must not read or write live state.
+        _ = self.enterContext(mock.patch.object(sweep, "sweep_scratch_folders", return_value=0))
 
     def process(self, status: int = 0, stdout: str = "", stderr: str = "") -> mock.MagicMock:
         process = mock.MagicMock()
@@ -701,6 +703,15 @@ class AllMachineSweepTests(unittest.TestCase):
         detail = output.getvalue().strip()
         self.assertTrue(detail.endswith(queue_output.strip()))
         cast(mock.Mock, sender.communicate).assert_called_once_with(detail, timeout=5)
+
+    def test_all_machines_lists_scratch_after_both_pools_and_keeps_its_failure(self) -> None:
+        for scratch, expected in ((0, 0), (1, 1)):
+            with (self.subTest(scratch=scratch),
+                  mock.patch.object(sweep, "sweep_unused_folders_all_machines", return_value=0) as both,
+                  mock.patch.object(sweep, "sweep_scratch_folders", return_value=scratch) as daily):
+                self.assertEqual(sweep.main(["--unused-folders", "--all-machines"]), expected)
+            both.assert_called_once_with()
+            daily.assert_called_once_with()
 
     def test_all_machines_refuses_local_only_options(self) -> None:
         for args in (["--dry-run"], ["--repo", "/fixture/repo"]):

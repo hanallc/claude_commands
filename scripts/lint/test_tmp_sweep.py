@@ -2053,15 +2053,15 @@ class LogTests(TmpSweepCase):
         self.assertEqual(status, 0, output)
         self.assert_reviewed(payload)
 
-    def test_a_run_waits_an_hour_after_the_last(self) -> None:
+    def test_a_run_waits_the_daily_interval_after_the_last(self) -> None:
         self.now = time.time() + 8 * DAY
         idle = write(self.tmp / "shots" / "1.png")
         run = tmp_sweep.run
 
         def fixture_run(dry_run: bool, now: float, *, lint_settings: conf.ConfigRead,
-                        scratch_settings: conf.ConfigRead) -> int:
+                        scratch_settings: conf.ConfigRead, notify_cleaners: bool) -> int:
             return run(dry_run, now, self.roots(), str(self.proc),
-                       lint_settings=lint_settings, scratch_settings=scratch_settings)
+                       lint_settings=lint_settings, scratch_settings=scratch_settings, notify_cleaners=notify_cleaners)
 
         with (mock.patch.object(tmp_sweep, "default_roots", return_value=self.roots()),
               mock.patch.object(tmp_sweep, "run", side_effect=fixture_run),
@@ -2069,11 +2069,67 @@ class LogTests(TmpSweepCase):
             self.assertEqual(tmp_sweep.run_if_due(False, self.now), tmp_sweep.CompletedSweepAssessment(0))
             self.assertTrue(idle.exists())
             idle = write(self.tmp / "shots" / "2.png")
-            self.assertEqual(tmp_sweep.run_if_due(False, self.now + 3500), tmp_sweep.SkippedSweepAssessment())
+            self.assertEqual(tmp_sweep.run_if_due(False, self.now + tmp_sweep.RUN_INTERVAL_SECONDS - 100),
+                             tmp_sweep.SkippedSweepAssessment())
             self.assertTrue(idle.is_file())
-            self.assertEqual(tmp_sweep.run_if_due(False, self.now + 3600), tmp_sweep.CompletedSweepAssessment(0))
+            self.assertEqual(tmp_sweep.run_if_due(False, self.now + tmp_sweep.RUN_INTERVAL_SECONDS),
+                             tmp_sweep.CompletedSweepAssessment(0))
             self.assertTrue(idle.exists())
         self.assertEqual(len(list((Path.home() / removal_guard.LIST_DIRECTORY).iterdir())), 2)
+
+
+class ScratchCleanerTests(TmpSweepCase):
+    def unit_row(self, name: str, responsibilities: str) -> staff.StaffRow:
+        worktree = self.tmp.parent / "worktrees" / name
+        _ = write(worktree / ".unit.toml", f'plan = "standby"\nresponsibilities = [{responsibilities}]\n')
+        unit_id = staff.StaffId(f"{name}-id")
+        return staff.StaffRow(unit_id, "unit", name, staff.STAFF_ROOT, current_session=unit_id,
+                              worktree=staff.PresentWorktree("natedev", worktree))
+
+    def notified_run(self, holders: tuple[str, ...]) -> tuple[int, list[tuple[list[str], str]]]:
+        self.now: float = self.now + 6 * DAY
+        _ = write(self.tmp / "shots" / "1.png")
+        with (mock.patch.object(tmp_sweep, "scratch_cleaners", return_value=(holders, [])),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as sender,
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO())):
+            status = tmp_sweep.run(False, self.now, self.roots(), str(self.proc), notify_cleaners=True)
+        calls = [(cast(list[str], call.args[0]), cast(str, call.kwargs["input"])) for call in sender.call_args_list]
+        self.listing = next(line.removeprefix("removal list: ") for line in output.getvalue().splitlines()
+                            if line.startswith("removal list: "))
+        return status, calls
+
+    listing: str = ""
+
+    def test_a_list_goes_once_to_each_holder(self) -> None:
+        status, calls = self.notified_run(("resources",))
+        self.assertEqual(status, 0)
+        self.assertEqual(len(calls), 1)
+        argv, text = calls[0]
+        self.assertEqual(argv[argv.index("--to") + 1], "resources")
+        self.assertEqual(argv[argv.index("--from") + 1], tmp_sweep.CLEANER_SENDER)
+        self.assertIn(self.listing, text)
+        self.assertIn("removal-by-hand.md", text)
+
+    def test_no_holder_gets_no_notice(self) -> None:
+        status, calls = self.notified_run(())
+        self.assertEqual(status, 0)
+        self.assertEqual(calls, [])
+
+    def test_a_failed_notice_fails_the_run(self) -> None:
+        self.now = self.now + 6 * DAY
+        _ = write(self.tmp / "shots" / "1.png")
+        with (mock.patch.object(tmp_sweep, "scratch_cleaners", return_value=(("resources",), [])),
+              mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("send.py", 5)),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            status = tmp_sweep.run(False, self.now, self.roots(), str(self.proc), notify_cleaners=True)
+        self.assertEqual(status, 1)
+        self.assertIn(f"{tmp_sweep.SCRATCH_CLEANER} notice to resources", errors.getvalue())
+
+    def test_holders_are_live_units_that_name_the_duty(self) -> None:
+        holder = self.unit_row("resources", f'"{tmp_sweep.SCRATCH_CLEANER}"')
+        other = self.unit_row("builds", '"nightly-review"')
+        with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((holder, other))):
+            self.assertEqual(tmp_sweep.scratch_cleaners(), (("resources",), []))
 
 
 class RunFolderTests(TmpSweepCase):
