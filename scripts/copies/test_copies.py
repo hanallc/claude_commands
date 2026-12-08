@@ -1199,7 +1199,7 @@ class RemoteMirrorLeaseTests(unittest.TestCase):
                     inherited.append(os.dup(descriptor))
             return 0
 
-        with mock.patch.dict(os.environ, {"TMPDIR": str(root), copy_record.ROOT_ENV: str(scratch_root)}):
+        with mock.patch.dict(os.environ, {**private_copy_config(root).environment, "TMPDIR": str(root)}):
             try:
                 with (mock.patch.object(build_folders, "is_fixed_build_folder", return_value=True),
                       mock.patch.object(copies, "run_mirror_receiver", side_effect=transfer)):
@@ -1241,7 +1241,7 @@ class RemoteMirrorLeaseTests(unittest.TestCase):
             finally:
                 events.append("release")
 
-        with (mock.patch.dict(os.environ, {"TMPDIR": str(root), copy_record.ROOT_ENV: str(scratch_root)}),
+        with (mock.patch.dict(os.environ, {**private_copy_config(root).environment, "TMPDIR": str(root)}),
               mock.patch.object(build_folders, "mac_mirror_hold", group),
               mock.patch.object(copies, "local_mirror_lease", legacy),
               mock.patch.object(build_folders, "is_fixed_build_folder", return_value=True),
@@ -1255,7 +1255,7 @@ class RemoteMirrorLeaseTests(unittest.TestCase):
         mirror = root / "repo"
         mirror.mkdir(parents=True)
         stage = root / ".removing-1-0123456789abcdef"
-        with (mock.patch.dict(os.environ, {"TMPDIR": str(temp), copy_record.ROOT_ENV: str(root)}),
+        with (mock.patch.dict(os.environ, {**private_copy_config(temp).environment, "TMPDIR": str(temp)}),
               mock.patch.object(build_folders, "removal_stage_path", return_value=stage),
               mock.patch.object(copies, "_open_checked_mirror_lock") as legacy):
             names = copies.mirror_publication_names(mirror, stage)

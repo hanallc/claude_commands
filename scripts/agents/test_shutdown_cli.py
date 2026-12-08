@@ -4904,22 +4904,85 @@ fi
     def test_retirement_removes_only_its_remote_mirrors(self) -> None:
         mine = copies.RemoteMirror(str(self.unit_staff_id), copies.SelectedRepository("hana"), "mac", "mirror/alpha", "alpha-session")
         other = copies.RemoteMirror("beta-unit", copies.SelectedRepository("hana"), "mac", "mirror/beta", "beta-session")
-        with fake_remote_removal((mine, other)) as remove:
+
+        def probe_leases(_previous: staff.StaffId, _owner: staff.StaffId) -> None:
+            with self.assertRaises(copies.BusyRemoteMirror), copies.remote_lease(mine):
+                self.fail("Retirement released the unit's mirror lease before it moved List items.")
+            with copies.remote_lease(other):
+                pass
+
+        with (fake_remote_removal((mine, other)) as remove,
+              mock.patch.object(shutdown, "retirement_move_list_items", side_effect=probe_leases) as move_items):
             code, output = self.retire()
         self.assertEqual(code, 0, output)
+        move_items.assert_called_once()
         remove.assert_called_once_with(mine)
         self.assertEqual(copies.owned_remote_mirrors("beta-unit"), [other])
 
-    def test_retirement_refuses_a_busy_remote_mirror_before_worktree_removal(self) -> None:
+    def test_retirement_refuses_a_busy_remote_mirror_without_changing_the_unit(self) -> None:
+        row = staff.by_id(self.unit_staff_id)
+        assert row is not None
+        self.check_busy_mirror_refusal(row)
+
+    def test_remote_retirement_refuses_a_busy_mirror_without_writing_a_forwarding_journal(self) -> None:
+        row = self.move_to_other_machine()
+        self.check_busy_mirror_refusal(row)
+        journal = self.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json"
+        self.assertFalse(journal.exists())
+
+    def check_busy_mirror_refusal(self, row: staff.StaffRow) -> None:
+        staff_before = staff.authority_snapshot()
+        sessions_before = self.claude.copy()
         mirror = copies.RemoteMirror(str(self.unit_staff_id), copies.SelectedRepository("hana"), "mac", "mirror/alpha", "alpha-session")
         copies.register_remote(mirror)
-        with copies.remote_lease(mirror):
+        with (copies.remote_lease(mirror), mock.patch.object(copies, "remove_remote_mirror") as remove,
+              mock.patch.object(shutdown, "retirement_move_list_items") as move_items):
             code, output = self.retire()
         self.assertEqual(code, 1, output)
         self.assertIn("alpha-session", output)
         self.assertIn("mirror/alpha", output)
+        self.assertEqual(staff.by_id(row.id), row)
+        self.assertEqual(staff.authority_snapshot().rows, staff_before.rows)
+        self.assertEqual(staff.authority_snapshot().retirement_cleanup, staff_before.retirement_cleanup)
+        self.assertEqual(self.claude, sessions_before)
+        self.assertEqual(self.stops(), [])
+        self.assertFalse(shutdown.retirement_journal(row).exists())
         self.assertTrue(self.worktree.exists())
         self.assertTrue(copies.remote_record_path(mirror).exists())
+        move_items.assert_not_called()
+        remove.assert_not_called()
+
+    def test_retirement_can_retry_copy_cleanup_after_a_remote_removal_fails(self) -> None:
+        row = staff.by_id(self.unit_staff_id)
+        assert row is not None
+        mirror = copies.RemoteMirror(str(row.id), copies.SelectedRepository("hana"), "mac", "mirror/alpha", "alpha-session")
+        with fake_remote_removal((mirror,)) as remove:
+            with mock.patch.object(copies, "remove_remote_mirror", side_effect=copies.CopyError("fixture mirror removal failed")):
+                code, output = self.retire()
+            self.assertEqual(code, 0, output)
+            self.assertIn("Copy cleanup is incomplete: fixture mirror removal failed", output)
+            self.assertIsNone(staff.by_id(row.id))
+            self.assertTrue(shutdown.retirement_journal(row).exists())
+            self.assertTrue(self.worktree.is_dir())
+            self.assertTrue(copies.remote_record_path(mirror).exists())
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        remove.assert_called_once_with(mirror)
+        self.assertFalse(shutdown.retirement_journal(row).exists())
+        self.assertFalse(self.worktree.exists())
+
+    def test_remote_retirement_can_retry_by_staff_id_without_a_forwarding_journal(self) -> None:
+        row = self.move_to_other_machine()
+        with mock.patch.object(copies, "remove_trees", side_effect=copies.CopyError("fixture copy failure")):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertIn("Cleanup journal retained", output)
+        self.assertIsNone(staff.by_id(row.id))
+        shutdown.retirement_journal(row).unlink()
+        code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertIn("alpha retired", output)
+        self.assertFalse(self.worktree.exists())
 
     def retire_with_mirror_diagnostic(self) -> tuple[int, str, str]:
         run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)

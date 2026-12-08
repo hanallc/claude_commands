@@ -2245,6 +2245,23 @@ class OrdinaryCopyRemoval:
 ORDINARY_COPY_REMOVAL = OrdinaryCopyRemoval()
 
 
+@contextmanager
+def hold_retirement_mirror_leases(owner: str) -> Generator[None]:
+    """Reserve the owner's mirrors before retirement changes staff or sessions."""
+    with ExitStack() as locks:
+        try:
+            mirrors = frozenset(owned_remote_mirrors(owner))
+            for mirror in sorted(mirrors, key=remote_record_path):
+                _ = locks.enter_context(remote_lease(mirror))
+        except (CopyError, OSError) as error:
+            raise RemoteMirrorKept(str(error)) from error
+        token = _retirement_mirror_leases.set(mirrors)
+        try:
+            yield
+        finally:
+            _retirement_mirror_leases.reset(token)
+
+
 def remove_trees(owner: str, repo: RepositoryScope = ALL_REPOSITORIES, *,
                  retirement: staff.RetiredCopyCleanupRequest | OrdinaryCopyRemoval = ORDINARY_COPY_REMOVAL) -> None:
     """Remove an owner's idle trees within the selected repository scope."""
@@ -2264,7 +2281,8 @@ def remove_trees(owner: str, repo: RepositoryScope = ALL_REPOSITORIES, *,
         mirrors: list[RemoteMirror] = []
         for mirror in owned_mirrors:
             try:
-                locks.enter_context(remote_lease(mirror))
+                if mirror not in _retirement_mirror_leases.get():
+                    _ = locks.enter_context(remote_lease(mirror))
                 with suppress(FileNotFoundError):
                     if read_remote_registration(remote_record_path(mirror)) == mirror:
                         mirrors.append(mirror)
@@ -2518,6 +2536,9 @@ class RemoteMirror:
     removal: RemoteRemoval = RemoteRemoval.KEEP
     task: str = ""
     retirement: staff.RetiredCopyCleanupRequest | OrdinaryCopyRemoval = ORDINARY_COPY_REMOVAL
+
+
+_retirement_mirror_leases: ContextVar[frozenset[RemoteMirror]] = ContextVar("retirement_mirror_leases", default=frozenset())
 
 
 @dataclass(frozen=True)
