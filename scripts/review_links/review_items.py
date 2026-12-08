@@ -38,6 +38,9 @@ from scripts.review_links.question_path import NoLaterTime as NoLaterTime
 from scripts.review_links import question_path, efficiency_reviews, for_you, new_item_dialog, review_events, review_later, review_submissions
 from scripts.review_links import reply_proofs
 from scripts.review_links.review_events import ReviewLog as ReviewLog, ReviewMark
+from scripts.review_links.validation_log import (
+    LegacyValidationLog as LegacyValidationLog, ValidationLogStart as ValidationLogStart,
+)
 
 
 def source_stamp(path: Path) -> record_store.FileStamp:
@@ -1240,15 +1243,6 @@ def list_reply(item: ReviewItem) -> str:
     return ''
 
 
-@dataclass(frozen=True)
-class ValidationLogStart:
-    first_result_index: int
-
-
-class LegacyValidationLog(StrEnum):
-    MOVE_MARKER = 'use the List move entry'
-
-
 def validation_request_words(feedback: str) -> str:
     return 'validate' + (': ' + feedback if feedback else '')
 
@@ -1380,8 +1374,7 @@ def question_record_key(record: update_registration.QuestionRecord) -> str:
     return update_registration.staff_question_source_key(record)
 
 
-def investigation_record_key(record: investigation.Investigation) -> str:
-    return f"investigation/{record.owner}/{record.id}"
+investigation_record_key = investigation.investigation_record_key
 
 
 def proposal_record_key(path: Path) -> str:

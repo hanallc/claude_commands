@@ -35,6 +35,7 @@ from scripts.production import (
     staff, the_list, tidy_wrapped, unrouted_alert, update_registration,
 )
 from scripts.production.issues import Issue
+from scripts.review_links import list_question_delivery
 from scripts.review_links import (
     answer_sources, change_browser, change_page, image_store, images, list_draft, list_page, new_item_dialog,
     question_path, question_record, reply_proofs,
@@ -526,7 +527,7 @@ class AnswerSourceTests(unittest.TestCase):
                 item, = (item for item in the_list.records(KEEPER.id)
                          if item.native_question == the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, key))
                 status = change_page.DeliveryStatus(self.review)
-                _ = the_list.ask_question(KEEPER.id, item.id,
+                _ = list_question_delivery.ask_question(KEEPER.id, item.id,
                     the_list.PageRequest(f"studio-{close.__name__}", "question", "Which layout fits?"), status)
                 waiting = the_list.load(KEEPER.id, item.id)
                 self.assertTrue(the_list.has_open_followup(waiting))
@@ -582,7 +583,7 @@ class AnswerSourceTests(unittest.TestCase):
 
                 if newer_ask:
                     status = change_page.DeliveryStatus(self.review)
-                    _ = the_list.ask_question(KEEPER.id, item.id,
+                    _ = list_question_delivery.ask_question(KEEPER.id, item.id,
                         the_list.PageRequest(f"newer-{close.__name__}", "question", "What should we test next?"), status)
                     current = the_list.load(KEEPER.id, item.id)
                     followup, = (question for question in current.questions if question.answer is None)
@@ -607,7 +608,7 @@ class AnswerSourceTests(unittest.TestCase):
                 key = review_items.question_record_key(record)
                 item, = (item for item in the_list.records(KEEPER.id)
                          if item.native_question == the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, key))
-                _ = the_list.ask_question(KEEPER.id, item.id,
+                _ = list_question_delivery.ask_question(KEEPER.id, item.id,
                     the_list.PageRequest(f"studio-{close.__name__}", "question", "How long?"), status)
                 with patch.object(update_registration, "review_console_reply", return_value=console_text.Settled("Two minutes.")), redirect_stdout(io.StringIO()):
                     update_registration.reply(scope, title, "Two minutes.")
@@ -1167,7 +1168,7 @@ class AnswerSourceTests(unittest.TestCase):
                 answering = answer.submit(change_browser.submit_question, question, "answer", "Use plan A.", status,
                                           save=change_browser.SelectedQuestionSave())
                 self.assertTrue(at_owner.wait(timeout=3))
-                asking = ask.submit(the_list.ask_question, KEEPER.id, item.id, request, status)
+                asking = ask.submit(list_question_delivery.ask_question, KEEPER.id, item.id, request, status)
                 self.assertTrue(at_delivery.wait(timeout=3))
             finally:
                 proceed.set()
@@ -3323,7 +3324,7 @@ class AnswerSourceTests(unittest.TestCase):
         item = the_list.load(destination.keeper, f"L{destination.number}")
         self.assertIs(item.state, the_list.ItemState.WORKING)
         with patch.object(change_page, "send_question") as send:
-            delivery = the_list.ask_question(KEEPER.id, item.id,
+            delivery = list_question_delivery.ask_question(KEEPER.id, item.id,
                 the_list.PageRequest("followup", "question", "What did the check show?"),
                 change_page.DeliveryStatus(self.review))
             send.assert_not_called()

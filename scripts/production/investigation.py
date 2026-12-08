@@ -213,6 +213,10 @@ class Investigations(record_store.NumberedRecords):
                 _held_recipients.reset(token)
 
 
+def investigation_record_key(record: Investigation) -> str:
+    return f"investigation/{record.owner}/{record.id}"
+
+
 def _store(owner: staff.StaffId) -> Investigations:
     store = Investigations(owner, "investigations", "I", "investigation", InvestigationError)
     _ = store.folder()

@@ -64,6 +64,8 @@ from scripts.review_links.console_paths import CONSOLE_FOLDER as CONSOLE_FOLDER
 from scripts.review_links import (console_theme, delivery_stops, image_store, new_item_dialog, page_frame, picture_links,
                                   question_record, review_events, reply_tokens, review_link, staff_names)
 from scripts.review_links.question_record import AnswerRefused as AnswerRefused
+from scripts.review_links.review_keys import REVIEW_DELIVERY_KEY_PREFIX as REVIEW_DELIVERY_KEY_PREFIX
+from scripts.review_links.review_keys import review_delivery_key as review_delivery_key
 from scripts.review_links.review_items import (
     CompletedFeedback as CompletedFeedback, OpenFeedback as OpenFeedback, ReviewItem, NO_SAVED_CHANGE_ANSWERER,
     change_on_list, decode_change_delivery, read_change_delivery, validation_recipients, validation_request_words,
@@ -76,7 +78,6 @@ BROWSER_MANIFEST = ".review-link-browser.json"
 SEND_ERRORS = (OSError, RuntimeError, subprocess.SubprocessError)
 SENDER = Path(__file__).stem
 DELIVERY_PREFIX = ".review-link-delivery-"
-REVIEW_DELIVERY_KEY_PREFIX = "review:"
 REVIEW_ASK_LEAD = "From the user (via Review), Ask question: "
 ASK_REPLY_HEADING = "\nAnswer with this command:\n"
 CURRENT_ASK_REPLY_HEADING = "\nAnswer the current question with this command:\n"
@@ -3210,12 +3211,6 @@ class UnconfirmedDelivery(DeliveryFailure):
     """The sender has no final result for this recipient."""
 
     needs_staff_receipt: bool = False
-
-
-def review_delivery_key(source: Path, row: str, attempt: str, *, purpose: str = "message") -> str:
-    """Identify one send across retries and server restarts."""
-    identity = json.dumps((str(source.resolve()), row, attempt, purpose))
-    return REVIEW_DELIVERY_KEY_PREFIX + hashlib.sha256(identity.encode()).hexdigest()
 
 
 def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], message: str | Callable[[], OutboundReviewMessage], tries: int,
