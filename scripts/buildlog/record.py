@@ -1368,6 +1368,19 @@ def sweep_trim(folder: str, bytes_freed: int, extent: Literal["whole", "partial"
     })
 
 
+def folder_check(reason: str, cwd: str, at: float) -> None:
+    """Record one Cargo call that folders.check=enforce would refuse. A failed write goes to the error log."""
+    host = store.host_name()
+    try:
+        store.append_line(store.host_file(host, at), {
+            "kind": "folder_check", "v": RECORD_VERSION,
+            "id": f"{host}-{time.time_ns()}", "host": host, "at": store.utc_iso(at),
+            "reason": reason, "cwd": cwd,
+        })
+    except OSError:
+        store.note_error("folder_check record")
+
+
 class HandMadeFile(TypedDict):
     """A file that the model check read, with its sha256 at the check and at run start."""
     path: str
