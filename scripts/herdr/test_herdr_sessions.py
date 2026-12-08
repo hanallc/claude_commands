@@ -829,8 +829,9 @@ class StandaloneLaunchTests(unittest.TestCase):
 
         _ = self.enterContext(patch.object(herdr.Herdr, "result", autospec=True, side_effect=result))
         configuration = self.enterContext(scratch_accounts_config())
-        _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/script_prompts.conf",
-                                     configuration / "script_prompts.conf")
+        templates = Path(__file__).resolve().parents[2] / "config"
+        _ = copy_config_file_fixture(templates / "script_prompts.conf", configuration / "script_prompts.conf")
+        _ = copy_config_file_fixture(templates / "machines.conf", configuration / "machines.conf")
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {"CLAUDE_CONFIG_DIR": ""}))
         self.responses = {"default": {"stdout": json.dumps({"result": {
             "workspaces": [], "workspace": {"workspace_id": "w1"}, "root_pane": {"pane_id": "w1:p1"}, "tab": {"tab_id": "w1:t1"}, "tabs": [], "panes": [],
