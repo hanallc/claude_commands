@@ -67,7 +67,7 @@ def settled_as_given(text: str, _kind: str, *, key: review.QuestionKey) -> check
 def rewriting_reader(simple: str) -> Generator[list[str]]:
     """Refuse each Console draft but `simple`, and give `simple` as the rewrite (List 2495).
 
-    The list holds each draft that the reader saw.
+    The list holds the drafts and rewrites that the reader checked.
     """
     seen: list[str] = []
 
@@ -76,9 +76,13 @@ def rewriting_reader(simple: str) -> Generator[list[str]]:
         return (review.QuestionAccepted(words) if words == simple
                 else review.QuestionReviewFailed(words, ("Write it simply.",)))
 
+    def check_rewrite(_context: review.QuestionReview, words: str, *, original: review.ConsoleDraft) -> bool:
+        seen.append(words)
+        return words == simple and original.full_text != words
+
     with (patch.object(review, "review_question", new=read),
           patch.object(review, "rewrite_console_text", return_value=review.ConsoleDraft(simple)),
-          patch.object(review, "console_rewrite_passes", return_value=True),
+          patch.object(review, "console_rewrite_passes", new=check_rewrite),
           patch.object(review, "rewrite_question", return_value=simple)):
         yield seen
 
