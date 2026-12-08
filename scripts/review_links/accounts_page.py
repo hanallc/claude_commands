@@ -1373,7 +1373,10 @@ def _move_form_document_jobs(reading: accounts.StatusReading, record: staff.Staf
     jobs = observed.document_workers.copy()
     for row in reading.rows:
         folder = Path(row.folder).expanduser()
-        worker_states = counts.get((folder, "workers"), {}).copy()
+        worker_states: dict[str, session_state.SessionState] = {
+            identity: state for identity, state in observed.counts.get((folder, "workers"), {}).items()
+            if identity in jobs or development_roles.is_test_role(names.get((folder, identity), ""))
+        }
         for session in row.sessions:
             identity = session["session"]
             member = record.by_current_session(identity)
@@ -1381,6 +1384,7 @@ def _move_form_document_jobs(reading: accounts.StatusReading, record: staff.Staf
                 continue
             worker_states[identity] = session["state"]
             names[folder, identity] = member.name
+            _ = models.pop((folder, identity), None)
             for model, model_sessions in row.model_names_by_role.get("workers", {}).items():
                 if isinstance(model, accounts.ObservedSessionModel) and member.name in model_sessions.names:
                     models[folder, identity] = model
@@ -1388,13 +1392,14 @@ def _move_form_document_jobs(reading: accounts.StatusReading, record: staff.Staf
                 role = member.role.value.removeprefix("astra-")
                 if role == "designer" or role == "reviewer":
                     jobs[identity] = accounts.DocumentJobSession(role, member.name)
-        if worker_states:
-            counts[folder, "workers"] = worker_states
+        counts[folder, "workers"] = worker_states
     return replace(observed, counts=counts, models=models, model_session_names=names, document_workers=jobs)
 
 
-def _document_role_row(row: accounts.StatusRow, observed: accounts.LocalRoleSessions) -> accounts.StatusRow:
-    if row.tool == "claude" and observed.claude_registry_unreadable:
+def _document_role_row(row: accounts.StatusRow, observed: accounts.LocalRoleSessions, *,
+                       classify_live_workers: bool = False) -> accounts.StatusRow:
+    unreadable_claude = row.tool == "claude" and observed.claude_registry_unreadable
+    if unreadable_claude and not classify_live_workers:
         return row
     names = row.named_sessions_by_role.copy()
     models = row.models_by_role.copy()
@@ -1406,7 +1411,7 @@ def _document_role_row(row: accounts.StatusRow, observed: accounts.LocalRoleSess
     ordinary = observed.counts.get((folder, "workers"), {}).copy()
     separated: dict[str, dict[str, session_state.SessionState]] = {}
     for identity, job in observed.document_workers.items():
-        if identity in ordinary:
+        if identity in ordinary and (not unreadable_claude or not development_roles.is_test_role(job.name)):
             separated.setdefault(job.role, {})[identity] = ordinary.pop(identity)
     if separated and "workers" in roles:
         separated["workers"] = ordinary
@@ -2189,12 +2194,14 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
         reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
     private_move = serve_move_form or not isinstance(document_jobs, DocumentJobDisplay) or isinstance(profile_revision, int)
     observed = reading.local_sessions
-    if isinstance(document_jobs, staff.StaffSnapshot):
-        document_jobs = _move_form_document_jobs(reading, document_jobs)
+    record = document_jobs if isinstance(document_jobs, staff.StaffSnapshot) else None
+    if record is not None:
+        document_jobs = _move_form_document_jobs(reading, record)
     elif isinstance(document_jobs, DocumentJobDisplay) and isinstance(observed, accounts.LocalRoleSessions) and observed.document_workers:
         document_jobs = observed
     if isinstance(document_jobs, accounts.LocalRoleSessions):
-        reading = replace(reading, rows=tuple(_document_role_row(row, document_jobs) for row in reading.rows))
+        reading = replace(reading, rows=tuple(_document_role_row(row, document_jobs, classify_live_workers=record is not None)
+                                              for row in reading.rows))
     try:
         cleared = cleared_quotas(quota_state(review_link.review_root()))
         alerts = active_quotas(accounts.weekly_quotas(reading.rows), quota_alert_settings(), cleared)

@@ -767,9 +767,11 @@ class AccountsPageTests(unittest.TestCase):
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
         if self._testMethodName in (
             self.test_live_astra_designer_appears_in_the_move_form_designer_column.__name__,
+            self.test_move_form_classifies_live_workers_with_an_unreadable_claude_registry.__name__,
             self.test_document_jobs_show_local_counts_and_names_independently_of_the_peer.__name__,
         ):
             _ = write_accounts_console_config(configuration)
+            _ = cast(object, self.enterContext(patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(scratch / "showrunners")})))
             _ = self.enterContext(patch.object(accounts_page, "active_faults", return_value=""))
             _ = self.enterContext(patch.object(github_unlock, "read_all", return_value=()))
             _ = self.enterContext(patch.object(login_sittings, "login_requests",
@@ -5600,11 +5602,15 @@ window.accountsMoveAdapter={
                                   unit_type=staff.UnitDetails("direct"))
         worker = staff.StaffRow(staff.StaffId(str(uuid4())), "worker", "fixture-designer", staff.ReportsTo(director.id),
                                 current_session=staff.StaffId(str(uuid4())), role=staff.KnownWorkerRole("astra-designer"))
+        stale = replace(worker, id=staff.StaffId(str(uuid4())), name="fixture-removed-worker",
+                        current_session=staff.StaffId(str(uuid4())))
         model = accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh")
         home = self.review_root.parent / "codex1"
-        observed = accounts.LocalRoleSessions({(home, "workers"): {worker.current_session: "busy"}}, {}, (), (), (),
-                                              False, frozenset(), models={(home, worker.current_session): model},
-                                              model_session_names={(home, worker.current_session): worker.name})
+        workers = (worker, stale)
+        observed = accounts.LocalRoleSessions(
+            {(home, "workers"): {member.current_session: "busy" for member in workers}}, {}, (), (), (), False,
+            frozenset(), models={(home, member.current_session): model for member in workers},
+            model_session_names={(home, member.current_session): member.name for member in workers})
         row = replace(status_row("codex1"), tool="codex", folder=str(home), roles=("workers",))
         rows, _ = accounts._count_role_sessions((row,), observed)  # pyright: ignore[reportPrivateUsage]
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, local_sessions=observed)
@@ -5631,6 +5637,28 @@ window.accountsMoveAdapter={
         self.assertIn('id="model-count-gpt-6.2-astra-xhigh-designer" tabindex="0"'
                       + ' aria-label="1: fixture-designer"', markup)
         self.assertNotIn('id="model-count-gpt-6.2-astra-xhigh-workers"', markup)
+        self.assertNotIn(stale.name, markup)
+
+    def test_move_form_classifies_live_workers_with_an_unreadable_claude_registry(self) -> None:
+        director = staff.StaffRow(staff.StaffId(str(uuid4())), "unit", "fixture-director", staff.StaffRoot(),
+                                  current_session=staff.StaffId(str(uuid4())), unit_type=staff.UnitDetails("direct"))
+        workers = tuple(staff.StaffRow(staff.StaffId(str(uuid4())), "worker", f"fixture-{role}",
+            staff.ReportsTo(director.id), current_session=staff.StaffId(str(uuid4())), role=staff.KnownWorkerRole(role))
+            for role in ("astra-designer", "astra-reviewer"))
+        home = self.review_root.parent / ".claude1"
+        row = replace(status_row("claude1"), folder=str(home), roles=("workers",),
+                      role_counts=(accounts.UnknownRoleCounts(),), sessions=tuple(
+                          accounts.AccountSessionDocument(session=worker.current_session, state="busy") for worker in workers))
+        observed = accounts.LocalRoleSessions({}, {}, (), (), (), True, frozenset())
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT,
+                                         claude_registry_unreadable=True, local_sessions=observed)
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(quota_state, "no_worker_mode", return_value=False)):
+            markup = accounts_page.page(document_jobs=staff.StaffSnapshot((director, *workers)), serve_move_form=True).decode()
+        for role in ("designer", "reviewer"):
+            with self.subTest(role=role):
+                self.assertIn(f'data-model-sort="{role}"', markup)
+                self.assertIn(f'aria-label="1: fixture-astra-{role}" data-model-sessions="fixture-astra-{role}"', markup)
 
     def test_document_jobs_show_local_counts_and_names_independently_of_the_peer(self) -> None:
         models = Path(os.environ["MODELS_CONFIG_FILE"])
