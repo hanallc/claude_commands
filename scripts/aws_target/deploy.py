@@ -1269,6 +1269,13 @@ class Deployment:
             raise DeploymentRefused('the scaler key works; IAM could not remove every old key') from None
 
 
+    def remove_hana_snapshots(self, *, approve_destroy: bool = False) -> None:
+        self._check_credentials()
+        settings = read_deployment_settings(self.settings_path)
+        lock = self._require_account_stack('remove-hana-snapshots') if approve_destroy else nullcontext()
+        with lock:
+            teardown.remove_old_hana_snapshots(self._api(settings), approve_destroy=approve_destroy)
+
     def remove_images(self, *, approve_destroy: bool = False) -> bool:
         """Boot gates from the official image and delete the saved gate and former builder images."""
         if not approve_destroy:
@@ -2764,7 +2771,7 @@ def main() -> int:
         with step('aws-trial', 'running the trial', settings_path):
             return aws_trial.main(sys.argv[2:], settings_path, target_config.ssh_target_state_directory('aws'))
     parser = argparse.ArgumentParser(description=__doc__, epilog=aws_test_identity.CONSOLE_SETUP)
-    _ = parser.add_argument('command', choices=('gpu-size-trial', 'secrets', 'up', 'down', 'retire-gate-regions', 'remove-images', 'prices', 'quota-request', 'quota-status', 'probe-status', 'prepare', 'gate-image', 'apply', 'plan-identity', 'test-identity', 'cloudtrail-export'),
+    _ = parser.add_argument('command', choices=('gpu-size-trial', 'secrets', 'up', 'down', 'retire-gate-regions', 'remove-images', 'prices', 'quota-request', 'quota-status', 'probe-status', 'prepare', 'gate-image', 'apply', 'plan-identity', 'test-identity', 'cloudtrail-export', 'remove-hana-snapshots'),
                             help='Use quota-status to read Spot quotas with the plan key. Use quota-request to request increases with the admin key.')
     _ = parser.add_argument('trial_action', nargs='?', choices=('run',))
     _ = parser.add_argument('--trial-folder', type=Path)
@@ -2853,6 +2860,8 @@ def main() -> int:
             return 0 if deploy.remove_images(approve_destroy=args.approve_destroy) else 1
         elif args.command == 'prices':
             deploy.prices()
+        elif args.command == 'remove-hana-snapshots':
+            deploy.remove_hana_snapshots(approve_destroy=args.approve_destroy)
         elif args.command == 'quota-request':
             return 0 if deploy.quota_request() else 1
         elif args.command == 'gate-image':
