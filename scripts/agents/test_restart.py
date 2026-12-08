@@ -6146,6 +6146,28 @@ class CodeModeTakeoverTests(RestartTestCase):
             self.assertNotIn(code_mode.CODE_MODE_ENV, normal.environment)
             self.assertIn("--remote-control", normal.arguments)
 
+    def test_claude_profile_rollback_uses_the_source_conversation_mode(self) -> None:
+        name = "i1716-00e4a339-5-source-profile"
+        row = fixture_member("showrunner", name=name, doc=staff.LiveDoc(remote.local_machine(), self.document))
+        row = staff.set_home(row.id, staff.SessionHome(self.account))
+        source = row.current_session
+        row = staff.update_current_session(source, self.takeover_session)
+        original = models_registry.LaunchSettings("claude", "opus", "high", "")
+        transcript = self.transcript(source)
+        transcript.parent.mkdir(parents=True)
+        with patch.object(shutdown_record, "launch_folder", return_value=(remote.local_machine(), self.folder)):
+            for saved_mode in (False, True):
+                with self.subTest(saved_mode=saved_mode):
+                    role_mode = "false" if saved_mode else "true"
+                    _ = write_registry(models_registry.registry_path(),
+                                       {"roles": {f"showrunner.{name}.code_mode": role_mode}}, update=True)
+                    write_text_atomic(transcript, json.dumps({"type": "repl-mode", "replMode": saved_mode}) + "\n")
+                    launch = restart.prepare_profile_switch(row, staff.initial_snapshot(), original, "claude2", "fixture",
+                                                            source_session=source)
+                    self.assertEqual(launch.arguments[:2], ("--resume", source))
+                    self.assertEqual(code_mode.CODE_MODE_ENV in launch.environment, saved_mode)
+                    self.assertEqual("--remote-control" in launch.arguments, not saved_mode)
+
     def transcript(self, identity: str) -> Path:
         return self.account / "projects" / worktree_links.project_folder(self.folder) / f"{identity}.jsonl"
 

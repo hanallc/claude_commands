@@ -1140,7 +1140,13 @@ class StandaloneLaunchTests(unittest.TestCase):
         self.assertEqual(self.agent_starts(), [])
 
     def test_resume_starts_a_code_mode_takeover_and_binds_the_new_session_before_the_prompt(self) -> None:
-        from scripts.agents import code_mode
+        self.check_code_mode_takeover()
+
+    def test_resume_keeps_the_prompt_file_in_the_code_mode_takeover(self) -> None:
+        self.check_code_mode_takeover("Review the staging log.\nThen report the outcome.\n")
+
+    def check_code_mode_takeover(self, extra_prompt: str = "") -> None:
+        from scripts.agents import code_mode, stop_resume
 
         account = self.numbered_account()
         document = self.root / "production.md"
@@ -1157,6 +1163,11 @@ class StandaloneLaunchTests(unittest.TestCase):
         original = '{"type":"user","message":{"role":"user","content":"Previous work"}}\n'
         transcript.parent.mkdir(parents=True)
         write_text_atomic(transcript, original)
+        options: list[str] = []
+        if extra_prompt:
+            prompt_file = self.root / "prompt"
+            write_text_atomic(prompt_file, extra_prompt)
+            options.extend(("--prompt-file", str(prompt_file)))
         self.destination()
 
         def launch(session: str, destination: herdr.NewTab, prepared: herdr.PreparedAgentEnvironment,
@@ -1176,16 +1187,21 @@ class StandaloneLaunchTests(unittest.TestCase):
             self.assertIn(f"Take over session {old}.", opening.text)
             self.assertIn(str(transcript), opening.text)
             self.assertIn(str(run), opening.text)
+            if extra_prompt:
+                self.assertTrue(opening.text.endswith("\n\n" + extra_prompt))
             self.assertEqual(staff.by_id(row.id), row)
             _ = opening.before_prompt(herdr.SessionTranscript(account, fresh))
             self.assertEqual(staff.authority_snapshot().by_id(row.id), replace(row, current_session=fresh))
+            pending = stop_resume.pending_director_opening(row)
+            assert isinstance(pending, code_mode.PendingDirectorOpening)
+            self.assertEqual(pending.text, opening.text)
             return herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(timezone.utc)))
 
         with (patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
               patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
               patch.object(herdr, "launch_prepared_agent", side_effect=launch) as started):
             result = self.call("resume", row.name, "--session-id", old, "--cwd", str(self.root),
-                               "--config-dir", str(account), "--", "--remote-control", "old name")
+                               "--config-dir", str(account), *options, "--", "--remote-control", "old name")
             self.assertEqual(result, (0, ""))
         started.assert_called_once()
         self.assertEqual(transcript.read_text(), original)

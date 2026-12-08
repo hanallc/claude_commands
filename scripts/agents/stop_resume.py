@@ -195,7 +195,8 @@ def _takeover_text(opening: str, session: str, transcript: Path, run: str) -> st
 
 def code_mode_opening(row: StaffRow, record: StaffSnapshot, folder: Path, home: Path, switch: code_mode.CodeModeSwitch, *,
                       source_pane: code_mode.TakeoverSourcePane | code_mode.NoTakeoverSourcePane =
-                      code_mode.NoTakeoverSourcePane.CURRENT, pause_notice: str = "") -> herdr.OpeningPrompt:
+                      code_mode.NoTakeoverSourcePane.CURRENT, pause_notice: str = "", extra_prompt: str = ""
+                      ) -> herdr.OpeningPrompt:
     """Bind the new session before sending its role opening."""
     if row.kind == "unit":
         opening = _unit_takeover_opening(row, record, folder)
@@ -207,6 +208,8 @@ def code_mode_opening(row: StaffRow, record: StaffSnapshot, folder: Path, home: 
     text = _takeover_text(opening, row.current_session, switch.transcript, run)
     if isinstance(row.paused, staff.Paused):
         text += "\n" + (pause_notice or paused_message(row.paused))
+    if extra_prompt:
+        text += "\n\n" + extra_prompt
     since = datetime.now(timezone.utc)
     path = _director_opening_path(row)
 
@@ -1722,14 +1725,12 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
         if not isinstance(destination, herdr.StoppedConversation):
             return ProfileSwitchPending("the failed destination has no stop proof")
     launch = restart.prepare_profile_switch(replace(current, home=source.home), record, original, label, operation,
-                                            resume_source=True)
+                                            source_session=source.current_session)
     work = cast(restart.ProfileWorkState, json.loads(path.with_suffix(".work.json").read_text(encoding="utf-8")))
     handoff = work.get("berth")
     if isinstance(handoff, dict):
         phase_reservation.verify_phase_handoff(source, handoff)
         launch = restart.retain_profile_berth(launch, handoff)
-    if current.current_session != source.current_session:
-        launch = restart.resume_proved_profile_destination(launch, source.current_session)
     client = herdr.Herdr(herdr.shared_session())
     if not journal.pane:
         pane = restart.profile_switch_pane(launch, client)

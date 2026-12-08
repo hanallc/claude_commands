@@ -1222,6 +1222,66 @@ class AddUnitLaunchTests(AddUnitTestCase):
         processes.assert_called_with(replacement)
         self.assertIn(f"attached {replacement} as alpha: one process, pid 202", result.stdout)
 
+    def test_resume_original_id_finishes_the_bound_takeover_opening(self) -> None:
+        from scripts.agents import stop_resume
+
+        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
+        home = Path(self.env["HOME"]) / ".claude2"
+        with patch.dict(os.environ, self.env):
+            row = unit_membership(self.production_name, "alpha")
+            row = staff.set_home(row.id, staff.SessionHome(home))
+            production = read_production(self.production_name)
+        assert isinstance(row.worktree, staff.PresentWorktree)
+        source = row.current_session
+        replacement = fixture_runtime_id("resume-takeover-replacement")
+        transcript = home / "projects" / "fixture" / f"{source}.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(transcript, '{"type":"repl-mode","replMode":false}\n')
+        key = "unit.alpha.code_mode"
+        _ = write_registry(self.agent_config, {"roles": {key: "true"}}, update=True)
+        self.env["SHUTDOWN_STATE_DIR"] = str(self.root / "shutdown")
+        pending = add_unit.opening_record(production, "alpha")
+        prompts: list[str] = []
+
+        def start(_host: str, _space: str, _title: str, _cwd: str, _environment: dict[str, str], *,
+                  opening: object, **_options: object) -> herdr.AgentLaunched:
+            assert isinstance(opening, herdr.OpeningPrompt)
+            prompts.append(opening.text)
+            _ = opening.before_prompt(herdr.SessionTranscript(home, replacement))
+            return herdr.AgentLaunched("w1:p1", herdr.PromptNotSubmitted("fixture opening interrupted"))
+
+        def liveness(identity: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
+            return sessions.LiveSessionProcess(202) if identity == replacement else sessions.SessionNotLive()
+
+        arguments = ("alpha", "--resume", source, "--cwd", str(row.worktree.path))
+        with (patch.object(sessions, "session_liveness", side_effect=liveness),
+              patch.object(unit_lookup, "labeled_session", return_value=None),
+              patch.object(herdr, "process_placement", return_value=HerdrPlace("agents", "w1:p1")),
+              patch.object(herdr.Herdr, "native_session", return_value=replacement),
+              patch.object(herdr, "launch_agent", side_effect=start) as launch,
+              patch.object(add_unit, "wait_for_remote_control") as wait):
+            first = self.cli(*arguments)
+            self.assertIn("fixture opening interrupted", first.stderr)
+            fields = add_unit.read_opening(pending)
+            self.assertEqual((fields.pop("resume"), fields["session_id"]), (source, replacement))
+            write_text_atomic(pending, json.dumps(fields) + "\n")
+            _ = write_registry(self.agent_config, {"roles": {key: "false"}}, update=True)
+            with patch.object(herdr.Herdr, "submit_opening_prompt",
+                              return_value=herdr.PromptSubmitted(LAUNCHED_AT)) as submit:
+                recovered = self.successful(*arguments)
+        self.assertIn("alpha started", recovered.stdout)
+        launch.assert_called_once()
+        wait.assert_not_called()
+        submit.assert_called_once()
+        opening = cast(herdr.OpeningPrompt, submit.call_args.args[1])
+        self.assertEqual((opening.transcript, opening.text), (herdr.SessionTranscript(home, replacement), prompts[0]))
+        self.assertFalse(opening.may_type)
+        self.assertFalse(pending.exists())
+        with patch.dict(os.environ, self.env):
+            admitted = unit_membership(self.production_name, "alpha")
+            self.assertEqual((admitted.id, admitted.current_session), (row.id, replacement))
+            self.assertIs(stop_resume.pending_director_opening(admitted), code_mode.DirectorOpeningDelivery.COMPLETE)
+
     def test_a_default_launch_keeps_remote_control_and_no_code_mode(self) -> None:
         for name, named in (("alpha", False), ("i1716-00e4a339-5-ordinary", True)):
             with self.subTest(named_sibling=named):

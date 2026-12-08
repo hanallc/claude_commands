@@ -331,6 +331,8 @@ def launch_request(args: argparse.Namespace, *,
     permanent = cast(bool, args.permanent)
     resumed = cast(str | None, args.resume)
     attached = cast(str | None, getattr(args, "attach", None))
+    if resumed:
+        resumed = pending_takeover_session(production, name, resumed, record)
     if (not any((given_plan is not None, given_brief is not None, standby, permanent))
             and (resumed is not None or attached is not None)):
         member = checked_unit_member(production, name, record,
@@ -1560,13 +1562,14 @@ def launch_session(
         at = launched_at or datetime.now(UTC)
         fields = {
             "session_id": transcript.session_id, "unit_type": request.unit_type,
-            "prompt": opening.text, "launched_at": at.isoformat(),
+            "prompt": opening.text, "launched_at": at.isoformat(), "config_dir": str(transcript.config_dir),
         }
         launched_in_code_mode = isinstance(mode, staff.CodeMode)
         if launched_in_code_mode:
             fields["code_mode"] = "true"
         if opening is not source_opening:
             fields["takeover"] = "true"
+            fields["resume"] = session_id
         write_text_atomic(pending, json.dumps(fields) + "\n")
         publish_unit_director(request, transcript, request.unit_type, at, intent,
                               launched_in_code_mode=launched_in_code_mode)
@@ -1618,6 +1621,28 @@ def pending_opening(production: Production, unit: str, session_id: str) -> bool:
     """Whether this unit still owes an opening to the named conversation."""
     fields = read_opening(opening_record(production, unit))
     return (fields.get("session_id") or fields.get("resume")) == session_id
+
+
+def pending_takeover_session(production: Production, unit: str, source: str, record: staff.StaffSnapshot) -> str:
+    """Resolve the original ID while its replacement still has a pending opening."""
+    fields = read_opening(opening_record(production, unit))
+    replacement = fields.get("session_id", "")
+    if (fields.get("takeover") != "true" or not replacement or replacement == source
+            or record.by_current_session(source) is not None):
+        return source
+    row = record.by_current_session(replacement)
+    if (row is None or row.kind != "unit" or row.name != unit or row.parent != staff.ReportsTo(production.owner.id)):
+        return source
+    if fields.get("resume") == source:
+        return replacement
+
+    from scripts.agents import stop_resume
+
+    pending = stop_resume.pending_director_opening(row)
+    if (isinstance(pending, code_mode.PendingDirectorOpening) and pending.source == source
+            and pending.session == replacement and pending.text == fields.get("prompt")):
+        return replacement
+    return source
 
 
 def read_opening(path: Path) -> dict[str, str]:
@@ -2328,6 +2353,7 @@ def _main(argv: list[str]) -> int:
                 request = replace(request, session=request.session._replace(handoff=ResumeStoppedSession()))
 
             outcome = herdr.PromptNotSubmitted("restore reused a session without submit proof")
+            recovered_in_code_mode = False
             ready = preflight(request, unit_account, record=identity_record, director=attach_director or director)
             intent = member_launch.NO_UNIT_LAUNCH_INTENT
             if preparation is not None:
@@ -2413,9 +2439,11 @@ def _main(argv: list[str]) -> int:
                     outcome = launch_session(request, ready.director, prompt, unit_account, target=target,
                         model=explicit_model, autocompact_window=resume_autocompact, **resume_options)
             elif opening_record(request.production, request.unit_id).exists():
+                fields = read_opening(opening_record(request.production, request.unit_id))
                 recovered = finish_opening(request, labeled_session, intent=intent)
                 if not isinstance(recovered, NoPendingOpening):
                     outcome = recovered
+                    recovered_in_code_mode = fields.get("code_mode") == "true"
                 if isinstance(recovered, herdr.PromptNotSubmitted):
                     raise Refusal(f"{request.identity.unit}: opening prompt not submitted: {recovered.reason}")
             if isinstance(outcome, herdr.ClaudeTrustNotWritten):
@@ -2442,6 +2470,7 @@ def _main(argv: list[str]) -> int:
                 print(f"attached {session_id} as {request.identity.unit}: one process, pid {pid}")
                 return 0
             if (isinstance(intent, member_launch.NoUnitLaunchIntent)
+                    and not recovered_in_code_mode
                     and isinstance(unit_launch_mode(request, identity_record, configuration), staff.NoCodeMode)):
                 _ = wait_for_remote_control(request)
             record(request)

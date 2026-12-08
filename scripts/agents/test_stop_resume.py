@@ -4509,7 +4509,7 @@ class StopResumeTests(unittest.TestCase):
             with self.subTest(failure=failure):
                 self.check_profile_source_recovery(failure)
 
-    def test_failed_code_mode_profile_switch_restores_the_codex_source(self) -> None:
+    def test_code_mode_settings_error_restores_the_codex_source(self) -> None:
         name = "i1716-gomez-8-rollback-code-mode"
         doc = self.root / "production.md"
         _ = doc.write_text("# Fixture production\n")
@@ -4523,13 +4523,14 @@ class StopResumeTests(unittest.TestCase):
         _ = write_registry(models_registry.registry_path(), {"roles": {f"showrunner.{name}.code_mode": "true"}},
                            update=True)
         attempted: list[str] = []
+        start_profile_destination = restart.start_profile_destination
 
-        def start(launch: restart.ProfileSwitchLaunch, pane: str, _client: herdr.Herdr, *,
+        def start(launch: restart.ProfileSwitchLaunch, pane: str, client: herdr.Herdr, *,
                   started_at: datetime) -> restart.ProvedSwitchDestination:
             attempted.append(launch.settings.kind)
             if launch.settings.kind == "claude":
                 self.assertEqual(launch.environment[code_mode.CODE_MODE_ENV], "1")
-                raise restart.ProfileDestinationNotStarted("fixture Claude start failed")
+                return start_profile_destination(launch, pane, client, started_at=started_at)
             self.assertEqual(launch.home, home)
             self.assertIn(member.current_session, launch.arguments)
             self.assertNotIn(code_mode.CODE_MODE_ENV, launch.environment)
@@ -4541,16 +4542,24 @@ class StopResumeTests(unittest.TestCase):
               patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(member.current_session, 123)) as stopped,
               patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
               patch.object(restart, "profile_switch_pane", side_effect=["w1:p6", "w1:p2"]),
+              patch.object(self.client, "pane_activity", return_value=herdr.PaneAtShell()),
+              patch.object(herdr, "prepare_session_environment", return_value=herdr.PreparedAgentEnvironment(
+                  self.root, {code_mode.CODE_MODE_ENV: "1"})),
+              patch.object(code_mode, "ensure_launch", side_effect=OSError("fixture settings error")) as ensure,
+              patch.object(herdr, "launch_prepared_agent") as start_agent,
               patch.object(restart, "start_profile_destination", side_effect=start),
               patch.object(restart, "resume_profile_work", return_value=herdr.PromptSubmitted(datetime.now(timezone.utc)))):
             result = stop_resume.switch_profile(member, staff.snapshot(), target, "claude3", sha256(name.encode()).hexdigest()[:32],
                 "fixture revision", original, publish_profile=lambda: None, verify_profile=lambda: None,
                 restore_profile=lambda: None)
         assert isinstance(result, stop_resume.ProfileSwitchRolledBack), result
+        self.assertEqual(result.reason, "fixture settings error")
         self.assertEqual(result.member.current_session, member.current_session)
         self.assertEqual(result.member.ownership, staff.RecordedOwnership(2, "codex", remote.local_machine()))
         self.assertEqual(attempted, ["claude", "codex"])
         stopped.assert_called_once_with(member.current_session, "codex")
+        ensure.assert_called_once_with({code_mode.CODE_MODE_ENV: "1"})
+        start_agent.assert_not_called()
 
     def check_profile_source_recovery(self, failure: str) -> None:
         from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES

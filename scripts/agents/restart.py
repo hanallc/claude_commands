@@ -222,7 +222,7 @@ def restore_profile_work(launch: ProfileSwitchLaunch, source: staff.StaffRow, pu
 
 def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                            settings: models_registry.LaunchSettings, label: str, operation: str, *,
-                           resume_source: bool = False) -> ProfileSwitchLaunch:
+                           source_session: str = "") -> ProfileSwitchLaunch:
     """Check the enrolled role, launch host and account before changing its owner."""
     from scripts.agents import remote
     from scripts.herdr import worker_panes
@@ -232,8 +232,13 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
     if isinstance(row.design_claim, staff.DesignWorkerClaim):
         raise ValueError("document jobs keep their launch profile")
     configuration = models_registry.current_launch_snapshot()
-    mode = code_mode.member_mode(row, record, configuration)
-    if isinstance(mode, staff.CodeMode) and settings.kind != "claude" and not resume_source:
+    resume_source = bool(source_session)
+    mode: staff.CodeMode | staff.NoCodeMode = staff.NoCodeMode()
+    if not resume_source:
+        mode = code_mode.member_mode(row, record, configuration)
+    elif settings.kind == "claude":
+        mode = code_mode.resume_mode(row, source_session, {})
+    if isinstance(mode, staff.CodeMode) and settings.kind != "claude":
         raise ValueError("the current Code Mode role requires Claude")
     machine, directory = shutdown_record.launch_folder(row, record)
     if machine != remote.local_machine():
@@ -247,7 +252,7 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
     else:
         account = accounts.check_profile_switch_account(settings.kind, label)
     admission: worker_admission.WorkerStartAllowed | DirectorSwitchAdmission = DirectorSwitchAdmission()
-    identity = str(row.current_session) if resume_source else ""
+    identity = source_session
     if row.kind == "worker":
         admission = worker_admission.admit_switch_worker(row, worker_panes.worker_run(row, record=record))
         checked = worker_panes.checked_role_policy(worker_panes.dispatch_role(row), settings.kind)
@@ -357,7 +362,10 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
         if isinstance(environment, nix_env.Refused):
             raise ValueError(str(environment))
         if launch.settings.kind == "claude":
-            code_mode.ensure_launch(environment.env)
+            try:
+                code_mode.ensure_launch(environment.env)
+            except OSError as error:
+                raise ProfileDestinationNotStarted(str(error)) from error
         terminal = client.command_terminal(pane)
         configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label(launch.account.label, launch.settings.kind),
             member_launch.ModelId(launch.settings.model), member_launch.Effort(launch.settings.effort), launch.home.path)

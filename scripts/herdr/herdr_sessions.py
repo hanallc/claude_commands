@@ -179,8 +179,8 @@ def _launch(verb: str, arguments: list[str]) -> int:
         try:
             opening = herdr.OpeningPrompt(Path(options.prompt_file).read_text(),
                                           herdr.SessionTranscript(config_dir, options.session_id))
-        except OSError as error:
-            print(f"herdr_sessions: {options.name}: prompt file is unreadable: {error}", file=sys.stderr)
+        except (OSError, UnicodeError) as error:
+            raise OSError(f"{options.name}: prompt file is unreadable: {error}") from error
     shared = herdr.shared_session()
     _ = herdr.restore_server(shared, SERVER_RESTORE_TIMEOUT_MS, session_kind=session_kind)
     panes = herdr.Herdr(shared).panes()
@@ -222,6 +222,9 @@ def _launch(verb: str, arguments: list[str]) -> int:
                         raise ValueError(f"{owner.name}: the staff row changed before launch")
                     pending = stop_resume.pending_director_opening(owner)
                 if isinstance(pending, code_mode.PendingDirectorOpening):
+                    if (isinstance(opening, herdr.OpeningPrompt) and opening.text
+                            and not pending.text.endswith("\n\n" + opening.text)):
+                        raise OSError(f"{owner.name}: the pending takeover has different opening text")
                     resumed = stop_resume.resume(owner.id, client=herdr.Herdr(shared))
                     if not isinstance(resumed, stop_resume.ClaudeUp):
                         raise OSError(resumed.reason if isinstance(resumed, stop_resume.ResumeFailed) else "takeover not confirmed")
@@ -248,7 +251,9 @@ def _launch(verb: str, arguments: list[str]) -> int:
                     raise ValueError(f"{owner.name}: {' '.join(reason.splitlines())}")
                 publication = pane_record.publication_for_session(owner.current_session, record=record)
                 source = stop_resume.takeover_source_pane(publication)
-                opening = stop_resume.code_mode_opening(owner, record, folder, config_dir, switch, source_pane=source)
+                extra_prompt = opening.text if isinstance(opening, herdr.OpeningPrompt) else ""
+                opening = stop_resume.code_mode_opening(owner, record, folder, config_dir, switch,
+                                                        source_pane=source, extra_prompt=extra_prompt)
                 claude_arguments.extend(code_mode.launch_form(mode, name, remote_control=False))
                 destination = herdr.NewTab(herdr.row_workspace(owner, record, name), name)
                 launched = herdr.launch_prepared_agent(shared, destination, prepared, "claude", claude_arguments,
