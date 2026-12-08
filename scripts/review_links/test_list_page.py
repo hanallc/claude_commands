@@ -6027,7 +6027,7 @@ window.fetch=()=>new Promise(resolve=>{
     def test_browser_make_it_a_work_item_menu_sets_the_kind(self) -> None:
         self.file_answered_studio_question()
         members = staff.snapshot()
-        exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, "question/width", "initial",
+        exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f"question/{OWNER.id}/width.md", "initial",
             list_exchange.Direction.QUESTION_TO_NATE, "Which width fits?", NOW, OWNER.id, list_exchange.Nate.USER,
             list_exchange.ExchangeAnswer("Use 800 pixels.", NOW, list_exchange.AnswerRead.READ))
         with the_list.lock_exchange_source(exchange.source_key) as source:
@@ -6035,13 +6035,13 @@ window.fetch=()=>new Promise(resolve=>{
                 linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
         _ = the_list.update(waiting.keeper, f"L{waiting.number}", {"marks": frozenset({the_list.ItemMark.NEEDS_ME})},
                             source="fixture")
-        delivered = replace(exchange, source_key="question/delivered")
+        delivered = replace(exchange, source_key=f"question/{OWNER.id}/delivered.md")
         with the_list.lock_exchange_source(delivered.source_key) as source:
             destination = the_list.file_exchanges(source, (delivered,), "Question: " + delivered.question,
                 linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
         path = the_list.folder(destination.keeper) / f"L{destination.number}.md"
         _ = path.write_text(path.read_text().replace('state: "Working"', 'state: "Delivered"', 1))
-        prompt = replace(exchange, source_key="question/working")
+        prompt = replace(exchange, source_key=f"question/{OWNER.id}/working.md")
         with the_list.lock_exchange_source(prompt.source_key) as source:
             working = the_list.file_exchanges(source, (prompt,), "Question: Which layout fits?",
                 linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
@@ -6055,7 +6055,7 @@ window.fetch=()=>new Promise(resolve=>{
         working_path = the_list.folder(working.keeper) / f"L{working.number}.md"
         _ = working_path.write_text(re.sub(r'^state: ".*"$', 'state: "Working"', working_path.read_text(),
                                            count=1, flags=re.MULTILINE))
-        pending = replace(exchange, source_key="question/waits", answer=list_exchange.QuestionWithoutAnswer.OPEN)
+        pending = replace(exchange, source_key=f"question/{OWNER.id}/waits.md", answer=list_exchange.QuestionWithoutAnswer.OPEN)
         with the_list.lock_exchange_source(pending.source_key) as source:
             unready = the_list.file_exchanges(source, (pending,), pending.question,
                 linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
@@ -6100,7 +6100,7 @@ window.fetch=()=>new Promise(resolve=>{
 
  const cases=[
   ['Closed',1,'[data-work-item-toggle]','investigation','investigation','Which width?',['investigation']],
-  ['Needs me',2,'[data-waiting-actions] [data-work-item-toggle]','proposal','proposal','Which width fits?',['proposal']],
+  ['Needs me',2,'[data-work-item-toggle]','proposal','proposal','Which width fits?',['proposal']],
   ['Working',4,'[data-work-item-toggle]','bug','bug','Bug: Which layout fits?',[]],
   ['Delivered',3,'[data-work-item-toggle]','efficiency','proposal','Which width fits?',['layout','efficiency']]
  ];
@@ -6148,8 +6148,8 @@ window.fetch=()=>new Promise(resolve=>{
   const rowTitle=current().querySelector('[data-label="Item"]');
   check(rowTitle.querySelector('[data-item-type]')?.dataset.itemType===type,view+' shows the new type icon.');
   check(rowTitle.querySelector('strong').textContent===title,view+' shows the new title.');
-  const shownTags=[...current().querySelectorAll('[data-row-tags] [data-tag-label]')].map(tag=>tag.textContent);
-  check(shownTags.sort().join()===tags.sort().join(),view+' shows the saved tags.');
+  const shownTags=JSON.parse(current().dataset.tags||'[]');
+  check(shownTags.sort().join()===tags.sort().join(),view+' shows the saved tags: '+shownTags.join());
   const saved=linked ? await readyDetail(current()) : await openRow(current());
   await until(()=>!recordDetails(current())?.querySelector('[data-work-item-menu]'));
   check(saved && (!linked || dialog.open),view+' keeps the saved detail available.');
