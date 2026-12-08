@@ -11,9 +11,12 @@ import shlex
 import socket
 import subprocess
 from collections.abc import Callable, Mapping
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 from typing import cast
+from unittest.mock import patch
 
 from scripts.lib.atomic_file import write_text_atomic
 
@@ -41,10 +44,37 @@ def owner_forwarded(environment: Mapping[str, str]) -> bool:
     return bool(environment.get("STAFF_TEST_OWNER_PORT")) and not environment.get("STAFF_TEST_LOCK_NOTICE")
 
 
+def publication_reply(arguments: list[str], machine: str, root: Path) -> SshReply:
+    """Run the staff publication check on private fixture paths."""
+    from scripts.agents import remote
+    from scripts.production import staff
+
+    if len(arguments) != 4 or arguments[:2] != ["publication-unmanaged", machine] or arguments[-1] != "--json":
+        return SshReply(2, stderr="StaffRefused: invalid fixture publication request\n")
+    paths = cast(object, json.loads(arguments[2]))
+    if not isinstance(paths, list) or not all(
+        isinstance(path, str) and Path(path).is_relative_to(root) and Path(path).resolve().is_relative_to(root.resolve())
+        for path in cast(list[object], paths)
+    ):
+        return SshReply(2, stderr="StaffRefused: peer publication reads must use a private path\n")
+    with (patch.object(remote, "local_machine", return_value=machine),
+          redirect_stdout(output := StringIO()), redirect_stderr(errors := StringIO())):
+        status = staff.main(arguments)
+    return SshReply(status, output.getvalue(), errors.getvalue())
+
+
 def answer(arguments: list[str], environment: Mapping[str, str], directory: str,
            stdin: Callable[[], str], timeout: float | None = None) -> SshReply | ColdOwnerCall:
     """Record the call, then refuse it, forward it to the warm owner, or return it for a cold run."""
     log = Path(environment["STAFF_TEST_SSH_LOG"])
+    command = arguments[3:]
+    if len(command) == 1:
+        command = shlex.split(command[0])
+    # Peer checks have a separate route from the owner calls in the log.
+    if (len(arguments) >= 4 and arguments[:2] == ["-o", "BatchMode=yes"]
+            and command[:2] == STAFF_COMMAND and command[2:3] == ["publication-unmanaged"]
+            and not environment.get("STAFF_TEST_SSH_FAIL")):
+        return publication_reply(command[2:], arguments[2], log.parent)
     previous = log.read_text() if log.exists() else ""
     write_text_atomic(log, previous + json.dumps(arguments) + "\n")
     if environment.get("STAFF_TEST_SSH_FAIL"):
@@ -52,9 +82,6 @@ def answer(arguments: list[str], environment: Mapping[str, str], directory: str,
         return SshReply(int(environment.get("STAFF_TEST_SSH_EXIT", "255")), stderr=f"{reason}\n" if reason else "")
     if len(arguments) < 4 or arguments[:3] != ["-o", "BatchMode=yes", "natedev"]:
         return SshReply(1, stderr="unexpected SSH target or options\n")
-    command = arguments[3:]
-    if len(command) == 1:
-        command = shlex.split(command[0])
     if command[:2] != STAFF_COMMAND:
         return SshReply(1, stderr="unexpected remote Python or staff script\n")
     if "--json" not in command[2:]:

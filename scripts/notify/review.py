@@ -264,6 +264,8 @@ class QuestionKey:
     console_title: str = field(default="", compare=False, repr=False)
     title_change: QuestionTitleChange | Literal["keep title"] = field(default="keep title", compare=False, repr=False)
     console_filing: bool = field(default=False, compare=False, repr=False)
+    refusal_scope: str = field(default="", compare=False, repr=False)
+    markdown_file: bool = field(default=False, compare=False, repr=False)
 
     @property
     def digest(self) -> str:
@@ -279,6 +281,9 @@ class QuestionReview:
     key: QuestionKey
     console_kind: str = ""
     caption_layout: CaptionLayout | None = None
+    # List 2495: a rewrite request names the Console text kind that the rewrite must pass, and the check's findings.
+    rewrite_for: str = ""
+    rewrite_failures: str = ""
 
 
 @dataclass(frozen=True)
@@ -300,6 +305,7 @@ class QuestionReviewFailed:
     details: tuple[str, ...]
     failures: tuple[RuleFailure, ...] = ()
     model_unavailable: bool = field(default=False, kw_only=True)
+    model_refusal: bool = field(default=True, compare=False)
 
 
 @dataclass(frozen=True)
@@ -1298,9 +1304,11 @@ def read_console_verdicts(path: Path) -> dict[str, object]:
 
 def console_rewrite_digest(context: QuestionReview, draft: ConsoleDraft) -> str:
     local_date = datetime.now(user_zone()).date().isoformat()
-    text = draft.full_text.replace("\r\n", "\n").strip()
+    full_text = draft.full_text.replace("\r\n", "\n")
+    first_line = next((line for line in full_text.splitlines() if line.strip()), "")
+    opens_code = context.key.markdown_file and first_line.expandtabs(4).startswith("    ")
     return question_part_digest(("prepared Console rewrite", context.console_kind, context.caption_layout,
-                                 local_date, draft.title, draft.has_separate_title, text))
+                                 local_date, draft.title, draft.has_separate_title, opens_code, full_text.strip()))
 
 
 def accept_approved_console_rewrite(context: QuestionReview, draft: ConsoleDraft) -> bool:
@@ -1474,8 +1482,15 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
             open_questions = set(_strings(saved.get("draft_question_parts", []), "draft_question_parts"))
             pending = {number: part for number, part in enumerate(parts, 1)
                        if number not in reused or fingerprints[number] in open_questions}
+            quote_instructions = QUESTION_QUOTE_INSTRUCTIONS
             if not whole:
-                fields = json.dumps({"draft": draft.body, "parts": pending}, ensure_ascii=False)
+                request_parts: dict[int, Mapping[str, object]] = dict(pending)
+                title_part = pending.get(1)
+                if (title_part and title_part["role"] == "title"
+                        and title_part["text"] == draft.body.partition("\n")[0]):
+                    request_parts[1] = {"role": "title", "text": ""}
+                    quote_instructions += " For a title part with empty text, use the first line of draft."
+                fields = json.dumps({"draft": draft.body, "parts": request_parts}, ensure_ascii=False)
                 draft_prompt = f"{review_date_and_zone}\nConsole text kind: question\n{fields}"
             schema: Mapping[str, object] = CONSOLE_VERDICT_SCHEMA if whole else CONSOLE_PART_REVIEW_SCHEMA
             if isinstance(context, ConsoleRewriteCheck):
@@ -1495,7 +1510,7 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
                 original = json.dumps({"title": context.original.title, "text": context.original.text},
                                       ensure_ascii=False)
                 draft_prompt = f"Original draft to compare:\n{original}\n\n{draft_prompt}"
-            answer = ask(schema, prompt if facts_only else f"{prompt}\n{QUESTION_QUOTE_INSTRUCTIONS}", draft_prompt)
+            answer = ask(schema, prompt if facts_only else f"{prompt}\n{quote_instructions}", draft_prompt)
             if not isinstance(answer, StructuredAnswer):
                 result = model_failure(answer, draft, metadata(), console=True)
                 if isinstance(result, Unreviewed) and reused:
@@ -1676,6 +1691,10 @@ def _review(draft: Draft, revision: bool, runner: ProcessRunner,
                 "Keep title empty and action null. Questions are empty unless the verdict is ask. "
                 "An ask stays awaiting facts on revision. No phone headers or length limits apply. "
                 "Times are in the user zone the draft gives.")
+            if context.rewrite_for:
+                prompt += (f"\nThe text is a Console {context.rewrite_for}. A rewrite must also pass this standard. "
+                           f"Write no action line. The Console check found: {context.rewrite_failures}\n"
+                           f"{CONSOLE_STANDARD.read_text(encoding='utf-8')}")
         if isinstance(context, ReplyContext):
             draft_prompt = (f"Reply date: {context.date.isoformat()}\n"
                             f"Previous reply:\n{context.previous_reply or '(none)'}\n"
@@ -1859,8 +1878,8 @@ def rewrite_console_text(context: QuestionReview, draft: ConsoleDraft,
     if isinstance(binary, MissingReviewerBinary):
         return "no rewrite"
     details = held.questions if isinstance(held, QuestionAwaitingFacts) else held.details
-    request = ConsoleRewriteRequest(context.key, context.console_kind, context.caption_layout, details, held.failures,
-                                    keep_title=keep_title,
+    request = ConsoleRewriteRequest(context.key, context.console_kind, context.caption_layout,
+                                    details=details, failures=held.failures, keep_title=keep_title,
                                     reviewer=ConsoleRewriteReviewer(environment, account, binary))
     original = Draft(context.key.name, "0", draft.title, NoActionRequired(), draft.text, False)
     outcome = _review(original, False, run_process, request, timeout_seconds=timeout)
@@ -1879,6 +1898,22 @@ def console_rewrite_passes(context: QuestionReview, text: str, *, original: Cons
     outcome = _review(draft, True, run_process, request, timeout_seconds=timeout)
     log_review(draft, outcome, sample=request)
     return isinstance(outcome, Approved)
+
+
+def rewrite_question(key: QuestionKey, question: str, console_kind: str, *, failures: str = "",
+                     runner: ProcessRunner = run_process) -> str:
+    """Return the reader's rewrite of a failed draft, or "" when it gives none (List 2495).
+
+    One model call. The rewrite aims at the Console standard; the caller checks it against its own rules.
+    """
+    context = QuestionReview(key, rewrite_for=console_kind, rewrite_failures=failures)
+    draft = Draft(key.name, "0", "", NoActionRequired(), question, False)
+    outcome = _review(draft, False, runner, context, timeout_seconds=review_timeout_seconds())
+    log_review(draft, outcome, sample=context)
+    if not isinstance(outcome, Rewritten):
+        return ""
+    # The reader can open with the push action line; an answer has no action line.
+    return outcome.version.body.strip().removeprefix(LEGACY_NO_ACTION_LINE).strip()
 
 
 def review_question(key: QuestionKey, question: str, revision: bool = False, *,
@@ -1912,13 +1947,15 @@ def review_question(key: QuestionKey, question: str, revision: bool = False, *,
     elif isinstance(outcome, Unreviewed):
         if console_kind and outcome.failures:
             result = QuestionReviewFailed(question, (outcome.why,), outcome.failures,
-                                          model_unavailable=key.console_filing)
+                                          model_unavailable=key.console_filing, model_refusal=False)
         else:
             result = QuestionReviewUnavailable(question, outcome.why)
     else:
         quoted_rules: set[str] = {failure.rule for failure in outcome.failures} if console_kind else set()
         details = tuple(rule for rule in outcome.failed_rules if rule not in quoted_rules)
+        # A Console rewrite contains validated feedback on the draft.
         result = QuestionReviewFailed(question, details, outcome.failures,
+                                      model_refusal=isinstance(outcome, Rewritten),
                                       model_unavailable=outcome.metadata.model_unavailable)
     save_question_review(key, result)
     return result
@@ -2345,7 +2382,7 @@ def replay(limit: int = 0) -> int:
 
 
 def transcript_replies(path: Path, since: datetime) -> list[TranscriptReply]:
-    """Read final text replies; older replies remain available as context."""
+    """Read final text replies and keep older replies as context."""
     replies: list[TranscriptReply] = []
     previous = ""
     seen: set[str] = set()
@@ -2363,7 +2400,7 @@ def transcript_replies(path: Path, since: datetime) -> list[TranscriptReply]:
                     continue
                 blocks = [_object(block) for block in cast(list[object], content)]
                 text = "\n".join(_text(block, "text") for block in blocks if block.get("type") == "text").strip()
-                if not text:
+                if text in {"", "-"}:
                     continue
                 stamp = datetime.fromisoformat(_text(record, "timestamp").replace("Z", "+00:00"))
                 if stamp.tzinfo is None:

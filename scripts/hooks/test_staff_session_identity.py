@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from contextlib import redirect_stderr
 from dataclasses import replace
+from datetime import datetime, timezone
 import io
 import json
 import os
@@ -13,15 +14,16 @@ import runpy
 from pathlib import Path
 from typing import Callable, cast, override
 from unittest import mock
+from uuid import uuid4
 
 from scripts.hooks import staff_session_identity
 from scripts.message import review_hold, sessions
 from scripts.message.test_review_hold import write_legacy_hold
 from scripts.production import staff
-from scripts.production.staff_test_support import StaffTestCase, fixture_runtime_id
+from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr.test_herdr import ClaudeForegroundSocket
-from scripts.agents import pane_record
+from scripts.agents import pane_record, remote
 
 
 @dataclass
@@ -101,6 +103,28 @@ class StaffSessionIdentityTests(StaffTestCase):
         self.assertEqual(self.fixture.parked.read_bytes(), parked)
         self.assertEqual(staff.by_id(self.fixture.worker.id), replace(
             self.fixture.worker, current_session=staff.native_id(self.fixture.new_id)))
+
+        with self.subTest(owner="recorded showrunner"):
+            prefix = f"i1716-{uuid4().hex[:8]}-1"
+            host = remote.local_machine()
+            row = fixture_member("showrunner", name=f"{prefix}-showrunner")
+            row = staff.set_home(row.id, staff.SessionHome(Path(self.fixture.environment["CLAUDE_CONFIG_DIR"])))
+            owner = staff.publish_owner(row, row.current_session, "claude", host, started_at=datetime.now(timezone.utc))
+            native = staff.native_id(fixture_runtime_id(f"{prefix}-clear"))
+            self.fixture.new_id = native
+            self.fixture.payload["session_id"] = native
+            launch = pane_launch.retained_launch(pane_record.launch(
+                "w1:p1", row.current_session, str(self.root), self.fixture.environment, ["claude"]),
+                staff.initial_snapshot())
+            started = sessions.process_start(os.getpid())
+            assert started is not None
+            launch.update(pid=os.getpid(), proc_start=started)
+            self.write_json(self.fixture.panes, {"w1:p1": launch})
+            before = self.fixture.panes.read_bytes()
+            self.record_start()
+            self.assertEqual(staff.by_id(row.id), replace(owner, current_session=native,
+                ownership=staff.RecordedOwnership(2, "claude", host)))
+            self.assertEqual(self.fixture.panes.read_bytes(), before)
 
         with self.subTest(first_event="clear with an old review hold"):
             case = StaffSessionIdentityTests()

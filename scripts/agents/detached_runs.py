@@ -2792,12 +2792,14 @@ def _verify_command_pin(command: list[str]) -> verify_script_pin.VerifyScriptPin
 
 
 def _launch_supervisor(record: Path, log: IO[bytes], cwd: str, *,
-                       ready_fd: int = -1) -> subprocess.Popen[bytes]:
+                       ready_fd: int = -1, pin: verify_script_pin.VerifyScriptPin | None = None) -> subprocess.Popen[bytes]:
     script = Path(__file__).resolve()
     environment = dict(os.environ)
     _ = environment.pop(PIN_READY_FD, None)
     if ready_fd >= 0:
         environment[PIN_READY_FD] = str(ready_fd)
+    if pin is not None:
+        environment.update(pin.environment())
     return subprocess.Popen([str(script.parents[1] / "lib/py"), str(script), "supervise", str(record)],
                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                             start_new_session=True, cwd=cwd, env=environment,
@@ -2808,12 +2810,13 @@ class PinnedSupervisorStartFailed(RuntimeError):
     """The launcher did not confirm that it owns the script copy."""
 
 
-def _launch_pinned_supervisor(record: Path, log: IO[bytes], cwd: str) -> subprocess.Popen[bytes]:
+def _launch_pinned_supervisor(record: Path, log: IO[bytes], cwd: str,
+                              pin: verify_script_pin.VerifyScriptPin) -> subprocess.Popen[bytes]:
     """Wait for the supervisor to accept the script copy before Verify exits."""
     read_fd, write_fd = os.pipe()
     try:
         try:
-            supervisor = _launch_supervisor(record, log, cwd, ready_fd=write_fd)
+            supervisor = _launch_supervisor(record, log, cwd, ready_fd=write_fd, pin=pin)
         finally:
             os.close(write_fd)
         readable, _, _ = select.select([read_fd], [], [], DETACHED_RUN_START_GRACE_SECS)
@@ -2958,7 +2961,7 @@ def command_start(args: argparse.Namespace) -> int:
             with log_path.open("ab") as log:
                 if isinstance(pin, verify_script_pin.VerifyScriptPin):
                     try:
-                        supervisor = _launch_pinned_supervisor(record_path, log, cwd)
+                        supervisor = _launch_pinned_supervisor(record_path, log, cwd, pin)
                     except (OSError, PinnedSupervisorStartFailed) as error:
                         record_path.unlink(missing_ok=True)
                         print(f"detached_runs: {error}; see {log_path}", file=sys.stderr)
@@ -3306,6 +3309,7 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
         return _save_delivery(path, _success_only_delivery(result))
     from scripts.herdr import worker_panes
     from scripts.message import send
+    from scripts.production.production_doc import EnrolledPaths, ProductionPathsError
 
     marker = f"Detached run: {record['run_id']}"
     sender_staff_id = staff.StaffId(record["staff_id"])
@@ -3416,6 +3420,26 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
             if ownership is ResultPassOwnership.UNKNOWN:
                 raise _WorkerPassDeliveryBlocked(DEFERRED_WORKER_RESULT + ownership.value)
 
+        def check_done_coverage(selected: staff.StaffRow, passed: dict[str, object], *,
+                                allow_unreadable_transcript: bool = False) -> ResultDoneCoverage:
+            read_coverage = cast(Callable[[staff.StaffRow, dict[str, object], RunRecord],
+                ResultDoneCoverage | ResultTranscriptUnknown],
+                import_module("scripts.production.worker").result_done_coverage)
+            try:
+                coverage = read_coverage(selected, passed, record)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                if allow_unreadable_transcript:
+                    return ResultDoneCoverage.NO_MATCHING_DONE
+                raise _WorkerPassDeliveryBlocked(WORKER_READINESS_PENDING) from error
+            if isinstance(coverage, ResultTranscriptUnknown):
+                if allow_unreadable_transcript:
+                    return ResultDoneCoverage.NO_MATCHING_DONE
+                raise _WorkerPassDeliveryBlocked(
+                    DEFERRED_WORKER_RESULT + f"worker transcript is unavailable: {coverage.reason}")
+            if coverage == ResultDoneCoverage.COVERED:
+                raise _WorkerPassDeliveryBlocked(COVERED_BY_DONE)
+            return coverage
+
         def check_pass(selected: staff.StaffRow, ownership: ResultPassOwnership,
                        passed: dict[str, object],
                        stage: ResultSubmissionPass | ResultWithoutPass | UnknownResultStage,
@@ -3424,26 +3448,13 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
 
             if ownership is ResultPassOwnership.OUTSIDE_PASS:
                 return WorkerResultTarget.PANE, SendResultAlone.SEND
-            read_coverage = cast(Callable[[staff.StaffRow, dict[str, object], RunRecord],
-                ResultDoneCoverage | ResultTranscriptUnknown],
-                import_module("scripts.production.worker").result_done_coverage)
-            try:
-                coverage = read_coverage(selected, passed, record)
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
-                raise _WorkerPassDeliveryBlocked(WORKER_READINESS_PENDING) from error
-            if isinstance(coverage, ResultTranscriptUnknown):
-                raise _WorkerPassDeliveryBlocked(
-                    DEFERRED_WORKER_RESULT + f"worker transcript is unavailable: {coverage.reason}")
-            if coverage == ResultDoneCoverage.COVERED:
-                raise _WorkerPassDeliveryBlocked(COVERED_BY_DONE)
+            coverage = check_done_coverage(selected, passed)
             if isinstance(stage, UnknownResultStage):
                 raise _WorkerPassDeliveryBlocked(DEFERRED_WORKER_RESULT + stage.value)
             if (_cancels_pass(record) and record.get("pane_dispatch_id") == passed.get("instance_id")
                     and passed.get("status") == "interrupted"):
                 return WorkerResultTarget.DIRECTOR, SendResultAlone.SEND
             parked = progress_history.parked_worker_pass(passed)
-            if parked and isinstance(resume_parked, ParkedWorkerDelivery):
-                raise _WorkerPassDeliveryBlocked(PARKED_WORKER_RESULT)
             target = WorkerResultTarget.PARKED if parked else WorkerResultTarget.PANE
             if (coverage is ResultDoneCoverage.NEEDS_DELIVERY and isinstance(stage, ResultSubmissionPass)
                     and passed.get("status") in ("active", "refused")):
@@ -3478,8 +3489,13 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
             current_stage = result_submission_pass(current_pass)
             if current_stage != assignment:
                 raise _WorkerPassDeliveryBlocked(DEFERRED_WORKER_RESULT + "the worker stage changed")
+            if pass_target is None:
+                _ = check_done_coverage(current, current_pass, allow_unreadable_transcript=True)
+                return current_pass
             current_target, current_instruction = check_pass(current, current_ownership, current_pass, current_stage)
-            if (current_target is WorkerResultTarget.DIRECTOR) != (target is WorkerResultTarget.DIRECTOR):
+            if current_target is WorkerResultTarget.PARKED and isinstance(resume_parked, ParkedWorkerDelivery):
+                raise _WorkerPassDeliveryBlocked(PARKED_WORKER_RESULT)
+            if (current_target is WorkerResultTarget.DIRECTOR) != (pass_target is WorkerResultTarget.DIRECTOR):
                 raise _WorkerPassDeliveryBlocked(DEFERRED_WORKER_RESULT + "the result destination changed")
             if pane_input and current_instruction != reply_instruction:
                 raise _WorkerPassDeliveryBlocked(DEFERRED_WORKER_RESULT + "the worker DONE requirement changed")
@@ -3523,6 +3539,16 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
             require_owned_pass(ownership)
             assignment = (result_submission_pass(passed) if ownership is ResultPassOwnership.CURRENT
                           else ResultWithoutPass.OUTSIDE)
+            review_refusal = ""
+            holder = membership.parent_of(worker)
+            if not unconfirmed and holder is not None and holder.kind == "showrunner":
+                try:
+                    if isinstance(worker_panes.enrolled_worker_owner(holder), EnrolledPaths):
+                        require_review_delivery = cast(Callable[[staff.StaffRow, staff.StaffRow, Path,
+                            dict[str, object]], None], import_module("scripts.production.worker")._require_review_delivery)
+                        require_review_delivery(holder, worker, runs.parent, passed)
+                except (OSError, ValueError, ProductionPathsError) as error:
+                    review_refusal = str(error) or type(error).__name__
             if unconfirmed:
                 if _unconfirmed_result_received(record, membership, saved):
                     return save_outcome(f"already delivered: {record['run_id']}")
@@ -3531,17 +3557,31 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
                     if _result_received(worker, membership, marker):
                         return save_outcome(f"already delivered: {record['run_id']}")
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
-                    if failed_pane_attempt:
-                        return WORKER_READINESS_PENDING
-                    _ = check_pass(worker, ownership, passed, assignment)
-                    if self_stop:
-                        return save_outcome(DEFERRED_WORKER_RESULT + f"worker transcript is unavailable: {error}")
-                    return save_outcome(WORKER_READINESS_PENDING)
-            target, reply_instruction = check_pass(worker, ownership, passed, assignment)
-            if unconfirmed:
-                return saved
-            reason = target.value if target is WorkerResultTarget.DIRECTOR else ""
-            if target is WorkerResultTarget.PARKED and not isinstance(resume_parked, ParkedWorkerDelivery):
+                    if not review_refusal:
+                        if failed_pane_attempt:
+                            return WORKER_READINESS_PENDING
+                        target, _ = check_pass(worker, ownership, passed, assignment)
+                        if target is WorkerResultTarget.PARKED and isinstance(resume_parked, ParkedWorkerDelivery):
+                            raise _WorkerPassDeliveryBlocked(PARKED_WORKER_RESULT) from error
+                        if self_stop:
+                            return save_outcome(DEFERRED_WORKER_RESULT + f"worker transcript is unavailable: {error}")
+                        return save_outcome(WORKER_READINESS_PENDING)
+            if review_refusal:
+                if ownership is ResultPassOwnership.CURRENT:
+                    _ = check_done_coverage(worker, passed, allow_unreadable_transcript=True)
+                pass_target = None
+                target, reply_instruction = WorkerResultTarget.DIRECTOR, SendResultAlone.SEND
+                reason = review_refusal
+                request = replace(request, worker_only=False)
+            else:
+                pass_target, reply_instruction = check_pass(worker, ownership, passed, assignment)
+                if unconfirmed:
+                    return saved
+                target = pass_target
+                reason = target.value if target is WorkerResultTarget.DIRECTOR else ""
+            if target is WorkerResultTarget.PARKED:
+                if isinstance(resume_parked, ParkedWorkerDelivery):
+                    raise _WorkerPassDeliveryBlocked(PARKED_WORKER_RESULT)
                 restored = resume_parked()
                 latest = _read_record(path).get("delivery", "")
                 if latest != expected_delivery:
@@ -3584,10 +3624,10 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
                 return current
             with _keep_send_error(path), send.relay_from_staff(sender_staff_id):
                 delivery = relay.send_to_holder(relay.detail, text)
-            return save_push(delivery, expected=checkpoint, interrupted=target is WorkerResultTarget.DIRECTOR)
+            return save_push(delivery, expected=checkpoint, interrupted=pass_target is WorkerResultTarget.DIRECTOR)
 
         try:
-            if failed_pane_attempt:
+            if failed_pane_attempt and pass_target is not None:
                 follow_up = _check_pane_attempt(path, current_record, membership)
                 if _read_record(path).get("push_alert_delivery"):
                     if not isinstance(input_lock, AcquireWorkerInputLock):
@@ -3640,7 +3680,7 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
             return save_outcome(UNCONFIRMED_WORKER_RESULT + delivery.detail)
         if delivery.outcome == "retry":
             return save_outcome(DEFERRED_WORKER_RESULT + delivery.detail)
-        return save_push(delivery, expected=expected_delivery, interrupted=target is WorkerResultTarget.DIRECTOR)
+        return save_push(delivery, expected=expected_delivery, interrupted=pass_target is WorkerResultTarget.DIRECTOR)
 
 
 def _send_blocked_worker_notice(path: Path, delivery: send.BlockedWorkerResult) -> None:
@@ -4448,8 +4488,7 @@ def command_supervise(args: argparse.Namespace) -> int:
                 for number in CANCELLATION_SIGNALS:
                     previous = signal.signal(number, _cancel_supervisor)
                     _ = cleanup.callback(signal.signal, number, previous)
-                # This rename and the attached cleanup compete for the same file.
-                _ = pin.attached_owner.rename(pin.detached_marker)
+                pin.take_detached_ownership()
                 _ = cleanup.callback(_remove_supervisor_pin, pin)
                 _ = ready.write(b"1")
         else:

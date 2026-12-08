@@ -3,13 +3,16 @@ from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from functools import partial
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from typing import Literal, final
 from unittest.mock import patch
 
+from scripts.console_text import check
 from scripts.notify import review
 
 
@@ -49,15 +52,47 @@ def _unavailable(argv: list[str], *, timeout: float, env: dict[str, str]) -> sub
 @contextmanager
 def unavailable_console_rewrite() -> Generator[None]:
     """Make the rewrite runner unavailable in a filing test."""
-    with patch.object(review, "run_process", new=_unavailable):
+    with (patch.object(review, "run_process", new=_unavailable),
+          patch.object(review, "rewrite_question", return_value="")):
         yield
+
+
+def settled_as_given(text: str, _kind: str, *, key: review.QuestionKey) -> check.Settled:
+    """Settle the words as given, with no reader call."""
+    del key
+    return check.Settled(text)
+
+
+@contextmanager
+def rewriting_reader(simple: str) -> Generator[list[str]]:
+    """Refuse each Console draft but `simple`, and give `simple` as the rewrite (List 2495).
+
+    The list holds each draft that the reader saw.
+    """
+    seen: list[str] = []
+
+    def read(_key: review.QuestionKey, words: str, *_args: object, **_options: object) -> review.QuestionOutcome:
+        seen.append(words)
+        return (review.QuestionAccepted(words) if words == simple
+                else review.QuestionReviewFailed(words, ("Write it simply.",)))
+
+    with (patch.object(review, "review_question", new=read),
+          patch.object(review, "rewrite_console_text", return_value=review.ConsoleDraft(simple)),
+          patch.object(review, "console_rewrite_passes", return_value=True),
+          patch.object(review, "rewrite_question", return_value=simple)):
+        yield seen
 
 
 @contextmanager
 def accepting_console_text() -> Generator[None]:
     """Accept model requests and keep the fast checks active."""
-    with patch.object(review, "review_question", new=_accept), unavailable_console_rewrite():
-        yield
+    with TemporaryDirectory(prefix="console-text-test-") as folder:
+        def state_path() -> Path:
+            return Path(os.environ.get("NOTIFY_STATE_DIR", folder))
+
+        with (patch.object(review, "state_path", new=state_path),
+              patch.object(review, "review_question", new=_accept), unavailable_console_rewrite()):
+            yield
 
 
 @contextmanager

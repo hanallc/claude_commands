@@ -19,9 +19,11 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest import mock
 
-from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, using_console_reviewer
+from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, real_review_question, using_console_reviewer
 from scripts.agents.remote import local_machine
 from scripts.notify import review
+from scripts.notify.test_review import FakeReviewer, verdict
+from scripts.notify.user_action import NoActionRequired
 from scripts.production import proposal_issue
 from scripts.production.issues import Issue, frontmatter
 from scripts.production import proposals_folder, record_store, staff, unit_names
@@ -120,6 +122,29 @@ class ProposalIssueTests(unittest.TestCase):
         assert saved is not None
         self.assertEqual(saved.path, archived)
         self.assertEqual(proposal_issue.review_submission(saved), details)
+
+    def test_browser_proposal_sends_the_title_once_and_saves_the_words(self) -> None:
+        folder = self.root / "issues"
+        folder.mkdir()
+        recipient = next(row.id for row in staff.snapshot().rows if row.name == "hana")
+        title = "the new item tool must not refuse you"
+        words = f"{title}\n\nThe List keeps the original words."
+        details = new_item_dialog.ReviewSubmission("request-1", "a" * 64, new_item_dialog.NoEvidence(), (),
+            reply_proof=reply_tokens.LegacyReplyProof(reply_tokens.digest(reply_tokens.RawReplyToken("r" * 43))))
+        runner = FakeReviewer(verdict(review.Draft("example", "0", "", NoActionRequired(), words, False)))
+
+        def read(key: review.QuestionKey, draft: str, **options: str) -> review.QuestionOutcome:
+            return real_review_question(key, draft, runner=runner, console_kind=options["console_kind"])
+
+        with (mock.patch.object(review, "review_question", side_effect=read),
+              mock.patch.object(review, "GUIDE", self.root),
+              mock.patch.object(review, "reviewer_environment", return_value=({}, "fixture")),
+              mock.patch.object(review, "reviewer_binary", return_value=review.ResolvedReviewerBinary(self.root / "claude"))):
+            issue = proposal_issue.file_review_proposal(folder, recipient, title, words, "hana answers this", details)
+        model, = (call for call in runner.calls if Path(call.argv[0]).name == "claude")
+        self.assertEqual(model.argv[-1].count(title), 1)
+        self.assertTrue(model.argv[-1].endswith(f"\nDraft:\n{words}"))
+        self.assertTrue(issue.path.read_text().endswith(f"\n\n{words}\n"))
 
     def test_f099_proposal_filing_reports_the_missing_document_before_writing(self) -> None:
         recipient, other, *_ = staff.snapshot().find(kind="showrunner")

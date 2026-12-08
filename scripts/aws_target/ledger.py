@@ -31,7 +31,7 @@ from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.lib import conf, machines, process_start, user_zone
 from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
 from scripts.alerts import active, switch
-from scripts.aws_target import hana_result, machines as aws_machines, remote
+from scripts.aws_target import machines as aws_machines, remote
 from scripts.message import send_result, session_send
 from scripts.aws_target.config import (
     LimitSettingEvidence, MeasurementUnavailable, SpotPolicy, SpendingConfigurationUnavailable, SpendingSettings, gate_spot_policy, money,
@@ -301,6 +301,19 @@ class GpuClosureCopy:
 
 
 @dataclass(frozen=True)
+class GateRuntimeObservation:
+    at: int
+    state: InstanceState
+    reason_code: str = ''
+
+
+@dataclass(frozen=True)
+class GateGuestRuntime:
+    boot_at: int
+    last_seen_at: int
+
+
+@dataclass(frozen=True)
 class GateReservation:
     attempt: str
     at: int
@@ -321,6 +334,33 @@ class GateReservation:
     cleanup: GateCleanupNotStarted | GateCleanupPending = GATE_CLEANUP_NOT_STARTED
     daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT
     gpu_bundle_transfer: GpuBundleTransfer | NoGpuBundleTransfer = NoGpuBundleTransfer()
+    running_started_at: int | None = None
+    termination_observed_at: int | None = None
+    termination_reason_code: str = ''
+    instance_last_seen_at: int | None = None
+    guest_boot_at: int | None = None
+
+    def with_runtime_observation(self, observation: GateRuntimeObservation | GateGuestRuntime) -> GateReservation:
+        if isinstance(observation, GateGuestRuntime):
+            boot_at = observation.boot_at if self.guest_boot_at is None else min(self.guest_boot_at, observation.boot_at)
+            last_seen_at = max(self.instance_last_seen_at or 0, observation.last_seen_at)
+            return replace(self, guest_boot_at=boot_at, instance_last_seen_at=last_seen_at)
+        start = self.running_started_at
+        end = self.termination_observed_at
+        at = observation.at
+        if observation.state == 'running':
+            start = at if start is None else min(start, at)
+        if observation.state == 'terminated':
+            end = at if end is None else min(end, at)
+        reason = self.termination_reason_code
+        if observation.reason_code and (observation.state == 'terminated'
+                or self.termination_observed_at is None and observation.state in ('stopping', 'stopped', 'shutting-down')):
+            reason = observation.reason_code
+        last_seen = self.instance_last_seen_at
+        if observation.state != 'unknown':
+            last_seen = at if last_seen is None else max(last_seen, at)
+        return replace(self, running_started_at=start, termination_observed_at=end,
+                       termination_reason_code=reason, instance_last_seen_at=last_seen)
 
 
 def gate_booking(values: conf.ConfigRead, attempt: str, now: int, expires: int, *,
@@ -389,6 +429,100 @@ class HanaStorageExposure:
     at: int
     usd_per_month: Decimal
     state: HanaExposureOpen | HanaExposureClosed = HanaExposureOpen()
+
+@dataclass(frozen=True)
+class HanaHostGeneration:
+    """One boot of the removed Hana machine, kept so past attempt rows stay readable."""
+    deployment: str
+    start_token: str
+    boot_id: str
+
+
+@dataclass(frozen=True)
+class HanaAttemptKey:
+    episode: str
+    attempt: str
+    claim_id: str
+    generation: HanaHostGeneration
+
+
+@dataclass(frozen=True)
+class LogicalStepLink:
+    call_id: str
+    episode: str
+
+
+@dataclass(frozen=True)
+class HanaAttemptCharge:
+    """One past attempt on the removed Hana machine."""
+    key: HanaAttemptKey
+    link: LogicalStepLink
+    uploaded_bytes: int
+    downloaded_bytes: int
+    requests: int
+    started_at: float
+    finished_at: float
+    ledger_references: tuple[str, ...]
+
+
+def encode_attempt_charge(charge: HanaAttemptCharge) -> dict[str, object]:
+    generation = charge.key.generation
+    return {'key': {'episode': charge.key.episode, 'attempt': charge.key.attempt, 'claim_id': charge.key.claim_id,
+                    'generation': {'deployment': generation.deployment, 'start_token': generation.start_token,
+                                   'boot_id': generation.boot_id}},
+            'call_id': charge.link.call_id, 'episode': charge.link.episode,
+            'uploaded_bytes': charge.uploaded_bytes, 'downloaded_bytes': charge.downloaded_bytes,
+            'requests': charge.requests, 'started_at': charge.started_at, 'finished_at': charge.finished_at,
+            'ledger_references': list(charge.ledger_references)}
+
+
+def decode_attempt_charge(value: object) -> HanaAttemptCharge:
+    row = _object_fields(value)
+    references = row['ledger_references']
+    if not isinstance(references, list) or any(not isinstance(item, str) for item in cast(list[object], references)):
+        raise ValueError('Invalid Hana ledger references')
+    saved_key = _object_fields(row['key'])
+    generation = _object_fields(saved_key.get('generation'))
+    key = HanaAttemptKey(_string_field(saved_key, 'episode'), _string_field(saved_key, 'attempt'),
+        _string_field(saved_key, 'claim_id'),
+        HanaHostGeneration(_string_field(generation, 'deployment'), _string_field(generation, 'start_token'),
+                           _string_field(generation, 'boot_id')))
+    link = LogicalStepLink(_string_field(row, 'call_id'), _string_field(row, 'episode'))
+    if link.episode != key.episode:
+        raise ValueError('Hana charge has a different episode')
+    charge = HanaAttemptCharge(key, link, _integer_field(row, 'uploaded_bytes'), _integer_field(row, 'downloaded_bytes'),
+        _integer_field(row, 'requests'), _seconds_field(row, 'started_at'), _seconds_field(row, 'finished_at'),
+        tuple(cast(list[str], references)))
+    if charge.finished_at < charge.started_at:
+        raise ValueError('Hana charge ends before it starts')
+    return charge
+
+
+def _object_fields(value: object) -> dict[str, object]:
+    if not isinstance(value, dict) or any(not isinstance(key, str) for key in cast(dict[object, object], value)):
+        raise ValueError('Hana record must be an object')
+    return cast(dict[str, object], value)
+
+
+def _string_field(row: dict[str, object], name: str) -> str:
+    value = row.get(name)
+    if not isinstance(value, str) or '\0' in value or not value:
+        raise ValueError(f'Invalid Hana field: {name}')
+    return value
+
+
+def _integer_field(row: dict[str, object], name: str) -> int:
+    value = row.get(name)
+    if type(value) is not int or value < 0:
+        raise ValueError(f'Invalid Hana integer: {name}')
+    return value
+
+
+def _seconds_field(row: dict[str, object], name: str) -> float:
+    value = row.get(name)
+    if not isinstance(value, int | float) or isinstance(value, bool) or not 0 <= value <= sys.float_info.max:
+        raise ValueError(f'Invalid Hana time: {name}')
+    return float(value)
 
 
 @dataclass(frozen=True)
@@ -1044,7 +1178,7 @@ class LedgerEvidence:
     hana_compute: list[HanaComputeExposure] = field(default_factory=list)
     hana_storage: list[HanaStorageExposure] = field(default_factory=list)
     hana_lifecycle_fence: HanaLifecycleFence | HanaLifecycleUnfenced = HanaLifecycleUnfenced()
-    hana_attempts: list[hana_result.HanaAttemptCharge] = field(default_factory=list)
+    hana_attempts: list[HanaAttemptCharge] = field(default_factory=list)
     gate_quota_refusals: list[GateQuotaRefusal] = field(default_factory=list)
     unstarted_hana_generations: frozenset[int] = frozenset()
     charge_read_failures: list[ChargeReadFailure] = field(default_factory=list)
@@ -1183,6 +1317,7 @@ class GateCleanupTransaction:
     def mark(
         self, attempt: str, owner: GateWorkerOwner | GateOwnerUnknown,
         targets: GateCleanupTargets, *, result_seen_at: int | GateResultNotReceived = GATE_RESULT_NOT_RECEIVED,
+        observation: GateRuntimeObservation | None = None,
     ) -> GateCleanupPending | GateTerminated:
         """Stage pending cleanup or return an exact confirmed end."""
         state = self._state
@@ -1194,12 +1329,16 @@ class GateCleanupTransaction:
         if isinstance(booking.cleanup, GateCleanupPending) and booking.cleanup.targets != targets:
             raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the selected instances changed')
         self.has_pending_cleanup = True
+        index = state.gate_reservations.index(booking)
+        if (observation is not None and len(targets.instances) == 1
+                and (isinstance(booking.state, GateLaunchPending) or booking.state == GateRunning(targets.instances[0]))):
+            booking = booking.with_runtime_observation(observation)
+            state.gate_reservations[index] = booking
         if isinstance(booking.cleanup, GateCleanupPending):
             if isinstance(booking.cleanup.result_seen_at, int) or isinstance(result_seen_at, GateResultNotReceived):
                 return booking.cleanup
         pending = GateCleanupPending(targets, result_seen_at)
-        state.gate_reservations[state.gate_reservations.index(booking)] = replace(
-            booking, region=targets.region, cleanup=pending)
+        state.gate_reservations[index] = replace(booking, region=targets.region, cleanup=pending)
         return pending
 
 
@@ -1305,7 +1444,7 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
         evidence.hana_storage.append(HanaStorageExposure(
             instant(record, 'at'), money(text(record, 'usd_per_month')), _hana_exposure_state(record)))
     for record in rows(row, 'hana_attempts') if 'hana_attempts' in row else ():
-        evidence.hana_attempts.append(hana_result.decode_attempt_charge(record))
+        evidence.hana_attempts.append(decode_attempt_charge(record))
     if len({r.key for r in evidence.hana_attempts}) != len(evidence.hana_attempts):
         raise LedgerUnavailable('Duplicate Hana attempt charge')
     if 'hana_lifecycle_fence' in row:
@@ -1381,7 +1520,12 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
             if item.get('trial') else NoGateTrial(), int(str(item.get('root_gib', 0))),
             text(item, 'placement_claim') if 'placement_claim' in item else '', cleanup,
             daily_limit_scope(text(item, OUTSIDE_DAILY_LIMIT)) if OUTSIDE_DAILY_LIMIT in item else COUNTED_IN_DAILY_LIMIT,
-            transfer)
+            transfer,
+            running_started_at=instant(item, 'running_started_at') if 'running_started_at' in item else None,
+            termination_observed_at=instant(item, 'termination_observed_at') if 'termination_observed_at' in item else None,
+            termination_reason_code=text(item, 'termination_reason_code') if 'termination_reason_code' in item else '',
+            instance_last_seen_at=instant(item, 'instance_last_seen_at') if 'instance_last_seen_at' in item else None,
+            guest_boot_at=instant(item, 'guest_boot_at') if 'guest_boot_at' in item else None)
         evidence.gate_reservations.append(reservation)
         if reuse is not None:
             reservations[attempt] = (signature, reservation)
@@ -1478,7 +1622,7 @@ def _encode(state: LedgerEvidence) -> dict[str, object]:
              'region': r.region,
              **({'observed_active': True} if r.observed_active else {}),
              **({'instance_type': r.instance_type} if r.instance_type else {})} for r in state.hana_compute],
-        'hana_attempts': [hana_result.encode_attempt_charge(r) for r in state.hana_attempts],
+        'hana_attempts': [encode_attempt_charge(r) for r in state.hana_attempts],
         'hana_storage': [
             {'at': r.at, 'usd_per_month': str(r.usd_per_month), 'state': _hana_state_record(r.state)}
             for r in state.hana_storage],
@@ -1523,6 +1667,11 @@ def _encode(state: LedgerEvidence) -> dict[str, object]:
             {'attempt': r.attempt, 'at': r.at, 'expires': r.expires, 'usd_per_hour': str(r.usd_per_hour),
              'allowance_usd': str(r.allowance_usd), 'instance_type': r.instance_type, 'region': r.region,
              'mode': r.mode, 'root_gib': r.root_gib,
+             **({'running_started_at': r.running_started_at} if r.running_started_at is not None else {}),
+             **({'termination_observed_at': r.termination_observed_at} if r.termination_observed_at is not None else {}),
+             **({'termination_reason_code': r.termination_reason_code} if r.termination_reason_code else {}),
+             **({'instance_last_seen_at': r.instance_last_seen_at} if r.instance_last_seen_at is not None else {}),
+             **({'guest_boot_at': r.guest_boot_at} if r.guest_boot_at is not None else {}),
              **({'gpu_bundle_transfer': {'size_bytes': r.gpu_bundle_transfer.size_bytes, 'usd': str(r.gpu_bundle_transfer.usd)}}
                 if isinstance(r.gpu_bundle_transfer, GpuBundleTransfer) else {}),
              **({'placement_claim': r.placement_claim} if r.placement_claim else {}),
@@ -3173,17 +3322,6 @@ class CostLedger:
         state = _decode(mapping(cast(object, json.loads(self.path.read_text()))))
         return tuple(row for row in state.gate_reservations if row.placement_claim == claim_id or row.attempt == claim_id)
 
-    def record_hana_attempt(self, charge: hana_result.HanaAttemptCharge) -> None:
-        """Link transfer and query evidence without adding another dollar total."""
-        _ = hana_result.decode_attempt_charge(hana_result.encode_attempt_charge(charge))
-        with self.transaction() as state:
-            previous = next((row for row in state.hana_attempts if row.key == charge.key), None)
-            if previous is not None:
-                if previous != charge:
-                    raise LedgerUnavailable('Hana attempt charge differs from its saved evidence')
-                return
-            state.hana_attempts.append(charge)
-
     @contextmanager
     def _locked(self, *, lock_wait: LedgerLockDeadline | Literal['until available'] = 'until available'
                 ) -> Generator[LedgerEvidence]:
@@ -3785,10 +3923,28 @@ class CostLedger:
             state.gate_quota_refusals.append(GateQuotaRefusal(pool, state.live_gate_vcpus(now).get(pool, 0), at))
             self._save(state)
 
+    def record_gate_runtime(self, attempt: str, instance: str,
+                            observation: GateRuntimeObservation | GateGuestRuntime) -> None:
+        """Record the runtime evidence for the selected instance."""
+        with self._locked() as state:
+            for index, booking in enumerate(state.gate_reservations):
+                if booking.attempt != attempt or not (
+                        booking.state == GateRunning(instance) or isinstance(booking.state, GateLaunchPending)
+                        and isinstance(booking.cleanup, GateCleanupPending)
+                        and booking.cleanup.targets.instances == (instance,)):
+                    continue
+                updated = booking.with_runtime_observation(observation)
+                if updated != booking:
+                    state.gate_reservations[index] = updated
+                    self._save(state)
+                return
+
     def resolve_gate(self, attempt: str, outcome: GateRunning | GateAbsent | GateTerminated, *, instance_type: str = '',
                      expected_owner: GateWorkerOwner | GateOwnerUnknown | NoGateCleanupOwnerCheck = NO_GATE_CLEANUP_OWNER_CHECK,
                      cleanup: GateCleanupTargets | GateCleanupNotStarted = GATE_CLEANUP_NOT_STARTED,
                      launch_sent_at: float | NoGateLaunchSend = NO_GATE_LAUNCH_SEND,
+                     observation: GateRuntimeObservation | None = None,
+                     instance_not_found: bool = False,
                      lock_wait: LedgerLockDeadline | Literal['until available'] = 'until available') -> None:
         """Preserve termination and clear quota refusals only with a later launch send."""
         with self._locked(lock_wait=lock_wait) as state:
@@ -3801,6 +3957,11 @@ class CostLedger:
                         or not booking.state.confirms(cleanup.instances)):
                     raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the selected instances changed')
                 return
+            termination_observed_at = outcome.at if isinstance(outcome, GateTerminated) else None
+            running_started_at: int | None = None
+            instance_last_seen_at: int | None = None
+            guest_boot_at: int | None = None
+            termination_reason_code = ''
             if isinstance(cleanup, GateCleanupTargets):
                 if (booking is None or not isinstance(booking.cleanup, GateCleanupPending)
                         or booking.cleanup.targets != cleanup or not isinstance(outcome, GateTerminated)
@@ -3812,6 +3973,23 @@ class CostLedger:
                     sorted(set(cleanup.instances) - {outcome.instance_id})))
             elif booking is not None and isinstance(booking.cleanup, GateCleanupPending):
                 raise GateCleanupInProgress('The gate booking is in cleanup')
+            if booking is not None:
+                same_instance = (outcome == booking.state or
+                                 isinstance(booking.state, GateRunning) and isinstance(outcome, GateTerminated)
+                                 and booking.state.instance_id in (outcome.instance_id, *outcome.additional_instances)
+                                 or isinstance(booking.state, GateLaunchPending) and isinstance(cleanup, GateCleanupTargets))
+                if same_instance or isinstance(outcome, GateRunning) and isinstance(booking.state, GateLaunchPending):
+                    if observation is not None:
+                        booking = booking.with_runtime_observation(observation)
+                    running_started_at = booking.running_started_at
+                    instance_last_seen_at = booking.instance_last_seen_at
+                    guest_boot_at = booking.guest_boot_at
+                    termination_reason_code = booking.termination_reason_code
+                    if booking.termination_observed_at is not None:
+                        termination_observed_at = booking.termination_observed_at
+                    elif instance_not_found:
+                        termination_observed_at = next(at for at in (
+                            instance_last_seen_at, running_started_at, booking.at) if at is not None)
             now = int(time.time()) if isinstance(outcome, GateRunning) else outcome.at
             cooldown = inf
             if state.gate_quota_refusals:
@@ -3821,6 +3999,11 @@ class CostLedger:
                     # Keep refusal marks when the cooldown is unavailable.
                     pass
             state.gate_reservations = [replace(row, state=outcome, instance_type=instance_type or row.instance_type,
+                                               running_started_at=running_started_at,
+                                               termination_observed_at=termination_observed_at,
+                                               termination_reason_code=termination_reason_code,
+                                               instance_last_seen_at=instance_last_seen_at,
+                                               guest_boot_at=guest_boot_at,
                                                cleanup=GATE_CLEANUP_NOT_STARTED)
                                        if row.attempt == attempt else row for row in state.gate_reservations]
             if (isinstance(outcome, GateRunning) and booking is not None

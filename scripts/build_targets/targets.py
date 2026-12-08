@@ -28,6 +28,7 @@ from scripts.build_targets.target_config import (
     Target as Target,
     read_targets as read_targets,
 )
+from scripts.production import hold_words
 
 
 if TYPE_CHECKING:
@@ -147,6 +148,7 @@ class Held:
     end: HoldEnd
     holder_session: HolderSession | NoHolderSession = NO_HOLDER_SESSION
     kept_claims: tuple[KeptClaim, ...] = ()
+    words: hold_words.HoldWords | hold_words.WordsNotRecorded = hold_words.WordsNotRecorded()
 
 
 @dataclass(frozen=True)
@@ -288,7 +290,7 @@ def local_hold_states() -> tuple[TargetState, ...]:
             (ReleaseOverdue(holder.release.at) if build_hold.release_overdue(holder.release, now)
              else ReleaseEstimated(holder.release.at))
             if isinstance(holder.release, build_hold.KnownReleaseEta) else UntilReleased(),
-            HolderSession(build_hold.holder_session(holder.key))) for holder in holds.in_force)
+            HolderSession(build_hold.holder_session(holder.key)), words=holder.words) for holder in holds.in_force)
     except build_hold.ReleaseRecordReadError as error:
         return (StateUnreadable(build_hold.release_record_error_line(error)),)
     except (OSError, UnicodeError, ConfigError) as error:
@@ -321,7 +323,8 @@ def ssh_target_snapshot(target: SshTarget) -> TargetSnapshot:
             block_end = ExpiresAt(block.expires) if block.expires > utc_now() else AwaitingBlockRemoval(block.expires)
             session = (HolderSession(block.delivery.name)
                        if isinstance(block.delivery, mac_test.RecordedSession) else NO_HOLDER_SESSION)
-            return snapshot(Held(mac_test.holder_name(block.holder), block.reason, block.since, block_end, session, kept))
+            return snapshot(Held(mac_test.holder_name(block.holder), block.reason, block.since, block_end, session, kept,
+                                 words=block.words))
         if isinstance(eligibility.read_failed_probe(target.name), eligibility.FailedProbe):
             return snapshot(Unreachable("failed probe"))
         jobs = tuple(running_job(claim) for claim in shown if mac_test.run_holds_work(claim.record))

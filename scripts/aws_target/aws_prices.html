@@ -98,7 +98,7 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 .regions ~ section[id], .regions ~ section [id] { scroll-margin-top: var(--region-filter-height, 0px); }
 .regions, #prices-quotas { margin-inline: min(0px, calc((1124px - 100cqw) / 2)); }
 .regions-label { color: var(--ink-2); font-size: 0.86rem; font-weight: 600; }
-/* All, the 11 regions and None fit one row at a 1920 px window. */
+/* The Regions row fits All, the 11 regions and None at a 1920 px window. */
 .chips { display: flex; flex-wrap: wrap; gap: 4px; }
 .chips button { font: inherit; font-size: 0.84rem; color: var(--ink-2); background: var(--card); border: 1px solid var(--line);
   border-radius: 999px; padding: 3px 5px; cursor: pointer; }
@@ -131,8 +131,15 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 #accounts td { vertical-align: top; white-space: normal; }
 #accounts td:first-child { white-space: nowrap; }
 /* nate, List 951: a limit that is not in AWS yet says so until the List 950 deploy. */
-#accounts .later { margin-left: 6px; padding: 1px 6px; border: 1px solid var(--warning); border-radius: 4px;
+#accounts .later, #image-storage .replaced { margin-left: 6px; padding: 1px 6px; border: 1px solid var(--warning); border-radius: 4px;
   color: var(--warning); font-size: 0.78rem; white-space: nowrap; }
+#image-storage[hidden] { display: none; }
+#image-storage .image-read { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+#image-storage .image-period { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+#image-storage .image-older { margin-top: 8px; }
+#image-storage .image-read-label { color: var(--ink-2); font-size: 0.86rem; }
+#image-storage .region-name { color: var(--ink-2); }
+#image-storage tfoot :is(th, td) { padding-top: 8px; color: var(--ink); font-weight: 700; border-bottom: 0; }
 #quota-help a, #quota-requests a { color: var(--ink); overflow-wrap: anywhere; }
 #quota-help p, .quota-requests p { margin: 0; color: var(--ink-2); }
 #quota-help p + p { margin-top: 4px; }
@@ -151,6 +158,31 @@ __PAGE_TITLE__
   <div class="tiles" id="spend-tiles"></div>
   <p class="note" id="spend-note"></p>
   <div id="limit-notes"></div>
+</section>
+<section class="card" id="image-storage" aria-labelledby="image-storage-heading" hidden>
+  <div class="card-head">
+    <h2 id="image-storage-heading">Image storage</h2>
+    <div class="image-read">
+      <span class="image-read-label">Last read <time></time></span>
+      <span class="filter"><button type="button" id="image-read-now">Read now</button></span>
+    </div>
+  </div>
+  <p class="note" id="image-read-status" role="status" hidden></p>
+  <div class="image-period">
+    <span class="regions-label" id="image-period-label">Period</span>
+    <div class="filter" role="group" aria-labelledby="image-period-label" id="image-periods"></div>
+  </div>
+  <p class="note">Estimated costs by UTC day. The total includes copies with a recorded price.</p>
+  <div class="scroll">
+    <table>
+      <thead><tr></tr></thead>
+      <tbody></tbody>
+      <tfoot><tr></tr></tfoot>
+    </table>
+  </div>
+  <div class="image-older" hidden>
+    <span class="filter"><button type="button" id="image-older">Show older days</button></span>
+  </div>
 </section>
 <nav class="regions" data-page-top-offset aria-label="AWS table filters">
   <span class="regions-label" id="geographies-label">Geography</span>
@@ -215,7 +247,7 @@ __PAGE_TITLE__
   <table>
     <thead><tr><th>Account</th><th>Used by</th><th>Can do</th></tr></thead>
     <tbody>
-      <tr><td><code>build-scaler</code></td><td>The gate and the hourly jobs on natedev and the Mac</td><td>Start and stop gate boxes. Read prices, quotas and box state. Read and write gate files. Only the listed types in the listed regions. <span class="later">not in AWS yet</span></td></tr>
+      <tr><td><code>build-scaler</code></td><td>The gate and the hourly jobs on natedev and the Mac</td><td>Start and stop gate boxes. Read prices, quotas, box state and image storage. Read and write gate files. Only the listed types in the listed regions. <span class="later">not in AWS yet</span></td></tr>
       <tr><td><code>build-cost-reader</code> <span class="later">not in AWS yet</span></td><td>The hourly bill refresh</td><td>Read the AWS bill, at most 24 times a day. Nothing else.</td></tr>
       <tr><td><code>build-admin</code></td><td>nate, by hand, with his passphrase</td><td>Make, change and remove the AWS setup. Ask AWS for a quota change.</td></tr>
       <tr><td><code>aws-build-plan</code></td><td>The preview of a setup change</td><td>Show what a setup change will do. It changes nothing.</td></tr>
@@ -510,6 +542,96 @@ function scopeCosts() {
   return data.runs.find(entry => entry.scope === scope) || data.runs[0];
 }
 
+const imagePeriods = [["day", "Day"], ["week", "Week"], ["month", "Month"], ["year", "Year"]];
+const imageShortDay = new Intl.DateTimeFormat("en-US", {timeZone: "UTC", month: "short", day: "numeric"});
+const imageMonth = new Intl.DateTimeFormat("en-US", {timeZone: "UTC", month: "short", year: "numeric"});
+const imageMoney = new Intl.NumberFormat("en-US", {style: "currency", currency: "USD"});
+let imagePeriod = "month";
+let imageShowAllDays = false;
+const imageControls = document.getElementById("image-periods");
+const imageOlder = document.getElementById("image-older");
+
+for (const [period, label] of imagePeriods) {
+  imageControls.appendChild(button(label, "period", period, next => {
+    imagePeriod = next;
+    drawImageStorage();
+    markOverflow();
+  }));
+}
+imageOlder.addEventListener("click", () => {
+  imageShowAllDays = !imageShowAllDays;
+  drawImageStorage();
+  markOverflow();
+});
+
+function imageCostHeading(day) {
+  const start = new Date(day + "T00:00:00Z");
+  if (imagePeriod === "year") return "Cost " + day.slice(0, 4);
+  if (imagePeriod === "month") return "Cost " + imageMonth.format(start);
+  return (imagePeriod === "week" ? "Cost week of " : "Cost ") + imageShortDay.format(start);
+}
+
+function drawImageStorage() {
+  const section = document.getElementById("image-storage");
+  const storage = data.image_storage;
+  section.hidden = !storage;
+  if (!storage) return;
+  for (const control of imageControls.children) {
+    control.setAttribute("aria-pressed", String(control.dataset.period === imagePeriod));
+  }
+  const stamp = section.querySelector("time");
+  stamp.dateTime = storage.last_read_at;
+  stamp.textContent = storage.last_read_label;
+  const dates = storage.periods[imagePeriod];
+  const olderDays = imagePeriod === "day" ? Math.max(0, dates.length - 14) : 0;
+  imageOlder.closest(".image-older").hidden = !olderDays;
+  imageOlder.textContent = imageShowAllDays ? "Show fewer days" :
+    `Show ${olderDays} older ${olderDays === 1 ? "day" : "days"}`;
+  const offset = imageShowAllDays ? 0 : olderDays;
+  const columns = ["Region", "Name", "Image", "Size", "Age"];
+  const headers = [...columns, ...dates.slice(offset).map(imageCostHeading)].map((label, index) => {
+    const cell = element("th", label, index >= 3 ? "n" : "");
+    cell.scope = "col";
+    return cell;
+  });
+  section.querySelector("thead tr").replaceChildren(...headers);
+  const totals = dates.slice(offset).map(() => 0);
+  const rows = storage.rows.map(image => {
+    const row = element("tr");
+    const name = element("td", image.name);
+    if (image.replaced) name.append(" ", element("span", "Replaced", "replaced"));
+    row.append(element("td", image.region), element("td", data.region_names[image.region] ?? "", "region-name"),
+      name, element("td", `${image.size_gib} GiB`, "n"), element("td", `${image.age_days} d`, "n"));
+    const costs = image.costs[imagePeriod];
+    totals.forEach((_, index) => {
+      const cents = costs?.[index + offset];
+      if (cents !== undefined) totals[index] += cents;
+      row.appendChild(element("td", cents === undefined ? "no price" : imageMoney.format(cents / 100), "n"));
+    });
+    return row;
+  });
+  for (const error of storage.errors) {
+    const row = element("tr");
+    const message = element("td", error.text);
+    message.colSpan = headers.length - 2;
+    row.append(element("td", error.region), element("td", data.region_names[error.region] ?? "", "region-name"), message);
+    rows.push(row);
+  }
+  if (!rows.length) {
+    const row = element("tr");
+    const message = element("td", "No images found.");
+    message.colSpan = headers.length;
+    row.appendChild(message);
+    rows.push(row);
+  }
+  section.querySelector("tbody").replaceChildren(...rows);
+  const total = element("th", "Total");
+  total.scope = "row";
+  total.colSpan = columns.length;
+  section.querySelector("tfoot tr").replaceChildren(total,
+    ...totals.map(cents => element("td", imageMoney.format(cents / 100), "n")));
+}
+
 function priceHeader(row, name, unit, className, sortColumn) {
   const cell = element("th", name, className);
   if (sortColumn) {
@@ -646,9 +768,12 @@ function editAmounts() {
 }
 
 async function saveAmounts() {
-  const group = {};
+  const group = {...data.quota_amounts?.[types]};
   for (const [region, text] of amountDrafts) {
-    if (!text) continue;
+    if (!text) {
+      delete group[region];
+      continue;
+    }
     const vcpus = Number(text);
     if (!Number.isInteger(vcpus) || vcpus < 1) {
       showAmountStatus(`Use a whole number of 1 or more for ${region}.`);
@@ -817,7 +942,7 @@ function drawPrices() {
   if (!rows.length) {
     const labels = [];
     if (shown.size !== data.regions.length) {
-      const geography = [...document.querySelectorAll("#geographies button:not(.all)[aria-pressed='true']")]
+      const geography = [...document.querySelectorAll("#geographies button[aria-pressed='true']")]
         .map(chip => chip.textContent);
       const regions = data.regions.filter(region => shown.has(region) && !geography.includes(geographyOf(region)));
       if (geography.length) labels.push("Geography: " + geography.join(", "));
@@ -838,7 +963,7 @@ function drawPrices() {
         scope = null;
         showRegions(new Set(data.regions));
         keepInUrl();
-        document.querySelector("#geographies button").focus({preventScroll: true});
+        document.querySelector("#geographies button")?.focus({preventScroll: true});
       },
     });
     if (!filtered) content = element("p", shown.size ? NOTHING_SHOWN : NO_REGION, "note");
@@ -877,17 +1002,10 @@ function drawScope() {
 
 function hoursTable(rows) {
   const headers = ["type", "region", "AWS billed", "our records", "difference"];
-  const hasReserved = rows.some(row => row.cells[5] !== "—");
-  if (hasReserved) headers.push("Hana reserved");
-  const table = tableElement([{
+  return tableElement([{
     headers, right: headers.map((_header, index) => index).slice(2),
     rows: rows.map(row => row.cells), region_axis: "type-region-rows",
   }], false);
-  if (hasReserved) {
-    table.querySelector("thead th:last-child").title =
-      "The check adds these hours reserved for Hana in this region to our recorded hours when it checks for a higher bill.";
-  }
-  return table;
 }
 
 function hoursAnswer(compared, higherBills, limitPercent) {
@@ -907,7 +1025,7 @@ function hoursAnswer(compared, higherBills, limitPercent) {
     ? `No. AWS billed ${difference(lowerBills)} less than our records, in ${rowCount(lowerBills)}.`
     : `No. AWS billed ${billed} hours and our records show ${recorded} hours.`;
   if (Number(billed) > Number(recorded)) {
-    return answer + ` No row is more than ${limitPercent} above the sum of its recorded hours and the hours reserved for Hana.`;
+    return answer + ` No row is more than ${limitPercent} above its recorded hours.`;
   }
   return answer;
 }
@@ -939,6 +1057,7 @@ function drawHours() {
 }
 
 function draw() {
+  drawImageStorage();
   drawPrices();
   drawPlacementScores();
   fill(document.getElementById("gate-time-price"), data.gateTimePrice,
@@ -998,18 +1117,13 @@ for (const group of scopeFilters) {
 // The region filter: all regions by default, any combination. "none" clears every region, so one click then shows only that one.
 // The geography row above it groups the regions by the first word of their names, in the order of the region list.
 function chipRow(id, labels) {
-  const row = document.getElementById(id);
-  row.replaceChildren();
-  const chip = (label, className) => {
-    const button = element("button", label, className);
+  const chips = labels.map(label => {
+    const button = element("button", label);
     button.type = "button";
-    row.appendChild(button);
     return button;
-  };
-  const all = chip("all", "all");
-  const each = labels.map(label => chip(label));
-  const none = chip("none", "all");
-  return {all, each, none};
+  });
+  document.getElementById(id).replaceChildren(...chips);
+  return chips;
 }
 const geographyOf = region => region.split("-", 1)[0];
 // A geography is pressed when all its regions are chosen, and mixed when some are.
@@ -1029,20 +1143,21 @@ function showRegions(next) {
 }
 function configureRegionFilter() {
   const geographies = [...new Set(data.regions.map(geographyOf))];
-  const geographyRow = chipRow("geographies", geographies);
-  const regionRow = chipRow("regions", data.regions);
-  for (const row of [geographyRow, regionRow]) {
-    row.all.addEventListener("click", () => showRegions(new Set(data.regions)));
-    row.none.addEventListener("click", () => showRegions(new Set()));
-  }
-  geographyRow.each.forEach((chip, index) => chip.addEventListener("click", () => {
+  const geographyChips = chipRow("geographies", geographies);
+  const [all, ...regionChips] = chipRow("regions", ["all", ...data.regions, "none"]);
+  const none = regionChips.pop();
+  all.classList.add("all");
+  none.classList.add("all");
+  all.addEventListener("click", () => showRegions(new Set(data.regions)));
+  none.addEventListener("click", () => showRegions(new Set()));
+  geographyChips.forEach((chip, index) => chip.addEventListener("click", () => {
     const geography = geographies[index];
     const next = new Set(shown);
     const choose = geographyState(geography) !== "true";
     for (const region of data.regions) if (geographyOf(region) === geography) { if (choose) next.add(region); else next.delete(region); }
     showRegions(next);
   }));
-  regionRow.each.forEach((chip, index) => {
+  regionChips.forEach((chip, index) => {
     const region = data.regions[index];
     chip.dataset.region = region;
     chip.addEventListener("click", () => {
@@ -1052,12 +1167,10 @@ function configureRegionFilter() {
     });
   });
   return () => {
-    for (const row of [geographyRow, regionRow]) {
-      row.all.setAttribute("aria-pressed", String(shown.size === data.regions.length));
-      row.none.setAttribute("aria-pressed", String(shown.size === 0));
-    }
-    geographyRow.each.forEach((chip, index) => chip.setAttribute("aria-pressed", geographyState(geographies[index])));
-    for (const chip of regionRow.each) chip.setAttribute("aria-pressed", String(shown.has(chip.dataset.region)));
+    all.setAttribute("aria-pressed", String(shown.size === data.regions.length));
+    none.setAttribute("aria-pressed", String(shown.size === 0));
+    geographyChips.forEach((chip, index) => chip.setAttribute("aria-pressed", geographyState(geographies[index])));
+    for (const chip of regionChips) chip.setAttribute("aria-pressed", String(shown.has(chip.dataset.region)));
   };
 }
 
@@ -1076,6 +1189,12 @@ async function loadAws(supersede = false, current = () => true) {
   const regionsChanged = next.regions.join() !== data.regions.join();
   data = next;
   if (regionsChanged) {
+    for (const region of amountDrafts?.keys() ?? []) {
+      if (!data.regions.includes(region)) {
+        amountDrafts.delete(region);
+        showAmountStatus("");
+      }
+    }
     shown = new Set(allShown ? data.regions : data.regions.filter(region => shown.has(region)));
     markRegions = configureRegionFilter();
     markRegions();
@@ -1088,7 +1207,37 @@ async function loadAws(supersede = false, current = () => true) {
   draw();
   return {readAt: data.read_at, renderSeconds: data.render_seconds};
 }
-createPageRefresh(loadAws,()=>0,()=>'',{readAt:data.read_at,renderSeconds:data.render_seconds});
+const updates = createPageRefresh(loadAws,()=>0,()=>'',{readAt:data.read_at,renderSeconds:data.render_seconds});
+const imageReadButton = document.getElementById("image-read-now");
+const imageReadStatus = document.getElementById("image-read-status");
+
+function showImageReadStatus(text) {
+  imageReadStatus.textContent = text;
+  imageReadStatus.hidden = !text;
+}
+
+imageReadButton.addEventListener("click", async () => {
+  const focused = imageReadButton === document.activeElement;
+  imageReadButton.disabled = true;
+  showImageReadStatus("Reading images…");
+  updates.abandon();
+  try {
+    const response = await fetch("/console/aws/image-read", {method: "POST",
+      headers: {"Content-Type": "application/x-www-form-urlencoded"},
+      body: new URLSearchParams({read_images: "now"})});
+    if (!response.ok) {
+      const result = await response.json().catch(() => ({}));
+      throw new Error(result.reason || "Image storage could not be read. Try again.");
+    }
+    await updates.refresh(true);
+    showImageReadStatus("");
+  } catch (error) {
+    showImageReadStatus(error.message || "Image storage could not be read. Try again.");
+  } finally {
+    imageReadButton.disabled = false;
+    if (focused && document.activeElement === document.body) imageReadButton.focus({preventScroll: true});
+  }
+});
 </script>
 </body>
 </html>

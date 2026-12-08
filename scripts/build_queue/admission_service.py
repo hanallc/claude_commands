@@ -175,7 +175,7 @@ class ProviderConfiguration:
                 target = records.UnregisteredTarget()
             targets = (target,) if isinstance(target, target_config.SshTarget) else ()
             self.generations[key] = status_wire.placement_configuration_digest(name, settings,
-                targets=targets, transport_for=self.transport, read_bytes=self.contents)
+                targets=targets, read_bytes=self.contents)
         return self.generations[key]
 
 
@@ -1834,8 +1834,8 @@ class OperatingSystemReader:
         else:
             shape = memory_trace.GeneralTraceShape(host, record.repo_identity or record.worktree or record.repo,
                                                   record.step, argv)
-        worker.submit(memory_trace.TraceGrant(record.reservation_id, shape, reservation_row(record),
-                                              wall, self.clock.monotonic(), record.trace_sampling))
+        worker.start(memory_trace.TraceGrant(record.reservation_id, shape, reservation_row(record),
+                                             wall, self.clock.monotonic(), record.trace_sampling))
 
     def release_trace(self, record: ReservationRecord, ending: ReservationEnding,
                       wall: float) -> None:
@@ -1852,7 +1852,7 @@ class OperatingSystemReader:
                         and "reservation_id" in row and isinstance(entry.step.measured, records.MeasuredMemory)
                         and isinstance(entry.step.measured.peak_history, records.TestPhaseStarted)}
             if reserves:
-                self.traces.submit(reserves)
+                self.traces.record_reserves(reserves)
 
     def raise_failure(self) -> None:
         with self.lock:
@@ -2363,7 +2363,7 @@ def hana_cpu_request(request: wire.PlacementRequest) -> bool:
     return isinstance(cargo, GpuCargoCommand) and cargo.standard_spot
 
 
-def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: int | None,
+def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: int,
                       evidence: placement.HostEvidence | placement.EvidenceNeeded, *,
                       earlier_grant_ids: Iterable[str] = (), test_slots: int | None = None,
                       cpu_grants: Collection[str] = ()) -> placement.HostEligibility:
@@ -2382,7 +2382,7 @@ def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: i
     jobs = dict(evidence.claim_jobs) if isinstance(evidence, HanaGpuLaneEvidence) else {}
     for claim_id in jobs:
         _ = claims.setdefault(claim_id, UNPINNED)
-    if slots is not None and len(claims) >= slots:
+    if len(claims) >= slots:
         return placement.TemporaryExclusion(placement.HANA_GPU_RUN_LIMIT_WAIT)
     if test_slots is not None:
         test_claims = count_hana_gpu_test_claims(jobs.values())
@@ -3848,7 +3848,7 @@ class AdmissionServer:
             lineage = build_targets.read_caller_lineage(self.proc.path, owner.pid, owner.start_time)
             blocking = build_targets.blocking_hold(holds, own_keys[session], lineage)
             if isinstance(blocking, build_hold.Holder):
-                reasons[episode] = records.HomeHeld(blocking.name, blocking.purpose)
+                reasons[episode] = records.HomeHeld(blocking.name, blocking.purpose, blocking.words)
         return reasons
 
     def _ordered_waiters(self) -> list[tuple[Path, records.RankedWaiter]]:
@@ -5491,8 +5491,8 @@ class AdmissionServer:
                                  ) -> records.AwsGateLimitReached | records.NoAwsGateRefusal:
         configuration = self.configuration
         if isinstance(configuration, gate.UsableAdmissionConfiguration):
-            limit = configuration.cloud_gate_slots
-            if limit is not None and slots_used >= limit:
+            limit = configuration.cloud_gate_lane_count
+            if slots_used >= limit:
                 return records.AwsGateLimitReached(slots_used, limit)
         return records.NoAwsGateRefusal()
 
@@ -5522,7 +5522,7 @@ class AdmissionServer:
         if not waiting_cloud and not self.pending_cloud_groups:
             return False
         config = configuration.config
-        slots = configuration.cloud_gate_slots
+        slots = configuration.cloud_gate_lane_count
         groups = self._cloud_groups((waiting for _, waiting in waiting_cloud), configuration.cloud_gate_lane)
         disconnected = min((group_orders[key] for key in self.pending_cloud_groups if key not in groups), default=None)
         used = self._cloud_slots_used()
@@ -5539,7 +5539,7 @@ class AdmissionServer:
             size = group.size if isinstance(group, status_wire.CloudGroup) else 1
             if not blocked:
                 if ((disconnected is None or order < disconnected) and len(members) == size
-                        and (slots is None or used + size <= slots)):
+                        and used + size <= slots):
                     self._admit(members, config, configuration.peak_history_share_percent,
                                 cargo_folder=placement.NoCargoFolder(), verify_slots={}, slots_used=used)
                     used += size
@@ -5562,7 +5562,7 @@ class AdmissionServer:
                        ) -> records.QueueRead | wire.CloudQueueRead:
         rows: list[wire.CloudRow] = []
         reservations = [record for record in self.reservations.values() if isinstance(record.place, wire.CloudPlace)]
-        slots = configuration.cloud_gate_slots
+        slots = configuration.cloud_gate_lane_count
         recorded_launch = False
         for record in reservations:
             place = record.place
@@ -5958,7 +5958,8 @@ class AdmissionServer:
             targets = tuple(dict.fromkeys(item.destination.target for item in candidates
                 if item.destination.provider != "local" and not isinstance(item.eligibility, placement.FixedExclusion)))
             reason = held_reasons.get(owner, records.ReadyForAdmission())
-            if request is not None and self._local_placement_eligibility(request) == placement.TemporaryExclusion("blocked"):
+            if (request is not None and not isinstance(reason, records.HomeHeld)
+                    and self._local_placement_eligibility(request) == placement.TemporaryExclusion("blocked")):
                 holder = self.local_hold_holders.get(request.episode)
                 reason = records.HomeHeld(holder.unit if isinstance(holder, placement.ResourceHolderUnit) else "", "")
             visible.append(records.WaitingStep(row["pid"], row.get("session_id", ""), row.get("session_name", ""),
@@ -6487,8 +6488,6 @@ class AdmissionServer:
             from scripts.build_targets.mac_linux import GUEST_REF_TIMEOUT_SECONDS
 
             return GUEST_REF_TIMEOUT_SECONDS
-        from scripts.aws_target import hana_placement
-
         with conf.report_key_changes():
             configuration = _provider_configuration()
             target = configuration.target(key.destination.target, key.settings)
@@ -6496,8 +6495,6 @@ class AdmissionServer:
                 settings = configuration.read(target.settings)
                 if key.destination.provider == "ssh":
                     transport = configuration.transport(target)
-                    if isinstance(transport, hana_placement.HanaControlTransport):
-                        return settings.value("aws_timeout_s", conf.positive_whole_seconds)
                     if isinstance(transport, HanaGpuNextestTransport):
                         return settings.number("api_timeout_s")
                 return settings.number("probe_timeout_s")
@@ -6591,30 +6588,12 @@ class AdmissionServer:
             except conf.Unusable as error:
                 return placement.HostEvidenceUnavailable(key, self.clock.now(), str(error))
 
-    @staticmethod
-    def _hana_memory_eligibility(request: wire.PlacementRequest, settings: conf.ConfigRead
-                                 ) -> placement.AllowedHost | placement.TemporaryExclusion:
-        if request.profile.peak.bytes > settings.value('step_memory_gib', conf.positive_whole) * 1024 ** 3:
-            return placement.TemporaryExclusion('memory')
-        return placement.AllowedHost()
-
     def _request_target_evidence(self, request: wire.PlacementRequest,
                                  key: placement.HostEvidenceKey) -> placement.HostEvidence:
         destination = key.destination
         self.placement_host_keys[(request.episode, destination)] = key
         if is_mac_linux_guest(destination):
             return self._request_mac_linux_evidence(request, key)
-        if destination.provider == 'ssh':
-            from scripts.aws_target import hana_placement
-
-            configuration = _provider_configuration()
-            target = configuration.target(destination.target, key.settings)
-            if isinstance(target, target_config.SshTarget):
-                transport = configuration.transport(target)
-                if isinstance(transport, hana_placement.HanaControlTransport):
-                    memory = self._hana_memory_eligibility(request, configuration.read(transport.settings))
-                    if isinstance(memory, placement.TemporaryExclusion):
-                        return placement.FreshHostEvidence(key, self.clock.now(), '', memory)
         if destination.provider == "local" and not self.background_local_evidence:
             try:
                 return self.host_probe(key)
@@ -7021,15 +7000,11 @@ class AdmissionServer:
         configuration = conf.read(target.settings if isinstance(target, target_config.SshTarget) else "mac_test",
                                   load=conf.read_bytes)
         if isinstance(target, target_config.SshTarget):
-            from scripts.aws_target import hana_placement
-
             transport = target_config.read_execution_transport(target, configuration=configuration)
             if isinstance(transport, HanaGpuNextestTransport):
                 from scripts.aws_target.hana_placement_adapter import read_gpu_evidence
 
                 return read_gpu_evidence(transport, key, request, configuration=configuration)
-            if isinstance(transport, hana_placement.HanaControlTransport):
-                return hana_placement.read_evidence(key, request, transport=transport, workload=configuration)
         cycle = _MAC_HOST_PROBE_CYCLE.get()
         shared: _MacHostReading | _ReadProviderPerKey = _ReadProviderPerKey()
         if destination.provider == "mac" and isinstance(cycle, _MacHostProbeCycle):
@@ -7457,14 +7432,11 @@ done
         A Hana claim does not: only recovery of the current attempt settles its started command.
         An unreadable target counts as no takeover, so the attempt stays current.
         """
-        from scripts.aws_target import hana_placement
-
         destination = saved.assignment.destination
         if destination.provider != "ssh":
             return destination.provider == "mac"
         transport = self._ssh_transport(saved)
-        return transport is not None and not isinstance(
-            transport, (hana_placement.HanaControlTransport, HanaGpuNextestTransport))
+        return transport is not None and not isinstance(transport, HanaGpuNextestTransport)
 
     def _ssh_transport(self, saved: records.SavedPlacementAssignment) -> ExecutionTransport | None:
         """The transport of an ssh assignment's target; None when the target is not ssh or cannot be read."""
@@ -7485,14 +7457,12 @@ done
                                                self.clock.now())
 
     def _start_pending(self, saved: records.SavedPlacementAssignment) -> bool:
-        from scripts.aws_target import hana_placement
         destination = saved.assignment.destination
         if destination.provider == "scaler":
             return True
         marked_guest = is_mac_linux_guest(destination) and saved.guest_proof_required
         if destination.provider == 'ssh' and not marked_guest:
             try:
-                submitted = self.placement_requests.get(saved.assignment.episode)
                 transport = self._ssh_transport(saved)
                 if transport is None:
                     return True
@@ -7501,42 +7471,6 @@ done
 
                     return gpu_claim_pending(destination.target,
                         execution_identity.assigned_claim_id(saved.assignment.episode, saved.assignment.attempt))
-                if isinstance(transport, hana_placement.HanaControlTransport):
-                    if submitted is None or not isinstance(self.last_usable_configuration, records.MemoryConfig):
-                        return True
-                    reference = placement.assigned_claim_reference(saved.assignment)
-
-                    def read_dispatch() -> placement.DispatchPathState | wire.ExecutionReport:
-                        from scripts.aws_target.hana_execution import HanaSettled, claim_dispatch_pending
-                        from scripts.aws_target.hana_placement_adapter import recover_assigned_execution
-
-                        controller = hana_placement.controller_for(transport, read_only=True)
-                        report = saved.terminal_report
-                        if (isinstance(saved.permission, placement.PermissionConsumed)
-                                and isinstance(saved.holder, placement.ClaimHolderIdentity)
-                                and (isinstance(report, placement.NoTerminalReport)
-                                     or isinstance(report.path, placement.DispatchPathPending))):
-                            if saved.provider != reference or destination.host != transport.host:
-                                return placement.DispatchPathPending('The Hana claim differs from the assignment')
-                            recovered = recover_assigned_execution(saved.assignment, saved.holder, controller)
-                            if isinstance(recovered, HanaSettled):
-                                outcome = report.outcome if isinstance(report, placement.TerminalAttemptReport) else recovered.outcome
-                                evidence = (execution_identity.ExecutionNotStarted()
-                                    if isinstance(outcome, BeforeLaunchRefusal)
-                                    else recovered.evidence)
-                                return wire.ExecutionReport('hana-recovery:' + reference.claim_id, saved.assignment,
-                                    reference, evidence, outcome, placement.DispatchPathSettled())
-                            return placement.DispatchPathPending(recovered.reason)
-                        if (controller.execution_bound(reference.claim_id)
-                                and claim_dispatch_pending(controller.directory, reference)):
-                            return placement.DispatchPathPending('The Hana dispatch remains pending')
-                        return placement.DispatchPathSettled()
-
-                    key = self.host_evidence_key(submitted, destination)
-                    self.host_requests[key] = submitted
-                    self.placement_host_keys[(submitted.episode, destination)] = key
-                    reader = self._host_evidence_reader(key, self.last_usable_configuration.waiting_pass_seconds)
-                    return reader.worker.dispatch_pending(DispatchEvidenceProbe(key, saved, read_dispatch))
             except (OSError, ValueError):
                 return True
         return self._pending_start_path_exists(saved, guest_state_path=marked_guest)
@@ -7710,7 +7644,9 @@ done
         if (isinstance(retry, placement.RetryAt)
                 and (destination.provider == "scaler" or guest)
                 and isinstance(report, placement.TerminalAttemptReport)
-                and isinstance(report.outcome, placement.PrelaunchRefused)
+                and (isinstance(report.outcome, placement.PrelaunchRefused)
+                     or isinstance(report.outcome, placement.AttemptDeclined)
+                     and report.outcome == placement.AWS_GATE_MACHINE_FAILURE)
                 and not (guest and report.outcome == GUEST_SETTLED_WITHOUT_START)):
             # The decline wait closes the target first; after it, the target needs a reading taken after the decline.
             if retry.deadline > self.clock.now():
@@ -8249,24 +8185,6 @@ done
             and isinstance(candidate.eligibility, (placement.FixedExclusion, placement.TemporaryExclusion))
             and candidate.eligibility.reason == "disk"))
         delayed: dict[str, placement.ProviderRetryNotice] = {}
-        for candidate in self.placement_eligibility.get(request.episode, ()):
-            if (candidate.destination.provider == 'ssh' and isinstance(candidate.eligibility, placement.TemporaryExclusion)
-                    and candidate.eligibility.reason in ('starting', 'blocked', 'recovery')):
-                from scripts.aws_target import hana_placement
-                with conf.report_key_changes():
-                    try:
-                        settings = self._placement_settings(request, candidate.destination)
-                        configuration = _provider_configuration()
-                        target = configuration.target(candidate.destination.target, settings)
-                        if not isinstance(target, target_config.SshTarget):
-                            continue
-                        transport = configuration.transport(target)
-                    except conf.Unusable:
-                        continue
-                if isinstance(transport, hana_placement.HanaControlTransport):
-                    interval = (self.last_usable_configuration.waiting_pass_seconds
-                        if isinstance(self.last_usable_configuration, records.MemoryConfig) else 1.0)
-                    delayed[target.name] = placement.ProviderRetryNotice(target.name, candidate.eligibility.reason, interval)
         for attempt in self.assignments.values():
             report = attempt.terminal_report
             if (attempt.assignment.episode == request.episode and isinstance(attempt.state, placement.ClosedAssignment)
@@ -8737,7 +8655,7 @@ done
                     gpu_key = self.placement_host_keys.get((request.episode, destination))
                     evidence = (self.host_evidence(gpu_key) if gpu_key is not None else
                         placement.EvidenceNeeded(placement.TARGET_READING_UNAVAILABLE))
-                    slots = self.configuration.hana_gpu_slots if isinstance(
+                    slots = self.configuration.hana_gpu_lane_count if isinstance(
                         self.configuration, gate.UsableAdmissionConfiguration) else 0
                     try:
                         test_slots = (None if hana_cpu else target_config.lane_count(target_config.lane_limit(
@@ -9030,23 +8948,8 @@ done
             return self._placement_status(assignment, "claim does not match the assignment")
         if not isinstance(request.holder, placement.ClaimHolderIdentity) or not self._holder_matches(assignment.owner, request.holder):
             return self._placement_status(assignment, "claim holder is not a live coordinator descendant")
-        from scripts.aws_target import hana_placement
         from scripts.build_queue import mac_run
         from scripts.build_targets import mac_linux
-        transport: ExecutionTransport | None = None
-        if destination.provider == "ssh":
-            with conf.report_key_changes():
-                try:
-                    configuration = _provider_configuration()
-                    target = configuration.target(destination.target, self._placement_settings(submitted, destination))
-                    if isinstance(target, target_config.SshTarget):
-                        transport = configuration.transport(target)
-                        if isinstance(transport, hana_placement.HanaControlTransport):
-                            memory = self._hana_memory_eligibility(submitted, configuration.read(transport.settings))
-                            if isinstance(memory, placement.TemporaryExclusion):
-                                return self._placement_status(assignment, f'Hana admission refused: {memory.reason}')
-                except (OSError, ValueError) as error:
-                    return self._placement_status(assignment, f"adoption evidence is unavailable: {error}")
         if destination.provider == "scaler":
             from scripts.aws_target import gate_dispatch
 
@@ -9060,14 +8963,6 @@ done
                     raise ValueError("The AWS journal names a different binding")
             except (OSError, ValueError) as error:
                 return self._placement_status(assignment, f"AWS prelaunch evidence is unavailable. {error}")
-        elif isinstance(transport, hana_placement.HanaControlTransport):
-            from scripts.aws_target.hana_placement_adapter import read_assigned_adoption
-
-            adopted = read_assigned_adoption(assignment, request.holder, transport)
-            if isinstance(adopted, hana_placement.HanaClaimRefused):
-                return self._placement_status(assignment, adopted.reason)
-            if adopted.reference != reference:
-                return self._placement_status(assignment, "the exact claim is not adopted")
         elif destination.target == mac_linux.TARGET:
             # The guest probe reads no claims. The gate holds the Mac claim of its guest run on this host.
             try:
@@ -9202,36 +9097,6 @@ done
         if persist_change:
             self.persist()
 
-    def _settle_hana_prelaunch(self, saved: records.SavedPlacementAssignment,
-                               report: placement.TerminalAttemptReport) -> bool:
-        """Close a Hana attempt when its journal confirms release before launch."""
-        assignment = saved.assignment
-        if (assignment.destination.provider != "ssh"
-                or not isinstance(report.outcome, BeforeLaunchRefusal | placement.AttemptCancelled)
-                or not isinstance(saved.permission, placement.PermissionAvailable)):
-            return False
-        from scripts.aws_target import hana_placement
-        from scripts.aws_target.hana_execution import claim_dispatch_pending, read_claim_execution
-
-        try:
-            target = target_config.configured_ssh_target(assignment.destination.target)
-            transport = _provider_configuration().transport(target)
-            if not isinstance(transport, hana_placement.HanaControlTransport):
-                return False
-            directory = hana_placement.controller_for(transport, read_only=True).directory
-        except (OSError, ValueError):
-            return False
-        reference = placement.assigned_claim_reference(assignment)
-        # The atomic journal proves settlement without a controller lock or a provider probe.
-        if (claim_dispatch_pending(directory, reference)
-                or not isinstance(read_claim_execution(directory, reference), execution_identity.ExecutionNotStarted)):
-            return False
-        settled = replace(report, path=placement.DispatchPathSettled())
-        reason = report.outcome.reason
-        state_reason = "cancelled" if isinstance(report.outcome, placement.AttemptCancelled) else reason
-        self._close_placement(replace(saved, terminal_report=settled), state_reason, placement.DoNotRetry(reason))
-        return True
-
     def _settle_attempt_reports(self, keys: PlacementEvidenceKeys) -> None:
         for key, saved in tuple(self.assignments.items()):
             assignment = saved.assignment
@@ -9244,10 +9109,6 @@ done
             if self.current_assignments.get(assignment.episode) != key:
                 continue
             report = saved.terminal_report
-            if (isinstance(report, placement.TerminalAttemptReport)
-                    and isinstance(report.path, placement.DispatchPathPending)
-                    and self._settle_hana_prelaunch(saved, report)):
-                continue
             if (isinstance(report, placement.TerminalAttemptReport)
                     and isinstance(report.path, placement.DispatchPathPending)
                     and isinstance(report.outcome, (placement.PrelaunchRefused, placement.AttemptCancelled))
@@ -9341,6 +9202,8 @@ done
                 return False
         refusal: placement.AttemptCancelled | placement.PrelaunchRefused | gate_dispatch.NoWorkerRefusal = (
             gate_dispatch.NoWorkerRefusal())
+        machine_failure = (isinstance(report, placement.TerminalAttemptReport)
+                           and report.outcome == placement.AWS_GATE_MACHINE_FAILURE)
         if (saved.aws_refusal != "none" and isinstance(report, placement.TerminalAttemptReport)
                 and isinstance(report.outcome, placement.AttemptCancelled)):
             refusal = report.outcome
@@ -9349,11 +9212,11 @@ done
             refusal = gate_dispatch.worker_refusal(record.folders[-1])
         key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
         if (isinstance(refusal, placement.AttemptCancelled) and saved.aws_refusal == "none"
-                or isinstance(refusal, placement.PrelaunchRefused)
+                or isinstance(refusal, placement.PrelaunchRefused) and not machine_failure
                 and (isinstance(report, placement.NoTerminalReport)
                      or isinstance(report.outcome, (placement.PrelaunchRefused, placement.AttemptDeclined))
                      and report.outcome != refusal)):
-            # The worker runs main code, so its final refusal takes precedence over an old caller's retryable decline.
+            # The worker's refusal takes precedence over a generic decline from an old caller.
             report = (replace(report, outcome=refusal) if isinstance(report, placement.TerminalAttemptReport)
                       else placement.TerminalAttemptReport(refusal,
                           placement.DispatchPathPending("launch settlement is pending"), self.clock.now()))
@@ -9379,6 +9242,7 @@ done
         path = placement.DispatchPathSettled()
         if (isinstance(report, placement.TerminalAttemptReport)
                 and (isinstance(refusal, placement.AttemptCancelled) or isinstance(report.outcome, placement.AttemptCompleted)
+                     or settlement == "launch ended" and report.outcome == placement.AWS_GATE_MACHINE_FAILURE
                      or settlement == "no launch" and isinstance(report.outcome, placement.PrelaunchRefused)
                      or settlement == "no launch" and isinstance(report.outcome, placement.AttemptCancelled)
                      and isinstance(report.path, placement.DispatchPathSettled))):
@@ -9610,8 +9474,7 @@ done
                 placement.retry_decision(saved.assignment.destination, outcome, report.received_at,
                                          self._decline_wait_seconds()),
                 persist_change=persist_change)
-        elif (isinstance(outcome, (placement.PrelaunchRefused, placement.AttemptDeclined))
-                and not self._settle_hana_prelaunch(saved, report)):
+        elif isinstance(outcome, (placement.PrelaunchRefused, placement.AttemptDeclined)):
             # The queue asked for this settlement; AWS did not decline, so the run takes the next placement at once.
             wait = 0.0 if outcome.reason == SCALER_SETTLEMENT_REQUESTED.reason else self._decline_wait_seconds()
             self._close_placement(saved, outcome.reason,
@@ -9870,26 +9733,25 @@ done
                 retained = request.claim if isinstance(request.claim, placement.ProviderClaimReference) else saved.provider
                 refused = replace(saved, terminal_report=terminal, provider=retained,
                                   refusal_settings=request.refusal_settings)
-                if guest or not self._settle_hana_prelaunch(refused, terminal):
-                    retry = placement.retry_decision(assignment.destination, request.reason, terminal.received_at,
-                                                     self._decline_wait_seconds())
-                    if assignment.destination.provider == "scaler":
-                        refused = replace(refused, retry=retry)
-                        self.assignments[key] = refused
-                        if not self._settle_aws_dispatch(refused):
-                            self.persist()
-                        self._schedule_pass()
-                    elif (guest_holds_slot and saved.guest_proof_required) or self._start_pending(saved):
-                        self.assignments[key] = replace(refused, retry=retry)
-                        self._schedule_pass()
+                retry = placement.retry_decision(assignment.destination, request.reason, terminal.received_at,
+                                                 self._decline_wait_seconds())
+                if assignment.destination.provider == "scaler":
+                    refused = replace(refused, retry=retry)
+                    self.assignments[key] = refused
+                    if not self._settle_aws_dispatch(refused):
                         self.persist()
+                    self._schedule_pass()
+                elif (guest_holds_slot and saved.guest_proof_required) or self._start_pending(saved):
+                    self.assignments[key] = replace(refused, retry=retry)
+                    self._schedule_pass()
+                    self.persist()
+                else:
+                    terminal = replace(terminal, path=placement.DispatchPathSettled())
+                    refused = replace(refused, terminal_report=terminal, retry=retry)
+                    if local_decline:
+                        self._close_for_report(refused, terminal)
                     else:
-                        terminal = replace(terminal, path=placement.DispatchPathSettled())
-                        refused = replace(refused, terminal_report=terminal, retry=retry)
-                        if local_decline:
-                            self._close_for_report(refused, terminal)
-                        else:
-                            self._close_placement(refused, request.reason, retry)
+                        self._close_placement(refused, request.reason, retry)
         elif (isinstance(saved.permission, placement.PermissionConsumed) and saved.provider == request.claim
                 or current and isinstance(saved.permission, placement.PermissionAvailable)
                 and _final_mac_busy(assignment.destination, request.outcome)
