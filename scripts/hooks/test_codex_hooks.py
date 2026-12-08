@@ -363,7 +363,15 @@ class CodexHookInstallerTests(unittest.TestCase):
             "PATH": str(bin_dir),
         }
         copies_config = self.root / "fixture-config/copies.conf"
-        _ = write_config_fixture(copies_config, "guard_timeout_seconds=10\n")
+        copies_config.parent.mkdir()
+        _ = copies_config.write_text(
+            f"remote_registry={self.root / 'copy-mirrors'}\n"
+            + "# range: 0.001..\ngit_timeout_seconds=30\n"
+            + "# range: 0.001..\nguard_timeout_seconds=10\n"
+            + "# whole: 1..\nguard_choice_limit=32\n"
+            + "# whole: 1..\nmax_shell_work=131072\n"
+            + "# whole: 1..\nmax_syntax_depth=32\n"
+            + "allow.copies/copies.py=The fixture allows the copy command.\n", encoding="utf-8")
         self.environment["CONF_DIR"] = str(copies_config.parent)
         _ = self.environment.pop("CODEX_BIN", None)
         _ = self.environment.pop("STUB_DISABLED", None)
@@ -775,8 +783,14 @@ raise SystemExit(codex_hooks.main())
 
         self.prepare_private_hooks(claude=True)
         configuration = Path(self.environment["CONF_DIR"])
-        _ = write_config_fixture(configuration / "compaction_marker.conf", "retention_hours=24\n")
-        _ = write_config_fixture(configuration / "idle_update.conf")
+        _ = (configuration / "compaction_marker.conf").write_text("# range: 0.001..\nretention_hours=24\n", encoding="utf-8")
+        _ = (configuration / "idle_update.conf").write_text(
+            "# whole: 1..120\nafter_minutes=5\n"
+            + "# whole: 1..240\nrenew_minutes=10\n"
+            + "# whole: 1..365\nretention_days=8\n", encoding="utf-8")
+        _ = (configuration / "staff.conf").write_text("producer_workspace=producers\n", encoding="utf-8")
+        _ = (configuration / "build_folders.conf").write_text(
+            f"roots.session={self.root / 'sessions'}\n", encoding="utf-8")
         models = write_registry(configuration / "models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}})
         for family in ("claude", "codex"):
             names = ("producer", "showrunner", "unit", "worker", "designer", "reviewer")
