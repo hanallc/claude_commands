@@ -1351,6 +1351,20 @@ class TheListTests(unittest.TestCase):
         self.assertIn("| # | Owner | Producer | Item | State | Next step | ETA | Update |", self.command("list")[1])
         self.assertRegex(self.command("list")[1], r'\| 106 \| show \| morty \| The page: "List" \| Working · Needs me;')
 
+    def test_page_read_logs_the_read_time_and_keeps_the_shown_reply_time(self) -> None:
+        item = self.add()
+        shown = the_list.PreparedReplyRead(START, True, False, lambda: None)
+        read_at = START + timedelta(minutes=10)
+        with patch.object(the_list, "now", return_value=read_at):
+            read = the_list.mark_read_edit(MORTY.id, item.id, source="nate", update=the_list.ReadCurrentUpdate.CURRENT,
+                                           page_request=the_list.NoPageRequest.ABSENT,
+                                           prepare_reply_read=lambda _item: shown).item
+        self.assertEqual(read.log[-1], the_list.ItemChange(read_at, the_list.MarkedRead(START), "nate"))
+        self.assertIs(read.unread_since, the_list.NoTimestamp.UNSET)
+        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        self.assertIn(f'"through": "{START.isoformat()}"', path.read_text())
+        self.assertEqual(the_list.load(MORTY.id, item.id), read)
+
     def test_add_and_update_check_visible_fields_before_writing(self) -> None:
         add = ("add", "--item-type", "Task", "--source", "morty", "--owner", RUNNER.id, "--title", "Keep the display usable")
         before = the_list.records(MORTY.id)
@@ -4197,6 +4211,16 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.command("clean-evidence", "--source", "morty"), (0, "1 changed; 0 unchanged\n", ""))
         self.assertEqual(the_list.load(MORTY.id, item.id).evidence, proof)
         self.assertEqual(self.command("clean-evidence", "--source", "morty"), (0, "0 changed; 1 unchanged\n", ""))
+
+    def test_original_question_link_reads_studio_and_review_evidence(self) -> None:
+        key = "submission/question/q1-fixture"
+        card = new_item_dialog.STUDIO_CARD_PATH + "?" + urlencode({"body": key})
+        old = "/console/review.html#" + urlencode({"jump": key})
+        for evidence in (old, card, new_item_dialog.console_place_url("studio", card)):
+            with self.subTest(evidence=evidence):
+                item = the_list.add(MORTY.id, "Which layout should the page use?", owner=RUNNER.id,
+                                    source=the_list.PAGE_SOURCE, changes={"evidence": evidence + "\nMore evidence."})
+                self.assertEqual(the_list.original_question_link(the_list.load(MORTY.id, item.id)), key)
 
     def test_review_links_keep_order_history_and_repeat_without_writes(self) -> None:
         first = investigation.file(OWNER.id, "First review", "Read the first result.", waiting_why='The owner must complete the investigation.')

@@ -49,6 +49,7 @@ from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, change_review, investigation, record_store, staff, the_list, tidy_wrapped
+from scripts.production.development_roles import is_test_role
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
@@ -62,8 +63,11 @@ QUEUE_MOVE_PATH = "/console/builds/queue-move"
 QUOTA_AMOUNTS_PATH = "/console/aws/quota-amounts"
 AWS_IMAGE_READ_PATH = "/console/aws/image-read"
 # A send to one of these pages, or to a change browser, can wait for Undo. The largest is a New item with its images.
-HELD_SEND_PATHS = frozenset((review_page.PAGE_PATH, list_page.PAGE_PATH, studio_page.PAGE_PATH,
-                            images.PAGE_PATH, review_page.NEW_ITEM_PATH, for_you_page.CLEAR_PATH))
+NEW_ITEM_PATHS = frozenset((review_page.NEW_ITEM_PATH, new_item_dialog.NEW_ITEM_PATH))
+CARD_SAVE_PATHS = frozenset((review_page.PAGE_PATH, list_page.STUDIO_CARD_PATH))
+ATTACHMENT_PATHS = frozenset((review_page.ATTACHMENT_PATH, review_page.SAVED_ATTACHMENT_PATH))
+HELD_SEND_PATHS = CARD_SAVE_PATHS | NEW_ITEM_PATHS | frozenset((
+    list_page.PAGE_PATH, studio_page.PAGE_PATH, images.PAGE_PATH, for_you_page.CLEAR_PATH))
 SCREENSHOT_RELOAD = "Reload the page to send the screenshot."
 STALE_NEW_ITEM_TOKEN = "The New item token expired. Try Send again."
 ATTACHMENT_MEDIA = {f"image.{extension}": media for media, extension in new_item_dialog.IMAGE_FORMATS.items()}
@@ -177,16 +181,32 @@ def with_image_tools(content: bytes) -> bytes:
     return page_frame.with_zoom(pasted_image.with_assets(content))
 
 
+def new_item_first_delivery(fields: Mapping[str, object], list_draft: str,
+                            evidence_origin: str) -> review_submissions.InitialDelivery:
+    assignee: review_submissions.ListCommandAssignee | review_submissions.ListWindowAssignee
+    assignee = review_submissions.ListWindowAssignee.RECIPIENT
+    if "list_assignee" in fields:
+        if not list_draft or fields.get("page_recipient") == new_item_dialog.PageRecipient.PRODUCER:
+            raise record_store.SubmissionError("Send a List assignee with a List draft.")
+        assignee = review_submissions.list_command_assignee(fields["list_assignee"])
+    return review_submissions.InitialDelivery(evidence_origin, assignee)
+
+
 def owned_document(content: bytes, page: str, actions: tuple[str, ...] = ()) -> bytes:
     """Read the current owner when serving a console document."""
     content = with_image_tools(content)
     try:
         members = staff.local_snapshot()
-        owner = console.page_owner_control(page, conf.read_or_repository("console"), members)
+        settings = conf.read_or_repository("console")
+        owner = console.page_owner_control(page, settings, members)
+        if isinstance(owner.shown, staff.StaffRow) and is_test_role(owner.shown.name):
+            members = staff.authority_snapshot()
+            owner = console.page_owner_control(page, settings, members)
         if (isinstance(owner.shown, page_frame.NoShownOwner) and owner.recipient is page_frame.OwnerNewItem.UNAVAILABLE
                 and not actions):
             return content
-        return page_frame.with_owner(content, page, owner.shown, members, new_item_dialog.render,
+        dialog = new_item_dialog.render_studio if page == "studio" else new_item_dialog.render
+        return page_frame.with_owner(content, page, owner.shown, members, dialog,
                                      recipient=owner.recipient, actions=actions)
     except (OSError, ValueError):
         pass
@@ -1779,7 +1799,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         root = server.root
         route = urlsplit(self.path)
-        fixture_options = route.path == review_page.NEW_ITEM_PATH and route.query == "page=list"
+        fixture_options = route.path in NEW_ITEM_PATHS and route.query == "page=list"
         held = route.path.startswith(send_hold.HOLD_PATH + "/")
         delivered_item = route.path.startswith(LEGACY_DELIVERED_ITEM_PATH)
         fixture_page = (route.path in LIST_ACTION_PATHS or delivered_item
@@ -1934,10 +1954,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == QUOTA_AMOUNTS_PATH:
             self.tune_token(route.query)
             return None
-        if route.path == review_page.NEW_ITEM_PATH:
+        if route.path in NEW_ITEM_PATHS:
             return self.new_item_options()
-        if route.path == review_page.ATTACHMENT_PATH:
+        if route.path in ATTACHMENT_PATHS:
             return self.review_attachment(route.query)
+        if route.path == list_page.STUDIO_CARD_PATH:
+            self.studio_card_document(route.query)
+            return None
         if route.path == review_page.PAGE_PATH:
             try:
                 fields = parse_qs(route.query)
@@ -1954,8 +1977,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         self.review_response(content, 'text/html; charset=utf-8', version=version)
                     return None
                 if 'filed' in fields:
-                    url = snapshot.filed_item_url(root, fields['filed'][0], include_done=True,
+                    key = fields['filed'][0]
+                    url = snapshot.filed_item_url(root, key, include_done=True,
                                                   allow_shown_id=fields.get('item-kind') == ['id'])
+                    if not url and change_page.change_review.split_row_key(key) is not None:
+                        url = review_page.card_url(key)
                     self.json_response(200, {"url": url})
                     return None
                 if 'version' not in fields and 'index' not in fields:
@@ -1967,6 +1993,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                                           allow_shown_id=allow_shown_id):
                             self.redirect(url)
                             return None
+                        if 'body' not in fields and change_page.change_review.split_row_key(key) is not None:
+                            self.redirect(review_page.card_url(key))
+                            return None
                 if 'body' in fields:
                     view = (review_page.ReviewBodyView.CARD if fields.get('view') == ['card']
                             else review_page.ReviewBodyView.TABLE)
@@ -1974,6 +2003,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         view = review_page.ReviewBodyView.STUDIO_QUESTION
                     try:
                         key = fields['body'][0]
+                        snapshot = review_page.refresh_card_owner(root, snapshot, key)
                         include_done = view is not review_page.ReviewBodyView.TABLE or fields.get('saved') == ['1']
                         legacy = fields.get('legacy', [''])[0]
                         content = (snapshot.linked_card(root, key, view=view, legacy=legacy)
@@ -2109,7 +2139,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         else:
             try:
                 with server.staff_read_scope():
-                    content = change_page.render(page, server.delivery_status)
+                    fields = parse_qs(route.query)
+                    attempt = fields.get("delivery", [""])[0]
+                    row = fields.get("row", [""])[0]
+                    content = (change_page.render(page, server.delivery_status, delivery_attempt=attempt, delivery_row=row)
+                               if attempt and row else change_page.render(page, server.delivery_status))
             except (OSError, ValueError, change_page.change_review.ChangeReviewError, change_page.Refusal) as error:
                 print(f"review-links render: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>This review page is not available.</p>"))
@@ -2303,7 +2337,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                for_you_page.CLEAR_PATH, AWS_IMAGE_READ_PATH)
                     or route.path.startswith(send_hold.HOLD_PATH + "/")):
                 self.json_response(403, {"reason": refusal})
-            elif route.path == review_page.NEW_ITEM_PATH:
+            elif route.path in NEW_ITEM_PATHS:
                 self.json_response(403, {"error": refusal})
             else:
                 self.html_response(403, change_page.document(f"<p>{html.escape(refusal)}</p>"))
@@ -2331,7 +2365,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     self.hold_post(route, seconds, request_id, "", allow_direct=True)
                     return
                 attempt = (self.review_save_attempt() if not picture_delete and
-                           (route.path == review_page.PAGE_PATH or route.path in LIST_ACTION_PATHS) else '')
+                           (route.path in CARD_SAVE_PATHS or route.path in LIST_ACTION_PATHS) else '')
                 with server.review_attempts.processing(attempt, admitting_hold=True) as admission:
                     if admission is ReviewSaveAdmission.ACCEPTED:
                         self.hold_post(route, seconds, request_id, attempt, picture_delete=picture_delete)
@@ -2341,7 +2375,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == for_you_page.CLEAR_PATH:
             self.for_you_clear_post(route.query)
             return
-        if route.path == review_page.NEW_ITEM_PATH:
+        if route.path in NEW_ITEM_PATHS:
             self._write_post(self.new_item_post)
             return
         if route.path == review_page.SAVE_FAILURE_PATH:
@@ -2350,7 +2384,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == review_page.DELIVERY_RETRY_PATH:
             self._write_post(lambda: self.review_delivery_retry_post(route.query))
             return
-        if route.path == review_page.ATTACHMENT_PATH:
+        if route.path in ATTACHMENT_PATHS:
             self.html_response(405, change_page.document("<p>Use GET to open this attachment.</p>", "Review attachment"))
             return
         if route.path == console_tune.PAGE_PATH:
@@ -2377,7 +2411,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.query or self.headers.get_content_type() != "application/x-www-form-urlencoded":
             self.html_response(400, change_page.document("<p>Use the answer form on the review page.</p>"))
             return
-        if route.path == review_page.PAGE_PATH:
+        if route.path in CARD_SAVE_PATHS:
             self._write_post(self.review_post)
             return
         if route.path == images.PAGE_PATH:
@@ -2477,8 +2511,23 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except (OSError, RuntimeError, subprocess.SubprocessError, change_page.Refusal) as error:
             self.failed_answer(page, body, 503, "The answer could not be saved. Try again.", error)
             return
+        location = urlsplit(self.path).path
+        if isinstance(delivery, change_page.SavedVerdictDelivery):
+            self.redirect(location + "?" + urlencode({"row": delivery.row, "delivery": delivery.attempt}))
+            return
+        if isinstance(delivery, change_page.MessageDelivery) and delivery.show_delivery_result:
+            try:
+                result = change_page.deliver_with_outcome(
+                    change_page.finish_verdict_cleanup(delivery, server.delivery_status), server.delivery_status)
+            except OSError as error:
+                print(f"review-links delivery status: {error}", file=sys.stderr)
+                result = change_page.DeliveryUnconfirmed()
+            if not isinstance(result, change_page.DeliveryConfirmed):
+                location += "?" + urlencode({"row": delivery.row, "delivery": delivery.attempt})
+            self.redirect(location)
+            return
         try:
-            self.redirect(urlsplit(self.path).path)
+            self.redirect(location)
         finally:
             # The request thread sends messages after it flushes the response.
             try:
@@ -2486,9 +2535,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except OSError as error:
                 print(f"review-links delivery status: {error}", file=sys.stderr)
 
-    def branch_response(self, page: branch_page.BranchPage, *, status: int = 200, failure: str = "") -> None:
+    def branch_response(self, page: branch_page.BranchPage, *, status: int = 200, failure: str = "",
+                        pending_delivery: str = "") -> None:
         action = f"/{page.folder.name}/{branch_page.PAGE_NAME}"
-        self.html_response(status, branch_page.render(page, failure=failure, action=action))
+        self.html_response(status, branch_page.render(page, failure=failure, action=action,
+                                                       pending_delivery=pending_delivery))
 
     def delete_branches(self) -> None:
         server = cast(ReviewLinksServer, self.server)
@@ -2515,12 +2566,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 server.branch_deletions.remove(page.folder)
 
     def run_branch_deletion(self, page: branch_page.BranchPage) -> None:
+        server = cast(ReviewLinksServer, self.server)
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length <= 0:
                 raise ValueError("empty branch selection")
             body = self.rfile.read(length).decode("utf-8")
-            deletion = branch_page.submit(page, body)
+            saved = branch_page.resume_saved_deletion(server.root, self.path, body)
+            deletion = branch_page.submit(page, body) if isinstance(saved, branch_page.NoBranchResult) else saved
         except ValueError as error:
             self.branch_response(page, status=400, failure=str(error))
             return
@@ -2528,17 +2581,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             print(f"review-links branch delete: {error}", file=sys.stderr)
             self.branch_response(page, status=503, failure="The branch request could not be read.")
             return
-        deleted, failure = branch_page.finish_deletion(deletion)
-        server = cast(ReviewLinksServer, self.server)
+        result = branch_page.finish_deletion(deletion) if isinstance(deletion, branch_page.BranchDeletion) else deletion
+        deleted, notice = set(result.deleted), result.send()
+        pending = branch_page.retry_delivery_form(urlsplit(self.path).path, body) if notice.pending else ""
         try:
             remaining = branch_page.page_at(server.root, self.path)
         except (OSError, ValueError) as error:
             print(f"review-links branch results: {error}", file=sys.stderr)
             confirmed = f'Deletion confirmed for {len(deleted)} branches.' if deleted else ''
-            notice = '\n'.join(part for part in (confirmed, failure, 'The refreshed branch results are unavailable.') if part)
-            self.branch_response(branch_page.without_branches(page, deleted), status=503, failure=notice)
+            failure = '\n'.join(part for part in (confirmed, notice.failure, 'The refreshed branch results are unavailable.') if part)
+            self.branch_response(branch_page.without_branches(page, deleted), status=503, failure=failure, pending_delivery=pending)
             return
-        self.branch_response(branch_page.without_branches(remaining, deleted), failure=failure)
+        self.branch_response(branch_page.without_branches(remaining, deleted), failure=notice.failure, pending_delivery=pending)
 
     def browser_answer(self, browser: change_browser.ReviewBrowser) -> None:
         server = cast(ReviewLinksServer, self.server)
@@ -2838,11 +2892,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             fields: dict[str, object] = {"token": server.new_item_token}
             with server.list_store_access(), server.staff_read_scope():
                 members = staff.snapshot()
+                settings = conf.read_or_repository("console") if selected or self.headers.get("X-New-Item-Route") == "producer" else None
+                if selected and settings is not None:
+                    owner = review_submissions.page_owner(selected[0], settings, members)
+                    if isinstance(owner, staff.StaffRow) and is_test_role(owner.name):
+                        members = staff.authority_snapshot()
                 if self.headers.get("X-New-Item-Route") == "producer":
-                    fields.update(review_submissions.new_item_routing(
-                        selected[0] if selected else "", conf.read_or_repository("console"), members))
+                    assert settings is not None
+                    fields.update(review_submissions.new_item_routing(selected[0] if selected else "", settings, members))
                 elif selected:
-                    route = review_submissions.page_owners(selected[0], conf.read_or_repository("console"), members).route
+                    assert settings is not None
+                    route = review_submissions.page_owners(selected[0], settings, members).route
                     if isinstance(route, review_submissions.PageOwnerRoute):
                         fields.update(page_owner=route.row.id, page_owner_reason=route.reason)
                         fields["recipients"] = review_submissions.recipient_options(members, owner=route.row)
@@ -2902,11 +2962,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def new_item_post(self) -> None:
         """File and publish a native record before sending its message."""
         server = cast(ReviewLinksServer, self.server)
-        if self.path != review_page.NEW_ITEM_PATH or self.headers.get_content_type() != "application/json":
-            self.json_response(400, {"error": "Use the New item dialog on Review."})
+        if self.path not in NEW_ITEM_PATHS or self.headers.get_content_type() != "application/json":
+            self.json_response(400, {"error": "Use the New item dialog."})
             return
         if not self.same_origin():
-            self.json_response(403, {"error": "Use the New item dialog on Review."})
+            self.json_response(403, {"error": "Use the New item dialog."})
             return
         try:
             limits = new_item_dialog.read_new_item_limits()
@@ -3101,13 +3161,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             evidence = fields.get("evidence")
             has_evidence = (key or fields.get("images") or fields.get("page_state")
                             or isinstance(evidence, dict) and cast(dict[str, object], evidence).get("kind") == "page-data")
-            list_assignee: review_submissions.ListCommandAssignee | review_submissions.ListWindowAssignee
-            list_assignee = review_submissions.ListWindowAssignee.RECIPIENT
-            if "list_assignee" in fields:
-                if not list_draft_id or fields.get("page_recipient") == new_item_dialog.PageRecipient.PRODUCER:
-                    raise record_store.SubmissionError("Send a List assignee with a List draft.")
-                list_assignee = review_submissions.list_command_assignee(fields["list_assignee"])
-            initial_delivery = review_submissions.InitialDelivery(site if has_evidence else "", list_assignee)
+            initial_delivery = new_item_first_delivery(fields, list_draft_id, site if has_evidence else "")
+            if "caller" in fields and (not valid_token or not list_draft_id):
+                raise new_item.StaleFilingCaller("The New item caller needs a current List draft.")
+
+            def verify_author() -> staff.StaffRow:
+                return new_item.FilingCaller.read(fields["caller"]).owner(staff.authority_snapshot()).row
+
             with ExitStack() as captures:
                 screenshot: new_item_dialog.SubmissionScreenshot = new_item_dialog.NO_PAGE_SCREENSHOT
                 pending = False
@@ -3130,7 +3190,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
                     submission = review_submissions.ListDraftSend(
                         list_draft_id, prepare_list_draft, check_first_send=check_live_body_size, preview=preview,
-                        title_refusal=title_refusal)
+                        title_refusal=title_refusal,
+                        verify_author=verify_author if "caller" in fields else review_submissions.NewItemAuthor.DECIDING_USER)
                     created = server.review_cache.create_submission(
                         submission, limits=limits, capture_intent=deferred, capture_target=capture_target,
                         initial_delivery=initial_delivery)
@@ -3178,7 +3239,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                       or (main_request is not None and main_request.page_state is not None)
                                       or isinstance(details.evidence, new_item_dialog.PageDataEvidence)
                                       or isinstance(details.capture_intent, new_item_dialog.DeferredCaptureIntent))
-                evidence_page = site + review_page.PAGE_PATH if has_saved_evidence else ""
+                evidence_page = site if has_saved_evidence else ""
                 status = server.delivery_status
                 with exclusive(review_submissions.image_folder(saved).parent / ".lock"):
                     try:
@@ -3293,6 +3354,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         claim = saved.claim
         response: dict[str, object] = {"id": saved.id, "list_key": f"{claim.keeper}/{saved.id}",
+                                       "list_url": page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(
+                                           claim.keeper, int(saved.id[1:])),
                                        "receipt": new_item.filing_receipt(claim.assignment, saved.id),
                                        "readback": claim.readback, "notice_warning": claim.notice_warning}
         def send() -> None:
@@ -3353,7 +3416,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(503, {"error": "The page screenshot is unavailable."})
 
     def review_attachment(self, query: str) -> BinaryIO | None:
-        """Serve an image named by a retained Review record."""
+        """Serve an image named by a saved record."""
         server = cast(ReviewLinksServer, self.server)
         if self.tailscale_refusal() or not self.same_origin():
             self.html_response(403, change_page.document("<p>Access to this attachment is forbidden.</p>", "Review attachment"))
@@ -3362,7 +3425,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         try:
             if set(fields) != {"key", "id"} or any(len(values) != 1 for values in fields.values()):
                 raise ValueError("Invalid attachment query.")
-            item = server.review_cache.get().records[fields["key"][0]]
+            key = fields["key"][0]
+            snapshot = server.review_cache.get()
+            item = snapshot.records.get(key)
+            if (item is None and key.startswith(("investigation/", "question/", "proposal/"))
+                    and re.fullmatch(r"[0-9a-f]{12}", fields["id"][0])):
+                item = review_page.completed_item(server.review_cache.root, key, snapshot.members, legacy="")
+            if item is None:
+                raise FileNotFoundError()
             origin = review_items.submission_origin(item)
             if not isinstance(origin, new_item_dialog.ReviewSubmission):
                 raise FileNotFoundError()
@@ -3383,6 +3453,32 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.html_response(404, change_page.document("<p>This attachment is not available.</p>", "Review attachment"))
             return None
         return self.attachment_response(content, media)
+
+    def studio_card_document(self, query: str) -> None:
+        """Read the card or inline question for a Studio item."""
+        server = cast(ReviewLinksServer, self.server)
+        fields = parse_qs(query, keep_blank_values=True)
+        if (fields.keys() not in ({"body"}, {"body", "item"}, {"body", "item-kind"})
+                or any(len(values) != 1 for values in fields.values())
+                or fields.get("item-kind", ["id"]) != ["id"]):
+            self.html_response(400, b"Open the card from Studio.")
+            return
+        try:
+            snapshot = server.review_cache.get()
+            key = fields["body"][0]
+            version = snapshot.version
+            if "item" in fields:
+                body, version = server.review_cache.studio_inline_body(snapshot, key, fields["item"][0])
+            else:
+                body = snapshot.linked_card(server.review_cache.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION,
+                                            allow_shown_id="item-kind" in fields)
+        except LookupError as error:
+            self.html_response(404, change_page.document(page_frame.action_failure("review-card-failure", str(error)),
+                                                        "Review card"))
+        except (OSError, ValueError) as error:
+            self.browser_failure(503, "The card is not available.", error)
+        else:
+            self.review_response(body, "text/html; charset=utf-8", version=version)
 
     def list_document(self, path: str, query: str) -> None:
         """Serve the Studio document and the List read routes."""
@@ -3565,7 +3661,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if isinstance(key, list_page.ListActionRequest):
                 page, card = studio_page.PAGE_PATH, f"{key.keeper}/{key.identity}"
             else:
-                page, card = review_page.PAGE_PATH, server.review_cache.failure_card_label(key)
+                source = urlsplit(self.path).path
+                if source in (review_page.SAVE_FAILURE_PATH, review_page.DELIVERY_RETRY_PATH):
+                    try:
+                        source = urlsplit(self.headers.get("Referer", "")).path
+                    except ValueError:
+                        source = ""
+                page = (studio_page.PAGE_PATH if source in (studio_page.PAGE_PATH, list_page.STUDIO_CARD_PATH)
+                        else review_page.PAGE_PATH)
+                card = server.review_cache.failure_card_label(key)
             failure = review_submissions.ReviewSaveFailure(page, card, reason, words, attempt)
             with server.list_store_access(), server.staff_read_scope():
                 members = staff.snapshot()
@@ -5016,7 +5120,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def hold_admission_refusal(self, path: str, status: int, reason: str) -> None:
         """Keep the attempt ID so the page can report an Undo refusal."""
         fields = {"reason": reason}
-        if (path == review_page.PAGE_PATH or path in LIST_ACTION_PATHS) and (attempt := self.review_save_attempt()):
+        if (path in CARD_SAVE_PATHS or path in LIST_ACTION_PATHS) and (attempt := self.review_save_attempt()):
             server = cast(ReviewLinksServer, self.server)
             try:
                 with server.list_store_access():
@@ -5046,7 +5150,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.close_connection = True
             self.hold_admission_refusal(route.path, 503, "Send limits are unavailable. Send again.")
             return
-        capture_budget = limits.capture_read_chars if route.path == review_page.NEW_ITEM_PATH else 0
+        capture_budget = limits.capture_read_chars if route.path in NEW_ITEM_PATHS else 0
         if not 0 < size <= limits.body_read_bytes + capture_budget:
             self.hold_admission_refusal(route.path, 400, "The send is empty or too large.")
             return
@@ -5135,7 +5239,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 reason = "The console is restarting. Send again."
             else:
                 reason = "The server could not record the hold."
-            if route.path == review_page.PAGE_PATH:
+            if route.path in CARD_SAVE_PATHS:
                 try:
                     fields = review_page.review_fields(body.decode('utf-8'))
                 except ValueError:

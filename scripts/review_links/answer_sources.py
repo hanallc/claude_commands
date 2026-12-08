@@ -31,14 +31,6 @@ from scripts.review_links import (
 from scripts.review_links.review_events import ReviewLog, is_staff_reply as _answer_event
 
 
-def _staff_question_exchange_id(fields: update_registration.OutstandingItem) -> str:
-    return _staff_question_episode_id(fields.get("permission_refusal_reopened_by", ""))
-
-
-def _staff_question_episode_id(refusal_id: str) -> str:
-    return "refusal:" + hashlib.sha256(refusal_id.encode()).hexdigest() if refusal_id else "initial"
-
-
 @dataclass(frozen=True)
 class LegacyListLink:
     """The link names a number without a unique List keeper."""
@@ -215,7 +207,7 @@ def _terminal_boundary(event: ReviewLog) -> bool:
     return (words.partition(": ")[0] in ("approve", "decline", "answer", "superseded followup")
             or words.startswith("approved, assigned to ")
             or (words.startswith("user chose ") and words.endswith("; superseded the previous wait."))
-            or (words.startswith("review ") and " superseded the " in words
+            or (words.startswith(("review ", "change review")) and " superseded the " in words
                 and words.endswith(" before the answer arrived.")))
 
 
@@ -838,10 +830,10 @@ class ExchangeVerifier:
         closed = record.status == "closed"
         if source is Source.STAFF_QUESTION:
             episode = fields.get("permission_refusal_reopened_by", "")
-            identity = _staff_question_exchange_id(fields)
+            identity = update_registration.staff_question_exchange_id(fields)
             refusal = "permission_refusals" in fields
             answers = {
-                _staff_question_episode_id(event.feedback_request_id) if refusal else "initial":
+                update_registration.staff_question_episode_id(event.feedback_request_id) if refusal else "initial":
                     ExchangeAnswer(event.words.removeprefix("answer: "), event.time, AnswerRead.NOT_TRACKED)
                 for event in log if event.who == Nate.USER and event.words.startswith("answer: ")
             }
@@ -1314,7 +1306,8 @@ class ExchangeVerifier:
             if ("review_submission" not in record.item and
                     (record.status != "closed" or any(event.who == Nate.USER and event.words.startswith("answer: ")
                                                       for event in self.log))
-                    and not any(row.exchange_id == _staff_question_exchange_id(record.item) for row in saved)):
+                    and not any(row.exchange_id == update_registration.staff_question_exchange_id(record.item)
+                                for row in saved)):
                 return False
             words = {value.exchange_id: (value.question, value.answer.text)
                      for value in saved if isinstance(value.answer, ExchangeAnswer)}

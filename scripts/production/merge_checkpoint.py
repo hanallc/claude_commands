@@ -1,7 +1,8 @@
 #!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
 """Merge, test, push, promote, and record one production checkpoint.
 
-A unit checkpoint commit without its Change-Review line is held before the merge. After the push,
+Before the merge, require a Change-Review line on each incoming non-merge commit.
+A commit that changes only Markdown or only tests can omit the line. After the push,
 each visible change becomes a row in the change-review list of the production's top-level showrunner
 (`change_review.py`), with the doc stamped into its frontmatter; the first row creates a missing list, and the list commits itself when it sits in a git
 work tree. A refused commit warns and never fails the merge. A recorded code checkpoint ends its
@@ -132,6 +133,7 @@ from scripts.lib import build_folders, cancellation, code_pin, git_files, git_me
 from scripts.lib.atomic_file import is_staging_file_name, prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS
 from scripts.production import behavior_check, change_review, checkpoint_gate, land_runs, production_log, promotion
+from scripts.production.development_roles import is_test_role
 from scripts.production.gate_modules import GateRefused
 from scripts.worktree import worktree_records, worktrees
 from scripts.lib import land_main, mac_wake, main_publish, main_push_lock, origin_deletion, process_group, scratch, waiting_rows
@@ -328,11 +330,16 @@ def report_pushed_worktrees(production: ProductionDocument, *, present: bool) ->
         report_worktree_result(result)
 
 
-def git(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def git(checkout: Path, *args: str, berth_session: str = "") -> subprocess.CompletedProcess[str]:
     """Allow a stop during the Git process wait in a deferred loop."""
     command = ["git", "-C", str(checkout), *args]
     if args[:1] == ("merge",):
-        result = cancellation.interruptible(lambda: subprocess.run(command, capture_output=True, check=False))
+        if berth_session:
+            environment = {**os.environ, phase_reservation.SESSION_ENVIRONMENT: berth_session}
+            result = cancellation.interruptible(lambda: subprocess.run(command, capture_output=True, check=False,
+                                                                        env=environment))
+        else:
+            result = cancellation.interruptible(lambda: subprocess.run(command, capture_output=True, check=False))
         return subprocess.CompletedProcess(command, result.returncode,
                                            result.stdout.decode(errors="replace"),
                                            result.stderr.decode(errors="replace"))
@@ -848,6 +855,8 @@ def checkpoint_work_branch(request: MergeRequest, *, already_merged: bool) -> st
         if row is not None and isinstance(row.run, staff.OpenRun):
             directory = phase_reservation.phase_directory(row.run.path, request.phase)
             override = phase_reservation.phase_worktree_override(directory)
+            if override is None and is_test_role(request.unit.name):
+                override = phase_reservation.retained_phase_checkout(row, request.phase)
         if override is not None:
             trees = (override,)
         else:
@@ -955,7 +964,8 @@ def change_review_commits(request: MergeRequest) -> list[change_review.Commit]:
     except change_review.ChangeReviewError as error:
         raise checkpoint_gate.Stop("change review", "failed", str(error), "the showrunner will inspect the failed command") from error
     if refused := change_review.missing(commits):
-        raise checkpoint_gate.Stop("change review", "held", "; ".join(refused), change_review.HELD_NEXT_STEP)
+        raise checkpoint_gate.Stop("change review", "held", change_review.refusal_summary(refused),
+                                   change_review.HELD_NEXT_STEP)
     selected = [commit for commit in change_review.review_commits(commits)
                 if (lines := change_review.entries(commit.message))
                 and not any(isinstance(line, change_review.Malformed) for line in lines)]
@@ -1331,8 +1341,12 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
     with build_folders.tool_folder("merge-message") as directory:
         message_path = Path(directory) / f"merge_{short}.msg"
         _ = message_path.write_text(message + "\n", encoding="utf-8")
-        result = run_merge_command(checkout, batch_checkout, "merge", request.commit,
-                                   "--no-ff", "-q", "-F", str(message_path))
+        owner = (request.staff_record.by_id(request.unit.staff_id)
+                 if is_test_role(request.unit.name) and request.staff_record is not None else None)
+        key = phase_reservation.retained_phase_key(owner, request.phase) if owner is not None else ""
+        options = ("--no-ff", "-q", "-F", str(message_path))
+        result = (run_merge_command(checkout, batch_checkout, "merge", request.commit, *options, berth_session=key)
+                  if key else run_merge_command(checkout, batch_checkout, "merge", request.commit, *options))
     if result.returncode:
         raise checkpoint_gate.Stop("merge", "failed", result.stderr.strip() or "merge failed",
                    "the showrunner will inspect the merge failure")
@@ -1510,14 +1524,14 @@ def require_closed_merge(checkout: Path) -> None:
 
 
 def run_merge_command(checkout: Path, batch_checkout: BatchGateRun | NoBatchGateRun,
-                      step: str, target: str, *options: str) -> subprocess.CompletedProcess[str]:
+                      step: str, target: str, *options: str, berth_session: str = "") -> subprocess.CompletedProcess[str]:
     args = ("merge", "--no-overwrite-ignore", *options, target)
     merge_head = merge_head_path(checkout)
     if isinstance(read_open_merge(merge_head), OpenMerge):
         return subprocess.CompletedProcess(args, 1, "", OPEN_MERGE_ERROR)
     if isinstance(batch_checkout, BatchGateRun):
         batch_checkout.record.store_pending()
-    result = git(checkout, *args)
+    result = git(checkout, *args, berth_session=berth_session) if berth_session else git(checkout, *args)
     open_merge = read_open_merge(merge_head)
     if isinstance(open_merge, OpenMerge) and not result.returncode:
         raise checkpoint_gate.Stop(step, "failed", "git merge left MERGE_HEAD open",
@@ -2402,6 +2416,13 @@ def finish_checkpoint(request: MergeRequest, merge_head: str, tests_green: str) 
     """Record one completed item and print its director's result."""
     promotion_done = production_checkpoint_step_record(request.production, merge_head, "promotion")
     record(request, merge_head, tests_green)
+    owner = (request.staff_record.by_id(request.unit.staff_id)
+             if is_test_role(request.unit.name) and request.staff_record is not None else None)
+    if owner is not None:
+        try:
+            _ = phase_reservation.release_bound_checkpoint(owner, request.phase, request.commit, merge_head)
+        except (OSError, phase_reservation.StateRefused) as error:
+            raise checkpoint_gate.Stop("record", "failed", str(error), "Retry the bound phase release.") from error
     end_phase_scratch(request)
     record_land(request, landed=True)
     print(f"send {request.unit.name}: phase {request.phase} merged and pushed as {merge_head}; continue with the next step")

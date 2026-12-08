@@ -7290,6 +7290,10 @@ def prepare_agent_environment(cwd: str, environment: dict[str, str],
     berth_key = pane_launch.BERTH_SESSION_ENV
     if berth_key in environment and berth_key not in unset_environment:
         launch_environment[berth_key] = environment[berth_key]
+    if environment.get(pane_launch.BERTH_BOUND_ENV) == "1":
+        for key in (pane_launch.BERTH_BOUND_ENV, "UNIT_RUN_DIR"):
+            if key in environment and key not in unset_environment:
+                launch_environment[key] = environment[key]
     return PreparedAgentEnvironment(directory, launch_environment,
                                     unset_environment | (os.environ.keys() - launch_environment.keys()))
 
