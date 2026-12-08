@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
 
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.style.style_config import ReaderSource
+from scripts.style.style_ledger import LEDGER_REVISION_EXEMPT_PREFIX
 from scripts.style.style_stage_times import StageReport
 
 LedgerRows = dict[str, list[tuple[object, ...]]]
@@ -50,6 +52,35 @@ def ledger_rows(database: Path) -> LedgerRows:
             rows[table] = sorted(cast(list[tuple[object, ...]], connection.execute(query, parameters).fetchall()),
                                  key=repr)
     return rows
+
+
+def python_memo_tables(connection: sqlite3.Connection, schema: Literal["main", "memo"]) -> tuple[str, ...]:
+    rows = cast(list[tuple[str]], connection.execute(
+        f"SELECT name FROM {schema}.sqlite_schema WHERE type='table' AND substr(name, 1, ?) = ? ORDER BY name",
+        (len(LEDGER_REVISION_EXEMPT_PREFIX), LEDGER_REVISION_EXEMPT_PREFIX),
+    ).fetchall())
+    return tuple(quote_identifier(name) for (name,) in rows)
+
+
+def save_python_memo(database: Path, memo: Path) -> None:
+    """Save only the refill cache from the trial ledger."""
+    memo.unlink(missing_ok=True)
+    with closing(sqlite3.connect(memo, uri=True)) as connection, connection:
+        _ = connection.execute("ATTACH DATABASE ? AS memo", (database.as_uri() + "?mode=ro",))
+        for table in python_memo_tables(connection, "memo"):
+            _ = connection.execute(f"CREATE TABLE main.{table} AS SELECT * FROM memo.{table}")
+
+
+def restore_python_memo(database: Path, memo: Path) -> None:
+    """Clear the captured refill cache and restore a warm cache if one exists."""
+    with closing(sqlite3.connect(database, uri=True)) as connection, connection:
+        tables = python_memo_tables(connection, "main")
+        for table in tables:
+            _ = connection.execute(f"DELETE FROM main.{table}")
+        if memo.is_file():
+            _ = connection.execute("ATTACH DATABASE ? AS memo", (memo.as_uri() + "?mode=ro",))
+            for table in python_memo_tables(connection, "memo"):
+                _ = connection.execute(f"INSERT INTO main.{table} SELECT * FROM memo.{table}")
 
 
 def quote_identifier(name: str) -> str:
@@ -218,6 +249,7 @@ class MeasurementReport(TypedDict):
     schema: Literal[1]
     tip: str
     unit: str
+    source: NotRequired[ReaderSource]
     scenarios: dict[Scenario, ScenarioReport]
 
 

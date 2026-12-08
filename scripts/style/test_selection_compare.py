@@ -30,7 +30,7 @@ from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, ticket_
 from scripts.style.style_plan_test_support import CLASS_RULES, StylePlanFixture, install_unconfigured_board
 from scripts.style.style_selection_compare_support import (
     ComparisonPath, ComparisonReport, ComparisonResult, ComparisonStatus, ComparisonTrial, ScopeReadings,
-    Scenario, SelectionEffects, Trial, TrialReply, summarize_trials,
+    Scenario, SelectionEffects, Trial, TrialReply, restore_python_memo, save_python_memo, summarize_trials,
 )
 
 
@@ -755,23 +755,62 @@ class SelectionMeasureTests(SelectionCompareFixture):
             try:
                 before = files_in(self.root)
                 new_report = self.root / "new-work.json"
-                with redirect_stdout(output), conf_reads.record_reads(read_log):
+                python_report = self.root / "new-work-python.json"
+                with (redirect_stdout(output), conf_reads.record_reads(read_log),
+                      mock.patch.object(selection_compare, "private_snapshot",
+                                        wraps=selection_compare.private_snapshot) as capture):
                     code = selection_compare.main(["measure", "--repo", str(self.repo), "--unit", "names",
-                                                   "--trials", "1", "--report", str(new_report), "--new-work"],
+                                                   "--trials", "1", "--report", str(new_report), "--new-work",
+                                                   "--python-report", str(python_report)],
                                                   trial_scope=fixture_scope)
                 self.assertEqual(code, 0, output.getvalue() + "\n".join(diagnostics))
+                capture.assert_called_once()
                 measured = style_reader.json_object(cast(object, json.loads(new_report.read_text())))
                 cold = style_reader.json_object(style_reader.json_object(measured["scenarios"])["cold"])
                 trial, = cast(list[Trial], cold["trials"])
                 self.assertEqual(trial["reply_kind"], "assigned")
+                python_measured = style_reader.json_object(cast(object, json.loads(python_report.read_text())))
+                self.assertEqual(python_measured["tip"], measured["tip"])
+                self.assertEqual(python_measured["source"], "python")
+                for scenario, data in style_reader.json_object(python_measured["scenarios"]).items():
+                    with self.subTest(python_scenario=scenario):
+                        group = style_reader.json_object(data)
+                        if scenario != "cold":
+                            self.assertEqual(style_reader.json_object(group["warmup"])["status"], "ready")
+                        trial, = cast(list[Trial], group["trials"])
+                        self.assertEqual(trial["rust_stages"], "not measured")
+                        adapter = trial["adapter_stages"]
+                        assert isinstance(adapter, list)
+                        stages = {row["name"]: row["seconds"] for row in adapter[0]["stages"]}
+                        self.assertGreater(stages["selection"], 0)
+                        self.assertGreater(stages["board"], 0)
+                        if scenario == "assign":
+                            self.assertEqual(trial["reply_kind"], "assigned")
                 after = files_in(self.root)
                 del after[new_report]
+                del after[python_report]
                 self.assertEqual(after, before)
             finally:
                 with style_ledger.open_ledger(self.repo) as ledger:
                     ledger.ticket_drop(previous)
         with self.subTest(reply="resume"):
             self.check_resumed_publication(ticket, rule)
+
+    def test_python_memo_restores_only_cache_rows(self) -> None:
+        captured, warm, memo = (self.root / name for name in ("capture.sqlite", "warm.sqlite", "memo.sqlite"))
+        for database, state in ((captured, "capture"), (warm, "warm")):
+            with closing(sqlite3.connect(database)) as connection, connection:
+                _ = connection.executescript("CREATE TABLE tickets (state TEXT); CREATE TABLE refill_cells (cell TEXT);")
+                _ = connection.execute("INSERT INTO tickets VALUES (?)", (state,))
+                _ = connection.execute("INSERT INTO refill_cells VALUES (?)", (state,))
+        restore_python_memo(captured, memo)
+        with closing(sqlite3.connect(captured)) as connection:
+            self.assertEqual(connection.execute("SELECT cell FROM refill_cells").fetchall(), [])
+        save_python_memo(warm, memo)
+        restore_python_memo(captured, memo)
+        with closing(sqlite3.connect(captured)) as connection:
+            self.assertEqual(connection.execute("SELECT cell FROM refill_cells").fetchall(), [("warm",)])
+            self.assertEqual(connection.execute("SELECT state FROM tickets").fetchall(), [("capture",)])
 
     def check_resumed_publication(self, read_ticket: str, rule: str) -> None:
         source = self.sources[0]

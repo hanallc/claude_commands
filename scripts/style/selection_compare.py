@@ -22,24 +22,24 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from functools import partial
+from functools import partial, wraps
 from io import BufferedReader
 from pathlib import Path
 from typing import cast, overload
 
 from scripts.copies import copies
 from scripts.copies.copies import CapturedMount
-from scripts.lib import build_folders, cancellation, conf, conf_reads, git_files
+from scripts.lib import berth_board, build_folders, cancellation, conf, conf_reads, git_files
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_group import send_process_group
 from scripts.lib.user_zone import user_zone
 from scripts.production import production_doc, record_store, staff, unit_lookup
-from scripts.style import style_config, style_ledger, style_plan, style_reader, style_rules, style_stage_times
+from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, style_reader, style_rules, style_stage_times
 from scripts.style.style_selection_compare_support import (
     ComparisonPath, ComparisonReport, ComparisonResult, ComparisonStatus, ComparisonTrial,
-    MeasurementReport, Scenario, ScenarioReport, SelectionEffects, Trial, WarmupStatus,
+    PYTHON_REFILL_MEMO, MeasurementReport, Scenario, ScenarioReport, SelectionEffects, Trial, WarmupStatus,
     differences, effect_files, ledger_rows, normalize_reply, quote_identifier, read_scope_measurement, reply_kind,
-    summarize_trials,
+    restore_python_memo, save_python_memo, summarize_trials,
 )
 from scripts.style.unit_files import unit_worktrees
 from scripts.style.unit_plans import unit_plan_path
@@ -640,18 +640,19 @@ def transfer_fact_store(source: Path, target: Path, *, preserve_source: bool = F
                 _ = entry.rename(target / name)
 
 
-def warmup_status(trial: Trial, private_ledger: Path) -> WarmupStatus:
+def warmup_status(trial: Trial, database: Path, source: style_config.ReaderSource) -> WarmupStatus:
     if trial["exit_code"] not in SELECTION_EXIT_CODES:
         return "failed"
     if trial["reply_kind"] in ("repair_first", "unavailable"):
         return "blocked"
-    database = private_ledger / FACT_DATABASE
     try:
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
             tables = cast(list[tuple[str]], connection.execute(
                 "SELECT name FROM sqlite_schema WHERE type='table' AND substr(name, 1, 7) != 'sqlite_'"
             ).fetchall())
-            if any(connection.execute(f"SELECT 1 FROM {quote_identifier(name)} LIMIT 1").fetchone() for name, in tables):
+            if any(connection.execute(f"SELECT 1 FROM {quote_identifier(name)} LIMIT 1").fetchone()
+                   for name, in tables if source is style_config.ReaderSource.RUST
+                   or name in PYTHON_REFILL_MEMO - {"refill_tables"}):
                 return "ready"
     except sqlite3.Error:
         pass
@@ -694,16 +695,48 @@ def run_trial_scope(command: list[str], environment: dict[str, str], metrics: Pa
     return selection_process(scoped, environment)
 
 
-def measure_trial(view: SelectionView, private: Path, trial_scope: TrialScope) -> Trial:
+def run_python_measurement(arguments: list[str]) -> int:
+    """Time the Python selector in the private trial process."""
+    with style_next_adapter.record_next_phase(time.monotonic()):
+        times = style_next_adapter.next_stage_times.get()
+        assert times is not None
+        times.measured = True
+
+        def timed[R, **P](stage: style_stage_times.AdapterStage, action: Callable[P, R]) -> Callable[P, R]:
+            @wraps(action)
+            def call(*args: P.args, **kwargs: P.kwargs) -> R:
+                return times.call(stage, action, *args, **kwargs)
+
+            return call
+
+        setattr(berth_board, "read_board", timed("board", berth_board.read_board))
+        setattr(style_plan, "busy_files", timed("dirty_paths", style_plan.busy_files))
+        # Use the adapter's selection slot. The measurement labels it as Python selection.
+        setattr(style_plan, "select_family_work", timed("cargo_style", style_plan.select_family_work))
+        return style_plan.main(arguments)
+
+
+def measure_trial(view: SelectionView, private: Path, trial_scope: TrialScope,
+                  source: style_config.ReaderSource) -> Trial:
     timing = private / "stages"
     timing.mkdir()
     view.environment[style_stage_times.STAGE_DIRECTORY] = str(timing)
     metrics = private / "scope.json"
-    result = trial_scope([*view.mounts, *view.entrypoint], view.environment, metrics)
+    entrypoint = view.entrypoint
+    if source is style_config.ReaderSource.PYTHON:
+        runner = ("from scripts.style.selection_compare import run_python_measurement\n"
+                  + "raise SystemExit(run_python_measurement(sys.argv[1:]))")
+        entrypoint = python_runner(runner, *entrypoint[2:])
+    result = trial_scope([*view.mounts, *entrypoint], view.environment, metrics)
     if not metrics.is_file():
         raise ValueError(f"trial scope: {failure_detail(result)}")
     measured = read_scope_measurement(metrics)
     adapter = style_stage_times.read_reports(sorted(timing.glob("adapter-*.json")), style_stage_times.ADAPTER_STAGES)
+    if source is style_config.ReaderSource.PYTHON:
+        for report in adapter:
+            for stage in report["stages"]:
+                if stage["name"] == "cargo_style":
+                    stage["name"] = "selection"
     rust = style_stage_times.read_reports(sorted(timing.glob("cargo-style-*.json")), style_stage_times.RUST_STAGES)
     return {**measured, "exit_code": result.returncode, "reply_kind": reply_kind(result.stdout, result.returncode),
             "adapter_stages": adapter or "not measured", "rust_stages": rust or "not measured",
@@ -711,19 +744,25 @@ def measure_trial(view: SelectionView, private: Path, trial_scope: TrialScope) -
 
 
 def measure_scenario(saved: SelectionSnapshot, folder: Path, bwrap: str, scenario: Scenario, count: int,
-                     target: float, trial_scope: TrialScope) -> ScenarioReport:
+                     target: float, trial_scope: TrialScope, *,
+                     source: style_config.ReaderSource = style_config.ReaderSource.RUST) -> ScenarioReport:
     private = folder / "trial"
     cache = folder / "warm-store"
     cache.mkdir()
+    memo = cache / "python.sqlite"
+    python = source is style_config.ReaderSource.PYTHON
     trials: list[Trial] = []
     report: ScenarioReport = {"summary": {"trials": 0, "target_seconds": target, "status": "not reached"},
                               "trials": trials, "blocked": {}}
     warm = scenario != "cold"
     for index in range(0 if warm else 1, count + 1):
         prepare_copy(saved, folder, private)
-        view = selection_view(saved, folder, private, style_config.ReaderSource.RUST, bwrap)
-        private_ledger = (private / saved.ledger_relative).parent
-        transfer_fact_store(cache, private_ledger, preserve_source=scenario == "one_commit")
+        view = selection_view(saved, folder, private, source, bwrap)
+        ledger = private / saved.ledger_relative
+        if python:
+            restore_python_memo(ledger, memo)
+        else:
+            transfer_fact_store(cache, ledger.parent, preserve_source=scenario == "one_commit")
         if scenario == "one_commit" and index != 0:
             runner = ("from pathlib import Path\n"
                       + "from scripts.style.selection_compare import commit_trial_change\n"
@@ -732,12 +771,12 @@ def measure_scenario(saved: SelectionSnapshot, folder: Path, bwrap: str, scenari
                                        view.environment)
             if result.returncode:
                 raise ValueError(f"one_commit setup: {failure_detail(result)}")
-        trial = measure_trial(view, private, trial_scope)
+        trial = measure_trial(view, private, trial_scope, source)
         kind = trial["reply_kind"]
         if kind in ("repair_first", "unavailable"):
             report["blocked"][kind] = report["blocked"].get(kind, 0) + 1
         if index == 0:
-            status = warmup_status(trial, private_ledger)
+            status = warmup_status(trial, ledger if python else ledger.with_name(FACT_DATABASE), source)
             report["warmup"] = {"status": status, "trial": trial}
             if status != "ready":
                 shutil.rmtree(private)
@@ -745,7 +784,10 @@ def measure_scenario(saved: SelectionSnapshot, folder: Path, bwrap: str, scenari
         else:
             trials.append(trial)
         if index == 0 or (warm and scenario != "one_commit"):
-            transfer_fact_store(private_ledger, cache)
+            if python:
+                save_python_memo(ledger, memo)
+            else:
+                transfer_fact_store(ledger.parent, cache)
         shutil.rmtree(private)
     shutil.rmtree(cache)
     if "warmup" not in report or report["warmup"]["status"] == "ready":
@@ -754,25 +796,44 @@ def measure_scenario(saved: SelectionSnapshot, folder: Path, bwrap: str, scenari
 
 
 def measure(repo: Path, unit: str, count: int | None, report: Path, trial_scope: TrialScope = run_trial_scope, *,
-            start: CaptureStart = CaptureStart.CURRENT) -> int:
+            start: CaptureStart = CaptureStart.CURRENT,
+            source: style_config.ReaderSource = style_config.ReaderSource.RUST,
+            python_report: Path | None = None) -> int:
     bwrap = shutil.which("bwrap")
     if bwrap is None:
         raise ValueError("selection measurement requires bubblewrap (bwrap) to protect live files")
     if not sys.platform.startswith("linux"):
         raise ValueError("selection measurement requires Linux cgroup v2")
-    report = report.expanduser()
-    if report.exists():
-        raise FileExistsError(f"measurement report already exists: {report}")
-    lines: list[str] = []
+    outputs = [(source, report.expanduser())]
+    if python_report is not None:
+        python_report = python_report.expanduser()
+        if source is style_config.ReaderSource.PYTHON or report.expanduser().resolve() == python_report.resolve():
+            raise ValueError("--python-report requires a separate Rust report")
+        outputs.insert(0, (style_config.ReaderSource.PYTHON, python_report))
+    for _, path in outputs:
+        if path.exists():
+            raise FileExistsError(f"measurement report already exists: {path}")
     failed = False
     with private_snapshot(repo, unit) as (_, saved, _record):
         folder = saved.capture.root
         if start is CaptureStart.NEW_WORK:
             prepare_new_work(saved, folder)
-        measurement: MeasurementReport = {"schema": 1, "tip": saved.tip, "unit": saved.unit, "scenarios": {}}
+        for reader, path in outputs:
+            if python_report is not None:
+                print(reader.value, flush=True)
+            failed |= measure_capture(saved, folder, bwrap, count, path, trial_scope, reader)
+    return 2 if failed else 0
+
+
+def measure_capture(saved: SelectionSnapshot, folder: Path, bwrap: str, count: int | None, report: Path,
+                    trial_scope: TrialScope, source: style_config.ReaderSource) -> bool:
+    failed = False
+    measurement: MeasurementReport = {"schema": 1, "tip": saved.tip, "unit": saved.unit, "source": source,
+                                      "scenarios": {}}
+    with report.open("x", encoding="utf-8") as output:
         for name, default_count, target in SCENARIOS:
             group = measure_scenario(saved, folder, bwrap, name, count if count is not None else default_count,
-                                     target, trial_scope)
+                                     target, trial_scope, source=source)
             measurement["scenarios"][name] = group
             summary = group["summary"]
             failed |= any(trial["exit_code"] not in SELECTION_EXIT_CODES for trial in group["trials"])
@@ -791,12 +852,10 @@ def measure(repo: Path, unit: str, count: int | None, report: Path, trial_scope:
                 line += f", warmup {status}"
             for kind, blocked in group["blocked"].items():
                 line += f", {kind} {blocked}"
-            lines.append(line)
-    with report.open("x", encoding="utf-8") as output:
+            print(line, flush=True)
         json.dump(measurement, output, indent=2)
         _ = output.write("\n")
-    print("\n".join(lines))
-    return 2 if failed else 0
+    return failed
 
 
 def positive_integer(value: str) -> int:
@@ -819,6 +878,8 @@ class Arguments(argparse.Namespace):
     unit: str = ""
     trials: int | None = None
     report: Path = Path()
+    source: style_config.ReaderSource = style_config.ReaderSource.RUST
+    python_report: Path | None = None
     start: CaptureStart = CaptureStart.CURRENT
     count: int = 10
     staff_retries: int = 2
@@ -839,6 +900,9 @@ def main(argv: list[str], *, trial_scope: TrialScope = run_trial_scope,
         _ = command.add_argument("--new-work", dest="start", action="store_const", const=CaptureStart.NEW_WORK,
                                  default=CaptureStart.CURRENT, help="drop open tickets in the private capture")
     _ = benchmark.add_argument("--trials", type=positive_integer)
+    _ = benchmark.add_argument("--source", type=style_config.ReaderSource, choices=list(style_config.ReaderSource),
+                               default=Arguments.source, help="ticket selector (default: %(default)s)")
+    _ = benchmark.add_argument("--python-report", type=Path, help="also measure Python on the same private capture")
     for command in (benchmark, batch):
         _ = command.add_argument("--report", type=Path, required=True)
     _ = batch.add_argument("--trials", dest="count", type=positive_integer, default=Arguments.count,
@@ -854,7 +918,8 @@ def main(argv: list[str], *, trial_scope: TrialScope = run_trial_scope,
                 scope = comparison_scope or partial(run_trial_scope, memory_limit=args.memory_gib * 2**30)
                 return compare_batch(args.repo, args.unit, args.count, args.staff_retries, args.report, scope)
             if args.command == "measure":
-                return measure(args.repo, args.unit, args.trials, args.report, trial_scope, start=args.start)
+                return measure(args.repo, args.unit, args.trials, args.report, trial_scope, start=args.start,
+                               source=args.source, python_report=args.python_report)
             print(compare(args.repo, args.unit, args.start))
     except SelectionInterrupted as stop:
         return 128 + stop.signum
