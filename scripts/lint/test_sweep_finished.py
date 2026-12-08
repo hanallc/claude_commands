@@ -988,6 +988,33 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertEqual(build_folders.lease_path(path).read_bytes(), before[1])
         self.assertNotIn('"copy release"', self.records())
 
+    def test_remove_mode_gives_a_removed_copy_no_kept_verdict_and_no_manual_row(self) -> None:
+        path = self.idle_copy(1)
+        status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertIn(f"listed for removal: {path} (sweep, expired build folder)\n", printed)
+        self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
+        self.assertNotIn(f"kept for a manual removal list: {path}", printed)
+        self.assertNotIn(f"kept {str(path)!r}", printed)
+        lists = list((self.root / removal_guard.LIST_DIRECTORY).glob("*.jsonl"))
+        self.assertEqual(len(lists), 1)
+        self.assertNotIn(str(path), lists[0].read_text())
+
+    def test_a_second_sweep_stops_while_one_runs(self) -> None:
+        path = self.idle_copy(1)
+        lock_path = tmp_sweep.state_dir() / "unused-folders.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a") as running:
+            fcntl.flock(running, fcntl.LOCK_EX)
+            status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertEqual(printed, "lint sweep: another unused-folder sweep runs; this sweep stops\n")
+        self.assertTrue(path.is_dir())
+        self.assertNotIn('"copy release"', self.records())
+        status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertFalse(path.exists())
+
     def test_remove_mode_removes_an_idle_numbered_copy_and_records_it(self) -> None:
         path = self.idle_copy(1)
         with mock.patch.object(build_copies, "remove_numbered_copy", wraps=build_copies.remove_numbered_copy) as remove:
