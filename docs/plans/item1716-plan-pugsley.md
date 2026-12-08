@@ -387,9 +387,9 @@ Run the four added suites for the direct command, showrunner guard, side pane an
 
 **As built:** on `pugsley-w5` (`60f4c3a592`), with 3g and gomez phase 14 (`530ceb9c7e`) merged. A caller with no staff row keeps the legacy review route; `/astra_review` text is as on main; a job runs in the selected account home with no credential copy; `staff.runtime_id` and `_profile_edit` behave as on main. A job gets one reminder after a turn end without `DONE`, then a time limit that records an interruption and keeps the transcript. Retries refuse changed input content; one open designer job for each plan path. The job code is in `scripts/production/document_job.py`; names use `DOCUMENT_JOB` and `document-jobs`.
 
-### Phase 5s — Document job repairs, round 2  · status: todo
+### Phase 5s — Document job repairs, round 2  · status: done
 
-On `pugsley-w5`. brain's round 2 on `60f4c3a592`: one staff read per `/astra_review`; the retry digest excludes plan output paths; lazy `document_job` imports; the job time limit counts from the last activity and is a config key; main's lens rule; main's `test_astra_review` setUp; dead consultation branches removed; one reason line at each job refusal.
+**As built:** on `pugsley-w5` (`a06725ff5a`), with Phase 3h merged. `/astra_review` reads the caller once. The retry digest keeps plan paths and excludes their content. `document_job` is imported only on job paths. `document_job_idle_limit_minutes` in `config/design_roles.conf` counts from the last transcript change. The lens rule and the `test_astra_review` setUp are as on main. Each document job refusal states its reason.
 
 ### Phase 5b — Live cutover and removal of the old design roles (specs 10–15)  · status: todo
 
