@@ -1597,8 +1597,8 @@ def refusal_card(item: OutstandingItem) -> RefusalCard | None:
 
 def check_refusal_question(question: str) -> str:
     title = question.strip()
-    if not title.endswith("?") or title == "?" or record_store.has_line_break(question):
-        raise ValueError("Give --question on one line with a question mark at the end.")
+    if not title.endswith("?") or title.count("?") != 1 or title == "?" or record_store.has_line_break(question):
+        raise ValueError("Give --question as one question on one line with a question mark at the end.")
     return title
 
 
@@ -1622,6 +1622,8 @@ class RefusalQuestionAlreadyFiled(ValueError):
 def file_refusal_question(asker: staff.StaffRow, now: datetime, draft: RefusalQuestion, *,
                           refuse_open: bool = False) -> QuestionRecord:
     """Save a refusal card and file its Studio item."""
+    from scripts.production import the_list
+
     with staff.slot_operation(asker.id, asker.name):
         members = staff.snapshot()
         current = members.by_id(asker.id)
@@ -1629,7 +1631,8 @@ def file_refusal_question(asker: staff.StaffRow, now: datetime, draft: RefusalQu
             raise ValueError(f"The staff row for {asker.name} is unavailable.")
         record, filename = _saved_refusal_question(current.id, draft.identity)
         if record is not None:
-            if refuse_open and not record.item.get("studio_filing_error"):
+            if (refuse_open and not record.item.get("studio_filing_error")
+                    and not the_list.refusal_needs_filing(record)):
                 identity = _numbered_question_id(record) or record.path.stem
                 raise RefusalQuestionAlreadyFiled(
                     f"Question {identity} is open for this refusal. Withdraw it, then file again.")

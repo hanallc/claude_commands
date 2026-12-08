@@ -623,9 +623,10 @@ def _file_answers(options: RefusalArguments) -> tuple[update_registration.Refusa
         answer, _, effect = value.partition(":")
         if not answer.strip() or not effect.strip() or record_store.has_line_break(value):
             raise ValueError('Use --answer "<answer>: <what it does>" on one line.')
-        if _RUN_WORD.search(effect) and not any(" " in code or "/" in code for code in
-                                               (match[1].strip() for match in _ANSWER_CODE.finditer(effect))):
-            raise ValueError(_RUN_ANSWER_HELP)
+        for words in (answer, effect):
+            if _RUN_WORD.search(words) and not any(" " in code or "/" in code for code in
+                                                  (match[1].strip() for match in _ANSWER_CODE.finditer(words))):
+                raise ValueError(_RUN_ANSWER_HELP)
         answers.append(update_registration.RefusalAnswer(answer.strip(), effect.strip()))
     return tuple(answers)
 

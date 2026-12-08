@@ -96,8 +96,13 @@ def _refusal_body(text: str) -> str:
 
 
 def refusal_content(title: str, refusal: update_registration.RefusalCard, *, tools: str = '',
-                    receiver: page_frame.SendReceiver | None = None, answerable: bool = False) -> str:
+                    receiver: page_frame.SendReceiver | None = None, answerable: bool = False,
+                    targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+                    link_location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.REVIEW_DIALOG) -> str:
     """Render the shared refusal card in For you and Studio."""
+    def link_prose(markup: str) -> str:
+        return item_links.link_html(markup, targets.get, link_location) if targets else markup
+
     choices: list[str] = []
     for index, answer in enumerate(refusal.answers):
         style = ' class="primary"' if index == 0 else ''
@@ -107,13 +112,15 @@ def refusal_content(title: str, refusal: update_registration.RefusalCard, *, too
         else:
             disabled = '' if answerable else ' disabled'
             control = f'<button type="button"{style}{choice}{disabled}>{html.escape(answer.label)}</button>'
-        choices.append(f'<div>{control}<p>{change_page.inline_html(answer.effect)}</p></div>')
+        effect = link_prose(change_page.inline_html(answer.effect))
+        choices.append(f'<div>{control}<p>{effect}</p></div>')
     note = update_registration.refusal_command_cut_note(refusal.omitted)
     cut = f'<p class="refusal-cut">{html.escape(note)}</p>' if note else ''
     tool = f'<div class="refusal-tool">{html.escape(refusal.tool)}</div>' if refusal.tool else ''
-    return ('<div class="refusal-card"><h2>' + html.escape(title) + '</h2>'
-            + '<div class="refusal-context"><p>' + change_page.inline_html(refusal.context) + '</p><p>'
-            + change_page.inline_html(refusal.reason) + '</p></div>'
+    introduction = link_prose('<h2>' + html.escape(title) + '</h2>'
+                              + '<div class="refusal-context"><p>' + change_page.inline_html(refusal.context)
+                              + '</p><p>' + change_page.inline_html(refusal.reason) + '</p></div>')
+    return ('<div class="refusal-card">' + introduction
             + '<div class="refusal-answers">' + ''.join(choices) + '</div>'
             + '<div class="refusal-footer"><details class="refusal-command"><summary>Refused command</summary>'
             + '<div class="refusal-code">' + tool
@@ -133,9 +140,7 @@ def card(row: for_you.ForYouRow, *,
             status = '<p data-refusal-status role="status" hidden></p>'
         else:
             tools, status = '', question_link(row)
-        body = item_links.link_html(refusal_content(row.title, row.refusal, tools=tools,
-                                    answerable=bool(row.question_href)), targets.get,
-                                    item_links.ItemLinkLocation.REVIEW_DIALOG) + status
+        body = refusal_content(row.title, row.refusal, tools=tools, answerable=bool(row.question_href), targets=targets) + status
         revision = hashlib.sha256((row.clear_id + "\0" + body).encode()).hexdigest()
         key = html.escape(row.key, quote=True)
         return (f'<article class="for-you-refusal" data-action="{key}" data-list-item-focus="{key}"'
@@ -346,23 +351,29 @@ SCRIPT = r'''(() => {
    if(card.hidden) hidden++;
   }
   cards.dataset.hiddenCount=String(hidden);
-  empty.hidden=!cards.hasAttribute('data-count') || Number(cards.dataset.count)!==hidden || !partial.hidden;
+  empty.hidden=!cards.hasAttribute('data-count') || Number(cards.dataset.count)!==hidden || !partial.hidden ||
+   Boolean(cards.querySelector('.for-you-refusal'));
   const frame=window.frameElement;
   frame?.toggleAttribute('data-clear-pending',pending.size>0);
   frame?.dispatchEvent(new Event('for-you-snapshot',{bubbles:true}));
  }
  function apply(fresh){
+  const keepRefusal=card=>card.matches('.for-you-refusal') &&
+   (pending.has(card.dataset.action) || card.hasAttribute('data-refusal-unsent'));
   const button=document.activeElement;
   const focused=button?.matches('[data-copy-code]') && button.closest('[data-action]')?.dataset.action;
   const old=new Map([...cards.querySelectorAll('[data-action]')].map(node=>[node.dataset.action,node]));
   const next=[...(fresh?.querySelectorAll('[data-action]') ?? [])].map(node=>{
    const previous=old.get(node.dataset.action);
    old.delete(node.dataset.action);
-   if(previous?.dataset.cardRevision===node.dataset.cardRevision) return previous;
+   if(previous && (keepRefusal(previous) || previous.dataset.cardRevision===node.dataset.cardRevision)) return previous;
    previous?.replaceWith(node);
    return node;
   });
-  for(const node of old.values()) node.remove();
+  for(const node of old.values()){
+   if(keepRefusal(node)) next.push(node);
+   else node.remove();
+  }
   let previous=unavailable;
   for(const node of next){
    if(previous.nextElementSibling!==node) previous.after(node);
@@ -439,12 +450,17 @@ SCRIPT = r'''(() => {
    data.set('outcome','answer');data.set('feedback',choice.dataset.refusalAnswer);
    const receiver=sendReceiver(choice);
    if(receiver!==undefined) data.set('receiver',receiver ?? '');
-   const answer=await heldFetch(path,{method:'POST',body:data,requestTimeoutSeconds:pageRequestSeconds()},null);
+   const answer=await heldFetch(path,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'1'},
+    requestTimeoutSeconds:pageRequestSeconds()},null);
    const result=await answer.json().catch(()=>null);
-   if(!answer.ok || result?.send_failure) throw new Error(result?.send_failure || result?.reason || 'The answer failed.');
+   if(!answer.ok) throw new Error(result?.reason || 'The answer failed.');
    if(!result?.words_saved) throw new Error('Could not confirm that the answer saved.');
    saved=true;
-   status.textContent='Answer sent.';
+   if(result.words_delivery==='delivered') status.textContent='Answer sent.';
+   else{
+    card.setAttribute('data-refusal-unsent','');
+    status.textContent='Answer saved. '+(result.send_failure || 'The sender has not confirmed delivery.');
+   }
   }catch(error){
    status.textContent=error.message || 'The answer failed.';
   }finally{

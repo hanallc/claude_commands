@@ -560,6 +560,37 @@ class RefusedActionTests(RefusedActionFixture):
         self.call("filter", {"start": 2, "options": {"strict": True}}, NOW - MINUTE, tool="Filter")
         self.assertEqual(self.pending(), self.identity("filter") + ' Filter: {"start":2,"options":{"strict":true}}\n')
 
+    def test_file_repairs_a_question_saved_before_studio_filing(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              patch.object(update_registration, "file_open_refusal_in_studio", side_effect=OSError("Stopped.")),
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(refused_actions.main(self.file_words("move")), 1)
+        saved, = self.questions()
+        self.assertNotIn("studio_filing_error", saved.item)
+        self.assertIsNone(update_registration.refusal_studio_item(saved))
+
+        self.file("move")
+
+        self.assertEqual(self.questions(), [saved])
+        self.assertIsNotNone(update_registration.refusal_studio_item(saved))
+
+    def test_run_answer_label_requires_the_command_in_backticks(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        words = self.file_words("move")
+        words[-1] = "Nate runs make check: The result appears in Studio."
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO())):
+            self.assertEqual(refused_actions.main(words), 1)
+        self.assertIn("Put the exact command in backticks", errors.getvalue())
+        self.assertEqual(self.questions(), [])
+
+        words[-1] = "Nate runs `make check`: The result appears in Studio."
+        with redirect_stdout(io.StringIO()):
+            self.run_command(*words)
+        saved, = self.questions()
+        self.assertIn("Nate runs `make check`", saved.item.get("question", ""))
+
     def test_run_answer_requires_backticks_and_renders_the_command(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
         words = self.file_words("move")
@@ -1100,12 +1131,13 @@ class RefusedActionTests(RefusedActionFixture):
 
     def test_file_requires_the_question_action_why_and_two_answers(self) -> None:
         valid = self.file_words("move")
-        question_error = "Give --question on one line with a question mark at the end."
+        question_error = "Give --question as one question on one line with a question mark at the end."
         attempts = ((valid[:-2], "Give --why and at least two --answer options."),
                     (valid[:6] + valid[8:], "Give --why and at least two --answer options."),
                     (valid[:2] + valid[4:], "Give --action in simple words."),
                     (valid[:4] + valid[6:], question_error),
                     (valid[:5] + ["Move the file"] + valid[6:], question_error),
+                    (valid[:5] + ["Move the file? Keep it?"] + valid[6:], question_error),
                     (valid[:5] + ["Move the file?\nKeep it?"] + valid[6:], question_error),
                     (valid[:-1] + ["Keep it"], 'Use --answer "<answer>: <what it does>" on one line.'))
         for words, error in attempts:

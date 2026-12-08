@@ -3944,7 +3944,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 receipt = self.record_review_delivery(server, attempt, receipt, outcome, failure_attempt)
             if action_feedback:
                 result.update(words_delivery_result(outcome), action_feedback=True)
-            elif not studio_delivery and not attempt:
+            elif studio_delivery:
+                result.update(words_delivery_result(outcome))
+            elif not attempt:
                 result.update(held_delivery_result(outcome, not pending))
             result['delivery_pending'] = False
             if pending:

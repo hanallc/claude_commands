@@ -434,7 +434,7 @@ class ReviewPageTests(unittest.TestCase):
         draft = update_registration.RefusalQuestion(
             f'{unit.id}/{unit.current_session}/verify', 'The unit tried to verify the result.', 'verify',
             'The permission check refused the command.', 'The evidence is on #2461.',
-            (update_registration.RefusalAnswer('Allow', 'Verify the result.'),
+            (update_registration.RefusalAnswer('Close #2461', 'Verify the result in #2461.'),
              update_registration.RefusalAnswer('Skip', 'Keep the current result.')), 'Verify the result?')
         question = update_registration.file_refusal_question(unit, the_list.now(), draft)
         key = review_items.question_record_key(question)
@@ -448,6 +448,10 @@ class ReviewPageTests(unittest.TestCase):
                   ' title="Verify the result">#2461</a>').encode()
         for body in (snapshot.body(key), snapshot.body(key, view=review_page.ReviewBodyView.CARD), for_you_body):
             self.assertIn(anchor, body)
+        studio_body, _ = self.refusal_studio_body(snapshot, key)
+        for body in (studio_body, for_you_body):
+            self.assertIn(b'>Close #2461</button>', body)
+            self.assertIn(b'Verify the result in <a ', body)
 
     def test_for_you_hides_a_closed_studio_refusal_with_an_open_source(self) -> None:
         question = self.file_refusal(self.fixture.unit)

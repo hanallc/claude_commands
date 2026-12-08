@@ -1626,7 +1626,9 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
          owner: str = '', validator: str = '', assignment: str = '',
          receivers: Mapping[str, page_frame.SendReceiver] = NO_SEND_RECEIVERS,
          names: staff_names.StaffNames | None = None, view: ReviewBodyView = ReviewBodyView.TABLE,
-         linked: change_page.LinkedChange | None = None) -> str:
+         linked: change_page.LinkedChange | None = None,
+         item_targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+         item_link_location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.REVIEW_DIALOG) -> str:
     inline = view is ReviewBodyView.STUDIO_INLINE
     studio_answer = view in (ReviewBodyView.STUDIO_QUESTION, ReviewBodyView.STUDIO_INLINE) and studio_question_open(item)
     if linked is None and ((review_items.on_list(item) and not studio_answer) or item.state == ReviewState.DONE
@@ -1651,7 +1653,8 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
         routes = review_toast_routes(item, names.members, receivers) if names is not None else ''
         return (f'<form method="post" data-review-form data-review-type="{item.type}" data-review-state="{item.state}"'
                 + f' data-studio-later-receiver="{later_receiver}"{routes}>' + hidden
-                + refusal_content(source.record.item['text'], refusal, tools=tools, receiver=receiver) + composer
+                + refusal_content(source.record.item['text'], refusal, tools=tools, receiver=receiver,
+                                  targets=item_targets, link_location=item_link_location) + composer
                 + '<span role="status" data-send-status hidden></span></form>')
     closes: list[str] = []
     returns: list[str] = []
@@ -2333,6 +2336,7 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
     actions = '' if studio_question and not studio_card else form(
         item, inputs.browser, inputs.words_rows, revision, owner=owner, validator=validator,
         receivers=receivers, names=names, view=inputs.view, linked=linked,
+        item_targets=inputs.item_targets, item_link_location=question_location,
         assignment=assign_menu(item, names) if 'approve' in item.actions else '')
     if actions and isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)) and 'refusal_card' in source.record.item:
         question = source.record.item.copy()
@@ -2340,7 +2344,6 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
                                  if index not in filed_followups]
         body = change_browser.followup_sections(question)
         if inputs.item_targets:
-            actions = item_links.link_html(actions, inputs.item_targets.get, question_location)
             body = item_links.link_html(body, inputs.item_targets.get, question_location)
     if not studio_card:
         body += inputs.assets.get('question-delivery:'+item.key, '')

@@ -325,6 +325,55 @@ class ForYouStudioTests(ListPageFixture):
             (update_registration.RefusalAnswer("Move it", "The archive gets the file."),
              update_registration.RefusalAnswer("Keep it", "The file stays here.")), "Move the file?")
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the delivery status test.")
+    def test_saved_answer_with_failed_delivery_stays_visible_after_refresh(self) -> None:
+        unit, draft = self.refusal_draft()
+        question = update_registration.file_refusal_question(unit, NOW, draft)
+        with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
+                                      "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              patch.object(change_page, "send_to_staff", side_effect=OSError("The owner is offline.")),
+              patch.object(review_submissions, "move_reply_proofs"), self.studio_review_server() as origin):
+            browser = self.firefox()
+            url = origin + for_you_page.PAGE_PATH
+            with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
+                browser.wait_for_load(url)
+                probe = r"""
+const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
+const card=cards.querySelector('[data-action^="question/"]');
+const status=card.querySelector('[data-refusal-status]');
+const answer=card.querySelector('[data-refusal-answer="Keep it"]');
+const fetchPage=window.fetch.bind(window);
+let delivery=null;
+window.fetch=async(url,options)=>{
+ const response=await fetchPage(url,options);
+ if(options?.method==='POST' && String(url).includes('review')){
+  delivery=(await response.clone().json()).words_delivery ?? null;
+ }
+ return response;
+};
+let refreshed=false;
+const snapshot=()=>({status:status.textContent,visible:card.isConnected && !card.hidden,
+ disabled:answer.disabled,count:cards.dataset.count,delivery});
+const timer=setTimeout(finish,10000);
+const observer=new MutationObserver(()=>{
+ if(!status.textContent || status.textContent==='Sending answer.') return;
+ if(!refreshed){refreshed=true;cards.querySelector('[data-for-you-retry]').click();}
+ if(cards.dataset.count==='0') finish();
+});
+function finish(){clearTimeout(timer);observer.disconnect();done(snapshot());}
+observer.observe(cards,{attributes:true,childList:true,subtree:true});
+answer.click();
+"""
+                result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
+                                                                {"args": [], "script": probe}))
+                self.assertEqual(result["value"], {
+                    "status": "Answer saved. The sender has not confirmed delivery.", "visible": True,
+                    "disabled": True, "count": "0", "delivery": "unconfirmed",
+                })
+        closed = update_registration.read_question_record(question.path, question.owner)
+        self.assertEqual(closed.status, "closed")
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio fault test.")
     def test_studio_filing_fault_shows_the_latest_reason_until_retry(self) -> None:
         unit, draft = self.refusal_draft()
@@ -448,13 +497,14 @@ const timer=setTimeout(()=>done(-1),10000);
 window.fetch=async(url,options)=>{
  const result=await fetchPage(url,options);
  if(options?.method==='POST' && String(url).includes('review')){
-  clearTimeout(timer);done(result.status);
+  const reply=await result.clone().json();
+  clearTimeout(timer);done({status:result.status,delivery:reply.words_delivery});
  }
  return result;
 };
 document.querySelector('[data-refusal-answer="Keep it"]').click();
 """
-                self.assertEqual(run(submit), 200)
+                self.assertEqual(run(submit), {"status": 200, "delivery": "delivered"})
                 removed = r"""
 const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
 const observer=new MutationObserver(check);
