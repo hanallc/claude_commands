@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, TypedDict, cast
 
 from scripts.production import add_unit, completion_receipt, development_roles, session_staff, staff
 from scripts.herdr import herdr_types
@@ -101,6 +101,10 @@ class NewShowrunnerLaunch:
 
 
 NEW_SHOWRUNNER_LAUNCH = NewShowrunnerLaunch()
+
+
+class ShowrunnerResumeOptions(TypedDict, total=False):
+    retained_owner: staff.StaffRow
 
 
 def finish_publication(receipt: completion_receipt.OwnedReceipt) -> completion_receipt.OwnedReceipt:
@@ -253,7 +257,8 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
            *, identity: ShowrunnerLaunch | NewShowrunnerLaunch = NEW_SHOWRUNNER_LAUNCH,
            before_prompt: Callable[[herdr.SessionTranscript], object] | None = None,
            configuration: models_registry.LaunchModelConfiguration | None = None,
-           profile: models_registry.ResolvedProfile | None = None) -> herdr.PromptSubmitOutcome:
+           profile: models_registry.ResolvedProfile | None = None,
+           retained_owner: staff.StaffRow | None = None) -> herdr.PromptSubmitOutcome:
     """Start once and prove the opening prompt reached this showrunner's transcript."""
     from scripts.accounts import accounts
     from scripts.message import sessions
@@ -261,6 +266,11 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
 
     session_id = identity.session_id if isinstance(identity, ShowrunnerLaunch) else resume or ""
     configuration = models_registry.optional_launch_snapshot() if configuration is None else configuration
+    retained_environment: dict[str, str] = {}
+    if retained_owner is not None and retained_owner.current_session == session_id:
+        from scripts.direct import phase_reservation
+
+        retained_environment = phase_reservation.retained_phase_environment(retained_owner)
     if isinstance(selected, accounts.CodexWorkersAccount):
         assert profile is not None
         settings = profile.settings
@@ -287,7 +297,7 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
 
         return add_unit.launch_codex_director(child.name, child.name, child.name, cwd,
             f"/showrunner:produce {child.doc}" + (" resume" if resume else ""), selected.home, settings,
-            configuration.environment({}), configured, 90_000, publish, resume=resume or "",
+            configuration.environment(retained_environment), configured, 90_000, publish, resume=resume or "",
             remember_pending=remember_pending if development_roles.is_test_role(child.name) else None)
     transcript = herdr.SessionTranscript(selected.dir, session_id)
     resuming = bool(resume) or (isinstance(identity, ShowrunnerLaunch)
@@ -295,7 +305,7 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
     if not resuming:
         transcript = herdr.SessionTranscript(selected.dir, "")
     prompt = f"/showrunner:produce {child.doc}" + (" resume" if resuming else "")
-    owner = staff.initial_snapshot().by_current_session(session_id)
+    owner = retained_owner if retained_environment else staff.initial_snapshot().by_current_session(session_id)
     configured = (member_launch.ConfiguredLaunch(accounts.numbered_account_label(selected.label, "claude"),
                     member_launch.ModelId(profile.settings.model), member_launch.Effort(profile.settings.effort), selected.dir)
                   if profile is not None else
@@ -315,6 +325,7 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
                       "--settings", '{"disableAgentView": true}'])
     environment = {"ENABLE_TOOL_SEARCH": "true"}
     environment.update(named_account_environment(selected.dir))
+    environment.update(retained_environment)
     host = herdr.shared_session()
     _ = herdr.start_server(host, 90_000)
     launched = herdr.launch_agent(host, child.name, name, str(cwd),
@@ -554,8 +565,13 @@ def _main(argv: list[str]) -> int:
                     outcome = herdr.Herdr(place.session).submit_opening_prompt(
                         place.pane, herdr.OpeningPrompt(prompt, transcript, may_type=False), identity.started_at, 90_000)
         else:
+            resume_options: ShowrunnerResumeOptions = {}
+            if (owner is not None and development_roles.is_test_role(owner.name)
+                    and isinstance(owner.run, staff.OpenRun) and owner.current_session == identity.session_id):
+                resume_options["retained_owner"] = owner
             outcome = launch(child, model, effort, resume, where, selected,
-                             identity=identity, before_prompt=published, configuration=configuration, profile=profile)
+                             identity=identity, before_prompt=published, configuration=configuration, profile=profile,
+                             **resume_options)
         if codex_receipts and not prompt_attempted and outcome.state != "not_sent":
             receipt = codex_receipts[0]
             path = showrunners.SHOWRUNNER_STATE_DIR / receipt.owner.id / "add_showrunner.json"

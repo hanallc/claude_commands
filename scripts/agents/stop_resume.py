@@ -1500,6 +1500,7 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
                    ) -> ProfileSwitchConfirmed | ProfileSwitchPending | ProfileSwitchRolledBack:
     """Fence one admitted test owner and reconcile its destination and work receipt."""
     from scripts.agents import restart
+    from scripts.direct import phase_reservation
     from scripts.production import worker_admission
 
     path = _profile_switch_path(operation, row.id)
@@ -1534,7 +1535,13 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
             journal.save(path)
         claim = _admit_profile_switch(source, request)
         if journal.step is ProfileSwitchStep.ADMITTED:
-            write_text_atomic(work_path, json.dumps(restart.export_profile_work(launch)), new_file_mode=0o600)
+            try:
+                work = cast(restart.ProfileWorkState, json.loads(work_path.read_text(encoding="utf-8")))
+            except FileNotFoundError:
+                work = restart.export_profile_work(launch)
+            if "berth" not in work:
+                work["berth"] = phase_reservation.capture_phase_handoff(source) or "no phase reservations"
+                write_text_atomic(work_path, json.dumps(work), new_file_mode=0o600)
             _ = publish_profile()
             verify_profile()
             if accounts.check_profile_switch_account(settings.kind, account) != launch.account:
@@ -1548,10 +1555,18 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
                 journal.save(path)
             if moves.read_member_move_claims(row.id).admitted != claim:
                 raise ValueError("the profile move claim changed before the stop")
+            handoff = work.get("berth")
+            if isinstance(handoff, dict):
+                phase_reservation.verify_phase_handoff(source, handoff)
             fenced = staff.fence_switch_owner(source)
             journal = replace(journal, source=fenced, step=ProfileSwitchStep.FENCED)
             journal.save(path)
+        work = cast(restart.ProfileWorkState, json.loads(work_path.read_text(encoding="utf-8")))
         fenced = journal.source
+        handoff = work.get("berth")
+        if isinstance(handoff, dict):
+            phase_reservation.verify_phase_handoff(fenced, handoff)
+            launch = restart.retain_profile_berth(launch, handoff)
         if journal.step is ProfileSwitchStep.FENCED:
             active = staff.authority_snapshot().by_id(fenced.id)
             if (active is None or active.ownership != fenced.ownership
@@ -1606,13 +1621,16 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
             raise ValueError("the destination does not match the saved switch")
         journal = replace(journal, destination=destination.identity, step=ProfileSwitchStep.DESTINATION_PROVED)
         journal.save(path)
+        if isinstance(handoff, dict):
+            if moves.read_member_move_claims(row.id).admitted != claim:
+                return ProfileSwitchPending("the profile move claim changed before the Berth binding")
+            phase_reservation.bind_phase_handoff(fenced, destination.identity, operation, handoff)
         if isinstance(launch.admission, worker_admission.WorkerStartAllowed) and row.current_session == fenced.current_session:
             published = worker_admission.publish_switch_worker(launch.admission, fenced, destination.identity,
                                                                 destination.proof, launch_home=launch.home).row
         else:
             published = staff.publish_switch_owner(fenced, destination.identity, destination.proof, home=launch.home)
         _ = pane_launch.staff_admitted(published)
-        work = cast(restart.ProfileWorkState, json.loads(work_path.read_text(encoding="utf-8")))
         restart.restore_profile_work(launch, fenced, published, work)
         moves.transfer_profile_move_request(fenced.current_session, published.current_session)
         outcome = restart.resume_profile_work(launch, published, journal.pane, source, before, operation,
@@ -1635,6 +1653,7 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
                             ) -> ProfileSwitchRolledBack | ProfileSwitchPending:
     """Recover the original native session after a definite destination failure."""
     from scripts.agents import restart
+    from scripts.direct import phase_reservation
 
     source = journal.source
     if not isinstance(source.home, staff.SessionHome):
@@ -1665,6 +1684,11 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
             return ProfileSwitchPending("the failed destination has no stop proof")
     launch = restart.prepare_profile_switch(replace(current, home=source.home), record, original, label, operation,
                                             resume_source=True)
+    work = cast(restart.ProfileWorkState, json.loads(path.with_suffix(".work.json").read_text(encoding="utf-8")))
+    handoff = work.get("berth")
+    if isinstance(handoff, dict):
+        phase_reservation.verify_phase_handoff(source, handoff)
+        launch = restart.retain_profile_berth(launch, handoff)
     if current.current_session != source.current_session:
         launch = restart.resume_proved_profile_destination(launch, source.current_session)
     client = herdr.Herdr(herdr.shared_session())
@@ -1675,10 +1699,13 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
     recovered = restart.start_profile_destination(launch, journal.pane, client, started_at=journal.started)
     if recovered.identity != source.current_session:
         return ProfileSwitchPending("the rollback did not resume the original native ID")
+    if isinstance(handoff, dict):
+        if moves.read_member_move_claims(source.id).admitted != claim:
+            return ProfileSwitchPending("the profile move claim changed before the Berth binding")
+        phase_reservation.bind_phase_handoff(expected, recovered.identity, operation, handoff)
     published = staff.publish_switch_owner(expected, recovered.identity, recovered.proof, home=launch.home)
     _ = pane_launch.staff_admitted(published)
     restore_profile()
-    work = cast(restart.ProfileWorkState, json.loads(path.with_suffix(".work.json").read_text(encoding="utf-8")))
     restart.restore_profile_work(launch, source, published, work)
     if journal.destination:
         moves.transfer_profile_move_request(journal.destination, published.current_session)

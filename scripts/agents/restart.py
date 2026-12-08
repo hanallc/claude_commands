@@ -44,6 +44,7 @@ from scripts.lib.transcripts import codex_transcript_homes, open_transcript, tra
 from scripts.agents import code_mode, member_account, member_launch, shutdown_record, pane_record
 from scripts.agents.stop_results import StopResult, Stopped, NotRunning, StopFailed, shutdown_state_root
 from scripts.herdr import pane_launch
+from scripts.direct import phase_reservation
 from scripts.whoami import agent_accounts
 from scripts.whoami.account import UnknownAccountName, named_account_environment
 
@@ -162,6 +163,7 @@ class ProfileWorkState(TypedDict):
     accepted_messages: list[str]
     pending_messages: list[str]
     restart_held: bool
+    berth: NotRequired[phase_reservation.PhaseHandoff | Literal["no phase reservations"]]
 
 
 class ProfileRecoveryExtension(Protocol):
@@ -234,11 +236,6 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
     machine, directory = shutdown_record.launch_folder(row, record)
     if machine != remote.local_machine():
         raise ValueError(f"{row.name}: the profile switch must run on {machine}")
-    if row.kind == "unit":
-        from scripts.direct import phase_reservation
-
-        if phase_reservation.session_reservation(directory, row.current_session) is not None:
-            raise ValueError("an open phase reservation cannot switch here")
     account: accounts.AccountSelection
     if resume_source:
         if not isinstance(row.home, staff.SessionHome):
@@ -260,6 +257,7 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
         if isinstance(prepared, worker_panes.StartRefused):
             raise ValueError(prepared.detail)
         environment = prepared
+        environment.update(worker_panes.profile_worker_berth_environment(row, record, admission.run))
         arguments = worker_panes.launch_arguments(policy, identity, directory)
     else:
         home = account.dir if isinstance(account, accounts.NamedAccount) else account.home
@@ -287,6 +285,11 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
     environment = configuration.environment(environment)
     return ProfileSwitchLaunch(row, settings, account, directory, herdr.row_workspace(row, record, row.name),
                                f"{row.name} profile {operation_member.hex[:12]}", environment, tuple(arguments), admission)
+
+
+def retain_profile_berth(launch: ProfileSwitchLaunch, handoff: phase_reservation.PhaseHandoff) -> ProfileSwitchLaunch:
+    """Keep the native launch identity separate from its saved Berth key."""
+    return replace(launch, environment={**launch.environment, **phase_reservation.berth_handoff_environment(handoff)})
 
 
 def profile_switch_pane(launch: ProfileSwitchLaunch, client: herdr.Herdr) -> str:
@@ -1795,6 +1798,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             else:
                 expectation = pane_launch.ProducerLaunchRequest(row.id, row.current_session, kind, Path(folder), selected_home)
             environment = expectation.environment(environment)
+        if test_role:
+            environment.update(phase_reservation.retained_phase_environment(row))
         prepared = herdr.prepare_session_environment(str(row.current_session), str(folder), environment, remove)
         if isinstance(prepared, nix_env.Refused):
             raise OSError(str(prepared))

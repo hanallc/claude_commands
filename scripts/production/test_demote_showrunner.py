@@ -69,7 +69,7 @@ class DemoteShowrunnerTests(StaffTestCase):
 
     @cached_property
     def worker(self) -> staff.StaffRow:
-        return fixture_member("worker", name="impl", parent=self.child.id)
+        return fixture_member("worker", name=f"i1716-{uuid4().hex}-3-impl", parent=self.child.id)
 
     @cached_property
     def claude(self) -> unit_lookup.LiveClaude:
