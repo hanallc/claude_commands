@@ -24,7 +24,7 @@ from typing import TextIO, cast, final, override
 from unittest.mock import patch
 from uuid import uuid4
 
-from scripts.lib import land_main, live_settings, main_push_lock, models_registry, names, registry_rows, waiting_rows
+from scripts.lib import conf, land_main, live_settings, main_push_lock, models_registry, names, registry_rows, waiting_rows
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.checkout_test_support import write_python_tool
 from scripts.lib.conf_fixture import APPROVED_CLI_CHOICES, APPROVED_MODEL_PROFILES
@@ -247,6 +247,12 @@ merge_branch.claude.model=opus:high
               patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
             preview = models_registry.preview_role_migration(self.repo)
             self.assertEqual((registry.read_text(), cli.read_text()), (preview.before.models, preview.before.cli))
+            legacy_view = models_registry.legacy_quota_view(preview.after.models, preview.after.cli)
+            projected = registry_rows.parse_registry(legacy_view.models)
+            for section in ("assignments", "direct.codex", "direct.claude", "production.claude",
+                            "production.codex", "design_roles.codex"):
+                self.assertEqual(projected[section], installed[section], section)
+            self.assertEqual(conf.settings(legacy_view.cli), conf.settings(preview.before.cli))
             sections = registry_rows.parse_registry(preview.after.models)
             self.assertTrue({"assignments", "producer_defaults", "compact_windows", "role_service_tiers",
                              "production.claude", "production.codex", "design_roles.codex"}.isdisjoint(sections))
@@ -276,7 +282,7 @@ merge_branch.claude.model=opus:high
                 assignments = quota_alert.registry_assignments()
                 self.assertEqual({key for key in quota_alert.codex_work(assignments) if key.startswith("worker.")},
                                  set(workers))
-                self.assertEqual(quota_alert.codex_work(assignments, switchable_only=True), workers)
+                self.assertEqual(quota_alert.codex_work(assignments, switchable_only=True), ["direct"])
             for models, section in ((preview.before.models, "design_roles.codex"), (preview.after.models, "roles")):
                 markup = accounts_page._role_profiles(models, 1)  # pyright: ignore[reportPrivateUsage]
                 for role in ("designer", "reviewer"):

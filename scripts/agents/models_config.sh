@@ -105,15 +105,14 @@ _models_cli_edit() {
         catalog="${MODELS_LAUNCH_CONFIGURATION:-}"
     fi
     if [[ "$action" == quota ]]; then
-        local family="$1" key
         local -a options=()
-        shift
         [[ "$command" != cli-save ]] || options+=(--edit)
-        for key in "$@"; do
-            options+=(--quota-cli-key "$key")
+        while [[ $# -gt 0 ]]; do
+            options+=(--quota-cli-row "$1" "$2")
+            shift 2
         done
         "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" \
-            quota-cli --family "$family" --description "$reason" "${options[@]}" || return $?
+            quota-cli --description "$reason" "${options[@]}" || return $?
     else
         MODELS_CONFIG_FILE="$MODELS_REGISTRY_PATH" MODELS_LAUNCH_CONFIGURATION="$catalog" \
             "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/live_settings.py" "$command" "$action" "$reason" "$@" \
@@ -1224,96 +1223,36 @@ _agents_list_function_from_table() {
     fi
 }
 
-agents_set_assignment() {
-    if [[ "${3:-}" == --quota-worker ]]; then
-        local family="$2"
-        shift 3
-        models_registry_edit _agents_set_worker_assignments "$family" "$@"
-    else
-        models_registry_edit _agents_set_assignment "$@"
-    fi
-}
+agents_set_assignment() { models_registry_edit _agents_set_assignment "$@"; }
 
-_agents_set_worker_assignments() {
-    local family="$1" index key task current pair tmp_file edits="" saved_codex="" current_family
-    local row assignment setting cli_edits=""
-    local -a cli_changes=()
-    shift
-    for index in "${!_models_role_keys[@]}"; do
-        task="${_models_legacy_tasks[index]}"
-        [[ "$task" == direct.* ]] || continue
-        key="${_models_role_keys[index]}"
-        [[ " $* " == *" ${key%.model} "* ]] || continue
-        current="$(_models_registry_get roles "$key")"
-        [[ -n "$current" ]] || current="$(_models_registry_get roles worker.model)"
-        current_family="${current%%:*}"
-        if [[ -z "$current_family" ]]; then
-            current_family="$(_models_registry_get assignments "$task")"
-            [[ -n "$current_family" ]] || current_family="$(_models_registry_get assignments direct)"
-        fi
-        [[ -n "$current_family" && "$current_family" != "$family" ]] || continue
-        task="${task#direct.}"
-        pair="$(_models_registry_get "direct.$family" "$task")"
-        _agents_validate_pair "direct.$task" "$family" "${pair%:}" || return 1
-        [[ "$pair" == *:* ]] || pair+=:
-        edits+="$key=$family:$pair"$'\n'
-        if [[ "$family" == claude && -n "$current" ]]; then
-            current="${current#codex:}"
-            current="${current%:}"
-            if [[ "$current" != "$(_models_registry_get direct.codex "$task")" ]]; then
-                saved_codex+="$task=$current"$'\n'
-            fi
-        fi
-    done
-    # Legacy recovery leaves the CLI family on Claude.
-    if [[ "$family" == claude && -z "$(_agents_pinned_family cli)" ]]; then
-        for task in interactive merge_branch; do
-            if { _models_registry_has_key assignments "cli.$task" || _models_registry_has_key quota_recovery "cli.$task"; } \
-                && ! _models_registry_has_key cli.claude "$task"; then
-                echo "ERROR: cannot assign 'cli.$task' to 'claude': [cli.claude] has no row '$task'." >&2
-                return 1
-            fi
-        done
-        while IFS= read -r row; do
-            assignment="${row%%=*}"
-            [[ "$assignment" == cli || "$assignment" == cli.* ]] || continue
-            cli_edits+="$assignment=claude"$'\n'
-        done < <(_models_config_section_values assignments)
-        for assignment in cli cli.interactive cli.merge_branch; do
-            setting="$(_models_registry_get quota_recovery "$assignment")"
-            [[ -n "$setting" ]] || continue
-            [[ ${#cli_changes[@]} -ne 0 ]] || cli_changes=("$family")
-            cli_changes+=("$setting")
-        done
-    fi
-    [[ -n "$edits$cli_edits${cli_changes[0]:-}" ]] || return 0
-    tmp_file="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")"
-    models_registry_text > "$tmp_file"
-    _models_apply_role_edits "$tmp_file" "$edits" || return $?
-    _models_apply_role_edits "$tmp_file" "$saved_codex" direct.codex || return $?
-    _models_apply_role_edits "$tmp_file" "$cli_edits" assignments || return $?
-    _models_registry_store_with_cli "$tmp_file" "set worker assignments to $family" quota \
-        --keep-quota-overrides "${cli_changes[@]}"
-}
+agents_quota_edit() { models_registry_edit _agents_quota_edit "$@"; }
 
-agents_finish_quota_recovery() { models_registry_edit _agents_finish_quota_recovery "$@"; }
-
-_agents_finish_quota_recovery() {
-    local group="$1" task edits="" candidate
-    shift
-    _models_config_roles_configured || return 0
-    if [[ "$group" == direct ]] && _models_registry_has_key quota_recovery direct; then
-        edits+=$'direct=codex\n'
+_agents_quota_edit() (
+    if ! _models_config_roles_configured; then
+        "$@"
+        return $?
     fi
-    for task in "$@"; do
-        _models_registry_has_key quota_recovery "$task" && edits+="$task"$'\n'
-    done
-    [[ -n "$edits" ]] || return 0
-    candidate="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")"
-    models_registry_text > "$candidate"
-    _models_apply_role_edits "$candidate" "$edits" quota_recovery || return $?
-    models_registry_store "$candidate" "finish quota recovery"
-}
+    local scratch candidate projection result
+    local -a quota_cli=()
+    scratch="$(mktemp -d)" || return 1
+    trap 'rm -rf -- "$scratch"' EXIT
+    projection="$(MODELS_LAUNCH_CONFIGURATION="$MODELS_LAUNCH_CONFIGURATION" \
+        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" \
+        quota-project --registry "$scratch/models.conf")" || return 1
+    (
+        MODELS_CONFIG_PUBLISH=0
+        export MODELS_CONFIG_PUBLISH
+        _models_table_load "$projection"
+        "$@"
+    ) || return $?
+    candidate="$scratch/current.conf"
+    result="$(MODELS_LAUNCH_CONFIGURATION="$MODELS_LAUNCH_CONFIGURATION" \
+        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" \
+        quota-result --registry "$scratch/models.conf" --after "$candidate")" || return 1
+    eval "$result"
+    _models_registry_store_with_cli "$candidate" "update quota assignments" quota \
+        --keep-quota-overrides "${quota_cli[@]}"
+)
 
 _agents_set_assignment() {
     local function="$1" family="$2" section line subtask pair tmp_file allowed_families pinned

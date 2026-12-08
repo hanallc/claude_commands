@@ -325,9 +325,9 @@ def fixture_configuration(root: Path) -> dict[str, str]:
 
 def write_quota_cli_fixture(path: Path) -> None:
     """Supply model rows for both CLI families in quota tests."""
-    _ = write_config_fixture(path,
+    _ = path.write_text(
         "merge_branch.codex.model=gpt-6-sol:high\ninteractive.codex.model=gpt-6-sol:high\n"
-        + "merge_branch.claude.model=sonnet:high\ninteractive.claude.model=opus:max\n")
+        + "merge_branch.claude.model=sonnet:high\ninteractive.claude.model=opus:max\n", encoding="utf-8")
 
 
 def select_fixture_registry(test: unittest.TestCase, root: Path) -> Path:
@@ -610,6 +610,9 @@ class CodexZeroEpisodeFixture(unittest.TestCase):
         self.credits: set[str] = set()
         self.broadcasts: WorkerModeRequests = WorkerModeRequests()
 
+    def fixture_registry(self) -> Path:
+        return select_fixture_registry(self, self.root)
+
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -621,7 +624,7 @@ class CodexZeroEpisodeFixture(unittest.TestCase):
         _ = fixture_member("producer", name="director")
         _ = fixture_member("showrunner", name="runner")
         self.now = datetime.now(timezone.utc).replace(microsecond=0)
-        registry = select_fixture_registry(self, self.root)
+        registry = self.fixture_registry()
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.root), "AGENT_NOTES_DIR": str(self.root), "USER_ZONE": "UTC",
             "XDG_STATE_HOME": str(self.root / "state"),
@@ -818,3 +821,48 @@ class CodexRerunFixture(CodexZeroEpisodeFixture):
             raise AssertionError("unexpected registry editor")
         _ = (self.root / "rerun-assignments.json").write_text(json.dumps(assignments))
         return None
+
+
+class QuotaMigrationFixture(CodexRerunFixture):
+    """Give the migration table only private configuration templates."""
+
+    @override
+    def fixture_registry(self) -> Path:
+        configuration = self.root / "config"
+        configuration.mkdir()
+        _ = (configuration / "accounts.conf").write_text("""# whole: 1..
+usage_stale_minutes=10
+# whole: 1..
+quota_edit_timeout_seconds=30
+# whole: 1..
+quota_relay_timeout_seconds=40
+# whole: 1..
+no_worker_stop_repeat_minutes=10
+# whole: 1..
+role_map_timeout_seconds=15
+# whole: 1..
+refusal_reset_wait_minutes=20
+# whole: 1..
+next_move_percent=80
+# whole: 1..
+rate.lookback_minutes=60
+# whole: 1..
+half_point_pace_minutes=30
+# whole: 1..
+hold_default_minutes=40
+no_worker_mode_on=Codex workers have no capacity. Send no assign.
+no_worker_mode_off=Codex workers are up again. Use workers again. This notice ends no-worker mode.
+no_worker_mode_fyi=morty dwight
+""", encoding="utf-8")
+        _ = (configuration / "set_model.conf").write_text("""default_effort=high
+# range: 0..10
+screen_wait_seconds=0
+# range: 0.1..120
+pane_timeout_seconds=1
+""", encoding="utf-8")
+        _ = (configuration / "shutdown.conf").write_text(
+            "# whole: 1..300\nkill_grace_seconds=1\n", encoding="utf-8")
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "CONF_DIR": str(configuration), "MODELS_CONFIG_FILE": "",
+        })))
+        return configuration / "models.conf"

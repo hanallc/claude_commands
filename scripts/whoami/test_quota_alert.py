@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from collections.abc import Generator
 from threading import Event
 from datetime import datetime, timedelta
@@ -38,6 +38,7 @@ from scripts.whoami import usage_store
 from scripts.whoami.agent_notes import local_reset
 from scripts.whoami.quota_alert import registry_assignments
 from scripts.accounts import accounts, moves, next_moves, refusals, role_map
+from scripts.agents import set_model
 from scripts.message import send_budget
 from scripts.message.send_result import SEND_ABSENT_EXIT, SEND_CLOSED_EXIT
 from scripts.notify import review
@@ -1019,7 +1020,7 @@ always=always-there
             (legacy, ["direct"], ["direct"]),
             (legacy + "[roles]\nproducer.fixture.model=codex:sol:high\n", ["direct"], ["direct"]),
             ("[roles]\nworker.implement.model=codex:sol:high\nworker.test.model=claude:opus:high\nworker.service_tier=flex\n"
-             + "[direct.claude]\nimpl=opus:high\ntest=opus:high\n", ["worker.implement"], ["worker.implement"]),
+             + "[direct.claude]\nimpl=opus:high\ntest=opus:high\n", ["direct.impl", "worker.implement"], ["direct.impl"]),
         ):
             with self.subTest(configuration=configuration):
                 _ = registry.write_text(configuration)
@@ -1028,11 +1029,13 @@ always=always-there
                 self.assertEqual(quota_alert.codex_work(assignments, switchable_only=True), switchable)
 
 
-class QuotaAlertRerunTests(support.CodexRerunFixture):
+class QuotaMigrationTests(support.QuotaMigrationFixture):
     def test_empty_codex_pool_switches_and_restores_the_same_work_across_migration(self) -> None:
         fixtures = Path(models_registry.__file__).with_name("fixtures") / "role_migration"
         registry = self.root / "config" / "models.conf"
         cli_path = registry.with_name("cli.conf")
+        self.assertEqual({path.name for path in registry.parent.iterdir()},
+                         {"accounts.conf", "cli.conf", "models.conf", "set_model.conf", "showrunners.conf", "shutdown.conf"})
         cache = self.root / "models_cache.json"
         owner = self.readings(self.now).selected_account
         assert isinstance(owner, agent_accounts.KnownCodexAccount)
@@ -1091,6 +1094,11 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
         cli_only = "Task families in cli.conf only"
         cli_shadowed = "CLI group in both files"
         mixed_cli = "Native CLI task and legacy CLI group"
+        pinned_cli = "Codex-only CLI with a legacy group"
+        shadowed_missing_cli = "Shadowed CLI task without a Claude model"
+        same_profile = "Manual save of the current inherited Claude profile"
+        exact_codex = "Manual Codex pass before fallback"
+        refused_switch = (missing_cli, shadowed_missing_cli)
         cases = (
             ("inherited worker defaults", "direct=codex", "cli=codex", all_codex, (),
              ("named producer", "checked-in migration", "migrated", "migrate after switch", "migrated CLI save failure")),
@@ -1117,6 +1125,10 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
             (cli_shadowed, "direct=codex", "cli=codex", all_codex, (), ("partial roles", "migrated")),
             (mixed_cli, "direct=codex", "cli=codex", all_codex, (), ("partial roles", "migrated")),
             (missing_cli, all_claude_overrides, codex_cli_tasks, (), (), ("partial roles", "migrated")),
+            (pinned_cli, "direct=codex", "cli=codex", all_codex, (), ("partial roles", "migrated")),
+            (shadowed_missing_cli, "direct=codex", codex_cli_tasks, (), (), ("partial roles", "migrated")),
+            (same_profile, "direct=codex", "cli=codex", except_test, (), ("partial roles", "migrated")),
+            (exact_codex, "direct=codex", "cli=codex", except_test, ("direct.test",), ("partial roles", "migrated")),
         )
         at = self.now
         with (mock.patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0", "CODEX_MODELS_CACHE_FILE": str(cache)}),
@@ -1125,7 +1137,7 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
               mock.patch.object(quota_alert, "quota_test_role", return_value=""),
               mock.patch.object(accounts, "pick", return_value=accounts.NoAccountWithRoom(accounts.NoResetKnown(), ()))):
             for label, worker_rows, cli_rows, restored, owed, variants in cases:
-                native_tasks = (cli_tasks if label in (cli_only, cli_shadowed) else
+                native_tasks = (cli_tasks if label in (cli_only, cli_shadowed, pinned_cli) else
                                 ("interactive",) if label == mixed_cli else ())
                 expected_switch = after_switch | {f"cli.{task}": "codex" for task in native_tasks}
                 legacy_models = legacy.models.replace("\ndirect=codex\n", f"\n{worker_rows}\n").replace(
@@ -1138,10 +1150,13 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                         at += timedelta(days=4)
                         journal.unlink(missing_ok=True)
                         cli_text = legacy.cli
-                        if label == missing_cli:
+                        if label in refused_switch:
                             cli_text = "".join(line for line in cli_text.splitlines(keepends=True)
                                                if not line.startswith("merge_branch.claude.model="))
-                        if label in (no_worker_group, cli_shadowed):
+                        if label == pinned_cli:
+                            cli_text = "".join(line for line in cli_text.splitlines(keepends=True)
+                                               if not line.startswith(("merge_branch.claude.model=", "interactive.claude.model=")))
+                        if label in (no_worker_group, cli_shadowed, shadowed_missing_cli):
                             cli_text += "\n# one of: claude, codex\nfamily=codex\n"
                         if label in (cli_only, mixed_cli):
                             for task in native_tasks:
@@ -1164,11 +1179,14 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                         install(pair)
                         git("add", str(registry), str(cli_path))
                         git("commit", "--allow-empty", "-qm", "Seed the quota registry")
+                        if label == exact_codex:
+                            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                                self.assertEqual(set_model.run("test", "sol", "medium"), 0)
                         before = selections()
-                        if label in (no_worker_switch, no_worker_group, missing_cli):
+                        if label in (no_worker_switch, no_worker_group, *refused_switch):
                             with quota_alert.state_file() as state:
                                 switch = quota_alert.switch_to_claude(state, self.note(1), at.isoformat(), owner)
-                                if label == missing_cli:
+                                if label in refused_switch:
                                     assert isinstance(switch, quota_alert.CodexWorkSwitchFailed)
                                     self.assertIn("[cli.claude] has no row 'merge_branch'", switch.cause)
                                 else:
@@ -1229,18 +1247,10 @@ _models_cli_edit() {{
                                 _ = quota_alert.STATE.write_text(json.dumps(saved))
                             install(migrate(models_registry.ConfigurationPair(registry.read_text(), cli_path.read_text())))
                             self.assertEqual(selections(), switched)
-                        if label in (manual_edit, inherited_edit):
-                            if variant == "legacy":
-                                error = quota_alert.edit_registry("agents_set_row", "direct.test", "sonnet:medium")
-                                if label == inherited_edit:
-                                    updated = registry_rows.replay(registry.read_text(), [
-                                        registry_rows.RowChange("assignments", "direct.test", "direct.test=claude"),
-                                    ], False)
-                                    _ = registry.write_text(updated)
-                            else:
-                                error = quota_alert.edit_registry("agents_set_role_profile", "worker.test.model",
-                                                                  "claude:sonnet:medium")
-                            self.assertIsNone(error)
+                        model, effort = ("opus", "high") if label == same_profile else ("sonnet", "medium")
+                        if label in (manual_edit, inherited_edit, same_profile):
+                            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                                self.assertEqual(set_model.run("test", model, effort), 0)
                         later = at + timedelta(days=3)
                         with quota_alert.state_file() as state:
                             self.assertEqual("pending_switch" in state, pending or cli_failed)
@@ -1261,13 +1271,9 @@ _models_cli_edit() {{
                         if label == host_override:
                             self.assertEqual(selections(cli_host=role_map.ROLE_MAP_HOST),
                                              recovered | {f"cli.{task}": "codex" for task in cli_tasks})
-                        if label in (manual_edit, inherited_edit):
+                        if label in (manual_edit, inherited_edit, same_profile):
                             settings = models_registry.worker_launch_settings("test", configuration=models_registry.launch_snapshot())
-                            self.assertEqual((settings.kind, settings.model, settings.effort), ("claude", "sonnet", "medium"))
-                        if not owed:
-                            recovery = registry_rows.parse_registry(registry.read_text()).get(
-                                models_registry.LEGACY_QUOTA_OVERRIDES, {})
-                            self.assertFalse(recovery.keys() & all_codex)
+                            self.assertEqual((settings.kind, settings.model, settings.effort), ("claude", model, effort))
                         result = before, switched, recovered
                         if variant == "legacy":
                             baseline = result
@@ -1282,6 +1288,8 @@ _models_cli_edit() {{
                             self.assertEqual(registry.read_text(), expected_models)
                             self.assertEqual(cli_path.read_text(), expected_cli)
 
+
+class QuotaAlertRerunTests(support.CodexRerunFixture):
     def partially_restore(self) -> None:
         owner = self.readings(self.now).selected_account
         assert isinstance(owner, agent_accounts.KnownCodexAccount)

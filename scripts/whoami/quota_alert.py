@@ -451,13 +451,11 @@ class RestorationOutcomeOwed:
 
     routing: moves.RoutedBack | moves.RoutingNotRestored
     notice: str
-    quota_cleanup: tuple[str, ...] = ()
 
 
 class StoredRestorationOutcome(TypedDict):
     routing: moves.RoutedBack | moves.RoutingNotRestored
     notice: str
-    quota_cleanup: NotRequired[list[str]]
 
 
 class ZeroEpisodeNotice(TypedDict):
@@ -738,8 +736,6 @@ def _stored_state(state: State) -> StoredState:
         if isinstance(routing["owner"], moves.UnknownFallbackOwner):
             routing["owner"] = "unknown"
         saved["restoration_owed"] = StoredRestorationOutcome(routing=routing, notice=owed.notice)
-        if owed.quota_cleanup:
-            saved["restoration_owed"]["quota_cleanup"] = list(owed.quota_cleanup)
     if "restoration_notice" in state:
         saved["restoration_notice"] = state["restoration_notice"]
     fallback = state["fallback"]
@@ -774,11 +770,8 @@ class SwitchBack(NamedTuple):
     restored_account: agent_accounts.KnownCodexAccount | NoRestorationAccount = NO_RESTORATION_ACCOUNT
 
     def describe(self) -> str:
-        cli_kept = [key for key in self.kept if key in _CLI_QUOTA_KEYS]
-        reassigned = [key for key in self.kept if key not in _CLI_QUOTA_KEYS]
         parts = [f"moved back from Claude to Codex: {', '.join(self.moved)}" if self.moved else "",
-                 f"left alone, re-assigned since the switch: {', '.join(reassigned)}" if reassigned else "",
-                 f"kept the current CLI family: {', '.join(cli_kept)}" if cli_kept else "",
+                 f"left alone, re-assigned since the switch: {', '.join(self.kept)}" if self.kept else "",
                  f"could not move back: {', '.join(self.failed)}" if self.failed else ""]
         return "; ".join(part for part in parts if part)
 
@@ -1108,8 +1101,7 @@ def state_file(*, stop_on_mode_entry: bool = True, check_stop_due: bool = True) 
                 routing = owed["routing"].copy()
                 if routing["owner"] == "unknown":
                     routing["owner"] = moves.UnknownFallbackOwner()
-                state["restoration_owed"] = RestorationOutcomeOwed(routing, owed["notice"],
-                                                                  tuple(owed.get("quota_cleanup", ())))
+                state["restoration_owed"] = RestorationOutcomeOwed(routing, owed["notice"])
             if not manual and "restoration_notice" in saved:
                 state["restoration_notice"] = saved["restoration_notice"]
             if not manual and "pending_switch" in saved:
@@ -1231,66 +1223,25 @@ def local_time(stamp: str) -> str:
 def registry_assignments() -> dict[str, str]:
     """Read the family for each assignment and canonical role profile."""
     text = models_registry.registry_text()
+    assignments = models_registry.parse_registry(models_registry.legacy_quota_view(text).models).get("assignments", {})
     rows = registry_rows.configuration_rows(text)
-    assignments = {row.key: row.value for row in rows if row.section == "assignments" and row.key}
-    exact_worker_tasks = {row.key: row.value for row in rows if row.section == models_registry.LEGACY_QUOTA_OVERRIDES}
     for row in rows:
         if row.section == "roles" and row.key.endswith(".model"):
             assignments[row.key.removesuffix(".model")] = row.value.partition(":")[0]
-    if _has_worker_profile(assignments):
-        for task, key in _WORKER_ASSIGNMENT_KEYS.items():
-            family = _worker_assignment_family(assignments, task, key)
-            if family:
-                _ = assignments.setdefault(key, family)
-                if exact_worker_tasks.get(task) == key or task in assignments:
-                    assignments[task] = family
-        if models_registry.roles_configured(text):
-            cli_families = models_registry.quota_cli_families(models_registry.current_launch_snapshot(), _CLI_QUOTA_TASKS)
-            assignments.update((f"cli.{task}.family", family) for task, family in cli_families.items())
     return assignments
-
-
-_WORKER_ASSIGNMENT_KEYS = {
-    task: profile.removesuffix(".model") for profile, task in models_registry.ROLE_LAUNCH_TASKS.items()
-    if task.startswith("direct.")
-}
-_CLI_QUOTA_TASKS = ("interactive", "merge_branch")
-_CLI_QUOTA_KEYS = tuple(f"cli.{task}.family" for task in _CLI_QUOTA_TASKS)
-
-
-def _has_worker_profile(assignments: dict[str, str]) -> bool:
-    return "worker" in assignments or any(key in assignments for key in _WORKER_ASSIGNMENT_KEYS.values())
-
-
-def _worker_assignment_family(assignments: dict[str, str], task: str, key: str) -> str:
-    return assignments.get(key) or assignments.get("worker") or assignments.get(task) or assignments.get("direct", "")
-
-
-def _codex_cli_keys(assignments: dict[str, str]) -> tuple[str, ...]:
-    return tuple(key for key in _CLI_QUOTA_KEYS if assignments.get(key) == "codex")
 
 
 def codex_work(assignments: dict[str, str], *, switchable_only: bool = False) -> list[str]:
     """Find Codex work that can use Claude."""
     text = models_registry.registry_text()
-    sections = models_registry.parse_registry(text)
-    role_workers = models_registry.roles_configured(text) and _has_worker_profile(assignments)
-    direct = assignments.get("direct") or sections.get(models_registry.LEGACY_QUOTA_OVERRIDES, {}).get("direct")
-    cli = list(_codex_cli_keys(assignments)) if role_workers and direct == "codex" else []
-    if switchable_only and role_workers:
-        claude = sections.get("direct.claude", {})
-        return [key for task, key in _WORKER_ASSIGNMENT_KEYS.items()
-                if claude.get(task.removeprefix("direct."))
-                and _worker_assignment_family(assignments, task, key) == "codex"] or cli
+    sections = models_registry.parse_registry(models_registry.legacy_quota_view(text).models)
     profiles = {row.key.removesuffix(".model") for row in registry_rows.configuration_rows(text)
                 if row.section == "roles" and row.key.endswith(".model")}
     installed = sections.get("assignments", {})
     return [key for key, family in assignments.items()
             if family == "codex"
-            and not (role_workers and (key == "direct" or key in _CLI_QUOTA_KEYS))
             and ((f"{key.partition('.')[0]}.claude" in sections and (not switchable_only or installed.get(key) == "codex"))
-                 or (not switchable_only and key.startswith("worker.")
-                     and (key in profiles or role_workers and key in _WORKER_ASSIGNMENT_KEYS.values())))] + cli
+                 or (not switchable_only and key in profiles and key.startswith("worker.")))]
 
 
 def edit_registry(editor: str, *args: str) -> str | None:
@@ -1299,7 +1250,7 @@ def edit_registry(editor: str, *args: str) -> str | None:
     The edit is live at once and never waits for main; publish_registry() pushes it later.
     A timeout stops the process group before the caller reads the result.
     """
-    command = ["bash", "-c", f'source "$0" && {editor} "$@"', str(AGENTS), *args]
+    command = ["bash", "-c", f'source "$0" && agents_quota_edit {editor} "$@"', str(AGENTS), *args]
     timeout = conf.read("accounts").whole("quota_edit_timeout_seconds")
     publish = "0" if os.environ.get("MODELS_CONFIG_PUBLISH") == "0" else "later"
     try:
@@ -1351,23 +1302,12 @@ CodexWorkSwitch = CodexWorkMovedToClaude | NoWorkOnCodex | CodexWorkSwitchFailed
 def _complete_pending_claude_switch(state: State, pending: PendingClaudeSwitch) -> CodexWorkSwitch:
     try:
         current = registry_assignments()
-        keys = _restoration_keys(pending.assignment_keys, current)
-        moved = tuple(key for key in keys if current.get(key) == "claude")
-        remaining_cli = tuple(key for key in _codex_cli_keys(current) if key in keys)
-        if moved and remaining_cli:
-            if error := edit_registry("agents_set_assignment", "worker", "claude", "--quota-worker", *remaining_cli):
+        moved = tuple(key for key in pending.assignment_keys if current.get(key) == "claude")
+        if moved and models_registry.roles_configured(models_registry.registry_text()):
+            # An interruption can leave the models save ahead of the CLI save.
+            if error := edit_registry("agents_set_all_assignments", "claude"):
                 return CodexWorkSwitchFailed(pending.owner.label, error)
-            current = registry_assignments()
-            if any(current.get(key) != "claude" for key in remaining_cli):
-                return CodexWorkSwitchFailed(pending.owner.label, "CLI quota switch is incomplete")
-            moved = tuple(key for key in keys if current.get(key) == "claude")
-        if "direct" in pending.assignment_keys and "direct" not in current and _has_worker_profile(current):
-            recovery = models_registry.parse_registry(models_registry.registry_text()).get(
-                models_registry.LEGACY_QUOTA_OVERRIDES, {})
-            if recovery.get("direct") == "claude":
-                workers = _restoration_keys(("direct",), current)
-                moved = ("direct", *(key for key in moved if key not in workers))
-    except OSError as error:
+    except (OSError, ValueError) as error:
         return CodexWorkSwitchFailed(pending.owner.label, str(error))
     return _record_claude_switch(state, pending, moved)
 
@@ -1412,8 +1352,7 @@ def switch_to_claude(state: State, note: AgentNote, stamp: str, owner: agent_acc
     previous_route: role_map.WorkersClaudeAccount = role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT
     route_written = False
     confirmed = False
-    worker_switch = False
-    pending_cli = False
+    partial_save = False
     try:
         if isinstance(claude_account, next_moves.ClaudeWorkersTarget):
             if not isinstance(hold, ScheduledMoveHold):
@@ -1421,31 +1360,18 @@ def switch_to_claude(state: State, note: AgentNote, stamp: str, owner: agent_acc
             route = role_map.NamedWorkersClaudeAccount(claude_account.label, hold.until)
         else:
             route = role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT
-        assignments = registry_assignments()
-        on_codex = codex_work(assignments, switchable_only=True)
-        switch_keys = tuple(on_codex)
+        on_codex = codex_work(registry_assignments(), switchable_only=True)
         if on_codex:
             previous_route = role_map.read_role_map().workers_claude
             role_map.write_role_map(role_map.WorkersClaudeRouteChange(route, reason, stamp))
             route_written = True
-            worker_switch = on_codex[0].startswith("worker.") or on_codex[0] in _CLI_QUOTA_KEYS
-            if worker_switch:
-                # Retain exact assignment keys for legacy recovery.
-                exact = {key: task for task, key in _WORKER_ASSIGNMENT_KEYS.items() if task in assignments}
-                worker_keys = tuple(exact.get(key, key) for key in on_codex)
-                switch_keys = tuple(dict.fromkeys((*worker_keys, *_codex_cli_keys(assignments))))
-            state["pending_switch"] = PendingClaudeSwitch(owner, stamp, switch_keys, hold,
+            state["pending_switch"] = PendingClaudeSwitch(owner, stamp, tuple(on_codex), hold,
                 claude_account, cause, reason, f"{trigger} ({account})")
             _write_state(state)
-        error = None
-        if on_codex:
-            error = (edit_registry("agents_set_assignment", "worker", "claude", "--quota-worker", *on_codex)
-                     if worker_switch else edit_registry("agents_set_all_assignments", "claude"))
-        current = registry_assignments()
-        moved = [key for key, family in current.items() if key in switch_keys and family == "claude"]
-        pending_cli = worker_switch and bool(moved) and any(key in switch_keys for key in _codex_cli_keys(current))
-        if pending_cli and error is None:
-            error = "CLI quota switch is incomplete"
+        error = edit_registry("agents_set_all_assignments", "claude") if on_codex else None
+        # Read the saved assignments to confirm what moved.
+        moved = [key for key, family in registry_assignments().items() if key in on_codex and family == "claude"]
+        partial_save = bool(moved and error and models_registry.roles_configured(models_registry.registry_text()))
         confirmed = True
     except (OSError, ValueError) as failure:
         error = str(failure)
@@ -1455,10 +1381,8 @@ def switch_to_claude(state: State, note: AgentNote, stamp: str, owner: agent_acc
         except (OSError, ValueError) as failure:
             rollback_error = f"route rollback failed: {failure}"
             error = f"{error}; {rollback_error}" if error else rollback_error
-    if moved and not pending_cli and "pending_switch" in state:
-        _ = _record_claude_switch(state, state["pending_switch"], tuple(moved))
-    if error and (not moved or worker_switch):
-        if confirmed and not pending_cli:
+    if error and (not moved or partial_save):
+        if confirmed and not partial_save:
             _ = state.pop("pending_switch", None)
             _write_state(state)
         if episode is not None:
@@ -1473,6 +1397,8 @@ def switch_to_claude(state: State, note: AgentNote, stamp: str, owner: agent_acc
     if not moved:
         _ = state.pop("pending_switch", None)
         return NoWorkOnCodex(note.label)
+    if "pending_switch" in state:
+        _ = _record_claude_switch(state, state["pending_switch"], tuple(moved))
     return CodexWorkMovedToClaude(note.label, tuple(moved))
 
 
@@ -1480,9 +1406,6 @@ def _complete_restoration_outcome(state: State) -> bool:
     if "restoration_owed" not in state:
         return True
     owed = state["restoration_owed"]
-    if owed.quota_cleanup and (error := edit_registry("agents_finish_quota_recovery", *owed.quota_cleanup)):
-        print(f"account moves: cannot clear quota recovery rows: {error}")
-        return False
     try:
         moves.append_routing(owed.routing)
     except OSError as error:
@@ -1505,22 +1428,6 @@ class WorkersRecoveryReady:
 @dataclass(frozen=True)
 class WorkersRecoveryPending:
     readings: CodexAlertPassReadings
-
-
-def _restoration_keys(saved: tuple[str, ...], current: dict[str, str]) -> tuple[str, ...]:
-    """Use worker role keys for legacy assignments that migration removed."""
-    manual_passes = {worker for task, worker in _WORKER_ASSIGNMENT_KEYS.items() if task in current}
-    keys: dict[str, None] = {}
-    for key in saved:
-        if key in manual_passes:
-            continue
-        if key in current or key != "direct":
-            keys[key] = None
-            continue
-        workers = {task: worker for task, worker in _WORKER_ASSIGNMENT_KEYS.items() if worker in current}
-        keys.update(dict.fromkeys((worker for task, worker in workers.items() if task not in current)
-                                  if workers else (key,)))
-    return tuple(keys)
 
 
 def _same_family_workers_recovery(readings: CodexAlertPassReadings, now: datetime, entries: Sequence[moves.MoveEntry], *,
@@ -1615,30 +1522,21 @@ def switch_back(
     role_map.write_role_map(role_map.WorkersClaudeRouteChange(
         role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT, "Codex recovered", now.isoformat()))
     failed_keys: list[str] = []
-    quota_cleanup: tuple[str, ...] = ()
     try:
         current = registry_assignments()
-        text = models_registry.registry_text() if _has_worker_profile(current) else ""
     except OSError as error:
         failed_keys = list(fallback.moved)
         back = SwitchBack([], [], [f"{key} ({error})" for key in fallback.moved], restored_account)
     else:
         back = SwitchBack([], [], [], restored_account)
-        for key in _restoration_keys(fallback.moved, current):
-            arguments = ("worker", "codex", "--quota-worker", key) if key in _WORKER_ASSIGNMENT_KEYS.values() else (key, "codex")
-            if key in _CLI_QUOTA_KEYS or current.get(key) != "claude":
+        for key in fallback.moved:
+            if current.get(key) != "claude":
                 back.kept.append(key)
-            elif error := edit_registry("agents_set_assignment", *arguments):
+            elif error := edit_registry("agents_set_assignment", key, "codex"):
                 failed_keys.append(key)
                 back.failed.append(f"{key} ({error})")
             else:
                 back.moved.append(key)
-        if not failed_keys and models_registry.roles_configured(text):
-            recovery = models_registry.parse_registry(text).get(models_registry.LEGACY_QUOTA_OVERRIDES, {})
-            overrides = tuple(task for task in _WORKER_ASSIGNMENT_KEYS if task in recovery)
-            group = "direct" if "direct" in fallback.moved and "direct" in recovery and "direct" not in current else ""
-            if group or overrides:
-                quota_cleanup = (group, *overrides)
     state["fallback"] = replace(fallback, moved=tuple(failed_keys)) if failed_keys else NoCodexQuotaFallback()
     if not failed_keys:
         _ = state.pop("no_worker_mode", None)
@@ -1655,7 +1553,7 @@ def switch_back(
         routing = moves.RoutedBack(kind="routed back", at=stamp, tool="codex",
             fallback_at=fallback.at, owner=owner, restored=back.moved, kept=back.kept)
     state["restoration_owed"] = RestorationOutcomeOwed(routing,
-        f"Codex recovered at {local_time(stamp)}: {back.describe()}.", quota_cleanup)
+        f"Codex recovered at {local_time(stamp)}: {back.describe()}.")
     _write_state(state)
     _ = _complete_restoration_outcome(state)
     return back

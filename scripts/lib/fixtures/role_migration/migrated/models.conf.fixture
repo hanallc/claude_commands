@@ -23,11 +23,16 @@ showrunner.compact_window=283800
 unit.compact_window=283800
 
 [quota_recovery]
-# Quota fallback can change this migrated CLI assignment.
+# Preserve the assignments and model rows that quota fallback reads.
 cli=family
-
-# The legacy worker group family controls a CLI-only quota switch.
 direct=codex
+production=claude
+design_roles=codex
+production.claude/director=opus:medium
+production.claude/showrunner=opus:high
+production.codex/=
+design_roles.codex/designer=astra:xhigh
+design_roles.codex/reviewer=astra:xhigh
 
 [direct.codex]
 # Use these rows when a caller requests Codex for a pass with a Claude role profile.

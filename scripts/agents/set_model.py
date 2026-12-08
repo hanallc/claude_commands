@@ -601,6 +601,11 @@ def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings
         [_change("roles", owner.key, f"{target.kind}:{model}:{target.effort}") for owner in owners]
         if role_first else default_changes(role, model, target)
     )
+    if role_first and role.kind == "worker":
+        for owner in owners:
+            task = models_registry.ROLE_LAUNCH_TASKS[owner.key]
+            if task.startswith("direct."):
+                changes.append(_change(models_registry.LEGACY_QUOTA_OVERRIDES, task, target.kind))
     return tuple(owners), tuple(changes)
 
 
