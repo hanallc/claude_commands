@@ -2496,6 +2496,7 @@ Both use the saved opening time in the user's time zone.
 The open row and its body are one block, with one accent bar on the left side.
 The detail shows the newest question card, each question that waits for nate, and each unread reply.
 The other cards stay in the folded Log (List 1087).
+On an open item, the latest answer to a Studio question stays above **Latest status** after **Mark read** (List 2554).
 A question that is newer than the latest status comes first, and the status card does not show.
 On a question item the status card shows after the question card.
 The words box and the item buttons are one box (List 1088).
@@ -2754,7 +2755,7 @@ After the item is read, the log shows “Question — nate” and “Answer — 
 Each of these rows has a left bar in the Review question color and a bold Question or Answer label.
 The List and Review use the same question color rule.
 Mark read restores the List queue for the saved item state and its active parking condition.
-The panel clears the question when the log shows it.
+The latest answer stays in the open panel. The folded Log keeps its question and answer.
 The List uses its local date and time format for questions and answers.
 A newer unread update leaves previously read answers in the log.
 The command refuses an unknown ID, a second answer, and empty text.
