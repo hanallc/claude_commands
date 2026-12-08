@@ -1085,7 +1085,8 @@ def _import_verified_recovery(recovery: VerifiedRecovery, members: VerifiedOpera
         restored.append(result)
     if not progress_history.has_peer_revision(run, digest, keys):
         raise BackupRefused("the recorder does not prove the complete recovery revision")
-    _restore_run_artifacts(recovery, run, paths)
+    if not allow_in_place:
+        _restore_run_artifacts(recovery, run, paths)
     return tuple(restored)
 
 
