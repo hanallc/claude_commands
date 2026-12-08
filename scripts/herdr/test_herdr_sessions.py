@@ -1152,6 +1152,63 @@ class StandaloneLaunchTests(unittest.TestCase):
     def test_resume_retries_the_original_native_id_after_a_takeover(self) -> None:
         self.check_code_mode_takeover(retry=True)
 
+    def test_resume_retries_the_replacement_id_with_the_same_caller_options(self) -> None:
+        from scripts.agents import code_mode, stop_resume
+
+        account = self.numbered_account()
+        row = unit_membership("sdlc", "resume-window")
+        row = staff.set_home(row.id, staff.SessionHome(account))
+        replacement = fixture_runtime_id("replacement-with-window")
+        transcript = account / "projects" / "fixture" / f"{row.current_session}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        write_text_atomic(transcript, '{"type":"repl-mode","replMode":false}\n')
+        _ = write_registry(Path(os.environ["MODELS_CONFIG_FILE"]),
+                           {"roles": {"unit.sdlc/resume-window.code_mode": "true"}}, update=True)
+        autocompact.record(row.current_session, "200000")
+        autocompact.record(replacement, "300000")
+        self.destination()
+
+        def launch(_session: str, _destination: herdr.NewTab, _prepared: herdr.PreparedAgentEnvironment,
+                   _kind: str, arguments: list[str], opening: herdr.OpeningPrompt, _timeout: int,
+                   **_options: object) -> herdr.AgentLaunched:
+            self.assertEqual(arguments[:6], ["--permission-mode", "plan", "--disallowedTools", "Edit,Write",
+                                             "--autocompact", "200000"])
+            _ = opening.before_prompt(herdr.SessionTranscript(account, replacement))
+            return herdr.AgentLaunched("w1:p1", herdr.PromptNotSubmitted("fixture opening interrupted"))
+
+        options = ("--permission-mode", "plan", "--disallowedTools", "Edit,Write")
+        command = ("resume", row.name, "--cwd", str(self.root), "--session-id")
+        with (patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
+              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              patch.object(herdr, "launch_prepared_agent", side_effect=launch) as started,
+              patch.object(stop_resume, "resume",
+                           return_value=stop_resume.ClaudeUp(replacement, "w1:p1", "claude4")) as resumed):
+            code, errors = self.call(*command, row.current_session, "--", *options)
+            self.assertEqual(code, 1)
+            self.assertIn("fixture opening interrupted", errors)
+            pending = stop_resume.pending_director_opening(row)
+            assert isinstance(pending, code_mode.PendingDirectorOpening)
+            saved = pending.saved_launch()
+            assert saved is not None
+            self.assertEqual(saved.options, [*options, "--autocompact", "200000"])
+            self.assertEqual(saved.caller_options, list(options))
+
+            code, errors = self.call(*command, replacement, "--", *options[:-1], "Write")
+            self.assertEqual(code, 1)
+            self.assertIn("launch options differ from the pending takeover", errors)
+            resumed.assert_not_called()
+            self.assertEqual(self.call(*command, replacement, "--", *options), (0, ""))
+            resumed.assert_called_once()
+
+            path = pending.path.with_suffix(".options")
+            fields = cast(dict[str, object], json.loads(path.read_text()))
+            del fields["caller_options"]
+            write_text_atomic(path, json.dumps(fields))
+            resumed.reset_mock()
+            self.assertEqual(self.call(*command, replacement, "--", *options), (0, ""))
+            resumed.assert_called_once()
+        started.assert_called_once()
+
     def test_resume_retries_a_saved_opening_after_the_prompt_file_disappears(self) -> None:
         self.check_code_mode_takeover("Review the staging log.\n", retry=True, remove_file=True)
 

@@ -190,11 +190,19 @@ def _takeover_arguments(arguments: Sequence[str]) -> tuple[list[str], str]:
 
 def _require_saved_takeover_options(name: str, pending: code_mode.PendingDirectorOpening,
                                     options: list[str]) -> None:
-    if options:
-        saved = pending.saved_launch()
-        if saved is None or saved.options != options:
-            raise OSError(f"{name}: launch options differ from the pending takeover. "
-                          "To use the saved options, retry without launch options.")
+    if not options:
+        return
+    saved = pending.saved_launch()
+    if saved is not None:
+        expected = saved.options if saved.caller_options is None else saved.caller_options
+        if options == expected:
+            return
+        # Older Herdr receipts included the generated window at the end of the options.
+        if (saved.caller_options is None and saved.options[-2:-1] == ["--autocompact"]
+                and options == saved.options[:-2] and "--autocompact" not in claude_flags.parse_claude_flags(options).values):
+            return
+    raise OSError(f"{name}: launch options differ from the pending takeover. "
+                  "To use the saved options, retry without launch options.")
 
 
 def director_command(row: staff.StaffRow, record: staff.StaffSnapshot, arguments: list[str],
@@ -293,13 +301,14 @@ def _launch_direct_takeover(row: staff.StaffRow, record: staff.StaffSnapshot, co
                            model_configuration=configuration)
         shared = herdr.shared_session()
         _ = herdr.restore_server(shared, 90_000, session_kind=herdr.security_session())
-        return _start_takeover(row, record, prepared, options, home, switch, shared, configured, extra_prompt=prompt)
+        return _start_takeover(row, record, prepared, options, home, switch, shared, configured,
+                               caller_options=options, extra_prompt=prompt)
 
 
 def _start_takeover(row: staff.StaffRow, record: staff.StaffSnapshot, prepared: herdr.PreparedAgentEnvironment,
                     arguments: list[str], home: Path, switch: code_mode.CodeModeSwitch, shared: str,
                     configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff, *,
-                    extra_prompt: str = "") -> code_mode.DirectorTakeoverStarted:
+                    caller_options: list[str], extra_prompt: str = "") -> code_mode.DirectorTakeoverStarted:
     from scripts.agents import pane_record, restart, stop_resume
 
     observed = herdr.read_conversation(row.current_session, "claude")
@@ -310,7 +319,8 @@ def _start_takeover(row: staff.StaffRow, record: staff.StaffSnapshot, prepared: 
     opening = stop_resume.code_mode_opening(row, record, prepared.directory, home, switch,
         source_pane=stop_resume.takeover_source_pane(publication), extra_prompt=extra_prompt)
 
-    opening = code_mode.record_takeover_launch(opening, row, prepared.directory, arguments)
+    opening = code_mode.record_takeover_launch(opening, row, prepared.directory, arguments,
+                                               caller_options=caller_options)
     destination = herdr.NewTab(herdr.row_workspace(row, record, row.name), row.name)
     launched = herdr.launch_prepared_agent(shared, destination, prepared, "claude",
         [*arguments, "-n", row.name], opening, 90_000, agent=row.current_session,
@@ -399,7 +409,7 @@ def _launch(verb: str, arguments: list[str]) -> int:
         herdr.generated_session_name(folder.name, str(suffix)) for suffix in itertools.count(1))
         if candidate not in taken)
     if verb == "resume":
-        supplied_arguments = len(claude_arguments)
+        caller_options = code_mode.fresh_arguments(claude_arguments)
         prepared = herdr.prepare_session_environment(options.session_id, str(folder), pane_environment,
                                                      frozenset(unset_variables))
         if isinstance(prepared, herdr.nix_env.Refused):
@@ -407,14 +417,12 @@ def _launch(verb: str, arguments: list[str]) -> int:
         member = owner if "--autocompact" not in values else None
         is_director = owner is not None and owner.kind in ("unit", "showrunner")
         mode: staff.CodeMode | staff.NoCodeMode = staff.NoCodeMode()
+        configuration = None
         if is_director or member is not None or values.keys() & pane_launch.MODEL_FLAGS:
             configuration = models_registry.optional_launch_snapshot(prepared.env)
             prepared = replace(prepared, model_configuration=configuration)
             if owner is not None and is_director:
                 mode = code_mode.member_mode(owner, record, configuration)
-            if member is not None and member.kind != "session":
-                claude_arguments.extend(models_registry.compact_window_arguments(
-                    member.kind, session_id=options.session_id, configuration=configuration))
         with ExitStack() as locks:
             switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT
             if owner is not None and is_director:
@@ -432,8 +440,7 @@ def _launch(verb: str, arguments: list[str]) -> int:
                     if (isinstance(opening, herdr.OpeningPrompt) and opening.text
                             and not pending.text.endswith("\n\n" + opening.text)):
                         raise OSError(f"{owner.name}: the pending takeover has different opening text")
-                    if code_mode.fresh_arguments(claude_arguments[:supplied_arguments]):
-                        _require_saved_takeover_options(owner.name, pending, code_mode.fresh_arguments(claude_arguments))
+                    _require_saved_takeover_options(owner.name, pending, caller_options)
                     resumed = stop_resume.resume(owner.id, client=herdr.Herdr(shared))
                     current = staff.by_id(owner.id)
                     if (not isinstance(resumed, stop_resume.ClaudeUp) or current is None
@@ -442,6 +449,9 @@ def _launch(verb: str, arguments: list[str]) -> int:
                     if options.attach:
                         _attach(resumed.pane_id)
                     return 0
+            if member is not None and member.kind != "session":
+                claude_arguments.extend(models_registry.compact_window_arguments(
+                    member.kind, session_id=options.session_id, configuration=configuration))
             opening = read_opening()
             if owner is not None and is_director:
                 if isinstance(mode, staff.CodeMode):
@@ -458,7 +468,7 @@ def _launch(verb: str, arguments: list[str]) -> int:
             if owner is not None and isinstance(switch, code_mode.CodeModeSwitch):
                 extra_prompt = opening.text if isinstance(opening, herdr.OpeningPrompt) else ""
                 started = _start_takeover(owner, record, prepared, claude_arguments, config_dir, switch, shared,
-                                          configured, extra_prompt=extra_prompt)
+                                          configured, caller_options=caller_options, extra_prompt=extra_prompt)
                 if options.attach:
                     _attach(started.pane)
                 return 0

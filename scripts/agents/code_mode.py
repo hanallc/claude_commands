@@ -147,6 +147,7 @@ class TakeoverLaunch:
     options: list[str]
     directory: Path | None
     unit_opening: Path | None
+    caller_options: list[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -171,14 +172,17 @@ class PendingDirectorOpening:
         if fields.get("session") != self.session:
             return None
         options = fields.get("options")
+        caller_options = fields.get("caller_options")
         directory = fields.get("directory")
         unit_opening = fields.get("unit_opening")
         if (not isinstance(options, list) or not all(isinstance(item, str) for item in cast(list[object], options))
+                or (caller_options is not None and (not isinstance(caller_options, list)
+                    or not all(isinstance(item, str) for item in cast(list[object], caller_options))))
                 or (directory is not None and (not isinstance(directory, str) or not Path(directory).is_absolute()))
                 or (unit_opening is not None and (not isinstance(unit_opening, str) or not Path(unit_opening).is_absolute()))):
             raise ValueError(f"{path}: invalid takeover launch details")
         return TakeoverLaunch(cast(list[str], options), Path(directory) if directory else None,
-                              Path(unit_opening) if unit_opening else None)
+                              Path(unit_opening) if unit_opening else None, cast(list[str] | None, caller_options))
 
     def confirm(self) -> None:
         self.path.unlink(missing_ok=True)
@@ -186,7 +190,8 @@ class PendingDirectorOpening:
 
 
 def record_takeover_launch(opening: herdr.OpeningPrompt, row: staff.StaffRow, directory: Path,
-                           options: Sequence[str], *, unit_opening: Path | None = None) -> herdr.OpeningPrompt:
+                           options: Sequence[str], *, unit_opening: Path | None = None,
+                           caller_options: Sequence[str] | None = None) -> herdr.OpeningPrompt:
     """Save launch details before the opening receipt can bind the replacement."""
     from scripts.agents.stop_results import shutdown_state_root
 
@@ -197,7 +202,8 @@ def record_takeover_launch(opening: herdr.OpeningPrompt, row: staff.StaffRow, di
         if identity == row.current_session:
             raise ValueError("Claude returned the old conversation ID")
         fields = {"session": identity, "options": list(options), "directory": str(directory.absolute()),
-                  "unit_opening": str(unit_opening.resolve()) if unit_opening is not None else None}
+                  "unit_opening": str(unit_opening.resolve()) if unit_opening is not None else None,
+                  "caller_options": list(caller_options) if caller_options is not None else None}
         atomic_file.write_text_atomic(path, json.dumps(fields) + "\n", new_file_mode=0o600)
         _ = opening.before_prompt(transcript)
 
