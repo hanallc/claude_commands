@@ -129,8 +129,9 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
                 if family == "claude":
                     path = promote_showrunner.promotion_record(promotion.parent, promotion.unit)
                     journal = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
-                    self.assertEqual(list(journal), ["unit", "child_doc", "target", "showrunner_log", "session_id",
-                        "session", "pane", "socket", "pid", "worktree", "unit_type", "launched_at"])
+                    self.assertEqual(set(journal), {"unit", "child_doc", "target", "staff_id", "showrunner_log",
+                        "session_id", "session", "pane", "socket", "pid", "worktree", "unit_type", "launched_at"})
+                    self.assertEqual(journal["staff_id"], owner.id)
                 return True
 
             with (mock.patch.object(unit_lookup, "labeled_session", return_value=pane),
