@@ -14,7 +14,6 @@ from scripts.build_queue.snapshot_codec import RAW_ID, public_queue_text
 from scripts.buildlog.parse import CARGO_BUILD_VERBS, CI_CARGO_FRONT, cargo_front_call
 from scripts.lib import conf, process_lineage
 from scripts.lib.proc_text import read_proc_text
-from scripts.production import land_runs
 
 
 @dataclass(frozen=True)
@@ -89,6 +88,25 @@ def verify_command(argv: Sequence[str]) -> VerifyCommand | OtherCommand:
     return VerifyCommand(tuple(program[1]))
 
 
+def shell_function(source: str, name: str) -> str:
+    """Read one function from shell source."""
+    match = re.search(
+        rf"(?ms)^{re.escape(name)}\(\) (?:(?P<brace>\{{)|\()\n.*?^(?(brace)\}}|\))",
+        source,
+    )
+    if match is None:
+        raise AssertionError(f"missing shell function: {name}")
+    return match.group(0)
+
+
+def shell_functions(path: Path, *names: str) -> str:
+    """Return shell functions in the requested dependency order."""
+    if not names:
+        raise ValueError("At least one shell function name is required")
+    source = path.read_text(encoding="utf-8")
+    return "".join(shell_function(source, name) + "\n" for name in names)
+
+
 def command_program(argv: Sequence[str]) -> str:
     """Name the script after interpreter arguments."""
     program = parse_command_program(argv)
@@ -105,6 +123,8 @@ RECORDED_VERBS = VERIFY_VERBS | CARGO_BUILD_VERBS | {"cargo", "fmt", "sweep", "t
 QUEUE_STEP_DISPLAY = {"run": "cargo run", "test-modules": "test named", HAND_MADE.step: "hand made"}
 GATE_SCRIPTS = frozenset({"gate.py"})
 GATE_STEPS = frozenset({"gate", "test-affected"})
+# A known AWS fault prevented a verdict. Request placement after settlement.
+GATE_MACHINE_FAILURE_STATUS = 75
 # The assigned target started no tests. A claim failure can allow the queue to place the gate again.
 GATE_PRELAUNCH_REFUSED_STATUS = 79
 # The assigned target could have started tests and supplied no verdict.
@@ -306,8 +326,11 @@ def process_command_job(argv: Sequence[str], process: Path, *, start_time: str =
     pid = int(process.name)
     proc = process.parent
     lineage = process_lineage.read_caller_lineage(proc, pid, start_time or process_lineage.process_start_time(pid, proc))
-    if (isinstance(lineage, process_lineage.ConfirmedCallerLineage)
-            and not isinstance(land_runs.natemerge_land(proc, lineage.processes), land_runs.NoNatemergeLand)):
+    if not isinstance(lineage, process_lineage.ConfirmedCallerLineage):
+        return job
+    from scripts.production import land_runs
+
+    if not isinstance(land_runs.natemerge_land(proc, lineage.processes), land_runs.NoNatemergeLand):
         return StepJob("test-landing")
     return job
 

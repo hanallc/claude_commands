@@ -31,7 +31,7 @@ from scripts.accounts import role_map  # noqa: E402
 from scripts.agents import remote, worker_lifecycle  # noqa: E402
 from scripts.astra import astra_review, astra_work, design_roles  # noqa: E402
 from scripts.direct import pass_record, plan_history, progress_history, recorder_state
-from scripts.astra.design_role_test_support import HeldRolePaneCase, write_empty_binding_record
+from scripts.astra.design_role_test_support import HeldRolePaneCase, install_fixture_hooks, write_empty_binding_record
 from scripts.herdr import worker_panes
 from scripts.herdr.test_worker_panes import PaneWorld, idle_transcript, prepare_recorder_history
 from scripts.lib import unit_runs
@@ -417,9 +417,10 @@ class HeldRolePaneTests(HeldRolePaneCase):
                 member_id = row.id
                 command = self.panes.assign
 
-                def assigned(arguments: list[str]) -> subprocess.CompletedProcess[str]:
+                def assigned(arguments: list[str], *, env: Mapping[str, str]) -> subprocess.CompletedProcess[str]:
                     self.assertEqual(staff.by_id(member_id), row)
-                    return command(arguments)
+                    self.assertEqual(env[design_roles.DESIGN_GENERATION_ENV], str(design.placement.generation))
+                    return command(arguments, env=env)
 
                 with (patch.object(design_roles, "_assign_command", side_effect=assigned),
                       patch.object(progress_history, "begin_dispatch", wraps=progress_history.begin_dispatch) as dispatch,
@@ -595,6 +596,62 @@ class HeldRolePaneTests(HeldRolePaneCase):
     def test_claude_held_roles_use_the_same_worker_admission_path(self) -> None:
         self.assert_held_role_family("claude", ("sonnet", "opus"), ("high", "high"),
                                      "--permission-mode", ("bypassPermissions", "plan"))
+
+    def test_private_native_clients_enforce_designer_and_reviewer_tools(self) -> None:
+        self.panes.replay_native_clients(self)
+
+    def test_private_native_clients_complete_the_recorded_assignment(self) -> None:
+        self.panes.replay_native_completion(self)
+
+    def test_private_start_with_missing_trust_can_retry_after_install(self) -> None:
+        environment = install_fixture_hooks(self.panes.root)
+        trust = Path(environment["STUB_STATE"])
+        saved = trust.read_bytes()
+        trust.unlink()
+        self.panes.native_hooks = environment
+        with (patch.object(design_roles, "_assign_command", side_effect=self.panes.assign_subprocess),
+              self.assertRaisesRegex(design_roles.RoleRefused, "the native role hook is untrusted")):
+            _ = self.panes.open("designer")
+        with self.assertRaisesRegex(design_roles.RoleRefused, "the native role hook is untrusted"):
+            _ = self.panes.open("designer")
+        self.assertEqual(self.panes.world.launches, [])
+        _ = trust.write_bytes(saved)
+
+        parent = self.panes.command_case.fixture.parent
+        _ = staff.set_worktree(parent.id, staff.PresentWorktree("natedev", self.panes.root),
+                               expected=parent.worktree)
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "nix_env.conf")
+        envrc = self.panes.root / ".envrc"
+        write_text_atomic(envrc, "export STUB_DISABLED=1\n")
+        direnv = Path(environment["CODEX_BIN"]).with_name("direnv")
+        write_text_atomic(direnv, "#!/usr/bin/env bash\n" +
+                          "case \"$1\" in export) " +
+                          "printf '%s\\n' '{\"IN_NIX_SHELL\":\"pure\",\"STUB_DISABLED\":\"1\"}' ;; esac\n")
+        direnv.chmod(0o700)
+        with self.assertRaisesRegex(design_roles.RoleRefused, "the native role hook is untrusted"):
+            _ = self.panes.open("designer")
+        self.assertEqual(self.panes.world.launches, [])
+        envrc.unlink()
+
+        design = self.panes.open("designer")
+        self.assertIsInstance(design.roles[0].lifecycle, design_roles.RoleOpen)
+        self.assertEqual(len(self.panes.world.launches), 1)
+
+    def test_private_install_retries_after_a_partial_setup(self) -> None:
+        home = Path.home() / ".codex1"
+        config = home / "config.toml"
+        old_config = home / "fixture-config.toml"
+        if config.exists():
+            _ = config.rename(old_config)
+        config.symlink_to(old_config)
+        with self.assertRaisesRegex(AssertionError, "private role settings require a private file"):
+            _ = install_fixture_hooks(self.panes.root)
+        config.unlink()
+        if old_config.exists():
+            _ = old_config.rename(config)
+        self.panes.native_hooks = install_fixture_hooks(self.panes.root)
+        design = self.panes.open("designer")
+        self.assertIsInstance(design.roles[0].lifecycle, design_roles.RoleOpen)
 
     def test_two_held_roles_use_one_pane_scan(self) -> None:
         _ = self.panes.open("designer")

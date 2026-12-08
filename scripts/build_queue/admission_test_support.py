@@ -34,7 +34,7 @@ from typing import ClassVar, cast, override
 from scripts.lint import memory_admit as gate
 
 from scripts.lint.memory_test_support import (
-    admission_policy_fixture, fake_memory_readings, gate_isolation_environment, write_pressure_reading,
+    admission_policy_fixture, fake_memory_readings, gate_isolation_environment, write_config_fixture, write_pressure_reading,
 )
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records
@@ -443,6 +443,16 @@ class LoopAccess:
         _ = cast(list[AbstractContextManager[None]], self.held.turns).pop().__exit__(None, None, None)
 
 
+# A test that runs the sender process with its own command patches this back over the fixture's stand-in.
+real_run_admission_sender = service.run_admission_sender
+
+
+def refuse_real_sender(command: list[str], *, message: str, timeout: float) -> subprocess.CompletedProcess[str]:
+    """Stand in for the alert sender process: a fixture never starts the real scripts/message/send.py."""
+    del message, timeout
+    return subprocess.CompletedProcess(command, 1, "", "the admission test fixture starts no real sender")
+
+
 class AdmissionFixture(ExitStack):
     """Every server test uses this temporary state, socket, clock and owner set."""
     def __init__(self, *, root: Path | None = None, log_dir: Path | None = None,
@@ -454,6 +464,9 @@ class AdmissionFixture(ExitStack):
         self.root: Path = root if root is not None else Path(self.enter_context(tempfile.TemporaryDirectory()))
         try:
             self.enter_context(mock.patch.dict(os.environ, gate_isolation_environment(self.root)))
+            # The server sends alerts from a background thread, so an alert can come after a test's own sender
+            # patch ends. This patch lasts until the server closes; a test that checks an alert patches over it.
+            _ = self.enter_context(mock.patch.object(service, "run_admission_sender", side_effect=refuse_real_sender))
             self.temporary: Path = self.root / "tmp"
             self.temporary.mkdir(parents=True, exist_ok=True)
             logs = log_dir if log_dir is not None else self.root / "log"
@@ -480,6 +493,7 @@ class AdmissionFixture(ExitStack):
                 "BUILDLOG_LIVE_MEMORY_TRIPWIRE": str(self.root / "live-memory-reads.jsonl"),
                 "LINT_CONFIG_READER": str(Path(__file__).resolve().parents[1] / "lint/lint_config.sh"),
                 "BUILDLOG_DIR": str(logs),
+                "FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
                 "BUILDLOG_PROC": str(self.proc.path),
                 "BUILDLOG_RUN": "",
                 "NOTIFY_SOCKET": "", "LISTEN_FDS": "",
@@ -614,6 +628,9 @@ class AdmissionFixture(ExitStack):
 
     def configure(self, **seconds: float) -> None:
         write_memory_config(self.root / "build_admission.conf", **{name: str(value) for name, value in seconds.items()})
+
+    def configure_cloud_lanes(self, maximum: int) -> None:
+        _ = write_config_fixture(self.root / "build_targets.conf", f"lanes.claude-aws.claude_commands={maximum}\n")
 
     def scope_events(self) -> ScopeEvents:
         events = ScopeEvents(self.server.epoll)

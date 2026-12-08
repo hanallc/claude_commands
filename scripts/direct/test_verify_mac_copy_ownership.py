@@ -20,6 +20,7 @@ from scripts.build_queue.admission_test_support import caller_admission
 from scripts.direct.wait_for_test_state import wait_for_pid, wait_until
 from scripts.lib import build_folders
 from scripts.lib.build_folders_test_support import tool_folders
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 from scripts.production.staff_test_support import build_fixture_sessions, fixture_member, isolated_staff_file
 from unittest import mock
@@ -58,6 +59,8 @@ class VerifyMacCopyOwnershipTests(VerifyMacOffloadFixture):
             real_git = shutil.which("git")
             assert real_git is not None
             shutil.rmtree(fixture.root / ".git")
+            _ = write_config_fixture(fixture.root / "build_targets.conf",
+                                     "lanes.mac.origin=1\nlanes.natedev.origin=99\n")
             git = fixture.bin_directory / "git"
             git.unlink()
             git.symlink_to(real_git)

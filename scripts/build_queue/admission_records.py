@@ -26,7 +26,7 @@ from scripts.build_queue import remote_use as remote
 from scripts.build_queue.admission_jobs import (GATE_JOB_NOT_RECORDED, HAND_MADE, VERIFY_VERBS as VERIFY_VERBS,
     GateJobNotRecorded, NotVerifyCall as NotVerifyCall, StepJob, VerifyCall as VerifyCall,
     VerifyStep as VerifyStep, VerifyVerb as VerifyVerb)
-from scripts.build_queue.snapshot_codec import parse_snapshot_value, select_queue_name, snapshot_value
+from scripts.build_queue.snapshot_codec import parse_snapshot_value, row_what, select_queue_name, snapshot_value, wait_line_name
 from scripts.build_queue.scope_activity import (EmptyBuildScope, IdleService, LiveBuildRun, NoLiveBuildRun,
     NotServiceSlice, RunningServiceJob, ScopeProcesses, ServiceJobState)
 
@@ -39,7 +39,7 @@ from scripts.lib.atomic_file import atomic_sample
 from scripts.lib.copy_record import COPY_ERROR_STATUS as COPY_ERROR_STATUS, CopyError as CopyError
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.process_stat import PROC_ROOT, process_fields
-from scripts.production import staff
+from scripts.production import hold_words, staff
 from scripts.production.staff import StaffId
 from scripts.lib.test_phase import (CallRecord as CallRecord, NoCallRecord as NoCallRecord,
                                    TestPhaseChargeUse as TestPhaseChargeUse)
@@ -166,6 +166,7 @@ class AdmissionTiming:
     """The timing limits control admission starts and estimate updates."""
     recovery_start_seconds: int
     estimate_refresh_seconds: int
+    # Installed clients decode this name from the snapshot; the config key is next_step_gap_seconds.
     slot_gap_seconds: int
     fresh_test_seconds: float
 
@@ -195,9 +196,16 @@ class GpuTestSlots:
     """Limit the local test steps of GPU repositories that run at once on this host."""
     slots: int
     repositories: frozenset[str]
+    by_repository: Mapping[str, int] = field(default_factory=dict[str, int], kw_only=True)
 
     def holds(self, repository: str, step: str) -> bool:
         return repository in self.repositories and step in TEST_BINARY_STEPS
+
+    def count_key(self, repository: str) -> str:
+        return repository if self.by_repository else ""
+
+    def limit(self, repository: str) -> int:
+        return self.by_repository.get(repository, self.slots)
 
 
 # These steps run test binaries. A GPU repository's tests open render apps, and rule 20 holds no place after them.
@@ -205,7 +213,6 @@ TEST_BINARY_STEPS = frozenset({"nextest", "test", "t", "test-affected", "gate"})
 NO_GPU_TESTS = GpuTestSlots(1, frozenset())
 # A hand made run counts in the run limit of its machine and repository, as a gate does.
 REPOSITORY_GATE_STEPS = frozenset({"gate", "test-affected", HAND_MADE.step})
-RUN_LIMIT_EXEMPT_KEY = "max_runs.exempt_unit"
 
 
 class NoRepositoryRunLimit(_FieldlessTag):
@@ -227,20 +234,40 @@ class RepositoryRunLimits:
     """Limit concurrent local runs by machine and repository."""
     by_machine_and_repository: Mapping[str, int] = field(default_factory=dict[str, int])
     exempt_unit: str = ""
+    configured: bool = field(default=False, kw_only=True)
+    enabled: bool = field(default=True, kw_only=True)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "by_machine_and_repository", MappingProxyType(dict(self.by_machine_and_repository)))
 
+    @staticmethod
+    def local_lane_key(repository: str) -> str:
+        return f"natedev.{target_config.lane_repository_name(repository)}"
+
+    @staticmethod
+    def _known_repository(repository: str) -> bool:
+        return bool(repository) and repository != "unknown" and not Path(repository).is_absolute()
+
+    def missing_local_lane(self, repository: str) -> bool:
+        return (self.configured and self._known_repository(repository)
+                and self.local_lane_key(repository) not in self.by_machine_and_repository)
+
     def for_step(self, machine: str, repository: str, step: str) -> RepositoryRunLimit | NoRepositoryRunLimit:
-        if step not in REPOSITORY_GATE_STEPS:
+        limit = self.for_repository(machine, repository)
+        if step not in REPOSITORY_GATE_STEPS and (not isinstance(limit, RepositoryRunLimit) or limit.maximum != 0):
             return NoRepositoryRunLimit()
-        return self.for_repository(machine, repository)
+        return limit
 
     def for_repository(self, machine: str, repository: str) -> RepositoryRunLimit | NoRepositoryRunLimit:
-        key = f"{conf.host_key_name(machine)}.{repository}"
-        if key not in self.by_machine_and_repository:
+        if not self.enabled:
+            return RepositoryRunLimit(0)
+        if self.configured and not self._known_repository(repository):
             return NoRepositoryRunLimit()
-        return RepositoryRunLimit(self.by_machine_and_repository[key])
+        key = (self.local_lane_key(repository) if self.configured
+               else f"{conf.host_key_name(machine)}.{repository}")
+        if key in self.by_machine_and_repository:
+            return RepositoryRunLimit(self.by_machine_and_repository[key])
+        return RepositoryRunLimit(0) if self.configured else NoRepositoryRunLimit()
 
 
 @dataclass(frozen=True)
@@ -438,6 +465,22 @@ class FoundRun:
     run: LiveBuildRun | NoLiveBuildRun
 
 
+@dataclass(frozen=True)
+class NoStepPlan:
+    """The caller sent no step plan."""
+
+
+@dataclass(frozen=True)
+class StepPlan:
+    """The current step and the number of steps in the run."""
+    number: int
+    count: int
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.number <= self.count:
+            raise ValueError("the step number must be within the plan")
+
+
 class Reservation(TypedDict):
     pid: int
     start_time: str
@@ -467,6 +510,8 @@ class Reservation(TypedDict):
     build_run: NotRequired[LiveBuildRun | NoLiveBuildRun]
     run_origin: NotRequired[CallerRun | FoundRun]
     slot_staff: NotRequired[StaffId | NoEndedStepStaff]
+    step_plan: NotRequired[StepPlan]
+    step_plan_ended: NotRequired[bool]
     job: NotRequired[StepJob]
 
 
@@ -966,17 +1011,81 @@ class HoldPredatesStepFacts(_FieldlessTag):
     """The saved hold records its memory but has no facts about the ended step."""
 
 
+class HoldQueuePlaceNotRecorded(_FieldlessTag):
+    """The saved hold has no queue place."""
+
+
+HOLD_QUEUE_PLACE_NOT_RECORDED = HoldQueuePlaceNotRecorded()
+
+
 @dataclass(frozen=True)
+class HoldQueuePlace:
+    """The queue place of the step that left the hold."""
+
+    unit: str
+    order_since: float
+    since: float
+    pid: int
+
+
+@dataclass(frozen=True)
+class TimedHold:
+    """The idle hold expires at the deadline."""
+
+    expires_at: float
+
+
+@dataclass(frozen=True)
+class PlannedHold:
+    """The hold follows the plan and starts when the step ends."""
+
+    ended_at: float
+    plan: StepPlan
+
+
+@dataclass(frozen=True, init=False)
 class BetweenStepsSlot:
-    """The run retains memory between steps until the slot expires."""
+    """The run retains memory while it waits for its next step."""
+
     run: LiveBuildRun
     reservation: str
     bytes: int
-    expires_at: float
+    lifetime: TimedHold | PlannedHold
     identity: EndedStepFacts | HoldPredatesStepFacts
-    # The sampled peak of the step that ended, in bytes; 0 when no sample exists.
-    # A retry after a memory stop needs at least this much (List 888).
+    # The peak is zero when no sample exists.
+    # A retry after a memory stop needs at least the sampled peak (List 888).
     ended_peak: int = field(default=0, kw_only=True)
+    queue_place: HoldQueuePlace | HoldQueuePlaceNotRecorded = field(default=HOLD_QUEUE_PLACE_NOT_RECORDED, kw_only=True)
+    first_step_handoff: bool = field(default=False, kw_only=True)
+
+    def __init__(self, run: LiveBuildRun, reservation: str, bytes: int, lifetime: TimedHold | PlannedHold | float,
+                 identity: EndedStepFacts | HoldPredatesStepFacts, *, ended_peak: int = 0,
+                 queue_place: HoldQueuePlace | HoldQueuePlaceNotRecorded = HOLD_QUEUE_PLACE_NOT_RECORDED,
+                 first_step_handoff: bool = False) -> None:
+        # Older Python callers pass the timed deadline directly.
+        object.__setattr__(self, "run", run)
+        object.__setattr__(self, "reservation", reservation)
+        object.__setattr__(self, "bytes", bytes)
+        if not isinstance(lifetime, (TimedHold, PlannedHold)):
+            lifetime = TimedHold(lifetime)
+        object.__setattr__(self, "lifetime", lifetime)
+        object.__setattr__(self, "identity", identity)
+        object.__setattr__(self, "ended_peak", ended_peak)
+        object.__setattr__(self, "queue_place", queue_place)
+        object.__setattr__(self, "first_step_handoff", first_step_handoff)
+
+    @property
+    def expires_at(self) -> float:
+        """Return the deadline for older Python callers of a timed hold."""
+        if isinstance(self.lifetime, TimedHold):
+            return self.lifetime.expires_at
+        raise AttributeError("a planned hold has no deadline")
+
+    @property
+    def order_time(self) -> float:
+        """Keep the existing order of timed and planned holds."""
+        lifetime = self.lifetime
+        return lifetime.ended_at if isinstance(lifetime, PlannedHold) else lifetime.expires_at
 
 
 @dataclass(frozen=True)
@@ -1232,6 +1341,7 @@ class HomeHeld:
     """A step waits for the release of a natedev hold."""
     holder: str
     purpose: str
+    words: hold_words.HoldWords | hold_words.WordsNotRecorded = hold_words.WordsNotRecorded()
 
 
 HeadCause = (MemoryPressure | PressureUnavailable | ReadingUnavailable | StartSpacingWait | NeedsMemory | EstimateExpired
@@ -1276,6 +1386,8 @@ def gpu_slot_text(wait: GpuSlotWait) -> str:
 
 
 def run_limit_text(wait: RunLimitWait) -> str:
+    if wait.limit == 0:
+        return f"the {wait.repository} lane on {wait.machine} is 0"
     return f"{wait.used} of {wait.limit} {wait.repository} runs on {wait.machine}"
 
 
@@ -1346,6 +1458,40 @@ class QueueMoveUnavailable(_FieldlessTag):
     """The service did not publish an order that supports moves."""
 
 
+class NoAwsGateRefusal(_FieldlessTag):
+    """The local step has no AWS switch or slot refusal to report."""
+
+
+class AwsGateOff(_FieldlessTag):
+    """A switch excludes the AWS gate from the run."""
+
+
+@dataclass(frozen=True)
+class AwsGateLimitReached:
+    """The AWS gate cannot start because its places are in use."""
+
+    used: int
+    limit: int
+
+
+AwsGateRefusal = NoAwsGateRefusal | AwsGateOff | AwsGateLimitReached
+
+AWS_LABEL = "AWS"
+OFF_LABEL = "off"
+CLOUD_GATE_REPOSITORY = "claude_commands"
+USAGE_COUNT_FORMAT = "{used} of {limit}"
+
+
+def aws_gate_state_text(state: AwsGateRefusal) -> str:
+    """Use the Build limits labels for the AWS gate state."""
+    if isinstance(state, AwsGateOff):
+        return f"{AWS_LABEL}: {OFF_LABEL}"
+    if isinstance(state, AwsGateLimitReached):
+        count = USAGE_COUNT_FORMAT.format(used=state.used, limit=state.limit)
+        return f"{AWS_LABEL} {CLOUD_GATE_REPOSITORY}: {count}"
+    return ""
+
+
 @dataclass(frozen=True)
 class WaitingStep:
     """The waiting step holds its caller, memory need, wait reason, and run identity."""
@@ -1373,6 +1519,7 @@ class WaitingStep:
     # "failed" or "waiting": the run took the place of an older run of its unit (rules 13 and 20).
     took_place: str = field(default="", kw_only=True)
     what: str = field(default="", kw_only=True)
+    aws_gate_refusal: AwsGateRefusal = field(default=NoAwsGateRefusal(), kw_only=True)
 
 
 GUEST_MEMORY_INTERVAL_SECONDS = 5
@@ -1518,6 +1665,8 @@ class RunningStep:
     execution: execution_identity.ExecutionEvidence = execution_identity.ExecutionNotStarted()
     assignment_host: str = ""
     assignment_target: str = field(default="", kw_only=True)
+    # Older snapshots have no episode and attempt key.
+    assignment_key: str = field(default="", kw_only=True)
     placement_candidates: tuple[placement.CandidateEligibility, ...] = field(default=(), kw_only=True)
     gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
     confirmed_guest: ConfirmedGuest | None = field(default=None, kw_only=True)
@@ -1530,6 +1679,8 @@ class RunningStep:
     job: StepJob | GateJobNotRecorded = field(default=GATE_JOB_NOT_RECORDED, kw_only=True)
     ci_runner: str = field(default="", kw_only=True)
     what: str = field(default="", kw_only=True)
+    remote_claim: placement.ProviderClaimReference | placement.NoProviderClaim = field(
+        default_factory=placement.NoProviderClaim, kw_only=True)
     # The copies.py run that owns a remote step; the Builds page stops the run through it (List 1010).
     owner_run: LiveBuildRun | NoLiveBuildRun = field(default=NoLiveBuildRun(), kw_only=True)
 
@@ -1714,6 +1865,14 @@ class QueueExplanation:
 
 
 @dataclass(frozen=True)
+class PlannedHoldOrder:
+    """Give waiter and successor positions before the local pass filters the queue."""
+
+    waiter_positions: dict[str, int] = field(default_factory=dict[str, int])
+    successor_positions: dict[str, int] = field(default_factory=dict[str, int])
+
+
+@dataclass(frozen=True)
 class QueueInputs:
     """Keep queue evidence separate from the admission policy."""
     ordered: Sequence[tuple[Path, Waiter]]
@@ -1728,6 +1887,7 @@ class QueueInputs:
     waiter_orders: dict[str, PriorityUnit | NormalOrder] = field(default_factory=dict, kw_only=True)
     order_captured: bool = field(default=False, kw_only=True)
     slots: tuple[RunSlot, ...] = field(default=(), kw_only=True)
+    planned_hold_order: PlannedHoldOrder = field(default_factory=PlannedHoldOrder, kw_only=True)
     cargo_folders: dict[str, placement.CargoFolder] = field(default_factory=dict, kw_only=True)
     occupied_cargo_folders: frozenset[placement.CargoFolder] = field(default=frozenset(), kw_only=True)
     pending_remote_starts: frozenset[str] = field(default=frozenset(), kw_only=True)
@@ -1823,6 +1983,40 @@ def kept_place_order(held: tuple[HeldPlace, ...], rows: Iterable[Waiter],
 
 
 @dataclass(frozen=True)
+class BlockerAtPlace:
+    """The blocker is visible at this place."""
+    place: int
+
+
+class BlockerAbsentFromView(_FieldlessTag):
+    """The blocker has no row in the view."""
+
+
+class BlockerLinkNotRecorded(_FieldlessTag):
+    """The decision did not record a blocker for this row."""
+
+
+class BlockerEvidenceUnavailable(_FieldlessTag):
+    """The lookup has no follower place."""
+
+
+@dataclass(frozen=True)
+class BlockerPlaces:
+    """Find the recorded blocker by the follower's place."""
+    places: Mapping[int, BlockerAtPlace | BlockerAbsentFromView]
+
+    def for_follower(self, place: int | BlockerEvidenceUnavailable
+                     ) -> BlockerAtPlace | BlockerAbsentFromView | BlockerLinkNotRecorded | BlockerEvidenceUnavailable:
+        if isinstance(place, BlockerEvidenceUnavailable):
+            return place
+        return self.places.get(place, BlockerLinkNotRecorded())
+
+
+NO_BLOCKER_PLACES = BlockerPlaces(MappingProxyType({}))
+BLOCKER_EVIDENCE_UNAVAILABLE = BlockerEvidenceUnavailable()
+
+
+@dataclass(frozen=True)
 class QueueRead:
     """The queue reading holds its view, explanation, ordered waiters, and diagnostics."""
     view: QueueView
@@ -1830,6 +2024,24 @@ class QueueRead:
     ordered: list[tuple[Path, RankedWaiter]]
     diagnostics: tuple[ConfigurationDiagnostic, ...] = ()
     held_places: tuple[HeldPlace, ...] = field(default=(), kw_only=True)
+
+    def blocker_places(self) -> BlockerPlaces:
+        """Find current blocker places from the captured decisions."""
+        places = {(step.pid, step.since): place for place, step in enumerate(self.view.waiting, 1)}
+        current = {waiter_owner(row): place for _, row in self.ordered
+                   if (place := places.get((row["pid"], row["since"]))) is not None}
+        captured = {(row["pid"], row["since"]): waiter_owner(row) for row in self.explanation.ordered}
+        head = self.explanation.head
+        decisions = self.explanation.line.steps
+        rows = (head, *decisions) if isinstance(head, HeadExplanation) else decisions
+        blockers: dict[int, BlockerAtPlace | BlockerAbsentFromView] = {}
+        for row in rows:
+            hold = row.decision.order_hold
+            owner = captured.get((row.waiter.pid, row.waiter.since))
+            if isinstance(hold, HeldBehindHead) and owner is not None and (place := current.get(owner)) is not None:
+                blocker = current.get(waiter_owner(hold.waiter))
+                blockers[place] = BlockerAtPlace(blocker) if blocker is not None else BlockerAbsentFromView()
+        return BlockerPlaces(blockers)
 
     def waiting_with_order_times(self) -> Iterator[tuple[WaitingStep, float]]:
         """Return waiting steps in view order with the times used to rank them."""
@@ -2032,16 +2244,16 @@ def configuration_diagnostics(messages: Iterable[str]) -> tuple[ConfigurationDia
     return tuple(ConfigurationDiagnostic(message) for message in dict.fromkeys(messages))
 
 
-def _repository_run_maximum(raw: str) -> int:
-    if re.fullmatch(r"[+-]?[0-9]+", raw) is None:
-        raise ValueError("expected a whole number")
-    return RepositoryRunLimit(int(raw)).maximum
+class StepRequestWithoutLocalLanes(_FieldlessTag):
+    """A step request uses estimate settings. The service applies local lane policy."""
 
 
-def read_memory_config(*, report: bool = True) -> MemoryConfig:
+def read_memory_config(*, report: bool = True,
+                       settings: conf.ConfigRead | None = None,
+                       registry: conf.ConfigRead | StepRequestWithoutLocalLanes | None = None) -> MemoryConfig:
     """Resolve the live configuration for one admission decision."""
     with conf.diagnostics(report=False) as messages:
-        settings_read = conf.read("build_admission")
+        settings_read = conf.read("build_admission") if settings is None else settings
         keys = settings_read.settings
         values = keys if isinstance(keys, dict) else settings_read.values()
 
@@ -2077,20 +2289,30 @@ def read_memory_config(*, report: bool = True) -> MemoryConfig:
 
         try:
             running_interval = number("running_pass_seconds")
-            timing = AdmissionTiming(*(whole(key) for key in (
-                "recovery_start_seconds", "estimate_refresh_seconds", "slot_gap_seconds")), fresh_test_seconds=running_interval)
+            timing = AdmissionTiming(
+                recovery_start_seconds=whole("recovery_start_seconds"),
+                estimate_refresh_seconds=whole("estimate_refresh_seconds"),
+                slot_gap_seconds=whole("next_step_gap_seconds"), fresh_test_seconds=running_interval)
             pressure = PressurePolicy(*(number(key) for key in (
                 "full_pressure_limit", "some_pressure_limit")))
             kinds = {key.removeprefix("peak_hold_seconds."): whole(key)
                      for key in values if key.startswith("peak_hold_seconds.")}
             first_peaks = {key.removeprefix("program_first_peak_gib."): gib(key)
                            for key in values if key.startswith("program_first_peak_gib.")}
-            # The admission policy also accepts zero for keys with older file limits.
-            run_limits = {
-                key.removeprefix("max_runs."): value(key, _repository_run_maximum, use_file_limits=False)
-                for key in values if key.startswith("max_runs.") and key != RUN_LIMIT_EXEMPT_KEY
-            }
-            exempt_unit = value(RUN_LIMIT_EXEMPT_KEY, str) if run_limits else ""
+            gpu_tests = NO_GPU_TESTS
+            repository_runs = RepositoryRunLimits()
+            if not isinstance(registry, StepRequestWithoutLocalLanes):
+                registry = conf.read("build_targets") if registry is None else registry
+                run_limits = {
+                    f"natedev.{name}": target_config.lane_count(limit)
+                    for name, limit in target_config.repository_lanes(registry, "natedev").items()
+                }
+                gpu_lanes = {name: target_config.lane_count(limit) for name, limit in
+                             target_config.repository_lanes(registry, "natedev", gpu_tests=True).items()}
+                gpu_tests = GpuTestSlots(0, frozenset(gpu_lanes), by_repository=gpu_lanes)
+                exempt_unit = registry.value(target_config.LANE_EXEMPT_UNIT_KEY, str, default="")
+                repository_runs = RepositoryRunLimits(run_limits, exempt_unit, configured=True,
+                    enabled=target_config.target_enabled(registry, "natedev"))
             if "cargo" not in first_peaks:
                 first_peaks["cargo"] = gib("program_first_peak_gib.cargo")
             config = MemoryConfig(
@@ -2098,9 +2320,7 @@ def read_memory_config(*, report: bool = True) -> MemoryConfig:
                                        progress_lookahead_percent=number("progress_lookahead_percent"),
                                        agent_swap_share_percent=whole("agent_swap_share_percent"),
                                        build_reserve_share_percent=whole("build_reserve_share_percent"),
-                                       gpu_tests=GpuTestSlots(whole("gpu_test_slots"),
-                                                              value("gpu_test_repositories", lambda raw: frozenset(raw.split()))),
-                                       repository_runs=RepositoryRunLimits(run_limits, exempt_unit)),
+                                       gpu_tests=gpu_tests, repository_runs=repository_runs),
                 ci_memory_slice=value("ci_memory_slice", _ci_slice_name),
                 ci_label=value("ci_label", _ci_label),
                 test_phase_margin=test_margin(),
@@ -2590,6 +2810,8 @@ class AdmissionWaitSnapshot:
     head_label: str = ""
     head_reason: WaitReason = ReadyForAdmission()
     holder: WaitHolder = field(default_factory=NoHolder)
+    blocker_phrase: str = field(default="", kw_only=True)
+    aws_gate_refusal: AwsGateRefusal = field(default=NoAwsGateRefusal(), kw_only=True)
 
 
 def eligible_head_position(waiting: Sequence[WaitingStep]) -> int:
@@ -2598,10 +2820,51 @@ def eligible_head_position(waiting: Sequence[WaitingStep]) -> int:
                 if not isinstance(step.reason, TokenWaitingWaiter))
 
 
-def behind_place(reason: BehindHead, waiting: Sequence[WaitingStep]) -> int:
+def behind_place(reason: BehindHead, waiting: Sequence[WaitingStep], *,
+                 follower_place: int | BlockerEvidenceUnavailable = BLOCKER_EVIDENCE_UNAVAILABLE,
+                 blocker_places: BlockerPlaces = NO_BLOCKER_PLACES) -> BlockerAtPlace | BlockerAbsentFromView:
     """Find the captured position of the step that holds this waiter."""
-    return next((place for place, step in enumerate(waiting, 1)
-                 if step.session_id == reason.head_session_id and step.since == reason.joined_at), 0)
+    recorded = blocker_places.for_follower(follower_place)
+    if isinstance(recorded, (BlockerAtPlace, BlockerAbsentFromView)):
+        return recorded
+    return next((BlockerAtPlace(place) for place, step in enumerate(waiting, 1)
+                 if step.session_id == reason.head_session_id and step.since == reason.joined_at),
+                BlockerAbsentFromView())
+
+
+FREE_MEMORY_WAIT = "free memory"
+
+
+def blocking_waiter_text(label: str, phrase: str = "") -> str:
+    """Name the blocking step and give its recorded wait reason."""
+    return f"behind {label}, which waits for {phrase}" if phrase else f"behind {label}"
+
+
+def blocking_wait_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep], *,
+                         follower_place: int | BlockerEvidenceUnavailable = BLOCKER_EVIDENCE_UNAVAILABLE,
+                         blocker_places: BlockerPlaces = NO_BLOCKER_PLACES) -> str:
+    """Use the same wait reason for the blocker and the follower."""
+    names: list[str] = []
+    seen: set[int] = set()
+    while True:
+        cause = reason.cause if isinstance(reason, HeadAdmissionStatus) else reason
+        if not isinstance(cause, BehindHead):
+            phrase = reason_phrase(reason, waiting)
+            break
+        link = behind_place(cause, waiting, follower_place=follower_place, blocker_places=blocker_places)
+        if isinstance(link, BlockerAbsentFromView) or link.place in seen:
+            phrase = blocking_waiter_text(select_queue_name(cause.head_name))
+            break
+        place = link.place
+        seen.add(place)
+        blocker = waiting[place - 1]
+        names.append(wait_line_name(blocker.unit, blocker.session_name, blocker.folder,
+                                    row_what(blocker.what, blocker.step), fallback_name=cause.head_name))
+        reason = blocker.reason
+        follower_place = place
+    for name in reversed(names):
+        phrase = blocking_waiter_text(name, phrase)
+    return phrase
 
 
 def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> str:
@@ -2629,7 +2892,7 @@ def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> 
         case NeedsMemory(attempt=RetryAfterMemoryStop()):
             return "retry after a memory stop: no room"
         case NeedsMemory():
-            return "free memory"
+            return FREE_MEMORY_WAIT
         case placement.CargoFolderWait():
             return placement.CARGO_FOLDER_WAIT_REASON
         case GpuSlotWait():
@@ -2637,8 +2900,8 @@ def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> 
         case RunLimitWait():
             return run_limit_text(reason)
         case BehindHead():
-            place = behind_place(reason, waiting)
-            return f"behind #{place}" if place else "behind the first step"
+            blocker = behind_place(reason, waiting)
+            return f"behind #{blocker.place}" if isinstance(blocker, BlockerAtPlace) else "behind the first step"
         case ReadyForAdmission():
             return "starts at the next check"
         case HeadAdmissionStatus():

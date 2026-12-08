@@ -36,6 +36,13 @@ if TYPE_CHECKING:
     from scripts.style import declarations
 
 
+def merged_not_built(result: style_ledger.TicketMergeResult) -> tuple[style_ledger.FindingNotBuilt, ...]:
+    """Return the findings of a merge that held no reservation."""
+    if not isinstance(result, tuple):
+        raise AssertionError(f"expected a plain merge, got {result!r}")
+    return result
+
+
 STYLE_UNIT_NAMES = (
     "ancestor", "batch", "build", "built", "judge", "judging", "later", "legacy", "listed",
     "machine-read", "modules", "names", "names-second", "new", "other", "other-names",

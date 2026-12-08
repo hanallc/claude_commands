@@ -16,10 +16,9 @@ except FileNotFoundError:
 
 import argparse
 from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import Enum, auto
-from functools import partial
 import hashlib
 import os
 from pathlib import Path
@@ -28,8 +27,9 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from uuid import uuid4
 
-from scripts.lib import finished_output, main_push_lock
+from scripts.lib import build_folders, finished_output, main_push_lock, public_items
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import behavior_check
 
@@ -136,9 +136,10 @@ def run_git(checkout: Path, *arguments: str,
             time_limit: CommandTimeLimit | NoTimeLimit = UNLIMITED_GIT,
             environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     try:
-        return subprocess.run(["git", "-C", str(checkout), *arguments],
-                              capture_output=True, text=True, check=False, env=environment,
-                              timeout=time_limit.seconds if isinstance(time_limit, CommandTimeLimit) else None)
+        with build_folders.child_publication_descriptors(()) as descriptors:
+            return subprocess.run(["git", "-C", str(checkout), *arguments], pass_fds=descriptors,
+                                  capture_output=True, text=True, check=False, env=environment,
+                                  timeout=time_limit.seconds if isinstance(time_limit, CommandTimeLimit) else None)
     except subprocess.TimeoutExpired as error:
         details = "; ".join(output.decode(errors="replace").strip()
                             for output in (error.stderr, error.stdout) if output)
@@ -258,6 +259,10 @@ def land(checkout: Path, commit: str, branch: str = "main", *,
     def checked(*arguments: str) -> str:
         return checked_git(checkout, *arguments, time_limit=time_limit, environment=environment)
 
+    def read_blobs(identities: set[str]) -> dict[str, bytes]:
+        timeout = time_limit.seconds if isinstance(time_limit, CommandTimeLimit) else None
+        return public_items.read_blobs(checkout, identities, timeout=timeout, environment=environment)
+
     with main_push_lock.main_push_lock(checkout):
         sha = checked("rev-parse", "--verify", f"{commit}^{{commit}}")
         ref = f"refs/heads/{branch}"
@@ -267,13 +272,22 @@ def land(checkout: Path, commit: str, branch: str = "main", *,
         remote_default = default_branch(advertisement)
         # One merge-base call answers both ancestry questions: it names sha when origin contains sha,
         # and origin when sha fast-forwards origin.
-        base = git("merge-base", sha, origin) if origin != sha else None
+        base = git("--no-replace-objects", "merge-base", sha, origin) if origin != sha else None
         base_commit = base.stdout.strip() if base is not None and base.returncode == 0 else ""
         contained = origin != sha and base_commit == sha
         needs_push = origin != sha and not contained
+        lease: tuple[str, ...] = ()
         if needs_push:
             if base_commit != origin:
                 raise NotFastForward(f"origin/{branch} does not fast-forward to {sha}")
+            try:
+                public_review = public_items.check(checked, read_blobs, ref, origin, sha)
+            except (public_items.PublicCheckError, OSError, UnicodeError) as error:
+                raise LandError(str(error)) from error
+            if isinstance(public_review, public_items.WaitingPromotion):
+                raise LandError(public_review.message())
+            if isinstance(public_review, public_items.ApprovedPromotion):
+                lease = (f"--force-with-lease={ref}:{origin}",)
             if branch == remote_default:
                 git_timeout = time_limit.seconds if isinstance(time_limit, CommandTimeLimit) else None
                 try:
@@ -286,8 +300,11 @@ def land(checkout: Path, commit: str, branch: str = "main", *,
             return Landed(sha, branch, AlreadyLanded(), HookSkipped())
         pushed: Pushed | AlreadyLanded = AlreadyLanded()
         if needs_push:
-            _ = push_to_origin(checkout, f"{sha}:{ref}",
-                               partial(checked_git, time_limit=time_limit, environment=environment))
+            def push(path: Path, operation: str, remote: str, refspec: str) -> str:
+                return checked_git(path, operation, *lease, remote, refspec, time_limit=time_limit,
+                                   environment=environment)
+
+            _ = push_to_origin(checkout, f"{sha}:{ref}", push)
             pushed = Pushed()
         if branch != remote_default:
             return Landed(sha, branch, pushed, HookSkipped())
@@ -318,8 +335,9 @@ def run_hook(root: Path, hook: Path, record: Path, sha: str, branch: str,
     try:
         digest = hashlib.sha256(hook.read_bytes()).hexdigest()
         rerun += f" --hook-digest {digest}"
-        result = subprocess.run(["bash", str(hook)], cwd=root,
-                                env={**os.environ, "LANDED_SHA": sha, "LANDED_BRANCH": branch}, check=False)
+        with build_folders.child_publication_descriptors(()) as descriptors:
+            result = subprocess.run(["bash", str(hook)], cwd=root, pass_fds=descriptors,
+                                    env={**os.environ, "LANDED_SHA": sha, "LANDED_BRANCH": branch}, check=False)
         if result.returncode:
             return HookFailed(result.returncode, rerun)
         write_text_atomic(record, sha + "\n")
@@ -359,8 +377,12 @@ def commit_order(source: Path, current: str, requested: str, *,
 def exact_hook_checkout(source: Path, sha: str, *, hook_digest: str = "",
                         environment: dict[str, str] | None = None) -> Generator[Path]:
     """Supply the tracked hook and files from the recorded commit."""
-    with tempfile.TemporaryDirectory(prefix="promotion-hook-") as folder:
-        exact = Path(folder) / "checkout"
+    folder = Path(tempfile.gettempdir()).resolve() / ("promotion-hook-" + uuid4().hex)
+    exact = folder / "checkout"
+    with (build_folders.child_publication_descriptors((source, folder), repository=source),
+          ExitStack() as cleanup):
+        folder.mkdir(mode=0o700)
+        _ = cleanup.callback(folder.rmdir)
         _ = checked_git(source, "-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", str(exact), sha,
                         environment=environment)
         try:

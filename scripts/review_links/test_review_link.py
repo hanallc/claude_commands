@@ -22,7 +22,9 @@ from unittest.mock import patch
 
 
 from scripts.lib import conf
+from scripts.lib.in_process_test_support import call_main
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
+from scripts.production.cli_fixture import process_boundary, process_boundary_for_case
 from scripts.review_links import review_link, serve
 from scripts.review_links.server_test_support import started_review_server
 
@@ -157,11 +159,14 @@ class ReviewLinkTests(unittest.TestCase):
         return path
 
     def run_link(self, *arguments: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["/bin/bash", str(SCRIPT.parents[1] / "lib/py"), str(SCRIPT), *arguments], env=self.env,
-            text=True, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS,
-        )
+        if process_boundary_for_case(self):
+            return subprocess.run(
+                ["/bin/bash", str(SCRIPT.parents[1] / "lib/py"), str(SCRIPT), *arguments], env=self.env,
+                text=True, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS,
+            )
+        return call_main(lambda: review_link.main(list(arguments)), [SCRIPT, *arguments], env=self.env)
 
+    @process_boundary
     def test_standalone_help_runs_without_pythonpath_from_another_directory(self) -> None:
         environment = dict(self.env)
         _ = environment.pop("PYTHONPATH", None)
@@ -290,6 +295,7 @@ class ReviewLinkTests(unittest.TestCase):
                 self.assertTrue(result.stderr.strip())
                 self.assertFalse(self.snapshots.exists())
 
+    @process_boundary
     def test_a_second_call_keeps_the_url_and_serves_the_edited_content(self) -> None:
         source = self.source("draft.txt", "first version")
         first = self.run_link(str(source), "--name", "draft")
@@ -317,6 +323,7 @@ class ReviewLinkTests(unittest.TestCase):
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
 
+    @process_boundary
     def test_a_different_file_set_gets_a_new_id(self) -> None:
         first = self.source("first.txt", "first")
         second = self.source("second.txt", "second")
@@ -327,6 +334,7 @@ class ReviewLinkTests(unittest.TestCase):
         self.assertNotEqual(self.linked_snapshot(single.stdout.strip()).parent,
                             self.linked_snapshot(bundle.stdout.splitlines()[0]).parent)
 
+    @process_boundary
     def test_sorted_resolved_file_paths_reuse_the_id_and_remove_obsolete_outputs(self) -> None:
         first = self.source("first.txt", "first")
         second = self.source("second.md", "# second")
@@ -347,6 +355,7 @@ class ReviewLinkTests(unittest.TestCase):
         self.assertEqual((folder / second.name).read_bytes(), second.read_bytes())
         self.assertEqual({item.name for item in folder.iterdir()}, {first.name, second.name, "second.html"})
 
+    @process_boundary
     def test_an_expired_id_gets_a_new_id_and_stale_index_entries_are_dropped(self) -> None:
         expired_source = self.source("expired.txt", "expired")
         other_source = self.source("other.txt", "other")
@@ -368,6 +377,7 @@ class ReviewLinkTests(unittest.TestCase):
         self.assertNotEqual(initial.stdout, repeated.stdout)
         self.assertEqual(self.linked_snapshot(repeated.stdout.strip()).read_bytes(), expired_source.read_bytes())
 
+    @process_boundary
     def test_differently_named_source_alias_keeps_both_links_working(self) -> None:
         original = self.source("original.txt", "one source, two published names")
         alias = self.root / "alias.txt"
@@ -420,6 +430,7 @@ class ReviewLinkTests(unittest.TestCase):
                 self.assertFalse(self.snapshots.exists())
                 self.assertEqual(reserved.read_text(encoding="utf-8"), "reserved input")
 
+    @process_boundary
     def test_new_forces_a_separate_id_and_leaves_the_old_content(self) -> None:
         source = self.source("draft.txt", "first version")
         initial = self.run_link(str(source))
