@@ -4018,6 +4018,27 @@ class WorkerCommandTests(unittest.TestCase):
         authority.assert_not_called()
         send_prompt.assert_not_called()
 
+    def test_renamed_live_worker_uses_base_dispatch_for_an_unconfirmed_stage(self) -> None:
+        suffix = uuid4().hex[:8]
+        opened = self.opened(f"i1716-{suffix}-3-worker")
+        live = replace(opened, row=staff.rename(opened.row.id, f"live-{suffix}"))
+        instance = str(uuid4())
+        completion = f"{instance}-2"
+        saved = {"assignment_recovery": {"completion_id": completion}}
+        hold = worker_panes.DispatchHoldsWorker("fixture hold")
+        with (staff.supplied_snapshot(staff.snapshot()),
+              patch.object(progress_history, "dispatch_submission_record", return_value=saved),
+              patch.object(staff, "authority_snapshot", wraps=staff.authority_snapshot) as authority,
+              patch.object(worker, "dispatch_receipt", return_value=worker.DispatchNotSubmitted()),
+              patch.object(worker, "_agent_command") as send_prompt,
+              redirect_stderr(io.StringIO()) as errors):
+            result = worker.dispatch_turn(self.fixture.parent.id, live, self.fixture.world, "prompt", completion,
+                                          run=self.run_dir, instance_id=instance, before_input=lambda _: hold)
+        self.assertIs(result, worker.ExitCode.BUSY)
+        self.assertIn("fixture hold", errors.getvalue())
+        authority.assert_not_called()
+        send_prompt.assert_not_called()
+
     def test_long_dispatch_waits_without_submitting_again(self) -> None:
         self.agent.finish_after = 3
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)

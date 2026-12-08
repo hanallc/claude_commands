@@ -743,7 +743,7 @@ raise SystemExit(status)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.last_path.exists())
 
-    def test_peer_copy_refuses_an_unrelated_destination(self) -> None:
+    def test_peer_receiver_refuses_an_unrelated_destination(self) -> None:
         queue = self.state / "test-role-peer"
         queue.mkdir(parents=True)
         revision = state_backup_peer.stage_revision(queue, {"artifact": b"recovery bytes"})
@@ -752,23 +752,18 @@ raise SystemExit(status)
         folder.mkdir()
         archive = folder / name
         _ = archive.write_bytes(b"keep these bytes")
+        staged, = state_backup_peer.queued_revisions(queue)
         with patch.dict(os.environ, self.env, clear=True):
-            peer_folder = state_backup_peer.peer_folder()
-        self.replace_setting("state_backup.conf", f"peer.folder = {peer_folder}", "peer.folder = ~/unrelated")
-
-        result = self.command("peer-copy")
-
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn(f"peer.folder must be {peer_folder}", result.stderr)
+            destination = replace(state_backup_peer.peer_destination(), folder="~/unrelated")
+            with self.assertRaisesRegex(state_backup.BackupRefused, "the Mac backup path has a symlink or changed"):
+                state_backup_peer.receive_archive(destination, staged, revision.digest, "")
         self.assertEqual(archive.read_bytes(), b"keep these bytes")
-        self.assertFalse(self.ssh_log.exists())
+        self.assertEqual(self.ssh_log.read_text(), "ssh\n")
 
     def test_peer_copy_uses_the_configured_source_alias(self) -> None:
         queue = self.state / "test-role-peer"
         queue.mkdir(parents=True)
         revision = state_backup_peer.stage_revision(queue, {"artifact": b"recovery bytes"})
-        with patch.dict(os.environ, self.env, clear=True):
-            previous_folder = state_backup_peer.peer_folder()
         _ = (self.root / "config/machines.conf").write_text("""\
 aliases = fixture-source fixture-peer
 fixture-source.platform = linux
@@ -777,13 +772,25 @@ fixture-peer.platform = darwin
 fixture-peer.hosts = fixture-peer
 """, encoding="utf-8")
         folder = "backups/fixture-source/test-role-state"
-        self.replace_setting("state_backup.conf", f"peer.folder = {previous_folder}", f"peer.folder = ~/{folder}")
 
         result = self.command("peer-copy")
 
         self.assertEqual(result.returncode, 0, result.stderr)
         archive = self.root / "mac" / folder / state_backup_peer.revision_name(revision.number)
         self.assertEqual(state_backup_peer.read_revision(archive), revision)
+
+    def test_peer_copy_refuses_when_no_linux_workstation_is_configured(self) -> None:
+        _ = (self.root / "config/machines.conf").write_text("""\
+aliases = fixture-peer
+fixture-peer.platform = darwin
+fixture-peer.hosts = fixture-peer
+""", encoding="utf-8")
+
+        result = self.command("peer-copy")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, "state_backup: no Linux workstation is configured for the peer backup\n")
+        self.assertFalse(self.ssh_log.exists())
 
     def test_peer_copy_refuses_the_absolute_aws_alias(self) -> None:
         queue = self.state / "test-role-peer"
@@ -800,7 +807,7 @@ fixture-peer.hosts = fixture-peer
                 setting = new_setting
                 result = self.command("peer-copy")
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn("peer.folder must be separate from mac.folder", result.stderr)
+                self.assertIn("the peer backup folder must be separate from mac.folder", result.stderr)
                 self.assertEqual(archive.read_bytes(), b"keep AWS bytes")
 
     def test_peer_export_requires_the_recorded_work_order(self) -> None:

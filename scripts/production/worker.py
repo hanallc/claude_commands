@@ -2071,7 +2071,7 @@ def dispatch_turn(parent: StaffId, started: worker_panes.OpenWorker, client: her
         return DispatchSubmission.SUBMITTED
     recovery = pass_recorder.object_dict(passed.get("assignment_recovery")) or {}
     test_role = is_test_role(started.row.name)
-    if recovery.get("completion_id") == dispatch_id:
+    if test_role and recovery.get("completion_id") == dispatch_id:
         row = staff.authority_snapshot().by_id(started.row.id)
         if row is None or not is_test_role(row.name):
             print("The restored assignment has no current test worker", file=sys.stderr)
