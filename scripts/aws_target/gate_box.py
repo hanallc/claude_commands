@@ -212,6 +212,8 @@ result.update(paired_trial())
 
 
 BOX_CURL_RETRY = ('--retry', '2', '--retry-all-errors', '--retry-delay', '1')
+# A file path lets curl get the content length and rewind the body for retries.
+BOX_LOG_UPLOAD = ('--header', 'Content-Type: application/x-www-form-urlencoded', '--upload-file', '/proc/self/fd/0')
 # The NixOS system profile has Perl before the gate prepares its tools.
 GATE_RECORD_FILTER = r'''use strict;
 use warnings;
@@ -287,6 +289,7 @@ from contextlib import contextmanager
 gate_record_filter = {GATE_RECORD_FILTER!r}
 # The controller validates the suite mode before it sends the request.
 transfer_retries = {BOX_CURL_RETRY!r} if gate_request.get('task') != 'paired' and 'mode' in gate_request else ()
+log_upload_arguments = {BOX_LOG_UPLOAD!r}
 ''' + r'''secret_file = root / 'transfer-secrets'
 try:
     descriptor = os.open(secret_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -339,7 +342,8 @@ def get_arguments(destination):
 def get(name, destination):
     transfer('GET', name, get_arguments(destination))
 def put(name, content=None, *, source=None):
-    transfer('PUT', name, ['--max-time', '30', '-X', 'PUT', '--data-binary', '@-', '-o', '/dev/null'],
+    body_arguments = log_upload_arguments if source is not None else ('--data-binary', '@-')
+    transfer('PUT', name, ['--max-time', '30', '-X', 'PUT', *body_arguments, '-o', '/dev/null'],
              content=safe_gate_record(content) if content is not None else None, source=source)
 '''
 
@@ -898,12 +902,17 @@ SHELL_CURL = r'''gate_curl() {
 
 def log_upload(*, retry: bool = True) -> str:
     retries = shlex.join(BOX_CURL_RETRY) + ' ' if retry else ''
-    return f'''{{ cat "${{box_dir:-/var/lib/gate-trial}}/boot.log" "${{box_dir:-/var/lib/gate-trial}}/gate.log" "${{box_dir:-/var/lib/gate-trial}}/timeline.log" 2>/dev/null || :
-    ps --ppid 2 -p 2 --deselect -o etimes,pcpu,rss,args --sort=-etimes 2>/dev/null | safe_gate_record |
-        awk '!/curl/ {{print substr($0,1,200); if (++n==60) exit}}' || :
-    printf '\\n'
-    date -u '+UTC: %Y-%m-%dT%H:%M:%SZ'
-}} | safe_gate_record | gate_curl 'PUT log' --config "$box_dir/log.curl" {retries}--max-time 30 -X PUT --data-binary @- -o /dev/null || :'''
+    return f'''(
+    filtered_log=$(mktemp "$box_dir/log.XXXXXX") || exit
+    trap 'rm -f "$filtered_log"' EXIT
+    {{ cat "${{box_dir:-/var/lib/gate-trial}}/boot.log" "${{box_dir:-/var/lib/gate-trial}}/gate.log" "${{box_dir:-/var/lib/gate-trial}}/timeline.log" 2>/dev/null || :
+        ps --ppid 2 -p 2 --deselect -o etimes,pcpu,rss,args --sort=-etimes 2>/dev/null | safe_gate_record |
+            awk '!/curl/ {{print substr($0,1,200); if (++n==60) exit}}' || :
+        printf '\\n'
+        date --utc '+UTC: %Y-%m-%dT%H:%M:%SZ'
+    }} | safe_gate_record > "$filtered_log" &&
+        gate_curl 'PUT log' --config "$box_dir/log.curl" {retries}--max-time 30 -X PUT {shlex.join(BOX_LOG_UPLOAD)} -o /dev/null < "$filtered_log"
+) || :'''
 
 
 # The box memory use in bytes, as the guest measures it: MemTotal minus MemAvailable.
@@ -948,7 +957,7 @@ def log_push_loop(links: dict[str, str], interval_s: float) -> str:
         {lock_start}        set -- $(cpu_ticks)
         busy=$(awk -v total="$(($1-previous_total))" -v idle="$(($2-previous_idle))" 'BEGIN {{printf "%.2f", (total>0 ? 100*(total-idle)/total : 0)}}')
         previous_total=$1 previous_idle=$2
-        printf '%s loadavg=%s %s processes=%s io_some_avg10=%s cpu_busy_percent=%s memory_used_bytes=%s\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$(cat /proc/loadavg)" "$(awk '/^MemAvailable:/' /proc/meminfo)" "$(ps -e --no-headers | wc -l)" "$(awk {shlex.quote(IO_WAIT_AWK)} /proc/pressure/io 2>/dev/null || echo -)" "$busy" "$(awk {shlex.quote(MEMORY_USED_AWK)} /proc/meminfo)" >> "${{box_dir:-/var/lib/gate-trial}}/timeline.log" || :
+        printf '%s loadavg=%s %s processes=%s io_some_avg10=%s cpu_busy_percent=%s memory_used_bytes=%s\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')" "$(cat /proc/loadavg)" "$(awk '/^MemAvailable:/' /proc/meminfo)" "$(ps -e --no-headers | wc -l)" "$(awk {shlex.quote(IO_WAIT_AWK)} /proc/pressure/io 2>/dev/null || echo -)" "$busy" "$(awk {shlex.quote(MEMORY_USED_AWK)} /proc/meminfo)" >> "${{box_dir:-/var/lib/gate-trial}}/timeline.log" || :
         {'read_spot_notice' + chr(10) + '        ' if notice else ''}{upload}
         {lock_end}
     done
@@ -1054,7 +1063,7 @@ fi
     # The boot script's 077 protects its files; tests expect the normal umask.
     session = '''set +x +v
 umask 022
-''' + SHELL_CURL + '''printf '%s stage=tools ready\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+''' + SHELL_CURL + '''printf '%s stage=tools ready\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
 ''' + downloads
     profile_tools = '''cp -af /etc/gate-tools/profile/bin/. "$box_dir/tool-profile/"
 tool_folders=
@@ -1107,17 +1116,17 @@ unset __NIXOS_SET_ENVIRONMENT_DONE __ETC_PROFILE_SOURCED
 export PATH="/run/current-system/sw/bin:$tool_path:$PATH"
 export FONTCONFIG_FILE="$box_dir/fonts.conf"
 if ! bwrap --ro-bind / / true; then
-    printf "%s stage={BWRAP_UNAVAILABLE_STAGE}\\n" "$(date -u +%FT%TZ)" >&2
+    printf "%s stage={BWRAP_UNAVAILABLE_STAGE}\\n" "$(date --utc +%FT%TZ)" >&2
     exit 1
 fi
-printf "%s stage=bwrap ready\\n" "$(date -u +%FT%TZ)" >&2
+printf "%s stage=bwrap ready\\n" "$(date --utc +%FT%TZ)" >&2
 exec python3 "$box_dir/guest.py"'
 '''
     deadline = (f'systemd-run --unit=cloud-gate-expiry --on-calendar=@{int(links["expires"])} /run/current-system/sw/bin/shutdown -h now'
                 if production else f'shutdown -h +{lifetime_minutes}')
     boot = f'''#!/bin/sh
 set +x +v
-GATE_USER_DATA_STARTED_AT=$(date -u +%s)
+GATE_USER_DATA_STARTED_AT=$(date --utc +%s)
 export GATE_USER_DATA_STARTED_AT
 {deadline}
 set -eu
@@ -1153,13 +1162,13 @@ printf '\\n}}\\n' >> "$box_dir/links.json"
 safe_gate_record() {{
     perl -e {shlex.quote(GATE_RECORD_FILTER)} "$box_dir/transfer-secrets" -
 }}
-{SHELL_CURL}{boot_trap(cold, warm, production=production, private_tools=bool(tool_paths))}printf '%s stage=boot\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+{SHELL_CURL}{boot_trap(cold, warm, production=production, private_tools=bool(tool_paths))}printf '%s stage=boot\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
 {log_upload()}
 {log_push_loop(links, log_push_s)}touch "$box_dir/timeline.log"
 id -u gate-trial >/dev/null 2>&1 || useradd -m -g users gate-trial
 loginctl enable-linger gate-trial
 export PYTHONUNBUFFERED=1
-printf '%s stage=tool preparation\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+printf '%s stage=tool preparation\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
 {prepare_tools}{shell} -ec '''
     suffix = ' gate-tools "$@"\n'
     serial = boot + shlex.quote(session + profile) + suffix

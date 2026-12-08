@@ -1141,7 +1141,10 @@ import json, pathlib, sys
 config = pathlib.Path(sys.argv[sys.argv.index('--config') + 1])
 name = json.loads(config.read_text().partition('= ')[2])
 root = pathlib.Path({str(box)!r})
-if '--data-binary' in sys.argv:
+if '--upload-file' in sys.argv:
+    source = pathlib.Path(sys.argv[sys.argv.index('--upload-file') + 1])
+    (root / ('uploaded-' + name)).write_bytes(source.read_bytes())
+elif '--data-binary' in sys.argv:
     (root / ('uploaded-' + name)).write_bytes(sys.stdin.buffer.read())
 else:
     source = root / name

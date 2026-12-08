@@ -115,9 +115,11 @@ run = subprocess.run
 
 def check_transfer(args, *positional, **options):
     if args[0] == 'curl':
+        body = ['--data-binary', '@-'] if options.get('stdin') is None else [
+            '--header', 'Content-Type: application/x-www-form-urlencoded', '--upload-file', '/proc/self/fd/0']
         assert args == ['curl', '--disable', '--config', args[3], '--fail', '--silent',
                         '--write-out', '%{http_code}', '--max-time', '30',
-                        '-X', 'PUT', '--data-binary', '@-', '-o', '/dev/null'], args
+                        '-X', 'PUT', *body, '-o', '/dev/null'], args
     return run(args, *positional, **options)
 
 subprocess.run = check_transfer
@@ -774,8 +776,13 @@ if name == 'curl':
         else:
             shutil.copyfile(root / ('source.py' if destination.endswith('.guest.py') else 'request.json'), output)
     else:
-        source = args[args.index('--data-binary') + 1]
-        body = sys.stdin.read() if source == '@-' else pathlib.Path(source[1:]).read_text()
+        if '--upload-file' in args:
+            source = args[args.index('--upload-file') + 1]
+            assert source == '/proc/self/fd/0', args
+            body = pathlib.Path(source).read_text()
+        else:
+            source = args[args.index('--data-binary') + 1]
+            body = sys.stdin.read() if source == '@-' else pathlib.Path(source[1:]).read_text()
         if destination.endswith('/boot-error.json') and os.environ['FAIL_STAGE'] == 'source rejection upload':
             box = root / 'box'
             assert json.loads(body)['error'] in (box / 'gate.log').read_text()
