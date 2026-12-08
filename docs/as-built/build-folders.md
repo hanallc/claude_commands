@@ -532,6 +532,8 @@ The main checkout uses `<build root>/test-runs/<repo>/main`.
 The Mac Linux guest gate uses `<roots.gate.mac-linux>/test-runs/<repo>/mac-linux`.
 The guest runner reads `roots.gate.mac-linux` by its exact key. Bubblewrap binds the parent at the same path.
 Direct tests in the fixed guest checkout use `<checkout>/target/test-runs`.
+A direct test under `copies.py run` uses the gate parent of its copy, because the run holds the copy name.
+`testing_folders.prepare_test_runs_parent` makes this choice when an inherited `COPIES_COMMAND_LEASE_FDS` descriptor is the copy's lease lock.
 A gate without a modeled checkout uses `$TMPDIR/gate-test-runs`. Direct tests use `$TMPDIR/test-runs`.
 Both routes reuse the temporary root when `DEVTOOLS_TEST_RUN_FOLDER` matches a `TMPDIR` run directly under either parent.
 A test run keeps its run folder in the process as well as in `DEVTOOLS_TEST_RUN_FOLDER`, because a test can clear the environment.

@@ -19,6 +19,8 @@ from scripts.lib.showrunner_state import STATE_ROOT_ENV
 
 RUN_FOLDER_ENV = build_folders.TEST_RUN_FOLDER_ENV
 BUILDLOG_ENV = "BUILDLOG_DIR"
+# A copies.py run command gets the descriptors of its copy hold in this variable.
+COPY_COMMAND_LEASE_ENV = "COPIES_COMMAND_LEASE_FDS"
 
 
 class SelectParentFromCheckout:
@@ -33,11 +35,33 @@ _prepared_parent: PreparedTestRunsParent | SelectParentFromCheckout = SELECT_PAR
 
 def prepare_test_runs_parent(checkout: Path) -> PreparedTestRunsParent:
     """Prepare the selected checkout's parent for private test folders."""
-    parent = build_folders.test_runs_parent(checkout)
+    placement = (build_folders.TestRunPlacement.GATE if _copy_command_holds(checkout)
+                 else build_folders.TestRunPlacement.DIRECT)
+    parent = build_folders.test_runs_parent(checkout, placement=placement)
     build_folders.make_test_runs_parent(parent)
     with build_folders.test_run_publications(parent, build_folders.active_test_run_folder()):
         build_folders.sweep_temporary_build_folders(parent, wait=False)
     return PreparedTestRunsParent(parent)
+
+
+def _copy_command_holds(checkout: Path) -> bool:
+    """Tell if this process runs under the copy run that holds this checkout.
+
+    The copy run holds the copy name, so a test folder inside the copy cannot get its own hold.
+    Such a test uses the build disk outside the copy, as a gate does.
+    """
+    try:
+        lease = os.stat(checkout.parent / f"{checkout.name}.lock", follow_symlinks=False)
+        descriptors = [int(value) for value in os.environ.get(COPY_COMMAND_LEASE_ENV, "").split(",") if value]
+    except (OSError, ValueError):
+        return False
+    for descriptor in descriptors:
+        try:
+            if os.path.samestat(os.fstat(descriptor), lease):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def use_test_runs_parent(parent: PreparedTestRunsParent) -> None:
