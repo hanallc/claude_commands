@@ -45,7 +45,7 @@ class CodexHardStopTests(unittest.TestCase):
         process = codex_hard_stop.AccountStopProcess(
             codex_hard_stop.AccountProcess(leader, "/opt/codex", ("codex",)), leader)
         prepare = codex_hard_stop._owner_stop_signal  # pyright: ignore[reportPrivateUsage]
-        for error in (None, staff.StaffUnreadable("fixture staff unreadable")):
+        for error in (None, staff.StaffUnreadable("fixture staff unreadable"), ValueError("fixture staff invalid")):
             with (self.subTest(error=error),
                   mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,)),
                                     side_effect=error) as read_staff,
@@ -61,6 +61,29 @@ class CodexHardStopTests(unittest.TestCase):
                 read_staff.assert_called_once_with()
                 claim.assert_not_called()
                 recover.assert_not_called()
+
+    def test_stop_reads_one_unowned_claim_per_leader(self) -> None:
+        open_leader = ProcessLifetime(41, "fixture-start")
+        claimed_leader = ProcessLifetime(42, "fixture-start")
+        processes = tuple(codex_hard_stop.AccountStopProcess(
+            codex_hard_stop.AccountProcess(ProcessLifetime(pid, "fixture-start"), "/opt/codex", ("codex",)), leader)
+            for pid, leader in ((41, open_leader), (42, claimed_leader), (43, open_leader), (44, claimed_leader)))
+        prepare = codex_hard_stop._owner_stop_signal  # pyright: ignore[reportPrivateUsage]
+        send = codex_hard_stop._signal_matches  # pyright: ignore[reportPrivateUsage]
+        signals: list[codex_hard_stop.AccountStopProcess] = []
+        home = Path("/fixture/.codex1")
+        with (mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              mock.patch.object(codex_hard_stop, "leader_session", side_effect=[
+                  codex_hard_stop.RecordedCodexSession("open"), codex_hard_stop.RecordedCodexSession("claimed")
+              ]) as identity,
+              mock.patch.object(moves, "has_native_group_claim", side_effect=[False, True, True, False]) as claim):
+            plan = prepare(home, "codex", processes, signals.append)
+            report = send(plan.processes, plan.signal, codex_hard_stop.StopWithoutCleanup.REQUESTED,
+                          codex_hard_stop.StopWithoutCleanup.REQUESTED)
+        self.assertEqual(identity.call_args_list, [mock.call(home, open_leader), mock.call(home, claimed_leader)])
+        self.assertEqual(claim.call_args_list, [mock.call("open"), mock.call("claimed")])
+        self.assertEqual(report.killed, (41, 43))
+        self.assertEqual([failure.pid for failure in report.failures], [42, 44])
 
     def test_bad_move_claim_refuses_one_process_and_continues(self) -> None:
         identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")

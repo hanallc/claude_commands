@@ -510,7 +510,6 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
     """Select legacy stops first. Recover only the test leaders from that pass."""
     from scripts.accounts import moves
     from scripts.agents import remote
-    from scripts.herdr import herdr
     from scripts.production import staff
 
     if not processes:
@@ -519,7 +518,7 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
         record = staff.local_snapshot()
     except staff.StaffAbsent:
         record = staff.StaffSnapshot(())
-    except staff.StaffUnreadable:
+    except (staff.StaffUnreadable, ValueError):
         return QuotaStopPlan(() if recovery else processes, kill)
 
     policy = cast(AccountStopPolicy, cast(object, import_module("scripts.accounts.accounts")))
@@ -536,8 +535,6 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
         if agent == "codex" and isinstance(home, Path):
             evidence = leader_session(home, leader)
             return evidence.session if isinstance(evidence, RecordedCodexSession) else ""
-        if agent == "codex":
-            return herdr.native_process(leader.pid, "codex").current_identity
         return staff.runtime_id(leader.pid)
 
     for leader in dict.fromkeys(process.leader for process in processes if not recovery or process.leader in recovery):
@@ -573,13 +570,24 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
         elif not recovery:
             unowned[leader] = identity
 
+    @cache
+    def unowned_claim(leader: ProcessLifetime) -> bool | OSError:
+        identity = unowned.get(leader)
+        try:
+            return identity is not None and moves.has_native_group_claim(identity)
+        except OSError as error:
+            return error
+
     def guarded(process: AccountStopProcess) -> None:
         leader = process.leader
         if leader in recovering:
             raise PermissionError("an account move owns the session")
         owner = owners.get(leader)
         if owner is None:
-            if (identity := unowned.get(leader)) is not None and moves.has_native_group_claim(identity):
+            claim = unowned_claim(leader)
+            if isinstance(claim, OSError):
+                raise claim
+            if claim:
                 raise PermissionError("an account move owns the session")
             kill(process)
             return
