@@ -252,7 +252,7 @@ def record_proposal_decision(item: the_list.ListItem, path: Path, decision: the_
         return
     if isinstance(item.owner, the_list.UnassignedOwner):
         return
-    events = (f"Approve: List item {item.number} assigned to {staff.snapshot().page_name(item.owner)}",)
+    events = (f"Approve: #{item.number} assigned to {staff.snapshot().page_name(item.owner)}",)
     try:
         proposal_issue.approve_from_review(path, item.owner, day, events, check=check)
     except proposal_issue.Refusal:

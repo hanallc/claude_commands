@@ -3699,9 +3699,9 @@ class ChangePageTests(unittest.TestCase):
         _ = staff.move(self.unit.id, staff.ReportsTo(runner.id))
         path, forms, body = self.browser()
         self.assertEqual(forms.tabs["page-owner/C1"], "sdlc")
-        self.assertIn('<dt>change:</dt><dd>sdlc/C1</dd>', body)
-        self.assertNotIn('<dt>change:</dt><dd>page-owner/C1</dd>', body)
-        self.assertIn('<dt>change:</dt><dd>sdlc/C1</dd>', self.request(self.page_path, {}).body)
+        self.assertIn('data-tab="sdlc"', body)
+        self.assertNotIn('data-tab="page-owner"', body)
+        self.assertNotIn('<dt>change:</dt>', self.request(self.page_path, {}).body)
         self.assertIn('sdlc (3)', body)
         reply = self.http_request(path, self.browser_fields(forms, "page-owner/C1", "validate", "Check this yourself"))
         self.assertEqual(reply.status, 200)
@@ -3877,8 +3877,8 @@ class ChangePageTests(unittest.TestCase):
         path, forms, body = self.browser()
         del path
         self.assertEqual(forms.tabs["page-owner/C1"], "page-owner")
-        self.assertIn('<dt>change:</dt><dd>page-owner/C1</dd>', body)
-        self.assertIn('<dt>change:</dt><dd>page-owner/C1</dd>', self.request(self.page_path, {}).body)
+        self.assertIn('data-tab="page-owner"', body)
+        self.assertNotIn('<dt>change:</dt>', self.request(self.page_path, {}).body)
 
     def test_an_unknown_unit_stays_in_its_list_even_when_production_names_another_showrunner(self) -> None:
         foreign = self.temporary / "sdlc-production.md"
@@ -4495,7 +4495,7 @@ class ChangePageTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 page = change_page.page_at(self.root, urlsplit(result.stdout.strip()).path)
                 self.assertEqual((page.review_list, page.rows), (self.review_list, ("C1",)))
-                self.assertIn('<dt>change:</dt><dd>sdlc/C1</dd>', change_page.render(page, change_page.DeliveryStatus(self.root)).decode())
+                self.assertIn('<dl class="change-details">', change_page.render(page, change_page.DeliveryStatus(self.root)).decode())
         self.assertEqual(self.review_list.read_bytes(), before)
 
     def test_selected_row_link_resolves_the_productions_selected_legacy_list(self) -> None:
@@ -4509,7 +4509,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         page = change_page.page_at(self.root, urlsplit(result.stdout.strip()).path)
         self.assertEqual((page.review_list, page.rows), (legacy, ("C1",)))
-        self.assertIn('<dt>change:</dt><dd>sdlc/C1</dd>', change_page.render(page, change_page.DeliveryStatus(self.root)).decode())
+        self.assertIn('<dl class="change-details">', change_page.render(page, change_page.DeliveryStatus(self.root)).decode())
         self.assertEqual(legacy.read_bytes(), before)
         self.assertFalse(self.review_list.exists())
 
@@ -5102,7 +5102,7 @@ class ChangePageTests(unittest.TestCase):
             self.assertIn('<h1>Numbered moves</h1>', proof)
             self.assertIn('<h2>How to check</h2>', proof)
             self.assertLess(proof.index('<h2>How to check</h2>'), proof.index('</form>'))
-            self.assertIn('<dt>change:</dt><dd>page-owner/C1</dd>', details)
+            self.assertNotIn('<dt>change:</dt>', details)
             self.assertIn('<dt>date:</dt><dd>2026-11-01</dd>', details)
             self.assertIn(f'<dt>commit:</dt><dd>{self.git("rev-parse", "HEAD")}</dd>', details)
             self.assertIn('<dt>kind:</dt><dd>See in action</dd>', details)
@@ -5320,7 +5320,7 @@ class ChangePageTests(unittest.TestCase):
    check(row.dataset.pending==='true' && !form.hidden,'a failed save puts the change back in the list');
    check(field.value==='Keep <these> words','failed save keeps the text');
    check(row.querySelector('[data-save-state]').textContent==='Not saved: Fixture save failed.','failed save shows the reason');
-   check(row.dataset.shown && row.querySelector('.change-details dd').textContent===row.dataset.shown,'the notice uses the change id the card shows');
+   check(row.dataset.shown && [row.querySelector('h1').textContent, row.querySelector('.change-details dd')?.textContent].includes(row.dataset.shown),'the notice uses the item number or title the card shows');
    check(saveNotice.textContent==='Not saved: '+row.dataset.shown+'. Fixture save failed. Open it','the notice names the change that was not saved');
    saveNotice.querySelector('button').click();
    check(current===row && saveNotice.hidden,'Open it shows the change again');
@@ -6560,14 +6560,14 @@ class FixtureStartupRecoveryTests(unittest.TestCase):
 
 class ChangeDetailsTests(unittest.TestCase):
     def test_the_merged_cell_gives_the_date_time_and_commit(self) -> None:
-        row = {"Merged": "2026-11-13 16:20 · 31770c75", change_review.KIND: "See in action"}
-        self.assertEqual(change_page.ChangeDetails.read(row, "sdlc/C9").lines(), [
-            ("change", "sdlc/C9"), ("date", "2026-11-13"), ("time", "16:20"), ("commit", "31770c75"), ("kind", "See in action")])
+        row = {"Merged": "2026-11-13 16:20 · 31770c75", change_review.KIND: "See in action", change_review.ITEM: "L9"}
+        self.assertEqual(change_page.ChangeDetails.read(row).lines(), [
+            ("item", "#9"), ("date", "2026-11-13"), ("time", "16:20"), ("commit", "31770c75"), ("kind", "See in action")])
 
     def test_an_unknown_value_is_left_out(self) -> None:
         for merged in ("", "2026-11-13 later · not a hash", "merged 2026-11-13"):
             with self.subTest(merged=merged):
-                self.assertEqual(change_page.ChangeDetails.read({"Merged": merged}, "C1").lines(), [("change", "C1")])
+                self.assertEqual(change_page.ChangeDetails.read({"Merged": merged}).lines(), [])
 
 
 

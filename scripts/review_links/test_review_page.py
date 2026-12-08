@@ -3126,7 +3126,7 @@ function installCardTransport(view){
         lines = ledger.read_text().splitlines()
         self.assertTrue(lines[2].endswith(' — proposed'))
         self.assertEqual([(event.words, event.who) for event in efficiency_reviews.read(ledger)['E3'].log],
-                         [('moved to List item 3', 'nate'), ('Approve: List item 3 assigned to ledger-owner', 'nate')])
+                         [('moved to List item 3', 'nate'), ('Approve: #3 assigned to ledger-owner', 'nate')])
         self.assertIs(efficiency_reviews.read(ledger)['E3'].mark, review_events.ReviewMark.DONE)
         with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(decision_items.move('efficiency', write=True), 0)
@@ -3137,7 +3137,7 @@ function installCardTransport(view){
         _ = the_list.close(keeper.id, 'L1', 'Not now.', source=the_list.PAGE_SOURCE)
         self.assertTrue(ledger.read_text().splitlines()[0].endswith(' — declined'))
         self.assertEqual([event.words for event in efficiency_reviews.read(ledger)['E1'].log],
-                         ['moved to List item 1', 'Decline: List item 1 closed'])
+                         ['moved to List item 1', 'Decline: #1 closed'])
         done = the_list.load(keeper.id, 'L1')
         self.assertEqual((done.state, done.closing_words), (the_list.ItemState.CLOSED, 'Not now.'))
 
@@ -3159,7 +3159,7 @@ function installCardTransport(view){
             self.assertEqual((result.returncode, result.stderr), (0, ''), result.stderr)
             self.assertEqual(ledger.read_text().splitlines()[3], '- 2026-11-04 tests: Shorter checks — declined')
             self.assertEqual([event.words for event in efficiency_reviews.read(ledger)['E4'].log],
-                             ['moved to List item 4', 'Decline: List item 4 closed'])
+                             ['moved to List item 4', 'Decline: #4 closed'])
 
     def test_proposals_become_untagged_list_items_that_close_as_declined_or_assign_as_approved(self) -> None:
         keeper = fixture_member("producer", name="morty")
@@ -3204,13 +3204,13 @@ function installCardTransport(view){
         issue = Issue(folder / 'Fewer checks.md', issue_store.frontmatter(folder / 'Fewer checks.md'))
         self.assertIsInstance(proposal_issue.proposal_progress(issue), proposal_issue.InProgress)
         self.assertEqual(issue.value('unit'), self.fixture.unit.id)
-        self.assertIn('Approve: List item 1 assigned to', proposal_issue.review_log(issue)[-1].words)
+        self.assertIn('Approve: #1 assigned to', proposal_issue.review_log(issue)[-1].words)
         self.assertIs(the_list.load(keeper.id, 'L1').state, the_list.ItemState.NEW)
         _ = the_list.close(keeper.id, 'L4', 'Not now.', source=the_list.PAGE_SOURCE)
         logs_issue = Issue(folder / 'Tidy logs.md', issue_store.frontmatter(folder / 'Tidy logs.md'))
         self.assertIsInstance(proposal_issue.decision_answer(logs_issue), proposal_issue.DeclinedDecision)
         self.assertEqual(logs_issue.value('style_answer_words'), 'Not now.')
-        self.assertEqual(proposal_issue.review_log(logs_issue)[-1].words, 'Decline: List item 4 closed')
+        self.assertEqual(proposal_issue.review_log(logs_issue)[-1].words, 'Decline: #4 closed')
         later_issue = folder / 'Some later idea.md'
         _ = later_issue.write_text(later_issue.read_text().replace('status: open', 'status: closed', 1))
         with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
