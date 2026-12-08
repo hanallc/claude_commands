@@ -93,14 +93,18 @@ class RoleSettingAbsent(NamedTuple):
 
 
 def role_setting(snapshot: ConfigurationSources, role: registry_rows.RoleKind,
-                 instance: str | tuple[str, ...], setting: registry_rows.RoleSettingName) -> RoleSettingValue | RoleSettingAbsent:
+                 instance: str | tuple[str, ...], setting: registry_rows.RoleSettingName, *,
+                 unique_name: bool = False) -> RoleSettingValue | RoleSettingAbsent:
     """Read a named role setting and fall back to the role default."""
     components = ((instance,) if instance else ()) if isinstance(instance, str) else instance
     instance_key = registry_rows.RoleKey(role, components, setting).encoded()
     _ = registry_rows.parse_role_key(instance_key)
     default_key = registry_rows.RoleKey(role, (), setting).encoded()
     saved = {row.key: row.value for row in snapshot.rows if row.section == "roles" and row.key}
-    for key in (instance_key, default_key):
+    keys = [instance_key]
+    if role == "unit" and len(components) == 2 and unique_name:
+        keys.append(registry_rows.RoleKey(role, components[1:], setting).encoded())
+    for key in (*keys, default_key):
         if key in saved:
             return RoleSettingValue(saved[key], key)
     return RoleSettingAbsent()
@@ -1090,6 +1094,8 @@ def optional_launch_snapshot(environment: Mapping[str, str] | None = None) -> La
     """Read the configuration when the launch already has its model."""
     try:
         return launch_snapshot(environment)
+    except registry_rows.InvalidCodeMode:
+        raise
     except (OSError, ValueError) as error:
         detail = " ".join(str(error).splitlines())
         print(f"anomaly: cannot read the model registry: {detail}. Use the supplied model and omit the registry window.",
@@ -1557,6 +1563,7 @@ def _reconcile_shared(repo: Path, path: Path, target: str, expected_head: str, *
 
 def _registry_commit(repo: Path, parent: str, contents: str, description: str) -> str:
     """Commit just the registry through an isolated index; never touch the user's index."""
+    registry_rows.validate_code_mode(contents)
     blob = _git(repo, "hash-object", "-w", "--stdin", input_text=contents)
     return _configuration_commit(repo, parent, {REGISTRY_PATH: blob}, description)
 
@@ -2419,6 +2426,7 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
                   read_after_failed_publish: bool = False, publish_conditionally: bool = False,
                   profile_operation: str = "", confirm_revision: Callable[[str], None] | None = None) -> SavedRegistry:
     """Return the local save and the outcome of publication."""
+    registry_rows.validate_code_mode(after)
     path = registry.resolve()
     if not additive_catalog:
         role_edits = [change for change in registry_rows.changes(before, after)
@@ -2471,6 +2479,7 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
         if changed:
             if latest == before and not additive_catalog:
                 result = registry_rows.space_groups(after)
+            registry_rows.validate_code_mode(result)
             write_text_atomic(path, result)
     if not shared or not isinstance(target, SharedRegistry):
         return SavedRegistry(result, changed, RegistryPublication.LOCAL_ONLY)

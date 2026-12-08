@@ -724,7 +724,6 @@ def submit_command(argv):
         _ = parser.add_argument("--responsibility", action="append", default=[])
         _ = parser.add_argument("--probe", action="store_true")
         _ = parser.add_argument("--source-fallback", action="store_true")
-        _ = parser.add_argument("--code-mode", action="store_true")
         _ = parser.add_argument("--timeout", type=float, default=90)
         parsed = parser.parse_args(args)
         parsed.production = self.production_name
@@ -734,7 +733,7 @@ def submit_command(argv):
             launch = add_unit.UnitLaunch(production=requested.production, branch=requested.branch,
                 worktree=requested.worktree, plan=requested.plan, port=requested.port,
                 session=requested.session, timeout=requested.timeout, responsibilities=requested.responsibilities,
-                unit_type=requested.unit_type, code_mode=requested.code_mode,
+                unit_type=requested.unit_type,
                 identity=add_unit.UnitIdentity(requested.unit, requested.requested_name))
             self.configure_herdr(launch)
         except (Refusal, OSError, ValueError):

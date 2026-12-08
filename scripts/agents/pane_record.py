@@ -307,10 +307,8 @@ NORMAL_CLAUDE_RESUME = staff.NoCodeMode()
 def claude_resume_mode(entry: pane_launch.NativePaneLaunch, record: staff.StaffSnapshot
                        ) -> staff.CodeMode | staff.NoCodeMode:
     """Find the mode for this saved Claude launch."""
-    homes = tuple(Path(directory) for directory in (entry.get("config_dir", ""),
-        entry["environment"].get("CLAUDE_CONFIG_DIR", "")) if directory)
     owner = record.by_member_reference(pane_launch.reference_id(entry))
-    return code_mode.resume_mode(owner, entry["session_id"], entry["environment"], *homes)
+    return code_mode.resume_mode(owner, entry["session_id"], entry["environment"])
 
 
 def resume_arguments(entry: PaneLaunch, *,
@@ -377,7 +375,8 @@ def configured_resume_arguments(entry: PaneLaunch, identity: str, name: str,
             arguments.extend((option, value))
         return member_launch.codex_command(arguments, operation="resume", identity=identity, settings=settings).arguments
     current.update(kind=settings.kind, session_id=identity, name=name, model=settings.model)
-    arguments = _resume_arguments(current, claude_settings=ClaudeResumeSettings(model=settings.model), mode=mode)
+    naming_mode = NORMAL_CLAUDE_RESUME if current["remote_control"] else mode
+    arguments = _resume_arguments(current, claude_settings=ClaudeResumeSettings(model=settings.model), mode=naming_mode)
     if settings.effort:
         arguments.extend(("--effort", settings.effort))
     arguments.extend(models_registry.compact_window_arguments("producer", configuration=configuration))

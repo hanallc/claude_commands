@@ -614,12 +614,12 @@ class NotAClone:
 
 @dataclass(frozen=True)
 class CodeMode:
-    """The unit runs in Code Mode, which a normal launch cannot resume."""
+    """The Claude conversation uses Code Mode."""
 
 
 @dataclass(frozen=True)
 class NoCodeMode:
-    """The unit runs with the normal tools."""
+    """The Claude conversation uses the normal tools."""
 
 
 @dataclass(frozen=True)
@@ -860,7 +860,6 @@ class StaffRow:
     resume_pending: ResumePending | NoPendingResume = field(default_factory=NoPendingResume, kw_only=True)
     clone_of: ProducerClone | NotAClone = field(default_factory=NotAClone, kw_only=True)
     design_claim: DesignWorkerClaim | NoDesignWorkerClaim = field(default=NO_DESIGN_WORKER_CLAIM, kw_only=True)
-    code_mode: CodeMode | NoCodeMode = field(default_factory=NoCodeMode, kw_only=True)
     former_names: tuple[str, ...] = field(default=(), kw_only=True)
     ownership: RecordedOwnership | LegacyOwnership = field(default_factory=LegacyOwnership, kw_only=True)
     owner_receipts: tuple[OwnerReceipt, ...] = field(default=(), kw_only=True)
@@ -927,10 +926,6 @@ class StaffRow:
             value["clone_of"] = self.clone_of.source
         if isinstance(self.design_claim, DesignWorkerClaim):
             value["design_claim"] = str(self.design_claim)
-        if isinstance(self.code_mode, CodeMode):
-            if self.kind not in {"unit", "showrunner"}:
-                raise StaffRefused(f"{self.kind} cannot hold code_mode")
-            value["code_mode"] = True
         if self.former_names:
             value["former_names"] = list(self.former_names)
         if isinstance(self.ownership, RecordedOwnership):
@@ -981,10 +976,7 @@ class StaffRow:
         if "clone_of" in fields:
             clone_of = ProducerClone(StaffId(cast(str, fields["clone_of"])))
             known_fields.add("clone_of")
-        code_mode: CodeMode | NoCodeMode = NoCodeMode()
-        if "code_mode" in fields:
-            code_mode = CodeMode()
-            known_fields.add("code_mode")
+        known_fields.add("code_mode")
         invalid: list[str] = []
         for key, fact in (("role", parsed_role), ("home", parsed_home)):
             if isinstance(fact, (KnownWorkerRole, SessionHome)):
@@ -1031,7 +1023,7 @@ class StaffRow:
                    exited=Exited.from_json(fields["exited"]) if "exited" in fields else Active(),
                    resume_pending=ResumePending.from_json(fields["resume_pending"])
                    if "resume_pending" in fields else NoPendingResume(),
-                   clone_of=clone_of, design_claim=design_claim, showrunner_log=showrunner_log, code_mode=code_mode,
+                   clone_of=clone_of, design_claim=design_claim, showrunner_log=showrunner_log,
                    ownership=ownership, owner_receipts=receipts, delivery_receipts=deliveries,
                    pending_deliveries=pending_deliveries,
                    former_names=tuple(checked.get("former_names", ())), unknown_fields=_unknown_fields(fields, known_fields))
@@ -5717,42 +5709,6 @@ def set_worktree(unit: StaffId, worktree: PresentWorktree | RemovedWorktree, *,
     return _publish_staff_location(command, worktree, edit, previous=expected)
 
 
-def set_code_mode(identity: StaffId) -> StaffRow:
-    """Mark a unit or showrunner to launch in Code Mode."""
-    if not is_owner():
-        return _remote_row(["set-code-mode", identity])
-
-    def edit(rows: list[StaffRow]) -> StaffRow:
-        row = _required(rows, identity)
-        if row.kind not in {"unit", "showrunner"}:
-            raise StaffRefused("set-code-mode requires a unit or showrunner")
-        if isinstance(row.code_mode, CodeMode):
-            return row
-        changed = replace(row, code_mode=CodeMode())
-        rows[rows.index(row)] = changed
-        return changed
-
-    return _transaction(edit)
-
-
-def clear_code_mode(identity: StaffId) -> StaffRow:
-    """Remove the Code Mode mark from a unit or showrunner."""
-    if not is_owner():
-        return _remote_row(["clear-code-mode", identity])
-
-    def edit(rows: list[StaffRow]) -> StaffRow:
-        row = _required(rows, identity)
-        if row.kind not in {"unit", "showrunner"}:
-            raise StaffRefused("clear-code-mode requires a unit or showrunner")
-        if isinstance(row.code_mode, NoCodeMode):
-            return row
-        changed = replace(row, code_mode=NoCodeMode())
-        rows[rows.index(row)] = changed
-        return changed
-
-    return _transaction(edit)
-
-
 @dataclass(frozen=True)
 class NoExpectedDocument:
     """The caller did not supply a prior binding."""
@@ -6794,10 +6750,6 @@ def _parser() -> argparse.ArgumentParser:
     _ = producer_top_item.add_argument("--number", required=True, help="a List item number")
     _ = producer_top_item.add_argument("--clear", metavar="REVISION")
     _ = producer_top_item.add_argument("--json", action="store_true")
-    for verb in ("set-code-mode", "clear-code-mode"):
-        code_mode_parser = verbs.add_parser(verb, help=argparse.SUPPRESS)
-        _ = code_mode_parser.add_argument("target")
-        _ = code_mode_parser.add_argument("--json", action="store_true")
     priority_request = verbs.add_parser("settle-priority-request", help=argparse.SUPPRESS)
     _ = priority_request.add_argument("--producer", default="")
     _ = priority_request.add_argument("--number", default="")
@@ -6968,10 +6920,6 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
                                       if arguments.expected_owner_stdin else None,
                                       owner_start=_producer_start_argument(arguments.producer_start),
                                       recover_committed=arguments.recover_committed)
-    if arguments.verb == "set-code-mode":
-        return set_code_mode(StaffId(arguments.target))
-    if arguments.verb == "clear-code-mode":
-        return clear_code_mode(StaffId(arguments.target))
     if arguments.verb == "set-producer-top-item":
         if not (arguments.number.isascii() and arguments.number.isdecimal()):
             raise StaffRefused("--number takes a List item number")

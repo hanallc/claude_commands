@@ -278,11 +278,14 @@ Delegated callers and sessions proved live on the target write nothing.
 
 `move_sessions` uses the same stop and resume functions. All stops and prompt cancellation requests finish before any resumes. A retained request compares its wall-clock cutoff with the prompt's immutable observation-start time. Stall-watch can retire an observation that spans a stop and resume. The next pass reads the resumed prompt again. A prompt first observed after the stop stays. Stall-watch retries a failed retirement. A normal move resumes the member in its own pane on the target account. Each member has a separate result. A selected caller hands off the same batch before any signal. Linux uses a user systemd service. macOS uses a detached process. An optional warning lasts for the requested duration. The detached batch clears `CLAUDE_CODE_SESSION_ID` to prevent another handoff. The shutdown state folder's `logs` directory stores one final line per member.
 
+A move without a pending takeover keeps the session ID.
+It decides the mode from the saved launch alone.
 A move checks for a pending Code Mode takeover for each director, regardless of pause state.
 If the replacement is live and the source is stopped, the resume uses the replacement on its current account.
 The source stays stopped.
 A paused director's source pane can use a live replacement.
 For a pending takeover without a live replacement, start the move from another pane.
+The move retries the saved opening on the target account.
 New takeover openings for paused directors end with the pause notice.
 The restart reports worker restore failures separately after it confirms a takeover.
 If the replacement runs on a different account from the target, the move records the failure and the current account.
@@ -1168,8 +1171,12 @@ The record holds only rows that a restart starts:
 - Set `showrunner.code_mode=true` or `unit.code_mode=true` in `[roles]` in `models.conf` to enable Code Mode for that Claude role.
   A unit uses its qualified setting first, such as `unit.scenic/rails.code_mode=false`.
   A unique unit name can use a bare setting, such as `unit.rails.code_mode=false`, before the role default.
+  The registry accepts only `true` and `false` for this setting.
   Code Mode starts omit Remote Control.
-- Director starts, restarts, resumes, and account moves use the role setting.
+- Director starts and explicit restarts use the role setting.
+  A resume reads the mode from the saved launch.
+  If there is no saved launch, it can read the transcript.
+  The existing `cargo-liner` showrunner defaults to Code Mode when the saved launch has no mode value.
   A Code Mode conversation keeps its session ID.
   When the setting is true, an ordinary conversation starts a new Code Mode session on the same staff row.
   The opening prompt names the old session, its transcript, and the run folder.
@@ -1177,21 +1184,24 @@ The record holds only rows that a restart starts:
 - Accounts exec and terminal relaunch use the configured Claude account for a director.
   They resume a Code Mode conversation under its current ID.
   When Code Mode is on, they pass an ordinary conversation to the takeover in Herdr.
-  Managed `--continue` and `-c` check the director's current transcript.
+  Managed `--continue` and `-c` select the director's current session.
+  Relaunch preserves the producer's Remote Control arguments.
   With `--resume` or `-r`, a session ID selects the transcript and an omitted ID opens Claude's picker.
   Headless `accounts exec --print` uses its usual launch.
 - Promotion and demotion use the destination role setting.
   The Code Mode override stays at its role address after a conversion.
-  Producer and standalone clones keep their fork behavior.
-  A clone of a director uses the standalone destination.
+  A Claude clone keeps the source conversation's mode.
+  A clone of a director creates a standalone staff row.
 - Herdr resume and add-unit resume accept the original ID while a takeover opening is pending.
   A stopped replacement keeps its saved prompt and the link to its source session.
   A stopped replacement uses the saved launch directory and options when available.
   Terminal relaunch and Herdr resume refuse caller options that differ from the saved caller options.
   Promotion and add-unit recover their saved openings when the replacement did not bind.
-  Add-unit requires its own opening to confirm a launch.
+  Add-unit refuses a takeover from another command to keep that command's opening under its original owner.
+  A stopped Code Mode attach reports `ATTACH UNPROVEN` if the replacement has no published unit owner.
   Demotion resumes a live replacement when its takeover receipt identifies the add-unit opening.
-  Herdr uses the saved opening when it cannot read the prompt file.
+  Herdr reports an unreadable prompt file and resumes.
+  If a takeover is pending, Herdr uses its saved opening.
   A direct takeover checks whether it can retire the source pane before it clears the opening.
 - The report names the removed entry and gives the reason.
 - `restart --dry-run` prints the same line with `would leave the restart record` and changes nothing.

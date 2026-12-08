@@ -3533,6 +3533,36 @@ class AccountsTests(unittest.TestCase):
     def test_exec_continue_checks_the_directors_transcript(self) -> None:
         self.check_exec_code_mode_takeover(current_selection="--continue")
 
+    def test_exec_resumes_the_saved_code_mode_without_reading_the_transcript(self) -> None:
+        from scripts.agents import code_mode, member_launch, pane_record
+        from scripts.herdr import pane_launch
+
+        self.login_directory("claude3", "director@example.invalid")
+        home = accounts.account_dir("claude3")
+        row = fixture_member("showrunner", name="runner")
+        row = staff.set_home(row.id, staff.SessionHome(home))
+        transcript = home / "projects" / "fixture" / f"{row.current_session}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        atomic_file.write_text_atomic(transcript, "{\n")
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf",
+                           {"roles": {"showrunner.runner.code_mode": "true"}}, update=True)
+        configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label("claude3", "claude"),
+            member_launch.ModelId("opus"), member_launch.Effort("high"), home)
+        entry = pane_record.launch("w1:p1", row.current_session, str(self.root), {
+            "CLAUDE_CONFIG_DIR": str(home), code_mode.CODE_MODE_ENV: "1",
+        }, ["claude", "-n", row.name])
+        publication = pane_launch.LaunchPublication(self.root / "panes.json", entry)
+        with (patch.object(member_launch, "configured_launch", return_value=configured),
+              patch.object(pane_record, "publication_for_session", return_value=publication),
+              patch.object(code_mode, "transcript_mode", side_effect=AssertionError("parsed saved launch")),
+              patch.object(sys.stdin, "isatty", return_value=False),
+              patch.object(os, "execvpe") as executed):
+            self.assertEqual(self.run_cli("exec", "claude3", "--resume", row.current_session), (0, "", ""))
+        _program, arguments, environment = cast(tuple[str, list[str], dict[str, str]], executed.call_args.args)
+        self.assertEqual(arguments[-4:], ["--resume", row.current_session, "-n", row.name])
+        self.assertNotIn("--remote-control", arguments)
+        self.assertEqual(environment[code_mode.CODE_MODE_ENV], "1")
+
     def test_exec_bare_resume_keeps_the_native_picker(self) -> None:
         from scripts.agents import code_mode, member_launch
 

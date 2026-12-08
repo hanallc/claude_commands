@@ -2074,7 +2074,7 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                     and session_folder.claude_starts_session(arguments)):
                 from scripts.agents import code_mode
 
-                if environment.get(PROBE_ENV) != "1":
+                if environment.get(PROBE_ENV) != "1" and environment.get("RELAUNCH_PROMPT_DELIVERY") != "pane":
                     code_mode.ensure_launch(environment)
                 launch = session_folder.claude_launch(arguments)
                 environment = scope.enter_context(session_folder.prepare_launch(launch, environment, Path.cwd(), member=member))

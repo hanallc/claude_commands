@@ -10,7 +10,7 @@ from time import monotonic
 from typing import Literal
 from urllib.parse import quote
 
-from scripts.agents import member_launch, pane_record, producer_creation, producer_lifecycle, remote, stop_resume
+from scripts.agents import code_mode, member_launch, pane_record, producer_creation, producer_lifecycle, remote, stop_resume
 from scripts.herdr import herdr, herdr_types, pane_launch
 from scripts.lib import build_folders, claude_flags, models_registry, session_footer
 from scripts.message import sessions
@@ -139,7 +139,8 @@ def _live_settings(source: CloneSource, client: herdr.Herdr, home: Path) -> mode
     return models_registry.LaunchSettings(source.kind, model, effort, "")
 
 
-def _arguments(source: CloneSource, settings: models_registry.LaunchSettings, name: str) -> list[str]:
+def _arguments(source: CloneSource, settings: models_registry.LaunchSettings, name: str, *,
+               mode: staff.CodeMode | staff.NoCodeMode = pane_record.NORMAL_CLAUDE_RESUME) -> list[str]:
     if isinstance(source.producer_clone, staff.ProducerClone):
         prompt = (f"You are {name}, a clone of {source.name}. "
                   f"Do not continue the ongoing work of {source.name}. "
@@ -152,9 +153,10 @@ def _arguments(source: CloneSource, settings: models_registry.LaunchSettings, na
         return member_launch.codex_command(("--", prompt), operation="fork", identity=source.identity,
             settings=settings).arguments
     launched = claude_flags.parse_claude_arguments(source.launch.arguments)
+    naming_mode = pane_record.NORMAL_CLAUDE_RESUME if isinstance(source.producer_clone, staff.ProducerClone) else mode
     arguments = pane_record.claude_conversation_arguments(source.identity, name,
         pane_record.ClaudeResumeSettings(settings.model, settings.effort),
-        launched.plugin_directories, remote_control=True, fork=True)
+        launched.plugin_directories, remote_control=True, fork=True, mode=naming_mode)
     return [*arguments, "--", prompt]
 
 
@@ -345,16 +347,23 @@ def run(reference: str, name: str) -> int:
             prepared = replace(prepared, env=configuration.environment(prepared.env))
         else:
             settings = _live_settings(source, client, home)
+        mode: staff.CodeMode | staff.NoCodeMode = staff.NoCodeMode()
+        if source.kind == "claude":
             owner = record.by_current_session(source.identity)
-            if source.kind == "claude" and owner is not None and owner.kind in ("unit", "showrunner"):
-                from scripts.agents import code_mode
-
-                # Director clones start as standalone sessions.
-                prepared = replace(prepared, env=code_mode.launch_environment(staff.NoCodeMode(), prepared.env),
-                                   unset_environment=prepared.unset_environment | {code_mode.CODE_MODE_ENV})
+            saved_environment: dict[str, str] | None = source.launch.process.environment
+            if code_mode.CODE_MODE_ENV not in saved_environment:
+                publication = pane_record.publication_for_session(source.identity, record=record)
+                saved_environment = publication.entry["environment"] if publication is not None else None
+            mode = code_mode.resume_mode(owner, source.identity, saved_environment, home)
+            launch_environment = code_mode.launch_environment(mode, prepared.env)
+            code_mode.ensure_launch(launch_environment)
+            unset = prepared.unset_environment
+            unset = (unset - {code_mode.CODE_MODE_ENV} if isinstance(mode, staff.CodeMode)
+                     else unset | {code_mode.CODE_MODE_ENV})
+            prepared = replace(prepared, env=launch_environment, unset_environment=unset)
         if client.foreground_launch(source.pane, source.kind) != source.launch:
             raise ValueError(f"{reference}: source changed before the fork")
-        arguments = _arguments(source, settings, name)
+        arguments = _arguments(source, settings, name, mode=mode)
         launched = herdr.launch_prepared_agent(client.session, herdr.ForkTab(source.pane, name), prepared,
             source.kind, arguments, herdr.NoOpeningPrompt(), 90_000, agent=name, client=client)
         if isinstance(launched.outcome, herdr.PromptNotSubmitted):

@@ -166,36 +166,6 @@ class NativeRuntimeIdentityTests(StaffCommandTestCase):
                 self.assertNotIn("unit_type", decoded.unknown_fields)
                 self.assertEqual(staff.unit_command(decoded), f"/unit:{unit_type}")
 
-    def test_code_mode_mark_sets_clears_and_round_trips(self) -> None:
-        runner, unit, worker = self.tree()
-        producer = fixture_member("producer", name="code-mode-producer")
-        for row in (unit, runner):
-            with self.subTest(kind=row.kind):
-                self.assertNotIn("code_mode", row.to_json())
-                marked = staff.set_code_mode(row.id)
-                self.assertEqual(marked.code_mode, staff.CodeMode())
-                self.assertIs(marked.to_json()["code_mode"], True)
-                self.assertEqual(staff.StaffRow.from_json(marked.to_json()), marked)
-                self.assertEqual(staff.authority_snapshot().by_id(row.id), marked)
-                self.assertEqual(staff.set_code_mode(row.id), marked)
-                cleared = staff.clear_code_mode(row.id)
-                self.assertEqual(cleared.code_mode, staff.NoCodeMode())
-                self.assertNotIn("code_mode", cleared.to_json())
-                self.assertEqual(staff.authority_snapshot().by_id(row.id), cleared)
-                self.assertEqual(staff.clear_code_mode(row.id), cleared)
-        for row in (producer, worker):
-            with self.subTest(kind=row.kind):
-                with self.assertRaises(staff.StaffRefused):
-                    _ = staff.set_code_mode(row.id)
-                with self.assertRaisesRegex(staff.StaffRefused, "clear-code-mode requires a unit or showrunner"):
-                    _ = staff.clear_code_mode(row.id)
-                with self.assertRaisesRegex(staff.StaffRefused, "cannot hold code_mode"):
-                    _ = replace(row, code_mode=staff.CodeMode()).to_json()
-        for row, value in ((unit, False), (unit, "yes"), (runner, False), (producer, True), (worker, True)):
-            with (self.subTest(kind=row.kind, value=value),
-                  self.assertRaisesRegex(staff.StaffUnreadable, "invalid code_mode")):
-                _ = staff.StaffRow.from_json({**row.to_json(), "code_mode": value})
-
     def test_old_unit_defaults_to_direct_and_writes_the_type_on_change(self) -> None:
         _, unit, _ = self.tree()
         document = cast(dict[str, object], json.loads(self.staff_file.read_text()))
@@ -3240,8 +3210,6 @@ class StaffTests(StaffCommandTestCase):
                               "--runtime-id", fixture_runtime_id("cli-sdlc"))
         showrunner = staff.by_path("sdlc")
         assert showrunner is not None
-        _ = staff.set_code_mode(showrunner.id)
-        self.assertEqual(self.assert_rerun("clear-code-mode", showrunner.id), showrunner.to_json())
         _ = self.assert_rerun("ensure", "unit", "--name", "models", "--parent", showrunner.id,
                               "--runtime-id", fixture_runtime_id("cli-models"))
         unit = staff.by_path("sdlc/models")

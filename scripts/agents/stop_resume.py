@@ -210,6 +210,13 @@ def code_mode_opening(row: StaffRow, record: StaffSnapshot, folder: Path, home: 
         text += "\n" + (pause_notice or paused_message(row.paused))
     if extra_prompt:
         text += "\n\n" + extra_prompt
+    return record_director_opening(row, home, text, source_pane)
+
+
+def record_director_opening(row: StaffRow, home: Path, text: str,
+                            source_pane: code_mode.TakeoverSourcePane | code_mode.NoTakeoverSourcePane
+                            ) -> herdr.OpeningPrompt:
+    """Bind the replacement before it receives the opening."""
     since = datetime.now(timezone.utc)
     path = _director_opening_path(row)
 
@@ -249,7 +256,9 @@ def director_resume_opening(row: StaffRow | None, record: StaffSnapshot, folder:
         if _takeover_pending(row):
             raise OSError(f"{row.name}: a takeover remains pending. Run agents resume {row.id}.")
     source_home = row.home if row is not None and isinstance(row.home, staff.SessionHome) else staff.SessionHome(home)
-    switch = code_mode.session_switch(session, source_home)
+    publication = pane_record.publication_for_session(session, record=record)
+    saved = publication.entry["environment"] if publication is not None else None
+    switch = code_mode.session_switch(session, source_home, row=row, saved=saved)
     if isinstance(switch, code_mode.TranscriptUnavailable):
         raise OSError(" ".join(switch.reason.splitlines()))
     if isinstance(switch, code_mode.ResumeConversation):
@@ -257,7 +266,6 @@ def director_resume_opening(row: StaffRow | None, record: StaffSnapshot, folder:
     if row is None:
         return replace(opening, text=_takeover_text(opening.text, session, switch.transcript, "none"),
                        transcript=herdr.SessionTranscript(home, ""))
-    publication = pane_record.publication_for_session(session, record=record)
     takeover = code_mode_opening(row, record, folder, home, switch, source_pane=takeover_source_pane(publication))
 
     def publish(transcript: herdr.SessionTranscript) -> None:
@@ -2185,7 +2193,8 @@ def _pane_environment(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
         names = _resume_names.get()
         record = (LaunchNames.read() if isinstance(names, LaunchNamesNotRead) else names).tab_record
         row = record.by_member_reference(pane_launch.reference_id(entry))
-        if configuration is not None and row is not None and row.kind in ("unit", "showrunner"):
+        if (isinstance(_move_resume.get(), ResumeOutsideMove) and configuration is not None
+                and row is not None and row.kind in ("unit", "showrunner")):
             mode = code_mode.member_mode(row, record, configuration)
         if isinstance(mode, staff.NoCodeMode):
             mode = pane_record.claude_resume_mode(entry, record)
@@ -2226,7 +2235,10 @@ def _pane_command(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, ac
                 _ = settings_environment.pop("CLAUDE_CONFIG_DIR", None)
             elif not settings_environment.get("CLAUDE_CONFIG_DIR") and not isinstance(implicit, pane_launch.ImplicitClaudeHome):
                 settings_environment["CLAUDE_CONFIG_DIR"] = str(_launch_home(entry).path)
-            code_mode.ensure_launch(settings_environment)
+            if isinstance(_move_resume.get(), MoveResume):
+                code_mode.prepare_move(settings_environment)
+            else:
+                code_mode.ensure_launch(settings_environment)
         trust = (herdr.ClaudeTrustFile(implicit.settings_file) if isinstance(implicit, pane_launch.ImplicitClaudeHome)
                  else Path(environment.get("CLAUDE_CONFIG_DIR") or _launch_home(entry).path))
         herdr.trust_claude_launch(Path(entry["cwd"]), trust)
@@ -2271,7 +2283,10 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
             environment.update(prepared.variables)
             trust = Path(environment.get("CLAUDE_CONFIG_DIR") or _launch_home(entry).path)
         environment = code_mode.launch_environment(mode, environment)
-        code_mode.ensure_launch(environment)
+        if isinstance(_move_resume.get(), MoveResume):
+            code_mode.prepare_move(environment)
+        else:
+            code_mode.ensure_launch(environment)
         herdr.trust_claude_launch(Path(entry["cwd"]), trust)
     else:
         environment = member_launch.codex_command(environment=environment,
@@ -2833,13 +2848,14 @@ def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_la
                             keep_workers: bool, paused_director: bool, pending: bool, same_pane_continuation: bool,
                             began: float) -> ResumeResult | ResumeInPane:
     identity = row.current_session
+    move = _move_resume.get()
     switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT
     director = kind == "claude" and row.kind in ("unit", "showrunner")
     mode = (code_mode.member_mode(row, record, configuration)
-            if director and configuration is not None else staff.NoCodeMode())
+            if director and configuration is not None and isinstance(move, ResumeOutsideMove) else staff.NoCodeMode())
     if entry is not None and isinstance(mode, staff.CodeMode) and not pending:
         home = pane_launch.config_home(entry, record=record)
-        reading = code_mode.switch_for(row, home, mode)
+        reading = code_mode.switch_for(row, home, mode, entry["environment"])
         if isinstance(reading, code_mode.TranscriptUnavailable):
             return ResumeFailed(identity, " ".join(reading.reason.splitlines()))
         switch = reading
@@ -2848,9 +2864,11 @@ def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_la
         return ResumeInPane.CURRENT
     from scripts.agents import restart
 
-    move = _move_resume.get()
-    start_row = (restart.start_row if configuration is None
-                 else partial(restart.start_row, configuration=configuration))
+    start_row = restart.start_row
+    if row.kind == "producer" and configuration is not None:
+        start_row = partial(start_row, configuration=configuration)
+    if isinstance(move, MoveResume):
+        start_row = partial(start_row, preserve_mode=True)
     if paused_director:
         accounts_moved = move.account_notice(to) if isinstance(move, MoveResume) else NO_ACCOUNT_MOVE
         notice = resume_message(why, pause=row.paused, backend=kind, move=accounts_moved)
@@ -3053,7 +3071,8 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             kind = pane_launch.saved_kind(entry)
         else:
             kind = pane_launch.current_kind(row) if row is not None else "claude"
-        if kind == "claude" and row is not None and row.kind in ("unit", "showrunner"):
+        if (kind == "claude" and row is not None and row.kind in ("unit", "showrunner")
+                and isinstance(move, ResumeOutsideMove)):
             configuration = models_registry.optional_launch_snapshot()
         codex_launch = _paused_codex_move_launch(row, kind, (to or "") if paused_move else "")
         if entry is None and row is not None and not pending and isinstance(codex_launch, member_launch.ConfiguredLaunch):

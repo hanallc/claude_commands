@@ -123,6 +123,22 @@ def role_row_key(row: RegistryRow) -> RoleKey | None:
     return None
 
 
+class InvalidCodeMode(ValueError):
+    """A registry row has an invalid Code Mode value."""
+
+
+def _validate_role_value(row: RegistryRow, key: RoleKey) -> None:
+    if key.setting == "code_mode" and row.value not in ("true", "false"):
+        raise InvalidCodeMode(f"[roles] {row.key}: expected true or false, got {row.value!r}")
+
+
+def validate_code_mode(text: str) -> None:
+    """Check Code Mode rows before a save or publication."""
+    for row in records(text):
+        if row.section == "roles" and row.key.endswith(".code_mode"):
+            _validate_role_value(row, parse_role_key(row.key))
+
+
 def configuration_rows(text: str) -> tuple[RegistryRow, ...]:
     """Read the installed and current settings at their current addresses."""
     other: list[RegistryRow] = []
@@ -133,6 +149,7 @@ def configuration_rows(text: str) -> tuple[RegistryRow, ...]:
         if key is None:
             other.append(row)
         else:
+            _validate_role_value(row, key)
             if "=" not in row.line.partition("#")[0]:
                 raise ValueError(f"missing value separator for role key {row.key!r}")
             encoded = key.encoded()

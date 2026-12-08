@@ -1950,7 +1950,7 @@ class StopResumeTests(unittest.TestCase):
                         nonlocal started
                         self.assertEqual((member, membership, client, target_account),
                                          (row, record, self.client, target or ""))
-                        self.assertEqual(configuration, launch_configuration)
+                        self.assertEqual(configuration, launch_configuration if row_kind == "producer" else None)
                         started = True
                         return "w1:p2"
 
@@ -1980,8 +1980,11 @@ class StopResumeTests(unittest.TestCase):
                         self.assertEqual(result, stop_resume.ClaudeUp(identity, "w1:p2", expected))
                         assert isinstance(result, stop_resume.ClaudeUp)
                         self.assertEqual(result.start_state, ClaudeStartState.STARTED)
-                        start.assert_called_once_with(row, record, self.client, target_account=target or "",
-                                                      configuration=launch_configuration)
+                        if row_kind == "producer":
+                            start.assert_called_once_with(row, record, self.client, target_account=target or "",
+                                                          configuration=launch_configuration)
+                        else:
+                            start.assert_called_once_with(row, record, self.client, target_account=target or "")
 
     def test_resume_without_a_staff_row_or_pane_record_finds_no_session(self) -> None:
         identity = self.entry["session_id"]
@@ -2020,8 +2023,7 @@ class StopResumeTests(unittest.TestCase):
                 else:
                     start_pane.assert_not_called()
                     start_row.assert_called_once_with(row, record, self.client,
-                        configuration=models_registry.optional_launch_snapshot(), target_account="",
-                        worker_scope=restart.WorkerRestartScope.SELECTED_ROWS)
+                        target_account="", worker_scope=restart.WorkerRestartScope.SELECTED_ROWS)
 
     def test_stopped_paused_director_receives_the_notice_with_or_without_a_saved_pane(self) -> None:
         identity = staff.StaffId(self.entry["session_id"])
@@ -4005,7 +4007,6 @@ class StopResumeTests(unittest.TestCase):
         row = fixture_member("showrunner", name="alpha", runtime_id=self.entry["session_id"],
                              doc=staff.LiveDoc(remote.local_machine(), document))
         _ = staff.set_home(row.id, staff.SessionHome(self.root / ".claude3"))
-        _ = staff.set_code_mode(row.id)
         transcript = self.root / ".claude3/projects/fixture" / f"{row.current_session}.jsonl"
         _ = transcript.write_text('{"type":"repl-mode","replMode":true}\n', encoding="utf-8")
         paused = staff.pause(str(row.id), "review", keep_workers=True)
@@ -4052,7 +4053,6 @@ class StopResumeTests(unittest.TestCase):
                                      doc=staff.LiveDoc(remote.local_machine(), document))
                 home = case.root / ".claude3"
                 _ = staff.set_home(row.id, staff.SessionHome(home))
-                _ = staff.set_code_mode(row.id)
                 row = staff.pause(row.id, "review")
                 projects = home / "projects/fixture"
                 source = projects / f"{row.current_session}.jsonl"
@@ -6642,14 +6642,17 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(self.client.closed, [])
         self.assertEqual(self.client.started, [])
 
-    def test_resume_uses_code_mode_from_the_transcript_and_prepares_the_account(self) -> None:
+    def test_resume_uses_code_mode_from_the_launch_and_prepares_the_account(self) -> None:
         account_home = self.root / ".claude3"
         transcript = account_home / "projects" / "fixture" / f"{self.entry['session_id']}.jsonl"
         _ = transcript.write_text('{"type":"repl-mode","replMode":true}\n', encoding="utf-8")
+        self.entry["environment"][code_mode.CODE_MODE_ENV] = "1"
+        pane_record.write("agents", self.entry)
         settings = account_home / ".claude.json"
         original = cast(dict[str, object], json.loads(settings.read_text(encoding="utf-8")))
 
-        result = stop_resume.resume("alpha", why="maintenance")
+        with patch.object(code_mode, "transcript_mode", side_effect=AssertionError("parsed saved launch")):
+            result = stop_resume.resume("alpha", why="maintenance")
 
         self.assertEqual(result, stop_resume.ClaudeUp(self.entry["session_id"], "w1:p2", "claude3"))
         self.start.assert_called_once()
@@ -6674,7 +6677,7 @@ class StopResumeTests(unittest.TestCase):
         _ = staff.set_home(row.id, staff.SessionHome(account_home))
         registry = models_registry.registry_path()
         _ = write_registry(registry, {"roles": {"showrunner.code_mode": "true"}}, update=True)
-        self.entry["environment"][code_mode.CODE_MODE_ENV] = "0"
+        self.entry["environment"][code_mode.CODE_MODE_ENV] = "1"
         pane_record.write("agents", self.entry)
         with patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""}):
             result = stop_resume.resume("alpha", why="maintenance")
@@ -7122,7 +7125,9 @@ class StopResumeTests(unittest.TestCase):
         row = fixture_member("showrunner", name=name, runtime_id=self.entry["session_id"],
                              doc=staff.LiveDoc(remote.local_machine(), document))
         _ = staff.set_home(row.id, staff.SessionHome(self.root / ".claude3"))
-        return staff.set_code_mode(row.id)
+        current = staff.by_id(row.id)
+        assert current is not None
+        return current
 
     def test_move_keeps_the_live_takeover_on_its_account_and_does_not_start_the_source(self) -> None:
         cases = (
@@ -7266,6 +7271,7 @@ class StopResumeTests(unittest.TestCase):
 
         with (patch.dict(os.environ, {"HERDR_PANE_ID": ""}),
               patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              patch.object(code_mode, "transcript_mode", side_effect=AssertionError("parsed during pending move")),
               patch.object(herdr, "launch_prepared_agent", side_effect=launch) as started,
               patch.object(self.client, "remember_row_tab"),
               patch.object(restart, "_restore_workers", return_value=()) as restore,
@@ -7366,47 +7372,30 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(command[command.index("--resume") + 1], row.current_session)
         self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["requested", "confirmed"])
 
-    def test_move_checks_the_replacement_identity_with_or_without_a_saved_pane(self) -> None:
-        for saved_pane in (True, False):
-            with self.subTest(saved_pane=saved_pane), ExitStack() as scope:
+    def test_move_keeps_the_id_and_mode_with_an_unreadable_transcript(self) -> None:
+        cases = (("alpha", "true", False), ("alpha", "false", True),
+                 ("cargo-liner", "", False), ("cargo-liner", "true", False))
+        for name, configured, saved_code_mode in cases:
+            with self.subTest(name=name, configured=configured, saved_code_mode=saved_code_mode), ExitStack() as scope:
                 case = set_up_fixture(scope.callback, StopResumeTests())
-                case.check_move_starts_role_takeover(saved_pane)
-
-    def check_move_starts_role_takeover(self, saved_pane: bool) -> None:
-        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
-        document = self.root / "production.md"
-        _ = document.write_text("# Fixture production\n")
-        source = self.entry["session_id"]
-        row = fixture_member("showrunner", name="alpha", runtime_id=source,
-                             doc=staff.LiveDoc(remote.local_machine(), document))
-        home = self.root / ".claude3"
-        row = staff.set_home(row.id, staff.SessionHome(home))
-        transcript = home / "projects" / "fixture" / f"{source}.jsonl"
-        _ = transcript.write_text('{"type":"repl-mode","replMode":false}\n')
-        _ = write_registry(models_registry.registry_path(), {"roles": {"showrunner.alpha.code_mode": "true"}},
-                           update=True)
-        fresh = staff.native_id(fixture_runtime_id("move-code-mode-takeover"))
-
-        def start(member: staff.StaffRow, record: staff.StaffSnapshot, _client: herdr.Herdr, *,
-                  target_account: str, configuration: models_registry.LaunchModelConfiguration,
-                  source_switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT,
-                  **_options: object) -> str:
-            self.assertEqual(member.id, row.id)
-            self.assertEqual(target_account, "claude4")
-            self.assertEqual(code_mode.member_mode(member, record, configuration), staff.CodeMode())
-            self.assertEqual(source_switch, code_mode.CodeModeSwitch(transcript) if saved_pane else code_mode.ResumeConversation.CURRENT)
-            _ = staff.update_current_session(row.current_session, fresh, home=staff.SessionHome(self.root / ".claude4"))
-            self.launched.add(fresh)
-            return "w1:p2"
-
-        with ExitStack() as scope:
-            if not saved_pane:
-                _ = scope.enter_context(patch.object(pane_record, "publication_for_session", return_value=None))
-            started = scope.enter_context(patch.object(restart, "start_row", side_effect=start))
-            result = stop_resume.move(row.id, "claude4", why="account move")
-        self.assertEqual(result, stop_resume.ClaudeUp(fresh, "w1:p2", "claude4"), repr(result))
-        started.assert_called_once()
-        self.start.assert_not_called()
+                row = case._code_mode_move_director(name)
+                home = case.root / ".claude3"
+                transcript = home / "projects/fixture" / f"{row.current_session}.jsonl"
+                _ = transcript.write_text("{\n", encoding="utf-8")
+                if configured:
+                    _ = write_registry(models_registry.registry_path(),
+                        {"roles": {f"showrunner.{name}.code_mode": configured}}, update=True)
+                if saved_code_mode:
+                    case.entry["environment"][code_mode.CODE_MODE_ENV] = "1"
+                    pane_record.write("agents", case.entry)
+                with patch.object(code_mode, "transcript_mode", side_effect=AssertionError("parsed during move")):
+                    result = stop_resume.move(row.id, "claude4", why="account move")
+                self.assertEqual(result, stop_resume.ClaudeUp(row.current_session, "w1:p2", "claude4"), repr(result))
+                command = case._typed(cast(tuple[str, ...], case.start.call_args.args))
+                self.assertEqual(command[command.index("--resume") + 1], row.current_session)
+                expected_code_mode = saved_code_mode or name == "cargo-liner"
+                self.assertEqual(f"{code_mode.CODE_MODE_ENV}=1" in command, expected_code_mode)
+                self.assertEqual("--remote-control" in command, not expected_code_mode)
 
     def test_paused_move_prompts(self) -> None:
         for backend, source, target, route in (

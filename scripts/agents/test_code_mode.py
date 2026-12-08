@@ -12,7 +12,7 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.agents import code_mode
-from scripts.lib import models_registry
+from scripts.lib import file_lock, models_registry
 from scripts.production import staff
 
 
@@ -36,7 +36,7 @@ class CodeModeTests(unittest.TestCase):
     def test_role_mode_reads_the_registry_setting(self) -> None:
         path = self.home / "models.conf"
         _ = path.write_text(
-            "[roles]\nunit.code_mode=true\nunit.cargo-liner.code_mode=false\nunit.invalid.code_mode=on\n",
+            "[roles]\nunit.code_mode=true\nunit.cargo-liner.code_mode=false\n",
             encoding="utf-8",
         )
         configuration = models_registry.launch_snapshot({"MODELS_CONFIG_FILE": str(path), "HOME": str(self.home)})
@@ -44,9 +44,12 @@ class CodeModeTests(unittest.TestCase):
         self.assertEqual(code_mode.role_mode("unit", ("cargo-liner",), configuration), staff.NoCodeMode())
         self.assertEqual(code_mode.role_mode("showrunner", ("demo",), configuration), staff.NoCodeMode())
         self.assertEqual(code_mode.role_mode("producer", ("demo",), configuration), staff.NoCodeMode())
-        with redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(code_mode.role_mode("unit", ("invalid",), configuration), staff.NoCodeMode())
-        self.assertIn("unit.invalid.code_mode: expected true or false", errors.getvalue())
+    def test_installed_registry_without_roles_keeps_ordinary_starts(self) -> None:
+        path = self.home / "models.conf"
+        _ = path.write_text("[production.claude]\ndirector=opus:high\n", encoding="utf-8")
+        configuration = models_registry.launch_snapshot({"MODELS_CONFIG_FILE": str(path), "HOME": str(self.home)})
+        self.assertEqual(code_mode.role_mode("unit", ("demo",), configuration), staff.NoCodeMode())
+        self.assertEqual(code_mode.role_mode("showrunner", ("demo",), configuration), staff.NoCodeMode())
 
     def test_unit_addresses_use_the_production_and_unit_names(self) -> None:
         path = self.home / "models.conf"
@@ -105,11 +108,11 @@ class CodeModeTests(unittest.TestCase):
         assert isinstance(mode, code_mode.TranscriptUnavailable)
         self.assertIn("invalid JSON on line 2", mode.reason)
 
-    def test_conversation_mode_ignores_the_staff_mark(self) -> None:
+    def test_conversation_mode_uses_the_launch_record(self) -> None:
         self.write_transcript({"type": "repl-mode", "replMode": False})
         row = staff.StaffRow(staff.StaffId("fixture-unit"), "unit", "fixture", staff.STAFF_ROOT,
                              current_session=staff.StaffId(self.session),
-                             code_mode=staff.CodeMode(), home=staff.SessionHome(self.home))
+                             home=staff.SessionHome(self.home))
         self.assertIsInstance(code_mode.resume_mode(row, self.session, {}), staff.NoCodeMode)
         self.assertIsInstance(code_mode.resume_mode(row, self.session, {code_mode.CODE_MODE_ENV: "1"}),
                               staff.CodeMode)
@@ -125,7 +128,7 @@ class CodeModeTests(unittest.TestCase):
         self.write_transcript({"type": "repl-mode", "replMode": True})
         with (patch.object(code_mode, "transcript_lines", side_effect=PermissionError("fixture denied\nread")),
               redirect_stderr(io.StringIO()) as errors):
-            mode = code_mode.resume_mode(None, self.session, {}, self.home)
+            mode = code_mode.resume_mode(None, self.session, None, self.home)
         self.assertIsInstance(mode, staff.NoCodeMode)
         self.assertEqual(errors.getvalue().splitlines(),
                          [f"anomaly: {self.session}: Code Mode transcript {self.transcript}: fixture denied read"])
@@ -143,6 +146,16 @@ class CodeModeTests(unittest.TestCase):
                          ["-n", "fixture"])
         self.assertEqual(code_mode.launch_form(staff.NoCodeMode(), "fixture", remote_control=True),
                          ["-n", "fixture", "--remote-control", "fixture"])
+
+    def test_move_prepares_code_mode_without_waiting_for_the_settings_lock(self) -> None:
+        path = self.home / ".claude.json"
+        _ = path.write_text("{}")
+        environment = {"CLAUDE_CONFIG_DIR": str(self.home), code_mode.CODE_MODE_ENV: "1"}
+        with file_lock.claude_config_lock(path):
+            code_mode.prepare_move(environment)
+            self.assertEqual(path.read_text(), "{}")
+        code_mode.prepare_move(environment)
+        self.assertEqual(json.loads(path.read_text()), dict.fromkeys(code_mode.START_SCREEN_KEYS, True))
 
     def test_start_screen_keys_keep_other_account_settings(self) -> None:
         path = self.home / ".claude.json"

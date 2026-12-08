@@ -197,10 +197,6 @@ def _require_saved_takeover_options(name: str, pending: code_mode.PendingDirecto
         expected = saved.options if saved.caller_options is None else saved.caller_options
         if options == expected:
             return
-        # Older Herdr receipts included the generated window at the end of the options.
-        if (saved.caller_options is None and saved.options[-2:-1] == ["--autocompact"]
-                and options == saved.options[:-2] and "--autocompact" not in claude_flags.parse_claude_flags(options).values):
-            return
     raise OSError(f"{name}: launch options differ from the pending takeover. "
                   "To use the saved options, retry without launch options.")
 
@@ -234,15 +230,12 @@ def director_command(row: staff.StaffRow, record: staff.StaffSnapshot, arguments
     if reference:
         home = (row.home if isinstance(row.home, staff.SessionHome)
                 else staff.SessionHome(Path(environment.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")))
-        reading = code_mode.session_switch(row.current_session, home)
-        if isinstance(reading, code_mode.ResumeConversation):
-            mode = staff.CodeMode()
-        elif isinstance(mode, staff.CodeMode):
-            switch = reading
-        elif isinstance(reading, code_mode.TranscriptUnavailable):
-            publication = pane_record.publication_for_session(row.current_session, record=record)
-            if publication is not None and publication.entry["environment"].get(code_mode.CODE_MODE_ENV) == "1":
-                mode = staff.CodeMode()
+        publication = pane_record.publication_for_session(row.current_session, record=record)
+        saved = publication.entry["environment"] if publication is not None else None
+        if isinstance(mode, staff.CodeMode):
+            switch = code_mode.switch_for(row, home, mode, saved)
+        else:
+            mode = code_mode.resume_mode(row, row.current_session, saved, home.path)
     if isinstance(switch, code_mode.TranscriptUnavailable):
         raise OSError(f"{row.name}: {' '.join(switch.reason.splitlines())}")
     if isinstance(switch, code_mode.CodeModeSwitch):
@@ -386,16 +379,13 @@ def _launch(verb: str, arguments: list[str]) -> int:
         else:
             config_dir = selected.dir
             pane_environment = account.named_account_environment(config_dir)
-    def read_opening(*, pending: bool = False) -> herdr.OpeningPrompt | herdr.NoOpeningPrompt:
-        if not options.prompt_file:
-            return herdr.NoOpeningPrompt()
+    opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt = herdr.NoOpeningPrompt()
+    if options.prompt_file:
         try:
-            return herdr.OpeningPrompt(Path(options.prompt_file).read_text(),
-                                       herdr.SessionTranscript(config_dir, options.session_id))
+            opening = herdr.OpeningPrompt(Path(options.prompt_file).read_text(),
+                                          herdr.SessionTranscript(config_dir, options.session_id))
         except (OSError, UnicodeError) as error:
-            if pending:
-                return herdr.NoOpeningPrompt()
-            raise OSError(f"{options.name}: prompt file is unreadable: {error}") from error
+            print(f"herdr_sessions: {options.name}: prompt file is unreadable: {error}", file=sys.stderr)
     shared = herdr.shared_session()
     _ = herdr.restore_server(shared, SERVER_RESTORE_TIMEOUT_MS, session_kind=session_kind)
     panes = herdr.Herdr(shared).panes()
@@ -436,7 +426,6 @@ def _launch(verb: str, arguments: list[str]) -> int:
                         raise ValueError(f"{owner.name}: the staff row changed before launch")
                     pending = stop_resume.pending_director_opening(owner)
                 if isinstance(pending, code_mode.PendingDirectorOpening):
-                    opening = read_opening(pending=True)
                     if (isinstance(opening, herdr.OpeningPrompt) and opening.text
                             and not pending.text.endswith("\n\n" + opening.text)):
                         raise OSError(f"{owner.name}: the pending takeover has different opening text")
@@ -452,14 +441,20 @@ def _launch(verb: str, arguments: list[str]) -> int:
             if member is not None and member.kind != "session":
                 claude_arguments.extend(models_registry.compact_window_arguments(
                     member.kind, session_id=options.session_id, configuration=configuration))
-            opening = read_opening()
             if owner is not None and is_director:
+                from scripts.agents import pane_record
+
+                home = owner.home if isinstance(owner.home, staff.SessionHome) else staff.SessionHome(config_dir)
+                publication = pane_record.publication_for_session(owner.current_session, record=record)
+                saved = publication.entry["environment"] if publication is not None else None
                 if isinstance(mode, staff.CodeMode):
-                    home = owner.home if isinstance(owner.home, staff.SessionHome) else staff.SessionHome(config_dir)
-                    reading = code_mode.switch_for(owner, home, mode)
+                    reading = code_mode.switch_for(owner, home, mode, saved)
                     if isinstance(reading, code_mode.TranscriptUnavailable):
                         raise OSError(" ".join(reading.reason.splitlines()))
                     switch = reading
+                else:
+                    mode = code_mode.resume_mode(owner, owner.current_session, saved, home.path)
+                if isinstance(mode, staff.CodeMode):
                     environment = code_mode.launch_environment(mode, prepared.env)
                     prepared = replace(prepared, env=environment, unset_environment=prepared.unset_environment - {code_mode.CODE_MODE_ENV})
                     code_mode.ensure_launch(environment)
@@ -479,27 +474,22 @@ def _launch(verb: str, arguments: list[str]) -> int:
                     kind="claude", agent=name, agent_arguments=claude_arguments, opening=opening, timeout_ms=90_000,
                     configured=configured)
     elif owner is not None and owner.kind == "unit":
-        opening = read_opening()
         prepared = herdr.prepare_session_environment("", str(folder), pane_environment, frozenset(unset_variables))
         if isinstance(prepared, herdr.nix_env.Refused):
             raise herdr_types.HerdrFailure(prepared.reason)
         configuration = models_registry.optional_launch_snapshot(prepared.env)
         mode = code_mode.member_mode(owner, record, configuration)
-        environment = code_mode.launch_environment(mode, prepared.env)
-        unset = prepared.unset_environment
         if isinstance(mode, staff.CodeMode):
+            environment = code_mode.launch_environment(mode, prepared.env)
             code_mode.ensure_launch(environment)
             claude_arguments = code_mode.fresh_arguments(claude_arguments)
-            unset -= {code_mode.CODE_MODE_ENV}
-        else:
-            unset |= {code_mode.CODE_MODE_ENV}
-        prepared = replace(prepared, env=environment, unset_environment=unset, model_configuration=configuration)
+            prepared = replace(prepared, env=environment,
+                               unset_environment=prepared.unset_environment - {code_mode.CODE_MODE_ENV})
         claude_arguments.extend(["-n", name])
         launched = herdr.launch_prepared_agent(shared, herdr.NewTab(name, name), prepared,
             kind="claude", agent=name, agent_arguments=claude_arguments, opening=opening, timeout_ms=90_000,
             configured=configured)
     else:
-        opening = read_opening()
         claude_arguments.extend(["-n", name])
         launched = herdr.launch_agent(shared, name, name, str(folder), pane_environment,
             kind="claude", agent=name, agent_arguments=claude_arguments, opening=opening, timeout_ms=90_000,

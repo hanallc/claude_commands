@@ -122,7 +122,7 @@ class NativeClaudeUnitTests(StaffTestCase):
         admitted = backend.before_opening.by_id(row.id)
         assert admitted is not None
         self.assertEqual(admitted.current_session, fresh)
-        self.assertEqual(admitted.code_mode, staff.NoCodeMode())
+        self.assertNotIn("code_mode", admitted.to_json())
         self.assertFalse(pending.exists())
 
     def test_pending_unit_with_empty_composer_reports_manual_recovery(self) -> None:
@@ -1187,9 +1187,10 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertEqual(len(self.log.read_text().splitlines()), 1)
         self.assertIn("alpha started: herdr session attach agents, workspace build-followups, tab alpha", result.stdout)
 
-    def test_code_mode_starts_without_remote_control_and_marks_the_staff_row(self) -> None:
+    def test_code_mode_starts_without_remote_control(self) -> None:
+        _ = write_registry(self.agent_config, {"roles": {"unit.alpha.code_mode": "true"}}, update=True)
         with patch.object(add_unit, "wait_for_remote_control") as waited:
-            _ = self.successful("alpha", "--plan", "docs/plans/given.md", "--code-mode")
+            _ = self.successful("alpha", "--plan", "docs/plans/given.md")
         waited.assert_not_called()
         arguments = self.agent_arguments()
         self.assertNotIn("--remote-control", arguments)
@@ -1197,7 +1198,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertEqual(self.pane_environment()["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "1")
         with patch.dict(os.environ, self.env):
             row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
-        self.assertEqual(row.code_mode, staff.CodeMode())
+        self.assertNotIn("code_mode", row.to_json())
 
     def test_promote_to_unit_confirms_the_code_mode_replacement(self) -> None:
         prior, trace = self.prepare_attach()
@@ -1377,7 +1378,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                 self.assertNotIn(member_launch.UNIT_LAUNCH_INTENT_ENV, self.pane_environment())
                 with patch.dict(os.environ, self.env):
                     row = next(row for row in staff.find(kind="unit") if row.name == name)
-                self.assertEqual(row.code_mode, staff.NoCodeMode())
+                self.assertNotIn("code_mode", row.to_json())
                 self.assertIsInstance(row.ownership, staff.LegacyOwnership)
 
     def test_a_review_named_unit_opens_unit_direct(self) -> None:

@@ -61,7 +61,7 @@ class RoleCodeModeUnitTests(AddUnitTestCase):
         self.assertEqual(self.pane_environment()[code_mode.CODE_MODE_ENV], "1")
         with patch.dict(os.environ, self.env):
             row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
-        self.assertEqual(row.code_mode, staff.NoCodeMode())
+        self.assertNotIn("code_mode", row.to_json())
 
 
 class NativeClaudeShowrunnerTests(StaffTestCase):
@@ -90,7 +90,7 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
         admitted = backend.before_opening.by_id(row.id)
         assert admitted is not None
         self.assertEqual(admitted.current_session, fresh)
-        self.assertEqual(admitted.code_mode, staff.NoCodeMode())
+        self.assertNotIn("code_mode", admitted.to_json())
 
     def test_resume_uses_the_row_name_after_rename_and_conversation_change(self) -> None:
         _ = self.fixture_git(self.root, "init", "-qb", "main")
@@ -146,7 +146,7 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
         self.assertNotIn("--resume", backend.arguments)
         self.assertNotIn("--remote-control", backend.arguments)
         self.assertEqual(backend.environment[code_mode.CODE_MODE_ENV], "1")
-        self.assertEqual(row.code_mode, staff.NoCodeMode())
+        self.assertNotIn("code_mode", row.to_json())
         self.assertEqual(backend.arguments.count("--autocompact"), 1)
         self.assertEqual(backend.arguments[backend.arguments.index("--autocompact") + 1], "250k")
         self.assertNotIn("STAFF_ID", backend.environment)

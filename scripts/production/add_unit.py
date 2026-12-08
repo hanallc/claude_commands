@@ -160,7 +160,6 @@ class UnitLaunchConfiguration:
     responsibilities: tuple[str, ...] = ()
     unit_type: staff.UnitType = "direct"
     allow_namesakes: bool = False
-    code_mode: staff.CodeMode | staff.NoCodeMode = field(default_factory=staff.NoCodeMode)
 
     @property
     def plan_path(self) -> Path:
@@ -447,7 +446,6 @@ def launch_request(args: argparse.Namespace, *,
         timeout=timeout,
         responsibilities=tuple(cast(list[str], getattr(args, "responsibility", None) or [])),
         unit_type=unit_type,
-        code_mode=staff.CodeMode() if getattr(args, "code_mode", False) else staff.NoCodeMode(),
     )
 
 
@@ -1072,7 +1070,6 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount | Code
         responsibilities=request.responsibilities,
         unit_type=request.unit_type,
         allow_namesakes=request.allow_namesakes,
-        code_mode=request.code_mode,
     )
     if not pending and launch.worktree.exists():
         git_exclude.require_untracked_ignored(launch.worktree, ".unit.toml", planned_pattern="/.unit.toml")
@@ -1350,17 +1347,15 @@ def submit_codex_director(pane: VerifiedDirectorPane, text: str, at: datetime, t
 
 def unit_launch_mode(request: UnitLaunch, record: staff.StaffSnapshot, configuration: models_registry.LaunchModelConfiguration
                      ) -> staff.CodeMode | staff.NoCodeMode:
-    if (isinstance(request.code_mode, staff.CodeMode)
-            or isinstance(request.session, ResumedSession) and isinstance(request.session.handoff, AttachRunningSession)):
-        return request.code_mode
+    if isinstance(request.session, ResumedSession) and isinstance(request.session.handoff, AttachRunningSession):
+        return staff.NoCodeMode()
     return code_mode.unit_mode(request.unit_id, request.production.owner, record, configuration)
 
 
 def require_claude_director(request: UnitLaunch, transcript: herdr.SessionTranscript,
                             settings: models_registry.LaunchSettings, *, launched_in_code_mode: bool) -> None:
     """Require the Claude bridge and native profile before publishing the owner."""
-    bridge = (not launched_in_code_mode and isinstance(request.code_mode, staff.NoCodeMode)
-              and isinstance(read_pilot_approval(launch_intent_path(request)), NoPilotLaunch))
+    bridge = not launched_in_code_mode and isinstance(read_pilot_approval(launch_intent_path(request)), NoPilotLaunch)
     prove_claude_director(transcript, settings, request.timeout, bridge=bridge)
 
 
@@ -1402,8 +1397,6 @@ def publish_unit_director(request: UnitLaunch, transcript: herdr.SessionTranscri
     if isinstance(intent, member_launch.UnitLaunchIntent):
         row = staff.set_home(row.id, staff.SessionHome(intent.home))
         row = staff.publish_owner(row, row.current_session, intent.account.tool, remote.local_machine(), started_at=at)
-    if isinstance(request.code_mode, staff.CodeMode):
-        _ = staff.set_code_mode(row.id)
 
 
 def launch_codex_director(space: str, name: str, agent: str, folder: Path, prompt: str, home: Path,
@@ -2243,8 +2236,6 @@ def _main(argv: list[str]) -> int:
     _ = parser.add_argument("--autocompact", default="", help="auto or 100k-1M; kept for every relaunch of --resume; a listed unit only records it")
     _ = parser.add_argument("--config-dir", default="", help=argparse.SUPPRESS)
     _ = parser.add_argument("--cwd")
-    _ = parser.add_argument("--code-mode", action="store_true",
-                            help="start in Code Mode, with no remote control; restarts leave the unit alone")
     args = parser.parse_args(argv)
     unit = cast(str, args.name)
     staff.validate_unit_name_for_write(unit)
@@ -2527,9 +2518,12 @@ def _main(argv: list[str]) -> int:
             if isinstance(handoff, StoppedSessionHandoff):
                 admitted = checked_unit_member(request.production, request.unit_id, staff.authority_snapshot(),
                                                allow_namesakes=request.allow_namesakes)
-                if not isinstance(admitted, staff_sources.MemberFound):
-                    raise Refusal(f"ATTACH UNPROVEN for {handoff.session_id}: no unit owner was published")
-                session_id = admitted.row.current_session
+                if isinstance(admitted, staff_sources.MemberFound):
+                    session_id = admitted.row.current_session
+                else:
+                    if isinstance(unit_launch_mode(request, identity_record, configuration), staff.CodeMode):
+                        raise Refusal(f"ATTACH UNPROVEN for {handoff.session_id}: no unit owner was published")
+                    session_id = handoff.session_id
                 pid = finish_attach(handoff, session_id, outcome, request.timeout)
                 record(request)
                 if isinstance(intent, member_launch.UnitLaunchIntent):

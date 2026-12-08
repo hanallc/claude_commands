@@ -199,19 +199,19 @@ def move_questions(request: Demotion) -> None:
 def launch(request: Demotion) -> int:
     record = staff.snapshot()
     row = record.by_id(request.child.owner.id)
-    if (row is None or row.kind != "unit" or row.name != request.child.name
-            or row.parent != staff.ReportsTo(request.parent.owner.id)):
-        raise Refusal(f"{request.child.name}: the destination unit is unavailable")
-    session = row.current_session
+    if row is not None and (row.kind != "unit" or row.name != request.child.name
+                            or row.parent != staff.ReportsTo(request.parent.owner.id)):
+        row = None
+    session = row.current_session if row is not None else request.native.session_id
     codex = isinstance(request.native, promote_showrunner.BoundCodexDirector)
     match live_session(session, record):
         case unit_lookup.ProvedAbsentUnit():
             flag = "--resume"
         case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(claude=unit_lookup.LiveClaude())):
-            pending = (add_unit.pending_opening(request.parent, row.name, session)
-                       or add_unit.pending_unit_takeover(request.parent, row.name, session, record) is not None)
+            pending = (add_unit.pending_opening(request.parent, request.child.name, session)
+                       or add_unit.pending_unit_takeover(request.parent, request.child.name, session, record) is not None)
             flag = "--resume" if pending else "--attach"
-        case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession() as pane) if codex:
+        case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession() as pane) if codex and row is not None:
             native = promote_showrunner.proved_director(pane, row, request.parent.owner, request.child.name)
             if not isinstance(native, promote_showrunner.BoundCodexDirector):
                 raise Refusal(f"{request.child.name}: cannot prove the retained Codex pane")

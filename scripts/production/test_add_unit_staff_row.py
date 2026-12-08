@@ -86,7 +86,9 @@ class AddUnitStaffRowTests(AddUnitTestCase):
         qualified = f"unit.{parent}/{name}.model"
         bare = f"unit.{name}.model"
         key = qualified if already_qualified else bare
-        registry = write_registry(self.agent_config, {"roles": {"unit.model": "claude:opus:high", key: "claude:sonnet:high"}})
+        registry = write_registry(self.agent_config, {"roles": {
+            "unit.model": "claude:opus:high", key: "claude:sonnet:high", "unit.code_mode": "true",
+        }})
         apply = models_registry.apply_unit_rekey
         def change_registry(edit: models_registry.ConditionalUnitRekey,
                             current: Callable[[], models_registry.ProspectiveUnitOwner],
@@ -119,7 +121,7 @@ class AddUnitStaffRowTests(AddUnitTestCase):
               patch.object(pane_record, "process_arguments", side_effect=fixture_arguments)):
             with self.subTest(launch="first namesake"):
                 with (patch.object(self, "production_name", parent), patch.object(self, "checkout", first_checkout)):
-                    _ = self.successful(name, "--standby", "--code-mode", "--timeout", "10")
+                    _ = self.successful(name, "--standby", "--timeout", "10")
                 self.assert_director_flags("sonnet", "high")
             original, = [row for row in staff.snapshot().find(kind="unit") if row.name == name]
             self.assertEqual(original.current_session, self.env["FAKE_CLAUDE_SESSION_ID"])
@@ -132,7 +134,7 @@ class AddUnitStaffRowTests(AddUnitTestCase):
             before_registry = registry.read_bytes()
             if not already_qualified:
                 with patch.object(models_registry, "apply_unit_rekey", side_effect=change_registry):
-                    result = self.cli(name, "--standby", "--code-mode")
+                    result = self.cli(name, "--standby")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("changed", result.stderr)
                 self.assertEqual(self.staff.staff_file.read_bytes(), before)
@@ -162,7 +164,7 @@ class AddUnitStaffRowTests(AddUnitTestCase):
             # The fixture prepares Herdr before the CLI reads the registry.
             with patch.object(add_unit, "launch_request", side_effect=fixture_request):
                 with self.subTest(launch="second namesake"):
-                    _ = self.successful(name, "--standby", "--code-mode", "--timeout", "10")
+                    _ = self.successful(name, "--standby", "--timeout", "10")
                     self.assert_director_flags("opus", "high")
                     second_arguments = self.agent_arguments()
                     self.assertNotEqual(first_arguments[first_arguments.index("--model") + 1],
@@ -171,7 +173,7 @@ class AddUnitStaffRowTests(AddUnitTestCase):
                     with self.subTest(launch="enrolled namesake without resume"):
                         before_rerun = self.staff.staff_file.read_bytes()
                         starts = sum(fixture_claude_pane_launch(command) for command in self.herdr_calls())
-                        result = self.successful(name, "--code-mode", "--timeout", "10")
+                        result = self.successful(name, "--timeout", "10")
                         self.assertIn(f"{name} started:", result.stdout)
                         self.assertEqual(self.staff.staff_file.read_bytes(), before_rerun)
                         self.assertEqual(sum(fixture_claude_pane_launch(command) for command in self.herdr_calls()),

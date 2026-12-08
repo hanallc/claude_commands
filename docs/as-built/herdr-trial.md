@@ -114,3 +114,12 @@ herdr 0.9.0:
 The trial ended 2026-10-13 15:13 EDT, when the user said they were done and want herdr for every production and standalone session. `trial.py teardown` exited 0. It closed workspaces `w8` and `w9` without sending a key, stopped the herdr server and both systemd units, and removed the scratch tree, `~/.config/herdr/sessions/herdr-trial` and `herdr-devcheck`, and the fake showrunner's notifier and showrunner state. It named five worker servers as `not a managed Codex daemon; retained` and left them running; all five were alive afterwards. `trial.py leftovers` then exited 0. The 20 logged issues are in this document; their archive and the cleanup manifest were deleted.
 
 **Retained, by design:** Claude's `hasTrustDialogAccepted` for `repo/`, Codex's `trust_level=trusted` for `repo/`, and the Codex hooks trust in `~/.codex1/config.toml`. They are left for the user to remove.
+
+
+## Claude resume
+
+Herdr reports an unreadable `--prompt-file` and resumes the conversation.
+A pending takeover uses its saved opening.
+Herdr refuses different caller options during a takeover retry.
+The retry uses the saved options when the caller omits options or repeats the original options.
+Herdr excludes generated options from this comparison.

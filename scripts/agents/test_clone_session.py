@@ -98,11 +98,14 @@ class CloneCommandTests(StaffTestCase):
     def source(self, kind: Literal["claude", "codex"], home: Path, args: list[str], *,
                footer: str = "", clone_home: Path | None = None, implicit_account: bool = False,
                clone_uses_explicit_account: bool = False, identity: str = SOURCE,
-               fork_identity: str = FORK, fork_options: tuple[str, ...] = ()) -> None:
+               fork_identity: str = FORK, fork_options: tuple[str, ...] = (),
+               source_environment: dict[str, str] | None = None) -> None:
         key = "CLAUDE_CONFIG_DIR" if kind == "claude" else "CODEX_HOME"
         account = {"HOME": str(home.parent)} if implicit_account else {key: str(home)}
         clone_account = {key: str(clone_home or home)} if clone_home or clone_uses_explicit_account else account
-        origin = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "source-start", {**account, "STAFF_ID": SOURCE})
+        clone_account = {**clone_account, **(source_environment or {})}
+        origin = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "source-start",
+                                          {**account, **(source_environment or {}), "STAFF_ID": SOURCE})
         fork = herdr.NativeAgentProcess(herdr.PaneSessionReport(fork_identity), "fork-start", clone_account)
 
         def foreground_launch(pane: str, _kind: str) -> herdr.ForegroundLaunch:
@@ -537,7 +540,26 @@ class CloneCommandTests(StaffTestCase):
         self.assertEqual(getattr(selected, "dir", None), home)
         cast(Mock, self.publication).assert_called_once()
 
-    def test_director_clone_uses_the_standalone_destination(self) -> None:
+    def test_director_clone_keeps_the_source_code_mode(self) -> None:
+        from scripts.agents import code_mode
+
+        home = self.clone_scratch / ".claude4"
+        home.mkdir()
+        _ = (home / ".claude.json").write_text("{}")
+        self.source("claude", home, ["claude"], footer="Opus 4.8 xhigh",
+                    source_environment={code_mode.CODE_MODE_ENV: "1"})
+        with patch.object(code_mode, "transcript_mode", side_effect=AssertionError("parsed clone source")):
+            self.assertEqual(shutdown.main(["clone", self.owner.name, "alpha-copy"]), 0)
+        started = cast(Mock, self.launch).call_args
+        self.assertEqual(self.launched_environment().env[code_mode.CODE_MODE_ENV], "1")
+        self.assertEqual(cast(list[str], started.args[4])[:5], ["--resume", SOURCE, "--fork-session", "-n", "alpha-copy"])
+        self.assertNotIn("--remote-control", cast(list[str], started.args[4]))
+        self.assert_new_row(home)
+        saved = pane_record.publication_for_session(FORK)
+        assert saved is not None
+        self.assertEqual(saved.entry["environment"][code_mode.CODE_MODE_ENV], "1")
+
+    def test_ordinary_director_clone_ignores_the_role_setting(self) -> None:
         from scripts.agents import code_mode
 
         home = self.clone_scratch / ".claude4"

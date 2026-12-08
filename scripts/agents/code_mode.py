@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 
 from scripts.herdr.pane_launch import CODE_MODE_ENV as CODE_MODE_ENV
-from scripts.lib import atomic_file, file_lock, registry_rows
+from scripts.lib import atomic_file, file_lock
 from scripts.lib.transcripts import config_dirs, transcript_lines, transcript_paths
 from scripts.production import development_roles, staff
 
@@ -25,26 +25,15 @@ START_SCREEN_KEYS = ("codeModeCaveatsAcceptedV1", "codeModeAutoModeCaveatAccepte
 DEFAULT_MODE = staff.NoCodeMode()
 
 
-def role_mode(role: str, instance: tuple[str, ...], configuration: LaunchModelConfiguration) -> staff.CodeMode | staff.NoCodeMode:
+def role_mode(role: str, instance: tuple[str, ...], configuration: LaunchModelConfiguration, *,
+              unique_name: bool = False) -> staff.CodeMode | staff.NoCodeMode:
     """Read the Code Mode setting for a Claude director."""
     if role not in ("unit", "showrunner"):
         return DEFAULT_MODE
-    return _address_mode(role, (instance,), configuration)
+    from scripts.lib import models_registry
 
-
-def _address_mode(role: registry_rows.RoleKind, addresses: Sequence[tuple[str, ...]],
-                  configuration: LaunchModelConfiguration) -> staff.CodeMode | staff.NoCodeMode:
-    settings = {row.key: row.value for row in configuration.rows if row.section == "roles" and row.key}
-    for address in (*addresses, ()):
-        key = registry_rows.RoleKey(role, address, "code_mode").encoded()
-        if key in settings:
-            value = settings[key]
-            if value == "true":
-                return staff.CodeMode()
-            if value != "false":
-                print(f"anomaly: {key}: expected true or false, got {value!r}. Code Mode is off.", file=sys.stderr)
-            break
-    return DEFAULT_MODE
+    setting = models_registry.role_setting(configuration, role, instance, "code_mode", unique_name=unique_name)
+    return staff.CodeMode() if isinstance(setting, models_registry.RoleSettingValue) and setting.value == "true" else DEFAULT_MODE
 
 
 def member_mode(row: staff.StaffRow, record: staff.StaffSnapshot, configuration: LaunchModelConfiguration
@@ -59,8 +48,7 @@ def member_mode(row: staff.StaffRow, record: staff.StaffSnapshot, configuration:
         if not development_roles.is_test_role(row.name):
             record = staff.StaffSnapshot((parent, *staff.active(record, "unit")))
         keys = models_registry.member_profile_keys(record, row)
-        addresses = tuple(registry_rows.parse_role_key(key).components for key in keys)
-        return _address_mode("unit", addresses, configuration)
+        return role_mode("unit", (parent.name, row.name), configuration, unique_name=len(keys) == 2)
     return role_mode(row.kind, (row.name,), configuration)
 
 
@@ -225,27 +213,32 @@ def _saved_transcript(session: str, homes: Sequence[Path]) -> Path | None:
 
 
 def switch_for(row: staff.StaffRow, home: staff.SessionHome | staff.HomeUnknown,
-               mode: staff.CodeMode | staff.NoCodeMode
+               mode: staff.CodeMode | staff.NoCodeMode, saved: Mapping[str, str] | None = None
                ) -> CodeModeSwitch | ResumeConversation | TranscriptUnavailable:
     """Convert a director in Code Mode with a proved ordinary transcript."""
     if not isinstance(mode, staff.CodeMode) or row.kind not in ("unit", "showrunner"):
         return ResumeConversation.CURRENT
-    return session_switch(row.current_session, home)
+    return session_switch(row.current_session, home, row=row, saved=saved)
 
 
-def session_switch(session: str, home: staff.SessionHome | staff.HomeUnknown
+def session_switch(session: str, home: staff.SessionHome | staff.HomeUnknown, *,
+                   row: staff.StaffRow | None = None, saved: Mapping[str, str] | None = None
                    ) -> CodeModeSwitch | ResumeConversation | TranscriptUnavailable:
     """Check if a Code Mode launch must replace the source conversation."""
+    if isinstance(saved_mode(row, saved), staff.CodeMode):
+        return ResumeConversation.CURRENT
     try:
         path = _saved_transcript(session, (home.path,) if isinstance(home, staff.SessionHome) else ())
     except OSError as error:
         return TranscriptUnavailable(str(error))
     if path is None:
         return TranscriptUnavailable(f"no transcript for {session}")
-    saved = transcript_mode(path)
-    if isinstance(saved, TranscriptUnavailable):
-        return TranscriptUnavailable(f"{path}: {saved.reason}")
-    return CodeModeSwitch(path) if isinstance(saved, staff.NoCodeMode) else ResumeConversation.CURRENT
+    if saved is not None:
+        return CodeModeSwitch(path)
+    mode = transcript_mode(path)
+    if isinstance(mode, TranscriptUnavailable):
+        return TranscriptUnavailable(f"{path}: {mode.reason}")
+    return CodeModeSwitch(path) if isinstance(mode, staff.NoCodeMode) else ResumeConversation.CURRENT
 
 
 def fresh_arguments(arguments: Sequence[str]) -> list[str]:
@@ -267,11 +260,24 @@ def fresh_arguments(arguments: Sequence[str]) -> list[str]:
     return kept
 
 
-def resume_mode(row: staff.StaffRow | None, session: str, saved: Mapping[str, str], *homes: Path
-                ) -> staff.CodeMode | staff.NoCodeMode:
-    """Read the mode of the saved conversation."""
-    if CODE_MODE_ENV in saved:
-        return staff.CodeMode() if saved[CODE_MODE_ENV] == "1" else staff.NoCodeMode()
+def saved_mode(row: staff.StaffRow | None, saved: Mapping[str, str] | None
+               ) -> staff.CodeMode | staff.NoCodeMode | None:
+    """Read the launch record or preserve the existing cargo-liner mode."""
+    if saved is not None and CODE_MODE_ENV in saved:
+        return staff.CodeMode() if saved[CODE_MODE_ENV] == "1" else DEFAULT_MODE
+    if row is not None and row.kind == "showrunner" and row.name == "cargo-liner":
+        return staff.CodeMode()
+    return DEFAULT_MODE if saved is not None else None
+
+
+def resume_mode(row: staff.StaffRow | None, session: str, saved: Mapping[str, str] | None, *homes: Path,
+                inspect_transcript: bool = True) -> staff.CodeMode | staff.NoCodeMode:
+    """Read the transcript only when there is no saved launch."""
+    mode = saved_mode(row, saved)
+    if mode is not None:
+        return mode
+    if not inspect_transcript:
+        return DEFAULT_MODE
     staff_home = (row.home.path,) if row is not None and isinstance(row.home, staff.SessionHome) else ()
     try:
         path = _saved_transcript(session, (*staff_home, *homes))
@@ -375,13 +381,15 @@ def _settings(path: Path) -> dict[str, object]:
     return cast(dict[str, object], value)
 
 
-def ensure_start_screen_keys(path: Path) -> None:
+def ensure_start_screen_keys(path: Path, *, wait_for_lock: bool = True) -> None:
     """Set both keys under Claude's lock and keep the other settings."""
     try:
         settings = _settings(path)
         if all(settings.get(key) is True for key in START_SCREEN_KEYS):
             return
-        with file_lock.claude_config_lock(path):
+        with file_lock.exclusive(path.with_name(path.name + ".lock"), wait=wait_for_lock) as lock:
+            if lock is file_lock.LockResult.BUSY:
+                return
             settings = _settings(path)
             if all(settings.get(key) is True for key in START_SCREEN_KEYS):
                 return
@@ -402,7 +410,15 @@ def launch_settings_file(environment: Mapping[str, str]) -> Path:
     return agent_accounts.ClaudeConfigHome(home / ".claude", agent_accounts.ClaudeConfigLayout.IMPLICIT).settings_file()
 
 
-def ensure_launch(environment: Mapping[str, str]) -> None:
+def prepare_move(environment: Mapping[str, str]) -> None:
+    """Prepare Code Mode without refusing an account move."""
+    try:
+        ensure_launch(environment, wait_for_lock=False)
+    except OSError as error:
+        print(f"anomaly: {error}", file=sys.stderr)
+
+
+def ensure_launch(environment: Mapping[str, str], *, wait_for_lock: bool = True) -> None:
     """Prepare the selected account before a Code Mode launch."""
     if environment.get(CODE_MODE_ENV) == "1":
-        ensure_start_screen_keys(launch_settings_file(environment))
+        ensure_start_screen_keys(launch_settings_file(environment), wait_for_lock=wait_for_lock)

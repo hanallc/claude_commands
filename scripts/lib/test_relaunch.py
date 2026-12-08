@@ -79,6 +79,22 @@ class UnitResumeCommandTests(StaffTestCase):
                     self.assertNotIn(row.current_session, arguments)
         commands.assert_not_called()
 
+    def test_relaunch_preserves_remote_control_from_a_saved_code_mode_launch(self) -> None:
+        from scripts.agents import code_mode, pane_record
+        from scripts.herdr import pane_launch
+
+        identity = fixture_runtime_id("producer-code-mode-relaunch")
+        row = fixture_member("producer", name="producer", runtime_id=identity)
+        entry = pane_record.launch("w1:p1", identity, str(self.root), {code_mode.CODE_MODE_ENV: "1"},
+                                  ["claude", "--remote-control", row.name])
+        arguments = ["claude", "--resume", identity, "--remote-control", row.name, "--", "Continue."]
+        with (patch.object(pane_record, "matching_launch", return_value=entry),
+              patch.object(pane_launch, "native_kind", return_value="claude"),
+              patch.object(code_mode, "transcript_mode", side_effect=AssertionError("parsed saved launch"))):
+            actual, environment = relaunch.restored_launch(arguments, {"HERDR_ENV": "1"})
+        self.assertEqual(actual, arguments)
+        self.assertEqual(environment[code_mode.CODE_MODE_ENV], "1")
+
     def test_terminal_takeover_retry_refuses_different_launch_options(self) -> None:
         from scripts.agents import code_mode, remote, stop_resume
         from scripts.herdr import herdr

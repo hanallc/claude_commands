@@ -1012,6 +1012,23 @@ class LaunchSettingsTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 _ = registry_rows.parse_role_key(key)
 
+    def test_invalid_code_mode_refuses_load_and_save(self) -> None:
+        valid = "[roles]\nunit.code_mode=true\n"
+        invalid = valid + "unit.east/demo.code_mode=on\n"
+        _ = self.path.write_text(valid)
+        with self.assertRaisesRegex(ValueError, r"unit.east/demo.code_mode: expected true or false"):
+            _ = models_registry.save_registry(self.path, valid, invalid, "fixture")
+        self.assertEqual(self.path.read_text(), valid)
+        with (patch.object(models_registry, "_git") as git,
+              self.assertRaisesRegex(ValueError, r"unit.east/demo.code_mode: expected true or false")):
+            _ = models_registry._registry_commit(self.path.parent, "unused", invalid, "fixture")  # pyright: ignore[reportPrivateUsage]
+        git.assert_not_called()
+        _ = self.path.write_text(invalid)
+        environment = {**os.environ, "MODELS_CONFIG_FILE": str(self.path)}
+        for load in (models_registry.launch_snapshot, models_registry.optional_launch_snapshot):
+            with self.assertRaisesRegex(ValueError, r"unit.east/demo.code_mode: expected true or false"):
+                _ = load(environment)
+
     def test_role_setting_prefers_the_instance_then_the_role(self) -> None:
         _ = write_registry(self.path, {"roles": {
             "unit.model": "claude:opus:high",
@@ -1020,6 +1037,7 @@ class LaunchSettingsTests(unittest.TestCase):
             "unit.east%231/duplicate.service_tier": "fast",
             "unit.compact_window": "283800",
             "unit.code_mode": "false",
+            "unit.duplicate.code_mode": "true",
             "unit.east%231/duplicate.code_mode": "true",
         }})
         snapshot = models_registry.preview_snapshot()
@@ -1036,6 +1054,9 @@ class LaunchSettingsTests(unittest.TestCase):
                                  models_registry.RoleSettingValue(default, f"unit.{setting}"))
                 self.assertIsInstance(models_registry.role_setting(snapshot, "showrunner", "west", setting),
                                       models_registry.RoleSettingAbsent)
+        self.assertEqual(models_registry.role_setting(snapshot, "unit", ("west", "duplicate"),
+                                                      "code_mode", unique_name=True),
+                         models_registry.RoleSettingValue("true", "unit.duplicate.code_mode"))
         self.assertEqual(models_registry.role_setting(snapshot, "unit", "", "compact_window"),
                          models_registry.RoleSettingValue("283800", "unit.compact_window"))
         self.assertIsInstance(models_registry.role_setting(snapshot, "showrunner", "", "compact_window"),

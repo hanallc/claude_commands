@@ -50,26 +50,26 @@ def restored_launch(argv: list[str], environment: dict[str, str], *,
                                 environment.get("HERDR_PANE_ID", ""))
         entry = pane_record.matching_launch(place, identity)
     if entry is None:
-        if selected_mode is None:
-            home = Path(environment.get("CLAUDE_CONFIG_DIR") or Path(environment.get("HOME") or Path.home()) / ".claude")
-            mode = code_mode.resume_mode(None, identity, environment, home)
-            if isinstance(mode, staff.CodeMode):
-                name = parsed.value(frozenset({"-n", "--name"}))
-                return [argv[0], *code_mode.director_arguments(argv[1:], name)], code_mode.launch_environment(mode, environment)
-        return argv, environment
+        if selected_mode is not None or environment.get("RELAUNCH_PROMPT_DELIVERY") == "pane":
+            return argv, environment
+        home = Path(environment.get("CLAUDE_CONFIG_DIR") or Path(environment.get("HOME") or Path.home()) / ".claude")
+        record = staff.initial_snapshot()
+        owner = record.by_current_session(identity)
+        publication = pane_record.publication_for_session(identity, record=record)
+        saved = publication.entry["environment"] if publication is not None else None
+        if saved is None and code_mode.CODE_MODE_ENV in environment:
+            saved = environment
+        mode = code_mode.resume_mode(owner, identity, saved, home)
+        return argv, code_mode.launch_environment(mode, environment)
     names = LaunchNames.read()
     restored = {**environment, **names.environment(entry)}
     restored.update({key: environment[key] for key in NAMED_ACCOUNT_VARIABLES if key in environment})
     owner = names.tab_record.by_current_session(identity)
-    home = entry.get("config_dir") or entry["environment"].get("CLAUDE_CONFIG_DIR")
-    homes = (Path(home),) if isinstance(home, str) and home else ()
-    mode = code_mode.resume_mode(owner, identity, entry["environment"], *homes) if selected_mode is None else selected_mode
-    if isinstance(mode, staff.CodeMode):
-        name = owner.name if owner is not None else entry.get("name", "")
-        if isinstance(name, str) and name:
-            argv = [argv[0], *code_mode.director_arguments(argv[1:], name)]
-    if selected_mode is not None or isinstance(mode, staff.CodeMode):
-        restored = code_mode.launch_environment(mode, restored)
+    mode = selected_mode
+    if mode is None:
+        saved = environment if environment.get("RELAUNCH_PROMPT_DELIVERY") == "pane" else entry["environment"]
+        mode = code_mode.resume_mode(owner, identity, saved)
+    restored = code_mode.launch_environment(mode, restored)
     if not parsed.has_prompt and environment.get("RELAUNCH_PROMPT_DELIVERY") != "pane":
         workers: ResumeWorkers | WorkersHeld = NO_WORKERS
         pause: staff.Paused | staff.Active = staff.Active()
