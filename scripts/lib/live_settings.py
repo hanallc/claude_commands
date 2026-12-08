@@ -430,7 +430,7 @@ def _seconds(key: str) -> int:
     return conf.read_or_repository("live_settings").whole(key)
 
 
-def _edit_cli_family(family: str, reason: str, *, apply: bool, sweep: bool) -> bool:
+def _edit_cli_family(family: str, reason: str, *, apply: bool, scope: str) -> bool:
     path = conf.path("cli")
     with ExitStack() as stack:
         pending = None
@@ -439,8 +439,10 @@ def _edit_cli_family(family: str, reason: str, *, apply: bool, sweep: bool) -> b
             pending = stack.enter_context(locked_journal(journal_path()))
             pending.restore(checkout, "HEAD")
         settings = conf.settings(live_text(path) or "")
-        keys = [key for key in settings
-                if key == "family" or (sweep and re.fullmatch(r"[a-z][a-z0-9_]*\.family", key))]
+        keys = [key for key in settings if
+                (scope != "tool-families" and key == "family")
+                or (scope != "family" and re.fullmatch(r"[a-z][a-z0-9_]*\.family", key)
+                    and (scope != "tool-families" or key != "hand_made.family"))]
         if not keys:
             raise ValueError(f"{path}: family: exact stored key is missing")
         if pending is None:
@@ -461,10 +463,10 @@ def _cli_edit(command: str, action_word: str, reason: str, *rows: str) -> int:
     action = SaveAction(action_word)
     if len(rows) < 2 or len(rows) % 2:
         raise ValueError("CLI changes need key and value pairs")
-    family_edit = rows[0] in ("family", "family-sweep")
+    family_edit = rows[0] in ("family", "family-sweep", "tool-families")
     changed = False
     if family_edit:
-        changed = _edit_cli_family(rows[1], reason, apply=command == "cli-save", sweep=rows[0] == "family-sweep")
+        changed = _edit_cli_family(rows[1], reason, apply=command == "cli-save", scope=rows[0])
         rows = rows[2:]
     changes = [WaitingChange("cli", key, value, "", action=action)
                for key, value in zip(rows[::2], rows[1::2], strict=True)]

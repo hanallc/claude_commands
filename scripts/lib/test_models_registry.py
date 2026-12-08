@@ -206,7 +206,7 @@ merge_branch.claude.model=opus:high
               patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
             preview = models_registry.preview_role_migration(self.repo)
         self.assertEqual(preview.selections["unit"].profile.value(), "claude:opus:xhigh")
-        self.assertIn("+unit.model=claude:opus:xhigh", preview.diffs[models_registry.REGISTRY_PATH])
+        self.assertIn("+unit=claude:opus:xhigh", preview.diffs[models_registry.REGISTRY_PATH])
         for label, pair in (("legacy", preview.before), ("approved", preview.after)):
             configuration = models_registry.LaunchModelConfiguration(
                 registry, pair.models, registry_rows.configuration_rows(pair.models),
@@ -247,23 +247,26 @@ merge_branch.claude.model=opus:high
             preview = models_registry.preview_role_migration(self.repo)
             self.assertEqual((registry.read_text(), cli.read_text()), (preview.before.models, preview.before.cli))
             sections = registry_rows.parse_registry(preview.after.models)
-            self.assertTrue({"assignments", "producer_defaults", "compact_windows", "role_service_tiers",
+            self.assertTrue({"assignments", "producer_defaults", "role_service_tiers", "direct.claude", "direct.codex",
                              "production.claude", "production.codex", "design_roles.codex"}.isdisjoint(sections))
             self.assertEqual(next(iter(sections)), "roles")
             self.assertNotIn("Family for CLI aliases", preview.after.models)
-            self.assertIn("# Set compact windows to auto or a token count from 100k to 1M.", preview.after.models)
+            self.assertIn("# Use auto or a token count from 100k to 1M.", preview.after.models)
             for key in sections["roles"]:
-                self.assertEqual(registry_rows.parse_role_key(key).encoded(), key)
+                address = registry_rows.parse_role_address(key)
+                self.assertEqual(registry_rows.role_write_address(address, role_first=True, approved=True), ("roles", key))
             for role, window in installed.get("compact_windows", {}).items():
-                self.assertEqual(sections["roles"][f"{role}.compact_window"], window)
+                self.assertEqual(sections["compact_windows"][role], window)
             reader_path = models_registry.registry_path()
             before_snapshot = models_registry.RegistryReadSnapshot(reader_path, preview.before.models)
             after_snapshot = models_registry.RegistryReadSnapshot(reader_path, preview.after.models)
             with before_snapshot.share():
                 families = tuple(accounts.group_model_families(group) for group in ("producers", "showrunners", "units"))
-            for family in ("claude", "codex"):
-                section = f"direct.{family}"
-                self.assertEqual(sections[section], installed[section])
+            for pass_name, task in (("implement", "impl"), ("test", "test"), ("fix", "fix"), ("review", "review")):
+                value = sections["roles"].get(f"worker.{pass_name}", sections["roles"]["worker"])
+                profiles = models_registry.parse_role_profiles(value)
+                self.assertEqual({profile.family: profile.model_pair() for profile in profiles},
+                                 {family: installed[f"direct.{family}"][task] for family in ("claude", "codex")})
             self.assertEqual(models_registry.checked_compact_windows(preview.before.models),
                              models_registry.checked_compact_windows(preview.after.models))
             with after_snapshot.share():
@@ -272,7 +275,7 @@ merge_branch.claude.model=opus:high
             for models, section in ((preview.before.models, "design_roles.codex"), (preview.after.models, "roles")):
                 markup = accounts_page._role_profiles(models, 1)  # pyright: ignore[reportPrivateUsage]
                 for role in ("designer", "reviewer"):
-                    key = f"{section}.{role}" + (".model" if section == "roles" else "")
+                    key = f"{section}.design_reviewer" if section == "roles" and role == "reviewer" else f"{section}.{role}"
                     self.assertIn(f'title="{key}">codex:astra:xhigh</span>', markup)
             before_pairs = listed_worker_pairs()
             _ = registry.write_text(preview.after.models)
@@ -312,7 +315,7 @@ merge_branch.claude.model=opus:high
               patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
             preview = models_registry.preview_role_migration(self.repo)
             edit = registry_rows.RowChange("roles", "unit.compact_window", "unit.compact_window=400000")
-            after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+            after = preview.after._replace(models=registry_rows.replay(preview.after.models, registry_rows.approved_role_edits([edit]), False))
             with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
                   self.assertRaisesRegex(ValueError, r"effective migration settings changed: unit")):
                 _ = models_registry.preview_role_migration(self.repo)
@@ -327,9 +330,17 @@ merge_branch.claude.model=opus:high
         _ = self.write(self.home / ".local/state/accounts/groups.json", '{"showrunners":"claude1"}')
         self.seed()
         with (patch.dict(os.environ, self.environment, clear=True),
-              self.assertRaisesRegex(ValueError, r"effective migration settings changed: "
-                                     + r"designer@claude, reviewer@claude, showrunner@codex, unit@codex")):
-            _ = models_registry.preview_role_migration(self.repo)
+              patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
+            preview = models_registry.preview_role_migration(self.repo)
+            edits = [registry_rows.RowChange("roles", role, f"{role}={profile}") for role, profile in (
+                ("designer", "codex:gpt-test:high"), ("design_reviewer", "codex:gpt-test:high"),
+                ("showrunner", "claude:opus:high"), ("unit", "claude:opus:xhigh"),
+            )]
+            after = preview.after._replace(models=registry_rows.replay(preview.after.models, edits, False))
+            with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
+                  self.assertRaisesRegex(ValueError, r"effective migration settings changed: "
+                                         + r"designer@claude, reviewer@claude, showrunner@codex, unit@codex")):
+                _ = models_registry.preview_role_migration(self.repo)
 
     def test_role_migration_refuses_worker_settings_that_change_hold_scope(self) -> None:
         registry = write_registry(self.repo / "config/models.conf", {
@@ -377,7 +388,7 @@ merge_branch.claude.model=opus:high
             preview = models_registry.preview_role_migration(self.repo)
             self.assertEqual(preview.selections["producer"].profile.value(), "claude:opus:high")
             edit = registry_rows.RowChange("claude.families", "opus", "opus=sonnet")
-            after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+            after = preview.after._replace(models=registry_rows.replay(preview.after.models, registry_rows.approved_role_edits([edit]), False))
             with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
                   self.assertRaisesRegex(ValueError, "effective migration settings changed: producer")):
                 _ = models_registry.preview_role_migration(self.repo)
@@ -410,7 +421,7 @@ hand_made.claude.role=units
             for key, profile in changes.items():
                 role = key.removesuffix(".model")
                 edit = registry_rows.RowChange("roles", key, f"{key}={profile}")
-                after = baseline._replace(models=registry_rows.replay(baseline.models, [edit], False))
+                after = baseline._replace(models=registry_rows.replay(baseline.models, registry_rows.approved_role_edits([edit]), False))
                 with (self.subTest(role=role), patch.object(models_registry, "_role_migration_candidate", return_value=after),
                       self.assertRaisesRegex(ValueError, rf"effective migration settings changed: {re.escape(role)}")):
                     _ = models_registry.preview_role_migration(self.repo)
@@ -440,7 +451,7 @@ hand_made.claude.role=units
             self.assertEqual(preview.selections["worker.implement"].profile.value(), "codex:gpt-6.3-sol:high")
             key = "worker.implement.model"
             edit = registry_rows.RowChange("roles", key, f"{key}=codex:gpt-6.2-sol:high")
-            after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+            after = preview.after._replace(models=registry_rows.replay(preview.after.models, registry_rows.approved_role_edits([edit]), False))
             with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
                   self.assertRaisesRegex(ValueError, r"effective migration settings changed: worker\.implement")):
                 _ = models_registry.preview_role_migration(self.repo)
@@ -458,7 +469,7 @@ hand_made.claude.role=units
             self.assertEqual(preview.selections["unit"].profile.family, "claude")
             self.assertEqual(preview.selections["unit"].tier, "flex")
             edit = registry_rows.RowChange("roles", "unit.service_tier", "unit.service_tier=fast")
-            after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+            after = preview.after._replace(models=registry_rows.replay(preview.after.models, registry_rows.approved_role_edits([edit]), False))
             with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
                   self.assertRaisesRegex(ValueError, "effective migration settings changed: unit")):
                 _ = models_registry.preview_role_migration(self.repo)
@@ -488,7 +499,7 @@ hand_made.claude.role=units
             preview = models_registry.preview_role_migration(self.repo)
             self.assertEqual(preview.selections["cli.interactive"].profile.value(), "claude:sonnet:high")
             edit = registry_rows.RowChange("claude.families", "opus", "")
-            after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+            after = preview.after._replace(models=registry_rows.replay(preview.after.models, registry_rows.approved_role_edits([edit]), False))
             with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
                   self.assertRaisesRegex(ValueError, r"effective migration settings changed: cli\.interactive")):
                 _ = models_registry.preview_role_migration(self.repo)
@@ -526,7 +537,7 @@ hand_made.claude.role=units
                     self.assertEqual(preview.selections[role].profile.value(), "claude:opus:high")
                     key = f"{role}.model"
                     edit = registry_rows.RowChange("roles", key, f"{key}=claude:sonnet:high")
-                    after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+                    after = preview.after._replace(models=registry_rows.replay(preview.after.models, registry_rows.approved_role_edits([edit]), False))
                     with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
                           self.assertRaisesRegex(ValueError, rf"effective migration settings changed: {role}")):
                         _ = models_registry.preview_role_migration(self.repo)
@@ -569,7 +580,7 @@ hand_made.claude.role=units
                     self.assertEqual(preview.selections[label].profile.value(), "claude:opus:high")
                     key = f"{role}.model"
                     edit = registry_rows.RowChange("roles", key, f"{key}=claude:sonnet:high")
-                    after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+                    after = preview.after._replace(models=registry_rows.replay(preview.after.models, registry_rows.approved_role_edits([edit]), False))
                     with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
                           self.assertRaisesRegex(ValueError, rf"effective migration settings changed: {label}$")):
                         _ = models_registry.preview_role_migration(self.repo)
@@ -607,14 +618,14 @@ hand_made.claude.role=units
             preview = models_registry.preview_role_migration(self.repo)
             cases = (
                 ("unit", unit, registry_rows.RowChange("roles", "unit.model", "unit.model=claude:opus:xhigh")),
-                ("worker.test@claude", worker, registry_rows.RowChange("direct.claude", "test", "test=opus:high")),
+                ("worker.test@claude", worker, registry_rows.RowChange("roles", "worker.test", "worker.test=codex:gpt-test:high, claude:opus:high")),
             )
             for label, identity, edit in cases:
                 with self.subTest(label=label):
                     member = f"{label}@{identity}"
                     self.assertEqual(preview.selections[label].profile.model, "opus")
                     self.assertEqual(preview.selections[member].profile.model, "sonnet")
-                    after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+                    after = preview.after._replace(models=registry_rows.replay(preview.after.models, registry_rows.approved_role_edits([edit]), False))
                     with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
                           self.assertRaisesRegex(ValueError, rf"effective migration settings changed: {re.escape(member)}$")):
                         _ = models_registry.preview_role_migration(self.repo)
@@ -649,7 +660,7 @@ hand_made.claude.role.west=producers
             self.assertEqual(preview.selections["cli.hand_made"].profile.value(), "claude:opus:high")
             self.assertEqual(preview.selections["cli.hand_made@west"].profile.value(), "claude:sonnet:high")
             edit = registry_rows.RowChange("claude.families", "check-model", "check-model=sonnet")
-            after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+            after = preview.after._replace(models=registry_rows.replay(preview.after.models, registry_rows.approved_role_edits([edit]), False))
             with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
                   self.assertRaisesRegex(ValueError, r"effective migration settings changed: cli\.hand_made$")):
                 _ = models_registry.preview_role_migration(self.repo)
@@ -770,8 +781,8 @@ mac.hosts=mac-fixture.local
             preview = models_registry.preview_role_migration(self.repo)
             self.assertEqual(preview.selections["worker.test"].profile.family, "codex")
             self.assertNotIn("worker.test@claude", preview.selections)
-            edit = registry_rows.RowChange("direct.claude", "test", "test=opus:high")
-            after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+            edit = registry_rows.RowChange("roles", "worker.test", "worker.test=codex:gpt-test:high, claude:opus:high")
+            after = preview.after._replace(models=registry_rows.replay(preview.after.models, registry_rows.approved_role_edits([edit]), False))
             with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
                   self.assertRaisesRegex(ValueError, r"effective migration settings changed: worker\.test@claude")):
                 _ = models_registry.preview_role_migration(self.repo)
@@ -789,8 +800,8 @@ mac.hosts=mac-fixture.local
             alternate = preview.selections["worker.test@claude"]
             self.assertEqual(alternate.profile.value(), "claude:opus:")
             self.assertIsInstance(alternate.profile.effort, models_registry.NativeDefaultEffort)
-            edit = registry_rows.RowChange("direct.claude", "test", "test=sonnet")
-            after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+            edit = registry_rows.RowChange("roles", "worker.test", "worker.test=codex:gpt-test:high, claude:sonnet:")
+            after = preview.after._replace(models=registry_rows.replay(preview.after.models, registry_rows.approved_role_edits([edit]), False))
             with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
                   self.assertRaisesRegex(ValueError, r"effective migration settings changed: worker\.test@claude$")):
                 _ = models_registry.preview_role_migration(self.repo)
@@ -821,7 +832,7 @@ mac.hosts=mac-fixture.local
                 for name in ("implement", "test", "fix", "review"):
                     self.assertEqual(preview.selections[f"worker.{name}"].tier, tier, name)
                     self.assertEqual(preview.selections[f"worker.{worker_id}.{name}"].tier, tier, name)
-                self.assertIn(f"+worker.service_tier={tier}", preview.diffs[models_registry.REGISTRY_PATH])
+                self.assertIn(f"+worker={tier}", preview.diffs[models_registry.REGISTRY_PATH])
                 self.assertEqual(registry.read_text(), preview.before.models)
 
     def test_role_migration_refuses_a_named_worker_tier_without_a_named_model(self) -> None:
@@ -842,7 +853,7 @@ mac.hosts=mac-fixture.local
             self.assertEqual(preview.selections["worker.implement"].tier, "")
             key = f"worker.{worker_id}.service_tier"
             edit = registry_rows.RowChange("roles", key, f"{key}=fast")
-            after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+            after = preview.after._replace(models=registry_rows.replay(preview.after.models, registry_rows.approved_role_edits([edit]), False))
             with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
                   self.assertRaisesRegex(ValueError, "effective migration settings changed:") as refusal):
                 _ = models_registry.preview_role_migration(self.repo)
@@ -867,10 +878,10 @@ mac.hosts=mac-fixture.local
                     preview = models_registry.preview_role_migration(self.repo)
                     if saved:
                         self.assertEqual(preview.selections[f"worker.{worker}.implement"].tier, saved)
-                        self.assertIn(f"+worker.{worker}.service_tier={saved}", preview.diffs[models_registry.REGISTRY_PATH])
+                        self.assertIn(f"+worker.{worker}={saved}", preview.diffs[models_registry.REGISTRY_PATH])
                     key = f"worker.{worker}.service_tier"
                     edit = registry_rows.RowChange("roles", key, f"{key}=fast")
-                    after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+                    after = preview.after._replace(models=registry_rows.replay(preview.after.models, registry_rows.approved_role_edits([edit]), False))
                     with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
                           self.assertRaisesRegex(ValueError, "effective migration settings changed:") as refusal):
                         _ = models_registry.preview_role_migration(self.repo)
@@ -886,7 +897,7 @@ mac.hosts=mac-fixture.local
             preview = models_registry.preview_role_migration(self.repo)
             key = "reviewer.layout.service_tier"
             edit = registry_rows.RowChange("roles", key, f"{key}=fast")
-            after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+            after = preview.after._replace(models=registry_rows.replay(preview.after.models, registry_rows.approved_role_edits([edit]), False))
             with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
                   self.assertRaisesRegex(ValueError, r"effective migration settings changed: reviewer\.layout")):
                 _ = models_registry.preview_role_migration(self.repo)
@@ -1522,6 +1533,25 @@ class CatalogSyncTests(unittest.TestCase):
 
 
 class RegistryRowReplayTests(unittest.TestCase):
+    def test_dec8_form_converts_to_approved_roles(self) -> None:
+        fixtures = Path(__file__).with_name("fixtures") / "role_migration"
+        models = (fixtures / "dec8" / "models.conf.fixture").read_text(encoding="utf-8")
+        cli = (fixtures / "legacy" / "cli.conf.fixture").read_text(encoding="utf-8")
+        before = models_registry.ConfigurationPair(models, "# one of: claude, codex\nfamily=codex\n\n" + cli)
+        after = models_registry._role_migration_candidate(before)  # pyright: ignore[reportPrivateUsage]
+        sections = registry_rows.parse_registry(after.models)
+        self.assertEqual(sections["roles"], {
+            "producer": "claude:fable:medium", "showrunner": "claude:opus:high", "unit": "claude:opus:medium",
+            "unit.east/duplicate": "claude:opus:high", "worker": "codex:sol:high, claude:opus:high",
+            "worker.review": "codex:sol:high, claude:opus:xhigh", "worker.test-staff": "claude:opus:medium",
+            "designer": "codex:astra:xhigh", "design_reviewer": "codex:astra:xhigh",
+        })
+        self.assertEqual(sections["compact_windows"], {"producer": "383000", "showrunner": "283800", "unit": "283800"})
+        self.assertEqual(sections["service_tiers"], {"worker": "flex", "worker.test": "fast"})
+        self.assertNotIn("direct.claude", sections)
+        self.assertIn("interactive.family=codex", after.cli)
+        self.assertEqual(models_registry._role_migration_candidate(after), after)  # pyright: ignore[reportPrivateUsage]
+
     def test_role_row_requires_a_value_separator(self) -> None:
         with self.assertRaisesRegex(ValueError, "missing value separator for role key 'unit.model'"):
             _ = registry_rows.configuration_rows("[roles]\nunit.model # example=claude:opus:high\n")
@@ -1710,7 +1740,7 @@ class LaunchSettingsTests(unittest.TestCase):
                 parsed = registry_rows.parse_role_key(key)
                 self.assertEqual((parsed.role, parsed.components, parsed.setting), (role, components, setting))
                 self.assertEqual(parsed.encoded(), key)
-        for key in ("unit", "unit.east", "unit.east/color.unknown", "producer.east/west.model", "unit.east.compact_window",
+        for key in ("unit", "unit.east", "unit.east/color.unknown", "producer.east/west.model",
                     "designer.compact_window", "reviewer.compact_window"):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"invalid role key {re.escape(repr(key))}"):
                 _ = registry_rows.parse_role_key(key)

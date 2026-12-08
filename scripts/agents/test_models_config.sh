@@ -1624,4 +1624,77 @@ admin_output="$(admin cli)"
 [[ "$admin_output" == *"task=cli.merge_branch family=claude agent=sonnet effort=high active=no"* ]] \
     || fail "CLI status did not show the dormant model from cli.conf"
 
+test_approved_role_writes() (
+    local checkout="$TEST_DIR/approved-roles"
+    export CONF_DIR="$checkout/config" XDG_STATE_HOME="$checkout/state"
+    mkdir -p "$CONF_DIR"
+    unset MODELS_LAUNCH_CONFIGURATION MODELS_REGISTRY_EDIT_BASE
+    cat > "$CONF_DIR/models.conf" <<'EOF'
+[roles]
+unit=claude:opus:high
+worker=codex:gpt-test:high, claude:opus:high
+designer=codex:gpt-test:medium
+design_reviewer=codex:gpt-test:medium
+
+[codex.agents]
+gpt-test=low,medium,high
+
+[claude.agents]
+opus=low,medium,high
+sonnet=low,medium,high
+EOF
+    admin direct claude > "$CONF_DIR/status"
+    grep -Fx 'worker=claude:opus:high, codex:gpt-test:high' "$CONF_DIR/models.conf" \
+        || fail "the family switch did not reorder the worker row"
+    admin design_roles claude > "$CONF_DIR/status"
+    grep -F '# kept [roles] designer on codex: no claude pair for design_roles.designer' "$CONF_DIR/status" \
+        || fail "a role with one entry must keep its family when the switch names no model"
+    admin design_roles.designer sonnet:high > "$CONF_DIR/status"
+    grep -Fx 'designer=claude:sonnet:high, codex:gpt-test:medium' "$CONF_DIR/models.conf" \
+        || fail "the named model switch did not retain the previous entry"
+    if admin production.director gpt-test:high > "$CONF_DIR/status" 2>&1; then
+        fail "the unit default changed during the Codex pilot"
+    fi
+    grep -Fxq 'unit=claude:opus:high' "$CONF_DIR/models.conf" || fail "the unit default changed"
+    admin direct.test flex > "$CONF_DIR/status"
+    grep -Fx '[service_tiers] worker.test=flex' < <(registry_records < "$CONF_DIR/models.conf") \
+        || fail "the tier edit did not write the approved section"
+
+    cat > "$CONF_DIR/cli.conf" <<'EOF'
+# one of: claude, codex
+interactive.family=codex
+
+# agent: codex
+interactive.codex.model=gpt-test:high
+
+# agent: claude
+interactive.claude.model=opus:high
+
+# one of: claude, codex
+merge_branch.family=codex
+
+# agent: codex
+merge_branch.codex.model=gpt-test:medium
+
+# agent: claude
+merge_branch.claude.model=sonnet:medium
+
+# one of: claude, codex
+hand_made.family=claude
+
+# agent: claude
+hand_made.claude.model=opus:high
+EOF
+    git -C "$checkout" init -q --template=
+    git -C "$checkout" add config
+    git -C "$checkout" -c user.name=Fixture -c user.email=fixture@example.invalid \
+        -c core.hooksPath=/dev/null -c commit.gpgsign=false commit -qm 'Seed approved CLI settings'
+    cp "$CONF_DIR/models.conf" "$checkout/models-before-cli.conf"
+    admin cli claude > "$checkout/status"
+    grep -Fxq 'interactive.family=claude' "$CONF_DIR/cli.conf" || fail "the interactive tool kept Codex"
+    grep -Fxq 'merge_branch.family=claude' "$CONF_DIR/cli.conf" || fail "the merge tool kept Codex"
+    cmp "$checkout/models-before-cli.conf" "$CONF_DIR/models.conf" || fail "the CLI edit changed the registry"
+)
+test_approved_role_writes
+
 echo "models_config tests passed"

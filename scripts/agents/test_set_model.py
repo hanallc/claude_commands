@@ -252,6 +252,28 @@ class SetModelTests(unittest.TestCase):
         _ = (fixture.root / "conf/set_model.conf").write_bytes((self.registry.parent / "set_model.conf").read_bytes())
         return fixture
 
+    def test_rename_moves_all_approved_rows_with_the_unit(self) -> None:
+        fixture = self.pane_move_fixture()
+        _ = self.registry.write_text("""\
+[roles]
+unit=claude:opus:medium
+unit.director=claude:opus:high, codex:sol:high
+
+[compact_windows]
+unit.director=300000
+
+[service_tiers]
+unit.director=flex
+""")
+        renamed = staff.rename(fixture.owner_id, "approved-rename")
+        self.assertEqual(renamed.name, "approved-rename")
+        self.assertEqual(registry_rows.values(self.registry.read_text()), {
+            ("roles", "unit"): "claude:opus:medium",
+            ("roles", "unit.approved-rename"): "claude:opus:high, codex:sol:high",
+            ("compact_windows", "unit.approved-rename"): "300000",
+            ("service_tiers", "unit.approved-rename"): "flex",
+        })
+
     def native_pane_process(self, pane: str, kind: str, timeout: float, *,
                             pane_row: object = None) -> herdr.NativeAgentProcess:
         del timeout, pane_row
@@ -644,8 +666,12 @@ class SetModelTests(unittest.TestCase):
         self.assertEqual(models_registry.launch_settings("production", "director", "codex"),
                          models_registry.LaunchSettings("codex", "gpt-6.2-sol", "high", ""))
 
-    def test_migrated_set_model_refuses_codex_director_defaults(self) -> None:
-        _, migrated = self.migration_registry_fixture()
+    def dec8_registry_fixture(self) -> str:
+        fixture = Path(__file__).resolve().parents[1] / "lib/fixtures/role_migration/dec8/models.conf.fixture"
+        return fixture.read_text(encoding="utf-8")
+
+    def test_dec8_set_model_refuses_codex_director_defaults(self) -> None:
+        migrated = self.dec8_registry_fixture()
         for role in ("units", "showrunners"):
             with self.subTest(role=role):
                 _ = self.registry.write_text(migrated)
@@ -654,8 +680,8 @@ class SetModelTests(unittest.TestCase):
                 self.assertIn("units and showrunners start only on Claude until the pilot ends", err)
                 self.assertEqual(self.registry.read_text(), migrated)
 
-    def test_migrated_launch_ignores_old_codex_director_defaults(self) -> None:
-        _, migrated = self.migration_registry_fixture()
+    def test_dec8_launch_ignores_old_codex_director_defaults(self) -> None:
+        migrated = self.dec8_registry_fixture()
         _ = self.registry.write_text(migrated + "\n[production.codex]\ndirector=sol:high\nshowrunner=sol:high\n")
         for role in ("director", "showrunner"):
             with self.subTest(role=role):

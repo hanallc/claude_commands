@@ -1532,8 +1532,12 @@ def launch_session(
         arguments.extend(["--resume", session_id])
     else:
         session_id = ""
+    window_instance: str | tuple[str, ...] = ""
+    if registry_rows.approved_role_form(configuration.text):
+        address = unit_profile_owner(request, staff.initial_snapshot(), "compact-window")
+        window_instance = registry_rows.parse_role_key(address.key).components
     arguments.extend(models_registry.compact_window_arguments(
-        "unit", configuration=configuration, unit_window=autocompact_window))
+        "unit", configuration=configuration, unit_window=autocompact_window, instance=window_instance))
     saved_name = request.identity.session
     session_name = LaunchNames.read().name(session_id, saved_name)
     if isinstance(request.code_mode, staff.CodeMode):

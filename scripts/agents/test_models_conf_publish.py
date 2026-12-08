@@ -329,7 +329,9 @@ done
         result = self.default_models("cli", "claude")
         self.assert_ok(result)
         self.assertIn("task=cli.interactive family=claude agent=opus effort=high active=yes tier=-", result.stdout)
-        self.assertEqual(self.committed("config/cli.conf"), cli_with_tier.replace("\nfamily=codex\n", "\nfamily=claude\n"))
+        expected = cli_with_tier.replace("\ninteractive.family=codex\n", "\ninteractive.family=claude\n")
+        expected = expected.replace("\nmerge_branch.family=codex\n", "\nmerge_branch.family=claude\n")
+        self.assertEqual(self.committed("config/cli.conf"), expected)
         self.assertEqual(self.committed("config/models.conf"), candidate.models)
         self.assertEqual(self.registry.read_text(), candidate.models)
 
@@ -337,12 +339,15 @@ done
         self.assert_ok(result)
         self.assertIn("task=cli.interactive family=codex agent=gpt-b effort=high active=yes tier=fast", result.stdout)
         self.assert_ok(self.default_models("claude"))
-        self.assertIn("\nfamily=claude\n", self.committed("config/cli.conf"))
+        cli = self.committed("config/cli.conf")
+        self.assertIn("\ninteractive.family=claude\n", cli)
+        self.assertIn("\nmerge_branch.family=claude\n", cli)
         self.assert_ok(self.default_models("flex"))
         cli = self.committed("config/cli.conf")
         self.assertIn("interactive.codex.service_tier=flex\n", cli)
         self.assertIn("merge_branch.codex.service_tier=flex\n", cli)
-        self.assertIn("worker.service_tier=flex\n", self.committed("config/models.conf"))
+        sections = registry_rows.parse_registry(self.committed("config/models.conf"))
+        self.assertEqual(sections["service_tiers"]["worker"], "flex")
 
     def test_default_models_cli_sweeps_switch_exact_task_families(self) -> None:
         candidate = self.migrate_default_models_fixture(merge_family="claude")
@@ -364,10 +369,10 @@ done
         self.assertIn("task=production.director family=claude agent=opus effort=high", result.stdout)
         self.assertIn("task=production.showrunner family=claude agent=opus effort=high", result.stdout)
         self.assertIn("task=direct.impl family=codex agent=gpt-b effort=high", result.stdout)
-        self.assertEqual(self.value("roles", "unit.model"), "claude:opus:high")
-        self.assertEqual(self.value("roles", "showrunner.model"), "claude:opus:high")
-        self.assertEqual(self.value("roles", "designer.model"), "codex:gpt-a:high")
-        self.assertEqual(self.value("roles", "reviewer.model"), "codex:gpt-a:high")
+        self.assertEqual(self.value("roles", "unit"), "claude:opus:high")
+        self.assertEqual(self.value("roles", "showrunner"), "claude:opus:high")
+        self.assertEqual(self.value("roles", "designer"), "codex:gpt-b:high")
+        self.assertEqual(self.value("roles", "design_reviewer"), "codex:gpt-b:high")
 
     def test_default_models_cli_family_edit_keeps_the_mac_override(self) -> None:
         _ = self.cli.write_text(self.cli.read_text() + "\n# one of: claude, codex\nfamily.mac=codex\n")
@@ -380,7 +385,11 @@ done
         self.assert_ok(unchanged)
         self.assertNotIn(receipt, unchanged.stdout)
         cli = self.committed("config/cli.conf")
-        self.assertEqual(cli, candidate.cli.replace("\nfamily=codex\n", "\nfamily=claude\n"))
+        expected = candidate.cli.replace("\ninteractive.family=codex\n", "\ninteractive.family=claude\n")
+        expected = expected.replace("\nmerge_branch.family=codex\n", "\nmerge_branch.family=claude\n")
+        self.assertEqual(cli, expected)
+        self.assertIn("\ninteractive.family.mac=codex\n", cli)
+        self.assertIn("\nmerge_branch.family.mac=codex\n", cli)
         configuration = models_registry.LaunchModelConfiguration(
             self.registry, candidate.models, registry_rows.configuration_rows(candidate.models),
             models_registry.CliConfiguration(self.cli, cli))
@@ -423,19 +432,21 @@ done
                 self.assertNotIn("\nfamily=", cli)
         self.assertIn("\nmerge_branch.codex.model=gpt-b:high\n", cli)
 
-    def test_default_models_preserves_an_explicit_cli_override_equal_to_the_default(self) -> None:
-        _ = self.migrate_default_models_fixture(merge_family="codex")
+    def test_default_models_updates_explicit_and_inherited_cli_family_rows(self) -> None:
+        candidate = self.migrate_default_models_fixture(merge_family="codex")
+        self.assertIn("\ninteractive.family=codex\n", candidate.cli)
+        self.assertIn("\nmerge_branch.family=codex\n", candidate.cli)
         result = self.default_models("cli", "claude")
         self.assert_ok(result)
         self.assertIn("task=cli.interactive family=claude agent=opus effort=high active=yes", result.stdout)
-        self.assertIn("task=cli.merge_branch family=codex agent=gpt-a effort=high active=yes", result.stdout)
-        self.assertIn("\nmerge_branch.family=codex\n", self.committed("config/cli.conf"))
+        self.assertIn("task=cli.merge_branch family=claude agent=sonnet effort=high active=yes", result.stdout)
+        self.assertIn("\nmerge_branch.family=claude\n", self.committed("config/cli.conf"))
 
     def test_default_models_family_sweep_reports_retained_directors(self) -> None:
         _ = self.migrate_default_models_fixture()
         result = self.default_models("codex")
         self.assert_ok(result)
-        for key in ("unit.model", "showrunner.model"):
+        for key in ("unit", "showrunner"):
             self.assertIn(f"# kept [roles] {key} on claude:", result.stdout)
             self.assertEqual(self.value("roles", key), "claude:opus:high")
 
@@ -570,7 +581,8 @@ merge_branch.codex.service_tier=fast
                       mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(()))):
                     preview = models_registry.preview_role_migration(checkout)
                 self.assertIn("+[roles]", preview.diffs[models_registry.REGISTRY_PATH])
-                self.assertIn("+worker.implement.service_tier=fast", preview.diffs[models_registry.REGISTRY_PATH])
+                candidate = registry_rows.parse_registry(preview.after.models)
+                self.assertEqual(candidate["service_tiers"]["worker.implement"], "fast")
                 self.assertIn("+interactive.family=claude", preview.diffs[models_registry.CLI_PATH])
                 self.assertEqual(preview.selections["worker.implement"].tier, "fast")
                 self.assertEqual(preview.selections["worker.test"].tier, "flex")
@@ -613,11 +625,15 @@ merge_branch.codex.service_tier=fast
                 self.assertEqual(unrelated.read_text(), "working draft\n")
                 self.assertEqual(self.observe_cli(environment), baseline)
                 if stage == "between-files":
-                    stale = preview.before.models.replace("cli.interactive=claude", "cli.interactive=codex", 1)
-                    self.assertNotEqual(stale, preview.before.models)
-                    with (mock.patch.dict(os.environ, environment, clear=True),
-                          self.assertRaisesRegex(ValueError, "role configuration changed during this edit")):
-                        _ = models_registry.store_registry(registry, preview.before.models, stale, "Fixture stale editor")
+                    dec8 = "[roles]\nworker.test.model=codex:sol:high\n"
+                    for before, stale in (
+                        (preview.before.models, preview.before.models.replace("cli.interactive=claude", "cli.interactive=codex", 1)),
+                        (dec8, dec8.replace("codex:sol:high", "claude:opus:high")),
+                    ):
+                        self.assertNotEqual(stale, before)
+                        with (mock.patch.dict(os.environ, environment, clear=True),
+                              self.assertRaisesRegex(ValueError, "role configuration changed during this edit")):
+                            _ = models_registry.store_registry(registry, before, stale, "Fixture stale editor")
                     self.assertEqual(registry.read_text(), preview.after.models)
                     self.assertEqual((config / "cli.conf").read_text(), preview.after.cli)
 
