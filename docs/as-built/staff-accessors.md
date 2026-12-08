@@ -586,6 +586,7 @@ Both `Herdr._codex_launch` and `pane_record.seed` use this method.
 
 An old staff record can contain a removed worktree with a `ParkedBranch` or `BranchUnrecorded`.
 Production wrap saves the branch before it removes the worktree.
+Wrap checks the showrunner and all units for duties before it removes worktrees or branches.
 Wrap, deferred retirement, and demotion read branch names from the staff row, the wrap record, and the retirement journal.
 Git checks the local ref and the fetch origin ref for each name.
 The local merge tip or the published merge tip can prove that a branch is merged.

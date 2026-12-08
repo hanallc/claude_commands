@@ -248,16 +248,31 @@ class StoredDeliveryCloseout(TypedDict):
     failed_delivery: NotRequired[StoredFailedDelivery]
     review_dispatch: NotRequired[StoredReviewDispatch]
     question_dispatch: NotRequired[StoredQuestionDispatch]
-    pending_alerts: NotRequired[list[PendingDeliveryAlert | PendingStudioAlert]]
+    pending_alerts: NotRequired[list[SavedReviewAlert | PendingStudioAlert]]
     studio_alert_attempt: NotRequired[str]
     studio_alert_recipients: NotRequired[list[staff.StaffId]]
 
 
-class PendingDeliveryAlert(TypedDict):
-    recipient: staff.StaffId
+class PendingAlertMessage(TypedDict):
     message: str
     key: NotRequired[str]
     retry_on_restart: NotRequired[bool]
+
+
+class PendingDeliveryAlert(PendingAlertMessage):
+    recipient: staff.StaffId
+
+
+class PendingDutyAlert(PendingAlertMessage):
+    duty: str
+    excluded_recipient: NotRequired[staff.StaffId]
+
+
+type SavedReviewAlert = PendingDeliveryAlert | PendingDutyAlert
+
+
+def saved_alert_key(alert: SavedReviewAlert) -> tuple[str | None, str]:
+    return alert.get("key"), alert["recipient"] if "recipient" in alert else alert["duty"]
 
 
 class PendingStudioAlert(TypedDict):
@@ -1605,7 +1620,7 @@ class DeliveryStatus:
             raise
 
     def record_result_locked(self, delivery: MessageDelivery, result: FailedDelivery | NoFailedDelivery,
-                             alerts: tuple[PendingDeliveryAlert, ...] = (), *, question_relayed: bool = False,
+                             alerts: tuple[SavedReviewAlert, ...] = (), *, question_relayed: bool = False,
                              question_id: str = "") -> None:
         """Keep alert history and the delivery result while the caller holds the delivery lock."""
         path = self.closeout_path(delivery.page, delivery.row)
@@ -1624,8 +1639,8 @@ class DeliveryStatus:
             fields["question_dispatch"] = updated
         if alerts:
             pending = fields.setdefault("pending_alerts", [])
-            keys = {(alert.get("key"), alert["recipient"]) for alert in pending if "recipient" in alert}
-            pending.extend(alert for alert in alerts if (alert.get("key"), alert["recipient"]) not in keys)
+            keys = {saved_alert_key(alert) for alert in pending if "failed_recipient" not in alert}
+            pending.extend(alert for alert in alerts if saved_alert_key(alert) not in keys)
         if isinstance(result, FailedDelivery):
             failure: StoredFailedDelivery = {"attempt": result.attempt, "review_list": str(result.review_list.resolve()),
                                              "row": result.row, "last_error": result.last_error}
@@ -1706,6 +1721,15 @@ class DeliveryStatus:
                         retry = True
                         continue
                     studio = True
+                elif "duty" in alert:
+                    try:
+                        route = duty_alert.recipient(duty_alert.parse("duty", alert["duty"]))
+                    except (OSError, ValueError) as error:
+                        print(f"review-links delivery alert {path.name}: {error}", file=sys.stderr)
+                        retry = True
+                        continue
+                    recipients = (route,) if alert_route_allowed(route, alert.get("excluded_recipient")) else ()
+                    studio = False
                 else:
                     recipients = (alert["recipient"],)
                     studio = False
@@ -1912,7 +1936,7 @@ class DeliveryStatus:
         return attempt
 
     def record(self, delivery: MessageDelivery, result: FailedDelivery | NoFailedDelivery = NO_FAILED_DELIVERY,
-               *, alerts: tuple[PendingDeliveryAlert, ...] = (), question_relayed: bool = False) -> None:
+               *, alerts: tuple[SavedReviewAlert, ...] = (), question_relayed: bool = False) -> None:
         with self.locked():
             _ = self.request_attempts.pop(delivery.attempt, None)
             page, row = delivery.page, delivery.row
@@ -3271,23 +3295,30 @@ def staff_showrunner(owner: staff.StaffId, members: staff.StaffSnapshot) -> tupl
     return ()
 
 
-type AlertTarget = staff.StaffId | duty_alert.Recipient
+type AlertTarget = staff.StaffId | staff.Duty
 
 
-def alert_recipient(target: AlertTarget) -> duty_alert.Recipient:
+def alert_recipient(target: AlertTarget | duty_alert.Recipient) -> duty_alert.Recipient:
+    if isinstance(target, staff.Duty):
+        return duty_alert.recipient(target)
     return target if isinstance(target, duty_alert.Recipient) else duty_alert.Recipient(target)
 
 
+def alert_route_allowed(route: duty_alert.Recipient, failed: staff.StaffId | MissingRecipient | None) -> bool:
+    return route.missing_duty is not None or route.staff_id != failed
+
+
 def review_alert_showrunners(owner: staff.StaffId) -> tuple[AlertTarget, ...]:
-    """Find the Review item's showrunner or the configured duty holder."""
+    """Find the Review item's showrunner or the configured duty."""
     members = staff.snapshot()
     if runners := staff_showrunner(owner, members):
         return tuple(runner.id for runner in runners)
-    return (duty_alert.configured(conf.read("review_links"), "unrouted_alert_recipient", members),)
+    key = "unrouted_alert_recipient"
+    return (duty_alert.parse(key, conf.read("review_links").text(key)),)
 
 
-def studio_alert_targets(alert: PendingStudioAlert) -> tuple[AlertTarget, ...]:
-    """Find a team member other than the recipient of the saved words."""
+def studio_alert_targets(alert: PendingStudioAlert) -> tuple[duty_alert.Recipient, ...]:
+    """Find the item's team or the configured fallback."""
     recipient = alert["failed_recipient"]
     members = staff.snapshot()
     primary = staff_showrunner(recipient, members)
@@ -3297,13 +3328,13 @@ def studio_alert_targets(alert: PendingStudioAlert) -> tuple[AlertTarget, ...]:
     member = members.by_id(recipient)
     parent = members.parent_of(member) if member is not None else None
     upstream = staff_showrunner(parent.id, members) if parent is not None else ()
-    routes: dict[staff.StaffId, AlertTarget] = {runner.id: runner.id for runner in (*primary, *upstream)}
+    routes = {runner.id: duty_alert.Recipient(runner.id) for runner in (*primary, *upstream) if runner.id != recipient}
     try:
         fallback = duty_alert.configured(conf.read("review_links"), "unrouted_alert_recipient", members)
-        routes[fallback.staff_id] = fallback
+        if alert_route_allowed(fallback, recipient):
+            routes[fallback.staff_id] = fallback
     except (OSError, conf.Unusable) as error:
         print(f"review-links delivery alert: {error}", file=sys.stderr)
-    _ = routes.pop(recipient, None)
     return tuple(routes.values())
 
 
@@ -3570,7 +3601,7 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
         result = (FailedDelivery(delivery.attempt, page.review_list, row, failures[-1].error)
                   if failures else NoFailedDelivery())
         relayed = False
-        alerts: tuple[PendingDeliveryAlert, ...] = ()
+        alerts: tuple[SavedReviewAlert, ...] = ()
         if failures and error is None:
             alert_recipients: tuple[AlertTarget, ...] = delivery.alert_recipients
             if isinstance(page, (ReviewMessagePage, UserQuestionPage)):
@@ -3818,8 +3849,7 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
         status.send_pending_alerts(status.closeout_path(delivery.page, delivery.row))
     if not change_verdict:
         for failure in failures:
-            recipients = tuple(recipient for recipient in showrunners_for_alert
-                               if alert_recipient(recipient).staff_id != failure.recipient)
+            recipients = tuple(recipient for recipient in showrunners_for_alert if recipient != failure.recipient)
             if not tracked_review or not recipients:
                 _ = alert_delivery_failures([failure], tries, source=delivery.page.review_list, row=delivery.row,
                                             message=delivery.message, recipients=recipients, attempt=delivery.attempt)
@@ -3828,21 +3858,26 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
 
 def pending_delivery_alerts(delivery: MessageDelivery, failures: list[DeliveryFailure], tries: int,
                             recipients: tuple[AlertTarget, ...], *,
-                            retry_on_restart: bool = False) -> tuple[PendingDeliveryAlert, ...]:
+                            retry_on_restart: bool = False) -> tuple[SavedReviewAlert, ...]:
     source, row = delivery.page.review_list, delivery.row
-    alerts: list[PendingDeliveryAlert] = []
-    routes = tuple(alert_recipient(recipient) for recipient in recipients)
+    alerts: list[SavedReviewAlert] = []
     for failure in failures:
-        targets = tuple(route for route in routes if route.staff_id != failure.recipient)
+        targets = tuple(target for target in recipients if target != failure.recipient)
         if not targets and retry_on_restart:
-            targets = routes
+            targets = recipients
         if not targets:
             continue
         key = review_delivery_key(source, row, delivery.attempt, purpose=f"alert:{failure.recipient}")
         message = delivery_failure_alert(failure, tries, source, row, delivery.message)
         for target in targets:
-            alerts.append(PendingDeliveryAlert(recipient=target.staff_id, key=key, message=target.message(message),
-                                               retry_on_restart=retry_on_restart))
+            if isinstance(target, staff.Duty):
+                alert = PendingDutyAlert(duty=target.value, key=key, message=message, retry_on_restart=retry_on_restart)
+                if isinstance(failure.recipient, str):
+                    alert["excluded_recipient"] = failure.recipient
+                alerts.append(alert)
+            else:
+                alerts.append(PendingDeliveryAlert(recipient=target, key=key, message=message,
+                                                   retry_on_restart=retry_on_restart))
     return tuple(alerts)
 
 
@@ -3858,10 +3893,15 @@ def alert_delivery_failures(failures: list[DeliveryFailure], tries: int, *, sour
                             attempt: str, title: str = "Change review delivery needs attention",
                             errors: tuple[type[Exception], ...] = SEND_ERRORS) -> bool:
     reached = False
-    routes = tuple(alert_recipient(recipient) for recipient in recipients)
+    routes: list[duty_alert.Recipient] = []
+    for recipient in recipients:
+        try:
+            routes.append(alert_recipient(recipient))
+        except (OSError, ValueError) as error:
+            print(f"review-links delivery alert {row}: {error}", file=sys.stderr)
     for failure in failures:
         alert = delivery_failure_alert(failure, tries, source, row, message, title)
-        targets = tuple(route for route in routes if route.staff_id != failure.recipient)
+        targets = tuple(route for route in routes if alert_route_allowed(route, failure.recipient))
         if not targets:
             print(f"review-links delivery {row}: {failure.error}; no separate showrunner for the alert", file=sys.stderr)
         key = review_delivery_key(source, row, attempt, purpose=f"alert:{failure.recipient}")

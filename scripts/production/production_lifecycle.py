@@ -1470,6 +1470,16 @@ def tidy_state(production_name: str, document: Path, *, identities: QuestionStaf
     report("tidy", "ok", f"removed {names}" if removed else "no state files")
 
 
+def require_wrap_duties_moved(record: staff.StaffSnapshot, members: tuple[staff.StaffId, ...]) -> None:
+    for identity in members:
+        member = record.by_id(identity)
+        if member is not None:
+            try:
+                _ = staff.hand_over_retirement_duties(record, member, None)
+            except staff.StaffRefused as error:
+                raise LifecycleStop("retire", "held", str(error)) from error
+
+
 def wrap(production: Production, lines: list[str], no_ci: bool,
          ci_green: CommitVerdict | VerdictMissing,
          smoke_passed: CommitVerdict | VerdictMissing, done: tuple[str, ...]) -> int:
@@ -1493,6 +1503,8 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
         raise LifecycleStop("wrap", "held", "merge branch does not exist")
     runner = production.owner
     rows = units(runner, record)
+    members = (runner.id, *(unit.member.id for unit in rows))
+    require_wrap_duties_moved(record, members)
     for unit in rows:
         require_removable_wrap_checkout(production, unit, unit.branch)
     checkpoints = merged_checkpoints(production, record=record)
@@ -1539,6 +1551,7 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
     if branch != production.merge_branch:
         raise LifecycleStop("retire", "held", f"{production.checkout}: branch changed to {branch}")
     with build_folders.hold_checkout_publication(*(unit.worktree for unit in rows)):
+        require_wrap_duties_moved(staff.authority_snapshot(), members)
         for item, (branch, origin) in zip(prepared, checked_branches, strict=True):
             clean_wrap_unit(production, item, record, branch, origin)
         if isinstance(status, ProductionRunning):

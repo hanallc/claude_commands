@@ -312,13 +312,15 @@ class StaffRouting:
         key = "unrouted_alert_recipient"
         duty = duty_alert.parse(key, routing_setting("review_links", key, sources=self.sources))
         try:
-            recipient = duty_alert.recipient(duty, self.record)
-        except conf.Unusable as error:
+            holder = staff.duty_holder(self.record, duty)
+            if isinstance(holder, staff.StaffRow) and holder.kind == "showrunner":
+                return holder
+            owner = routing_setting("console", "owner.default", sources=self.sources)
+        except (conf.Unusable, staff.StaffRefused) as error:
             print(f"staff: {error}", file=sys.stderr)
             return None
-        if recipient.missing_duty is not None and self.sources is not None:
-            self.sources.append(conf.path("console"))
-        return self.runners.get(recipient.staff_id)
+        member = self.record.resolve_member_reference(owner)
+        return self.runners.get(member.id) if isinstance(member, staff.StaffRow) else None
 
     @cached_property
     def document_lines(self) -> dict[Path, list[str]]:

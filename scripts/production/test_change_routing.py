@@ -406,6 +406,22 @@ class StaffRoutingTests(unittest.TestCase):
         assignment = self.router().owner_and_production(listing, row)
         self.assertEqual(assignment, change_routing.ChangeAssignment(original, change_routing.UnavailableProduction(listing)))
 
+    def test_an_orphan_list_uses_the_console_owner_when_a_non_showrunner_holds_the_duty(self) -> None:
+        doc = self.configured_root_document()
+        console = self.root / "fixture-config/console.conf"
+        _ = write_config_fixture(console, f"owner.default={self.top.id}\n")
+        producer = fixture_member("producer", name="alert-producer")
+        listing = self.root / "change-review - orphan.md"
+        for holder in (self.unit, producer):
+            with self.subTest(holder=holder.kind):
+                _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, holder.id)
+                sources: list[Path] = []
+                router = change_routing.StaffRouting(staff.snapshot(), {}, sources=sources)
+                self.assertEqual(router.owner_and_production(listing, {"#": "C1"}),
+                                 change_routing.ChangeAssignment(
+                                     change_routing.ShowrunnerOwnChange(self.top.id, self.top.name), doc))
+                self.assertIn(console, sources)
+
     def test_an_orphan_list_keeps_an_unknown_producer_unrouted_with_the_root_document(self) -> None:
         self.enterContext(production_staff_record())
         _ = self.enterContext(mock.patch.object(change_routing, "configured_lists_directory", return_value=self.root))

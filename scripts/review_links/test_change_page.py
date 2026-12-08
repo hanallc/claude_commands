@@ -3574,6 +3574,38 @@ class ChangePageTests(unittest.TestCase):
         command = cast(list[str], run.call_args.args[0])
         self.assertEqual(command[command.index("--key") + 1], alert["key"])
 
+    def test_pending_review_alert_uses_the_current_duty_holder_on_retry(self) -> None:
+        producer = fixture_member("producer", name="offline-producer")
+        successor = fixture_member("producer", name="alert-producer")
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=unrouted-alerts\n")
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.MessageDelivery(self.page, "C1", (producer.id,), "Saved words.", "review-attempt")
+        path = status.closeout_path(self.page, delivery.row)
+        failures = [change_page.DeliveryFailure(producer.id, "Offline")]
+        targets = change_page.review_alert_showrunners(producer.id)
+        alerts = change_page.pending_delivery_alerts(delivery, failures, 3, targets)
+        with status.locked():
+            status.record_result_locked(delivery, change_page.NO_FAILED_DELIVERY, alerts)
+            status.record_result_locked(delivery, change_page.NO_FAILED_DELIVERY, alerts)
+        alert, = status.closeout_fields(self.page, delivery.row).get("pending_alerts", [])
+        assert "duty" in alert
+        self.assertEqual(alert["duty"], "unrouted-alerts")
+        self.assertNotIn("recipient", alert)
+        self.assertNotIn(self.showrunner_id, path.read_text())
+        with patch.object(change_page, "send_to_staff", side_effect=[
+            change_page.DeliveryUnconfirmed(), change_page.DeliveryConfirmed(),
+        ]) as send:
+            status.send_pending_alerts(path)
+            self.assertTrue(status.has_deferred_alerts())
+            _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, successor.id)
+            status.recover_deferred_alerts()
+        first, second = send.call_args_list
+        self.assertEqual((first.args[0], second.args[0]), (self.showrunner_id, successor.id))
+        self.assertEqual(first.args[1:], second.args[1:])
+        self.assertEqual(first.kwargs, second.kwargs)
+        self.assertEqual(second.kwargs["key"], alert.get("key"))
+        self.assertEqual(status.closeout_fields(self.page, delivery.row).get("pending_alerts"), [])
+
     def test_alert_transport_releases_the_delivery_lock_and_preserves_later_writes(self) -> None:
         showrunner = showrunners.owner_for("page-owner")
         status = change_page.DeliveryStatus(self.root)
@@ -3611,6 +3643,25 @@ class ChangePageTests(unittest.TestCase):
         send.assert_called_once()
         self.assertEqual(send.call_args.args[:2], (fallback.id, change_page.SENDER))
         self.assertIn(delivery.message, cast(str, send.call_args.args[2]))
+
+    def test_studio_alert_uses_the_console_owner_when_its_words_to_the_owner_failed(self) -> None:
+        owner = showrunners.owner_for("page-owner")
+        record = staff.snapshot()
+        without_holder = replace(record, rows=tuple(
+            replace(row, duties=()) if row.id == owner.id else row for row in record.rows))
+        _ = write_config_fixture(conf.path("console"), f"owner.default={owner.id}\n")
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=unrouted-alerts\n")
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.MessageDelivery(self.page, "C1", (owner.id,), "Saved words.", "studio-attempt")
+        with (staff.supplied_snapshot(without_holder),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send):
+            reached = status.alert_studio_failure(delivery, [change_page.DeliveryFailure(owner.id, "Offline")], 3)
+        self.assertEqual(reached, (owner.id,))
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[:2], (owner.id, change_page.SENDER))
+        self.assertTrue(cast(str, send.call_args.args[2]).startswith(
+            "No staff row holds unrouted-alerts; run agents duty move unrouted-alerts --to STAFF.\n"))
+        self.assertEqual(status.closeout_fields(self.page, delivery.row).get("pending_alerts"), [])
 
     def test_studio_alert_reaches_the_fallback_when_the_first_send_is_unconfirmed(self) -> None:
         primary = fixture_member("showrunner", name="primary-team")
