@@ -667,55 +667,10 @@ class AwsGatePlacementTests(unittest.TestCase):
                 assert isinstance(held.eligibility, placement.TemporaryExclusion), held
                 self.assertIn("daily_limit", held.eligibility.reason)
 
-    def test_natedev_waits_for_the_first_aws_answer_up_to_the_aws_call_limit(self) -> None:
-        """claude-aws comes before natedev, so a free natedev waits while the AWS reading or spending answer is due."""
+    def test_natedev_takes_the_run_at_once_when_aws_has_no_answer(self) -> None:
+        """nate, 2026-12-08 (List 563, bob 15:04): no AWS answer is no AWS room, and the queue records the start."""
         for pending in ("reading", "spending"):
-            for answer in ("aws", "limit"):
-                with self.subTest(pending=pending, answer=answer), PlacementFixture() as fixture, mock.patch.dict(
-                        os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}):
-                    fixture.configure_cloud_lanes(2)
-                    reader = ManualSpendingReader()
-                    fixture.server.scaler_reader = reader
-                    request = aws_gate_request(fixture)
-                    _ = write_config_fixture(fixture.root / "cloud_gate.conf", "# range: 1..\napi_timeout_s=30\n")
-                    scaler, = request.constraints.candidates
-                    local = local_candidate(fixture)
-                    request = replace(request, route=ANY_ELIGIBLE_TARGET,
-                                      constraints=replace(request.constraints, candidates=(scaler, local)))
-                    if pending == "spending":
-                        _ = read_aws_gate_evidence(fixture, request)
-
-                    waiting, = fixture.server.handle_request(request)
-                    self.assertIsInstance(waiting, wire.PlacementWait)
-                    fixture.clock.advance(29)
-                    _ = fixture.run_pass()
-                    self.assertEqual(fixture.server.current_assignments, {})
-                    self.assertNotIn(request.episode, fixture.server.reservations)
-                    view, = fixture.server.handle_request(wire.ViewRequest())
-                    assert isinstance(view, wire.ViewReply), view
-                    row = next(row for row in view.reading.view.waiting if row.pid == request.owner.pid)
-                    self.assertIn("natedev: waiting for the claude-aws answer",
-                                  memory_feed.waiting_candidate_reasons(row))
-
-                    if answer == "aws":
-                        if pending == "reading":
-                            _ = read_aws_gate_evidence(fixture, request)
-                            _ = fixture.run_pass()
-                        _, check = reader.checks[-1]
-                        check.set_result(ALLOWED_HOST)
-                        expected = scaler.destination
-                    else:
-                        fixture.clock.advance(1)
-                        expected = local.destination
-                    _ = fixture.run_pass()
-                    key = fixture.server.current_assignments[request.episode]
-                    self.assertEqual(fixture.server.assignments[key].assignment.destination, expected)
-
-    def test_a_cost_file_change_waits_for_a_new_check_and_never_excludes_aws(self) -> None:
-        """A changed cost file gives no answer: one new check each waiting pass; natedev waits to the AWS call limit."""
-        changed = placement.EvidenceNeeded("Cost files changed during the spending check")
-        for files in ("still", "always changing"):
-            with self.subTest(files=files), PlacementFixture() as fixture, mock.patch.dict(
+            with self.subTest(pending=pending), PlacementFixture() as fixture, mock.patch.dict(
                     os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}):
                 fixture.configure_cloud_lanes(2)
                 reader = ManualSpendingReader()
@@ -726,45 +681,62 @@ class AwsGatePlacementTests(unittest.TestCase):
                 local = local_candidate(fixture)
                 request = replace(request, route=ANY_ELIGIBLE_TARGET,
                                   constraints=replace(request.constraints, candidates=(scaler, local)))
-                _ = read_aws_gate_evidence(fixture, request)
-                interval = fixture.server._waiting_pass_interval()  # pyright: ignore[reportPrivateUsage]
-                self.assertGreater(interval, 0)
+                if pending == "spending":
+                    _ = read_aws_gate_evidence(fixture, request)
 
-                waiting, = fixture.server.handle_request(request)
-                self.assertIsInstance(waiting, wire.PlacementWait)
-                waited = 0.0
-                while waited + interval < 30:
-                    _, check = reader.checks[-1]
-                    check.set_result(changed)
-                    # The answer wakes the loop, but no new check starts before one waiting pass.
-                    for _ in range(3):
-                        _ = fixture.run_pass()
-                    self.assertTrue(reader.checks[-1][1].done())
-                    self.assertEqual(fixture.server.current_assignments, {})
-                    self.assertNotIn(request.episode, fixture.server.reservations)
-                    eligibility = {choice.destination: choice.eligibility
-                                   for choice in fixture.server.placement_eligibility[request.episode]}
-                    self.assertNotIsInstance(eligibility[scaler.destination], placement.TemporaryExclusion)
-                    fixture.clock.advance(interval)
-                    waited += interval
-                    _ = fixture.run_pass()
-                    if files == "still":
-                        break
-                if files == "still":
-                    self.assertEqual(len(reader.checks), 2)
-                    _, check = reader.checks[-1]
-                    check.set_result(ALLOWED_HOST)
-                    expected = scaler.destination
+                granted, = fixture.server.handle_request(request)
+                assert isinstance(granted, wire.LocalPlacementGranted), granted
+                self.assertEqual(granted.assignment.destination, local.destination)
+                aws = fixture.server.placement_eligibility[request.episode][0].eligibility
+                if pending == "spending":
+                    self.assertEqual(aws, placement.TemporaryExclusion(placement.AWS_NO_ANSWER))
                 else:
-                    self.assertEqual(len(reader.checks), int(waited / interval) + 1)
-                    _, check = reader.checks[-1]
-                    check.set_result(changed)
-                    fixture.clock.advance(30 - waited)
-                    expected = local.destination
-                _ = fixture.run_pass()
-                key = fixture.server.current_assignments[request.episode]
-                self.assertEqual(fixture.server.assignments[key].assignment.destination, expected)
+                    self.assertIsInstance(aws, placement.EvidenceNeeded)
+                with (fixture.server.state_dir / "queue_times.jsonl").open("rb") as stream:
+                    event, = (row for row in gate.queue_times_backward(stream)
+                              if row.get("kind") == "admitted" and row.get("reservation_id") == granted.grant.reservation)
+                self.assertIs(event["aws_no_answer"], True)
 
+    def test_a_cost_file_change_is_no_answer_and_never_excludes_aws(self) -> None:
+        """A changed cost file gives no answer: natedev takes the run, and a new shared check starts after one pass.
+
+        nate, 2026-12-08 (List 563, bob 15:04): no AWS answer is no AWS room for that pass only.
+        """
+        changed = placement.EvidenceNeeded("Cost files changed during the spending check")
+        with PlacementFixture() as fixture, mock.patch.dict(
+                os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}):
+            fixture.configure_cloud_lanes(2)
+            reader = ManualSpendingReader()
+            fixture.server.scaler_reader = reader
+            request = aws_gate_request(fixture)
+            _ = write_config_fixture(fixture.root / "cloud_gate.conf", "# range: 1..\napi_timeout_s=30\n")
+            scaler, = request.constraints.candidates
+            local = local_candidate(fixture)
+            request = replace(request, route=ANY_ELIGIBLE_TARGET,
+                              constraints=replace(request.constraints, candidates=(scaler, local)))
+            _ = read_aws_gate_evidence(fixture, request)
+            interval = fixture.server._waiting_pass_interval()  # pyright: ignore[reportPrivateUsage]
+            self.assertGreater(interval, 0)
+
+            granted, = fixture.server.handle_request(request)
+            assert isinstance(granted, wire.LocalPlacementGranted), granted
+            self.assertEqual(granted.assignment.destination, local.destination)
+            _, check = reader.checks[-1]
+            check.set_result(changed)
+            for _ in range(3):
+                _ = fixture.run_pass()
+            self.assertEqual(len(reader.checks), 1)
+            self.assertEqual(fixture.server.placement_eligibility[request.episode][0].eligibility,
+                             placement.TemporaryExclusion(placement.AWS_NO_ANSWER))
+
+            # The next request after one waiting pass starts one new shared check.
+            fixture.clock.advance(interval)
+            later = aws_gate_request(fixture)
+            later = replace(later, route=ANY_ELIGIBLE_TARGET,
+                            constraints=replace(later.constraints, candidates=(scaler, local)))
+            _ = read_aws_gate_evidence(fixture, later)
+            _ = fixture.server.handle_request(later)
+            self.assertEqual(len(reader.checks), 2)
     def test_the_spending_child_gives_the_answer_of_the_service_process(self) -> None:
         from scripts.build_queue.scaler_reading import SPENDING_UNAVAILABLE, ScalerChild, aws_gate_spending
 
@@ -2289,12 +2261,11 @@ class PlacementTests(unittest.TestCase):
             fixture.configure_cloud_lanes(1)
             first = scaler_gate_request(fixture)
             second = scaler_gate_request(fixture)
-            for request in (first, second):
-                reply, = fixture.server.handle_request(request)
-                self.assertIsInstance(reply, wire.PlacementWait)
-            # Both steps read free slots; the first grant of the pass takes the last slot.
+            # Both steps read free slots; the first grant takes the last slot.
             for request in (first, second):
                 _ = publish_candidate(fixture, request)
+            for request in (first, second):
+                _ = fixture.server.handle_request(request)
             _ = fixture.run_pass()
             key = fixture.server.current_assignments[first.episode]
             self.assertEqual(fixture.server.assignments[key].assignment.destination.provider, "scaler")

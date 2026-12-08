@@ -201,6 +201,8 @@ LANE_CLOSED = "repository lane is closed"
 # The claim failure reason when the assigned Mac Linux guest took no run.
 MAC_LINUX_NO_ANSWER = "mac_linux_no_answer"
 MAC_LINUX_START_UNCONFIRMED = "mac_linux_start_unconfirmed"
+# The AWS exclusion for one pass when the shared AWS spending answer is not ready (List 563).
+AWS_NO_ANSWER = "aws_no_answer"
 
 
 @dataclass(frozen=True)

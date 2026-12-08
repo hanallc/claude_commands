@@ -1253,6 +1253,7 @@ class PendingAdmission:
     passed: gate.PassedRows | gate.PassedNotRecorded = gate.PassedNotRecorded()
     memory_fit: AdmissionFit | None = None
     aws_gate_refusal: records.AwsGateRefusal = records.NoAwsGateRefusal()
+    aws_no_answer: bool = False
 
 
 @dataclass(frozen=True)
@@ -3252,7 +3253,6 @@ class AdmissionServer:
         self.pending_guest_cleanup_actions: set[str] = set()
         self.guest_cleanup_action_jobs: dict[str, Future[bool]] = {}
         self.mac_linux_read_deadlines: dict[tuple[str, placement.PlacementDestination], float] = {}
-        self.aws_answer_deadlines: dict[tuple[str, placement.PlacementDestination], float] = {}
         self.execution_evidence: dict[str, execution_identity.ExecutionEvidence] = {}
         self.prerequisites: dict[str, placement.LocalExecutionPrerequisite] = {}
         self.placement_eligibility: dict[str, tuple[placement.CandidateEligibility, ...]] = {}
@@ -5496,6 +5496,13 @@ class AdmissionServer:
                 return records.AwsGateLimitReached(slots_used, limit)
         return records.NoAwsGateRefusal()
 
+    def _aws_gave_no_answer(self, episode: str) -> bool:
+        """Report whether an AWS choice of the step had no answer, so AWS had no room in the pass (List 563)."""
+        no_answer = placement.TemporaryExclusion(placement.AWS_NO_ANSWER)
+        return any(item.destination.provider == "scaler"
+                   and (isinstance(item.eligibility, placement.EvidenceNeeded) or item.eligibility == no_answer)
+                   for item in self.placement_eligibility.get(episode, ()))
+
     def _aws_gate_refusal(self, episode: str, targets: placement.GateTargets | None,
                           providers: ProviderConfiguration, slots_used: int) -> records.AwsGateRefusal:
         """Read the AWS refusal for a step in local admission."""
@@ -6169,6 +6176,8 @@ class AdmissionServer:
                     event.update(room=memory_fit.room, loan=memory_fit.loan, fit=memory_fit.fit)
                 if not isinstance(pending.aws_gate_refusal, records.NoAwsGateRefusal):
                     event["aws_gate_state"] = records.aws_gate_state_text(pending.aws_gate_refusal)
+                if pending.aws_no_answer:
+                    event["aws_no_answer"] = True
                 gate.append_queue_time(self.state_dir, cast(dict[str, object], codec.snapshot_value(event)), admitted_at)
                 self.fault("after_admitted_append")
             else:
@@ -6319,7 +6328,8 @@ class AdmissionServer:
                        if isinstance(admission.place, wire.LocalPlace) else records.NoAwsGateRefusal())
                 self.lifecycle_outbox = (*self.lifecycle_outbox, PendingAdmission(request.episode, source,
                     isinstance(candidate, gate.QueuedHead) and records.waiter_owner(candidate.waiter) == started,
-                    max(0.0, now - waiting.row["since"]), passed, memory_fit, aws))
+                    max(0.0, now - waiting.row["since"]), passed, memory_fit, aws,
+                    isinstance(admission.place, wire.LocalPlace) and self._aws_gave_no_answer(request.episode)))
                 if (line := self._gate_gap_start(admission, now)) is not None:
                     gap_starts.append(line)
                 self._save_gate_rank(admission, waiting.row.get("move_id", ""))
@@ -7962,7 +7972,7 @@ done
                                     and (pair[1].provider != "local" or pair[0] in self.waiters
                                          or pair[0] not in self.current_assignments)}
         needed = set(self.placement_host_keys.values()) | set(self.settlement_host_keys.values())
-        for deadlines in (self.mac_linux_read_deadlines, self.aws_answer_deadlines):
+        for deadlines in (self.mac_linux_read_deadlines,):
             for pair in tuple(deadlines):
                 if pair[0] not in active:
                     del deadlines[pair]
@@ -8446,32 +8456,8 @@ done
         return shared
 
     def _placement_choices(self, request: wire.PlacementRequest) -> tuple[placement.CandidateEligibility, ...]:
-        """Stop the list of choices at AWS while its answer is due (List 691).
-
-        A guest with no reading has no room, so no candidate waits for it (List 563).
-        """
-        candidates = self.placement_eligibility.get(request.episode, ())
-        for index, candidate in enumerate(candidates):
-            if (candidate.destination.provider == "scaler" and index + 1 < len(candidates)
-                    and self._aws_answer_due(request, candidate)):
-                return candidates[:index + 1]
-        return candidates
-
-    def _aws_answer_due(self, request: wire.PlacementRequest, candidate: placement.CandidateEligibility) -> bool:
-        """Report whether a later target waits for the AWS reading or spending answer.
-
-        The registry order puts AWS first, so a later target waits for the answer up to the AWS call limit.
-        """
-        pair = (request.episode, candidate.destination)
-        eligibility = candidate.eligibility
-        due = (isinstance(eligibility, placement.EvidenceNeeded)
-               or isinstance(eligibility, placement.AllowedHost) and not self._cloud_slots_full()
-               and self._aws_gate_spending(command_daily_limit(request.constraints.command)) is None)
-        if not due:
-            _ = self.aws_answer_deadlines.pop(pair, None)
-            return False
-        now = self.clock.monotonic()
-        return now < self.aws_answer_deadlines.setdefault(pair, now + _aws_call_limit())
+        """Every candidate of the request. A machine with no answer has no room, so no candidate waits for it (List 563)."""
+        return self.placement_eligibility.get(request.episode, ())
 
     def _placement_preview_inputs(self, inputs: records.QueueInputs, owners: dict[str, wire.PlacementRequest],
                                   choices: dict[str, tuple[placement.CandidateEligibility, ...]]
@@ -8554,15 +8540,7 @@ done
             if request is None:
                 continue
             candidate_waits: dict[placement.PlacementDestination, PlacementCandidateWait] = {}
-            candidates = self.placement_eligibility.get(request.episode, ())
             considered = choices[owner]
-            if considered and len(considered) < len(candidates):
-                preferred = considered[-1].destination.target
-                for candidate in candidates[len(considered):]:
-                    if isinstance(candidate.eligibility, placement.AllowedHost):
-                        # The caller still needs the local candidate's eligibility in PlacementWait.
-                        candidate_waits[candidate.destination] = PlacementPassWait(
-                            f"waiting for the {preferred} answer", row_only=candidate.destination.provider == "local")
             prerequisite = self.prerequisites.get(request.episode)
             initial_readiness_unchecked = (isinstance(prerequisite, placement.TokenRequired)
                 and isinstance(prerequisite.readiness, placement.TokenReadinessUnchecked))
@@ -8611,9 +8589,8 @@ done
                     spending = (CLOUD_SLOTS_FULL if self._cloud_slots_full()
                                 else self._aws_gate_spending(command_daily_limit(request.constraints.command)))
                     if spending is None:
-                        # The check for the current AWS grants runs; its answer wakes the loop.
-                        candidate_waits[destination] = PlacementPassWait("waiting for the AWS spending check")
-                        continue
+                        # No answer is no room (List 563): the shared check runs, and the next choice takes the step.
+                        spending = placement.TemporaryExclusion(placement.AWS_NO_ANSWER)
                     if isinstance(spending, placement.TemporaryExclusion):
                         self.placement_eligibility[request.episode] = tuple(
                             replace(item, eligibility=spending) if item.destination == destination else item

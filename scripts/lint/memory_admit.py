@@ -293,6 +293,8 @@ class AdmittedEvent(QueueLifeIdentity):
     loan: NotRequired[int]
     fit: NotRequired[Literal["free", "loan"]]
     aws_gate_state: NotRequired[str]
+    # natedev took the step because AWS gave no answer in the pass (List 563).
+    aws_no_answer: NotRequired[bool]
 
 
 class LeftEvent(QueueLifeIdentity):

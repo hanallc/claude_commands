@@ -720,7 +720,7 @@ class PlacementStatusTests(unittest.TestCase):
     def test_placement_uses_natedev_after_a_cached_guest_backoff_expires(self) -> None:
         """nate, 2026-12-08 (List 563): a guest with no new reading has no room, so natedev takes the run."""
         from scripts.build_queue.placement_test_support import (
-            PlacementFixture, local_candidate, mac_linux_candidate, mac_linux_fixture, placement_request, publish_candidate,
+            PlacementFixture, local_candidate, mac_linux_candidate, mac_linux_fixture, placement_request,
         )
 
         with PlacementFixture() as fixture:
