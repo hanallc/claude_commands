@@ -1556,8 +1556,9 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         cells = {label: re.findall(r"<td[^>]*>(.*?)</td>", page.split(f'data-account-row="{label}">', 1)[1].split("</tr>", 1)[0])[4]
                  for label in ("claude1", "claude2", "claude3")}
         title = accounts_page.FABLE_DIM_TITLE.format(limit=3)
-        self.assertEqual(cells["claude1"], f'<span class="success fable-dim" title="{title}">40%</span>')
-        self.assertEqual(cells["claude2"], '<span class="success">40%</span>')
+        self.assertEqual(cells["claude1"], f'<span class="success fable-dim" title="{title}"'
+                         + ' style="color:var(--quota-green)">40%</span>')
+        self.assertEqual(cells["claude2"], '<span class="success" style="color:var(--quota-green)">40%</span>')
         self.assertEqual(cells["claude3"], '<span class="next-muted">—</span>')
 
     def test_quota_columns_use_the_configured_color_bands(self) -> None:
@@ -1583,13 +1584,14 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
             replace(status_row("claude7"), fable_left_percent=0),
             status_row("claude8"),
         ))
-        yellow, red, green = "var(--warning)", "var(--error)", "var(--room)"
-        class_colors = {"warning": yellow, "error": red, "success": green}
+        yellow, red, green = "var(--warning)", "var(--error)", "var(--quota-green)"
+        class_colors = {"warning": yellow, "error": red, "success": "var(--room)"}
         for warning, urgent, colors in (
-            (10, 5, (yellow, yellow, red, green, "color-mix(in srgb,var(--room) 13.333333%,var(--warning))", yellow)),
-            (9, 2, ("color-mix(in srgb,var(--room) 3.125%,var(--warning))", yellow, yellow, green,
-                    "color-mix(in srgb,var(--room) 18.75%,var(--warning))",
-                    "color-mix(in srgb,var(--room) 6.25%,var(--warning))")),
+            (10, 5, (yellow, yellow, red, green,
+                     "color-mix(in srgb,var(--quota-green) 13.333333%,var(--warning))", yellow)),
+            (9, 2, ("color-mix(in srgb,var(--quota-green) 3.125%,var(--warning))", yellow, yellow, green,
+                    "color-mix(in srgb,var(--quota-green) 18.75%,var(--warning))",
+                    "color-mix(in srgb,var(--quota-green) 6.25%,var(--warning))")),
         ):
             _ = write_config_fixture(conf.path("review_links"),
                 f"accounts_quota_warning_percent={warning}\naccounts_quota_urgent_percent={urgent}\n")
@@ -1610,6 +1612,62 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                                     ("claude8", '<span class="next-muted">—</span>')):
                 row = page.split(f'data-account-row="{label}">', 1)[1].split("</tr>", 1)[0]
                 self.assertEqual(re.findall(r"<td[^>]*>(.*?)</td>", row)[4], expected)
+
+    def test_quota_columns_blend_above_a_high_warning_threshold(self) -> None:
+        yellow, green = "var(--warning)", "var(--quota-green)"
+        for warning, cases in (
+            (25, ((25, yellow), (26, "6.6666667"), (40, green))),
+            (30, ((30, yellow), (31, "6.6666667"), (45, green))),
+            (98, ((98, yellow), (99, "50"), (100, green))),
+            (100, ((100, yellow),)),
+        ):
+            _ = write_config_fixture(conf.path("review_links"), f"accounts_quota_warning_percent={warning}\n")
+            for left, color in cases:
+                with self.subTest(warning=warning, left=left):
+                    row = replace(status_row("claude1"), weekly_left_percent=left, fable_left_percent=left)
+                    page = accounts_page.board(replace(sort_reading(), rows=(row,)))
+                    markup = page.split('data-account-row="claude1">', 1)[1].split("</tr>", 1)[0]
+                    cells = [match[1] for match in re.finditer(r"<td[^>]*>(.*?)</td>", markup)][3:5]
+                    if color not in (yellow, green):
+                        color = f"color-mix(in srgb,var(--quota-green) {color}%,var(--warning))"
+                    self.assertEqual(len(cells), 2)
+                    for cell in cells:
+                        self.assertIn(f'style="color:{color}"', cell)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser contrast")
+    def test_light_quota_gradient_colors_contrast_with_the_card(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "accounts_quota_warning_percent=10\n")
+        rows = tuple(replace(status_row(f"claude{left}"), weekly_left_percent=left, fable_left_percent=left)
+                     for left in range(10, 26))
+        reading = replace(sort_reading(), rows=rows)
+        probe = """<script>
+const failures=[];
+try{
+ const table=document.querySelector('.accounts-table');
+ const context=document.createElement('canvas').getContext('2d',{willReadFrequently:true});
+ const luminance=color=>{
+  context.fillStyle=color;
+  context.fillRect(0,0,1,1);
+  const channels=[...context.getImageData(0,0,1,1).data].slice(0,3).map(value=>value/255);
+  const linear=channels.map(value=>value<=0.04045 ? value/12.92 : ((value+0.055)/1.055)**2.4);
+  return linear[0]*0.2126+linear[1]*0.7152+linear[2]*0.0722;
+ };
+ const base=luminance(getComputedStyle(table.closest('.card')).backgroundColor);
+ const columns=['left','Fable left'].map(name=>table.querySelector('[data-account-sort="'+name+'"]').cellIndex);
+ for(const row of table.querySelectorAll('[data-account-row]')){
+  for(const column of columns){
+   const cell=row.cells[column].lastElementChild;
+   const ink=luminance(getComputedStyle(cell).color);
+   const contrast=(Math.max(base,ink)+0.05)/(Math.min(base,ink)+0.05);
+   if(contrast<4.5) failures.push(column+' '+cell.textContent+' '+contrast.toFixed(2));
+  }
+ }
+}catch(error){failures.push(String(error));}
+fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+</script>"""
+        page = ('<!doctype html><html data-theme="light"><head>' + accounts_page.STYLE + '</head><body>'
+                + accounts_page.board(reading) + probe + '</body></html>').encode()
+        self.assertEqual(firefox_probe_results(page), [[]])
 
     def test_page_shows_token_states_and_renewal_steps_below_models(self) -> None:
         notes = self.review_root.parent / "agents"
@@ -1918,7 +1976,8 @@ window.fetch=(url,options)=>options?.method==='POST'
         self.assertIn('data-role-sort="role" tabindex="0" aria-sort="ascending"', roles_table)
         self.assertIn('style="color:#af875f" data-color-text="account.claude1">claude1</span>', account_table)
         self.assertIn('data-color-key="account.claude1"', account_table)
-        self.assertIn('<td class="right"><span class="success">60.0%</span></td>', account_table)
+        self.assertIn('<td class="right"><span class="success" style="color:var(--quota-green)">60.0%</span></td>',
+                      account_table)
         self.assertIn('data-color-text="role.unit-director">units</span>', roles_table)
         self.assertIn('data-color-key="role.unit-director"', roles_table)
         self.assertIn('title="Not the selected account for a role"', account_table)
@@ -3411,7 +3470,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         claude1 = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
         # Two points in the last hour; the value last changed 20 minutes ago, so 0.7 points are gone.
         self.assertIn("2.0%</td>", claude1)
-        self.assertIn('<span class="success">59.3%</span>', claude1)
+        self.assertIn('<span class="success" style="color:var(--quota-green)">59.3%</span>', claude1)
         self.assertEqual(rendered_sort_orders(markup, "accounts")["left"], [0])
 
     def _fable_status_row(self, label: str, *, observed: datetime, reset: datetime | note_file.NoResetKnown,
@@ -3448,7 +3507,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 targets = cast(list[accounts_page.MoveTarget], json.loads(html.unescape(encoded[1])))
                 for label, text in (("claude1", expected), ("claude2", "42%")):
                     row = markup.split(f'data-account-row="{label}"', 1)[1].split("</tr>", 1)[0]
-                    self.assertIn(f'<span class="success">{text}</span>', row)
+                    self.assertIn(f'<span class="success" style="color:var(--quota-green)">{text}</span>', row)
                     self.assertEqual(next(target[4] for target in targets if target[0] == label), text)
                 orders = rendered_sort_orders(markup, "accounts")
                 self.assertEqual(orders["Fable left"], [0, 1])
@@ -3490,7 +3549,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
                 markup = accounts_page.board(reading)
                 cell = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
-                self.assertIn('<span class="success">100%</span>', cell)
+                self.assertIn('<span class="success" style="color:var(--quota-green)">100%</span>', cell)
 
     def test_credit_rate_uses_the_store_time_and_shows_a_forecast_past_reset(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")

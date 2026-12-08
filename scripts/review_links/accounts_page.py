@@ -107,18 +107,28 @@ class UnreadableQuotaState(ValueError):
     """The clear records could not be read or parsed."""
 
 
-def _quota_thresholds(settings: conf.ConfigRead) -> tuple[int, int]:
+@dataclass(frozen=True, kw_only=True)
+class QuotaThresholds:
+    warning: int
+    urgent: int
+
+    @property
+    def green_at(self) -> int:
+        return 25 if self.warning < 25 else min(self.warning + 15, 100)
+
+
+def _quota_thresholds(settings: conf.ConfigRead) -> QuotaThresholds:
     warning = settings.whole("accounts_quota_warning_percent")
     urgent = settings.whole("accounts_quota_urgent_percent")
     if warning <= urgent:
         raise InvalidQuotaThresholds("accounts_quota_warning_percent must be greater than accounts_quota_urgent_percent.")
-    return warning, urgent
+    return QuotaThresholds(warning=warning, urgent=urgent)
 
 
 def quota_alert_settings() -> QuotaAlertSettings:
     settings = conf.read("review_links")
-    warning, urgent = _quota_thresholds(settings)
-    return QuotaAlertSettings(warning, urgent, settings.whole("accounts_quota_same_window_seconds"))
+    thresholds = _quota_thresholds(settings)
+    return QuotaAlertSettings(thresholds.warning, thresholds.urgent, settings.whole("accounts_quota_same_window_seconds"))
 
 
 def quota_state(root: Path) -> Path:
@@ -889,25 +899,25 @@ def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: acc
     return round(estimated, 1)
 
 
-def _quota_percent_span(text: str, left: float, tone: accounts.BoardTone, thresholds: tuple[int, int] | None,
+def _quota_percent_span(text: str, left: float, tone: accounts.BoardTone,
+                        thresholds: QuotaThresholds | conf.UnavailableValue,
                         *, dim_title: str = "") -> str:
     css = f"{tone} fable-dim" if dim_title else tone
     title = f' title="{dim_title}"' if dim_title else ""
     style = ""
-    if thresholds is not None:
-        warning, urgent = thresholds
-        if left < urgent:
-            token, token_tone = "--error", "error"
-        elif left <= warning:
-            token, token_tone = "--warning", "warning"
-        elif left >= 25:
-            token, token_tone = "--room", "success"
+    if isinstance(thresholds, QuotaThresholds):
+        green_at = thresholds.green_at
+        if left < thresholds.urgent:
+            color = "var(--error)" if tone != "error" else ""
+        elif left <= thresholds.warning:
+            color = "var(--warning)" if tone != "warning" else ""
+        elif left >= green_at:
+            color = "var(--quota-green)"
         else:
-            green = 100 * (left - warning) / (25 - warning)
-            return (f'<span class="{css}"{title} style="color:color-mix(in srgb,var(--room) {green:.8g}%,'
-                    f'var(--warning))">{text}</span>')
-        if token_tone != tone:
-            style = f' style="color:var({token})"'
+            green = 100 * (left - thresholds.warning) / (green_at - thresholds.warning)
+            color = f"color-mix(in srgb,var(--quota-green) {green:.8g}%,var(--warning))"
+        if color:
+            style = f' style="color:{color}"'
     return f'<span class="{css}"{title}{style}>{text}</span>'
 
 
@@ -922,10 +932,11 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     settings = conf.read("accounts")
     page_settings = conf.read("review_links")
     fable_dim_left = page_settings.whole(FABLE_DIM_LEFT_KEY)
+    thresholds: QuotaThresholds | conf.UnavailableValue
     try:
         thresholds = _quota_thresholds(page_settings)
-    except (InvalidQuotaThresholds, conf.Unusable):
-        thresholds = None
+    except (InvalidQuotaThresholds, conf.Unusable) as error:
+        thresholds = conf.UnavailableValue(str(error))
     now = reading.checked_at
     rate_inputs = accounts.read_account_usage_rate_inputs(reading.rows, now, account_config=settings,
                                                          role_arrivals=role_arrivals)
@@ -2398,7 +2409,8 @@ tbody tr td{border-top:1px solid var(--line)}
 .roles-table tbody tr[data-summary] td{border-top:1px solid var(--ink-3)}
 tbody tr:hover td{background:var(--hover)}
 .bold{font-weight:600}.success{color:var(--room)}.error{color:var(--error)}.warning{color:var(--warning)}
-.accounts-table{--reset-green:light-dark(color-mix(in srgb,var(--room) 60%,var(--ink)),
+.accounts-table{--quota-green:light-dark(color-mix(in srgb,var(--room) 60%,var(--ink)),var(--room));
+--reset-green:light-dark(color-mix(in srgb,var(--room) 60%,var(--ink)),
 color-mix(in srgb,var(--room) 75%,var(--ink)));
 --reset-orange:light-dark(color-mix(in srgb,var(--warning) 94%,var(--ink)),var(--warning))}
 .weekly-reset-ready{color:var(--reset-green)}

@@ -1777,7 +1777,11 @@ The cell is dim, at 40% opacity, when the account's weekly **left** is `accounts
 The key is in `config/review_links.conf` and starts at 1. The dim cell's title names the limit.
 Both quota columns use the percentage they show to select the color (List 2571).
 They show red below `accounts_quota_urgent_percent` and yellow from that value through `accounts_quota_warning_percent`.
-Above the warning value, the color blends from yellow to green at 25%. Higher values use green.
+Above the warning value, the color blends from yellow to green.
+The blend ends at 25% when the warning value is below 25%.
+For a warning value of 25% or more, the blend ends 15 percentage points above it, up to 100%.
+At a warning value of 100%, no quota exceeds the warning value.
+The light theme uses a darker green so the blend colors have at least 4.5:1 contrast against the card.
 The role swatch column is between **role** and **next**.
 At desktop widths, the Accounts card can extend to the right of the main column.
 The **role** and **credits** cells can wrap to keep **enabled** visible.
