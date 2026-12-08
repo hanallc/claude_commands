@@ -6047,10 +6047,14 @@ window.fetch=()=>new Promise(resolve=>{
                 linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
         reply = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, prompt.source_key, "followup:1",
             list_exchange.Direction.ANSWER_TO_NATE, "Does it fit a phone?", NOW, list_exchange.Nate.USER, OWNER.id,
-            list_exchange.ExchangeAnswer("Yes.", NOW, list_exchange.AnswerRead.UNREAD))
+            list_exchange.ExchangeAnswer("Yes.", NOW, list_exchange.AnswerRead.READ))
         with the_list.lock_exchange_source(prompt.source_key) as source:
             _ = the_list.file_exchanges(source, (prompt, reply), prompt.question, linked=working,
                                         owner=OWNER.id, members=members)
+        # List 2495: Mark read on the last answer closes a question, so the fixture writes the Working state.
+        working_path = the_list.folder(working.keeper) / f"L{working.number}.md"
+        _ = working_path.write_text(re.sub(r'^state: ".*"$', 'state: "Working"', working_path.read_text(),
+                                           count=1, flags=re.MULTILINE))
         pending = replace(exchange, source_key="question/waits", answer=list_exchange.QuestionWithoutAnswer.OPEN)
         with the_list.lock_exchange_source(pending.source_key) as source:
             unready = the_list.file_exchanges(source, (pending,), pending.question,
@@ -6092,10 +6096,7 @@ window.fetch=()=>new Promise(resolve=>{
   throw new Error('Escape did not clear the search and keep its focus.');
  menu.closest('form').querySelector('[value="read"]').click();
  await until(()=>row(1)?.dataset.state==='Closed' && !recordIsOpen(row(1)));
- const workingForm=(await openRow(row(4))).querySelector('[data-question-read]');
- check(row(4).dataset.state==='Answered','The Working fixture starts with an unread answer.');
- workingForm.querySelector('[value="read"]').click();
- await until(()=>row(4)?.dataset.state==='Working' && !recordDetails(row(4))?.querySelector('[data-question-read]'));
+ check(row(4).dataset.state==='Working','The Working fixture starts in Working.');
 
  const cases=[
   ['Closed',1,'[data-work-item-toggle]','investigation','investigation','Which width?',['investigation']],
