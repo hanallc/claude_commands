@@ -4571,15 +4571,16 @@ try {
                 const lines = cell => { const range = document.createRange(); range.selectNodeContents(cell);
                   return new Set([...range.getClientRects()].map(line => Math.round(line.top))).size; };
                 const bumpCell = [...card.querySelectorAll(':scope > dd')].find(cell => cell.textContent === ${JSON.stringify(bump)});
-                return {width:${width}, x:Math.round(x), inside:box.left >= 0 && box.right <= right,
-                  narrow:box.width <= 24 * parseFloat(getComputedStyle(document.documentElement).fontSize) + 0.5,
+                return {width:${width}, tooltipWidth:box.width, x:Math.round(x), inside:box.left >= 0 && box.right <= right,
                   full:[card, ...card.querySelectorAll(':scope > dd')].every(cell => cell.scrollWidth <= cell.clientWidth + 1),
                   bump:Boolean(bumpCell), wrapped:[bumpCell, card.querySelector(':scope > dd.folder')].every(cell => cell && lines(cell) > 1),
                   zoom:card.style.zoom};
               });
             })()`);
-            assert.ok(placed.every(place => place.inside && place.narrow && place.full && place.bump && place.wrapped && !place.zoom),
-              'The run tooltip must be narrow, stay inside the window, and wrap long values in full. ' + JSON.stringify(placed));
+            assert.ok(placed.every(place => Math.abs(place.tooltipWidth - 376) <= 0.5),
+              'The tooltip with long values must be 376 px wide. ' + JSON.stringify(placed));
+            assert.ok(placed.every(place => place.inside && place.full && place.bump && place.wrapped && !place.zoom),
+              'The run tooltip must stay inside the window and wrap long values in full. ' + JSON.stringify(placed));
           }
           servedReading = {...base, walk:[run], waiters:[], held_places:[]};
           // The 1440 tooltip is about 643 px tall, so a 540 px window is shorter than the tooltip.
