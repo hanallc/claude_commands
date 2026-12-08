@@ -305,7 +305,7 @@ familyplan 19:28 and 20:35 EST Dec 7, from pugsley's phase 3b review: a stopped 
 
 #### As-built
 
-- A test-role switch in `stop_resume.py` calls `state_backup_peer.restore_for_switch(member, destination, native_start=<encoded start proof>, account_home)` after `DESTINATION_PROVED` and before owner publication. On `BackupRefused` the switch stays pending, publishes no owner and keeps the fence; Retry calls the entry again. Live roles skip the call.
+- A test-role switch in `stop_resume.py` calls `state_backup_peer.restore_for_switch(member, destination, native_start=<encoded start proof>, account_home)` after `DESTINATION_PROVED`. The entry imports the revision and publishes the owner; the switch publication after it is idempotent. On `BackupRefused` the switch stays pending, publishes no owner and keeps the fence; Retry calls the entry again. Live roles skip the call.
 - A group switch in `set_model.py` keeps each member claim while any member is pending. At a terminal group result, `moves.finish_profile_switch_group` clears the claims of all confirmed and rolled-back members under one lock and keeps pending requests. Retry of a saved result repeats the cleanup with no new write.
 - The Berth and shutdown CLI fixtures pass a native start proof and a private peer revision to the real restore entry.
 
@@ -351,3 +351,35 @@ familyplan 22:20 EST Dec 7: brain's go for Phases 9 and 11 (natemerge order 21) 
 
 - `scripts/agents/set_model.py` — the fix.
 - `scripts/agents/test_set_model.py` — the three preview cases.
+
+### Phase 13 — Repair the phase 10 producer review  · status: done
+
+**Depends on:** Phase 10 (379c454892); pugsley 3c merged in 2e06219dae; pugsley 3d for Spec 1 and 2.
+
+familyplan 00:00 EST Dec 8, brain review of 164c5c13a5: "NOT go alone". Repair on the 3c join and send it as one review.
+
+#### Work Order
+
+**Goal:** A test-role `set_model` switch exports its evidence, restores it and completes, for a unit, a worker group and a role with no run.
+
+**Spec:**
+
+1. F1: the switch runs pugsley's managed export. A single-member switch calls `state_backup_peer.export_for_switch` after `STOPPED` and before the destination starts. A group switch fences and stops every member, calls the export once, then starts each destination. Do not copy export logic. (Waits on the pugsley 3d contract.)
+2. F2: a producer, a showrunner or a worker group with no open run completes its switch. pugsley 3d makes the entry skip the run step; gomez tests it.
+3. F3: one test from `set_model` to a real revision for a unit, a worker group and a producer, with no replaced recovery helpers.
+4. F4: in the group admit loop (`set_model.py` near 1412), an admission refusal for one member gives a pending result for that member only. No member keeps a SWITCH claim with no journal. This is the 0f87c0ce99 result.
+5. F5: the Phase 10 as-built names every file and says that the entry publishes the owner. (Done by the director.)
+
+**Files:**
+
+- `scripts/agents/set_model.py`, `scripts/agents/stop_resume.py` — impl.
+- `scripts/agents/test_set_model.py`, `scripts/agents/test_stop_resume.py`, `scripts/agents/test_shutdown_cli.py` — test.
+
+**Workers:** 2 writers
+
+- `impl` — hub: `scripts/agents/set_model.py`. Own the files marked impl.
+- `test` — opens as impl. Own the files marked test.
+
+**Constraints from prior phases:** live roles keep the 0f87c0ce99 behavior. Add no new check or refusal for live roles. An account move never waits.
+
+**Acceptance gate:** the Spec 3 and Spec 4 tests pass; the affected gate passes on the joined tip.
