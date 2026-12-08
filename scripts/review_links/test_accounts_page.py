@@ -2639,10 +2639,11 @@ window.fetch=(url,options)=>{
             return read_file(path)
 
         def observe(groups: accounts.GroupAccounts, *, include_workers: bool, include_models: bool,
-                    include_session_starts: bool, model_reader: accounts.SessionModelReader) -> accounts.LocalRoleSessions:
+                    include_session_starts: bool, model_reader: accounts.SessionModelReader,
+                    legacy: bool = False) -> accounts.LocalRoleSessions:
             self.assertIsInstance(groups, dict)
             self.assertTrue(include_workers and include_models and include_session_starts)
-            del model_reader
+            del model_reader, legacy
             observed.append(models_registry.registry_text(registry))
             return accounts.LocalRoleSessions({}, {}, (), (), (), False, frozenset())
 
