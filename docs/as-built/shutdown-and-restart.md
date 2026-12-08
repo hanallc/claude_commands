@@ -576,7 +576,7 @@ Each producer uses its own tab in the `producers` workspace of the shared herdr 
 It takes the family, model, and effort from the current producer profile.
 `pane_launch` reads `--effort` and `--autocompact` as options with a value.
 
-Claude launches use the auto-compact window for producer, showrunner, unit, or worker from `[compact_windows]` in `config/models.conf`.
+Claude launches read the role's `.compact_window` setting from `[roles]` in `config/models.conf`.
 The role window applies on start, restart, account move, relaunch, transfer, and resume.
 The unit session's recorded window takes precedence over its role setting.
 An absent key or the value `auto` leaves the window to Claude.
@@ -592,14 +592,14 @@ First admission binds the new conversation to the existing producer row.
 A retry uses the saved admission record to complete the launch or bind the live conversation.
 If an interruption occurs after tab creation and before the admission write, a retry can leave an extra shell tab open.
 
-`producer_defaults.model` in `config/models.conf` is the one saved profile of all producers, in the form `family:model:effort`.
+`producer.model` in `[roles]` sets the default producer profile as `family:model:effort`.
 `agents set-model producers` writes it.
 `models_registry.producer_launch_settings()` validates it for each producer start, restart, resume, move, transfer, and clone.
-No row for one producer exists. A `[producers]` section in the file has no effect.
+A named producer profile uses `producer.instance.model`.
 
 ```ini
-[producer_defaults]
-model=claude:fable:medium
+[roles]
+producer.model=claude:fable:medium
 ```
 
 The model name is an alias that the shared model registry resolves.
@@ -663,7 +663,7 @@ It skips tool results, hook text, system reminders and messages from other sessi
 
 ### Create a producer
 
-`agents add-producer NAME` validates `producer_defaults.model` in `config/models.conf`.
+`agents add-producer NAME` validates the producer profile in `config/models.conf`.
 The create command validates the name and records the README text before it writes the README.
 The staff owner publishes the creation machine and creation ID under `[producer_creations]`.
 The staff owner compares names without case distinctions and refuses a claim when a marker or staff row exists.
@@ -1165,9 +1165,14 @@ The record holds only rows that a restart starts:
 - `stop --all` and scoped `held-sessions` save no worker that `worker.restore` would not start.
 - `worker.not_restored` names that worker: a Codex worker in no-worker mode, or a worker with no active dispatch and no detached run.
 - `restart` removes a saved id with no staff row or a saved worker that `worker.not_restored` names.
-- The `code_mode` field on a `[roles]` row in `models.conf` selects Code Mode for new Claude units and showrunners. These starts omit Remote Control. The installed configuration uses the staff mark until it has a `[roles]` section.
-- Restart, resume, reboot, watchdog recovery and manual Herdr resume use the role setting. A Code Mode conversation keeps its session ID. An ordinary conversation starts a new Code Mode session and binds it to the same staff row. The opening prompt names the old session, its transcript, and the run folder. An unavailable transcript delays the takeover and the command reports the reason.
-  The `set-code-mode` and `clear-code-mode` verbs of `staff.py` set and remove the mark.
+- Set `showrunner.code_mode=true` or `unit.code_mode=true` in `[roles]` in `models.conf` to enable Code Mode for that Claude role.
+  An instance setting such as `unit.cargo-liner.code_mode=false` overrides the role setting.
+  Code Mode starts omit Remote Control.
+- Restart, resume, reboot, watchdog recovery, and manual Herdr resume use the role setting.
+  A Code Mode conversation keeps its session ID.
+  When the setting is true, an ordinary conversation starts a new Code Mode session on the same staff row.
+  The opening prompt names the old session, its transcript, and the run folder.
+  An unavailable transcript delays the takeover and the command reports the reason.
 - The report names the removed entry and gives the reason.
 - `restart --dry-run` prints the same line with `would leave the restart record` and changes nothing.
 - Staff removal, `worker_panes.close`, and the Codex worker stop in `worker_capacity.py` remove IDs with `shutdown_record.forget`.

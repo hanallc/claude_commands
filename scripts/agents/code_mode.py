@@ -23,20 +23,21 @@ START_SCREEN_KEYS = ("codeModeCaveatsAcceptedV1", "codeModeAutoModeCaveatAccepte
 DEFAULT_MODE = staff.NoCodeMode()
 
 
-def role_mode(role: str, configuration: LaunchModelConfiguration, *,
-              legacy: staff.CodeMode | staff.NoCodeMode = DEFAULT_MODE) -> staff.CodeMode | staff.NoCodeMode:
-    """Read the Code Mode field of a role from the launch snapshot."""
-    configured_roles = False
-    for row in reversed(configuration.rows):
-        if row.section != "roles":
-            continue
-        configured_roles = True
-        if row.key == role:
-            _, _, fields = row.line.partition("#")
-            if row.value.startswith("claude:") and fields.split(maxsplit=1)[:1] == ["code_mode=on"]:
-                return staff.CodeMode()
-            return staff.NoCodeMode()
-    return staff.NoCodeMode() if configured_roles else legacy
+def role_mode(role: str, instance: str, configuration: LaunchModelConfiguration) -> staff.CodeMode | staff.NoCodeMode:
+    """Read the Code Mode setting for a Claude director."""
+    from scripts.lib import models_registry
+
+    if role not in ("unit", "showrunner"):
+        return DEFAULT_MODE
+    setting = models_registry.role_setting(configuration, role, instance, "code_mode")
+    if isinstance(setting, models_registry.RoleSettingAbsent):
+        return DEFAULT_MODE
+    if setting.value == "true":
+        return staff.CodeMode()
+    if setting.value != "false":
+        print(f"anomaly: {setting.key}: expected true or false, got {setting.value!r}. Code Mode is off.",
+              file=sys.stderr)
+    return DEFAULT_MODE
 
 
 @dataclass(frozen=True)
@@ -172,13 +173,7 @@ def fresh_arguments(arguments: Sequence[str]) -> list[str]:
 
 def resume_mode(row: staff.StaffRow | None, session: str, saved: Mapping[str, str], *homes: Path
                 ) -> staff.CodeMode | staff.NoCodeMode:
-    """Use the legacy setting, saved environment, or transcript."""
-    if row is not None and isinstance(row.code_mode, staff.CodeMode):
-        from scripts.lib import models_registry
-
-        selected = role_mode(row.kind, models_registry.optional_launch_snapshot(), legacy=row.code_mode)
-        if isinstance(selected, staff.CodeMode):
-            return selected
+    """Read the mode of the saved conversation."""
     if CODE_MODE_ENV in saved:
         return staff.CodeMode() if saved[CODE_MODE_ENV] == "1" else staff.NoCodeMode()
     staff_home = (row.home.path,) if row is not None and isinstance(row.home, staff.SessionHome) else ()

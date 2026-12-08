@@ -3639,8 +3639,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 role.assert_not_called()
 
     def test_a_claude_producer_starts_and_resumes_with_remote_control(self) -> None:
-        with models_registry.registry_path().open("a", encoding="utf-8") as registry:
-            _ = registry.write("\n[roles]\nproducer=claude:opus:max # code_mode=off\n")
+        _ = write_registry(models_registry.registry_path(), {"roles": {"unit.code_mode": "true"}}, update=True)
         row = replace(self.rows[0], kind="producer", unit_type=staff.NotUnit())
         _kind, first = restart.producer_first_arguments(row.name)
         self.assertEqual(first[first.index("--remote-control") + 1], row.name)
@@ -5510,9 +5509,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertEqual(shutdown_record.read(), [str(self.rows[0].id)])
 
     def test_restart_resumes_a_code_mode_unit_in_code_mode(self) -> None:
-        registry = models_registry.registry_path()
-        with registry.open("a", encoding="utf-8") as config:
-            _ = config.write("\n[roles]\nunit=claude:opus:high # code_mode=on\n")
+        _ = write_registry(models_registry.registry_path(), {"roles": {"unit.code_mode": "true"}}, update=True)
         record = staff.StaffSnapshot(self.rows)
         marked = self.rows[0]
         home = self.root / ".claude2"
@@ -6107,7 +6104,7 @@ class CodeModeTakeoverTests(RestartTestCase):
                 _unset: frozenset[str]) -> herdr.PreparedAgentEnvironment:
         return herdr.PreparedAgentEnvironment(Path(folder), environment)
 
-    def director(self, kind: Literal["showrunner", "unit"], *, use_role: bool = False) -> staff.StaffRow:
+    def director(self, kind: Literal["showrunner", "unit"]) -> staff.StaffRow:
         document = staff.LiveDoc(remote.local_machine(), self.document)
         if kind == "unit":
             parent = fixture_member("showrunner", name="takeover-parent", doc=document)
@@ -6120,13 +6117,11 @@ class CodeModeTakeoverTests(RestartTestCase):
         transcript = self.transcript(row.current_session)
         transcript.parent.mkdir(parents=True)
         write_text_atomic(transcript, '{"type":"repl-mode","replMode":false}\n')
-        if use_role:
-            with models_registry.registry_path().open("a", encoding="utf-8") as registry:
-                _ = registry.write(f"\n[roles]\n{kind}=claude:opus:high # code_mode=on\n")
-            current = staff.by_id(row.id)
-            assert current is not None
-            return current
-        return staff.set_code_mode(row.id)
+        _ = write_registry(models_registry.registry_path(), {"roles": {f"{kind}.{row.name}.code_mode": "true"}},
+                           update=True)
+        current = staff.by_id(row.id)
+        assert current is not None
+        return current
 
     def transcript(self, identity: str) -> Path:
         return self.account / "projects" / worktree_links.project_folder(self.folder) / f"{identity}.jsonl"
@@ -6159,7 +6154,7 @@ class CodeModeTakeoverTests(RestartTestCase):
                 case = CodeModeTakeoverTests()
                 _ = fixture.callback(case.doCleanups)
                 case.setUp()
-                row = case.director("showrunner", use_role=True)
+                row = case.director("showrunner")
                 opening: herdr.NoOpeningPrompt | restart.PausedRestartNotice = restart.NO_RESTART_MESSAGE
                 if paused:
                     row = staff.pause(row.id, "wait for review")
@@ -6174,7 +6169,7 @@ class CodeModeTakeoverTests(RestartTestCase):
 
     def test_agents_resume_starts_a_showrunner_takeover_and_binds_before_the_prompt(self) -> None:
         _ = subprocess.run(["git", "init", "-q", str(self.folder)], check=True, capture_output=True)
-        row = self.director("showrunner", use_role=True)
+        row = self.director("showrunner")
 
         def running(identity: str, pane: str, *, kind: str) -> stop_resume.ClaudeUp | sessions.SessionNotLive:
             self.assertEqual(kind, "claude")
@@ -6191,7 +6186,7 @@ class CodeModeTakeoverTests(RestartTestCase):
         self.assertEqual(stop_resume.pending_director_opening(row), code_mode.DirectorOpeningDelivery.COMPLETE)
 
     def test_restart_leaves_an_unreadable_role_takeover_pending(self) -> None:
-        row = self.director("showrunner", use_role=True)
+        row = self.director("showrunner")
         write_text_atomic(self.transcript(row.current_session), "{\n")
         record = staff.initial_snapshot()
         with (patch.object(shutdown_record, "launch_folder", return_value=(remote.local_machine(), self.folder)),

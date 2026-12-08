@@ -51,11 +51,13 @@ from scripts.lib import unit_runs  # noqa: E402
 def _seat_session_dir() -> Path | None:
     """Read the worker's run from its environment, then the director's staff row."""
     session_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-    if not session_id:
+    if not session_id and os.environ.get(phase_reservation.BOUND_PHASE_ENVIRONMENT) != "1":
         return None
     board = unit_runs.environ("RUN_DIR")
     if board and Path(board).is_dir():
         return Path(board)
+    if not session_id:
+        return None
     try:
         run = unit_runs.open_run(session_id)
     except (OSError, UnicodeError):
@@ -80,12 +82,22 @@ def decide(raw: str) -> int:
         return 0
     fields = cast(dict[str, object], payload) if isinstance(payload, dict) else {}
     tool_input = fields.get("tool_input")
-    patch = cast(dict[str, object], tool_input).get("command") if isinstance(tool_input, dict) else None
+    inputs = cast(dict[str, object], tool_input) if isinstance(tool_input, dict) else {}
     cwd = fields.get("cwd")
-    if fields.get("tool_name") != "apply_patch" or not isinstance(patch, str) or not isinstance(cwd, str):
+    bound = os.environ.get(phase_reservation.BOUND_PHASE_ENVIRONMENT) == "1"
+    tool = fields.get("tool_name")
+    if not isinstance(cwd, str):
+        return 0
+    if tool == "apply_patch" and isinstance(patch := inputs.get("command"), str):
+        paths = phase_reservation.patch_paths(patch)
+    elif bound and tool in ("Edit", "Write", "NotebookEdit"):
+        path = inputs.get("notebook_path" if tool == "NotebookEdit" else "file_path")
+        if not isinstance(path, str) or not path:
+            return _refuse("the edit has no path")
+        paths = [path]
+    else:
         return 0
     session_dir = _seat_session_dir()
-    paths = phase_reservation.patch_paths(patch)
     held = os.environ.get("HELD_DESIGN_ID", "")
     if held:
         # Only a held design needs this import, and it is the largest one of the hook.
@@ -95,13 +107,18 @@ def decide(raw: str) -> int:
             session_dir = Path(binding.run_directory)
         except (OSError, ValueError) as error:
             return _refuse(str(error))
-    if session_dir is None or not paths:
+    if session_dir is None:
+        return _refuse("the Berth run is missing") if bound else 0
+    if not paths:
         return 0
     root = phase_reservation.repository_root(Path(cwd))
     scopes = phase_reservation.repository_paths(root, Path(cwd), paths) if root is not None else []
     if root is None or not scopes:
         return 0
     session_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    if bound:
+        payload_session = fields.get("session_id")
+        session_id = payload_session if isinstance(payload_session, str) else os.environ.get("CODEX_THREAD_ID", session_id)
     try:
         phases = phase_reservation.open_phases(session_dir)
     except ValueError:
@@ -120,15 +137,21 @@ def decide(raw: str) -> int:
         return _refuse(phase_reservation.refusal_reason(phases, attribution.refused))
     groups = list(attribution.by_phase.items()) if isinstance(attribution, phase_reservation.Attribution) else [(None, scopes)]
     for phase, phase_scopes in groups:
-        if phase is None:
+        if phase is None and not bound:
             answer = phase_reservation.check(root, phase_scopes, session_id)
         else:
             try:
-                answer = phase_reservation.check_phase_edit(root, phase_scopes, session_id, phase, phases)
+                if phase is None:
+                    key = phase_reservation.phase_berth_session(session_dir, session_id)
+                    answer = phase_reservation.check(root, phase_scopes, key)
+                else:
+                    answer = phase_reservation.check_phase_edit(root, phase_scopes, session_id, phase, phases)
             except (OSError, phase_reservation.StateRefused) as error:
                 return _refuse(str(error))
+        if bound and not held and answer.status == phase_reservation.UNCONFIGURED:
+            continue
         if answer.status in phase_reservation.FAILS_OPEN:
-            return _refuse("binding reservation ledger is unreadable") if held else 0
+            return _refuse("binding reservation ledger is unreadable") if held or bound else 0
         if answer.status != phase_reservation.CLEAR:
             return _refuse(f"{answer.status}: {answer.message or 'no detail'}.")
     return 0

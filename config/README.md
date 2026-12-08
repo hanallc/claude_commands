@@ -221,7 +221,12 @@ five minutes, and when a source is newer than the last successful sync. The
 Claude catalog is hand-maintained; the sync warns when the Claude CLI
 advertises a model alias that `[claude.agents]` does not yet list.
 
-`[compact_windows]` sets the Claude auto-compact window for producer, showrunner, unit, or worker at launch.
+`[roles]` stores settings as `role[.instance].setting`.
+Use `.model` for `family:model:effort`, `.service_tier` for the Codex tier, and `.compact_window` for the Claude role window.
+For example, use `unit.east/duplicate.model`, `worker.test.service_tier`, or `unit.compact_window`.
+Encode each instance component with the registry encoder. Use one literal slash between a namesake unit's parent and name.
+An instance inherits the role setting when its row is absent.
+Installed files keep their current format until the configuration migration publishes.
 
 `[claude.context]` sets the windows for the auto-compaction trigger.
 It contains `default=<window>` and one `<family>=<first version>:<window>` row per Claude family.
@@ -748,8 +753,7 @@ The Hana gpu-gate wrapper uses the same rule.
 `gpu_test_targets` lists the targets that Verify can use with `--gpu-tests only`.
 Verify keeps the routing order from `targets`. Separate entries with spaces.
 
-`notices.<machine>` controls the phone push when that machine does not answer.
-Set `notices.mac=off` to disable the Mac push.
+`enabled.<machine>` is the one switch for a machine. Off: the queue sends it no work, and no watch sends a message about it. On: a machine that does not answer is an error, and the machine watch reports it.
 The allowed values are `on` and `off`.
 The default is `on`.
 `off` stops a new push only. A push that was already sent can repeat until its alert clears.

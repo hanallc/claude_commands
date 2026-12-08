@@ -205,7 +205,7 @@ def _launch(verb: str, arguments: list[str]) -> int:
             configuration = models_registry.optional_launch_snapshot(prepared.env)
             prepared = replace(prepared, model_configuration=configuration)
             if owner is not None and is_director:
-                mode = code_mode.role_mode(owner.kind, configuration, legacy=owner.code_mode)
+                mode = code_mode.role_mode(owner.kind, owner.name, configuration)
             if member is not None and member.kind != "session":
                 claude_arguments.extend(models_registry.compact_window_arguments(
                     member.kind, session_id=options.session_id, configuration=configuration))

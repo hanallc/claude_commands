@@ -5,9 +5,11 @@ from __future__ import annotations
 import configparser
 import fcntl
 import io
+import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -15,7 +17,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from collections.abc import Callable
-from typing import ClassVar, Literal, final, override
+from typing import ClassVar, Literal, cast, final, override
 from unittest import mock
 
 from scripts.lib.in_process_test_support import call_main
@@ -24,7 +26,11 @@ from scripts.lib import live_settings, main_push_lock, models_registry, atomic_f
 from scripts.lib.test_models_registry import ExactRows, registry_text, write_registry  # noqa: E402
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS  # noqa: E402
 from scripts.lib.main_push_lock_test_support import publish_after_contender
+from scripts.lib.nix_env_test_support import NixFixture
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.accounts.worker_names import migrated_accounts_state
+from scripts.production import staff
+from scripts.whoami.account_test_support import write_codex_auth
 
 AGENTS = Path(__file__).resolve().parent
 REPO = AGENTS.parents[1]
@@ -292,6 +298,172 @@ done
         self.assert_ok(self.default_models("inherit"))
         self.assertEqual(self.committed("config/cli.conf"), original)
         self.assertNotIn("[cli.options]", self.committed("config/models.conf"))
+
+
+@final
+class RoleMigrationPublicationTests(NixFixture):
+    def run_fixture(self, cwd: Path, environment: dict[str, str], *command: str,
+                    exit_code: int = 0) -> str:
+        result = subprocess.run(command, cwd=cwd, env=environment, capture_output=True, text=True,
+                                check=False, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, exit_code, result.stdout + result.stderr)
+        return result.stdout
+
+    def observe_cli(self, environment: dict[str, str]) -> tuple[list[str], list[str]]:
+        launches: list[list[str]] = []
+        for arguments in ((), ("merge_branch", "fixture")):
+            captured = self.run_fixture(self.work, environment, "bash", str(REPO / "scripts/cli_agent/cli_agent.sh"), *arguments)
+            command = cast(list[str], json.loads(captured.splitlines()[-1]))
+            if command[0] == "claude":
+                index = command.index("--session-id")
+                del command[index:index + 2]
+            launches.append(command)
+        return launches[0], launches[1]
+
+    def test_role_migration_retries_keep_both_cli_tasks_on_a_complete_pair(self) -> None:
+        login = "migration-fixture@example.invalid"
+        claude_login = "migration-claude-fixture@example.invalid"
+        notes = self.root / "notes"
+        notes.mkdir()
+        _ = (notes / "codex1.md").write_text(f"---\nlogin: {login}\n---\n")
+        _ = (notes / "claude1.md").write_text(f"---\nlogin: {claude_login}\n---\n")
+        workers = self.home / ".codex1"
+        workers.mkdir()
+        write_codex_auth(workers, login)
+        selection = migrated_accounts_state(self.home).file
+        selection.parent.mkdir(parents=True, exist_ok=True)
+        _ = selection.write_text('{"workers":"codex1"}')
+        _ = selection.with_name("groups.json").write_text('{"showrunners":"claude1"}')
+        claude = self.home / ".claude1"
+        claude.mkdir()
+        _ = (claude / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": claude_login}}))
+        _ = (self.home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": login}}))
+        for family in ("claude", "codex"):
+            self.script(self.bin / family, f"import json, sys\nprint(json.dumps([{family!r}, *sys.argv[1:]]))\n")
+        start = '''
+import os, signal, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import land_main, models_registry, waiting_rows
+from scripts.production import staff
+repo = Path.cwd()
+proof_file = sys.argv[2]
+stage = sys.argv[3]
+original_push = land_main.push_to_origin
+original_write = waiting_rows.write_text_atomic
+
+def stop():
+    os.kill(os.getpid(), signal.SIGKILL)
+
+def push(repo, refspec, run_push):
+    if stage == 'before-push':
+        stop()
+    result = original_push(repo, refspec, run_push)
+    if stage == 'after-push':
+        stop()
+    return result
+
+def write(path, text, **options):
+    original_write(path, text, **options)
+    if stage == 'between-files' and path in (repo / models_registry.REGISTRY_PATH, repo / models_registry.CLI_PATH):
+        stop()
+
+with (patch.object(land_main, 'push_to_origin', push), patch.object(waiting_rows, 'write_text_atomic', write),
+      patch.object(staff, 'local_snapshot', return_value=staff.StaffSnapshot(()))):
+    sys.argv[1:] = ['migration-publish', '--migration-id', 'fixture-migration', '--migration-proof', proof_file]
+    raise SystemExit(models_registry.main())
+'''
+        read_pair = '''
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import models_registry
+config = models_registry.launch_snapshot()
+print(json.dumps(models_registry.ConfigurationPair(config.text, config.cli.text).hashes))
+'''
+        for stage in ("before-push", "after-push", "between-files"):
+            with self.subTest(stage=stage):
+                checkout = self.root / stage
+                config = checkout / "config"
+                _ = shutil.copytree(Path(self.env["CONF_DIR"]), config)
+                registry = config / "models.conf"
+                _ = write_registry(registry, {"assignments": {"cli": "codex", "cli.interactive": "claude",
+                    "direct.review": "claude"},
+                    "direct.claude": {"review": "opus:high"},
+                    "cli.options": {"codex_service_tier.merge_branch": "fast"},
+                    "direct.options": {"codex_service_tier": "flex", "codex_service_tier.impl": "fast"},
+                    "codex.agents": {"gpt-fixture": "high"}}, update=True)
+                _ = write_config_fixture(config / "cli.conf", """\
+interactive.claude.model=opus:high
+merge_branch.codex.model=gpt-fixture:high
+# one of: default, flex, fast
+merge_branch.codex.service_tier=fast
+""")
+                environment = {**self.env, "CONF_DIR": str(config), "MODELS_CONFIG_FILE": str(registry),
+                    "AGENT_NOTES_DIR": str(notes), "MODELS_CONFIG_TIER_ONLY": "1", "MODELS_CONFIG_PUBLISH": "0",
+                    "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": login,
+                    "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": login}
+                remote = self.root / f"{stage}.git"
+                _ = self.run_fixture(checkout, environment, GIT, "init", "-q", "--bare", "--initial-branch=main", str(remote))
+                _ = self.run_fixture(checkout, environment, GIT, "init", "-q", "--initial-branch=main")
+                unrelated = checkout / "unrelated"
+                _ = unrelated.write_text("base\n")
+                _ = self.run_fixture(checkout, environment, GIT, "add", "config/models.conf", "config/cli.conf", "unrelated")
+                _ = self.run_fixture(checkout, environment, GIT, "commit", "-qm", "fixture")
+                _ = self.run_fixture(checkout, environment, GIT, "remote", "add", "origin", str(remote))
+                _ = self.run_fixture(checkout, environment, GIT, "push", "-qu", "origin", "main")
+                _ = unrelated.write_text("staged draft\n")
+                _ = self.run_fixture(checkout, environment, GIT, "add", "unrelated")
+                _ = unrelated.write_text("working draft\n")
+                with (mock.patch.dict(os.environ, environment, clear=True),
+                      mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(()))):
+                    preview = models_registry.preview_role_migration(checkout)
+                self.assertIn("+[roles]", preview.diffs[models_registry.REGISTRY_PATH])
+                self.assertIn("+worker.implement.service_tier=fast", preview.diffs[models_registry.REGISTRY_PATH])
+                self.assertIn("+interactive.family=claude", preview.diffs[models_registry.CLI_PATH])
+                self.assertEqual(preview.selections["worker.implement"].tier, "fast")
+                self.assertEqual(preview.selections["worker.test"].tier, "flex")
+                proof_file = checkout / "migration-proof.json"
+                models_hash, cli_hash = preview.after.hashes
+                _ = proof_file.write_text(json.dumps([{
+                    "host": host, "reader_revision": preview.parent, "models_hash": models_hash, "cli_hash": cli_hash,
+                    "checks": sorted(models_registry.MIGRATION_HOST_CHECKS),
+                } for host in ("fixture-east", "fixture-west")]))
+                invoke = (sys.executable, "-c", start, str(REPO), str(proof_file))
+                baseline = self.observe_cli(environment)
+                self.assertEqual(baseline[0][0], "claude")
+                self.assertIn("opus", baseline[0])
+                self.assertIn("high", baseline[0])
+                self.assertEqual(baseline[1][0], "codex")
+                self.assertIn("gpt-fixture", baseline[1])
+                self.assertIn('model_reasoning_effort="high"', baseline[1])
+                self.assertIn('service_tier="fast"', baseline[1])
+                _ = self.run_fixture(checkout, environment, *invoke, stage, exit_code=-signal.SIGKILL)
+                hashes = cast(list[str], json.loads(self.run_fixture(
+                    checkout, environment, sys.executable, "-c", read_pair, str(REPO))))
+                self.assertIn(hashes, [list(preview.before.hashes), list(preview.after.hashes)])
+                self.assertEqual(self.observe_cli(environment), baseline)
+                commit = self.run_fixture(checkout, environment, *invoke, "retry").strip()
+                self.assertEqual(self.run_fixture(checkout, environment, GIT, "rev-parse", "HEAD").strip(), commit)
+                self.assertEqual(self.run_fixture(checkout, environment, *invoke, "retry").strip(), commit)
+                for path, text in ((models_registry.REGISTRY_PATH, preview.after.models),
+                                   (models_registry.CLI_PATH, preview.after.cli)):
+                    self.assertEqual((checkout / path).read_text(), text)
+                    self.assertEqual(self.run_fixture(checkout, environment, GIT, "show", f"origin/main:{path}"), text)
+                self.assertEqual(self.run_fixture(checkout, environment, GIT, "rev-list", "--count",
+                                                  f"{preview.parent}..origin/main").strip(), "1")
+                self.assertEqual(self.run_fixture(checkout, environment, GIT, "show", ":unrelated"), "staged draft\n")
+                self.assertEqual(unrelated.read_text(), "working draft\n")
+                self.assertEqual(self.observe_cli(environment), baseline)
+                if stage == "between-files":
+                    stale = preview.before.models.replace("cli.interactive=claude", "cli.interactive=codex", 1)
+                    self.assertNotEqual(stale, preview.before.models)
+                    with (mock.patch.dict(os.environ, environment, clear=True),
+                          self.assertRaisesRegex(ValueError, "role configuration changed during this edit")):
+                        _ = models_registry.store_registry(registry, preview.before.models, stale, "Fixture stale editor")
+                    self.assertEqual(registry.read_text(), preview.after.models)
+                    self.assertEqual((config / "cli.conf").read_text(), preview.after.cli)
 
 
 @final

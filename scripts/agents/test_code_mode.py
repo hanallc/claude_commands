@@ -33,23 +33,20 @@ class CodeModeTests(unittest.TestCase):
     def write_transcript(self, *entries: dict[str, object]) -> None:
         _ = self.transcript.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
 
-    def test_role_mode_reads_the_role_field_only_for_claude(self) -> None:
+    def test_role_mode_reads_the_registry_setting(self) -> None:
         path = self.home / "models.conf"
         _ = path.write_text(
-            "[roles]\nunit=claude:opus:high # code_mode=on\n"
-            + "showrunner=codex:sol:high # code_mode=on\nproducer=claude:fable:medium # code_mode=off\n",
+            "[roles]\nunit.code_mode=true\nunit.cargo-liner.code_mode=false\nunit.invalid.code_mode=on\n",
             encoding="utf-8",
         )
-        environment = {"MODELS_CONFIG_FILE": str(path), "HOME": str(self.home)}
-        configuration = models_registry.launch_snapshot(environment)
-        self.assertEqual(code_mode.role_mode("unit", configuration), staff.CodeMode())
-        for role in ("showrunner", "producer", "reviewer"):
-            with self.subTest(role=role):
-                self.assertEqual(code_mode.role_mode(role, configuration, legacy=staff.CodeMode()), staff.NoCodeMode())
-        _ = path.write_text("[assignments]\nproduction=claude\n", encoding="utf-8")
-        configuration = models_registry.launch_snapshot(environment)
-        self.assertEqual(code_mode.role_mode("unit", configuration), staff.NoCodeMode())
-        self.assertEqual(code_mode.role_mode("unit", configuration, legacy=staff.CodeMode()), staff.CodeMode())
+        configuration = models_registry.launch_snapshot({"MODELS_CONFIG_FILE": str(path), "HOME": str(self.home)})
+        self.assertEqual(code_mode.role_mode("unit", "other", configuration), staff.CodeMode())
+        self.assertEqual(code_mode.role_mode("unit", "cargo-liner", configuration), staff.NoCodeMode())
+        self.assertEqual(code_mode.role_mode("showrunner", "demo", configuration), staff.NoCodeMode())
+        self.assertEqual(code_mode.role_mode("producer", "demo", configuration), staff.NoCodeMode())
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(code_mode.role_mode("unit", "invalid", configuration), staff.NoCodeMode())
+        self.assertIn("unit.invalid.code_mode: expected true or false", errors.getvalue())
 
     def test_last_mode_entry_wins_over_the_last_tool(self) -> None:
         for enabled in (True, False):
@@ -87,13 +84,13 @@ class CodeModeTests(unittest.TestCase):
         assert isinstance(mode, code_mode.TranscriptUnavailable)
         self.assertIn("invalid JSON on line 2", mode.reason)
 
-    def test_staff_code_mode_wins_over_the_saved_key_and_transcript(self) -> None:
+    def test_conversation_mode_ignores_the_staff_mark(self) -> None:
         self.write_transcript({"type": "repl-mode", "replMode": False})
         row = staff.StaffRow(staff.StaffId("fixture-unit"), "unit", "fixture", staff.STAFF_ROOT,
                              current_session=staff.StaffId(self.session),
                              code_mode=staff.CodeMode(), home=staff.SessionHome(self.home))
-        self.assertIsInstance(code_mode.resume_mode(row, self.session, {}), staff.CodeMode)
-        self.assertIsInstance(code_mode.resume_mode(row, self.session, {code_mode.CODE_MODE_ENV: "0"}),
+        self.assertIsInstance(code_mode.resume_mode(row, self.session, {}), staff.NoCodeMode)
+        self.assertIsInstance(code_mode.resume_mode(row, self.session, {code_mode.CODE_MODE_ENV: "1"}),
                               staff.CodeMode)
 
     def test_saved_code_mode_key_wins_over_the_transcript(self) -> None:

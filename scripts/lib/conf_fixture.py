@@ -54,15 +54,15 @@ def host_account_home(home: Path) -> Generator[None]:
 
 APPROVED_MODEL_PROFILES = """
 [roles]
-producer=claude:fable:high
-showrunner=claude:opus:high
-unit=claude:opus:xhigh
-worker.implement=codex:sol:high
-worker.test=codex:sol:high
-worker.fix=codex:sol:high
-worker.review=codex:sol:high
-designer=codex:astra:xhigh
-reviewer=codex:astra:xhigh
+producer.model=claude:fable:high
+showrunner.model=claude:opus:high
+unit.model=claude:opus:xhigh
+worker.implement.model=codex:sol:high
+worker.test.model=codex:sol:high
+worker.fix.model=codex:sol:high
+worker.review.model=codex:sol:high
+designer.model=codex:astra:xhigh
+reviewer.model=codex:astra:xhigh
 """
 
 APPROVED_CLI_CHOICES = """
@@ -339,7 +339,6 @@ TEST_CONFIG_DEFAULTS = {
         "lanes.mac-linux.claude_commands=1\n"
         "lanes.exempt_unit=natemerge\n"
         "enabled.mac-linux=on\n"
-        "notices.mac=on\n"
         "hold_sender_timeout_seconds=30\n"
         "sync.connect_timeout_s=10\n"
         "sync.reach_timeout_s=30\n"

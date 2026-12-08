@@ -20,7 +20,7 @@
 
 **Test isolation for every phase.** Give each test member a fresh name and staff ID. Use a distinct `i1716-<run>-<phase>-<name>` prefix. Create its own staff row, private registry, configuration, account state, checkout and work queue. Use test parents and fixture transports on both hosts. Use a private console, List store, timers and message destinations. Refuse a group action, send, stop or write if any target falls outside the test IDs or private paths. Generate histories and pending work from test tasks. Real staff never serve as targets or controls.
 
-**Live access.** These phases use installed services or files: Phases 6, 7 and 8; wednesday phases 3 and 4; pugsley phase 4. pugsley phase 4 closes old admissions, retires drained roles and verifies the owner’s live guide. Phase 6 verifies both installed decoders before either host publishes new role keys. Other phases use private copies, including their native clients. Limit new role switches and pilot jobs to test IDs.
+**Live access.** These phases use installed services or files: Phases 6, 7 and 8; wednesday phases 3 and 4; pugsley phase 5. pugsley phase 5 closes old admissions, retires drained roles and verifies the owner’s live guide. Phase 6 verifies both installed decoders before either host publishes new role keys. Other phases use private copies, including their native clients. Limit new role switches and pilot jobs to test IDs.
 
 **Configuration.** List 2399 approves one section for role assignments. The following named members illustrate the syntax. Migration preserves the operator’s actual values.
 
@@ -63,11 +63,11 @@ In the Phase column, a bare number is a phase of this plan. A unit name with a n
 | 2, wednesday 1 | Key encoding and parent changes. `scripts/production/staff.py:1318,1747–1752,2989–3032,3140–3150`, `scripts/agents/shutdown.py:4018–4024`, `scripts/production/transfer_unit.py:27–55`, `scripts/production/test_transfer_unit.py:92–139`. Demotion and restoration use `scripts/production/demote_showrunner.py:57–74,220–223,285–287,357–364`. |
 | 1 | Role instructions. `CLAUDE.md:1,12,34`, `codex/AGENTS-messaging.md:1`, `scripts/message/install_codex_agents.py:97`, `scripts/claude_to_codex/sync.py:126,132,242`, `commands/producer/produce.md:15,215`, `commands/unit/direct.md:112,632`, `commands/unit/worker.md:66`. |
 | 1 | Native events. `settings.json:111,332,403,415,448,482,509`. In `scripts/hooks/`, inspect `hook_dispatch.py:133–155`, `codex_hooks.py:118–145`, `session-start-direct-resume.py:49–66`, `session-start-pane-record.py:34`, `session-start-review-hold.py:19`, `showrunner-compaction.py:35`, and `stop-direct-continue.py:59`. |
-| 1, pugsley 4 | Runtime policy. `scripts/herdr/worker_panes.py:56–60,1456,1544–1560,1752,1942`. Under the active Codex home, inspect `AGENTS.md:60`, `config.toml:3,491`, `hooks.json:3,71,138,150`, and `rules/default.rules:1`. Check the installed Herdr state hook at `hooks/herdr-agent-state.sh:3–5`. |
+| 1, pugsley 5 | Runtime policy. `scripts/herdr/worker_panes.py:56–60,1456,1544–1560,1752,1942`. Under the active Codex home, inspect `AGENTS.md:60`, `config.toml:3,491`, `hooks.json:3,71,138,150`, and `rules/default.rules:1`. Check the installed Herdr state hook at `hooks/herdr-agent-state.sh:3–5`. |
 | 2, wednesday 1 | Normal CLI and ownership. `scripts/agents/shutdown.py:839–842,1062–1065,3899–3918`, `scripts/agents/set_model.py:493`, `scripts/agents/test_shutdown_cli.py:287,6185–6195`. |
 | 3, gomez 2 | Restart catch-up. `scripts/agents/catch_up.py:62,149,170,213`, `scripts/agents/stop_resume.py:164,2264`, `scripts/agents/restart.py:1368`. |
 | 4, 5 | Accounts, Models, Tokens, Moves, Faults and quota. `scripts/review_links/accounts_page.py:316,374,909,1084,1262,1403,1468,1546,1884,2570,3197`, `scripts/review_links/serve.py:4246,4296`, `scripts/review_links/console.py:444,474`, `scripts/accounts/accounts.py:6502,8057`. |
-| 5, pugsley 3 | Branches, Rebuilds, Alerts, Mockups, Placement disk, Settings and shared controls. In `scripts/review_links/`, inspect `branch_page.py:137`, `change_browser.py:203`, `alerts_page.py:226`, `images.py:356,457`, `placement_disk.py:26`, `settings_page.py:385`, `page_frame.py:67,98`, `review_submissions.py:1646,1856`, and `serve.py:184,2055,2070`. |
+| 5, pugsley 4 | Branches, Rebuilds, Alerts, Mockups, Placement disk, Settings and shared controls. In `scripts/review_links/`, inspect `branch_page.py:137`, `change_browser.py:203`, `alerts_page.py:226`, `images.py:356,457`, `placement_disk.py:26`, `settings_page.py:385`, `page_frame.py:67,98`, `review_submissions.py:1646,1856`, and `serve.py:184,2055,2070`. |
 | 6 | Built footer, List 2401. Implementation `d9ec590d33:scripts/statusline/codex_footer.py:75,145–175,193` reads local assignment state and renders `statusline.jq` for its MCP resource. Gate revision `5e9a6c5f43` contains that implementation. Native model proof uses `scripts/lib/session_footer.py:27,63` and `scripts/agents/set_model.py:236`. |
 
 **Pilot acceptance.** Phase 6 owns steps 1–9. Apply the timed switch trials in steps 1–8 to the four continuing roles. Test fresh document jobs separately in step 9. Phase 7 owns step 10.
@@ -112,7 +112,7 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 - An active first Stop leaves no receipt.
 - The installer guard misses the login home when `HOME` points elsewhere.
 
-### Phase 2 — Keep named profiles through rename and transfer  · status: todo
+### Phase 2 — Keep named profiles through rename and transfer  · status: done
 
 **Depends on:** none
 **Waits for:** wednesday phase 1 and pugsley phase 1 on `familyplan-worktree`.
@@ -137,6 +137,13 @@ wednesday phase 1 supplies the encoded row writer and public CLI. pugsley phase 
 8. Run `agents rename 'ops#1=on' 'ops=2#on'`. Verify the old encoded showrunner and child keys disappear on disk. Resolve the new keys in a fresh process. Keep a literal percent-escape namesake separate.
 9. Interrupt `transfer_unit.py apply GIVING UNIT RECEIVING` after registry publication and after the parent write. Retry through `apply` and `verify`. Require the new parent key, original triple, one live unit and one notice. Prove the next launch follows the destination row. Test a destination collision, a foreign namesake and the existing parent-only case.
 10. Demote a showrunner with no override and two eligible retired units with different qualified triples. Use the normal demotion command. In the restore case, fail the unit restart and run the printed restore command. In each direction, interrupt after registry publication and after the staff write, before receipt completion. Check pending reads before recovery. Retry twice. From a fresh process, resolve both children by staff ID. Require the expected parents, original triples and no stale keys. Preserve a foreign namesake and the workers’ parents. Reject a collision on the second child before moving either child.
+11. Keep these refusals. Each protects a saved operation.
+    - `run rename on <machine>`: a showrunner rename runs on the document host, for the document checks and log cleanup. A unit rename runs on the worktree host, for the folders and branch.
+    - `restore is pending`: a demotion does not start while a restore journal is open.
+    - `ambiguous profile`: a registry row stays in place until its owner is known.
+    - `multiple pending renames`: recovery does not select one of two open receipts.
+    A resume, restart or native session change is never refused during an open receipt.
+12. Two races stay open after this phase. A launch during a rename publication can read the role default; wednesday phase 5 closes it with the launch read of the named row. A `set_model` write on the Mac during a rename can leave a second row; Phase 8 closes it when it rejects stale writes against earlier revisions.
 
 **Files:**
 
@@ -159,42 +166,21 @@ wednesday phase 1 supplies the encoded row writer and public CLI. pugsley phase 
 
 **Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.agents.test_shutdown_cli scripts.production.test_transfer_unit scripts.production.test_demote_showrunner` and the affected gate. Require each saved triple under its expected key after each retry. Verify both retained children after demotion and restoration. Check zero stale rows, unchanged neighbors and one transfer notice. Test named and inherited units, worker ID keys and a refused producer rename. A failed rename must preserve the original profile.
 
-### Phase 3 — Read since the last compaction  · status: todo
+### Phase 3 — Read since the last compaction  · status: done
 
-**Depends on:** none
+#### As-built
 
-`scripts/agents/catch_up.py` already prints the last blocks of a Claude or Codex transcript at each restart. A Claude compaction summary is one block. A Codex compaction summary is encrypted, so only its time shows.
-
-#### Work Order
-
-**Goal:** A member that changes model family reads what its session holds after a compaction: the summary and the turns since the last compaction.
-
-**Test roles.** Claude and Codex fixture transcripts with zero, one and two compactions.
-
-**Spec:**
-
-1. Add `catch_up.py NATIVE_ID --since-compaction`. Print every block after the last compaction record. For Claude, print the summary block first. For Codex, print the compaction time line first. With no compaction, print from the start. Use the configured message and tool line limits.
-2. When fewer than `blocks` blocks (`config/catch_up.conf`) follow the last compaction, also print the blocks before it, up to `blocks` in total. A Codex session that moves directly after a compaction then has turns to read.
-3. Read from the end in windows that double from `window_bytes`. Read from the start only when the file holds no compaction.
-4. Keep the default output and the `--user-prompts` mode unchanged.
-5. Test a Claude transcript with two compactions (only the second summary and its later turns print), a Codex transcript with one compaction, a transcript with no compaction, a compaction with few later blocks, and a compaction older than the first window.
-6. Document the option in `docs/as-built/shutdown-and-restart.md`.
-
-**Binds later work (gomez phase 2, the switch):** The new session reads `catch_up.py --since-compaction` in each direction. The switch sends no prompt to the old session before the move.
+- `scripts/agents/catch_up.py NATIVE_ID --since-compaction` prints the last compaction and every later block. The first block is the Claude summary or the Codex compaction time line.
+- When fewer than `blocks` (`config/catch_up.conf`) follow the last compaction, the earlier blocks fill the output up to `blocks`. Empty blocks do not print or count. The `--blocks` option has no effect with `--since-compaction`.
+- The reader reads from the end in windows that double from `window_bytes`, and reads from the start only when the file holds no compaction. A 1.7 GB transcript reads in 0.13 s.
+- `docs/as-built/shutdown-and-restart.md` documents the option.
 
 **Files:**
+- `scripts/agents/catch_up.py`, `scripts/agents/test_catch_up.py`, `docs/as-built/shutdown-and-restart.md`.
 
-- `scripts/agents/catch_up.py` — impl owns the `--since-compaction` option.
-- `scripts/agents/test_catch_up.py` — impl owns its regressions.
-- `docs/as-built/shutdown-and-restart.md` — impl owns the option text.
+**Binds later work:** The switch (gomez phase 2) reads `catch_up.py --since-compaction` in each direction and sends no prompt to the old session.
 
-**Workers:** 1 writer
-
-- `impl` — hub: `scripts/agents/catch_up.py`. Own the option, its tests and its documentation.
-
-**Constraints from prior phases:** Add no new store, file or config key.
-
-**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.agents.test_catch_up` and the affected gate. Run the option on one real Claude transcript with a compaction and one real Codex rollout with a compaction, read-only, and check that the first printed block is the last compaction.
+**Gotchas:** The reader keeps the unshortened blocks in memory before it renders them.
 
 ### Phase 4 — Use one Accounts move form  · status: done
 
@@ -239,6 +225,7 @@ gomez phase 2 supplies the shared controller. Phase 4 supplies the form, its req
 6. Fix the seven form defects moved from Phase 4 before other form work: Add override label 7 px (9 px floor); the mobile Change and Remove group 6 px right of its row; "The peer is stale" names no unit and no reason; "MOVE TO" in all caps; "Override for" without its colon; the Cancel outline at 1.38:1 (3:1 floor); a proved receipt calls the original account "Current" (use "Before move"; keep "Current" in the preview). First write one table row per control and state (Change, the open member picker and the combined move included). Check each row against every design rule at 1400 × 900 and 390 × 844 and record the measurement or exact words. Remove the process history that Phase 4 left: the adapter comment at `accounts_page.py:2799` and the finding-id prefixes in the `test_accounts_page.py` check messages.
 
 7. Before Phase 6 starts, rename the private design fixture variable `HELD_DESIGN_TEST_ROOT` (`design_roles.py:48`, `codex_hooks.py:1369`) to a name that states its role, and update its tests.
+8. Test that the Accounts page shows the anomaly when a test pin cleanup fails. gomez phase 2 owns the CLI and controller tests.
 
 **Files:**
 
@@ -263,9 +250,9 @@ Phase 4 renders the job rows from the legacy `assignments` and `design_roles` se
 ### Phase 6 — Run the six-role acceptance pilot  · status: todo
 
 **Depends on:** Phase 5
-**Waits for:** wednesday phase 7, pugsley phase 4, and gomez phase 3 on `familyplan-worktree`.
+**Waits for:** wednesday phase 7, pugsley phase 5, and gomez phase 3 on `familyplan-worktree`.
 
-gomez phase 3 restores reservations. pugsley phase 4 supplies fresh jobs, recovered dispatches and usage receipts. wednesday phase 7 supplies quota recovery, local job counts and the compatible decoder. Phase 5 connects Accounts. Use the compatible reader that passed the first unit pilot.
+gomez phase 3 restores reservations. pugsley phase 5 supplies fresh jobs, recovered dispatches and usage receipts. wednesday phase 7 supplies quota recovery, local job counts and the compatible decoder. Phase 5 connects Accounts. Use the compatible reader that passed the first unit pilot.
 
 #### Work Order
 
@@ -360,7 +347,9 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 finishes
 3. Replace role syntax throughout command parsing, status, help, examples and maintained guides. Use `agents set-model` for role edits and the current CLI settings for CLI choices. Use the resolved worker key for new Claude pass records and missing-effort diagnostics. See `scripts/direct/assign_claude.py:224` and `scripts/direct/test_assign_claude_effort.py:25`. Keep catalog and tier operations. Regenerate installed skills from the command sources. Keep historical work receipts readable.
 4. Delete fixtures and positive tests used only by the old reader. Convert fixtures shared with other tests to the new form. Use short invalid strings inside the refusal test. The shared loader and its old sample are at `scripts/lib/test_models_registry.py:30,107`. Retain coverage for the same launch, family, effort, tier and publication behaviors. Write `worker.implement` as `--called-task` in all three verification fixtures. Preserve the `impl` pass kind and existing wait and history checks.
 5. Test an old-only file and a mixed file through the Python reader, shell resolver and public command. Require a nonzero exit naming the file, rejected section and required `[roles]` form. For example, report `models.conf: obsolete section [production.claude]. Use [roles]`. Verify zero writes, publication, launches and sends. Then test a valid new file through the same entries.
-6. Deploy only the reader, callers and generated instructions. Compare the live hashes immediately before and after deployment on each machine. Preserve the current profiles and any later valid publication. Use only test staff for live probes. If a probe fails, restore the compatible executable against the migrated configuration. Verify pugsley phase 4’s two cutover receipts before deployment. Preserve its completed job evidence. Repeat the edit and completion hook checks in private fixtures.
+6. Remove completed profile operation receipts from the `staff.json-profiles` folder and the demotion journals they link. Keep open receipts. Test that recovery still finds an open receipt after the cleanup.
+7. Reject a `set_model` write on the Mac whose base revision is earlier than a rename publication. Test a rename and a Mac `set_model` edit on the same row, and require one row.
+8. Deploy only the reader, callers and generated instructions. Compare the live hashes immediately before and after deployment on each machine. Preserve the current profiles and any later valid publication. Use only test staff for live probes. If a probe fails, restore the compatible executable against the migrated configuration. Verify pugsley phase 5’s two cutover receipts before deployment. Preserve its completed job evidence. Repeat the edit and completion hook checks in private fixtures.
 
 **Files:**
 
@@ -452,6 +441,8 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 finishes
 - `scripts/production/add_showrunner.py` — remove the old role lookup or edit.
 - `scripts/production/add_unit.py` — remove the old role lookup or edit.
 - `scripts/production/add_unit_test_support.py` — convert the test setup or assertion.
+- `scripts/production/demote_showrunner.py` — remove the demotion journals that completed receipts link.
+- `scripts/production/staff.py` — remove completed profile operation receipts.
 - `scripts/production/test_add_unit.py` — convert the test setup or assertion.
 - `scripts/production/test_add_unit_accounts.py` — convert the test setup or assertion.
 - `scripts/production/test_unit_effort.py` — convert the test setup or assertion.
@@ -485,6 +476,10 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 finishes
 
 **Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.lib.test_models_registry scripts.lib.test_models_registry_fixture scripts.agents.test_models_conf_publish scripts.direct.test_assign_claude_effort` and the affected gate. Run `bash scripts/agents/test_models_config.sh` with private homes. Repeat the wednesday phase 5 launch, pacer and named pin checks with the strict reader. Run the hold-history, hold-wait and token-wait tests. Verify newly recorded task keys through the public recorder. Exercise both CLI entry points and generated help. Run `git grep` across the entire tracked tree for retired sections, task literals, constructed prefixes and command examples. Classify each match, including matches outside this file list. Require zero active old-form writers, readers, instructions or positive fixtures. Keep refusal examples and historical evidence identifiable. Verify both host receipts and zero production member actions.
 
+### Phase 9 — Write the pilot launch code  · status: done
+
+The code of wednesday Phase 7, specs 2, 3, 4, 5, 8, 9 and 11 (part F, showrunner ruling Dec 7 10:09). The Work Order is in `docs/plans/item1716-plan-wednesday.md` Phase 7. It runs on branch `morticia-pf` from wednesday's Phase 5 join `c6b6802660`. wednesday keeps the live pilot.
+
 ## Sequencing
 
 **Split.** `/producer:to_production` split this plan on 2026-12-05 into the production `familyplan`. The sections Sequencing, Build resources and Daily effects use the source phase numbers from before the split. The table gives the unit and the new number of each source phase. The production doc `docs/plans/familyplan-production-live.md` records the start-order waits.
@@ -503,10 +498,10 @@ The table supplies the proposed List titles and predecessor items. Use 1716 as t
 | 9 | wednesday 3 | Publish the approved role configuration | 4, 5 | 4G + 4H | 9.00 | 11.24 | 0 | 12.61–23.85 |
 | 10 | wednesday 4 | Prove the first live Codex unit | 9 | T + 2.5F | 2.47 | 3.72 | 0 | 23.85–27.57 |
 | 11 | gomez 2 | Perform one recoverable live switch | 7, 8, 10 | G + D + 0.5T | 3.21 | 3.87 | 0 | 31.70–35.57 |
-| 12 | pugsley 2 | Restore assignments and review artifacts | 11 | D | 1.06 | 1.11 | 0 | 35.57–36.68 |
+| 12 | pugsley 3 | Restore assignments and review artifacts | 11 | D | 1.06 | 1.11 | 0 | 35.57–36.68 |
 | 13 | gomez 3 | Keep Berth reservations and parent operations | 11 | B | 8.23 | 8.08 | 0 | 35.57–43.65 |
-| 14 | pugsley 3 | Resolve console owners and attribute usage | 3 | V + G + D | 9.97 | 10.20 | 0 | 3.79–13.98 |
-| 15 | pugsley 4 | Replace persistent design sessions with ad hoc jobs | 12, 14 | 2M + 3T + 1.5H + D | 11.33 | 11.86 | 0 | 36.68–48.54 |
+| 14 | pugsley 4 | Resolve console owners and attribute usage | 3 | V + G + D | 9.97 | 10.20 | 0 | 3.79–13.98 |
+| 15 | pugsley 5 | Replace persistent design sessions with ad hoc jobs | 12, 14 | 2M + 3T + 1.5H + D | 11.33 | 11.86 | 0 | 36.68–48.54 |
 | 16 | wednesday 5 | Recover from quota and account stops | 11 | 3G | 4.99 | 6.33 | 0 | 35.57–41.90 |
 | 17 | morticia 4 | Use one Accounts move form | — | M | 3.24 | 2.91 | 0 | 0.00–2.91 |
 | 18 | morticia 5 | Connect the Accounts move endpoint | 11, 17 | T | 0.97 | 1.29 | 0 | 35.57–36.86 |

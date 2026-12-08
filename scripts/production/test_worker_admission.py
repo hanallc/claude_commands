@@ -10,10 +10,12 @@ import sys
 import warnings
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import Literal, cast
 from unittest import mock
+from uuid import uuid4
 
 from scripts.agents import worker_lifecycle
 from scripts.herdr import pane_launch
@@ -29,7 +31,7 @@ from scripts.production.staff_test_support import (
     production_membership, unit_membership, recorded_showrunner, transcript_fixture,
 )
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.agents import stop_resume
+from scripts.agents import remote, stop_resume
 
 
 def record_destination_stop(identities: list[str], identity: str) -> worker_admission.DestinationStopped:
@@ -95,6 +97,50 @@ class RecordedDirectorAdmissionTests(StaffTestCase):
 
 
 class WorkerAdmissionTests(StaffTestCase):
+    def test_switch_admission_and_publication_keep_the_worker_slot_in_both_directions(self) -> None:
+        parent = fixture_member("showrunner", name="i1716-gomez-2-worker-parent")
+        run = self.root / "switch-run"
+        write_text_atomic(run / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: parent.id}))
+        families: tuple[tuple[staff.NativeFamily, staff.NativeFamily], ...] = (("claude", "codex"), ("codex", "claude"))
+        for source_family, destination_family in families:
+            with self.subTest(source=source_family):
+                row = fixture_worker(f"i1716-gomez-2-{source_family}-worker", parent.id)
+                row = staff.set_worker_role(row.id, staff.KnownWorkerRole("test"))
+                at = datetime.now(timezone.utc)
+                row = staff.publish_owner(row, row.current_session, source_family, "natedev", started_at=at)
+                before = self.staff_state()
+                admitted = worker_admission.admit_switch_worker(row, run)
+                self.assertEqual(self.staff_state(), before)
+                self.assertEqual((admitted.parent, admitted.slot), (parent.id, worker_admission.ExistingWorkerSlot(row)))
+
+                fenced = staff.fence_switch_owner(row)
+                native = fixture_runtime_id(f"i1716-gomez-2-{destination_family}-destination")
+                proof = staff.NativeOwnerStart(destination_family, "natedev", datetime.now(timezone.utc))
+                home = staff.SessionHome(self.root / (".codex2" if destination_family == "codex" else ".claude3"))
+                published = worker_admission.publish_switch_worker(admitted, fenced, native, proof, launch_home=home)
+                self.assertEqual((published.row.id, published.row.parent, published.row.home), (row.id, row.parent, home))
+                self.assertEqual(published.row.ownership, staff.RecordedOwnership(2, destination_family, "natedev"))
+                self.assertEqual(staff.by_current_session(native), published.row)
+                self.assertIsNone(staff.by_current_session(row.current_session))
+
+    def test_switch_admission_refuses_stale_owners_and_document_jobs_without_a_write(self) -> None:
+        parent = fixture_member("showrunner", name="i1716-gomez-2-document-parent")
+        worker = fixture_worker("i1716-gomez-2-worker-stale", parent.id)
+        worker = staff.set_worker_role(worker.id, staff.KnownWorkerRole("test"))
+        stale = worker
+        _ = staff.update_current_session(worker.current_session, staff.native_id(
+            fixture_runtime_id("i1716-gomez-2-worker-replacement")))
+        roles: tuple[staff.WorkerRole, ...] = ("astra-designer", "astra-reviewer")
+        cases = [(stale, "worker owner changed")]
+        for role in roles:
+            job = fixture_worker(f"i1716-gomez-2-{role}", parent.id)
+            cases.append((staff.set_worker_role(job.id, staff.KnownWorkerRole(role)), "document jobs keep their family"))
+        before = self.staff_state()
+        for row, reason in cases:
+            with self.subTest(name=row.name), self.assertRaisesRegex(worker_admission.AdmissionRefused, reason):
+                _ = worker_admission.admit_switch_worker(row, self.root)
+        self.assertEqual(self.staff_state(), before)
+
     def test_rename_journal_cannot_select_a_holder_by_name_alone(self) -> None:
         owner, _, _ = self.tree()
         state = self.root / "showrunner-state"
@@ -209,6 +255,34 @@ class WorkerAdmissionTests(StaffTestCase):
         self.assertEqual(staff.by_current_session(thread), result.row)
         self.assertEqual(staff.by_id(sibling.id), sibling)
         self.assertEqual(staff.by_id(unit.id), unit)
+
+        for background_start in (False, True):
+            with self.subTest(recorded_owner=True, background_start=background_start):
+                prefix = f"i1716-{uuid4().hex[:8]}-1"
+                runner = fixture_member("showrunner", name=f"{prefix}-showrunner")
+                parent = fixture_member("unit", name=f"{prefix}-unit-director", parent=runner.id)
+                worker = fixture_worker(f"{prefix}-worker", parent.id)
+                host = remote.local_machine()
+                family = "claude" if background_start else "codex"
+                owner = staff.publish_owner(worker, worker.current_session, family, host,
+                                            started_at=datetime.now(timezone.utc))
+                allowed = worker_admission.admit(worker.name, self.root, reference=worker.id)
+                native = staff.native_id(fixture_runtime_id(f"{prefix}-replacement"))
+                pid = os.getpid()
+                registry = Path(os.environ["NOTIFIER_SESSIONS_DIR"]) / f"{pid}.json"
+                write_text_atomic(registry, json.dumps({"pid": pid, "sessionId": native, "name": worker.name,
+                    "messagingSocketPath": "", "procStart": sessions.process_start(pid), "updatedAt": 1}))
+                if background_start:
+                    result = worker_admission.switch_worker(allowed, "claude",
+                        start=lambda handoff: staff.runtime_id(pid),
+                        dispatch=worker_admission.DispatchOwner.TURN_SUBMISSION,
+                        cleanup=lambda session: worker_admission.NoDestinationToStop())
+                else:
+                    result = worker_admission.publish(allowed, native)
+                self.assertEqual(result.row, replace(owner, current_session=native,
+                    ownership=staff.RecordedOwnership(2, "claude", host)))
+                self.assertEqual(staff.by_id(worker.id), result.row)
+                self.assertEqual(staff.by_id(parent.id), parent)
 
 
 class FamilyHandoffTests(StaffTestCase):

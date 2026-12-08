@@ -8,6 +8,7 @@ import io
 import json
 import os
 import pwd
+import re
 import shlex
 import shutil
 import subprocess
@@ -17,10 +18,11 @@ from threading import Event, get_ident
 import unittest
 from contextlib import contextmanager, redirect_stderr
 from collections.abc import Generator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TextIO, cast, final, override
 from unittest.mock import patch
+from uuid import uuid4
 
 from scripts.lib import land_main, live_settings, main_push_lock, models_registry, names, registry_rows, waiting_rows
 from scripts.lib.atomic_file import write_text_atomic
@@ -172,6 +174,282 @@ def claude_catalog_environment(directory: Path, targets: Mapping[str, str]) -> d
 
 
 class RegistryPublicationTests(ScriptRepositoryTestCase):
+    def test_role_migration_preserves_installed_director_and_both_cli_hosts(self) -> None:
+        registry = write_registry(self.repo / "config/models.conf", {
+            "producer_defaults": {"model": "claude:opus:high"},
+            "assignments": {"production.director": "codex", "cli": None,
+                            "cli.interactive": "codex", "cli.merge_branch": "codex"},
+            "production.codex": {"director": "gpt-test:medium"},
+        })
+        cli = self.write(self.repo / "config/cli.conf", """\
+# one of: claude, codex
+family.west=claude
+# agent: claude
+interactive.claude.model=opus:high
+# agent: codex
+interactive.codex.model=gpt-test:high
+# agent: codex
+merge_branch.codex.model=gpt-test:high
+# agent: claude
+merge_branch.claude.model=opus:high
+""")
+        self.seed()
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
+            preview = models_registry.preview_role_migration(self.repo)
+        self.assertEqual(preview.selections["unit"].profile.value(), "claude:opus:xhigh")
+        self.assertIn("+unit.model=claude:opus:xhigh", preview.diffs[models_registry.REGISTRY_PATH])
+        for label, pair in (("legacy", preview.before), ("approved", preview.after)):
+            configuration = models_registry.LaunchModelConfiguration(
+                registry, pair.models, registry_rows.configuration_rows(pair.models),
+                models_registry.CliConfiguration(cli, pair.cli), True)
+            for host, family in (("east", "codex"), ("west", "claude")):
+                with self.subTest(host=host, format=label):
+                    self.assertEqual(models_registry.cli_family("interactive", configuration, host_name=host), family)
+
+    def test_role_migration_on_the_repository_registry_is_idempotent(self) -> None:
+        config = Path(__file__).resolve().parents[2] / "config"
+        registry = self.write(self.repo / "config/models.conf", (config / "models.conf").read_text())
+        cli = self.write(self.repo / "config/cli.conf", (config / "cli.conf").read_text())
+        self.seed()
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
+            preview = models_registry.preview_role_migration(self.repo)
+            self.assertEqual((registry.read_text(), cli.read_text()), (preview.before.models, preview.before.cli))
+            sections = registry_rows.parse_registry(preview.after.models)
+            self.assertNotIn("compact_windows", sections)
+            self.assertNotIn("role_service_tiers", sections)
+            for key in sections["roles"]:
+                self.assertEqual(registry_rows.parse_role_key(key).encoded(), key)
+            _ = registry.write_text(preview.after.models)
+            _ = cli.write_text(preview.after.cli)
+            _ = self.git("commit", "--quiet", "-am", "Migrate the fixture registry")
+            second = models_registry.preview_role_migration(self.repo)
+        self.assertEqual(second.selections, preview.selections)
+        self.assertEqual(second.before, preview.after)
+        self.assertEqual(second.after, second.before)
+        self.assertEqual(second.diffs, {models_registry.REGISTRY_PATH: "", models_registry.CLI_PATH: ""})
+
+    def test_role_migration_refuses_worker_settings_that_change_hold_scope(self) -> None:
+        registry = write_registry(self.repo / "config/models.conf", {
+            "producer_defaults": {"model": "claude:opus:high"},
+            "roles": {"worker.implement": "claude:opus:high"},
+        })
+        self.seed()
+        before = registry.read_bytes()
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account"),
+              self.assertRaisesRegex(ValueError, "worker hold settings changed: worker.implement")):
+            _ = models_registry.preview_role_migration(self.repo)
+        self.assertEqual(registry.read_bytes(), before)
+
+    def test_role_migration_preserves_the_inherited_tier_for_a_named_worker(self) -> None:
+        worker_id = staff.StaffId("i1716-registry-9-tier-worker")
+        unit_id = staff.StaffId("i1716-registry-9-tier-unit")
+        record = staff.StaffSnapshot((
+            staff.StaffRow(unit_id, "unit", unit_id, staff.StaffRoot(), current_session=unit_id),
+            staff.StaffRow(worker_id, "worker", worker_id, staff.ReportsTo(unit_id), current_session=worker_id,
+                           role=staff.KnownWorkerRole("impl")),
+        ))
+        for section, key, tier in (("direct.options", "codex_service_tier", "fast"),
+                                   ("role_service_tiers", "worker", "flex")):
+            with self.subTest(section=section):
+                registry = write_registry(self.repo / "config/models.conf", {
+                    "producer_defaults": {"model": "claude:opus:high"},
+                    "assignments": {"direct": "codex"},
+                    "direct.codex": {"impl": "gpt-test:high"},
+                    "roles": {f"worker.{worker_id}": "codex:gpt-test:high"},
+                    section: {key: tier},
+                })
+                self.seed()
+                with (patch.dict(os.environ, self.environment, clear=True),
+                      patch.object(staff, "local_snapshot", return_value=record),
+                      patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
+                    preview = models_registry.preview_role_migration(self.repo)
+                for name in (worker_id, "implement", "test", "fix", "review"):
+                    self.assertEqual(preview.selections[f"worker.{name}"].tier, tier, name)
+                self.assertIn(f"+worker.service_tier={tier}", preview.diffs[models_registry.REGISTRY_PATH])
+                self.assertEqual(registry.read_text(), preview.before.models)
+
+    def test_role_migration_refuses_a_changed_worker_hold_account(self) -> None:
+        registry = write_registry(self.repo / "config/models.conf", {
+            "producer_defaults": {"model": "claude:opus:high"},
+            "assignments": {"direct.impl": "claude"},
+        })
+        self.seed()
+        worker_id = staff.StaffId("i1716-00e4a339-6-hold-worker")
+        unit_id = staff.StaffId("i1716-00e4a339-6-hold-unit")
+        record = staff.StaffSnapshot((
+            staff.StaffRow(unit_id, "unit", unit_id, staff.StaffRoot(), current_session=unit_id),
+            staff.StaffRow(worker_id, "worker", worker_id, staff.ReportsTo(unit_id), current_session=worker_id,
+                           role=staff.KnownWorkerRole("impl")),
+        ))
+
+        def hold_account(settings: models_registry.LaunchSettings, row: staff.StaffRow | None, *, canonical: bool) -> str:
+            if settings.kind == "codex":
+                return "codex1"
+            return "claude2" if canonical and row is not None else "claude1"
+
+        before = registry.read_bytes()
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(staff, "local_snapshot", return_value=record),
+              patch.object(models_registry, "_migration_worker_hold_account", side_effect=hold_account),
+              self.assertRaisesRegex(ValueError, f"worker hold settings changed: worker\\.{worker_id}")):
+            _ = models_registry.preview_role_migration(self.repo)
+        self.assertEqual(registry.read_bytes(), before)
+
+    def test_role_migration_uses_the_directors_claude_account_for_legacy_holds(self) -> None:
+        from scripts.accounts import moves, role_map
+
+        registry = write_registry(self.repo / "config/models.conf", {
+            "producer_defaults": {"model": "claude:opus:high"},
+            "assignments": {"direct": "claude"},
+        })
+        self.seed()
+        director_id = staff.StaffId("i1716-00e4a339-6-account-director")
+        worker_id = staff.StaffId("i1716-00e4a339-6-account-worker")
+        claude1, claude2 = self.home / ".claude1", self.home / ".claude2"
+        notes = self.root / "notes"
+        for home in (claude1, claude2):
+            label = home.name.removeprefix(".")
+            login = f"{label}@example.invalid"
+            _ = self.write(home / ".claude.json", json.dumps({"oauthAccount": {"emailAddress": login}}))
+            _ = self.write(notes / f"{label}.md", f"---\nlogin: {login}\n---\n")
+        director = staff.StaffRow(director_id, "unit", director_id, staff.StaffRoot(),
+                                  current_session=director_id, home=staff.SessionHome(claude2))
+        worker = staff.StaffRow(worker_id, "worker", worker_id, staff.ReportsTo(director_id),
+                                current_session=worker_id, role=staff.KnownWorkerRole("impl"))
+        routes = role_map.RoleMap({"showrunners": "claude2"}, "codex1")
+        environment = {**self.environment, "CLAUDE_CONFIG_DIR": str(claude2), "AGENT_NOTES_DIR": str(notes)}
+
+        before = registry.read_bytes()
+        with (patch.dict(os.environ, environment, clear=True),
+              patch.object(role_map, "is_role_map_host", return_value=True),
+              role_map.supplied_role_map(routes),
+              patch.object(moves, "member_pin", return_value=moves.FollowMemberGroup()),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((director, worker))) as record):
+            _ = models_registry.preview_role_migration(self.repo)
+            moved_director = replace(director, home=staff.SessionHome(claude1))
+            record.return_value = staff.StaffSnapshot((moved_director, worker))
+            with self.assertRaisesRegex(ValueError,
+                                        rf"worker hold settings changed: unit\.{director_id}\.worker\.implement"):
+                _ = models_registry.preview_role_migration(self.repo)
+        self.assertEqual(registry.read_bytes(), before)
+
+    def test_cli_tier_ignores_dormant_registry_rows(self) -> None:
+        path = write_registry(self.repo / "config/models.conf", {
+            "cli.options": {"codex_service_tier": "flex", "codex_service_tier.merge_branch": "fast"},
+        })
+        cli = self.write(path.with_name("cli.conf"), "# one of: claude, codex\nfamily=codex\n")
+        environment = {**self.environment, "CONF_DIR": str(path.parent), "MODELS_CONFIG_FILE": str(path)}
+        for cli_tier, active in (("", ""), ("# one of: default, flex, fast\nmerge_branch.codex.service_tier=flex\n", "flex")):
+            with self.subTest(active=active):
+                _ = self.write(cli, "# one of: claude, codex\nfamily=codex\n" + cli_tier)
+                for task, tier in (("interactive", ""), ("merge_branch", active)):
+                    result = invoke_cli(models_registry, models_registry.main, ["cli-tier", "--task", task],
+                                        environment, self.repo)
+                    self.assertEqual((result.returncode, result.stderr), (0, ""))
+                    self.assertEqual(result.stdout.strip(), tier)
+
+    def test_pilot_commit_keeps_pending_rows_and_checks_the_retirement_revision(self) -> None:
+        name = f"i1716-{uuid4().hex}-9-pilot"
+        parent_id, control_id = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
+        parent = staff.StaffRow(parent_id, "showrunner", name + "-parent", staff.STAFF_ROOT,
+                                current_session=parent_id)
+        control = staff.StaffRow(control_id, "unit", "fixture-control", staff.ReportsTo(parent_id),
+                                 current_session=control_id)
+        record = staff.StaffSnapshot((parent, control))
+        owner = models_registry.prospective_unit_owner(name, parent_id, uuid4().hex, record)
+        pilot = models_registry.parse_role_profile("codex:astra:xhigh")
+        path = write_registry(self.repo / "config/models.conf", {
+            "roles": {"unit.model": "claude:opus:high", "showrunner.model": "claude:opus:high"},
+        })
+        self.seed()
+        original = self.git("rev-parse", "HEAD").stdout.strip()
+        _ = write_registry(path, {"roles": {"showrunner.model": "claude:sonnet:high"}}, update=True)
+        _ = self.git("commit", "-qam", "Change the showrunner default")
+        peer = self.git("rev-parse", "HEAD").stdout.strip()
+        _ = self.git("reset", "--hard", original)
+        local = path.read_text()
+        draft = registry_text({"roles": {"designer.model": "codex:gpt-test:medium"}}, base_text=local)
+        environment = {**self.environment, "CONF_DIR": str(path.parent), "XDG_STATE_HOME": str(self.root / "state"),
+                       "MODELS_CONFIG_PUBLISH": "1", "MODELS_CONFIG_TIER_ONLY": "1"}
+        with patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path):
+            with patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "later"}):
+                pending = models_registry.save_registry(path, local, draft, "Save an unrelated draft")
+            self.assertEqual(pending.publication, models_registry.RegistryPublication.DEFERRED)
+            snapshot = models_registry.preview_snapshot()
+            control_owner = models_registry.resolve_profile_owner("unit", control.id, record)
+            control_before = models_registry.resolve_owned_profile(control_owner, snapshot)
+            edit = models_registry.prepare_profile_edit("unit", owner, "", snapshot, pilot)
+            _ = self.git("push", "-q", "origin", f"{peer}:main")
+            saved = models_registry.apply_pilot_profile_edit(edit, lambda: owner)
+            self.assertEqual(saved.publication, models_registry.RegistryPublication.SHARED, saved.detail)
+            tip = self.git("--git-dir", str(self.remote), "rev-parse", "main").stdout.strip()
+            self.assertEqual(saved.commit_id, tip)
+            self.assertEqual(self.git("rev-parse", f"{tip}^").stdout.strip(), peer)
+            shared = self.git("show", f"{tip}:config/models.conf").stdout
+            prior = self.git("show", f"{peer}:config/models.conf").stdout
+            self.assertEqual(registry_rows.changes(prior, shared),
+                             [registry_rows.RowChange("roles", owner.key, f"{owner.key}={pilot.value()}")])
+            self.assertEqual(registry_rows.values(path.read_text())["roles", "designer.model"], "codex:gpt-test:medium")
+            control_after = models_registry.resolve_owned_profile(control_owner, models_registry.preview_snapshot())
+            self.assertEqual((control_after.key, control_after.triple), (control_before.key, control_before.triple))
+            self.assertEqual(control_after.triple.value(), "claude:opus:high")
+
+            with main_push_lock.merge_lock(self.repo, "pilot-registry-test"):
+                retry = models_registry.apply_pilot_profile_edit(edit, lambda: owner)
+                self.assertEqual(retry.publication, models_registry.RegistryPublication.DEFERRED)
+                self.assertIn("merge", retry.detail)
+                self.assertEqual(retry.commit_id, tip)
+            self.assertEqual(self.git("--git-dir", str(self.remote), "rev-parse", "main").stdout.strip(), tip)
+
+            pilot_id = staff.StaffId(str(uuid4()))
+            enrolled = staff.StaffRow(pilot_id, "unit", name, staff.ReportsTo(parent_id), current_session=pilot_id)
+            enrolled_owner = models_registry.resolve_profile_owner("unit", pilot_id, staff.StaffSnapshot((*record.rows, enrolled)))
+            retire = models_registry.prepare_profile_edit(
+                "unit", enrolled_owner, "", models_registry.preview_snapshot(), models_registry.RemoveProfileOverride(owner.key))
+            changed = models_registry.prepare_profile_edit("unit", enrolled_owner, "", models_registry.preview_snapshot(),
+                                                           models_registry.parse_role_profile("codex:astra:high"))
+            other = models_registry.apply_profile_edit(changed, enrolled_owner)
+            self.assertEqual(other.publication, models_registry.RegistryPublication.SHARED, other.detail)
+            before = path.read_bytes(), self.git("--git-dir", str(self.remote), "rev-parse", "main").stdout
+            with self.assertRaisesRegex(ValueError, "configuration.*changed after preview"):
+                _ = models_registry.apply_profile_edit(retire, enrolled_owner)
+            self.assertEqual((path.read_bytes(), self.git("--git-dir", str(self.remote), "rev-parse", "main").stdout), before)
+
+    def test_role_store_refuses_a_named_row_for_a_live_role(self) -> None:
+        path = write_registry(self.repo / "config/models.conf", {"roles": {"unit.model": "claude:opus:high"}})
+        self.seed()
+        before = path.read_bytes()
+        environment = {**self.environment, "CONF_DIR": str(path.parent), "MODELS_CONFIG_PUBLISH": "0"}
+        producer_id = staff.StaffId("i1716-registry-5-producer")
+        showrunner_id = staff.StaffId("i1716-registry-5-showrunner")
+        worker_id = staff.StaffId("i1716-registry-5-worker")
+        record = staff.StaffSnapshot((
+            staff.StaffRow(producer_id, "producer", "fixture-i1716-producer", staff.StaffRoot(),
+                           current_session=producer_id),
+            staff.StaffRow(showrunner_id, "showrunner", "fixture-i1716-showrunner", staff.StaffRoot(),
+                           current_session=showrunner_id),
+            staff.StaffRow(worker_id, "worker", "fixture-i1716-worker", staff.ReportsTo(showrunner_id),
+                           current_session=worker_id, role=staff.KnownWorkerRole("impl")),
+        ))
+        for key, role in (("unit.fixture-i1716-unit.model", "unit"),
+                          ("unit.i1716-test-parent/fixture-i1716-unit.model", "unit"),
+                          ("producer.fixture-i1716-producer.model", "producer"),
+                          ("showrunner.fixture-i1716-showrunner.model", "showrunner"),
+                          (f"worker.{worker_id}.model", "worker")):
+            with self.subTest(key=key), patch.object(staff, "initial_snapshot", return_value=record):
+                result = invoke_cli(models_registry, models_registry.main,
+                                    ["role-store", "--task", key, "--value", "codex:gpt-test:high"],
+                                    environment, self.repo)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"named {role} profiles require a test role", result.stderr)
+                self.assertEqual(path.read_bytes(), before)
+
     def test_role_store_saves_the_default_with_local_or_deferred_publication(self) -> None:
         path = write_registry(self.repo / "config/models.conf", {"roles": {"designer": "codex:gpt-test:medium"}})
         self.seed()
@@ -182,19 +460,19 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
                                "XDG_STATE_HOME": str(self.root / "state"),
                                "MODELS_CONFIG_PUBLISH": publish, "MODELS_CONFIG_TIER_ONLY": "1"}
                 result = invoke_cli(models_registry, models_registry.main,
-                                    ["role-store", "--task", "designer", "--value", value], environment, self.repo)
+                                    ["role-store", "--task", "designer.model", "--value", value], environment, self.repo)
                 self.assertEqual((result.returncode, result.stderr), (0, ""))
-                self.assertEqual(models_registry.parse_registry(path.read_text())["roles"], {"designer": value})
+                self.assertEqual(models_registry.parse_registry(path.read_text())["roles"], {"designer.model": value})
                 self.assertEqual(self.git("rev-parse", "origin/main").stdout, initial_tip)
 
     def test_profile_edit_preserves_a_changed_remote_fallback(self) -> None:
         path = write_registry(self.repo / "config/models.conf", {
-            "roles": {"designer": "codex:gpt-test:high"},
+            "roles": {"designer.model": "codex:gpt-test:high"},
         })
         self.seed()
         original = self.git("rev-parse", "HEAD").stdout.strip()
         owner = models_registry.resolve_profile_owner("designer", "i1716-registry-1-layout", staff.StaffSnapshot(()))
-        replacement = models_registry.ProducerProfile("claude", "opus", "high")
+        replacement = models_registry.role_profile("claude", "opus", "high")
         environment = {**self.environment, "CONF_DIR": str(path.parent), "XDG_STATE_HOME": str(self.root / "state"),
                        "MODELS_CONFIG_PUBLISH": "1", "MODELS_CONFIG_TIER_ONLY": "1"}
         with patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path):
@@ -205,7 +483,7 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
                 self.assertEqual(deferred.publication, models_registry.RegistryPublication.UNCONFIRMED)
                 self.assertEqual(path.read_text(), snapshot.text)
                 self.assertEqual(self.git("rev-parse", "origin/main").stdout.strip(), original)
-            _ = write_registry(path, {"roles": {"designer": "codex:gpt-test:medium"}}, update=True)
+            _ = write_registry(path, {"roles": {"designer.model": "codex:gpt-test:medium"}}, update=True)
             _ = self.git("commit", "-qam", "change the designer default")
             _ = self.git("push", "-q", "origin", "main")
             _ = self.git("reset", "--hard", original)
@@ -219,16 +497,16 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
             remote = self.git("show", "origin/main:config/models.conf").stdout
             roles = models_registry.parse_registry(remote)["roles"]
             self.assertEqual(roles[owner.key], replacement.value())
-            self.assertEqual(roles["designer"], "codex:gpt-test:medium")
+            self.assertEqual(roles["designer.model"], "codex:gpt-test:medium")
 
     def test_same_profile_edit_confirms_a_push_after_local_reconciliation_fails(self) -> None:
-        path = write_registry(self.repo / "config/models.conf", {"roles": {"designer": "codex:gpt-test:high"}})
+        path = write_registry(self.repo / "config/models.conf", {"roles": {"designer.model": "codex:gpt-test:high"}})
         self.seed()
         original = self.git("rev-parse", "HEAD").stdout.strip()
         merge_head = self.repo / ".git/MERGE_HEAD"
         hook = self.write(self.repo / land_main.HOOK_PATH, f'printf "%s\\n" "{original}" > .git/MERGE_HEAD\n')
         owner = models_registry.resolve_profile_owner("designer", "i1716-registry-1-layout", staff.StaffSnapshot(()))
-        replacement = models_registry.ProducerProfile("claude", "opus", "high")
+        replacement = models_registry.role_profile("claude", "opus", "high")
         environment = {**self.environment, "CONF_DIR": str(path.parent), "XDG_STATE_HOME": str(self.root / "state"),
                        "MODELS_CONFIG_PUBLISH": "1", "MODELS_CONFIG_TIER_ONLY": "1"}
         with patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path):
@@ -664,7 +942,7 @@ class LaunchSettingsTests(unittest.TestCase):
             "production.claude": ExactRows({}), "design_roles.codex": ExactRows({}), "direct.codex": ExactRows({}),
         })
         _ = self.path.write_text(self.path.read_text() + APPROVED_MODEL_PROFILES.replace(
-            "worker.implement=codex:sol:high", "worker.implement=codex:sol:"))
+            "worker.implement.model=codex:sol:high", "worker.implement.model=codex:sol:"))
         approved = models_registry.preview_snapshot()
         for role in ("producer", "showrunner", "unit", "impl", "test", "fix", "review", "designer", "reviewer"):
             with self.subTest(role=role):
@@ -674,13 +952,13 @@ class LaunchSettingsTests(unittest.TestCase):
                 self.assertEqual(new.settings, old.settings)
 
     @staticmethod
-    def namesake_units(name: str) -> staff.StaffSnapshot:
-        parents = tuple(staff.StaffRow(staff.StaffId(f"i1716-registry-1-{side}"), "showrunner", side, staff.StaffRoot(),
-                                      current_session=staff.StaffId(f"i1716-registry-1-session-{side}"))
+    def namesake_units(name: str, *, phase: int = 1) -> staff.StaffSnapshot:
+        parents = tuple(staff.StaffRow(staff.StaffId(f"i1716-registry-{phase}-{side}"), "showrunner", side, staff.StaffRoot(),
+                                      current_session=staff.StaffId(f"i1716-registry-{phase}-session-{side}"))
                         for side in ("east#1", "west%231"))
-        units = tuple(staff.StaffRow(staff.StaffId(f"i1716-registry-1-unit-{index}"), "unit", name,
+        units = tuple(staff.StaffRow(staff.StaffId(f"i1716-registry-{phase}-unit-{index}"), "unit", name,
                                     staff.ReportsTo(parent.id),
-                                    current_session=staff.StaffId(f"i1716-registry-1-session-unit-{index}"))
+                                    current_session=staff.StaffId(f"i1716-registry-{phase}-session-unit-{index}"))
                       for index, parent in enumerate(parents))
         return staff.StaffSnapshot((*parents, *units))
 
@@ -690,7 +968,7 @@ class LaunchSettingsTests(unittest.TestCase):
 
     def test_conditional_unit_edit_keeps_namesake_profiles_separate(self) -> None:
         name = "long.name #1=on % café"
-        bare = f"unit.{registry_rows.encode_component(name)}"
+        bare = f"unit.{registry_rows.encode_component(name)}.model"
         _ = write_registry(self.path, {"roles": {bare: "claude:sonnet:high"}})
         record = self.namesake_units(name)
         east = models_registry.resolve_profile_owner("unit", record.rows[2].id, record)
@@ -703,7 +981,7 @@ class LaunchSettingsTests(unittest.TestCase):
             with self.subTest(parent=parent.name):
                 unverified = models_registry.resolve_profile("unit", row.name, parent.name, row.id, "", base)
                 self.assertEqual(unverified, self.unit_profile(east))
-        profile = models_registry.ProducerProfile("codex", "gpt-test", "medium")
+        profile = models_registry.role_profile("codex", "gpt-test", "medium")
         edit = models_registry.prepare_profile_edit("unit", east, "", base, profile)
         _ = models_registry.apply_profile_edit(edit, east)
         self.assertEqual(registry_rows.parse_role_key(self.unit_profile(east).key).components, ("east#1", name))
@@ -712,18 +990,66 @@ class LaunchSettingsTests(unittest.TestCase):
 
     def test_snapshot_refuses_a_malformed_role_key_in_an_incomplete_registry(self) -> None:
         _ = write_registry(self.path, {"roles": ExactRows({"unit%2Epilot": "claude:opus:high"})})
-        with self.assertRaisesRegex(ValueError, "unknown role key 'unit%2Epilot'"):
+        with self.assertRaisesRegex(ValueError, "invalid role key 'unit%2Epilot"):
             _ = models_registry.preview_snapshot()
+
+    def test_role_keys_round_trip_canonical_addresses(self) -> None:
+        cases: tuple[tuple[str, registry_rows.RoleKind, tuple[str, ...], registry_rows.RoleSettingName], ...] = (
+            ("producer.model", "producer", (), "model"),
+            ("showrunner.ops%231%3Don.model", "showrunner", ("ops#1=on",), "model"),
+            ("unit.east%2F1/caf%C3%A9%25.service_tier", "unit", ("east/1", "café%"), "service_tier"),
+            ("unit.compact_window", "unit", (), "compact_window"),
+            ("showrunner.code_mode", "showrunner", (), "code_mode"),
+        )
+        for key, role, components, setting in cases:
+            with self.subTest(key=key):
+                parsed = registry_rows.parse_role_key(key)
+                self.assertEqual((parsed.role, parsed.components, parsed.setting), (role, components, setting))
+                self.assertEqual(parsed.encoded(), key)
+        for key in ("unit", "unit.east", "unit.east/color.unknown", "unit.east/%63opy.model",
+                    "unit.east/caf%c3%a9.model", "producer.east/west.model", "unit.east.compact_window",
+                    "designer.compact_window", "reviewer.compact_window"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                _ = registry_rows.parse_role_key(key)
+
+    def test_role_setting_prefers_the_instance_then_the_role(self) -> None:
+        _ = write_registry(self.path, {"roles": {
+            "unit.model": "claude:opus:high",
+            "unit.east%231/duplicate.model": "codex:gpt-test:medium",
+            "unit.service_tier": "flex",
+            "unit.east%231/duplicate.service_tier": "fast",
+            "unit.compact_window": "283800",
+            "unit.code_mode": "false",
+            "unit.east%231/duplicate.code_mode": "true",
+        }})
+        snapshot = models_registry.preview_snapshot()
+        cases: tuple[tuple[registry_rows.RoleSettingName, str, str], ...] = (
+            ("model", "codex:gpt-test:medium", "claude:opus:high"),
+            ("service_tier", "fast", "flex"),
+            ("code_mode", "true", "false"),
+        )
+        for setting, named, default in cases:
+            with self.subTest(setting=setting):
+                self.assertEqual(models_registry.role_setting(snapshot, "unit", ("east#1", "duplicate"), setting),
+                                 models_registry.RoleSettingValue(named, f"unit.east%231/duplicate.{setting}"))
+                self.assertEqual(models_registry.role_setting(snapshot, "unit", ("west", "duplicate"), setting),
+                                 models_registry.RoleSettingValue(default, f"unit.{setting}"))
+                self.assertIsInstance(models_registry.role_setting(snapshot, "showrunner", "west", setting),
+                                      models_registry.RoleSettingAbsent)
+        self.assertEqual(models_registry.role_setting(snapshot, "unit", "", "compact_window"),
+                         models_registry.RoleSettingValue("283800", "unit.compact_window"))
+        self.assertIsInstance(models_registry.role_setting(snapshot, "showrunner", "", "compact_window"),
+                              models_registry.RoleSettingAbsent)
 
     def test_prospective_unit_moves_the_existing_override_before_enrollment(self) -> None:
         name = "duplicate"
         records = self.namesake_units(name)
         before_enrollment = staff.StaffSnapshot(records.rows[:3])
-        _ = write_registry(self.path, {"roles": {"unit.duplicate": "claude:sonnet:high"}})
+        _ = write_registry(self.path, {"roles": {"unit.duplicate.model": "claude:sonnet:high"}})
         intent = "i1716-registry-1-launch-west"
         owner = models_registry.prospective_unit_owner(name, records.rows[1].id, intent, before_enrollment)
         snapshot = models_registry.preview_snapshot()
-        profile = models_registry.ProducerProfile("codex", "gpt-test", "high")
+        profile = models_registry.role_profile("codex", "gpt-test", "high")
         edit = models_registry.prepare_profile_edit("unit", owner, "", snapshot, profile)
         _ = write_registry(self.path, {"production.claude": {"director": "opus:high"}}, update=True)
         concurrent_text = self.path.read_text()
@@ -734,8 +1060,41 @@ class LaunchSettingsTests(unittest.TestCase):
         _ = models_registry.apply_profile_edit(edit, owner)
         east = models_registry.resolve_profile_owner("unit", records.rows[2].id, records)
         west = models_registry.resolve_profile_owner("unit", records.rows[3].id, records)
-        self.assertEqual(self.unit_profile(east).triple, models_registry.ProducerProfile("claude", "sonnet", "high"))
+        self.assertEqual(self.unit_profile(east).triple, models_registry.role_profile("claude", "sonnet", "high"))
         self.assertEqual(self.unit_profile(west).triple, profile)
+
+    def test_second_unit_inherits_after_a_rekey_preserves_the_first_override(self) -> None:
+        name = "i1716-registry-5-namesake"
+        records = self.namesake_units(name, phase=5)
+        before_enrollment = staff.StaffSnapshot(records.rows[:3])
+        bare = f"unit.{name}.model"
+        bare_tier = f"unit.{name}.service_tier"
+        _ = write_registry(self.path, {"roles": {"unit.model": "claude:opus:high", bare: "codex:gpt-test:",
+                                                bare_tier: "flex"}})
+        intent = "i1716-registry-5-launch-west"
+        owner = models_registry.prospective_unit_owner(name, records.rows[1].id, intent, before_enrollment)
+        edit = models_registry.prepare_unit_rekey(owner, models_registry.preview_snapshot())
+        _ = write_registry(self.path, {"roles": {bare: "codex:gpt-test:high"}}, update=True)
+        concurrent_text = self.path.read_text()
+        with self.assertRaisesRegex(ValueError, "configuration.*changed after preview"):
+            _ = models_registry.apply_unit_rekey(edit, owner)
+        self.assertEqual(self.path.read_text(), concurrent_text)
+        _ = write_registry(self.path, {"roles": {bare: "codex:gpt-test:"}}, update=True)
+        fresh = models_registry.prepare_unit_rekey(owner, models_registry.preview_snapshot())
+        rival = replace(records.rows[2], id=staff.StaffId("i1716-registry-5-rival"))
+        changed = models_registry.prospective_unit_owner(
+            name, records.rows[1].id, intent, staff.StaffSnapshot((*records.rows[:2], rival)))
+        with self.assertRaisesRegex(ValueError, "ownership.*changed after preview"):
+            _ = models_registry.apply_unit_rekey(fresh, lambda: changed)
+        saved = models_registry.apply_unit_rekey(fresh, owner)
+        self.assertNotIn(bare, models_registry.parse_registry(saved.text)["roles"])
+        self.assertNotIn(bare_tier, models_registry.parse_registry(saved.text)["roles"])
+        east = models_registry.resolve_profile_owner("unit", records.rows[2].id, records)
+        west = models_registry.resolve_profile_owner("unit", records.rows[3].id, records)
+        self.assertEqual(self.unit_profile(east).settings, ("codex", "gpt-test", "", "flex"))
+        self.assertIsInstance(self.unit_profile(east).triple.effort, models_registry.NativeDefaultEffort)
+        self.assertEqual(self.unit_profile(west).settings, ("claude", "opus", "high", ""))
+        self.assertEqual(self.unit_profile(west).key, "unit.model")
 
     def test_launch_settings_match_shell_role_resolution_and_tier_precedence(self) -> None:
         # Neither resolver has a branch for one key name, so each section checks one or two keys.
@@ -798,19 +1157,23 @@ class LaunchSettingsTests(unittest.TestCase):
         _ = (probe / "sitecustomize.py").write_text(
             "import sys\n"
             + f"with open({str(log)!r}, 'a') as output: output.write(sys.argv[0] + '\\n')\n")
-        for comment_length, section, key, expected_model in (
-            (0, "direct", "impl", "gpt-test"),
-            (70_000, "direct", "impl", "gpt-test"),
-            (0, "producer_defaults", "model", "fable"),
+        for comment_length, section, key, expected_model, role_rows in (
+            (0, "direct", "impl", "gpt-test", ""),
+            (70_000, "direct", "impl", "gpt-test", ""),
+            (0, "producer_defaults", "model", "fable", ""),
+            (0, "direct", "impl", "gpt-test",
+             "\n[roles]\nworker.implement.model=codex:gpt-test:high\nworker.service_tier=flex\n"),
         ):
-            with self.subTest(comment_length=comment_length, section=section, key=key):
-                _ = self.path.write_text("#" + "x" * comment_length + "\n" + text)
+            with self.subTest(comment_length=comment_length, section=section, key=key, role_rows=role_rows):
+                _ = self.path.write_text("#" + "x" * comment_length + "\n" + text + role_rows)
                 _ = log.write_text("")
                 with patch.dict(os.environ, {"PYTHONPATH": str(probe) + os.pathsep + os.environ.get("PYTHONPATH", "")}):
                     settings = self.settings(section, key)
+                    self.assertEqual(log.read_text(), "")
+                    shell = self.shell_settings(section, key)
                 self.assertEqual(settings.model, expected_model)
-                self.assertEqual(tuple(settings), self.shell_settings(section, key))
-                self.assertEqual(log.read_text(), "")
+                self.assertEqual(tuple(settings), shell)
+                self.assertEqual([Path(line).name for line in log.read_text().splitlines()], ["models_registry.py"])
 
     def test_invalid_launch_rows_fail_before_a_launcher_can_use_them(self) -> None:
         cases: tuple[tuple[str, str, RegistryOverrides], ...] = (
@@ -835,14 +1198,14 @@ class LaunchSettingsTests(unittest.TestCase):
                     _ = self.settings(section, key)
 
     def test_compact_windows_give_only_a_role_with_a_key_its_window(self) -> None:
-        _ = write_registry(self.path, {"compact_windows": {"producer": "300000"}})
+        _ = write_registry(self.path, {"roles": {"producer.compact_window": "300000"}})
         with redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(models_registry.compact_window_arguments("producer"), ["--autocompact", "300000"])
             for role in ("unit", "showrunner", "worker"):
                 with self.subTest(role=role):
                     self.assertEqual(models_registry.compact_window_arguments(role), [])
         self.assertEqual(errors.getvalue(), "")
-        _ = write_registry(self.path, {"compact_windows": {"producer": None}})
+        _ = write_registry(self.path, {"roles": {}})
         self.assertEqual(models_registry.compact_window_arguments("producer"), [])
 
     def test_a_bad_compact_window_prints_one_anomaly_and_keeps_the_settings_json_window(self) -> None:
@@ -869,6 +1232,13 @@ class LaunchSettingsTests(unittest.TestCase):
         self.assertEqual(errors.getvalue().splitlines(), [
             f"anomaly: {self.path}: compact_windows.unknown: no role has this name. "
             + "Use producer, showrunner, unit, worker (operator)."])
+
+    def test_compact_window_validation_names_the_saved_row(self) -> None:
+        for section, key in (("compact_windows", "unit"), ("roles", "unit.compact_window")):
+            with self.subTest(section=section, key=key):
+                _ = write_registry(self.path, {section: {key: "bad"}})
+                with self.assertRaisesRegex(ValueError, rf"^\[{section}\] {re.escape(key)}: --autocompact "):
+                    _ = models_registry.checked_compact_windows(self.path.read_text(encoding="utf-8"))
 
 
 @final
