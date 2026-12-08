@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from scripts.console_text.test_support import accepting_console_text
-from scripts.lint.memory_test_support import copy_config_fixture, write_config_fixture
+from scripts.lint.memory_test_support import write_config_fixture
 
 import contextlib
 import errno
@@ -66,6 +66,7 @@ from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.browser_test_support import Chrome, Firefox, MarionetteFirefox, browser_stall_text, shared_chrome
 from scripts.review_links.server_test_support import started_review_server
+from scripts.review_links.setting_controls_test_support import copy_console_config_fixture, write_model_config_fixture
 from scripts.production import (
     list_exchange,
     change_review, change_routing, delivery_state, investigation, issues, log_backup, next_item, proposal_issue,
@@ -224,7 +225,9 @@ def write_server_config(configuration: Path) -> dict[str, str]:
     _ = write_config_fixture(configuration / "staff.conf",
                              f"producer_folder_root={configuration.parent / 'vault'}\n")
     _ = (configuration / "statusline.conf").write_text(ROLE_COLOR_CONFIG, encoding="utf-8")
-    return {"CONF_DIR": str(configuration), "USER_ZONE": "America/New_York"}
+    write_model_config_fixture(configuration)
+    return {"CONF_DIR": str(configuration), "MODELS_CONFIG_FILE": str(configuration / "models.conf"),
+            "USER_ZONE": "America/New_York"}
 
 
 def setUpModule() -> None:
@@ -422,6 +425,7 @@ class ReviewLinksServerTests(unittest.TestCase):
                 _ = path.write_text(text, encoding="utf-8")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(configuration), "USER_ZONE": "America/New_York",
+            "MODELS_CONFIG_FILE": str(configuration / "models.conf"),
             "SHOWRUNNER_STATE_DIR": str(temporary / "investigations-state"),
             "CHANGE_REVIEW_DIR": str(temporary / "change-reviews"),
             "NEXT_STATE_DIR": str(temporary / "next"),
@@ -20960,7 +20964,7 @@ class ServerStartupTests(unittest.TestCase):
         staff_file = store / "staff.json"
         _ = staff_file.write_text(json.dumps({"schema": 2, "rows": [producer.to_json()]}))
         configuration = temporary / "config"
-        _ = copy_config_fixture(checkout / "config", configuration)
+        copy_console_config_fixture(checkout / "config", configuration)
         _ = shutil.copyfile(checkout / "config" / "console.conf", configuration / "console.conf")
         _ = write_config_fixture(configuration / "console.conf", f"page.list.owner={keeper}\n")
         _ = write_config_fixture(configuration / "review_links.conf", "undo_seconds=60\n")
@@ -20983,7 +20987,7 @@ class ServerStartupTests(unittest.TestCase):
         _ = (configuration / "statusline.conf").write_text(f"rebuild.cache={rebuild_cache}\n")
         _ = rebuild_cache.write_text("rebuild mac\n0\n")
         environment = {**os.environ, "PATH": str(temporary), "CLAUDE_PYTHON": sys.executable,
-                       "CONF_DIR": str(configuration),
+                       "CONF_DIR": str(configuration), "MODELS_CONFIG_FILE": str(configuration / "models.conf"),
                        "REVIEW_LINKS_ROOT": str(other_store), "SHOWRUNNER_STATE_DIR": str(other_store),
                        "STAFF_FILE": str(other_store / "staff.json")}
         child: subprocess.Popen[str]
