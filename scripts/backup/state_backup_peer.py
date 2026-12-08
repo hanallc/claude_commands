@@ -26,7 +26,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 from typing import cast
 
-from scripts.accounts import moves, role_map
+from scripts.accounts import moves
 from scripts.agents import remote, worker_lifecycle
 from scripts.agents.stop_resume import ProfileSwitchJournal, ProfileSwitchStep
 from scripts.agents.stop_results import shutdown_state_root
@@ -184,11 +184,15 @@ class NoVerifiedPeerCopy(Enum):
 
 
 def peer_folder() -> str:
-    """Use the source workstation alias on either host."""
-    for workstation in machines.workstations():
-        if workstation.platform == "linux":
-            return f"~/backups/{workstation.alias}/test-role-state"
-    raise BackupRefused("no Linux workstation is configured for the peer backup")
+    """Give each source workstation its own archive sequence."""
+    workstations = machines.workstations()
+    linux = next((workstation for workstation in workstations if workstation.platform == "linux"), None)
+    if linux is None:
+        raise BackupRefused("no Linux workstation is configured for the peer backup")
+    host = staff.worktree_host(remote.local_machine())
+    source = next((workstation for workstation in workstations
+                   if workstation.platform == "darwin" and workstation.alias == host), linux)
+    return f"~/backups/{source.alias}/test-role-state"
 
 
 def peer_destination() -> PeerDestination:
@@ -468,8 +472,6 @@ class PeerRecoveryFence:
 
 
 def _check_recovery_members(members: tuple[staff.StaffId, ...]) -> None:
-    if not role_map.is_role_map_host():
-        raise BackupRefused("run managed recovery on the role-map host")
     if not members or len(members) != len(set(members)):
         raise BackupRefused("the recovery operation needs distinct test members")
     record = staff.authority_snapshot()
@@ -478,11 +480,13 @@ def _check_recovery_members(members: tuple[staff.StaffId, ...]) -> None:
 
 
 @contextmanager
-def _lock_recovery_members(members: tuple[staff.StaffId, ...]) -> Generator[None]:
+def _lock_local_recovery_members(members: tuple[staff.StaffId, ...]) -> Generator[None]:
     _check_recovery_members(members)
     with ExitStack() as locks:
-        for member in sorted(members):
-            _ = locks.enter_context(staff.row_operation(member))
+        # The authority checks remote owner writes in its own staff transaction.
+        if staff.is_owner():
+            for member in sorted(members):
+                _ = locks.enter_context(staff.row_operation(member))
         yield
 
 
@@ -753,7 +757,7 @@ def _staged_operation_revision(archives: list[Path], operation: str) -> tuple[Ve
 
 
 def _stage_fenced_export(state: Path, request: PeerExport | MemberOnlyExport, fence: PeerRecoveryFence) -> None:
-    with _lock_recovery_members(tuple(fence.claims)):
+    with _lock_local_recovery_members(tuple(fence.claims)):
         _recheck_recovery_claims(fence)
         record = staff.authority_snapshot()
         members = tuple(peer_member(record, identity) for identity in fence.claims)
@@ -788,9 +792,16 @@ def _restore_saved_assignment(saved: progress_history.SavedAssignment, source: P
     return progress_history.restore_assignment(run, saved.key, saved, relocation, allow_in_place=allow_in_place)
 
 
-def _verified_operation_members(revision: VerifiedRevision, fence: PeerRecoveryFence) -> tuple[staff.StaffRow, ...]:
+@dataclass(frozen=True)
+class VerifiedOperationMembers:
+    rows: tuple[staff.StaffRow, ...]
+    rolled_back: frozenset[staff.StaffId]
+
+
+def _verified_operation_members(revision: VerifiedRevision, fence: PeerRecoveryFence) -> VerifiedOperationMembers:
     record = staff.authority_snapshot()
     members: list[staff.StaffRow] = []
+    rolled_back: set[staff.StaffId] = set()
     for identity in fence.claims:
         saved = read_object(revision.files[f"members/{identity}.json"], "saved member")
         owner_fields = pass_record.object_dict(saved.get("owner")) or {}
@@ -803,16 +814,17 @@ def _verified_operation_members(revision: VerifiedRevision, fence: PeerRecoveryF
         if saved.get("claim_generation") != fence.claims[identity]:
             raise BackupRefused(f"{row.id}: the saved claim generation changed")
         owner = row.ownership
-        if not isinstance(owner, staff.RecordedOwnership) or owner.generation != (
-                source.ownership.generation + (0 if owner.fenced else 1)):
+        if not isinstance(owner, staff.RecordedOwnership):
             raise BackupRefused(f"{row.id}: the saved owner generation changed")
         if row.current_session == source.current_session:
-            if owner != source.ownership or identity in fence.finished:
+            if not owner.fenced and _matches_switch_rollback(row, fence.operation, source):
+                rolled_back.add(identity)
+            elif owner != source.ownership or identity in fence.finished:
                 raise BackupRefused(f"{row.id}: the saved owner identity changed")
         elif owner.fenced or not _matches_switch_destination(row, fence.operation, row.current_session, source=source):
             raise BackupRefused(f"{row.id}: the saved owner identity changed")
         members.append(row)
-    return tuple(members)
+    return VerifiedOperationMembers(tuple(members), frozenset(rolled_back))
 
 
 @dataclass(frozen=True)
@@ -1040,7 +1052,8 @@ def _verified_recovery_operation(recovery: VerifiedRecovery | VerifiedMemberOnly
         if finished:
             record = staff.authority_snapshot()
             for member in finished:
-                if _switch_journal(peer_member(record, member), operation).step is not ProfileSwitchStep.WORK_CONFIRMED:
+                if _switch_journal(peer_member(record, member), operation).step not in (
+                        ProfileSwitchStep.WORK_CONFIRMED, ProfileSwitchStep.ROLLED_BACK):
                     raise BackupRefused(f"{member}: no admitted or finished switch claim")
         yield PeerRecoveryFence(operation, generations, finished)
 
@@ -1051,7 +1064,7 @@ def _recheck_recovery_claims(fence: PeerRecoveryFence) -> None:
 
 
 def _publish_recovery_owner(owner: ProvedRestoreOwner, fence: PeerRecoveryFence) -> None:
-    with _lock_recovery_members((owner.row.id,)):
+    with _lock_local_recovery_members((owner.row.id,)):
         _recheck_recovery_claims(fence)
         _ = staff.publish_switch_owner(owner.row, owner.destination, owner.proof, home=owner.home)
 
@@ -1070,17 +1083,19 @@ def _import_member_only_recovery(revision: VerifiedRevision, members: tuple[staf
     _restore_inboxes(revision, fenced)
 
 
-def _import_verified_recovery(recovery: VerifiedRecovery, current: tuple[staff.StaffRow, ...], run: Path,
+def _import_verified_recovery(recovery: VerifiedRecovery, members: VerifiedOperationMembers, run: Path,
                               paths: Mapping[Path, Path], *, allow_in_place: bool = False) -> (
         tuple[progress_history.RestoredAssignment, ...] | progress_history.NoVerifiedRevision
         | progress_history.UncertainDispatch):
-    keys = tuple(saved.key for saved in recovery.assignments)
+    assignments = tuple(saved for saved in recovery.assignments if saved.key.staff_id not in members.rolled_back)
+    keys = tuple(saved.key for saved in assignments)
     digest = recovery.revision.digest
+    current = tuple(row for row in members.rows if row.id not in members.rolled_back)
     fenced = tuple(row for row in current if isinstance(row.ownership, staff.RecordedOwnership) and row.ownership.fenced)
     if len(fenced) != len(current) and not progress_history.has_peer_revision(run, digest, keys):
         raise BackupRefused("the owner left the fence before this revision was restored")
     restored: list[progress_history.RestoredAssignment] = []
-    for saved in recovery.assignments:
+    for saved in assignments:
         result = _restore_saved_assignment(replace(saved, peer_revision=digest), recovery.source, run, paths,
                                            allow_in_place=allow_in_place)
         if not isinstance(result, progress_history.RestoredAssignment):
@@ -1099,11 +1114,13 @@ def _restore_under_claim(recovery: VerifiedRecovery, run: Path, paths: Mapping[P
     revision = recovery.revision
     with _verified_recovery_operation(recovery) as fence:
         current = _verified_operation_members(revision, fence)
+        if selected.key.staff_id in current.rolled_back:
+            raise BackupRefused("the selected member resumed its original owner")
         result = _import_verified_recovery(recovery, current, run, paths)
         if not isinstance(result, tuple):
             return result
         try:
-            proved = tuple(_prove_restore_owner(row, fence.operation) for row in _verified_operation_members(revision, fence)
+            proved = tuple(_prove_restore_owner(row, fence.operation) for row in _verified_operation_members(revision, fence).rows
                            if isinstance(row.ownership, staff.RecordedOwnership) and row.ownership.fenced)
             for owner in proved:
                 journal = _switch_journal(owner.row, fence.operation)
@@ -1175,6 +1192,23 @@ def _matches_switch_destination(row: staff.StaffRow, operation: str, destination
             and (proof is None or proof == staff.NativeOwnerStart(owner.family, owner.host, journal.started)))
 
 
+def _matches_switch_rollback(row: staff.StaffRow, operation: str, source: staff.StaffRow) -> bool:
+    journal = _switch_journal(row, operation)
+    owner = row.ownership
+    original = source.ownership
+    rollback = journal.rollback_owner
+    if (journal.step is not ProfileSwitchStep.ROLLED_BACK or journal.destination != source.current_session
+            or (journal.source.current_session, journal.source.ownership) != (source.current_session, original)
+            or not isinstance(owner, staff.RecordedOwnership) or not isinstance(original, staff.RecordedOwnership)
+            or not isinstance(rollback, staff.StaffRow) or not isinstance(rollback.ownership, staff.RecordedOwnership)):
+        return False
+    generation = original.generation if rollback.current_session == source.current_session else original.generation + 1
+    return (rollback.id == row.id and rollback.ownership.generation == generation and owner.generation == generation + 1
+            and owner.family == original.family and staff.worktree_host(owner.host) == staff.worktree_host(original.host)
+            and row.home == journal.source.home
+            and staff.OwnerReceipt(row.id, row.current_session, owner.family, owner.host, journal.started) in row.owner_receipts)
+
+
 def _switch_recovery_claim(row: staff.StaffRow, destination: staff.StaffId, proof: staff.NativeOwnerStart
                            ) -> moves.MemberMoveClaim:
     with moves.claim_lock():
@@ -1196,7 +1230,7 @@ def _switch_directors(record: staff.StaffSnapshot, rows: tuple[staff.StaffRow, .
             director = record.by_id(row.parent.id)
         else:
             director = row
-        if director is not None and director.kind == "unit" and is_test_role(director.name):
+        if director is not None and director.kind == "unit":
             directors[director.id] = director
     return tuple(directors.values())
 
@@ -1205,7 +1239,7 @@ def export_for_switch(*, operation: str, members: tuple[staff.StaffId, ...]) -> 
     """Export the stopped test members before the switch starts a destination."""
     try:
         record = staff.authority_snapshot()
-        if members and all((row := record.by_id(identity)) is not None and not is_test_role(row.name) for identity in members):
+        if any((row := record.by_id(identity)) is None or not is_test_role(row.name) for identity in members):
             return
         _check_recovery_members(members)
         mode = ManagedPeerExport(operation)
@@ -1213,6 +1247,11 @@ def export_for_switch(*, operation: str, members: tuple[staff.StaffId, ...]) -> 
         state = _peer_state_folder()
         state.mkdir(mode=0o700, parents=True, exist_ok=True)
         with file_lock.exclusive(state / "run.lock"):
+            record = staff.authority_snapshot()
+            selected = tuple(peer_member(record, member) for member in members)
+            directors = _switch_directors(record, selected)
+            if any(not is_test_role(director.name) for director in directors):
+                raise BackupRefused("the switch has a worker with a live unit director")
             archives = queued_revisions(state)
             staged = _staged_operation_revision(archives, operation)
             if staged is not None:
@@ -1225,9 +1264,7 @@ def export_for_switch(*, operation: str, members: tuple[staff.StaffId, ...]) -> 
                 _ = _verified_operation_members(revision, fence)
             else:
                 fence = _admitted_export_claim(operation, members)
-                record = staff.authority_snapshot()
-                selected = tuple(peer_member(record, member) for member in members)
-                runs = [row.run.path for row in _switch_directors(record, selected) if isinstance(row.run, staff.OpenRun)]
+                runs = [row.run.path for row in directors if isinstance(row.run, staff.OpenRun)]
                 if len(runs) > 1:
                     raise BackupRefused("the switch has no unique source run for the peer revision")
                 request = (PeerExport(runs[0], members, RecorderWorkOrders.DERIVE, mode)
@@ -1259,7 +1296,7 @@ def _switch_recovery_run(recovery: VerifiedRecovery, members: tuple[staff.StaffR
     directors = tuple(row for row in members if row.kind == "unit")
     if recovery.scope.get("switch_export") is True:
         run_ids.add(required_text(recovery.scope, "run_id"))
-        directors = _switch_directors(staff.authority_snapshot(), members)
+        directors = tuple(row for row in _switch_directors(staff.authority_snapshot(), members) if is_test_role(row.name))
     elif all(row.kind == "worker" for row in members):
         parents = {row.parent for row in members}
         if len(parents) != 1:
@@ -1297,7 +1334,7 @@ def restore_for_switch(*, member: staff.StaffId, destination: staff.StaffId, nat
             if fence.claims.get(member) != claim.generation:
                 raise BackupRefused("the switch claim generation changed")
             members = _verified_operation_members(recovery.revision, fence)
-            row = next(row for row in members if row.id == member)
+            row = next(row for row in members.rows if row.id == member)
             if not _matches_switch_destination(row, operation, destination, proof=proof):
                 raise BackupRefused("the proved destination changed")
             journal = _switch_journal(row, operation)
@@ -1307,9 +1344,9 @@ def restore_for_switch(*, member: staff.StaffId, destination: staff.StaffId, nat
             if not row.ownership.fenced and row.home != home:
                 raise BackupRefused("the published destination account home changed")
             if isinstance(recovery, VerifiedMemberOnlyRecovery):
-                _import_member_only_recovery(recovery.revision, members)
+                _import_member_only_recovery(recovery.revision, members.rows)
             else:
-                run = _switch_recovery_run(recovery, members)
+                run = _switch_recovery_run(recovery, members.rows)
                 source_owner = journal.source.ownership
                 in_place = (run == recovery.source and isinstance(source_owner, staff.RecordedOwnership)
                             and staff.worktree_host(proof.host) == staff.worktree_host(source_owner.host))
@@ -1318,8 +1355,8 @@ def restore_for_switch(*, member: staff.StaffId, destination: staff.StaffId, nat
                 if not isinstance(result, tuple):
                     raise BackupRefused(result.reason)
             if row.ownership.fenced:
-                if recovery.scope.get("switch_export") is not True and not all(other.kind == "worker" for other in members):
-                    for other in members:
+                if recovery.scope.get("switch_export") is not True and not all(other.kind == "worker" for other in members.rows):
+                    for other in members.rows:
                         if (other.id != row.id and isinstance(other.ownership, staff.RecordedOwnership)
                                 and other.ownership.fenced):
                             _ = _prove_restore_owner(other, operation)
