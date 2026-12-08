@@ -8922,7 +8922,8 @@ function bindFeedbackForm(form,view=tableView){
       const controls=stale && !closed ? form : (recordDetails(active) ?? form);
       if(closed){
        delete form.dataset.sending;
-       controls.querySelectorAll('button').forEach(button=>button.disabled=true);
+       // A closed answered question keeps its "Make it a work item" menu (List 1677).
+       controls.querySelectorAll('button').forEach(button=>button.disabled=!button.closest('[data-work-item-menu]'));
       }else setCardSubmitting(form,false,controls);
       syncPriorityButton(active,controls.querySelector('[data-feedback-form]') ?? form);
       (controls.querySelector('[data-feedback-form]') ?? form).syncRepair?.();
