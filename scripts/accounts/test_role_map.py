@@ -560,6 +560,7 @@ class RoleMapTests(unittest.TestCase):
         self.seed(self.home, groups={"units": "claude1"})
         config = conf.path("accounts")
         _ = write_config_fixture(config, "rate.lookback_minutes=45\n")
+        _ = conf.path("models").write_text("[claude.families]\nopus=opus\n\n[production.claude]\ndirector=opus:high\n")
         account_config = conf.read(config)
         repair_at = RoleMapReadTime.now(timezone.utc)
         original_at = repair_at - timedelta(minutes=3)
