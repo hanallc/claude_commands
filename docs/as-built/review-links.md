@@ -867,9 +867,10 @@ The console badge can show a partial count from readable sources.
 Review requests For you rows with `for-you=1` on index requests.
 The server omits those rows from index responses to older tabs.
 
-`/console/review.html` replaces the Changes, Questions and Investigations navigation pages.
-The old addresses redirect to Review with the corresponding type filter.
+`/console/review.html` is the Review navigation page.
+Old Questions and Investigations addresses redirect to Review with their type filter.
 The redirect retains the owner, filters, sort and open item.
+The old Changes address redirects to Review. A Changes address with a record key opens its card.
 Legacy `row` fields become `item` fields.
 Old Investigations links with `show=not-read`, `show=answer ready`, or `show=read` select Open.
 Old Investigations links with `show=open` select Open.
@@ -969,7 +970,9 @@ A page never shows a staff id code.
 These questions have the state Open and retain their previous count totals.
 They have no answer control until an owner becomes available.
 
-The Type row has All, For you, Changes, Investigations, Proposals and Efficiencies.
+The Type row has All, For you, Investigations, Proposals and Efficiencies.
+Review omits Changes from the table and its counts.
+Change links by key open standalone cards. The saved records and links remain available to For you, Studio and List items.
 The Studio shows filed questions and answers. Review retains unresolved legacy replies under All.
 An old Question or Response filter link still selects that filter for legacy records.
 Legacy Bug records remain visible under All and in searches by ID.
@@ -1276,7 +1279,7 @@ An address with only `item` selects All and clears the filters.
 The default order uses the existing urgency levels and age.
 Questions use a violet circle-help icon.
 Responses use a gold inbox icon and a gold card border.
-Changes use a blue diff icon.
+Standalone change cards use a blue diff icon.
 Investigations use a teal microscope icon.
 Proposals use a pink lamp icon.
 Efficiencies use a lime zap icon.
@@ -1462,7 +1465,7 @@ Each server that handles scoped replies needs the proof store for the records it
 
 #### Other Review actions
 
-Changes offer Works and Does not work in the closing group.
+Standalone change cards offer Works and Does not work in the closing group.
 Ask showrunner to check, Ask question and Send feedback transfer the change to the showrunner.
 Investigations offer Mark read and Send feedback in that group.
 Proposals and efficiencies offer Approve, Decline and Send feedback in that group.

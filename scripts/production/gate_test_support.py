@@ -882,7 +882,9 @@ class MergeGateFixture(unittest.TestCase):
         self.assertEqual(result.returncode, 0, (arguments, result.stdout, result.stderr))
         return result.stdout.strip()
 
-    def commit(self, checkout: Path, subject: str) -> str:
+    def commit(self, checkout: Path, subject: str, *, fixture_trailer: bool = True) -> str:
+        if checkout == self.unit and fixture_trailer and "Change-Review:" not in subject:
+            subject += "\n\nChange-Review: none — fixture"
         _ = self.git(checkout, "add", ".")
         _ = self.git(checkout, "commit", "-m", subject)
         return self.git(checkout, "rev-parse", "HEAD")

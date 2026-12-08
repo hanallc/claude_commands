@@ -30,16 +30,17 @@ from datetime import datetime, timezone
 from enum import Enum, IntEnum
 from functools import cache, partial
 from importlib import import_module
-from typing import TYPE_CHECKING, Protocol, Literal, cast, final
+from typing import TYPE_CHECKING, NamedTuple, Protocol, Literal, cast, final
 
-from scripts.accounts import role_map, session_state
+from scripts.accounts import moves, role_map, session_state
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr import herdr_types
 from scripts.lib import conf, file_lock, models_registry, nix_env, unit_runs
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.transcripts import uncompressed_path
 from scripts.whoami import note_file, quota_state
-from scripts.production import hold_registry, session_staff, staff, worker_admission
+from scripts.production import development_roles, hold_registry, session_staff, staff, worker_admission
+from scripts.production.development_roles import is_test_role
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, resolve_production_paths
 from scripts.production.staff import serving_merge_unit
 from scripts.agents import detached_run_process, member_launch, pane_record, shutdown_record, worker_lifecycle
@@ -509,6 +510,42 @@ class CheckedRolePolicy:
 
     role: WorkerRole
     launch: LaunchPolicy
+
+
+WORKER_LAUNCH_BINDING_ENV = "STAFF_WORKER_LAUNCH_BINDING"
+
+
+@dataclass(frozen=True)
+class WorkerLaunchBinding:
+    parent: StaffId
+    name: WorkerName
+    role: WorkerRole
+    slot: worker_admission.ExistingWorkerSlot | worker_admission.NewWorkerSlot
+    policy: LaunchPolicy
+    configuration: models_registry.LaunchModelConfiguration
+    configured: member_launch.ConfiguredLaunch
+
+    def receipt(self) -> str:
+        worker_id = self.slot.row.id if isinstance(self.slot, worker_admission.ExistingWorkerSlot) else ""
+        return json.dumps((self.parent, self.name.value, self.role, worker_id, self.configuration.revision,
+                           self.configured.account.label, self.policy.settings))
+
+    def environment(self, environment: Mapping[str, str]) -> dict[str, str]:
+        return self.configuration.environment(environment) | {WORKER_LAUNCH_BINDING_ENV: self.receipt()}
+
+    def matches(self, row: staff.StaffRow | None) -> bool:
+        if isinstance(self.slot, worker_admission.NewWorkerSlot):
+            return row is None
+        return row == self.slot.row
+
+    def hold(self) -> hold_registry.Hold | None:
+        return hold_registry.blocking(self.policy.settings.kind, self.configured.account.label,
+                                      datetime.now(timezone.utc))
+
+
+class BaseWorkerLaunch(Enum):
+    CURRENT = "use the base worker launch"
+    LEGACY = "use the legacy worker launch"
 
 
 _checked_resume_policies: ContextVar[Mapping[StaffId, CheckedRolePolicy]] = ContextVar("checked_resume_policies")
@@ -1407,12 +1444,6 @@ def _pass_dispatch_state(row: staff.StaffRow, run: Path, passed: dict[str, objec
     return DispatchHoldsWorker("launcher has not recorded a completed pass")
 
 
-def _idle_checks(row: staff.StaffRow, run: Path,
-                 lock: WorkerLockHold | WorkerLockAtUse = WorkerLockAtUse.ACQUIRE) -> CloseAllowed | Kept:
-    state = worker_dispatch_state(row, run, lock)
-    return Kept(state.reason) if isinstance(state, DispatchHoldsWorker) else CloseAllowed()
-
-
 def stage_two_completion_id(dispatch_id: str) -> str:
     """Return the completion id for the second review stage."""
     return dispatch_id + "-2"
@@ -1437,11 +1468,42 @@ class LegacyPassCloseProof(Enum):
     RESTART_REPLY = "accept a final reply before restart"
 
 
+@dataclass(frozen=True)
+class RestoredPassClose:
+    run: Path
+    role: WorkerRole
+
+
+def _restored_pass_can_close(worker: OpenWorker | StoppedWorker | ClosedWorker, directory: Path,
+                             switch: RestoredPassClose, record: staff.StaffSnapshot) -> bool:
+    if (directory != switch.run or not is_test_role(worker.row.name)
+            or (isinstance(worker, OpenWorker) and not worker.status.idle)):
+        return False
+    passed = worker_pass(worker.row, directory, record=record)
+    delivery = pass_recorder.dispatch_delivery(passed)
+    recovery = pass_recorder.object_dict(passed.get("assignment_recovery")) or {}
+    if (passed.get("kind") != switch.role or passed.get("status") not in ("active", "refused")
+            or not delivery.line or not delivery.completion_id
+            or recovery.get("completion_id") != delivery.completion_id
+            or pass_recorder.assignment_delivery_state(passed, delivery.completion_id)
+            is not pass_recorder.AssignmentDeliveryState.ACCEPTED):
+        return False
+    handoff = worker_admission._restored_handoff(directory, worker.row.id)  # pyright: ignore[reportPrivateUsage]
+    if not isinstance(handoff, worker_admission.CatchUpHandoff) or str(handoff.context) != recovery.get("catch_up_file"):
+        return False
+    hashes = pass_recorder.object_dict(recovery.get("artifact_hashes")) or {}
+    try:
+        return hashlib.sha256(handoff.context.read_bytes()).hexdigest() == hashes.get(str(handoff.context))
+    except OSError:
+        return False
+
+
 def can_close(worker: OpenWorker | StoppedWorker | ClosedWorker, *,
               run: DispatchRun | HolderRun = HolderRun.CURRENT,
               lock: WorkerLockHold | WorkerLockAtUse = WorkerLockAtUse.ACQUIRE,
               park: ParkWaitingPass | CloseEndedPane = CloseEndedPane.CHECK,
-              legacy_proof: LegacyPassCloseProof = LegacyPassCloseProof.DISPATCH_DONE) -> CloseAllowed | Kept:
+              legacy_proof: LegacyPassCloseProof = LegacyPassCloseProof.DISPATCH_DONE,
+              restored_switch: RestoredPassClose | None = None) -> CloseAllowed | Kept:
     record = staff.snapshot()
     parent = record.parent_of(worker.row)
     if parent is None:
@@ -1455,15 +1517,20 @@ def can_close(worker: OpenWorker | StoppedWorker | ClosedWorker, *,
             return Kept("the worker run changed before parking")
         return CloseAllowed()
     directory = run.directory if isinstance(run, DispatchRun) else worker_run(worker.row, record=record)
-    if isinstance(worker, ClosedWorker):
-        return _idle_checks(worker.row, directory, lock)
     state = worker_dispatch_state(worker.row, directory, lock)
     if isinstance(state, DispatchHoldsWorker):
         # The state reads live detached runs first, so this hold has no live run. A dead process sends no DONE.
         if (park is CloseEndedPane.STOPPED_AWAITING_DONE and isinstance(worker, StoppedWorker)
                 and state.reason is CompletionRecovery.WAITING_ON_REPLY):
             return CloseAllowed()
+        if (restored_switch is not None
+                and state.reason in (CompletionRecovery.WAITING_ON_REPLY, "submitted pass awaits completion",
+                                     "completion evidence is unavailable: no source transcript found")
+                and _restored_pass_can_close(worker, directory, restored_switch, record)):
+            return CloseAllowed()
         return Kept(state.reason)
+    if isinstance(worker, ClosedWorker):
+        return CloseAllowed()
 
     working = isinstance(worker, OpenWorker) and worker.status == herdr.AgentStatus.WORKING
     if isinstance(state, CompletedWorkerPass):
@@ -1513,10 +1580,11 @@ def role_launch_settings(role: WorkerRole, family: Literal["claude", "codex", "a
     return models_registry.worker_launch_settings(role, family, configuration=configuration)
 
 
-def launch_policy(role: WorkerRole, family: Literal["claude", "codex", "assigned"] = "assigned") -> LaunchPolicy:
+def launch_policy(role: WorkerRole, family: Literal["claude", "codex", "assigned"] = "assigned", *,
+                  configuration: models_registry.LaunchModelConfiguration | None = None) -> LaunchPolicy:
     """Read the launch policy for the selected worker role and family."""
     from scripts.astra import design_roles
-    configuration = models_registry.launch_snapshot()
+    configuration = models_registry.launch_snapshot() if configuration is None else configuration
     settings = role_launch_settings(role, family, configuration)
     sandbox = READ_ONLY_SANDBOX if role in REVIEW_ROLES else WORKER_SANDBOX
     if role == "astra-designer":
@@ -1525,29 +1593,103 @@ def launch_policy(role: WorkerRole, family: Literal["claude", "codex", "assigned
 
 
 def checked_role_policy(role: WorkerRole | WorkerRoleUnavailable,
-                        family: Literal["claude", "codex", "assigned"] = "assigned") -> CheckedRolePolicy | StartRefused:
+                        family: Literal["claude", "codex", "assigned"] = "assigned", *,
+                        configuration: models_registry.LaunchModelConfiguration | None = None
+                        ) -> CheckedRolePolicy | StartRefused:
     """Read the role policy or give the reason it cannot start a worker."""
     if isinstance(role, WorkerRoleUnavailable):
         return StartRefused(StartRefusal.ROLE_UNAVAILABLE, role.reason)
     if role not in staff.WORKER_ROLES:
         return StartRefused(StartRefusal.UNKNOWN_ROLE, str(role))
     try:
-        return CheckedRolePolicy(role, launch_policy(role, family))
+        return CheckedRolePolicy(role, launch_policy(role, family, configuration=configuration))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return StartRefused(StartRefusal.INVALID_ROLE_CONFIGURATION, f"{role}: {error}")
 
 
-def checked_worker_policy(role: WorkerRole | WorkerRoleUnavailable, existing: staff.StaffRow | None
+def checked_worker_policy(role: WorkerRole | WorkerRoleUnavailable, existing: staff.StaffRow | None, *,
+                          configuration: models_registry.LaunchModelConfiguration | None = None
                           ) -> CheckedRolePolicy | StartRefused:
     """Use the saved launch policy if it still applies to this worker role."""
     saved = _checked_resume_policies.get({}).get(existing.current_session) if existing is not None else None
-    return saved if saved is not None and saved.role == role else checked_role_policy(role)
+    return (saved if saved is not None and saved.role == role
+            else checked_role_policy(role, configuration=configuration))
 
 
-def resume_launch_kind(role: WorkerRole | WorkerRoleUnavailable, existing: staff.StaffRow | None
+def resume_launch_kind(role: WorkerRole | WorkerRoleUnavailable, existing: staff.StaffRow | None, *,
+                       configuration: models_registry.LaunchModelConfiguration | None = None
                        ) -> Literal["claude", "codex"] | None:
-    checked = checked_worker_policy(role, existing)
+    checked = checked_worker_policy(role, existing, configuration=configuration)
     return checked.launch.settings.kind if isinstance(checked, CheckedRolePolicy) else None
+
+
+def bind_worker_launch(record: staff.StaffSnapshot, owner: staff.StaffRow, name: WorkerName, role: WorkerRole,
+                       policy: LaunchPolicy | UseRolePolicy = UseRolePolicy.CURRENT, *,
+                       model_override: Callable[[models_registry.LaunchSettings], models_registry.LaunchSettings] | None = None,
+                       configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration =
+                       models_registry.FRESH_LAUNCH_CONFIGURATION,
+                       ) -> WorkerLaunchBinding | BaseWorkerLaunch | StartRefused:
+    if role.startswith("astra-"):
+        return BaseWorkerLaunch.LEGACY
+    try:
+        if isinstance(configuration, models_registry.FreshLaunchConfiguration):
+            configuration = models_registry.launch_snapshot()
+        if not models_registry.roles_configured(configuration):
+            return BaseWorkerLaunch.LEGACY
+        row = worker_admission.find_worker(record, owner.id, name.value)
+        if row is not None:
+            settings = models_registry.resolve_profile(role, row.name, owner.name, row.id, "", configuration).settings
+        else:
+            settings = role_launch_settings(role, "assigned", configuration)
+        if model_override is not None:
+            settings = model_override(settings)
+        configured = _configured_worker_profile(row, settings)
+        if configured.account.tool != settings.kind:
+            raise ValueError("the worker launch family changed")
+        if isinstance(policy, UseRolePolicy):
+            sandbox = READ_ONLY_SANDBOX if role in REVIEW_ROLES else WORKER_SANDBOX
+            policy = _launch_policy(settings, sandbox, configuration)
+        policy = replace(policy, settings=settings, configuration=configuration)
+        slot = worker_admission.ExistingWorkerSlot(row) if row is not None else worker_admission.NewWorkerSlot()
+        bound = WorkerLaunchBinding(owner.id, name, role, slot, policy, configuration, configured)
+        if (receipt := os.environ.get(WORKER_LAUNCH_BINDING_ENV)) and receipt != bound.receipt():
+            raise ValueError("the selected worker launch changed before admission")
+        return bound
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return StartRefused(StartRefusal.INVALID_ROLE_CONFIGURATION, f"{name.value}: {error}")
+
+
+def _configured_worker_profile(row: staff.StaffRow | None,
+                               settings: models_registry.LaunchSettings, *,
+                               local_only: bool = False) -> member_launch.ConfiguredLaunch:
+    if row is not None:
+        group = "workers" if settings.kind == "codex" else "showrunners"
+        test_pin = development_roles.is_test_role(row.name)
+        if local_only:
+            if not role_map.is_role_map_host():
+                raise ValueError(f"{row.id}: worker account pins are unavailable locally")
+        pin = moves.member_pin(row.id, group, test_pin=test_pin)
+        if isinstance(pin, note_file.NumberedAccountLabel):
+            return member_launch.ConfiguredLaunch(pin, member_launch.ModelId(settings.model),
+                                                  member_launch.Effort(settings.effort))
+    return member_launch._launch_settings(  # pyright: ignore[reportPrivateUsage]
+        settings, role_map.read_role_map(), "showrunners", claude_worker=True)
+
+
+def _worker_profile_for_preview(row: staff.StaffRow | None,
+                               settings: models_registry.LaunchSettings) -> member_launch.ConfiguredLaunch:
+    """Resolve a worker profile from local account data."""
+    with role_map.stored_role_map():
+        return _configured_worker_profile(row, settings, local_only=True)
+
+
+def _claude_member_pin_for_preview(row: staff.StaffRow) -> str:
+    """Read the Claude member pin from local data."""
+    if not role_map.is_role_map_host():
+        raise ValueError(f"{row.id}: member account pins are unavailable locally")
+    pin = moves.member_pin(
+        row.id, moves.member_group(row), test_pin=development_roles.is_test_role(row.name))
+    return pin.label if isinstance(pin, note_file.NumberedAccountLabel) else ""
 
 
 def parked_launch_policy(row: staff.StaffRow, passed: dict[str, object]
@@ -1673,23 +1815,44 @@ def _read_launch_role_map() -> role_map.RoleMap:
             return accounts.read_role_map()
 
 
-def _configured_claude_label(now: datetime, *, workers: bool) -> str:
+def _configured_claude_label(now: datetime, *, workers: bool, caller_home: Path | None = None,
+                             local_only: bool = False) -> str:
     """Read the Claude account that the launcher will use."""
     from scripts.accounts import accounts
     from scripts.whoami import account as account_reader, agent_accounts
 
-    routes = _read_launch_role_map() if workers else None
+    read_routes = role_map.read_role_map if local_only else _read_launch_role_map
+    routes = read_routes() if workers else None
     if routes is not None:
         target = routes.workers_claude
         if isinstance(target, role_map.NamedWorkersClaudeAccount) and now < target.until:
             return target.label
-    if configured := os.environ.get("CLAUDE_CONFIG_DIR"):
-        identity = accounts.account_identity(Path(configured).expanduser())
+    if caller_home is None and (configured := os.environ.get("CLAUDE_CONFIG_DIR")):
+        caller_home = Path(configured).expanduser()
+    if caller_home is not None:
+        identity = accounts.account_identity(caller_home)
         return identity.label if isinstance(identity, agent_accounts.NumberedAccount) else ""
     if account_reader.claude_account(accounts.main_config_dir()) is not None:
         return accounts.home_account_label("claude")
-    with role_map.supplied_role_map(routes if routes is not None else _read_launch_role_map()):
+    with role_map.supplied_role_map(routes if routes is not None else read_routes()):
         return accounts.role_account("showrunner").label
+
+
+def _worker_hold_claude_label_for_preview(director: staff.StaffRow | None, now: datetime) -> str:
+    """Read the legacy hold account from local data."""
+    home = director.home.path if director is not None and isinstance(director.home, staff.SessionHome) else None
+    with role_map.stored_role_map():
+        return _configured_claude_label(now, workers=True, caller_home=home, local_only=True)
+
+
+class _MigrationWorkerAccounts(NamedTuple):
+    worker_profile: Callable[[staff.StaffRow | None, models_registry.LaunchSettings], member_launch.ConfiguredLaunch]
+    claude_hold_label: Callable[[staff.StaffRow | None, datetime], str]
+    claude_member_pin: Callable[[staff.StaffRow], str]
+
+
+_migration_worker_accounts = _MigrationWorkerAccounts(
+    _worker_profile_for_preview, _worker_hold_claude_label_for_preview, _claude_member_pin_for_preview)
 
 
 def start_hold(
@@ -2107,7 +2270,13 @@ def _destination(parent: staff.StaffRow, name: str, evidence: PaneEvidence,
     return herdr.SplitPane(ordered[-1], "down", ratio, label)
 
 
-def _worker_phase(state: dict[str, object], owner: staff.StaffRow, row: staff.StaffRow | None,
+def _worker_berth_key(owner: staff.StaffRow, name: str, run: Path, phase: str) -> str:
+    if is_test_role(name):
+        return phase_reservation.phase_session_for_owner(owner, run, phase)
+    return phase_reservation.phase_session_id(owner.current_session, phase)
+
+
+def _worker_phase(state: dict[str, object], owner: staff.StaffRow, row: staff.StaffRow | None, run: Path,
                   record: staff.StaffSnapshot) -> str:
     """Read the worker's phase from the pass, the only open phase, or the saved launch."""
     phases = recorder_state.open_phase_ids(state)
@@ -2123,8 +2292,25 @@ def _worker_phase(state: dict[str, object], owner: staff.StaffRow, row: staff.St
         if launch is not None:
             saved = launch.entry["environment"].get(phase_reservation.SESSION_ENVIRONMENT)
             return next((phase for phase in phases
-                         if phase_reservation.phase_session_id(owner.current_session, phase) == saved), "")
+                         if _worker_berth_key(owner, row.name, run, phase) == saved), "")
     return ""
+
+
+def profile_worker_berth_environment(row: staff.StaffRow, record: staff.StaffSnapshot, run: Path) -> dict[str, str]:
+    """Keep the assigned phase's Berth key when a test worker changes family."""
+    if not is_test_role(row.name):
+        return {}
+    owner = record.parent_of(row)
+    if owner is None or not is_test_role(owner.name):
+        return {}
+    phase = _worker_phase(unit_runs.read_run_fields(run), owner, row, run, record)
+    if not phase or phase in ("ad hoc", "adhoc", pass_recorder.AS_BUILT_PHASE):
+        return {}
+    environment = {"UNIT_RUN_DIR": str(run),
+                   phase_reservation.SESSION_ENVIRONMENT: phase_reservation.phase_session_for_owner(owner, run, phase)}
+    if phase_reservation.retained_phase_environment(owner).get("UNIT_RUN_DIR") == str(run):
+        environment[phase_reservation.BOUND_PHASE_ENVIRONMENT] = "1"
+    return environment
 
 
 @herdr.pane_evidence_run()
@@ -2137,6 +2323,8 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                     selection: SelectedWorkerRows | Literal["by_name"] = "by_name",
                     phase: str | None = None,
                     design_claim: staff.DesignWorkerClaim | staff.NoDesignWorkerClaim = staff.NO_DESIGN_WORKER_CLAIM,
+                    binding: WorkerLaunchBinding | BaseWorkerLaunch = BaseWorkerLaunch.CURRENT,
+                    configuration: models_registry.LaunchModelConfiguration | None = None,
                     ) -> WorkerStart:
     if isinstance(role, WorkerRoleUnavailable):
         return StartRefused(StartRefusal.ROLE_UNAVAILABLE, role.reason)
@@ -2170,8 +2358,30 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                     or (expected is not None and (existing is None or existing.id != expected.id
                                                   or existing.current_session != expected.current_session))):
                 return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, "worker lock does not own this worker")
-            if isinstance(policy, UseRolePolicy):
-                checked = checked_worker_policy(role, existing)
+            # An account move supplies the settings of the conversation it resumes.
+            if isinstance(policy, LaunchPolicy) and isinstance(policy.configuration, models_registry.LaunchModelConfiguration):
+                configuration = configuration or policy.configuration
+            if (binding is BaseWorkerLaunch.CURRENT and not role.startswith("astra-")
+                    and (isinstance(policy, UseRolePolicy) or configuration is not None)
+                    and not (isinstance(account, DestinationWorkerAccount) and isinstance(policy, LaunchPolicy))):
+                try:
+                    configuration = configuration or models_registry.launch_snapshot()
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    context = role if isinstance(policy, UseRolePolicy) else name.value
+                    return StartRefused(StartRefusal.INVALID_ROLE_CONFIGURATION, f"{context}: {error}")
+                if models_registry.roles_configured(configuration):
+                    selected_launch = bind_worker_launch(record, owner, name, role, policy, configuration=configuration)
+                    if isinstance(selected_launch, StartRefused):
+                        return selected_launch
+                    binding = selected_launch
+            if isinstance(binding, WorkerLaunchBinding):
+                if (binding.parent, binding.name, binding.role) != (parent, name, role) or not binding.matches(existing):
+                    return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, "the selected worker changed before startup")
+                if paused := binding.hold():
+                    return AdmissionRefused(paused.refusal())
+                policy = binding.policy
+            elif isinstance(policy, UseRolePolicy):
+                checked = checked_worker_policy(role, existing, configuration=configuration)
                 if isinstance(checked, StartRefused):
                     return checked
                 policy = checked.launch
@@ -2205,12 +2415,12 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                     if isinstance(locked_fields, AdmissionRefused):
                         return locked_fields
                     fields = locked_fields
-                phase = _worker_phase(fields, owner, existing, record) if phase is None else phase
-                berth_session = (phase_reservation.phase_session_id(owner.current_session, phase)
+                phase = _worker_phase(fields, owner, existing, run, record) if phase is None else phase
+                berth_session = (_worker_berth_key(owner, name.value, run, phase)
                                  if phase and phase not in ("ad hoc", "adhoc", pass_recorder.AS_BUILT_PHASE) else "")
                 result = _start_locked(owner, name, role, policy, account, allowed, held, codex, paths,
                                        keep_model=keep_model, selection=target, dispatch_run=dispatch_run,
-                                       recorder_lock=recorder_lock, berth_session=berth_session)
+                                       recorder_lock=recorder_lock, berth_session=berth_session, binding=binding)
                 if isinstance(result, OpenWorker) and result.row.role != staff.KnownWorkerRole(role):
                     return replace(result, row=staff.set_worker_role(result.row.id, staff.KnownWorkerRole(role)))
                 return result
@@ -2267,7 +2477,8 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                   paths: EnrolledPaths | OrdinaryWorkerOwner, *, keep_model: bool,
                   selection: SelectedWorkers | SelectedWorkerRows,
                   dispatch_run: DispatchRun | HolderRun,
-                  recorder_lock: ExitStack, berth_session: str) -> WorkerStart:
+                  recorder_lock: ExitStack, berth_session: str,
+                  binding: WorkerLaunchBinding | BaseWorkerLaunch = BaseWorkerLaunch.CURRENT) -> WorkerStart:
     started = time.monotonic()
     try:
         settings = conf.read("direct")
@@ -2286,6 +2497,9 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, "the worker changed before startup")
     elif refreshed is not None:
         return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, "the worker changed before startup")
+    if isinstance(binding, WorkerLaunchBinding):
+        if paused := binding.hold():
+            return AdmissionRefused(paused.refusal())
 
     def read_evidence(membership: staff.StaffSnapshot) -> PaneEvidence:
         herdr.refresh_restore_pane_evidence()
@@ -2304,6 +2518,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         return AdmissionRefused("the worker role differs from its design claim")
     backend = staff.backend(row) if row is not None else staff.BACKEND_UNAVAILABLE
     switching = not isinstance(backend, staff.BackendUnavailable) and backend.family != policy.settings.kind
+    restored_switch = RestoredPassClose(allowed.run, role) if switching else None
     explicit = isinstance(dispatch_run, DispatchRun)
     recheck_run_before_restart = False
     if row is not None and not lock.owns(row):
@@ -2391,10 +2606,16 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
     from scripts.accounts import accounts
 
     try:
-        configured = (member_launch.configured_launch(row.id, worker_family=policy.settings.kind)
-                      if row is not None and row.role == staff.KnownWorkerRole(role)
-                      else member_launch.worker_launch(role, policy.settings.kind,
-                          member=row if row is not None else member_launch.LAUNCH_WITHOUT_STAFF))
+        configuration = (models_registry.current_launch_snapshot()
+                         if isinstance(account, DestinationWorkerAccount) and not keep_model
+                         else models_registry.FRESH_LAUNCH_CONFIGURATION)
+        if isinstance(binding, WorkerLaunchBinding):
+            configured = binding.configured
+        elif row is not None and row.role == staff.KnownWorkerRole(role):
+            configured = member_launch.configured_launch(row.id, worker_family=policy.settings.kind, configuration=configuration)
+        else:
+            configured = member_launch.worker_launch(role, policy.settings.kind,
+                member=row if row is not None else member_launch.LAUNCH_WITHOUT_STAFF, configuration=configuration)
         if configured.account.tool != policy.settings.kind:
             return StartRefused(StartRefusal.INVALID_ROLE_CONFIGURATION, "the worker launch family changed")
         if isinstance(account, DestinationWorkerAccount):
@@ -2402,6 +2623,9 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                 return StartRefused(StartRefusal.ACCOUNT_UNAVAILABLE,
                     f"{account.label} is not the configured worker account {configured.account.label}")
             selected = account
+            if isinstance(configuration, models_registry.LaunchModelConfiguration) and models_registry.roles_configured(configuration):
+                configured = replace(configured, model=member_launch.ModelId(policy.settings.model),
+                                     effort=member_launch.Effort(policy.settings.effort))
         else:
             selected = accounts.configured_launch_account(configured)
     except (OSError, ValueError) as error:
@@ -2477,7 +2701,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         if explicit and not current.status.idle:
             return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, f"agent state is {current.status.value}")
         proof = LegacyPassCloseProof.RESTART_REPLY if changing_run else LegacyPassCloseProof.DISPATCH_DONE
-        closable = can_close(current, lock=lock, legacy_proof=proof)
+        closable = can_close(current, lock=lock, legacy_proof=proof, restored_switch=restored_switch)
         if isinstance(closable, Kept):
             return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, closable.blocker)
         if recheck_run_before_restart:
@@ -2485,7 +2709,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             if isinstance(fields, AdmissionRefused):
                 return fields
     elif switching and current is not None:
-        closable = can_close(current, lock=lock)
+        closable = can_close(current, lock=lock, restored_switch=restored_switch)
         if isinstance(closable, Kept):
             return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, closable.blocker)
     if isinstance(policy.configuration, models_registry.LaunchModelConfiguration):
@@ -2502,6 +2726,9 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
     environment.update(role_environment)
     if berth_session:
         environment[phase_reservation.SESSION_ENVIRONMENT] = berth_session
+        if (is_test_role(name.value)
+                and phase_reservation.retained_phase_environment(owner).get("UNIT_RUN_DIR") == str(allowed.run)):
+            environment[phase_reservation.BOUND_PHASE_ENVIRONMENT] = "1"
     else:
         unset_environment |= {phase_reservation.SESSION_ENVIRONMENT}
     if explicit or owner.kind == "unit" or isinstance(paths, EnrolledPaths):
@@ -2528,6 +2755,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         if not _stop_row(current.row, client, deadline=deadline):
             return _uncertain(current.row, "agent stop is incomplete; pane retained")
         current = StoppedWorker(current.row, current.pane, current.terminal)
+    destination: herdr.SplitPane | herdr.ExistingPane | DestinationAfterSourceRelease
     if switching:
         destination = DestinationAfterSourceRelease()
     elif isinstance(current, StoppedWorker):
@@ -2535,11 +2763,12 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         destination = herdr.ExistingPane(current.pane, current.terminal)
     else:
         try:
-            destination = _destination(owner, name.value, evidence, client)
+            available = _destination(owner, name.value, evidence, client)
         except conf.Unusable as error:
             return StartRefused(StartRefusal.INVALID_ROLE_CONFIGURATION, str(error))
-        if isinstance(destination, (StartRefused, UncertainWorker, ProcessUnknownWorker)):
-            return destination
+        if isinstance(available, (StartRefused, UncertainWorker, ProcessUnknownWorker)):
+            return available
+        destination = available
     if isinstance(destination, herdr.ExistingPane):
         panes = client.panes()
         if sum(pane.get("terminal_id") == destination.terminal for pane in panes) != 1:
@@ -2555,7 +2784,6 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
     first_turn_launches: dict[str, pane_launch.PaneLaunch] = {}
 
     def start(handoff: worker_admission.FamilyHandoff) -> str:
-        del handoff
         launch_destination = destination
         launch_evidence = evidence
         if isinstance(launch_destination, DestinationAfterSourceRelease):
@@ -2575,9 +2803,12 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         identity = str(row.current_session) if row is not None and not switching else ""
         launch_policy = replace(policy, settings=policy.settings._replace(model=configured.model, effort=configured.effort))
         arguments = launch_arguments(launch_policy, identity, directory) if capabilities is None else list(capabilities.arguments)
+        opening = (herdr.OpeningPrompt(handoff.opening()) if isinstance(handoff, worker_admission.CatchUpHandoff)
+                   else herdr.NoOpeningPrompt())
+
         def launch_at(selected: herdr.SplitPane | herdr.ExistingPane) -> herdr.AgentLaunched:
             return launch(client.session, selected, prepared, policy.settings.kind,
-                arguments, herdr.NoOpeningPrompt(),
+                arguments, opening,
                 int(start_seconds * 1000), agent=name.value, agent_name=agent_name(owner, name.value),
                 configured=configured)
 
@@ -2610,9 +2841,13 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         launch_processes[launched.pane] = process
         if isinstance(paths, EnrolledPaths):
             require_review_process(client, launched.pane, paths)
+        outcome = launched.outcome
+        # A fresh session can lack the transcript identity needed to send the opening.
+        deferred_opening = (opening if isinstance(opening, herdr.OpeningPrompt)
+                            and type(outcome) is herdr.PromptNotSubmitted and outcome.state == "not_sent" else None)
         if not identity and policy.settings.kind == "codex":
-            if isinstance(launched.outcome, herdr.PromptNotSubmitted):
-                raise herdr_types.HerdrFailure(launched.outcome.reason)
+            if isinstance(outcome, herdr.PromptNotSubmitted) and deferred_opening is None:
+                raise herdr_types.HerdrFailure(outcome.reason)
             native = _codex_start_session(client, launched.pane)
             command = member_launch.codex_command(arguments, environment=prepared.env)
             entry = pane_launch.launch(launched.pane, native, str(prepared.directory),
@@ -2620,8 +2855,13 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             entry["name"] = name.value
             pane_launch.write(pane_launch.record_directory() / f"{client.session}.json", entry)
             first_turn_launches[launched.pane] = entry
-            return native
-        return client.native_session(launched.pane, policy.settings.kind, herdr.PROGRAM_TIMEOUT_SECONDS)
+        else:
+            native = client.native_session(launched.pane, policy.settings.kind, herdr.PROGRAM_TIMEOUT_SECONDS)
+        if deferred_opening is not None:
+            client.prompt(launched.pane, deferred_opening.text, target=native,
+                          proof=herdr.SubmitStarts(int(start_seconds * 1000)))
+            launches[-1] = replace(launched, outcome=herdr.PromptSubmitted(datetime.now(timezone.utc)))
+        return native
 
     def created_pane() -> CreatedWorkerPane | NoCreatedWorkerPane:
         launched = launches[-1]
@@ -2969,10 +3209,25 @@ def main(arguments: list[str] | None = None) -> int:
         role = cast(WorkerRole, args.role)
         account = DestinationWorkerAccount(args.account) if args.account else ConfiguredWorkerAccount.CURRENT
         existing = worker_admission.find_worker(record, owner.id, name.value)
-        if held := start_hold(partial(resume_launch_kind, role, existing), account):
+        configuration: models_registry.LaunchModelConfiguration | None = None
+
+        def preflight_kind() -> Literal["claude", "codex"] | None:
+            nonlocal configuration
+            if role.startswith("astra-"):
+                return resume_launch_kind(role, existing)
+            try:
+                snapshot = models_registry.launch_snapshot()
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return None
+            if models_registry.roles_configured(snapshot):
+                configuration = snapshot
+                return None
+            return resume_launch_kind(role, existing, configuration=snapshot)
+
+        if held := start_hold(preflight_kind, account):
             print(f"worker_panes.py: {held.refusal()}", file=sys.stderr)
             return ExitCode.REFUSED
-        return _result(start_or_resume(owner.id, name, role, account=account))
+        return _result(start_or_resume(owner.id, name, role, account=account, configuration=configuration))
     except recorder_state.OldRecorderState as error:
         print(error, file=sys.stderr)
         return ExitCode.UNCERTAIN

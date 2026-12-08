@@ -1,4 +1,4 @@
-"""The change-review trailer is required on checkpoints, and a merge adds one row per visible change.
+"""Check review lines on incoming commits and publish one row per visible change.
 
 Every test works in a temporary git repository and a temporary list; none reads or writes hanadocs.
 """
@@ -1287,12 +1287,23 @@ class ParseTest(unittest.TestCase):
                          [GRID, Invisible("scripts only"),
                           Malformed("something")])
 
-    def test_only_a_checkpoint_that_changes_more_than_markdown_needs_a_line(self) -> None:
+    def test_the_subject_does_not_exempt_a_commit(self) -> None:
         self.assertTrue(change_review.needs_trailer("checkpoint(x): y", ("src/a.rs",)))
         self.assertFalse(change_review.needs_trailer("checkpoint(x): y", ("docs/a.md", "b.md")))
         for subject in ("ci(x): fix", "as-built(x): docs", "merge(x): origin", "production(x): row", "fix the vault",
                         "queue(7): queued change"):
-            self.assertFalse(change_review.needs_trailer(subject, ("src/a.rs",)), subject)
+            self.assertTrue(change_review.needs_trailer(subject, ("src/a.rs",)), subject)
+            self.assertFalse(change_review.needs_trailer(subject, ("docs/a.md", "b.md")), subject)
+
+    def test_only_test_paths_can_omit_a_line(self) -> None:
+        files = ("scripts/production/test_gate.py", "scripts/production/gate_test_support.py",
+                 "scripts/production/fixtures/data.json", "scripts/hana_shot/testdata/saved.plist",
+                 "sample.py.fixture")
+        self.assertEqual(change_review.problem("Add tests", "Add tests", files), "")
+        self.assertIn("no Change-Review line",
+                      change_review.problem("Add tests", "Add tests", (*files, "scripts/production/gate.py")))
+        self.assertIn("needs three parts",
+                      change_review.problem("Add tests", "Change-Review: incomplete", files))
 
     def test_a_missing_or_malformed_line_is_named(self) -> None:
         self.assertIn("no Change-Review line", change_review.problem("checkpoint(x): y", "checkpoint(x): y\n", ("a.py",)))
@@ -1308,7 +1319,11 @@ class ParseTest(unittest.TestCase):
                                ("checkpoint(x): docs", ("a.md",))):
             with self.subTest(subject=subject, files=files):
                 self.assertIn("needs three parts", change_review.problem(subject, "Change-Review: a worker reads waiting", files))
-                self.assertEqual(change_review.problem(subject, subject, files), "")
+                missing = change_review.problem(subject, subject, files)
+                if files == ("a.py",):
+                    self.assertIn("no Change-Review line", missing)
+                else:
+                    self.assertEqual(missing, "")
                 self.assertEqual(change_review.problem(subject, SEE_WITH_IMAGE, files), "")
 
     def test_each_visible_line_requires_an_image_and_names_the_fix(self) -> None:
@@ -7593,6 +7608,22 @@ class RepositoryTest(unittest.TestCase):
         commits = change_review.unit_commits(self.repo, checkpoint, self.previous, "merge")
         self.assertEqual(change_review.missing(commits), [])
         self.assertEqual(change_review.visible(commits), [GRID_WITH_IMAGE])
+
+    def test_a_commit_with_markdown_and_a_test_needs_no_line(self) -> None:
+        _ = (self.repo / "a.md").write_text("Test notes\n", encoding="utf-8")
+        _ = self.git("add", "a.md")
+        checkpoint = self.commit("test_a.py", "Add a test and its notes")
+        commit, = change_review.unit_commits(self.repo, checkpoint, self.previous, "merge")
+        self.assertCountEqual(commit.files, ("a.md", "test_a.py"))
+        self.assertEqual(change_review.missing([commit]), [])
+
+    def test_a_fix_with_no_review_line_is_refused(self) -> None:
+        _ = self.commit("review notes.md", "docs(2529): explain the fix")
+        subject = "fix(2529): repair the console"
+        checkpoint = self.commit("console.py", subject)
+        commits = change_review.unit_commits(self.repo, checkpoint, self.previous, "merge")
+        refused, = change_review.missing(commits)
+        self.assertTrue(refused.startswith(f"{checkpoint[:8]} {subject}: no Change-Review line"), refused)
 
     def test_a_checkpoint_without_a_line_is_refused_even_when_the_named_checkpoint_is_a_merge(self) -> None:
         _ = self.commit("a.py", "checkpoint(u): grid")

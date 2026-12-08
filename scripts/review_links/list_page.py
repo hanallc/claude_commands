@@ -490,7 +490,10 @@ def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
 
 
 def owner_name(members: staff.StaffSnapshot, owner: the_list.ItemOwner) -> str:
-    return str(owner) if isinstance(owner, the_list.UnassignedOwner) else members.page_name(owner)
+    if isinstance(owner, the_list.UnassignedOwner):
+        return str(owner)
+    row = page_frame.owner_row(members, owner)
+    return row.name if row is not None else members.page_name(owner)
 
 
 def eta_text(eta: the_list.Eta | the_list.LegacyEtaWord, today: datetime) -> str:
@@ -4526,20 +4529,25 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     producer = None if notice is None else notice.recipient_id(keeper)
     with_next_step = producer if notice is not None and (notice.state == "pending" or producer in retrying_words) else None
     pending_words: set[staff.StaffId] = set()
+    unconfirmed: set[staff.StaffId] = set()
 
     def send_go(targets: tuple[staff.StaffId, ...], text: str) -> list[change_page.DeliveryFailure]:
-        return change_page.send_with_retries(change_page.SENDER, targets, text, tries, pause, key=key,
-                                             pending_recipients=pending_words if entry.get("feedback") else None)
+        failures = change_page.send_with_retries(change_page.SENDER, targets, text, tries, pause, key=key,
+                                                 pending_recipients=pending_words if entry.get("feedback") else None)
+        unconfirmed.update(failure.recipient for failure in failures
+                           if isinstance(failure, change_page.UnconfirmedDelivery)
+                           and failure.needs_staff_receipt and isinstance(failure.recipient, str))
+        return [failure for failure in failures if failure.recipient not in unconfirmed]
 
     plain = tuple(recipient for recipient in recipients if recipient != with_next_step)
     failures = send_go(plain, message)
     failed = {failure.recipient for failure in failures}
-    sent = [recipient for recipient in plain if recipient not in failed]
+    sent = [recipient for recipient in plain if recipient not in failed and recipient not in unconfirmed]
     if with_next_step is not None and with_next_step in recipients:
         def send(_: the_list.ListItem, saved: the_list.PageFeedback) -> the_list.PageFeedback:
             missed = send_go((with_next_step,), message + "\n" + saved.words)
             failures.extend(missed)
-            if missed:
+            if missed or with_next_step in unconfirmed:
                 return saved
             sent.append(with_next_step)
             return replace(saved, state="sent")
@@ -4556,6 +4564,8 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     if not new:
         if failures:
             return change_page.FailedDelivery(go_id, source, item.id, failures[-1].error)
+        if unconfirmed:
+            return change_page.DeliveryUnconfirmed(needs_staff_receipt=True)
         if pending_words or not set((*pending, *words_unconfirmed)) <= set(sent):
             return change_page.DeliveryUnconfirmed()
         return change_page.DeliveryConfirmed()

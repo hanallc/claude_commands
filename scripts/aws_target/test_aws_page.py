@@ -219,7 +219,8 @@ class AwsImageStorageTests(PageCostFixture):
         _ = manifest.write_text(json.dumps({'regions': [{'region': region, 'image': 'ami-official'}]}))
         saved = self.state / 'regional-images.json'
         _ = saved.write_text(json.dumps({'copy': {
-            'region': region, 'image': 'ami-gate', 'cpu_gate': True, 'snapshots': ['snap-gate'],
+            'region': region, 'image': 'ami-gate', 'name': 'nixos-cpu-gate-fixture',
+            'cpu_gate': True, 'snapshots': ['snap-gate'],
         }}))
         self.assertFalse(any(row['replaced'] for row in self.read_storage(now, api)['rows']))
 
@@ -229,8 +230,9 @@ class AwsImageStorageTests(PageCostFixture):
 
         admin = AwsCli('fixture', 'us-east-2', 1, fail_removal)
         scope = teardown.SupersededCpuImages(frozenset({(region, 'ami-official')}))
+        approval = teardown.ImageRemovalList(frozenset(('nixos-cpu-gate-fixture',)))
         with self.assertRaisesRegex(AwsUnavailable, 'fixture refusal'):
-            _ = teardown.remove_regional_images(admin, self.state, scope)
+            _ = teardown.remove_regional_images(admin, self.state, scope, approval)
         replaced, = [row for row in self.read_storage(now + 1, api)['rows'] if row['replaced']]
         self.assertEqual((replaced['region'], replaced['name']), (region, 'claude_commands'))
         _ = manifest.write_text(json.dumps({'regions': [{'region': region, 'cpu_image': 'ami-gate'}]}))

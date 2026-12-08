@@ -935,7 +935,7 @@ small .aws-point { cursor: help; }
       <div class="walk-title-row">
         <span class="section-head" id="walk-title" data-tip="walkhead">Running, in start order</span>
         <div class="filter machine-filter" id="machine-filter" role="group" aria-label="Filter running and waiting by machine">
-          <button type="button" data-machine-filter="linux" aria-pressed="false" aria-label="Linux" title="Linux">
+          <button type="button" data-machine-filter="natedev" aria-pressed="false" aria-label="natedev" title="natedev">
             <svg aria-hidden="true"><use href="#machine-linux"></use></svg>
           </button>
           <button type="button" data-machine-filter="mac" aria-pressed="false" aria-label="Mac" title="Mac and Mac Linux">
@@ -4692,7 +4692,7 @@ function renderWalk(d) {
 }
 
 const machineFilterTargets = {
-  linux: new Set(["natedev"]),
+  natedev: new Set(["natedev"]),
   mac: new Set(["mac", "mac-linux"]),
 };
 let machineFilter = "all";
@@ -4703,6 +4703,7 @@ function machineMatches(machine) {
 }
 
 function queueRowMatches(row) {
+  if (machineFilter === "natedev" && /(^| · )natedev: /.test(row.because ?? "")) return false;
   const targets = row.targets?.length ? row.targets : [row.machine];
   return targets.some(machineMatches);
 }

@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+from collections.abc import Callable
 from contextlib import AbstractContextManager
+from datetime import datetime, timedelta, timezone
+from typing import cast
 
 import io
 import os
@@ -15,10 +18,85 @@ from unittest import mock
 
 from scripts.production import staff
 from scripts.agents import worker_lifecycle
-from scripts.production.staff_test_support import CHECKOUT, StaffTestCase
+from scripts.production.staff_test_support import CHECKOUT, StaffTestCase, fixture_member, fixture_runtime_id
 
 
 class StaffOperationTests(StaffTestCase):
+    def test_switch_owner_retries_lost_peer_replies_without_changing_the_generation_twice(self) -> None:
+        parent = fixture_member("showrunner", name="i1716-gomez-2-parent")
+        source = fixture_member("unit", name="i1716-gomez-2-owner", parent=parent.id)
+        at = datetime.now(timezone.utc)
+        source = staff.publish_owner(source, source.current_session, "claude", "natedev", started_at=at)
+        original = staff.resolve_owner(staff.snapshot(), source.id)
+        assert isinstance(original, staff.StaffOwner)
+        accepted = staff.reserve_delivery(original, "fixture-accepted-work")
+        pending = staff.reserve_delivery(original, "fixture-pending-work")
+        assert isinstance(accepted, staff.DeliveryReservation)
+        assert isinstance(pending, staff.DeliveryReservation)
+        self.assertTrue(staff.start_delivery(accepted))
+        self.assertTrue(staff.mark_delivery_proof(accepted, "accepted"))
+        self.assertTrue(staff.confirm_delivery(accepted))
+        self.assertTrue(staff.start_delivery(pending))
+        target = staff.native_id(fixture_runtime_id("i1716-gomez-2-owner-codex"))
+        proof = staff.NativeOwnerStart("codex", "mac", at + timedelta(seconds=1))
+        home = staff.SessionHome(self.root / ".codex2")
+        forward = cast(Callable[..., object], vars(staff)["_remote"])
+        lost: set[str] = set()
+
+        def lose_reply(arguments: list[str], *, input_text: str | None = None) -> object:
+            result = forward(arguments, input_text=input_text)
+            if arguments in (["owner-write", "fence-switch"], ["owner-write", "publish-switch"]):
+                operation = arguments[1]
+                if operation not in lost:
+                    lost.add(operation)
+                    raise OSError("Fixture lost the owner write reply.")
+            return result
+
+        with self.machine("mac"), mock.patch.object(staff, "_remote", side_effect=lose_reply):
+            with self.assertRaisesRegex(OSError, "lost the owner write reply"):
+                _ = staff.fence_switch_owner(source)
+            with self.assertRaisesRegex(staff.StaffRefused, "active owner changed"):
+                staff.require_current_owner(original)
+            fenced = staff.fence_switch_owner(source)
+            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), source.id), staff.OwnerFenced)
+            with self.assertRaisesRegex(OSError, "lost the owner write reply"):
+                _ = staff.publish_switch_owner(fenced, target, proof, home=home)
+            published = staff.publish_switch_owner(fenced, target, proof, home=home)
+            with self.assertRaisesRegex(staff.StaffRefused, "owner changed"):
+                _ = staff.fence_switch_owner(source)
+            with self.assertRaisesRegex(staff.StaffRefused, "owner changed"):
+                _ = staff.publish_switch_owner(fenced, target, proof, home=staff.SessionHome(self.root / ".codex3"))
+
+        self.assertEqual(staff.by_id(source.id), published)
+        self.assertEqual((published.id, published.parent, published.home), (source.id, source.parent, home))
+        self.assertEqual(published.ownership, staff.RecordedOwnership(original.generation + 1, "codex", "mac"))
+        self.assertEqual(published.owner_receipts, (staff.OwnerReceipt(source.id, target, "codex", "mac", proof.started_at),))
+        self.assertIsNone(staff.by_current_session(source.current_session))
+        successor = staff.resolve_owner(staff.snapshot(), source.id)
+        assert isinstance(successor, staff.StaffOwner)
+        self.assertIsInstance(staff.reserve_delivery(successor, "fixture-accepted-work"), staff.DeliveryRecorded)
+        self.assertIsInstance(staff.reserve_delivery(successor, "fixture-pending-work"), staff.DeliveryPending)
+
+    def test_switch_rollback_publishes_the_original_native_id_with_a_new_generation(self) -> None:
+        parent = fixture_member("showrunner", name="i1716-gomez-2-rollback-parent")
+        source = fixture_member("unit", name="i1716-gomez-2-rollback-unit", parent=parent.id)
+        at = datetime.now(timezone.utc)
+        source = staff.publish_owner(source, source.current_session, "claude", "natedev", started_at=at)
+        home = staff.SessionHome(self.root / ".claude3")
+        proof = staff.NativeOwnerStart("claude", "natedev", at + timedelta(seconds=1))
+        before = self.staff_file.read_bytes()
+        with self.assertRaisesRegex(staff.StaffRefused, "source is not fenced"):
+            _ = staff.publish_switch_owner(source, source.current_session, proof, home=home)
+        self.assertEqual(self.staff_file.read_bytes(), before)
+
+        fenced = staff.fence_switch_owner(source)
+        restored = staff.publish_switch_owner(fenced, source.current_session, proof, home=home)
+        self.assertEqual(staff.by_current_session(source.current_session), restored)
+        self.assertEqual(restored.ownership, staff.RecordedOwnership(2, "claude", "natedev"))
+        self.assertEqual(restored.owner_receipts, (
+            staff.OwnerReceipt(source.id, source.current_session, "claude", "natedev", proof.started_at),
+        ))
+
     def test_apply_seed_consumes_stdin_before_the_operation_lock(self) -> None:
         _ = self.tree()
         before = staff.snapshot()
