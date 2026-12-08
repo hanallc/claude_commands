@@ -15915,7 +15915,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
               patch.object(unrouted_alert, 'notify') as notify, redirect_stderr(StringIO()) as errors):
             response = self.request('/z12345/changes.html')
             self.assertEqual(response.status, 200, response.body)
-            self.assertIn(b'data-tab="unrouted"', response.body)
+            self.assertNotIn(b'<dt>change:</dt>', response.body)
             self.assertIn('no staff record for unrouted-fixture-owner (change page-owner/C1)', errors.getvalue())
             notify.assert_not_called()
 

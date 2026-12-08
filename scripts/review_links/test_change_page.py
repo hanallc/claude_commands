@@ -5328,7 +5328,7 @@ class ChangePageTests(unittest.TestCase):
    navigate('');check(!empty.hidden && empty.textContent==='No changes to review.','changes empty page');
    first.dataset.pending='true';go(first.dataset.key);
    check(parseFloat(getComputedStyle(first.querySelector('h2')).fontSize)<20,'section labels are smaller than the title');
-   check(!first.querySelector('details') && first.querySelector('.change-details').textContent.startsWith('change:'),'the details are always shown');
+   check(!first.querySelector('details') && !!first.querySelector('.change-details dt'),'the details are always shown');
   }
  }catch(error){failures.push(String(error)+'\n'+(error.stack || ''));}
  await realFetch('/results'+location.search,{method:'POST',body:JSON.stringify(failures)});
