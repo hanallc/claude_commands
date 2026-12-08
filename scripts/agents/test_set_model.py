@@ -596,15 +596,33 @@ class SetModelTests(unittest.TestCase):
             models_registry.ConfigurationPair(installed, ""))
         return installed, candidate.models
 
-    def test_migrated_set_model_units_keeps_the_ordinary_claude_launch(self) -> None:
-        for label, registry in zip(("installed", "migrated"), self.migration_registry_fixture(), strict=True):
-            with self.subTest(format=label):
-                _ = self.registry.write_text(registry)
-                before = models_registry.launch_settings("production", "director")
-                self.assert_panes(self.invoke("units", "sol", "high"), 0, "100 percent\n")
-                self.assertEqual(models_registry.launch_settings("production", "director"), before)
-                self.assertEqual(models_registry.launch_settings("production", "director", "codex"),
-                                 models_registry.LaunchSettings("codex", "gpt-6.2-sol", "high", ""))
+    def test_installed_set_model_units_keeps_the_ordinary_claude_launch(self) -> None:
+        installed, _ = self.migration_registry_fixture()
+        _ = self.registry.write_text(installed)
+        before = models_registry.launch_settings("production", "director")
+        self.assert_panes(self.invoke("units", "sol", "high"), 0, "100 percent\n")
+        self.assertEqual(models_registry.launch_settings("production", "director"), before)
+        self.assertEqual(models_registry.launch_settings("production", "director", "codex"),
+                         models_registry.LaunchSettings("codex", "gpt-6.2-sol", "high", ""))
+
+    def test_migrated_set_model_refuses_codex_director_defaults(self) -> None:
+        _, migrated = self.migration_registry_fixture()
+        for role in ("units", "showrunners"):
+            with self.subTest(role=role):
+                _ = self.registry.write_text(migrated)
+                code, out, err = self.invoke(role, "sol", "high")
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("'production' runs only on claude", err)
+                self.assertEqual(self.registry.read_text(), migrated)
+
+    def test_migrated_launch_ignores_old_codex_director_defaults(self) -> None:
+        _, migrated = self.migration_registry_fixture()
+        _ = self.registry.write_text(migrated + "\n[production.codex]\ndirector=sol:high\nshowrunner=sol:high\n")
+        for role in ("director", "showrunner"):
+            with self.subTest(role=role):
+                self.assertEqual(models_registry.launch_settings("production", role).kind, "claude")
+                with self.assertRaisesRegex(ValueError, "'production' runs only on claude"):
+                    _ = models_registry.launch_settings("production", role, "codex")
 
     def test_migrated_set_model_workers_updates_held_design_defaults(self) -> None:
         for label, registry in zip(("installed", "migrated"), self.migration_registry_fixture(), strict=True):

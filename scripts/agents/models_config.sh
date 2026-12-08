@@ -98,24 +98,12 @@ models_registry_store() {
 _models_cli_edit() {
     local command="$1" action="$2" reason="$3" catalog="" assignments
     shift 3
-    if [[ "${1:-}" == family || "${1:-}" == family-sweep ]]; then
-        local -a flags=()
-        [[ "$1" != family-sweep ]] || flags+=(--sweep)
-        [[ "$command" != cli-save ]] || flags+=(--edit)
-        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" \
-            cli-family-edit --family "$2" --description "$reason" "${flags[@]}" || return $?
-        shift 2
-    fi
     if [[ "$command" == cli-check ]]; then
         catalog="${MODELS_LAUNCH_CONFIGURATION:-}"
     fi
-    if [[ $# -gt 0 ]]; then
-        MODELS_CONFIG_FILE="$MODELS_REGISTRY_PATH" MODELS_LAUNCH_CONFIGURATION="$catalog" \
-            "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/live_settings.py" "$command" "$action" "$reason" "$@" \
-            || return $?
-    elif [[ "$command" == cli-save ]]; then
-        echo "main: waiting; the next merge or the notes timer adds this row"
-    fi
+    MODELS_CONFIG_FILE="$MODELS_REGISTRY_PATH" MODELS_LAUNCH_CONFIGURATION="$catalog" \
+        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/live_settings.py" "$command" "$action" "$reason" "$@" \
+        || return $?
     if [[ "$command" == cli-save ]]; then
         assignments="$(MODELS_LAUNCH_CONFIGURATION="$MODELS_LAUNCH_CONFIGURATION" \
             "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" cli-refresh)" || return 1
@@ -522,7 +510,11 @@ _agents_pinned_family_from_table() {
 
 _agents_pinned_error() {
     local function="$1" family="$2"
-    echo "ERROR: '$function' runs only on $family: [$function.$family] is its only set." >&2
+    if _agents_migrated_production "$function"; then
+        echo "ERROR: '$function' runs only on $family." >&2
+    else
+        echo "ERROR: '$function' runs only on $family: [$function.$family] is its only set." >&2
+    fi
 }
 
 # Every family whose catalog lists <agent>, inline for error text. Agent names
@@ -827,6 +819,10 @@ _agents_resolve_in_family_from_table() {
         pair="$(_models_cli_value "$subtask.$family.model")" || return 1
         _agents_resolve_pair "$task" "$family" "$pair"
         return $?
+    fi
+    if [[ "$family" == codex ]] && _agents_migrated_production "$function"; then
+        _agents_pinned_error "$function" claude
+        return 1
     fi
     if ! _models_config_has_section "$section"; then
         allowed_families="$(_agents_function_families_inline "$function")"

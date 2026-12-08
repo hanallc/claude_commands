@@ -1442,6 +1442,10 @@ class CatalogSyncTests(unittest.TestCase):
 
 
 class RegistryRowReplayTests(unittest.TestCase):
+    def test_role_row_requires_a_value_separator(self) -> None:
+        with self.assertRaisesRegex(ValueError, "missing value separator for role key 'unit.model'"):
+            _ = registry_rows.configuration_rows("[roles]\nunit.model # example=claude:opus:high\n")
+
     def test_replay_places_new_rows_and_edits_existing_rows_in_place(self) -> None:
         edit = registry_rows.RowChange("producers", "bob", "bob=claude:fable:high")
         director = registry_rows.RowChange("production.codex", "director", "director=sol:high")

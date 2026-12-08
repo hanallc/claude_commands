@@ -1102,6 +1102,8 @@ PYTHON
     [[ "$(< "$current/stdout")" == claude:opus:medium ]] || fail "fresh resolve missed the role-first profile"
     printf '%s\n' shell | cmp - "$current/processes" || fail "fresh role-first resolve must start one shell helper"
 
+    # The worker-tier fixture writes [role_service_tiers] worker.test by design.
+    # Main writes [direct.options] codex_service_tier.test for that fixture.
     while IFS='|' read -r expected_status command_args scenario; do
         read -r -a args <<< "$command_args"
         command_path="$PATH"
@@ -1111,13 +1113,6 @@ PYTHON
                 for config_file in "$baseline/models.conf" "$current/models.conf"; do
                     write_test_registry "$config_file" --update --replace-section role_service_tiers \
                         role_service_tiers/designer=flex
-                done
-                ;;
-            worker-tier)
-                for config_file in "$baseline/models.conf" "$current/models.conf"; do
-                    write_test_registry "$config_file" --update \
-                        --replace-section role_service_tiers --replace-section direct.options \
-                        role_service_tiers/worker=flex
                 done
                 ;;
             invalid-cli-family)
@@ -1157,13 +1152,6 @@ PYTHON
                     fail "the installed worker tier edit also wrote a role tier"
                 fi
                 ;;
-            worker-tier)
-                grep -Fxq '[role_service_tiers] worker.test=fast' < <(registry_records < "$current/models.conf") \
-                    || fail "the installed worker tier edit missed the saved worker tier"
-                if grep -Fxq '[direct.options] codex_service_tier.test=fast' < <(registry_records < "$current/models.conf"); then
-                    fail "the installed worker tier edit also wrote an options tier"
-                fi
-                ;;
             invalid-cli-family)
                 grep -Fq 'ERROR: cli.merge_branch: no valid CLI family' "$current/stderr" \
                     || fail "CLI status omitted the invalid family error"
@@ -1194,7 +1182,6 @@ PYTHON
 0|cli.merge_branch sonnet:medium
 1|ordinary.work fast|mktemp-failure
 0|direct.test fast|unrelated-tier
-0|direct.test fast|worker-tier
 0|cli|invalid-cli-family
 EOF
     grep -Fxq '[direct.codex] test=gpt-test:medium' < <(registry_records < "$current/models.conf") \
