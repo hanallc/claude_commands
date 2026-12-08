@@ -6,12 +6,13 @@ from decimal import Decimal, InvalidOperation
 from itertools import pairwise
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 from typing import NamedTuple, cast
 import unittest
 
-from scripts.lib import conf, config_form_exceptions_test_support as exceptions
+from scripts.lib import conf, config_form_exceptions_test_support as exceptions, models_registry
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -919,6 +920,26 @@ class ConfigFormTests(unittest.TestCase):
     def test_repository_form(self) -> None:
         root = Path(__file__).resolve().parents[2]
         files, code_files = _tracked_form_files(root)
+        path = Path("config/models.conf")
+
+        def config_at(revision: str, relative: Path) -> str:
+            return subprocess.check_output(["git", "show", f"{revision}:{relative.as_posix()}"], cwd=root,
+                                           text=True, timeout=TEST_HANG_GUARD_SECS)
+
+        before = models_registry.ConfigurationPair(config_at("93d06844f6^", path),
+                                                   config_at("93d06844f6^", Path("config/cli.conf")))
+        after = models_registry._role_migration_candidate(before)  # pyright: ignore[reportPrivateUsage]
+        with tempfile.TemporaryDirectory() as folder:
+            fixture = Path(folder)
+            _ = shutil.copytree(root / "config", fixture / "config", symlinks=True,
+                                ignore=shutil.ignore_patterns(path.name))
+            for form, models in (("legacy", before.models), ("migrated", after.models)):
+                with self.subTest(form=form):
+                    _ = (fixture / path).write_text(models, encoding="utf-8")
+                    self.assert_config_form(fixture, files)
+        self.assertEqual(list(_code_problems(root, code_files)), [])
+
+    def assert_config_form(self, root: Path, files: Sequence[Path]) -> None:
         # Collect violations before applying exceptions. This also finds stale exceptions.
         format_violations = check_format(root, files)
         suffix_violations = [violation for violation in format_violations
@@ -974,7 +995,6 @@ class ConfigFormTests(unittest.TestCase):
 
         problems.extend(violation.diagnostic() for _, violations, _ in all_violations
                         for violation in violations if violation not in covered)
-        problems.extend(_code_problems(root, code_files))
         if problems:
             self.fail("\n".join(problems))
 
