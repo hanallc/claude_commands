@@ -558,36 +558,99 @@ class DecisionReadTests(unittest.TestCase):
 
 
 class RefusedAssignmentTests(StylePlanFixture):
+    def reply_observation(self, ledger: style_ledger.Ledger) -> dict[str, object]:
+        observed = style_next_adapter.live_observation(self.repo, ledger, "main", "demo-style-names")
+        revision = observed.ledger_revision
+        assert isinstance(revision, PresentLedgerRevision)
+        return {"main_tip": observed.main_tip, "synced_tip": observed.synced_tip, "unit_tip": observed.unit_tip,
+                "rule_pins": dict(observed.rule_pins), "ledger_revision": revision.value}
+
     def test_refused_rust_assignment_skips_the_ticket_and_selects_other_work(self) -> None:
         rule = self.rule("read")
         probe, gauge = "crates/alpha/src/probe.rs", "crates/alpha/src/gauge.rs"
         issue = self.file_rename_decision(rule, ((probe, "Rename probe.rs to frame_log.rs and rename its tests too."),))
+        unit = ticket_owner_id("names")
         with self.ledger() as ledger:
-            unit = ticket_owner_id("names")
             finding, = ledger.proposal_findings(issue)
             ledger.ticket_add("1", unit, "proposal", "names", "crates/alpha", [probe], [rule],
                               proposal=str(issue), finding_ids=(finding.finding_id,))
             ledger.ticket_add("2", unit, "read", "names", "crates/alpha", [gauge], [rule])
-            reply: dict[str, object] = {
-                "observed": {"main_tip": OBSERVED.main_tip, "synced_tip": OBSERVED.synced_tip,
-                             "unit_tip": OBSERVED.unit_tip, "rule_pins": OBSERVED.rule_pins,
-                             "ledger_revision": "absent"},
-                "status": "selected", "ticket": {"id": "1"},
-                "effects": [{"kind": "ticket_assign", "ticket": "1", "branch": "demo-style-names"},
-                            {"kind": "start", "issue": str(issue)}],
-            }
-            with (mock.patch.object(style_config, "refill_selection", return_value=style_config.ReaderSource.RUST),
-                  mock.patch.object(style_next_adapter, "run_cargo_style", return_value=reply) as select,
-                  mock.patch.object(style_next_adapter, "live_observation", return_value=OBSERVED),
-                  mock.patch.object(style_proposals, "proposal_command") as proposal_command):
-                code, output, errors = self.run_next()
-            select.assert_called_once()
-            proposal_command.assert_not_called()
-            self.assertEqual(code, 0, errors)
-            self.assertIn(f"skipped 1: {finding.finding_id}: cannot parse all file renames in {probe}\n", output)
+
+        revisions: list[object] = []
+
+        def select(*_args: object) -> dict[str, object]:
+            with self.ledger() as ledger:
+                observed = self.reply_observation(ledger)
+                retries = bool(revisions)
+                revisions.append(observed["ledger_revision"])
+                ticket = "2" if retries else "1"
+                effects = [{"kind": "ticket_assign", "ticket": ticket, "branch": "demo-style-names"}]
+                phase: dict[str, object] = {}
+                if retries:
+                    self.assertEqual(ledger.ticket_get("1")["state"], "dropped")
+                    self.assertIsInstance(ledger.named_held((finding.finding_id,))[0].build_ticket,
+                                          style_ledger.NoBuildTicket)
+                    phase = {"rule_texts": [{"rule": rule, "blob": finding.rule_blob}],
+                             "read_windows": {gauge: [{"start": 1, "end": 1}]},
+                             "proposal_cells": [], "finding_needs": {}, "held_findings": [], "waived_findings": [],
+                             "crate_targets": "library", "review_scope": "production"}
+                else:
+                    effects.append({"kind": "start", "issue": str(issue)})
+                return {"observed": observed, "status": "selected", "ticket": {"id": ticket, "phase": phase},
+                        "decisions_read": decision_reads(issue.parent, self.doc, issue), "effects": effects}
+
+        with (mock.patch.object(style_config, "refill_selection", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=select) as rust_select,
+              mock.patch.object(style_plan, "select_family_work", side_effect=AssertionError("Python selected work")),
+              mock.patch.object(style_proposals, "proposal_command") as proposal_command):
+            code, output, errors = self.run_next()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(rust_select.call_count, 2)
+        self.assertNotEqual(revisions[0], revisions[1])
+        proposal_command.assert_not_called()
+        self.assertIn(f"skipped 1: {finding.finding_id}: cannot parse all file renames in {probe}\n", output)
+        with self.ledger() as ledger:
             self.assertEqual(ledger.ticket_get("1")["state"], "dropped")
             self.assertEqual(ledger.ticket_get("2")["state"], "assigned")
-            self.assertEqual([match.group("id") for match in style_plan.PHASE.finditer(self.plan.read_text())], ["2"])
+        self.assertEqual([match.group("id") for match in style_plan.PHASE.finditer(self.plan.read_text())], ["2"])
+
+    def test_rust_does_not_create_the_same_refused_work_twice(self) -> None:
+        rule = self.rule("read")
+        probe = "crates/alpha/src/probe.rs"
+        issue = self.file_rename_decision(rule, ((probe, "Rename probe.rs to frame_log.rs and rename its tests too."),))
+        unit = ticket_owner_id("names")
+        with self.ledger() as ledger:
+            finding, = ledger.proposal_findings(issue)
+            first = int(ledger.next_ticket_id()) + 1
+
+        def reply(number: int) -> dict[str, object]:
+            identity = str(number)
+            with self.ledger() as ledger:
+                observed = self.reply_observation(ledger)
+            row = {"id": identity, "unit": unit, "kind": "proposal", "family": "names", "crate": "crates/alpha",
+                   "files": [probe], "rules": [rule], "rule": "", "sites": [], "cells": [], "proposal": str(issue),
+                   "finding_ids": [finding.finding_id], "rule_blobs": {rule: finding.rule_blob}}
+            return {"observed": observed, "status": "selected", "ticket": {"id": identity},
+                    "decisions_read": decision_reads(issue.parent, self.doc, issue), "effects": [
+                        {"kind": "advance_ticket_counter", "value": number}, {"kind": "ticket_add", "row": row},
+                        {"kind": "ticket_assign", "ticket": identity, "branch": "demo-style-names"},
+                    ]}
+
+        numbers = iter((first, first + 1))
+
+        def select(*_args: object) -> dict[str, object]:
+            return reply(next(numbers))
+
+        with (mock.patch.object(style_config, "refill_selection", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=select),
+              mock.patch.object(style_plan, "select_family_work", side_effect=AssertionError("Python selected work"))):
+            code, output, errors = self.run_next()
+        self.assertEqual(code, 3, errors)
+        self.assertIn("cargo style selected the same refused work again", output)
+        with self.ledger() as ledger:
+            self.assertEqual(ledger.ticket_get(str(first))["state"], "dropped")
+            self.assertEqual(ledger.next_ticket_id(), str(first + 1))
+        self.assertEqual(list(style_plan.PHASE.finditer(self.plan.read_text())), [])
 
 
 class InstalledBinaryTests(StylePlanFixture):

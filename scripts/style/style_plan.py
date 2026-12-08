@@ -4102,12 +4102,8 @@ def _next_phase_attempt(unit: str, plan: Path, repo: Path, run: Path | NoWorkerD
                 else:
                     times.call("publication", restore_ticket_worker, run, row.worktree, plan, ticket["id"], paths)
         if not python_only and style_config.refill_selection() == style_config.ReaderSource.RUST:
-            try:
-                return _rust_next_phase(RustRefill(ledger, row, config, doc, plan, repo, text, settings.first_files, limit),
-                                        resolver.record, at_capacity=len(assigned) >= limit)
-            except style_next_adapter.RefillNeedsReselection:
-                # The Python selector parks refused findings before it creates a new ticket.
-                pass
+            return _rust_next_phase(RustRefill(ledger, row, config, doc, plan, repo, text, settings.first_files, limit),
+                                    resolver.record, at_capacity=len(assigned) >= limit)
         waiting = tuple(ticket for ticket in opened if ticket["state"] == "checkpointed")
         if len(waiting) >= 2:
             ticket = waiting[0]
@@ -4294,21 +4290,39 @@ def _rust_next_phase(refill: RustRefill, record: staff.StaffSnapshot, *, at_capa
 
     with style_ledger.refill_lock(refill.repo):
         if at_capacity:
-            unread = style_next_adapter.BoardNotRead()
             state = _selection_state(ledger, row, refill.config, refill.doc, refill.repo, refill.first_files,
-                                     refill.limit, unread, record)
+                                     refill.limit, style_next_adapter.BoardNotRead(), record)
+        else:
+            state = state_with_board()
+        refused_tickets: set[str] = set()
+        refused_new_work: set[str] = set()
+        while True:
             reply = style_next_adapter.run_cargo_style("next", refill.repo, ledger.database, unit, state)
             # A ticket can leave assignment before Rust reads it. Read the board if selection needs it.
-            if unread.required_by(reply):
-                reply = style_next_adapter.run_cargo_style("next", refill.repo, ledger.database, unit,
-                                                           state_with_board())
-        else:
-            reply = style_next_adapter.run_cargo_style("next", refill.repo, ledger.database, unit,
-                                                       state_with_board())
-        observed = style_next_adapter.observation(reply["observed"])
-        if times is None:
-            return _publish_rust_reply(refill, reply, observed)
-        return times.call("publication", _publish_rust_reply, refill, reply, observed)
+            if isinstance(state.board, style_next_adapter.BoardNotRead) and state.board.required_by(reply):
+                state = state_with_board()
+                continue
+            observed = style_next_adapter.observation(reply["observed"])
+            added = {style_reader.json_text(ticket["id"]): json.dumps(
+                         {key: value for key, value in ticket.items() if key != "id"}, sort_keys=True)
+                     for effect in style_next_adapter.reply_list(reply, "effects") if effect["kind"] == "ticket_add"
+                     for ticket in (style_reader.json_object(effect["row"]),)}
+            # A new ticket can request the same work under a different ID after a drop.
+            if refused_new_work.intersection(added.values()):
+                return WaitingForSync(0, "cargo style selected the same refused work again")
+            try:
+                if times is None:
+                    return _publish_rust_reply(refill, reply, observed)
+                return times.call("publication", _publish_rust_reply, refill, reply, observed)
+            except style_next_adapter.RefillNeedsReselection as refusal:
+                refused_tickets.add(refusal.ticket)
+                if refusal.ticket in added:
+                    refused_new_work.add(added[refusal.ticket])
+                state = state_with_board()
+            except _DecisionReadsDiffer as error:
+                if not refused_tickets:
+                    raise
+                raise style_next_adapter.StaleSelection("stale selection: decision reads differ after a ticket skip") from error
 
 
 def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: style_next_adapter.Observation) -> NextPhase:
