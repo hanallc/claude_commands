@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import base64
-import hashlib
 import json
 import os
 import subprocess
@@ -77,27 +76,15 @@ def manual_role_name(role: str) -> str:
     return f"i1716-{uuid4().hex[:8]}-1-{role}"
 
 
-def set_workers_move_to_claude(setting: Literal["on", "off"]) -> None:
-    path = conf.path("accounts")
-    assert path.resolve().is_relative_to(Path.home().resolve())
-    _ = write_config_fixture(path, f"# one of: on, off\ncodex_workers.move_to_claude={setting}\n")
-
-
 @contextmanager
 def manual_quota_role(name: str) -> Generator[None]:
     with mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": name}):
         assert quota_alert.quota_test_role() == name
-        path = conf.path("accounts")
-        original = path.read_bytes()
-        set_workers_move_to_claude("off")
-        try:
-            yield
-        finally:
-            _ = path.write_bytes(original)
+        yield
 
 
 def seed_legacy_family_change(owner: agent_accounts.KnownCodexAccount, at: datetime,
-                              kind: Literal["switch", "restoration"]) -> dict[str, dict[str, str]]:
+                              kind: Literal["switch", "restoration"]) -> None:
     """Save the old quota state without running its family editor."""
     stamp = at.isoformat(timespec="seconds")
     fallback = {"at": stamp, "moved": ["direct", "design_roles"], "owner": {
@@ -113,13 +100,6 @@ def seed_legacy_family_change(owner: agent_accounts.KnownCodexAccount, at: datet
             "owner": owner.label, "outcome": "restored", "restored": ["direct"], "kept": [], "failed": [],
         }, "notice": "Codex recovered: work moved back to Codex."}
     _ = quota_alert.STATE.write_text(json.dumps({"episodes": {}, **changes}))
-    receipts: dict[str, dict[str, str]] = {}
-    for change, state in changes.items():
-        identity = hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
-        receipts[f"{change}:{identity}"] = {
-            "kind": change, "identity": identity, "disposition": "closed under manual family selection",
-        }
-    return receipts
 
 
 QuotaEntry = Literal["alert", "blocked", "refresh", "timer"]
@@ -332,7 +312,7 @@ def fixture_configuration(root: Path) -> dict[str, str]:
         + "write the code, run the tests and do the reviews directly. Keep to this rule until the workers-back notice arrives.\n"
         + "no_worker_mode_off=Codex workers are up again. Use workers again. This notice ends no-worker mode.\n"
         + "no_worker_mode_fyi=morty dwight\nusage_stale_minutes=10\nrefusal_reset_wait_minutes=20\n"
-        + "half_point_pace_minutes=30\nhold_default_minutes=40\ncodex_workers.move_to_claude=on\n")
+        + "half_point_pace_minutes=30\nhold_default_minutes=40\n")
     return environment
 
 
@@ -555,11 +535,6 @@ always=natedev
     def assignments(self) -> dict[str, str]:
         return quota_alert.registry_assignments()
 
-    def refuse(self) -> str:
-        """Codex refused work for quota while codex1 is out of its week; the first log line."""
-        return next(line for line in self.block([self.note("codex1.md", "active", "0")], self.now)
-                    if line.startswith(("switched to claude", "switch to claude")))
-
     def routing_entries(self) -> list[dict[str, object]]:
         path = moves.store_file()
         if not path.exists():
@@ -758,25 +733,24 @@ always=director
 
     def assert_queued_credits_wait_without_a_fallback_promise(self, target: str) -> None:
         head = next_moves.add_next_move("workers", 1, target)
-        with mock.patch.object(quota_alert, "switch_to_claude", side_effect=AssertionError("queued credits routed work")):
-            # An alternative target has no current reading, so the head cannot run.
-            for minute in (0, 2):
-                now = self.now + timedelta(minutes=minute)
-                _ = quota_alert.alert([self.note(1), self.note(2), self.note(3)], now,
-                    selection=ClaudeAccountsInUse(agent_accounts.UnreadableIdentity(
-                        self.root / ".claude", "fixture identity unavailable"), False, (), frozenset()),
-                    codex_readings=self.stale_workers_target_readings(now))
-            push, = self.zero_pushes()
-            self.assertEqual(push.id, "quota.paid_credits_queued")
-            self.assertEqual(push.title, "codex1 uses credits until move: 6,370 left")
-            self.assertEqual(push.body, "")
-            from scripts.notify.push_texts import render
-            self.assertEqual(push, render("quota.paid_credits_queued", **push.values))
-            self.assertEqual(set(push.values), {"sender", "account", "machine", "credits", "refill", "credit_accounts"})
-            self.assertEqual(push.values["credit_accounts"], "codex2 codex3 codex4")
-            _ = self.note(1, "off")
-            _ = self.alert(self.now + timedelta(minutes=4),
-                spare_accounts=((3, 0, "0"),))
+        # An alternative target has no current reading, so the head cannot run.
+        for minute in (0, 2):
+            now = self.now + timedelta(minutes=minute)
+            _ = quota_alert.alert([self.note(1), self.note(2), self.note(3)], now,
+                selection=ClaudeAccountsInUse(agent_accounts.UnreadableIdentity(
+                    self.root / ".claude", "fixture identity unavailable"), False, (), frozenset()),
+                codex_readings=self.stale_workers_target_readings(now))
+        push, = self.zero_pushes()
+        self.assertEqual(push.id, "quota.paid_credits_queued")
+        self.assertEqual(push.title, "codex1 uses credits until move: 6,370 left")
+        self.assertEqual(push.body, "")
+        from scripts.notify.push_texts import render
+        self.assertEqual(push, render("quota.paid_credits_queued", **push.values))
+        self.assertEqual(set(push.values), {"sender", "account", "machine", "credits", "refill", "credit_accounts"})
+        self.assertEqual(push.values["credit_accounts"], "codex2 codex3 codex4")
+        _ = self.note(1, "off")
+        _ = self.alert(self.now + timedelta(minutes=4),
+            spare_accounts=((3, 0, "0"),))
         self.swap.assert_not_called()
         self.assertFalse(any(row["kind"] == "requested" for row in moves.read_moves()))
         self.assertEqual(accounts.role_account("workers").label, "codex1")

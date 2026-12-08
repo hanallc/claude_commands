@@ -1094,7 +1094,7 @@ class RefusalWatchTests(unittest.TestCase):
 
                 @contextmanager
                 def failed_workers_notice_save() -> Generator[quota_alert.State]:
-                    state = quota_alert.State(episodes={}, fallback=quota_alert.NoCodexQuotaFallback(),
+                    state = quota_alert.State(episodes={},
                         workers_move_notices={head.id: "delivered"})
                     yield state
                     raise OSError("fixture workers notice save failed")

@@ -230,11 +230,6 @@ class PushTextTests(unittest.TestCase):
                 self.assertEqual(push.body,
                     f"Codex hit its usage limit on account {account} and stopped accepting coding jobs. "
                     + f"{outcome} Adding credits lets Codex accept jobs again.")
-        self.assertEqual(push_texts.render_entry(refusal, {"account": "codex1"}).body,
-            "Codex hit its usage limit on account codex1 and stopped accepting coding jobs. "
-            + "Moving those jobs to Claude, the other coding assistant, also failed, so the work is paused. "
-            + "Adding credits lets Codex accept jobs again.")
-
         stay = entries["quota.codex_workers_stay"]
         for case, outcome in (("manual_wait", "workers wait for Codex capacity"),
                               ("manual_no_workers", "Codex workers are paused.")):
