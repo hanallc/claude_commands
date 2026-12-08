@@ -6922,7 +6922,7 @@ def models_board(reading: StatusReading, colors: dict[str, str]) -> ModelsBoard:
     grouped_names: dict[SessionModel, dict[str, ModelSessionNames]] = {}
     total: Counter[str] = Counter()
     total_names: dict[str, ModelSessionNames] = {}
-    unknown_roles: set[str] = set(model_roles) if reading.claude_registry_unreadable else set()
+    unknown_roles: set[str] = set(MODEL_ROLES) if reading.claude_registry_unreadable else set()
     for row in reading.rows:
         for role, activity in zip(row.roles, row.role_counts):
             if isinstance(activity, UnknownRoleCounts):
@@ -6958,7 +6958,7 @@ def models_board(reading: StatusReading, colors: dict[str, str]) -> ModelsBoard:
                 columns[role] = names[role].display_lines()
                 combined.extend(names[role])
         if not unreadable and (lines := combined.display_lines()):
-            columns["total"] = tuple(dict.fromkeys(lines))
+            columns["total"] = lines
         return columns
 
     models = sorted(grouped, key=lambda model: (model_name(model), effort_order(model)))

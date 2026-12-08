@@ -1544,6 +1544,23 @@ class AccountsTests(unittest.TestCase):
                 self.assertEqual([model_totals[column][0]["text"] for column in accounts.MODEL_COUNT_COLUMNS],
                                  [total] * len(accounts.MODEL_COUNT_COLUMNS))
 
+    def test_models_board_keeps_document_job_totals_when_the_claude_registry_is_unreadable(self) -> None:
+        model = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
+        roles = ("designer", "reviewer")
+        names = {"designer": ("design-job",), "reviewer": ("review-job",)}
+        row = replace(SharedStatusDocumentTests().row(), label="codex1", roles=roles,
+                      role_counts=(accounts.RoleSessionCounts(1, 0, 0, 0),) * len(roles),
+                      models_by_role={role: Counter({model: 1}) for role in roles},
+                      model_names_by_role={role: {model: accounts.ModelSessionNames(list(names[role]))}
+                                           for role in roles})
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, datetime.now(timezone.utc),
+                                         claude_registry_unreadable=True)
+        summary = accounts.models_board(reading, {}).rows[-1]
+        self.assertEqual([summary["cells"][role][0]["text"] for role in roles], ["1", "1"])
+        self.assertEqual(summary["session_names"], names)
+        for column in accounts.MODEL_COUNT_COLUMNS:
+            self.assertEqual(summary["cells"][column][0]["text"], "unknown")
+
     def test_unreadable_peer_registry_keeps_local_claude_counts_known(self) -> None:
         local = accounts.RoleSessionCounts(1, 2, 0, 0)
         row = replace(SharedStatusDocumentTests().row(), label="claude1", tool="claude",
