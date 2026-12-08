@@ -114,8 +114,8 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
                         readings = self.alert_readings(notes, checked)
                         identity = readings.selected_account
                         assert isinstance(identity, agent_accounts.KnownCodexAccount)
-                        log = quota_alert.blocked(notes, identity, checked, codex_readings=readings,
-                                                  window=refusals.KnownWindow("weekly"))
+                        log = quota_alert.blocked(notes, identity, checked, selection=readings,
+                                                  window=refusals.KnownWindow("weekly")).lines
                         self.assertEqual(self.pushed, [])
                         _ = self.alert(notes, self.now + timedelta(seconds=seconds + 1))
                         self.pushed.clear()

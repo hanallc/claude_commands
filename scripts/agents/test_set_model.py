@@ -156,8 +156,8 @@ class FakeHerdr(herdr.Herdr):
         else:
             fixture.append_codex_records(*fixture.codex_records)
             if not fixture.refuses:
-                _, model, reasoning = text.split()
-                effort = reasoning.removeprefix("--reasoning=")
+                _, model, *options = text.split()
+                effort = options[0].removeprefix("--reasoning=") if options else "medium"
                 fixture.append_codex_records(codex_settings_record(f"native-{pane}", model, effort))
                 fixture.status = f"{model} {effort}" if fixture.final_status is None else fixture.final_status
             return
@@ -166,6 +166,9 @@ class FakeHerdr(herdr.Herdr):
         match text.split():
             case ["/model", model]:
                 fixture.model = fixture.selected_model or model.removeprefix("claude-").replace("-", " ", 1).replace("-", ".").title()
+                fixture.status = f"{fixture.model} medium"
+            case ["/effort", "auto"]:
+                fixture.history += "\n⎿ Effort level set to auto"
                 fixture.status = f"{fixture.model} medium"
             case ["/effort", effort]:
                 fixture.status = f"{fixture.model} {effort}" if fixture.final_status is None else fixture.final_status
@@ -659,10 +662,15 @@ class SetModelTests(unittest.TestCase):
                 self.assertEqual((started.kind, started.model, started.effort), ("claude", model, effort))
                 self.assertEqual(models_registry.parse_registry(self.registry.read_text())[section][key],
                                  "claude:fable:high")
+                recipients = (other,) if section == "roles" else (named, other)
                 self.assertEqual(FakeHerdr.calls, [
                     (name, f"native-{name}", text)
-                    for name in (named, other) for text in (command, f"/effort {effort}")
+                    for name in recipients for text in (command, f"/effort {effort}")
                 ])
+                if section == "roles":
+                    named_settings = models_registry.producer_launch_settings(name=named, staff_id=panes[0][0].id)
+                    self.assertEqual((named_settings.kind, named_settings.model, named_settings.effort),
+                                     ("claude", "fable", "high"))
 
     def test_f006_refresh_catalog_and_confirm_the_exact_version(self) -> None:
         self.write_cache("gpt-6.3-sol")
@@ -908,7 +916,9 @@ class SetModelTests(unittest.TestCase):
                                  (0, "100 percent\n", f"role default: saved locally\nrole default: publication {receipt}\n"))
                 snapshot = models_registry.preview_snapshot()
                 selected = models_registry.resolve_profile(key, "", "", "", "", snapshot)
-                self.assertEqual((selected.settings.model, selected.triple.model, selected.triple.effort),
+                effort = selected.triple.effort
+                assert isinstance(effort, models_registry.ConfiguredEffort)
+                self.assertEqual((selected.settings.model, selected.triple.model, effort.name),
                                  ("gpt-6.3-astra", "astra", "xhigh"))
                 rows = models_registry.parse_registry(self.registry.read_text())
                 self.assertEqual(rows[section][key], value)
@@ -947,6 +957,52 @@ class SetModelTests(unittest.TestCase):
                 self.assertEqual(models_registry.launch_settings("production", "director").kind, "claude")
                 self.assertEqual(models_registry.launch_settings("production", "showrunner", "claude").kind, "claude")
                 self.assertEqual(FakeHerdr.calls[-1], (key, f"native-{key}", "/model gpt-6.2-sol --reasoning=high"))
+
+        cases = (
+            ("codex:sol:high", ("/model gpt-6.1-sol --reasoning=high",), "gpt-6.1-sol high"),
+            ("codex:sol:", ("/model gpt-6.1-sol",), "gpt-6.1-sol medium"),
+            ("claude:opus:", (OPUS_COMMAND, "/effort auto"), "Opus 5.5 medium"),
+        )
+        for inherited, commands, status in cases:
+            with self.subTest(role="retry a saved producer removal", inherited=inherited):
+                self.check_producer_removal_retry(inherited, commands, status)
+
+    def check_producer_removal_retry(self, inherited: str, commands: tuple[str, ...], status: str) -> None:
+        family, _model, effort = inherited.split(":")
+        name = f"i1716-00e4a339-5-removal-{family}-{effort or 'native'}"
+        member = replace(self.member(name), id=staff.StaffId(name))
+        observed = FakePane(family, "Fixture history", status="Fable 5.2 high" if family == "claude" else "")
+        pane = self.row(name, observed, member=member)
+        override = "claude:fable:high" if family == "claude" else "codex:astra:medium"
+        removed = f"producer.{name}={override}\n"
+        other = "producer.i1716-00e4a339-5-other=codex:astra:high\n"
+        base = (REGISTRY + conf_fixture.APPROVED_MODEL_PROFILES).replace(
+            "producer=claude:fable:high", f"producer={inherited}")
+        _ = self.registry.write_text(base + removed + other)
+        with patch.dict(os.environ, {"HOME": str(self.root)}):
+            accounts_file = worker_names.accounts_config_file()
+            accounts_file.parent.mkdir(parents=True, exist_ok=True)
+            _ = accounts_file.write_text('{"workers":"codex2"}\n')
+            groups_file = role_map.groups_file()
+            groups_file.parent.mkdir(parents=True, exist_ok=True)
+            _ = groups_file.write_text('{"producers":"claude2"}\n')
+            request = ("producers", "--member", member.id, "--remove-override", "--request-id", name)
+            preview = self.profile_preview(*request, "--dry-run", members=(member,))
+            submit = (*request, "--preview-id", preview["preview_id"])
+            before = FakeHerdr.calls.copy()
+            with patch.object(set_model, "_update_sessions", side_effect=ValueError("fixture stopped before live update")):
+                code, _out, error = self.invoke(*submit, panes=(pane,))
+            self.assertEqual(code, 2)
+            self.assertIn("fixture stopped before live update", error)
+            saved = self.registry.read_text()
+            self.assertEqual(models_registry.parse_registry(saved), models_registry.parse_registry(base + other))
+            self.assertEqual(FakeHerdr.calls, before)
+            code, _out, error = self.invoke(*submit, panes=(pane,))
+        self.assertEqual(code, 0, error)
+        self.assertEqual(self.registry.read_text(), saved)
+        self.assertEqual(FakeHerdr.calls[len(before):],
+                         [(name, member.current_session, command) for command in commands])
+        self.assertEqual(observed.status, status)
 
     def test_f006_use_the_selected_process_account(self) -> None:
         other = self.root / "other-claude"

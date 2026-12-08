@@ -76,6 +76,23 @@ class SettledSpotHoursTests(ledger_test_support.CostFixture):
         settings = aws_config.read_settings(self.settings)
         self.assertEqual(ledger.CostLedger(self.state).read_complete_day_amounts(settings, int(end.timestamp())), ())
 
+    def test_running_interval_uses_termination_observation_across_midnight(self) -> None:
+        split = int(self.midnight.timestamp())
+        book = ledger.CostLedger(self.state)
+        with book.transaction() as evidence:
+            evidence.gate_reservations = [
+                ledger.GateReservation('gate', split - 3600, split + 3600, Decimal(1), Decimal(0),
+                    ledger.GateTerminated(split - 60, 'i-fixture'), instance_type=self.size, region=self.region,
+                    running_started_at=split - 900, termination_observed_at=split + 900),
+                ledger.GateReservation('absent', split - 3600, split, Decimal(1), Decimal(0),
+                    ledger.GateAbsent(split), instance_type=self.size, region=self.region),
+            ]
+        hours = run_cost.box_hours(book, self.day, self.midnight + timedelta(days=1), self.region, 'm7a.4xlarge')
+        self.assertEqual(hours, {
+            (self.size, self.region, self.day.date().isoformat()): Decimal('0.25'),
+            (self.size, self.region, self.midnight.date().isoformat()): Decimal('0.25'),
+        })
+
 
 class GateRunPricingTests(ledger_test_support.CostFixture):
     def test_ranked_cost_includes_transfer_and_wait(self) -> None:

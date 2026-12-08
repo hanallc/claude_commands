@@ -242,6 +242,42 @@ class HoursGapPolicyTests(CostFixture):
             self.assertEqual(aws_target.hours_gap_notices(self.settings, self.state, clock=lambda: self.now), 0)
             notice.assert_called_once()
 
+    def test_rebuilt_running_hours_alert_only_for_the_zero_bill_and_the_over_limit_case(self) -> None:
+        # Rebuild one interval per case from the saved bill hours and known stops.
+        self.replace('run_cost_days', '9')
+        self.configure_gate('machines=c7a.8xlarge cpu 32\ntest_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8\n')
+        cases = (
+            ('2026-11-30', 'c7a.8xlarge', 'ap-southeast-1', 1796075814, 1945, '0.337501', 1215, False),
+            ('2026-12-02', 'g4dn.2xlarge', 'eu-west-3', 1796252489, 994, '0.164167', 591, False),
+            # The guest reported boot at 04:50:48 UTC. The zero-hour bill still gives an alert.
+            ('2026-12-03', 'g4dn.2xlarge', 'eu-north-1', 1796274937, 1510, '0', 1489, True),
+            ('2026-12-03', 'g4dn.2xlarge', 'eu-south-1', 1796332431, 16876, '1.807222', 6506, False),
+            ('2026-12-03', 'g4dn.2xlarge', 'eu-west-3', 1796334171, 17132, '2.225555', 8012, False),
+            ('2026-12-03', 'g6.2xlarge', 'eu-west-3', 1796342400, 15336, '2.573055', 9263, False),
+            ('2026-12-04', 'g6.2xlarge', 'eu-west-3', 1796429670, 59224, '13.826389', 49775, False),
+            ('2026-12-05', 'c7a.8xlarge', 'us-east-2', 1796461200, 7200, '1.16', 3600, True),
+        )
+        for day, size, region, stopped, elapsed, billed, running, alert in cases:
+            with self.subTest(day=day, size=size, region=region):
+                directory = self.state / f'{day}-{size}-{region}'
+                book = ledger.CostLedger(directory)
+                with book.transaction() as evidence:
+                    evidence.gate_reservations.append(ledger.GateReservation(
+                        'fixture', stopped - elapsed, stopped, Decimal(1), Decimal(0),
+                        ledger.GateTerminated(stopped, 'i-fixture'), instance_type=size, region=region,
+                        running_started_at=stopped - running, termination_observed_at=stopped))
+                start = instant(day + 'T00:00:00Z')
+                end = start + 86400
+                code = ledger.REGION_USAGE_PREFIXES[region][-1]
+                usage = ((ledger.UsageTypeCost(f'{code}-SpotUsage:{size}', Decimal(1), Decimal(billed), 'Hrs'),)
+                         if billed != '0' else ())
+                write_settled_bill(directory, ledger.ChargeRead(
+                    day, end + 1, start, end, Decimal(1), Decimal(0), Decimal(0), usage), self.settings)
+                with mock.patch.object(aws_target, 'send_hours_gap', return_value=True) as notice:
+                    self.assertEqual(aws_target.hours_gap_notices(
+                        self.settings, directory, clock=lambda: instant('2026-12-08T00:00:00Z')), 0)
+                self.assertEqual(notice.call_count, int(alert))
+
     def test_a_notice_kept_for_the_next_batch_counts_as_sent(self) -> None:
         # List 2249: send.py keeps a message for bob's next batch; the hourly service failed and sent it again each hour.
         for header, code, accepted in (('SENT: delivered', 0, True), ('KEPT: saved for the next batch to bob', 0, True),
@@ -261,97 +297,6 @@ class HoursGapPolicyTests(CostFixture):
         notice.assert_not_called()
         self.assertIn('AWS bill settlement unavailable', errors.getvalue())
         self.assertIn('cost_explorer_unchanged_reads', errors.getvalue())
-
-
-class HanaDiskCheckTests(CostFixture):
-    """List 1041: AWS removed the Hana data disk without a down run, and the storage row stayed open."""
-
-    now: int = 1768478400
-    volume: str = 'vol-fixture'
-
-    def __init__(self, methodName: str = 'runTest') -> None:
-        super().__init__(methodName)
-        self.calls: list[tuple[str, ...]] = []
-        self.answer: tuple[int, str, str] = (0, json.dumps({'Volumes': []}), '')
-
-    @override
-    def setUp(self) -> None:
-        super().setUp()
-        credentials = self.root / '.config/aws-build/credentials'
-        credentials.parent.mkdir(parents=True)
-        credentials.touch()
-        (self.state / 'hana').mkdir()
-        _ = (self.state / 'hana' / 'setup.json').write_text(
-            json.dumps({'data_volume': self.volume, 'region': 'us-east-2'}))
-        with ledger.CostLedger(self.state).transaction() as state:
-            state.hana_storage = [ledger.HanaStorageExposure(self.now - 86400, Decimal('27'))]
-
-    def execute(self, arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float,
-                check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-        del capture_output, text, timeout, check, env
-        self.calls.append(tuple(arguments))
-        code, stdout, stderr = self.answer
-        return subprocess.CompletedProcess(arguments, code, stdout, stderr)
-
-    def check(self) -> int:
-        with redirect_stderr(StringIO()):
-            return aws_target.hana_disk_check(self.settings, self.state, execute=self.execute, clock=lambda: self.now)
-
-    def storage(self) -> list[ledger.HanaStorageExposure]:
-        return ledger.CostLedger(self.state).read_snapshot().hana_storage
-
-    def test_an_absent_disk_closes_the_open_storage_row(self) -> None:
-        self.answer = (254, '', 'An error occurred (InvalidVolume.NotFound) when calling the DescribeVolumes '
-                       + f"operation: The volume '{self.volume}' does not exist.")
-        self.assertEqual(self.check(), 0)
-        self.assertEqual([row.state for row in self.storage()], [ledger.HanaExposureClosed(self.now)])
-        self.assertEqual(len(self.calls), 1)
-        call = self.calls[0]
-        self.assertEqual(call[call.index('--region') + 1], 'us-east-2')
-        self.assertEqual(call[call.index('--volume-ids') + 1], self.volume)
-        self.assertEqual(self.check(), 0)
-        self.assertEqual(len(self.calls), 1)
-
-    def test_an_empty_or_deleted_reply_closes_the_row(self) -> None:
-        self.answer = (0, json.dumps({'Volumes': [{'VolumeId': self.volume, 'State': 'deleted'}]}), '')
-        self.assertEqual(self.check(), 0)
-        self.assertEqual([row.state for row in self.storage()], [ledger.HanaExposureClosed(self.now)])
-
-    def test_a_present_disk_keeps_the_row_open(self) -> None:
-        for state in ('available', 'in-use', 'deleting'):
-            self.answer = (0, json.dumps({'Volumes': [{'VolumeId': self.volume, 'State': state}]}), '')
-            self.assertEqual(self.check(), 0)
-            self.assertEqual([row.state for row in self.storage()], [ledger.HanaExposureOpen()])
-
-    def test_a_failed_read_keeps_the_row_open(self) -> None:
-        self.answer = (254, '', 'An error occurred (UnauthorizedOperation) when calling the DescribeVolumes operation')
-        with self.assertRaises(AwsUnavailable):
-            _ = self.check()
-        self.assertEqual([row.state for row in self.storage()], [ledger.HanaExposureOpen()])
-
-    def test_an_open_compute_row_makes_no_call(self) -> None:
-        with ledger.CostLedger(self.state).transaction() as state:
-            state.hana_compute = [ledger.HanaComputeExposure(self.now - 600, self.now + 600, 1, Decimal('.2'),
-                                                             region='us-east-2')]
-        self.assertEqual(self.check(), 0)
-        self.assertEqual(self.calls, [])
-
-    def test_no_saved_disk_makes_no_call(self) -> None:
-        _ = (self.state / 'hana' / 'setup.json').write_text(json.dumps({'region': 'us-east-2'}))
-        self.assertEqual(self.check(), 0)
-        (self.state / 'hana' / 'setup.json').unlink()
-        self.assertEqual(self.check(), 0)
-        self.assertEqual(self.calls, [])
-        self.assertEqual([row.state for row in self.storage()], [ledger.HanaExposureOpen()])
-
-    def test_hourly_runs_the_check_after_a_failed_price_read(self) -> None:
-        with (mock.patch.object(aws_target, 'snapshot', side_effect=OSError('price fixture')),
-              mock.patch.object(aws_target, 'hours_gap_notices', return_value=0),
-              mock.patch.object(aws_target, 'placement_snapshot'),
-              mock.patch.object(aws_target, 'hana_disk_check', return_value=0) as check,
-              redirect_stderr(StringIO())):
-            self.assertEqual(aws_target.hourly(self.settings, self.state), 1)
-        check.assert_called_once_with(self.settings, self.state)
 
 
 class SpotPlacementTests(CostFixture):

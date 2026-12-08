@@ -786,13 +786,26 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         self.assertEqual([push.values["account"] for push in self.noted], ["claude3"])
 
     def test_refusal_uses_supplied_selection_without_resolving_again(self) -> None:
-        """Refusal notices accept the same run's frozen role value."""
         self.configure_claude_roles()
         note = self.note("codex1.md", "active", "0")
-        roles = accounts.claude_account_selection()
-        with mock.patch.object(accounts, "claude_account_selection", side_effect=AssertionError("roles resolved twice")):
-            lines = self.block([note], self.now, selection=roles)
-        self.assertIn("switched to claude for codex1: direct, design_roles", lines)
+        selection = self.alert_readings([note], self.now)
+        registry = conf.path("models")
+        before = (registry.read_bytes(), registry.stat().st_mtime_ns, self.assignments())
+        self.set_claude_activity("claude1")
+        with (mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": support.manual_role_name("unit")}),
+              mock.patch.object(quota_alert, "observe_workers_home",
+                                side_effect=AssertionError("account selection read twice")) as select,
+              mock.patch.object(quota_alert, "_save_codex_readings", wraps=quota_alert._save_codex_readings) as save):  # pyright: ignore[reportPrivateUsage]
+            owner = selection.selected_account
+            assert isinstance(owner, agent_accounts.KnownCodexAccount)
+            with quota_alert.state_file() as state:
+                state["refusal_notices"] = {str(owner.home): quota_alert.KnownRefusalNotice(
+                    kind="known", login=owner.login, label=owner.label, push=self.now.isoformat())}
+            lines = self.block([note], self.now, selection=selection)
+        select.assert_not_called()
+        save.assert_called_once_with(selection, self.now)
+        self.assertEqual((registry.read_bytes(), registry.stat().st_mtime_ns, self.assignments()), before)
+        self.assertNotIn("switched to claude", "\n".join(lines).lower())
         self.assertEqual((len(self.sent), len(self.pushed)), (0, 0))
 
     def test_recovery_does_not_announce_a_different_healthy_claude_account(self) -> None:

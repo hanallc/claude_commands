@@ -490,12 +490,13 @@ At the start and on every resume, register this session:
 
 Registration retains a stopped `showrunner-<staff id>` timer for discovery and session ownership.
 The timer targets `session:<staff id>` and stores `PROMPT=scheduled`.
+Only timers for `i1716-` roles look up the recorded owner at delivery.
 Registration creates no prompt file.
 It sends no automatic report and ignores the production document's old Updates interval.
 Registration creates stall-watch only when absent.
-`CLAUDE_CODE_SESSION_ID` must be set.
-The staff name must match the session name.
-Registration warns about a mismatch and continues after an account move.
+Run registration from the native showrunner session.
+Claude supplies `CLAUDE_CODE_SESSION_ID`. Codex supplies `CODEX_THREAD_ID`.
+For Codex, the thread must match the current owner in the staff record.
 Use `/showrunner:units` when the user requests status.
 
 `update_registration.py prompt --owner <staff id>` builds the prompt at delivery.

@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -21,7 +22,7 @@ from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import product
 from pathlib import Path
-from typing import cast, override
+from typing import BinaryIO, cast, override
 from unittest.mock import Mock, ThreadingMock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
@@ -29,7 +30,8 @@ from xml.etree import ElementTree
 from zoneinfo import ZoneInfo
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
-from scripts.lib import conf, file_lock
+from scripts.lib import build_folders, conf, file_lock, scratch
+from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.process_supervisor import launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
@@ -37,8 +39,9 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send_result
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production import (change_review, change_routing, delivery_state, investigation, list_exchange, record_store, repeat_rule,
-                                session_pane, session_staff, staff, the_list, unrouted_alert, update_registration)
+                                session_pane, session_staff, showrunners, staff, the_list, unrouted_alert, update_registration, waiting_why)
 from scripts.production.staff_test_support import legacy_producer_fixture
+from scripts.production.change_review_test_support import registered_fixture_image
 from scripts.production.update_registration import QuestionStaff
 from scripts.review_links import (console, go_ledger, image_store, list_draft, list_page, org_chart, page_frame,
                                   picture_links, serve, settings_page, staff_names, studio_page)
@@ -53,6 +56,7 @@ from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY,
                                                          AWAIT_STUDIO_FORM, closes_idle_firefox,
                                                          load_tests as load_tests)
 from scripts.statusline import counts_row, rebuild_row
+from scripts.worktree import worktree_records, worktrees
 
 
 def sequence_section(markup: str) -> ElementTree.Element:
@@ -104,15 +108,85 @@ class ListPageTests(ListPageFixture):
                 moved = the_list.ExchangeDestination(investigation.ListDestination(DWIGHT.id, item.number), True)
                 with patch.object(the_list, "exchange_reservation", return_value=moved):
                     if action == "close":
-                        saved = the_list.close(MORTY.id, item.id, "Stopped in Studio.", source=the_list.PAGE_SOURCE)
+                        with patch.object(the_list, "now", return_value=NOW):
+                            saved = the_list.close(MORTY.id, item.id, "Stopped in Studio.", source=the_list.PAGE_SOURCE)
                         self.assertIs(saved.state, the_list.ItemState.CLOSED)
+                        if not missing:
+                            closed = update_registration.read_question_record(record.path, record.owner)
+                            self.assertEqual(closed.status, "closed")
+                            self.assertEqual(closed.item.get("closed_by"), the_list.PAGE_SOURCE)
+                            self.assertEqual(closed.item.get("question"), record.item.get("question"))
+                            expected = record.item.copy()
+                            events = review_events.decode(expected.get("review_log", ""))
+                            event = review_events.ReviewLog(NOW, "nate", "Closed in Studio.")
+                            expected["review_log"] = review_events.encode(review_events.append(events, event))
+                            expected["closed_by"] = the_list.PAGE_SOURCE
+                            self.assertEqual(closed, replace(record, status="closed", item=expected))
+                            with patch.object(answer_sources, "file_saved_question") as file:
+                                update_registration.file_open_refusal_in_studio(closed, staff.snapshot())
+                            file.assert_not_called()
                     else:
                         saved = the_list.make_work_item(MORTY.id, item.id, the_list.WorkItemKind.BUG,
                                                         source=the_list.PAGE_SOURCE)
                         self.assertIs(the_list.item_type(saved), the_list.ItemType.BUG)
                 self.assertNotIn(the_list.ItemMark.NEEDS_ME, saved.marks)
-                if not missing:
+                if not missing and action == "turn into":
                     self.assertEqual(update_registration.read_question_record(record.path, record.owner), record)
+
+    def test_refusal_does_not_offer_or_accept_until_delivered(self) -> None:
+        _, item = self.refusal_question_fixture()
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        members = staff.snapshot()
+        form = list_page.feedback_form(list_page.ListRecord(MORTY.id, item), list_page.form_secret(status.root),
+                                       members=members, parking_label="", schedule=the_list.NoSchedule.UNSET,
+                                       today=NOW, routing=the_list.ListQuestionRouting(members), unread_answers=frozenset())
+        self.assertIn('data-later-preset="soon"', form)
+        self.assertNotIn("Until delivered", form)
+        _, fields = self.cut_question_form(item, status)
+        with self.assertRaisesRegex(the_list.ListError, "Choose a time for this question"):
+            _ = list_page.save_action(status.root, urlencode({**fields, "action": "park", "words": "",
+                                                             "until": "delivered"}), status)
+        self.assertEqual(the_list.load(MORTY.id, item.id), item)
+
+    def test_refusal_close_and_conversion_report_an_unreadable_source(self) -> None:
+        for corruption in ("invalid registration", "second copy"):
+            with self.subTest(corruption=corruption):
+                record, item = self.refusal_question_fixture()
+                duplicate = record.path.parent / "archive" / record.path.name
+                if corruption == "invalid registration":
+                    text = re.sub(r"(?m)^registration: .*", "registration: ?", record.path.read_text())
+                    _ = record.path.write_text(text, encoding="utf-8")
+                else:
+                    duplicate.parent.mkdir(exist_ok=True)
+                    _ = shutil.copyfile(record.path, duplicate)
+                with self.assertRaisesRegex(the_list.ListError, "Cannot read the source question"):
+                    _ = the_list.close(MORTY.id, item.id, "Stopped in Studio.", source=the_list.PAGE_SOURCE)
+                with self.assertRaisesRegex(the_list.ListError, "Cannot read the source question"):
+                    _ = the_list.make_work_item(MORTY.id, item.id, the_list.WorkItemKind.BUG, source=the_list.PAGE_SOURCE)
+                with self.assertRaisesRegex(the_list.ListError, "Cannot read the source question"):
+                    _ = the_list.make_work_item(MORTY.id, item.id, the_list.WorkItemKind.BUG, source="fixture")
+                self.assertEqual(the_list.load(MORTY.id, item.id), item)
+                before = record.path.read_bytes()
+                status = change_page.DeliveryStatus(self.root / "reviews")
+                _, fields = self.cut_question_form(item, status)
+                body = urlencode({**fields, "action": "remove", "words": "Stopped in Studio.", "until": ""})
+                with (self.studio_review_server() as origin,
+                      closing(HTTPConnection(urlsplit(origin).netloc, timeout=TEST_HANG_GUARD_SECS)) as connection):
+                    headers = {"Origin": origin, "Accept": "application/json",
+                               "Content-Type": "application/x-www-form-urlencoded"}
+                    for _ in range(2):
+                        connection.request("POST", studio_page.PAGE_PATH, body, headers)
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, 200, response.read())
+                saved = the_list.load(MORTY.id, item.id)
+                self.assertIs(saved.state, the_list.ItemState.CLOSED)
+                self.assertEqual(saved.closing_words, "Stopped in Studio.")
+                self.assertNotIn(the_list.ItemMark.NEEDS_ME, saved.marks)
+                self.assertEqual(record.path.read_bytes(), before)
+                if corruption == "invalid registration":
+                    record.path.unlink()
+                else:
+                    self.assertEqual(duplicate.read_bytes(), before)
 
     def test_studio_close_reports_the_refusal_save_error(self) -> None:
         record, item = self.refusal_question_fixture()
@@ -281,8 +355,8 @@ class ListPageTests(ListPageFixture):
                 review = replace(ready, state=state)
                 link = ElementTree.fromstring(list_page.review_card(review.key, {review.key: review}))
                 place = urlsplit(link.attrib["href"])
-                self.assertEqual(place.path, review_page.PAGE_PATH)
-                self.assertEqual(parse_qs(place.query), {"body": [review.key], "view": ["card"]})
+                self.assertEqual(place.path, "/console/studio/card")
+                self.assertEqual(parse_qs(place.query), {"body": [review.key]})
                 self.assertFalse(place.fragment)
                 self.assertNotIn("target", link.attrib)
                 self.assertEqual(link.attrib["aria-haspopup"], "dialog")
@@ -518,6 +592,36 @@ window.fetch=async (path,options={})=>{
             with self.subTest(status=status):
                 self.browser_actions(initial, setup, probe.replace("__ROW_REPLY__", json.dumps({
                     "status": status, "body": body})))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_refresh_uses_the_saved_item_target_once(self) -> None:
+        root = self.root / "reviews"
+        _ = self.add("An existing List item", number=1)
+        before = self.render_card_fixture(root, include_counts=False).decode()
+        item = self.add("A saved List item", number=2)
+        after = self.render_card_fixture(root, include_counts=False).decode()
+        key = list_page.ListRecord(MORTY.id, item).key
+        steps = r"""
+ const key=TARGET_KEY;
+ const target=()=>document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
+ const refresh=async markup=>{
+  refreshMarkup=markup;
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await flush();
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ };
+ window.consoleNavigate('#'+new URLSearchParams({item:key}));
+ check(!target() && history.state.recordTable.linkedItem===key,'Studio keeps the requested target until it arrives.');
+ await refresh(AFTER_PAGE);
+ check(target() && recordIsOpen(target()),'The first refresh opens the requested item.');
+ check(history.state.recordTable.linkedItem==='','Studio clears the pending target after opening the item.');
+ await refresh(BEFORE_PAGE);
+ await refresh(AFTER_PAGE);
+ check(target() && !recordIsOpen(target()),'A later refresh does not open the item without a click.');
+""".replace("TARGET_KEY", json.dumps(key))
+        for marker, markup in (("BEFORE_PAGE", before), ("AFTER_PAGE", after)):
+            steps = steps.replace(marker, json.dumps(markup).replace("</", r"<\/"))
+        self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=before)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_new_item_question_keeps_the_filters_and_the_scroll(self) -> None:
@@ -3252,7 +3356,13 @@ window.fetch=()=>new Promise(resolve=>{
             action = review_page.submit(status.root, urlencode(fields), status, snapshot=snapshot)
             assert isinstance(action.delivery, change_page.MessageDelivery)
             change_page.deliver(action.delivery, status)
-            self.answer_linked_change(page, status, 'C1', 'The filter now stays visible.')
+            request = status.slots(page, 'C1').question
+            assert isinstance(request, change_page.OpenQuestion)
+            output = io.StringIO()
+            with redirect_stdout(output), patch.object(review_link, 'review_root', return_value=status.root):
+                self.assertEqual(change_page.main(['answer-question', '--item', key, '--question', request.question_id,
+                                                   '--text', 'The filter now stays visible.']), 0)
+            self.assertEqual(output.getvalue(), 'Answered sdlc/C1\n')
             self.check_studio_linked_changes(r"""
  await openRow(row(1));
  await openChange(1);
@@ -3262,6 +3372,305 @@ window.fetch=()=>new Promise(resolve=>{
  check(exchange?.querySelectorAll('p')[1]?.textContent==='The filter now stays visible.',
        'The exchange shows the reply to the feedback.');
 """)
+
+    def test_studio_reads_staff_change_commands_without_the_review_route(self) -> None:
+        item, page, status = self.linked_change_records()
+        listing = page.review_list
+        repo = self.root / "source"
+        repo.mkdir()
+        production = repo / "production.md"
+        _ = production.write_text(f"# Production\n- **Change review:** `{listing}`\n")
+        staff_file = self.root / "staff.json"
+        _ = staff_file.write_text(json.dumps({"schema": 1, "rows": [member.to_json() for member in
+            (MORTY, DWIGHT, replace(OWNER, doc=staff.LiveDoc(local_machine(), production)), OTHER)]}))
+        notifier = self.root / "notifier"
+        timer = notifier / f"showrunner-{OWNER.id}" / "conf"
+        timer.parent.mkdir(parents=True)
+        _ = timer.write_text(f"TARGET=session:{OWNER.id}\n")
+        image = registered_fixture_image(status.root)
+        proof = self.root / "check.png"
+        pixels = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a23sAAAAASUVORK5CYII=")
+        _ = proof.write_bytes(pixels)
+        environment = {**fixture_git_environment(self.root), "SCRATCH_ROOT": str(self.root / "scratch"),
+                       "SCRATCH_COPIES_ROOT": str(self.root / "scratch-copies"),
+                       "SCRATCH_HOLDS": str(self.root / "holds.json"),
+                       "WORKTREES_STATE_DIR": str(self.root / "worktrees"),
+                       "CODEX_THREAD_ID": str(OWNER.current_session)}
+        scratch_config = Path(__file__).resolve().parents[2] / "config" / "scratch.conf"
+        _ = shutil.copyfile(scratch_config, conf.path("scratch"))
+
+        def git(*arguments: str) -> str:
+            return subprocess.run(["git", "-C", str(repo), *arguments], env=environment, text=True,
+                                  check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS).stdout.strip()
+
+        _ = git("init", "-q", "-b", "main")
+        base = commit_repository(repo, "Start the private production", env=environment)
+        _ = git("checkout", "-qb", "filters")
+        _ = (repo / "filters.py").write_text("filters = ()\n")
+        _ = commit_repository(repo, "checkpoint(filters): keep the filters\n\n"
+            + f"Change-Review: Keep filters after reload | Reload Studio. | The filters stay. | image {image}\n"
+            + f"Change-Review: Release the filters | Check Studio. | Filters are ready. | after restart | image {image}",
+            env=environment)
+        _ = git("checkout", "-q", "main")
+        _ = git("merge", "--no-ff", "filters", "-m", "Merge filters into main")
+        merged = git("rev-parse", "HEAD")
+        remote = self.root / "origin.git"
+        _ = git("init", "--bare", str(remote))
+        _ = git("remote", "add", "origin", str(remote))
+        _ = git("push", "-q", "origin", "main")
+        _ = git("update-ref", "refs/remotes/origin/before", base)
+        _ = git("checkout", "-qb", "check-filters", base)
+        _ = (repo / "check_filters.py").write_text("check_filter = 'owner'\n")
+        checkpoint = commit_repository(repo, "checkpoint(check-filters): show the owner filter\n\n"
+            + f"Change-Review: Show the owner filter | Open Studio. | The owner filter appears. | image {image}",
+            env=environment)
+        _ = git("checkout", "-q", "main")
+
+        removed_producer = "ac463c0e-9d75-499f-b9c7-bf07ff6007c0"
+        original = listing.read_text().replace("| Item |", "| Item | Image | Producer |")
+        original = original.replace("| --- | --- | --- | --- | --- |", "| --- | --- | --- | --- | --- | --- | --- |", 1)
+        original = original.replace(f"| {item.id} |\n", f"| {item.id} | {image} | |\n")
+        original = re.sub(r'(^\| C5 .*\|) \|$', r'\1 ' + removed_producer + ' |', original, flags=re.M)
+        original = re.sub(r'(^\| C4 .*?\| [0-9-]+)( \|)', r'\1 · ' + merged[:10] + r'\2', original, flags=re.M)
+        _ = listing.write_text(original)
+        peer = change_review.list_file(OTHER.name)
+        _ = peer.write_text(change_review.BODY
+            .replace("| # | Change | Merged | How to check |", "| # | Change | Merged | How to check | Item |")
+            .replace("| --- | --- | --- | --- |", "| --- | --- | --- | --- | --- |", 1)
+            .replace("\n\n## Reviewed",
+                "\n| C90 | Backfill the filter report | 2026-11-10 | Open the saved filter. |  |\n"
+                + f"| C91 | Keep the filter link after join | 2026-11-10 | Open the moved change. | {item.id} |\n"
+                + "\n## Reviewed"))
+        _ = the_list.link(MORTY.id, item.id, (f"{OTHER.name}/C91",), source="test")
+        batch = self.root / "batch.json"
+        _ = batch.write_text(json.dumps([{"op": "edit", "production": OWNER.name, "list": str(listing),
+            "row": "C3", "change": "Explain the new filter", "check": "Open the filter menu.", "see": "Read the label."}]))
+        held = self.root / "check-folder"
+        held.mkdir()
+        note = held / "notes.txt"
+        _ = note.write_text("Manual filter check\n")
+
+        class StudioOnly(serve.ReviewLinksHandler):
+            @override
+            def send_head(self) -> BinaryIO | None:
+                if urlsplit(self.path).path == review_page.PAGE_PATH:
+                    self.send_error(404)
+                    return None
+                return super().send_head()
+
+            @override
+            def do_POST(self) -> None:
+                if urlsplit(self.path).path == review_page.PAGE_PATH:
+                    self.send_error(404)
+                    return
+                super().do_POST()
+
+        def cli(*args: str) -> str:
+            output, error = io.StringIO(), io.StringIO()
+            with redirect_stdout(output), redirect_stderr(error):
+                result = change_review.main(list(args))
+            self.assertEqual(result, 0, output.getvalue() + error.getvalue())
+            return output.getvalue()
+
+        def target(row: str) -> tuple[str, ...]:
+            return (*production_args, "--list", str(listing), "--row", row)
+
+        def saved(row: str, path: Path = listing) -> dict[str, str]:
+            return next(entry for entry in change_review.review_rows(path) if entry["#"] == row)
+
+        def request(path: str, code: int = 200, method: str = "GET") -> bytes:
+            assert address.hostname is not None
+            with closing(HTTPConnection(address.hostname, address.port, timeout=TEST_HANG_GUARD_SECS)) as connection:
+                connection.request(method, path)
+                reply = connection.getresponse()
+                body = reply.read()
+                self.assertEqual(reply.status, code, (path, body[:500]))
+                return body
+
+        def detail(identity: str) -> bytes:
+            return request(studio_page.PAGE_PATH + "?" + urlencode({"item": f"{MORTY.id}/{identity}", "detail": "1"}))
+
+        def card(row: str, identity: str = item.id) -> bytes:
+            return request(studio_page.PAGE_PATH + "?" + urlencode(
+                {"item": f"{MORTY.id}/{identity}", "change-card": f"{OWNER.name}/{row}"}))
+
+        def linked(row: str, title: str) -> None:
+            native = saved(row)
+            self.assertEqual(native["Change"], title)
+            identity = native["Item"]
+            key = f"{OWNER.name}/{row}"
+            entry = the_list.load(MORTY.id, identity)
+            self.assertIn(key, entry.reviews)
+            response = detail(identity)
+            self.assertIn(f'data-studio-change="{key}"'.encode(), response)
+            self.assertIn(title.encode(), response)
+
+        def withdrawal(words: str, author: str) -> None:
+            record = saved("C1")
+            self.assertEqual(record["Verdict"], "withdrawn")
+            event = review_events.decode(record["Review log"])[-1]
+            self.assertEqual((event.words, event.who), ("Withdrawn: " + words, author))
+            content = card("C1")
+            self.assertIn(words.encode(), content)
+            self.assertIn(author.encode(), content)
+
+        def reopened() -> None:
+            pending = next(entry for entry in change_review.pending(listing) if entry["#"] == "C1")
+            self.assertEqual(review_events.decode(pending["Review log"])[-1].words, "Reopened: Check the restored filter.")
+            self.assertIn(b"Check the restored filter.", card("C1"))
+
+        def edited() -> None:
+            record = saved("C2")
+            self.assertEqual(record["Change"], "Show the selected owner")
+            self.assertIn("Select the owner.", record["How to check"])
+            asset = image_store.change_image(status.root, record["Image"])
+            self.assertIn(f'<img src="{asset}"'.encode(), card("C2"))
+            self.assertIn(b"Select the owner.", card("C2"))
+            self.assertEqual(request(asset), pixels)
+
+        def previewed_image(output: str) -> None:
+            identity, instruction = output.splitlines()
+            self.assertEqual(instruction, f"Put `| image {identity}` at the end of the Change-Review line.")
+            asset = image_store.change_image(status.root, identity)
+            self.assertTrue(asset.startswith(f"/{image_store.CHANGE_FOLDER}/{identity}/"), asset)
+            self.assertEqual((status.root / asset.lstrip("/")).read_bytes(), pixels)
+            self.assertEqual(request(asset), pixels)
+
+        def no_write(args: tuple[str, ...], expected: str) -> None:
+            before = listing.read_bytes()
+            head = git("rev-parse", "HEAD")
+            self.assertEqual(cli(*args), expected)
+            self.assertEqual(listing.read_bytes(), before)
+            self.assertEqual(git("rev-parse", "HEAD"), head)
+
+        def backfill_production() -> None:
+            self.assertFalse(saved("C4").get("Production"))
+            output = cli("backfill-production", "--list", str(listing), "--write")
+            self.assertIn(f"C4: {OWNER.id}\n", output)
+            self.assertEqual(saved("C4")["Production"], OWNER.id)
+            self.assertRegex(card("C4"), rb'<p class="review-source">Owner: <span[^>]*>sdlc</span>')
+
+        def backfill_items() -> None:
+            args = ("backfill-items", "--list", str(peer), "--repo", str(repo))
+            trial = self.root / "trial"
+            self.assertIn("in 1 slices", cli(*args, "--trial", str(trial), "--slices", "1"))
+            self.assertIn("Backfill the filter report", (trial / "trial.tsv").read_text())
+            plan, backup = self.root / "approved.tsv", self.root / "backup"
+            inputs = ("--owner", f"{OTHER.name}={OTHER.name}")
+            preview = cli(*args, "--dry-run", *inputs)
+            key = f"{OTHER.name}/C90"
+            self.assertIn(f"{key}\tnew item\t", preview)
+            _ = plan.write_text(preview)
+            approved = ("--plan", str(plan), "--backup", str(backup))
+            self.assertEqual(cli(*args, *approved, *inputs), preview)
+            before = peer.read_bytes()
+            self.assertIn(key, cli(*args, *approved, "--write"))
+            identity = saved("C90", peer)["Item"]
+            self.assertIn(key, the_list.load(MORTY.id, identity).reviews)
+            self.assertIn(f'data-studio-change="{key}"'.encode(), detail(identity))
+            self.assertIn("Removed 1 new items.", cli(*args, "--restore", str(backup)))
+            self.assertEqual(peer.read_bytes(), before)
+            self.assertNotIn(identity, {entry.id for entry in the_list.records(MORTY.id)})
+
+        def move_producer() -> None:
+            output = cli("producer-move", "--from", removed_producer, "--to", OTHER.name, "--write")
+            self.assertIn(f"{removed_producer} -> {OTHER.id}\n", output)
+            self.assertEqual(saved("C5")["Producer"], OTHER.id)
+            self.assertRegex(card("C5"), r' · Source: <span[^>]*>builds</span>'.encode())
+
+        def joined(output: str) -> None:
+            match = re.search(rf"\b{OTHER.name}/C91 -> ({OWNER.name}/C\d+)", output)
+            assert match is not None, output
+            key = match[1]
+            self.assertFalse(peer.exists())
+            row = key.split("/")[1]
+            self.assertEqual(saved(row)["Item"], item.id)
+            self.assertEqual(saved(row)["Change"], "Keep the filter link after join")
+            self.assertIn(key, the_list.load(MORTY.id, item.id).reviews)
+            self.assertIn(f'data-studio-change="{key}"'.encode(), detail(item.id))
+            self.assertIn(b"Open the moved change.", card(row))
+
+        def end_hold() -> None:
+            title = "Check the filter in a kept folder"
+            output = cli("add", *publish, "--change", title, "--check", "Read the notes.",
+                         "--see", "The filter is visible.", "--image", image, "--hold", str(held))
+            row, confirmation = output.splitlines()
+            task = f"row:{OWNER.name}-{row}"
+            self.assertEqual(confirmation, f"held {held} for {task}")
+            self.assertEqual(scratch.holds()[str(held.resolve())]["task"], task)
+            self.assertEqual(scratch.holds()[str(held.resolve())]["ended"], 0)
+            linked(row, title)
+            short_name = f"try-{row}"
+            branch = f"{OWNER.name}-{short_name}"
+            folder = self.root / short_name
+            _ = git("worktree", "add", "-q", "-b", branch, str(folder), merged)
+            _ = (folder / "notes.txt").write_text("Keep the unsaved notes.\n")
+            layout = worktree_records.RecordedWorktreeOutput(OWNER.name, short_name, self.root / "build" / short_name)
+            worktrees.write_record(worktree_records.WorktreeRecord(
+                1, str(folder), branch, str(repo), merged, "main", OWNER.name, NOW.isoformat(), layout))
+            output = cli("verdict", *target(row), "--verdict", "works")
+            self.assertIn(f"{OWNER.name}/{row} landed\n", output)
+            self.assertIn(f"{folder} kept: dirty worktree: ?? notes.txt.", output)
+            self.assertEqual(saved(row)["Verdict"], "works")
+            self.assertGreater(scratch.holds()[str(held.resolve())]["ended"], 0)
+            self.assertEqual(note.read_text(), "Manual filter check\n")
+            self.assertEqual((folder / "notes.txt").read_text(), "Keep the unsaved notes.\n")
+            self.assertEqual(git("rev-parse", branch), merged)
+            self.assertIn(b'aria-label="Works"', detail(saved(row)["Item"]))
+
+        def command(check: Callable[[], None], expected: str, *args: str) -> Callable[[], None]:
+            def run() -> None:
+                self.assertIn(expected, cli(*args))
+                check()
+            return run
+
+        production_args = ("--production", OWNER.name)
+        publish = (*production_args, "--list", str(listing), "--repo", str(repo))
+        ready = (*publish, "--merge-branch", "main")
+        cases = (
+            ("C15 withdraw", command(lambda: withdrawal("Use the new filter.", OWNER.name), "sdlc/C1 withdrawn\n",
+                "withdraw", *target("C1"), "--reason", "Use the new filter.")),
+            ("C17 correct-withdraw-who", command(lambda: withdrawal("Use the new filter.", "morty"),
+                "sdlc/C1 withdrawal author set to morty\n",
+                "correct-withdraw-who", *target("C1"), "--at", NOW.isoformat(), "--who", "morty")),
+            ("C16 reopen", command(reopened, "sdlc/C1 reopened\n",
+                "reopen", *target("C1"), "--reason", "Check the restored filter.")),
+            ("C18 edit", command(edited, "Show the selected owner",
+                "edit", *target("C2"), "--change", "Show the selected owner", "--check", "Select the owner.",
+                "--see", "The owner stays selected.", "--image", str(proof))),
+            ("C19 add", command(lambda: linked("C6", "Keep the owner filter"), "C6\n",
+                "add", *publish, "--change", "Keep the owner filter", "--check", "Reload Studio.",
+                "--see", "The owner filter stays.", "--image", image)),
+            ("C20 list-ready", command(lambda: linked("C7", "Keep filters after reload"), "Keep filters after reload",
+                "list-ready", *ready)),
+            ("C21 live", command(lambda: linked("C8", "Release the filters"), "Release the filters",
+                "live", *ready, "--merged", merged, "--step", "restart")),
+            ("C22 image", lambda: previewed_image(cli("image", "--image", str(proof)))),
+            ("C23 batch", command(lambda: linked("C3", "Explain the new filter"), "Explain the new filter",
+                "batch", "--file", str(batch))),
+            ("C24 check", lambda: no_write(("check", "--repo", str(repo), "--checkpoint", checkpoint,
+                "--previous", base, "--merge-branch", "before"), "1 commit(s) carry their Change-Review lines\n")),
+            ("C25 list-path", lambda: no_write(("list-path", *production_args), f"{listing}\n")),
+            ("C26 showrunner", lambda: no_write(("showrunner", *production_args), f"{OWNER.name}\n")),
+            ("C27 set-kind", command(lambda: self.assertEqual(saved("C2")["Kind"], "Read only"), "Read only",
+                "set-kind", *target("C2"), "--kind", "Read only")),
+            ("C28 backfill-production", backfill_production),
+            ("C29 backfill-items", backfill_items),
+            ("C31 producer-move", move_producer),
+            ("C30 join-lists", lambda: joined(cli("join-lists", "--from", OTHER.name, "--to", OWNER.name))),
+            ("C32 scratch", end_hold),
+        )
+        with (patch.dict(os.environ, environment), patch.object(change_review, "now", return_value=NOW),
+              patch.object(showrunners, "NOTIFIER_STATE_DIR", notifier),
+              patch.object(change_routing, "unrouted_alert_policy", change_routing.UnroutedAlertPolicy.LOG_ONLY),
+              build_folders.use_build_root(self.root / "build"),
+              patch.object(serve, "ReviewLinksHandler", StudioOnly), self.studio_review_server() as origin):
+            address = urlsplit(origin)
+            _ = request(review_page.PAGE_PATH, 404)
+            _ = request(review_page.PAGE_PATH, 404, method="POST")
+            for label, check in cases:
+                with self.subTest(command=label):
+                    check()
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_legacy_feedback_reply_has_no_new_answer_mark(self) -> None:
@@ -3691,7 +4100,7 @@ window.fetch=()=>new Promise(resolve=>{
  check(!!form(),'The dialog copies the loaded form again.');
  const post=window.fetch.bind(window),requests=[];
  window.fetch=(url,options)=>{
-  if(options?.method==='POST' && new URL(url,location.href).pathname.endsWith('/review.html'))
+  if(options?.method==='POST' && new URL(url,location.href).pathname==='/console/studio/card')
    requests.push(new URLSearchParams(options.body).get('outcome'));
   return post(url,options);
  };
@@ -3839,7 +4248,7 @@ window.fetch=()=>new Promise(resolve=>{
  const form=number=>card(number).querySelector('[data-review-form]');
  const post=window.fetch.bind(window), refused=new Set();
  window.fetch=(url,options)=>{
-  if(options?.method==='POST' && new URL(url,location.href).pathname.endsWith('/review.html')){
+  if(options?.method==='POST' && new URL(url,location.href).pathname==='/console/studio/card'){
    const action=new URLSearchParams(options.body).get('outcome');
    if(['question','feedback'].includes(action) && !refused.has(action)){
     refused.add(action);
@@ -4260,8 +4669,10 @@ window.fetch=()=>new Promise(resolve=>{
                 return list_page.saved_action_state(MORTY.id, item.id, status=status,
                                                     include_detail=True).get('detail_html', '')
 
-            for problem in ('The owner filter resets.', 'The tag filter resets.'):
-                with self.subTest(problem=problem):
+            cases = (('The owner filter resets.', False), ('The tag filter resets.', False),
+                     ('The search resets.', True))
+            for problem, command in cases:
+                with self.subTest(problem=problem, command=command):
                     change = review_page.read_linked_changes(status.root, {key}, staff.snapshot(), zone=user_zone())[key]
                     target = review_actions.read_linked_change_target(f'{MORTY.id}/{item.id}', change)
                     card = review_page.linked_change_fields(change, target, browser)
@@ -4273,9 +4684,22 @@ window.fetch=()=>new Promise(resolve=>{
                     self.assertNotIn('<h3>Validation result</h3>', detail())
                     validation = status.slots(page, 'C1').validation
                     assert isinstance(validation, change_page.ValidationRequested)
-                    result = change_review.save_verdict(page.review_list, 'C1', 'not works: ' + problem,
-                                                        page.production, validation_id=validation.attempt)
-                    self.assertIsInstance(result, change_review.VerdictSaved)
+                    if command:
+                        output = io.StringIO()
+                        target = ['--row', 'C1', '--list', str(page.review_list)]
+                        with redirect_stdout(output):
+                            self.assertEqual(change_review.main(['show', *target]), 0)
+                        self.assertIn(f'Item: {item.id}', output.getvalue())
+                        output = io.StringIO()
+                        with (redirect_stdout(output),
+                              patch.object(change_review, 'production_doc', return_value=page.production)):
+                            self.assertEqual(change_review.main(['verdict', *target, '--verdict', 'not works: ' + problem,
+                                                                 '--validation', validation.attempt]), 0)
+                        self.assertIn('The change returned to Open.', output.getvalue())
+                    else:
+                        result = change_review.save_verdict(page.review_list, 'C1', 'not works: ' + problem,
+                                                            page.production, validation_id=validation.attempt)
+                        self.assertIsInstance(result, change_review.VerdictSaved)
                     result_html = re.findall(r'<h3>Validation result</h3><p>(.*?)</p>', detail())
                     self.assertEqual(result_html, ['not works: ' + problem])
 
@@ -4653,7 +5077,8 @@ window.fetch=()=>new Promise(resolve=>{
         read = the_list.load(MORTY.id, item.id)
         self.assertFalse(the_list.unread_reply_times(read))
         receipt, = (entry for entry in read.log if isinstance(entry.what, the_list.MarkedRead))
-        self.assertEqual(receipt.time, stamp)
+        # The read logs its own time and keeps the last reply time that the page showed.
+        self.assertEqual((receipt.time, receipt.what), (NOW, the_list.MarkedRead(stamp)))
 
     def test_mark_read_refuses_an_unseen_reply_from_a_new_link(self) -> None:
         item = self.add('Check the layout')
@@ -5972,7 +6397,7 @@ window.fetch=()=>new Promise(resolve=>{
  const post=window.fetch.bind(window),requests=[];
  let now=Date.now();Date.now=()=>now;
  window.fetch=async (url,init)=>{
-  if(init?.method!=='POST' || !new URL(url,location.href).pathname.endsWith('/review.html')) return post(url,init);
+  if(init?.method!=='POST' || new URL(url,location.href).pathname!=='/console/studio/card') return post(url,init);
   const drop=requests.length<2;
   requests.push(String(init.body));
   const response=await post(url,init);
@@ -6013,7 +6438,7 @@ window.fetch=()=>new Promise(resolve=>{
  const post=window.fetch.bind(window),requests=[];
  const present=Date.parse(FIXTURE_NOW);let now=present-604800000;Date.now=()=>now;
  window.fetch=async (url,init)=>{
-  if(init?.method==='POST' && new URL(url,location.href).pathname.endsWith('/review.html')){
+  if(init?.method==='POST' && new URL(url,location.href).pathname==='/console/studio/card'){
    requests.push(new URLSearchParams(init.body));
   }
   return post(url,init);
@@ -6185,6 +6610,11 @@ window.fetch=()=>new Promise(resolve=>{
     def test_browser_studio_evidence_opens_only_reviews_linked_to_the_item(self) -> None:
         review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         key = review_items.investigation_record_key(review)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(waiting_why.main(['--root', str(self.root / 'reviews'), 'set', '--item', key,
+                                               '--text', 'The owner must check the log.']), 0)
+        self.assertEqual(output.getvalue(), '')
         with self.studio_review_server() as origin:
             linked = review_page.PAGE_PATH + "?show=all#show=open&" + urlencode({"jump": key})
             wrapped = "/console/" + console.place_query("review", linked)
@@ -6193,14 +6623,37 @@ window.fetch=()=>new Promise(resolve=>{
             item = self.add("Check the evidence", number=1, evidence="\n".join(
                 (origin + linked, origin + wrapped, origin + unrelated, foreign)))
             _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
+            path = the_list.folder(MORTY.id) / f"{item.id}.md"
+            _ = path.write_text(path.read_text().replace("## Log\n\n",
+                f"## Log\n\n- 2020-01-01 12:00:00+00:00 {origin + linked} — morty\n", 1))
+
             source = self.add("Open the item with evidence", number=2)
             _ = the_list.update(MORTY.id, source.id, {"related_to": (item.number,)}, source="morty")
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const detail=await openRow(row(1));
+ check(detail.querySelector('[data-list-review-links] .review-waiting-why')?.textContent===
+  'Waiting reason: The owner must check the log.','Studio labels the saved Waiting reason.');
  const evidence=[...detail.querySelectorAll('.item-links a')];
  check(evidence.length===4,'The item shows four Evidence links.');
- for(const link of evidence.slice(0,2)){
+ const note=evidence[0].closest('li');
+ check(note.querySelector('.item-link-field').textContent==='Note',
+  'The older Note supplies the link shared with Evidence.');
+ const saved=note.querySelector('.item-link-address').textContent;
+ const reviewPlace=link=>{
+  const address=new URL(link.href);
+  if(address.pathname!=='/console/' || address.searchParams.get('page')!=='studio') return null;
+  const place=address.searchParams.get('at.studio');
+  return place && new URL(place,address);
+ };
+ const log=[...detail.querySelectorAll('.list-log a.item-url')].filter(link=>link.textContent===saved);
+ check(log.length===2 && log.every(link=>link.href===evidence[0].href &&
+  reviewPlace(link)?.pathname==='/console/studio/card' && link.target==='_blank'),
+  'The Note and Evidence links in the Log open the Studio card in a new tab.');
+ for(const [index,link] of evidence.slice(0,2).entries()){
+  const address=reviewPlace(link);
+  check(address?.pathname==='/console/studio/card' && address.searchParams.get('body')===KEY,
+   'Evidence row '+index+' has a Studio href for a new tab.');
   const card=await open(link);
   check(card.querySelector('.review-box')?.dataset.key===KEY,'Evidence opens the linked review card.');
   check(dialog.querySelector('h2').textContent==='Item 1 · Check the evidence','The window names the source item.');
@@ -7765,6 +8218,7 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
                 state = row.split('<td data-label="State">', 1)[1].split('</td>', 1)[0]
                 if not identities:
                     self.assertNotIn(review_page.PAGE_PATH, row)
+                    self.assertNotIn(list_page.STUDIO_CARD_PATH, row)
                     continue
                 self.assertIn(expected, state)
                 self.assertEqual(row.count(expected), 2)
@@ -7772,14 +8226,14 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
                 if len(found) != 1:
                     self.assertNotIn('<a ', state)
                 else:
-                    href = html.escape(review_page.card_url(found[0]), quote=True)
+                    href = html.escape("/console/studio/card?" + urlencode({"body": found[0]}), quote=True)
                     self.assertIn(f'href="{href}" data-list-review-card="" aria-haspopup="dialog">{expected}</a>', state)
                 detail = row.split('<div class="list-panel list-panel-column"><div>', 1)[1]
                 self.assertLess(detail.index(expected), detail.index('<form method="post" data-feedback-form'))
                 positions: list[int] = []
                 for identity in identities:
                     matching = [review for review in reviews if review.key == identity]
-                    href = html.escape(review_page.card_url(identity), quote=True)
+                    href = html.escape("/console/studio/card?" + urlencode({"body": identity}), quote=True)
                     anchor = f'<a href="{href}" data-list-review-card="" aria-haspopup="dialog">'
                     if matching:
                         card = f'{anchor}{html.escape(matching[0].id)}</a>'
@@ -7859,7 +8313,7 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
                 read.assert_called_once()
                 row = body.split(f'data-key="{MORTY.id}/{item.id}"', 1)[1].split('</tbody>', 1)[0]
                 self.assertIn(expected, row)
-                card = review_page.card_url(review.key)
+                card = "/console/studio/card?" + urlencode({"body": review.key})
                 if review.type in review_page.TYPES:
                     self.assertIn(f'<a href="{html.escape(card, quote=True)}" data-list-review-card="" '
                                   + f'aria-haspopup="dialog">{review.id}</a>', row)
@@ -11756,7 +12210,8 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertIn(question_row + '<p>What changed in &lt;List&gt;?</p></div></li>', log)
         self.assertIn(answer_row + '<p>The &lt;filter&gt; changed.</p></div></li>', log)
         self.assertEqual(log.count(answer_row), 1)
-        self.assertIn(logged_time + '<div>Marked read <small>', log)
+        read_time = f'<time datetime="{NOW.isoformat()}">Nov 16 13:00 EST</time>'
+        self.assertIn(read_time + '<div>Marked read <small>', log)
         self.assertNotIn('12:35 EST', log)
         self.assertLess(log.index(answer_row), log.index(question_row))
 

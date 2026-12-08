@@ -7,12 +7,14 @@ import re
 import time
 from collections.abc import Mapping
 from dataclasses import replace
+from datetime import tzinfo
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from scripts.for_you.action import REVIEW_PATH, SERVICE_REQUESTER_KEYS, ActionListItem
 from scripts.lib import conf
-from scripts.production import producer_map, staff, the_list, update_registration
+from scripts.lib.user_zone import shown_time, user_zone
+from scripts.production import producer_map, refused_actions, staff, the_list, update_registration
 from scripts.review_links import change_browser, change_page, for_you, item_links, page_frame, page_version, staff_names
 
 PAGE_PATH = "/console/for-you.html"
@@ -54,10 +56,19 @@ def _item_targets(rows: tuple[for_you.ForYouRow, ...],
 
 def question_link(row: for_you.ForYouRow, *, label: str = '', control: str = '') -> str:
     if not row.question_href and row.key.startswith("question/"):
-        status = "Studio has not added this question yet."
-        if reason := row.studio_filing_error:
-            status = "Studio could not add this question. " + reason
-        return f'<p role="status">{html.escape(status)} The next refusal scan tries again.</p>'
+        minutes = refused_actions.retry_minutes()
+        off = "The retry is off." if minutes is refused_actions.RetryState.OFF else ""
+        reason = html.escape(row.studio_filing_error or "")
+        if row.filing_failures >= refused_actions.filing_failure_limit():
+            state = " " + off if off else ""
+            detail = f" {reason}" if reason else ""
+            return ('<p role="status">This question cannot be filed in Studio. '
+                    f'Ask the showrunner to check the refusal scan, or close this item.{detail}{state}</p>')
+        retry = off or ("It is tried again each minute." if minutes == 1 else
+                 f"It is tried again every {minutes} minutes." if isinstance(minutes, int) else
+                 "Ask the showrunner to check the refusal scan.")
+        status = f"Studio could not add this question. {reason}" if reason else "This question is not ready to answer yet."
+        return f'<p role="status">{status} {retry}</p>'
     address = urlsplit(row.question_href)
     if not (address.netloc or address.scheme) and address.path in ("/console/list.html", page_frame.STUDIO_PAGE_PATH):
         item = parse_qs(address.fragment).get("item", [""])[0]
@@ -128,11 +139,32 @@ def refusal_content(title: str, refusal: update_registration.RefusalCard, *, too
             + tools + '</div></div>')
 
 
+def _requested_time(row: for_you.ForYouRow, zone: tzinfo | None) -> str:
+    if row.created_at:
+        zone = zone or user_zone()
+        if (moment := row.request_time(zone)) is not None:
+            try:
+                label = shown_time(moment, zone, labeled=True)
+            except OverflowError:
+                pass
+            else:
+                return f'<time datetime="{moment.isoformat()}">{html.escape(label)}</time>'
+    return "Not recorded"
+
+
 def card(row: for_you.ForYouRow, *,
          names: staff_names.StaffNames | staff_names.NameReading = staff_names.NameReading.CURRENT,
          targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
-         producers: producer_map.ProducerMapSnapshot | None = None) -> str:
+         producers: producer_map.ProducerMapSnapshot | None = None, zone: tzinfo | None = None) -> str:
     """Show the action details and the command in two columns."""
+    close_id = row.refusal_close_id
+    card_id = close_id or row.clear_id
+    clear_attr, close = "", ""
+    if close_id:
+        clear_attr = f' data-clear-id="{html.escape(close_id, quote=True)}"'
+        close = ('<div class="for-you-close"><button type="button" class="button-outline" '
+                 'data-for-you-clear data-for-you-close>Close item</button></div>')
+    requested = _requested_time(row, zone)
     delivery_attr = ''
     delivery_status = ''
     if row.refusal_delivery is not None:
@@ -147,11 +179,13 @@ def card(row: for_you.ForYouRow, *,
             status = '<p data-refusal-status role="status" hidden></p>'
         else:
             tools, status = '', delivery_status or question_link(row)
-        body = refusal_content(row.title, row.refusal, tools=tools, answerable=bool(row.question_href), targets=targets) + status
-        revision = hashlib.sha256((row.clear_id + "\0" + body).encode()).hexdigest()
+        body = (refusal_content(row.title, row.refusal, tools=tools, answerable=bool(row.question_href), targets=targets)
+                + status + '<dl class="for-you-requesters">'
+                + f'<dt>Requested</dt><dd>{requested}</dd></dl>' + close)
+        revision = hashlib.sha256((card_id + "\0" + body).encode()).hexdigest()
         key = html.escape(row.key, quote=True)
         return (f'<article class="for-you-refusal" data-action="{key}" data-list-item-focus="{key}"'
-                f' tabindex="-1" data-card-revision="{revision}"{delivery_attr}>{body}</article>')
+                f' tabindex="-1" data-card-revision="{revision}"{clear_attr}{delivery_attr}>{body}</article>')
     if (decision := row.decision) is not None:
         sentences = (("You approve:", decision.approves), ("After you say go:", decision.after_go),
                      ("If you do nothing:", decision.if_nothing))
@@ -165,8 +199,7 @@ def card(row: for_you.ForYouRow, *,
         reason = "\n".join(reasons) or row.reason
         details = f'<p>{html.escape(reason)}</p>'
     body = f'<div><h2>{html.escape(row.title)}</h2>{details}'
-    clear_attr = ""
-    metadata = ""
+    fields: list[tuple[str, str]] = []
     if row.kind == "action":
         names = staff_names.for_page(names, staff.StaffSnapshot(()))
         reference = row.requester_reference or row.requested_by
@@ -176,13 +209,13 @@ def card(row: for_you.ForYouRow, *,
                 chain = for_you.requester_chain(member, names.members, producers=producers)
                 row = replace(row, requester_chain=chain)
         fields = requester_fields(row, names, targets)
-        if fields:
-            metadata = '<dl class="for-you-requesters">' + "".join(
-                f"<dt>{label}</dt><dd>{value}</dd>" for label, value in fields) + "</dl>"
+    fields.append(("Requested", requested))
+    metadata = '<dl class="for-you-requesters">' + "".join(
+        f"<dt>{label}</dt><dd>{value}</dd>" for label, value in fields) + "</dl>"
     focus_attr = (f' data-list-item-focus="{html.escape(row.key, quote=True)}" tabindex="-1"'
                   if row.is_question_card or isinstance(row.item, ActionListItem) else "")
     if row.is_question_card:
-        body += f'</div><div>{delivery_status or question_link(row)}{metadata}</div>'
+        body += f'</div><div>{delivery_status or question_link(row)}{metadata}{close}</div>'
     else:
         where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
                  or ("Run " + for_you.machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
@@ -192,7 +225,7 @@ def card(row: for_you.ForYouRow, *,
                  + f'<div><p class="for-you-instruction">{html.escape(where)}</p>'
                  + page_frame.copy_code_block(row.command) + metadata + '</div>')
         clear_attr = f' data-clear-id="{html.escape(row.clear_id, quote=True)}"'
-    revision = hashlib.sha256((row.clear_id + "\0" + body).encode()).hexdigest()
+    revision = hashlib.sha256((card_id + "\0" + body).encode()).hexdigest()
     return (f'<article class="for-you-card" data-action="{html.escape(row.key, quote=True)}"'
             + clear_attr + focus_attr + delivery_attr
             + f' data-card-revision="{revision}">{body}</article>')
@@ -247,7 +280,8 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
                 producers = producer_map.read_rows()
             except (OSError, conf.Unusable):
                 producers = producer_map.ProducerMapSnapshot({})
-            cards = ''.join(card(row, names=names, targets=targets, producers=producers) for row in rows)
+            zone = user_zone() if any(row.created_at for row in rows) else None
+            cards = ''.join(card(row, names=names, targets=targets, producers=producers, zone=zone) for row in rows)
         show_empty = count.value == 0 and not show_partial
     else:
         heading = heading.replace('data-page-facts', f'data-page-facts data-read-error="{READ_ERROR}"', 1)
@@ -335,6 +369,7 @@ padding:20px 22px;border-radius:12px;border:1px solid var(--line);background:var
  margin:12px 0;color:var(--ink);font-size:13px}
 .for-you-requesters dt{color:var(--ink-3)}
 .for-you-requesters dd{margin:0;overflow-wrap:anywhere}
+.for-you-requesters dd:last-child{color:var(--ink-3);white-space:nowrap}
 .for-you-notice{margin:16px 0 0;color:var(--warn,var(--ink))}
 .for-you-close{display:flex;flex-wrap:wrap;align-items:center;gap:9px;margin-top:5px;color:var(--ink-2);font-size:13px}
 .for-you-close button{min-height:0;margin:0;padding:3px 9px;border-radius:9px;line-height:18px;font-family:inherit;font-size:inherit;
@@ -363,8 +398,7 @@ SCRIPT = r'''(() => {
    if(card.hidden) hidden++;
   }
   cards.dataset.hiddenCount=String(hidden);
-  empty.hidden=!cards.hasAttribute('data-count') || Number(cards.dataset.count)!==hidden || !partial.hidden ||
-   Boolean(cards.querySelector('.for-you-refusal'));
+  empty.hidden=!cards.hasAttribute('data-count') || Number(cards.dataset.count)!==hidden || !partial.hidden;
   const frame=window.frameElement;
   frame?.toggleAttribute('data-clear-pending',pending.size>0);
   frame?.dispatchEvent(new Event('for-you-snapshot',{bubbles:true}));
@@ -412,24 +446,25 @@ SCRIPT = r'''(() => {
  }
  async function clearCard(button){
   const card=button.closest('[data-clear-id]'),id=card.dataset.clearId;
-  if(pending.has(id) || cleared.has(id)) return;
+  if(pending.has(id) || pending.has(card.dataset.action) || cleared.has(id)) return;
   const title=card.querySelector('h2').textContent;
+  const closing=button.hasAttribute('data-for-you-close');
   notice.hidden=true;notice.textContent='';
   pending.add(id);drawCards();
   try{
    const response=await heldFetch('/console/for-you-clear',{
     method:'POST',body:new URLSearchParams({token:cards.dataset.clearToken,card:id}),
-    requestTimeoutSeconds:pageRequestSeconds(),undoText:'Cleared.',
+    requestTimeoutSeconds:pageRequestSeconds(),undoText:closing ? 'Closed.' : 'Cleared.',
    },null);
    if(!response.ok){
     const reply=await response.json().catch(()=>null);
-    throw new Error(reply?.reason || 'The clear failed.');
+    throw new Error(reply?.reason || (closing ? 'The close failed.' : 'The clear failed.'));
    }
    cleared.add(id);
    void live.refresh(true);
   }catch(error){
    if(!(error instanceof SendUndone)){
-    notice.textContent='Could not clear '+title+'. '+(error.message || 'Try again.');
+    notice.textContent=(closing ? 'Could not close ' : 'Could not clear ')+title+'. '+(error.message || 'Try again.');
     notice.hidden=false;
    }
   }finally{
@@ -443,7 +478,7 @@ SCRIPT = r'''(() => {
   const card=button.closest('[data-action]'),key=card.dataset.action;
   const status=card.querySelector('[data-refusal-status]');
   const buttons=[...card.querySelectorAll('[data-refusal-answer]')];
-  if(pending.has(key)) return;
+  if(pending.has(key) || pending.has(card.dataset.clearId)) return;
   const link=card.querySelector('[data-refusal-control]');
   const item=new URLSearchParams(new URL(link.href).hash.slice(1)).get('item');
   const path=cards.dataset.reviewPath;

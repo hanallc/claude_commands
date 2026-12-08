@@ -9195,12 +9195,12 @@ class CloudAdmissionTests(unittest.TestCase):
             self.assertIn(waiting.episode, fixture.server.waiters)
             fixture.release(grant)
             self.assertFalse(fixture.server.reservations)
-            _ = write_config_fixture(registry, "enabled.claude-aws=on\nlanes.claude-aws.claude_commands=unlimited\n")
+            _ = write_config_fixture(registry, "enabled.claude-aws=on\nlanes.claude-aws.claude_commands=99\n")
             fixture.server.run_once(0)
             self.assertIn(waiting.episode, fixture.server.reservations)
             reading = self.reading(fixture)
             assert isinstance(reading, wire.CloudQueueRead)
-            self.assertIsNone(reading.cloud_slots)
+            self.assertEqual(reading.cloud_slots, 99)
 
     def test_dead_route_releases_the_cloud_slot_while_its_child_lives(self) -> None:
         with AdmissionFixture() as fixture:
@@ -9518,7 +9518,7 @@ class RoomAndSlotTests(unittest.TestCase):
             with self.subTest(step=step), PlacementFixture() as fixture:
                 _ = (fixture.root / "build_targets.conf").write_text(
                     "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
-                    + "enabled.natedev=on\nlanes.natedev.fixture=unlimited\n"
+                    + "enabled.natedev=on\nlanes.natedev.fixture=99\n"
                     + "pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n"
                     + "enabled.hana-gpu=on\nlanes.hana-gpu.hana=1\nlanes.hana-gpu.hana.gpu_tests=1\n"
                     + "settings.hana-gpu=cloud_gate.conf\n# whole: 1..\nunreachable_wait_seconds=600\n")
@@ -9804,7 +9804,7 @@ class RoomAndSlotTests(unittest.TestCase):
         for step, repository in cases:
             with self.subTest(step=step, repository=repository), AdmissionFixture() as fixture:
                 _ = write_config_fixture(fixture.root / "build_targets.conf",
-                                         f"lanes.natedev.{repository}=unlimited\n")
+                                         f"lanes.natedev.{repository}=99\n")
                 folder = str(fixture.root / repository)
                 request = fixture.request(run=fixture.run_owner(), step=step, need=GIB)
                 assert isinstance(request.profile, records.StepProfile)
@@ -11322,7 +11322,7 @@ class ServiceTests(unittest.TestCase):
     def test_named_grant_clears_the_alert_when_a_folder_changes_repository(self) -> None:
         with AdmissionFixture() as fixture, fixture.loop_turn():
             _ = write_config_fixture(fixture.root / "build_targets.conf",
-                                     "lanes.natedev.second-repository=unlimited\n")
+                                     "lanes.natedev.second-repository=99\n")
             checkout = fixture.root / "checkout"
             checkout.mkdir()
             _ = subprocess.run(["git", "-C", str(checkout), "init", "--quiet"], check=True)
@@ -16455,7 +16455,7 @@ assert not hasattr(place, 'repository')
         from scripts.build_queue import queue_lines
 
         with AdmissionFixture() as fixture:
-            _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.project=unlimited\n")
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.project=99\n")
             run = fixture.run_owner()
             first = fixture.request(run=run, since=fixture.clock.now() - 600)
             _ = fixture.finish_step(first)
@@ -18498,7 +18498,7 @@ class MemoryTraceCaptureTests(unittest.TestCase):
         for repository, step, scoped in (("other", "nextest", True), ("hana", "check", True), ("hana", "nextest", False)):
             with self.subTest(repository=repository, step=step, scoped=scoped), AdmissionFixture() as fixture:
                 _ = write_config_fixture(fixture.root / "build_targets.conf",
-                                         f"lanes.natedev.{repository}=unlimited\n")
+                                         f"lanes.natedev.{repository}=99\n")
                 run = self.grant(fixture, repository=repository, step=step, scoped=scoped)
                 self.drive(fixture, run, 3, ())
                 files = list(run.store.root.rglob("*.jsonl"))
