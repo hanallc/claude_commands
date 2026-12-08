@@ -86,6 +86,8 @@ def use_default() -> Path:
 
 # The staff owner starts through the real launcher, before a test replaces subprocess.Popen.
 START_PROCESS = subprocess.Popen
+# The remote command check runs a real shell after a test replaces subprocess.run.
+START_RUN = subprocess.run
 
 
 @dataclass
@@ -186,6 +188,29 @@ class MacCopyTests(StaffTestCase):
         self.assertLess(command.index('cat > "$temporary"'), command.index('mv -f'))
         self.assertIn('mv -f "$temporary" "$directory/staff.json"', command)
         self.assertIn('trap \'rm -f "$temporary"\' EXIT', command)
+
+    def test_remote_command_keeps_the_old_record_when_the_copy_arrives_incomplete(self) -> None:
+        _ = use_default()
+        _ = staff.ensure("showrunner", name="whole", runtime_id="019b3a40-4250-7000-8000-000000000004")
+        copy_to_mac(detached=False)
+        command = self.runner.sends[0][-2]
+        home = self.root / "mac-home"
+        record = home / ".local/state/staff/staff.json"
+        record.parent.mkdir(parents=True)
+        _ = record.write_text('{"rows": []}\n')
+
+        def receive(payload: str) -> subprocess.CompletedProcess[str]:
+            return START_RUN(["sh", "-c", command], input=payload, capture_output=True, text=True, check=False,
+                             env={**os.environ, "HOME": str(home)})
+
+        cut = receive('{"rows": [{"kind": "showrunner", "na')
+        self.assertEqual(cut.returncode, 1)
+        self.assertEqual(cut.stderr, "the record reached the Mac incomplete; the Mac keeps its old record\n")
+        self.assertEqual(record.read_text(), '{"rows": []}\n')
+        self.assertEqual(sorted(path.name for path in record.parent.iterdir()), ["staff.json"])
+        whole = receive('{"rows": [{"kind": "showrunner"}]}\n')
+        self.assertEqual(whole.returncode, 0, whole.stderr)
+        self.assertEqual(record.read_text(), '{"rows": [{"kind": "showrunner"}]}\n')
 
 
 class MacCopyOrderTests(StaffTestCase):

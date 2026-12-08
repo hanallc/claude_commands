@@ -2634,6 +2634,11 @@ mkdir -p "$directory"
 temporary=$(mktemp "$directory/staff.json.mac-copy.XXXXXXXX")
 trap 'rm -f "$temporary"' EXIT
 cat > "$temporary"
+# A dropped link ends cat with success, so check that the whole record arrived.
+python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$temporary" 2>/dev/null || {
+    echo "the record reached the Mac incomplete; the Mac keeps its old record" >&2
+    exit 1
+}
 mv -f "$temporary" "$directory/staff.json"
 '''
         seconds = remote.STANDARD_TIME_LIMIT["seconds"]
