@@ -354,32 +354,19 @@ familyplan 22:20 EST Dec 7: brain's go for Phases 9 and 11 (natemerge order 21) 
 
 ### Phase 13 — Repair the phase 10 producer review  · status: done
 
-**Depends on:** Phase 10 (379c454892); pugsley 3c merged in 2e06219dae; pugsley 3d for Spec 1 and 2.
+familyplan 00:00 EST Dec 8, brain review of 164c5c13a5: "NOT go alone". Built on pugsley 3c-3f (merged in 2e06219dae, ddcf79adde, 62c3782ea3, bc0705c860).
 
-familyplan 00:00 EST Dec 8, brain review of 164c5c13a5: "NOT go alone". Repair on the 3c join and send it as one review.
+#### As-built
 
-#### Work Order
-
-**Goal:** A test-role `set_model` switch exports its evidence, restores it and completes, for a unit, a worker group and a role with no run.
-
-**Spec:**
-
-1. F1: the switch runs pugsley's managed export. A single-member switch calls `state_backup_peer.export_for_switch` after `STOPPED` and before the destination starts. A group switch fences and stops every member, calls the export once, then starts each destination. Do not copy export logic. (Waits on the pugsley 3d contract.)
-2. F2: a producer, a showrunner or a worker group with no open run completes its switch. pugsley 3d makes the entry skip the run step; gomez tests it.
-3. F3: one test from `set_model` to a real revision for a unit, a worker group and a producer, with no replaced recovery helpers.
-4. F4: in the group admit loop (`set_model.py` near 1412), an admission refusal for one member gives a pending result for that member only. No member keeps a SWITCH claim with no journal. This is the 0f87c0ce99 result.
-5. F5: the Phase 10 as-built names every file and says that the entry publishes the owner. (Done by the director.)
+- A test-role `set_model` switch calls `state_backup_peer.export_for_switch(operation, members)` through `stop_resume.export_profile_switch`. A single member exports after `STOPPED` and before the destination starts. A group partitions its test workers by unit director; each partition stops every member, exports once, then starts each destination. Live roles make no call.
+- Retry from a journal at `PANE_RESERVED` or `DESTINATION_PROVED` with no recorded export exports first.
+- A group submission saves `group_parents` before the first admission. Each partition's operation ID comes from the submission operation and the parent, so Retry reuses the admitted claims. There is one progress format.
+- An admission refusal for one member gives a pending result for that member only. No SWITCH claim exists without a journal.
+- Real peer tests run `set_model` to a completed switch for a unit, a worker group across two directors and a producer with no run, with no replaced recovery helpers.
 
 **Files:**
 
-- `scripts/agents/set_model.py`, `scripts/agents/stop_resume.py` — impl.
-- `scripts/agents/test_set_model.py`, `scripts/agents/test_stop_resume.py`, `scripts/agents/test_shutdown_cli.py` — test.
+- `scripts/agents/set_model.py`, `scripts/agents/stop_resume.py` — the code.
+- `scripts/agents/test_set_model.py`, `scripts/agents/test_stop_resume.py`, `scripts/agents/test_shutdown_cli.py` — tests.
 
-**Workers:** 2 writers
-
-- `impl` — hub: `scripts/agents/set_model.py`. Own the files marked impl.
-- `test` — opens as impl. Own the files marked test.
-
-**Constraints from prior phases:** live roles keep the 0f87c0ce99 behavior. Add no new check or refusal for live roles. An account move never waits.
-
-**Acceptance gate:** the Spec 3 and Spec 4 tests pass; the affected gate passes on the joined tip.
+**Binds later work:** deferred minor: a worker paused between its stop and the saved export gets a new operation ID on Retry.
