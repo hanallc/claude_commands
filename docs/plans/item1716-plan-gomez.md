@@ -313,7 +313,7 @@ familyplan 19:28 and 20:35 EST Dec 7, from pugsley's phase 3b review: a stopped 
 
 **Spec:**
 
-1. In `stop_resume.py` after `DESTINATION_PROVED` (near 1620) and before owner publication, call `state_backup_peer.restore_for_switch(destination=<proved staff id>, native_start=<native session id from the start proof>, account_home=<destination account home>)`.
+1. In `stop_resume.py` after `DESTINATION_PROVED` (near 1620) and before owner publication, call `state_backup_peer.restore_for_switch(member=<the switching member's current staff id>, destination=<proved staff id>, native_start=<native session id from the start proof>, account_home=<destination account home>)`.
 2. On `state_backup.BackupRefused`, publish no owner. The switch stays pending with the error text; the fence stays. Retry calls the entry again.
 3. For a live role the entry returns at once; add no other change on the live path.
 4. `set_model.py` group switch (near 1364): keep each member's switch claim until the whole group finishes, then clear all claims of that revision together. A failed group keeps the claims for recovery. A member whose switch already published keeps its claim until the group ends.
@@ -332,3 +332,32 @@ familyplan 19:28 and 20:35 EST Dec 7, from pugsley's phase 3b review: a stopped 
 **Constraints from prior phases:** merge pugsley's 3b tip first. Live roles keep the 0f87c0ce99 behavior. Add no new check or refusal for live roles.
 
 **Acceptance gate:** The five test groups in Spec 5 pass. Run the affected gate.
+
+### Phase 11 — Repair the phase 9 producer review  · status: done
+
+**Depends on:** Phase 9 (38dde6dc7e)
+
+familyplan 21:29 EST Dec 7, brain review of 38dde6dc7e: not go yet; one live fault and three fixes, "fix these and only these".
+
+#### Work Order
+
+**Goal:** Close brain's four Phase 9 findings with no other change.
+
+**Spec:**
+
+1. F1 (blocks, live fault) `scripts/agents/models_config.sh:709-735` `_agents_resolve_task_from_table`: with no `[roles]` section, a resolve in a loaded table now starts `models_registry.py role-profile` for each role task row. `/default_models` with no arguments and `agents_resolve_print` (`progress_history.py:2658`) run two processes; base 0f87c0ce99 runs none. Run the `role-profile` call only when `_models_config_roles_configured` is true. On a file with no `[roles]`, the process count and output must equal base. Add a process-count test for both commands on an installed file.
+2. F2 These routes do not use the one `roles_configured` test: `scripts/production/staff.py:4799`, `scripts/lib/registry_rows.py:213` (`"roles" in parse_registry`), `scripts/agents/models_config.sh:865` and `:1578` (`has_section role_service_tiers`). Use the one function (Python: the one Python function; shell: `_models_config_roles_configured`). impl owns the Python; test owns the shell.
+3. F3 `scripts/lib/registry_rows.py:116-118` `role_row_key`: a wrong setting name reads as an instance (`unit.compact_windw=300000` becomes a model row of instance `compact_windw`). Cause: the old setting-less `[roles]` row reader. No installed file has that form. Remove that reader in this phase; `parse_role_key` then refuses a bad key. Keep only the readers of the sections the live file holds until 6b (the installed sections) plus the role-first `[roles]` form. Add the refusal test for `unit.compact_windw`.
+4. F4 Docs state `[roles]` as live: `docs/as-built/accounts.md:263-264` and `:328-329`, `docs/as-built/shutdown-and-restart.md:579` and `:595-602`, `docs/as-built/agent-registry.md:37-66`. main keeps `[producer_defaults]` and `[compact_windows]` until 6b. State both forms with the condition: the installed sections are live now; the `[roles]` form applies after the 6b publication.
+
+**Files:**
+
+- `scripts/lib/registry_rows.py`, `scripts/lib/models_registry.py`, `scripts/production/staff.py`, `docs/as-built/accounts.md`, `docs/as-built/shutdown-and-restart.md`, `docs/as-built/agent-registry.md`, `scripts/agents/set_model.py` — impl.
+- `scripts/agents/models_config.sh`, `scripts/agents/default_models.sh`, `scripts/agents/test_models_config.sh`, `scripts/lib/test_models_registry.py`, `scripts/agents/test_set_model.py`, `scripts/production/test_staff_operation.py` — test.
+
+**Workers:** 2 writers
+
+- `impl` — hub: `scripts/lib/registry_rows.py`. Own the files marked impl.
+- `test` — opens as impl. Own the files marked test.
+
+**Acceptance gate:** Installed-format process count and output equal 0f87c0ce99; `unit.compact_windw` is refused; both shell suites and the affected gate pass.

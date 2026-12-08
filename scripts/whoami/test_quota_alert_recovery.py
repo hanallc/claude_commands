@@ -98,7 +98,7 @@ class ManualFamilyQuotaTests(unittest.TestCase):
                         assert isinstance(owner, agent_accounts.KnownCodexAccount)
                         receipts = support.seed_legacy_family_change(owner, case.now - timedelta(minutes=1), legacy_change)
                         if format_name == "roles":
-                            _ = write_registry(path, {"roles": {"worker.implement": f"{family}:{model}:high"}},
+                            _ = write_registry(path, {"roles": {"worker.implement.model": f"{family}:{model}:high"}},
                                                replace_sections=("assignments",), base_text=support.REGISTRY)
                         else:
                             _ = write_registry(path, {"assignments": {"direct": family}}, base_text=support.REGISTRY)

@@ -4486,6 +4486,7 @@ class ProfileRowTransition(NamedTuple):
 class _ProfileRegistry(Protocol):
     def registry_path(self) -> Path: ...
     def registry_text(self, registry: Path | None = None) -> str: ...
+    def roles_configured(self, configuration: str) -> bool: ...
     def member_profile_keys(self, record: StaffSnapshot, row: StaffRow) -> tuple[str, ...]: ...
     def matches_profile_ownership(self, path: Path, transitions: Sequence[ProfileRowTransition], *, after: bool) -> bool: ...
     def publish_profile_ownership(self, path: Path, transitions: tuple[ProfileRowTransition, ...],
@@ -4666,10 +4667,11 @@ def _profile_conflict(receipt: ProfileOperationReceipt, detail: str) -> StaffRef
 
 
 def _profile_aliases(receipt: ProfileOperationReceipt) -> set[str]:
-    from scripts.lib.registry_rows import RegistryRow, role_row_key
+    from scripts.lib.registry_rows import parse_role_key
 
-    return {"/".join(parsed.components) for key in receipt.keys
-            if (parsed := role_row_key(RegistryRow("roles", key, "", ""))) is not None}
+    # Older receipts omit the model setting from their named keys.
+    return {"/".join(parse_role_key(key + ".model" if key.count(".") == 1 else key).components)
+            for key in receipt.keys}
 
 
 def pending_profile_owner(keys: Sequence[str], identity: StaffId, selector: str = "", *,
@@ -4759,6 +4761,7 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
     from scripts.lib import registry_rows
 
     saved = registry_rows.role_values(text)
+    role_first = _profile_registry().roles_configured(text)
     edits: list[registry_rows.RowChange] = []
     targets: set[tuple[str, str]] = set()
     keys = sorted({setting for member in members for key in (*member.old_keys, *member.new_keys)
@@ -4794,9 +4797,8 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
                 if ("roles", new_key) in targets:
                     raise StaffRefused(f"{member.before.id}: destination profile {new_key} already has a [roles] row")
                 targets.add(("roles", new_key))
-            edits.extend(registry_rows.move_role_rows(text, old_role, new_role))
+            edits.extend(registry_rows.move_role_rows(text, old_role, new_role, role_first=role_first))
     wanted = registry_rows.role_values(registry_rows.replay_role_edits(text, edits))
-    role_first = "roles" in registry_rows.parse_registry(text)
     return tuple(ProfileRowTransition(*registry_rows.role_write_address(registry_rows.parse_role_key(key),
                                                                         role_first=role_first),
                                       profile_row_presence(saved.get(("roles", key))),
