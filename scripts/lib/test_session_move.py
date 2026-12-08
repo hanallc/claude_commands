@@ -811,7 +811,7 @@ class SessionMoveTests(unittest.TestCase):
 
         rename.assert_not_called()
         self.assertEqual(status, 1, errors)
-        self.assertIn(f"destination conflict at {target}", errors)
+        self.assertIn(f"{target}: parent changed during the move", errors)
         self.assertEqual(list(moved.iterdir()), [])
         self.assertEqual(list(target.iterdir()), [])
         self.assertTrue((source / "draft.md").is_file())
@@ -1530,6 +1530,45 @@ finally:
         self.assertIn(f"{source} -> {target} (.id index)", output)
         self.assertFalse(source.exists())
         self.assertEqual((target / "draft.md").read_bytes(), b"scratch content\n")
+
+    def test_file_opened_during_reservation_does_not_block_the_next_move(self) -> None:
+        source = self.leaf("becomes-busy")
+        held_file = source / "draft.md"
+        transcript = self.base / "claude-home" / "projects" / self.project / f"{source.name}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        _ = transcript.write_text(json.dumps({"cwd": str(self.base / "busy")}) + "\n", encoding="utf-8")
+        folder = self.root / "busy"
+        target = folder / self.claude / self.project / source.name
+        movable = self.leaf("movable")
+        moved = self.index(movable.name, "demo") / self.claude / self.project / movable.name
+        opened = False
+        write_record = session_move.write_record_at
+
+        def open_during_reservation(parent: int, name: str, value: object) -> None:
+            nonlocal opened
+            write_record(parent, name, value)
+            if name == session_folder.record_path(folder).name:
+                opened = True
+
+        def scan(paths: tuple[Path, ...], _pids: frozenset[int]) -> session_move.SourceProcessUses:
+            if opened and source in paths:
+                return ((held_file, 12345, tmp_sweep.HOLDS_FILE),)
+            return ()
+
+        with (mock.patch.object(session_move, "write_record_at", side_effect=open_during_reservation),
+              mock.patch.object(session_move, "process_uses", side_effect=scan)):
+            status, output, errors = self.invoke()
+
+        self.assertEqual(status, 0, errors)
+        self.assertIn(f"{source}: process 12345 {tmp_sweep.HOLDS_FILE} ({held_file})", errors)
+        self.assertNotIn("live copy pending", errors)
+        self.assertEqual(held_file.read_bytes(), b"scratch content\n")
+        self.assertFalse(target.exists())
+        self.assertFalse((self.root / session_move.JOURNAL / session_move.MOVE_RECORD).exists())
+        self.assertFalse(movable.exists())
+        self.assertEqual((moved / "draft.md").read_bytes(), b"scratch content\n")
+        self.assertEqual(output.splitlines()[-1],
+                         "session_move: moved 1 folders (0.00 GiB), kept 1 live, refused 0 other")
 
     def test_session_that_resumes_during_verification_keeps_its_source(self) -> None:
         source = self.leaf("resuming")

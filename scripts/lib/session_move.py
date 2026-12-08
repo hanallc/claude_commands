@@ -1332,7 +1332,11 @@ def require_parent_path(path: Path, expected: int) -> None:
 
 def prepare_copy(job: MoveJournal, journal: int, source: int, session_pids: frozenset[int]) -> VerifiedStage:
     move = job.move
-    check_copy_idle(move.source, session_pids)
+    if isinstance(job.state, CopyFromValidatedSource):
+        # start_copy reads processes before it writes the journal.
+        require_session_stopped(move.session_id, session_records.read_registry())
+    else:
+        check_copy_idle(move.source, session_pids)
     with (child_directory(source, move.source.name, mount=mount_identity(source)) as original,
           child_directory(journal, STAGED, create=True, mount=mount_identity(journal)) as staged):
         try:
@@ -1524,11 +1528,13 @@ def publish_verified_merge(job: MoveJournal, state: VerifiedStage | MergePlan, d
                            target: int, journal: int, sessions: Path, session_pids: frozenset[int]) -> MergePlan:
     move = job.move
     stage_path = sessions / JOURNAL / STAGED
-    check_merge_idle(move, stage_path, session_pids)
-    with (child_directory(target, move.target.name, mount=mount_identity(target)) as published,
-          child_directory(journal, STAGED, mount=mount_identity(journal)) as staged):
+    with ExitStack() as opened:
+        published = opened.enter_context(child_directory(target, move.target.name, mount=mount_identity(target)))
         if not destination.folder.matches(os.fstat(published)):
             raise MoveRefused(f"destination conflict at {move.target}")
+        check_merge_idle(move, stage_path, session_pids)
+        require_parent_path(move.target, published)
+        staged = opened.enter_context(child_directory(journal, STAGED, mount=mount_identity(journal)))
         stage = state.stage if isinstance(state, MergePlan) else state.folder
         if not stage.matches(os.fstat(staged)):
             raise MoveRefused("the verified merge stage changed")
@@ -1818,7 +1824,7 @@ def start_copy(validated: ValidatedCopy, names: DestinationNames, roots: MoveRoo
     try:
         names.remember(validated.destination, root_fd, mount, writes)
         selection.close()
-        require_session_stopped(move.session_id, session_records.read_registry())
+        check_copy_idle(move.source, session_pids)
         with child_directory(root_fd, JOURNAL, create=True, mount=mount, on_write=writes.begin) as journal:
             writes.begin()
             job.save(journal)
