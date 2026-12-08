@@ -299,39 +299,25 @@ nate, 18:43 EST Dec 7 (brain tab): "implement the showrunner setting and make th
 
 **Binds later work:** the 6b publication runs the migration on the live file. Phase 5 item 9 holds the three Phase 9 minors.
 
-### Phase 10 — Restore evidence before a test-role switch publishes its owner  · status: todo
+### Phase 10 — Restore evidence before a test-role switch publishes its owner  · status: done
 
-**Depends on:** Phase 9; pugsley phase 3b (`scripts/backup/state_backup_peer.py`, tip from pugsley)
+familyplan 19:28 and 20:35 EST Dec 7, from pugsley's phase 3b review: a stopped or remote source stays fenced until the switch restores its evidence. pugsley 3b (b9ba36045c) is merged in 1ccbd54215.
 
-familyplan 19:28 and 20:35 EST Dec 7, from pugsley's phase 3b review: a stopped or remote source stays fenced until the switch restores its evidence.
+#### As-built
 
-#### Work Order
-
-**Goal:** A test-role profile switch calls pugsley's restore entry after the destination is proved and before the owner is published, and a group switch keeps every member claim until the group finishes.
-
-**Test roles.** `i1716-` units and workers in private registries and staff files. Live roles take the 0f87c0ce99 path with no new read, check or wait.
-
-**Spec:**
-
-1. In `stop_resume.py` after `DESTINATION_PROVED` (near 1620) and before owner publication, call `state_backup_peer.restore_for_switch(member=<the switching member's current staff id>, destination=<proved staff id>, native_start=<native session id from the start proof>, account_home=<destination account home>)`.
-2. On `state_backup.BackupRefused`, publish no owner. The switch stays pending with the error text; the fence stays. Retry calls the entry again.
-3. For a live role the entry returns at once; add no other change on the live path.
-4. `set_model.py` group switch (near 1364): keep each member's switch claim until the whole group finishes, then clear all claims of that revision together. A failed group keeps the claims for recovery. A member whose switch already published keeps its claim until the group ends.
-5. Tests: the call order (proved, restored, published); a refusal leaves the owner and the fence; Retry after a refusal; a three-member group where member 2 fails keeps all claims; a full group clears them together; a live role makes no call that changes state.
+- A test-role switch in `stop_resume.py` calls `state_backup_peer.restore_for_switch(member, destination, native_start=<encoded start proof>, account_home)` after `DESTINATION_PROVED` and before owner publication. On `BackupRefused` the switch stays pending, publishes no owner and keeps the fence; Retry calls the entry again. Live roles skip the call.
+- A group switch in `set_model.py` keeps each member claim while any member is pending. At a terminal group result, `moves.finish_profile_switch_group` clears the claims of all confirmed and rolled-back members under one lock and keeps pending requests. Retry of a saved result repeats the cleanup with no new write.
+- The Berth and shutdown CLI fixtures pass a native start proof and a private peer revision to the real restore entry.
 
 **Files:**
 
-- `scripts/agents/stop_resume.py`, `scripts/agents/set_model.py` — impl.
-- `scripts/agents/test_stop_resume.py`, `scripts/agents/test_set_model.py` — test.
+- `scripts/agents/stop_resume.py`, `scripts/agents/set_model.py`, `scripts/accounts/moves.py` — the code.
+- `scripts/agents/test_stop_resume.py`, `scripts/agents/test_set_model.py`, `scripts/accounts/test_moves.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/direct/test_phase_reservation.py` — tests.
 
-**Workers:** 2 writers
+**Binds later work:**
 
-- `impl` — hub: `scripts/agents/stop_resume.py`. Own the files marked impl.
-- `test` — opens as impl. Own the files marked test.
-
-**Constraints from prior phases:** merge pugsley's 3b tip first. Live roles keep the 0f87c0ce99 behavior. Add no new check or refusal for live roles.
-
-**Acceptance gate:** The five test groups in Spec 5 pass. Run the affected gate.
+- pugsley 3c (pugsley-w3c) fixes three restore entry defects: worker-only groups, a unit switch into its own open run, and a row lock held during import. gomez merges that tip.
+- Minor, deferred: after a restore refusal, Retry with a missing destination pane and stop proof rolls back and releases the fence (`stop_resume.py:1617`).
 
 ### Phase 11 — Repair the phase 9 producer review  · status: done
 
@@ -353,28 +339,15 @@ familyplan 21:29 EST Dec 7, brain review of 38dde6dc7e: "fix these and only thes
 
 ### Phase 12 — Make the preview key equal the written key  · status: done
 
-**Depends on:** Phase 11 (45f70a88e8)
-
 familyplan 22:20 EST Dec 7: brain's go for Phases 9 and 11 (natemerge order 21) with two notes, no block.
 
-#### Work Order
+#### As-built
 
-**Goal:** The `set-model` preview names the same registry key that the write uses.
-
-**Spec:**
-
-1. `scripts/agents/set_model.py` `_preview_key` (near 817) removes `.model` when `[roles]` is absent, but the first named row is written as `<key>.model`. Derive the preview key from the same address function the writer uses, so the preview key always equals the written key. A role default on an installed file keeps its installed key, so the 0f87c0ce99 `designer` dry-run JSON and preview ID stay the same.
-2. Tests: a first named row on an installed file previews and writes `<key>.model`; a role default on an installed file previews and writes the installed key; a `[roles]` file previews and writes `<key>.model`.
-3. Note 2 (no old-form `[roles]` row in any test-role registry copy) was checked by the director on Dec 7 22:25 EST: none of the 7979 `models.conf` copies on natedev has a `[roles]` row. No code change.
+- `scripts/agents/set_model.py` `_preview_key` takes the key from the prepared write. The preview key always equals the written key: a first named row is `<key>.model` on an installed file and on a `[roles]` file; a role default on an installed file keeps its installed key.
+- The installed `designer` dry-run JSON and preview ID equal 0f87c0ce99.
+- No `models.conf` copy on natedev (7979 checked Dec 7 22:25 EST) has a `[roles]` row.
 
 **Files:**
 
-- `scripts/agents/set_model.py` — impl.
-- `scripts/agents/test_set_model.py` — test.
-
-**Workers:** 2 writers
-
-- `impl` — hub: `scripts/agents/set_model.py`. Own the files marked impl.
-- `test` — opens as impl. Own the files marked test.
-
-**Acceptance gate:** The three cases in Spec 2 pass; the installed `designer` dry-run JSON and preview ID equal 0f87c0ce99; the affected gate passes.
+- `scripts/agents/set_model.py` — the fix.
+- `scripts/agents/test_set_model.py` — the three preview cases.

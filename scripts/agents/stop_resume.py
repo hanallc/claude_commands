@@ -1480,7 +1480,8 @@ def profile_switch_is_fenced(row: StaffRow, operation: str) -> bool:
     return ProfileSwitchJournal.read(_profile_switch_path(operation, row.id), row).step is not ProfileSwitchStep.ADMITTED
 
 
-def _admit_profile_switch(row: StaffRow, request: moves.MemberMoveRequest) -> moves.MemberMoveClaim:
+def admit_profile_switch(row: StaffRow, request: moves.MemberMoveRequest) -> moves.MemberMoveClaim:
+    """Admit a switch or recover its existing claim."""
     claims = moves.read_member_move_claims(row.id)
     if isinstance(claims.admitted, moves.MemberMoveClaim):
         if claims.admitted.request == request:
@@ -1496,7 +1497,7 @@ def _admit_profile_switch(row: StaffRow, request: moves.MemberMoveRequest) -> mo
 def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_registry.LaunchSettings, account: str,
                    operation: str, revision: str, original: models_registry.LaunchSettings, *,
                    publish_profile: Callable[[], object], verify_profile: Callable[[], None],
-                   restore_profile: Callable[[], None], pin_account: bool = False
+                   restore_profile: Callable[[], None], pin_account: bool = False, retain_claim: bool = False
                    ) -> ProfileSwitchConfirmed | ProfileSwitchPending | ProfileSwitchRolledBack:
     """Fence one admitted test owner and reconcile its destination and work receipt."""
     from scripts.agents import restart
@@ -1511,18 +1512,20 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
         if journal.step in (ProfileSwitchStep.WORK_CONFIRMED, ProfileSwitchStep.ROLLED_BACK):
             current = staff.authority_snapshot().by_id(row.id)
             if current is not None and current.current_session == journal.destination:
-                admitted = moves.read_member_move_claims(row.id).admitted
-                if isinstance(admitted, moves.MemberMoveClaim) and admitted.request.operation == operation:
-                    if not moves.finish_member_move(row.id, admitted):
-                        return ProfileSwitchPending("the profile move claim changed before completion")
+                if not retain_claim:
+                    admitted = moves.read_member_move_claims(row.id).admitted
+                    if isinstance(admitted, moves.MemberMoveClaim) and admitted.request.operation == operation:
+                        if not moves.finish_member_move(row.id, admitted):
+                            return ProfileSwitchPending("the profile move claim changed before completion")
                 return (ProfileSwitchRolledBack(current, journal.reason) if journal.step is ProfileSwitchStep.ROLLED_BACK
                         else ProfileSwitchConfirmed(current))
             return ProfileSwitchPending("the confirmed destination changed")
         request = moves.MemberMoveRequest(operation, revision, account, moves.ProfileFamilyMove.SWITCH)
         work_path = path.with_suffix(".work.json")
         if journal.step is ProfileSwitchStep.ROLLBACK_RESERVED:
-            claim = _admit_profile_switch(source, request)
-            return _recover_profile_source(record, original, settings.kind, operation, path, journal, claim, restore_profile)
+            claim = admit_profile_switch(source, request)
+            return _recover_profile_source(record, original, settings.kind, operation, path, journal, claim,
+                                           restore_profile, retain_claim=retain_claim)
         launch = restart.prepare_profile_switch(row, record, settings, account, operation)
         if journal.step is ProfileSwitchStep.ADMITTED:
             if not isinstance(source.ownership, staff.RecordedOwnership):
@@ -1533,7 +1536,7 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
                                              started_at=journal.started)
                 journal = replace(journal, source=source)
             journal.save(path)
-        claim = _admit_profile_switch(source, request)
+        claim = admit_profile_switch(source, request)
         if journal.step is ProfileSwitchStep.ADMITTED:
             try:
                 work = cast(restart.ProfileWorkState, json.loads(work_path.read_text(encoding="utf-8")))
@@ -1603,12 +1606,14 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
             destination = restart.start_profile_destination(launch, journal.pane, client, started_at=journal.started)
         except restart.ProfileDestinationNotStarted as error:
             return _recover_profile_source(record, original, settings.kind, operation, path,
-                                           replace(journal, reason=str(error)), claim, restore_profile)
+                                           replace(journal, reason=str(error)), claim, restore_profile,
+                                           retain_claim=retain_claim)
         except restart.ProfileDestinationRejected as error:
             if error.identity == fenced.current_session or (journal.destination and error.identity != journal.destination):
                 raise ValueError("the failed destination does not match the saved switch") from error
             return _recover_profile_source(record, original, settings.kind, operation, path,
-                replace(journal, destination=error.identity, reason=str(error)), claim, restore_profile)
+                replace(journal, destination=error.identity, reason=str(error)), claim, restore_profile,
+                retain_claim=retain_claim)
         except herdr_types.HerdrFailure as error:
             if error.code != "pane_not_found":
                 raise
@@ -1616,7 +1621,8 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
                                                       herdr.StoppedConversation):
                 return ProfileSwitchPending("the missing destination pane has no stop proof")
             return _recover_profile_source(record, original, settings.kind, operation, path,
-                                           replace(journal, reason=str(error)), claim, restore_profile)
+                                           replace(journal, reason=str(error)), claim, restore_profile,
+                                           retain_claim=retain_claim)
         if destination.identity == fenced.current_session or (journal.destination and destination.identity != journal.destination):
             raise ValueError("the destination does not match the saved switch")
         journal = replace(journal, destination=destination.identity, step=ProfileSwitchStep.DESTINATION_PROVED)
@@ -1625,6 +1631,11 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
             if moves.read_member_move_claims(row.id).admitted != claim:
                 return ProfileSwitchPending("the profile move claim changed before the Berth binding")
             phase_reservation.bind_phase_handoff(fenced, destination.identity, operation, handoff)
+        if is_test_role(fenced.name):
+            from scripts.backup import state_backup_peer
+
+            state_backup_peer.restore_for_switch(member=fenced.id, destination=destination.identity,
+                                                 native_start=destination.proof.encode(), account_home=launch.home.path)
         if isinstance(launch.admission, worker_admission.WorkerStartAllowed) and row.current_session == fenced.current_session:
             published = worker_admission.publish_switch_worker(launch.admission, fenced, destination.identity,
                                                                 destination.proof, launch_home=launch.home).row
@@ -1639,7 +1650,7 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
             return ProfileSwitchPending(f"continuation unconfirmed: {outcome.reason}")
         shutdown_record.forget_moved(published.id)
         replace(journal, step=ProfileSwitchStep.WORK_CONFIRMED).save(path)
-        if not moves.finish_member_move(row.id, claim):
+        if not retain_claim and not moves.finish_member_move(row.id, claim):
             return ProfileSwitchPending("the profile move claim changed before completion")
         return ProfileSwitchConfirmed(published)
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure,
@@ -1649,7 +1660,7 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
 
 def _recover_profile_source(record: StaffSnapshot, original: models_registry.LaunchSettings, failed_family: staff.NativeFamily,
                             operation: str, path: Path, journal: ProfileSwitchJournal, claim: moves.MemberMoveClaim,
-                            restore_profile: Callable[[], None],
+                            restore_profile: Callable[[], None], *, retain_claim: bool,
                             ) -> ProfileSwitchRolledBack | ProfileSwitchPending:
     """Recover the original native session after a definite destination failure."""
     from scripts.agents import restart
@@ -1715,7 +1726,7 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
         return ProfileSwitchPending(f"continuation unconfirmed: {outcome.reason}")
     shutdown_record.forget_moved(published.id)
     replace(journal, step=ProfileSwitchStep.ROLLED_BACK, destination=recovered.identity).save(path)
-    if not moves.finish_member_move(source.id, claim):
+    if not retain_claim and not moves.finish_member_move(source.id, claim):
         return ProfileSwitchPending("the profile move claim changed before completion")
     return ProfileSwitchRolledBack(published, journal.reason)
 

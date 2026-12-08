@@ -21,6 +21,7 @@ from typing import ClassVar, cast, override
 from unittest.mock import patch
 
 from scripts.accounts import accounts, moves, role_map, worker_names
+from scripts.backup import state_backup, state_backup_peer
 from scripts.agents import member_launch, pane_record, remote, restart, set_model, shutdown, stop_resume, test_stop_resume, worker_lifecycle
 from scripts.herdr import herdr, herdr_types
 from scripts.lib import conf_fixture, models_registry, registry_rows
@@ -1110,11 +1111,167 @@ class SetModelTests(unittest.TestCase):
         self.assertEqual((owner.native_session, owner.family, owner.generation), (member.current_session, "claude", 2))
         self.assertEqual(registry_rows.values(self.registry.read_text())[("roles", key)], "claude:fable:high")
 
+    def test_worker_group_retains_all_switch_claims_until_the_group_succeeds(self) -> None:
+        self.check_worker_group_switch_claims(roll_back=False)
+
+    def test_worker_group_releases_all_switch_claims_after_one_member_rolls_back(self) -> None:
+        self.check_worker_group_switch_claims(roll_back=True)
+
+    def check_worker_group_switch_claims(self, *, roll_back: bool) -> None:
+        from scripts.accounts.test_accounts import PaneWorkerMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        machine = remote.local_machine()
+        at = datetime.now(timezone.utc)
+        workers: list[staff.StaffRow] = []
+        for number in range(1, 4):
+            worker = fixture.worker(f"i1716-gomez-10-group-{number}", live=False)
+            fixture.dispatch(worker, status="completed")
+            worker = staff.set_home(worker.id, staff.SessionHome(fixture.account_home("claude1")))
+            workers.append(staff.publish_owner(worker, worker.current_session, "claude", machine, started_at=at))
+        registry = fixture.root / "conf/models.conf"
+        _ = write_registry(registry, {"roles": {"worker.implement.model": "claude:opus:high"}},
+                           base_text=registry.read_text() + conf_fixture.APPROVED_MODEL_PROFILES)
+        self.write_cache("gpt-test")
+        _ = write_config_fixture(fixture.root / "conf/set_model.conf")
+        role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.", at.isoformat()))
+        scope = set_model.ProfileMoveScope("workers")
+        target = set_model.ProfileMoveTarget("gpt-test", "high", "codex2")
+        request = "i1716-gomez-10-group-request"
+        destinations = {row.id: staff.native_id(fixture_runtime_id(f"{row.name}-destination")) for row in workers}
+        proofs: dict[staff.StaffId, staff.NativeOwnerStart] = {}
+        imports: list[staff.StaffId] = []
+        resumed: list[staff.StaffId] = []
+        admitted_operations: list[str] = []
+        queued = moves.MemberMoveRequest(request + "-queued", "fixture revision", "codex1")
+        refused = True
+
+        def start(launch: restart.ProfileSwitchLaunch, pane: str, _client: herdr.Herdr, *,
+                  started_at: datetime) -> restart.ProvedSwitchDestination:
+            member = launch.member.id
+            proof = staff.NativeOwnerStart(launch.settings.kind, machine, started_at)
+            if launch.settings.kind == "claude":
+                self.assertEqual(member, workers[1].id)
+                return restart.ProvedSwitchDestination(workers[1].current_session, pane, proof)
+            if roll_back and refused:
+                if member == workers[0].id:
+                    for row in workers:
+                        _ = moves.queue_member_move(row.id, queued)
+                if member == workers[1].id:
+                    raise restart.ProfileDestinationNotStarted("Fixture member 2 destination did not start.")
+            self.assertEqual(proofs.setdefault(member, proof), proof)
+            return restart.ProvedSwitchDestination(destinations[member], pane, proof)
+
+        def restore(*, member: staff.StaffId, destination: staff.StaffId, native_start: str, account_home: Path) -> None:
+            self.assertEqual((destination, staff.NativeOwnerStart.decode(native_start), account_home),
+                             (destinations[member], proofs[member], fixture.account_home("codex2")))
+            self.assertIsInstance(staff.resolve_owner(staff.snapshot(), member), staff.OwnerFenced)
+            claim = moves.read_member_move_claims(member).admitted
+            assert isinstance(claim, moves.MemberMoveClaim), claim
+            admitted_operations.append(claim.request.operation)
+            if not roll_back or refused:
+                claims = [moves.read_member_move_claims(row.id).admitted for row in workers]
+                self.assertTrue(all(isinstance(item, moves.MemberMoveClaim) for item in claims), claims)
+                self.assertEqual({item.request.operation for item in claims if isinstance(item, moves.MemberMoveClaim)},
+                                 {claim.request.operation})
+            imports.append(member)
+            if member == workers[1].id and refused:
+                raise state_backup.BackupRefused("Fixture member 2 peer evidence is unavailable.")
+
+        def resume(launch: restart.ProfileSwitchLaunch, published: staff.StaffRow, _pane: str, source: staff.StaffRow,
+                   _family: staff.NativeFamily, _operation: str, since: datetime, _client: herdr.Herdr) -> herdr.PromptSubmitted:
+            identity = source.current_session if launch.settings.kind == "claude" else destinations[published.id]
+            self.assertEqual(published.current_session, identity)
+            resumed.append(published.id)
+            return herdr.PromptSubmitted(since)
+
+        def stop(identity: str, _family: str) -> stop_resume.Stopped:
+            return stop_resume.Stopped(identity, 123)
+
+        def reserve(launch: restart.ProfileSwitchLaunch, _client: herdr.Herdr) -> str:
+            return f"pane-{launch.member.name}"
+
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(stop_resume, "stop", side_effect=stop),
+              patch.object(restart, "profile_switch_pane", side_effect=reserve),
+              patch.object(restart, "start_profile_destination", side_effect=start),
+              patch.object(fixture.world, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
+              patch.object(restart, "resume_profile_work", side_effect=resume),
+              patch.object(state_backup_peer, "restore_for_switch", side_effect=restore),
+              patch.object(moves, "finish_profile_switch_group", wraps=moves.finish_profile_switch_group) as finish):
+            preview = accounts.preview_move(scope, target, request)
+            self.assertTrue(preview["eligible"], preview)
+
+            def submit() -> set_model.ProfileMoveResult:
+                return accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+
+            if roll_back:
+                terminal = submit()
+                self.assertEqual((terminal.exit_code, terminal.report.get("status")), (1, "rolled back"), terminal.report)
+                outcomes = {outcome["owner"]: outcome for outcome in terminal.report.get("members", [])}
+                self.assertEqual([outcomes[row.id]["status"] for row in workers], ["confirmed", "rolled back", "confirmed"])
+                self.assertIn("Fixture member 2 destination did not start.", outcomes[workers[1].id]["reason"])
+                operation = terminal.report.get("operation_id", "")
+                self.assertTrue(operation)
+                expected = {row.id: moves.MemberMoveRequest(operation, outcomes[row.id]["revision"], "codex2",
+                                                           moves.ProfileFamilyMove.SWITCH) for row in workers}
+                finish.assert_called_once_with(expected)
+                released = [moves.read_member_move_claims(row.id) for row in workers]
+                self.assertEqual([claims.admitted for claims in released], [moves.NoAdmittedMemberMove.NONE] * 3)
+                self.assertEqual([claims.pending for claims in released], [queued] * 3)
+                self.assertEqual(imports, [workers[0].id, workers[2].id])
+                self.assertEqual(resumed, [row.id for row in workers])
+                with patch.object(moves, "_write_member_move_claims", side_effect=AssertionError("Retry wrote the member claims.")):
+                    self.assertEqual(submit(), terminal)
+                self.assertEqual([moves.read_member_move_claims(row.id) for row in workers], released)
+                self.assertEqual(imports, [workers[0].id, workers[2].id])
+                self.assertEqual(resumed, [row.id for row in workers])
+
+                refused = False
+                next_request = request + "-next"
+                next_target = replace(target, account="")
+                next_preview = accounts.preview_move(scope, next_target, next_request)
+                self.assertTrue(next_preview["eligible"], next_preview)
+                next_result = accounts.apply_move(next_preview["preview_id"], next_request, scope=scope, target=next_target)
+                next_operation = next_result.report.get("operation_id", "")
+                self.assertTrue(next_operation)
+                self.assertNotEqual(next_operation, operation)
+                next_outcomes = {item["owner"]: item for item in next_result.report.get("members", [])}
+                self.assertEqual(set(next_outcomes), set(expected))
+                self.assertEqual(next_outcomes[workers[1].id]["status"], "confirmed", next_result.report)
+                self.assertEqual(imports, [workers[0].id, workers[2].id, workers[1].id])
+                self.assertEqual(admitted_operations, [operation, operation, next_operation])
+                return
+
+            pending = submit()
+            self.assertEqual((pending.exit_code, pending.report.get("status")), (1, "pending"), pending.report)
+            outcomes = {outcome["owner"]: outcome for outcome in pending.report.get("members", [])}
+            self.assertEqual([outcomes[row.id]["status"] for row in workers], ["confirmed", "pending", "confirmed"])
+            self.assertIn("Fixture member 2 peer evidence is unavailable.", outcomes[workers[1].id]["reason"])
+            self.assertEqual(resumed, [workers[0].id, workers[2].id])
+            finish.assert_not_called()
+            for row in workers:
+                claim = moves.read_member_move_claims(row.id).admitted
+                assert isinstance(claim, moves.MemberMoveClaim), claim
+                self.assertEqual(claim.request.operation, pending.report.get("operation_id"))
+            self.assertIsInstance(staff.resolve_owner(staff.snapshot(), workers[1].id), staff.OwnerFenced)
+            refused = False
+            confirmed = submit()
+            self.assertEqual((confirmed.exit_code, confirmed.report.get("status")), (0, "confirmed"), confirmed.report)
+            self.assertEqual(confirmed.report.get("operation_id"), pending.report.get("operation_id"))
+            self.assertEqual(submit(), confirmed)
+
+        self.assertEqual(imports, [*(row.id for row in workers), workers[1].id])
+        self.assertEqual(resumed, [workers[0].id, workers[2].id, workers[1].id])
+        for row in workers:
+            self.assertIs(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove.NONE)
+
     def test_f007_update_live_codex_directors_and_showrunners(self) -> None:
         roles: tuple[tuple[str, staff.Kind, str], ...] = (
             ("directors", "unit", "director"), ("showrunners", "showrunner", "showrunner"))
         for role, kind, key in roles:
-            with self.subTest(role=role):
+            with (self.subTest(role=role),
+                  patch.object(state_backup_peer, "restore_for_switch", side_effect=AssertionError("Restored a live role."))):
                 pane = self.row(key, FakePane("codex", "Fixture history"), kind)
                 self.assert_panes(self.invoke(role, "sol", panes=(pane,)), 0, "100 percent\n")
                 config = models_registry.parse_registry(self.registry.read_text())
