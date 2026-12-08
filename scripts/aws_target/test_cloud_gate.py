@@ -1621,6 +1621,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(worker.launch(self.folder, self.request, self.deployment), 'i-fixture')
         saved = cloud_gate.read(self.folder / 'launch.json')
         self.assertEqual((saved['instance'], saved['launched_at']), ('i-fixture', 1768435260))
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertEqual(booking.running_started_at, 1768435260)
         self.assertFalse(any('describe-instances' in args for args in self.fake.commands))
 
     def test_first_instance_check_fills_a_missing_launch_time(self) -> None:
@@ -1628,6 +1630,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         acceptance_ns = 1768435300_000_000_000
         checks = 0
         self.fake.launch_reply = {'Instances': [{'InstanceId': 'i-fixture'}]}
+        self.fake.state_reason = {'Code': 'Client.UserInitiatedShutdown'}
 
         def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
             nonlocal checks
@@ -1636,6 +1639,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.assertIn('i-fixture', arguments)
                 self.assertNotIn('launched_at', cloud_gate.read(path))
                 os.utime(path, ns=(acceptance_ns, acceptance_ns))
+            if 'terminate-instances' in arguments:
+                self.advance(2)
             return self.fake(arguments, **options)
 
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
@@ -1644,6 +1649,12 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(checks, 1)
         self.assertEqual(cloud_gate.read(path)['launched_at'], 1768435200)
         self.assertEqual(path.stat().st_mtime_ns, acceptance_ns)
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertEqual(booking.running_started_at, 1768435200)
+        self.assertEqual(booking.termination_observed_at, int(self.now))
+        self.assertEqual(booking.termination_reason_code, 'Client.UserInitiatedShutdown')
+        assert isinstance(booking.state, ledger.GateTerminated)
+        self.assertLess(booking.state.at, int(self.now))
 
     def test_live_price_timeout_keeps_hourly_rows_and_bounds_the_whole_read(self) -> None:
         worker, variants = self.live_price_fixture()

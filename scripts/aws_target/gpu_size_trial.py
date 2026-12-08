@@ -3400,6 +3400,10 @@ class PendingGpuLaunchTime:
     region: str
     instance: str
     report: dict[str, object]
+    attempt: str
+    book: ledger.CostLedger
+    clock: Callable[[], float]
+    first_running_saved: bool = False
 
 
 @final
@@ -3419,6 +3423,15 @@ class GpuLaunchTimeRecorder:
                         continue
                     if 'launched_at' not in pending.report:
                         launched_at = aws_timestamp(instance.get('LaunchTime'))
+                        state = instance.get('State')
+                        with suppress(OSError, ledger.LedgerUnavailable):
+                            if launched_at != 'unreported':
+                                pending.book.record_gate_running_start(pending.attempt, pending.instance, int(launched_at))
+                            elif (not pending.first_running_saved and isinstance(state, dict)
+                                  and ledger.mapping(cast(object, state)).get('Name') == 'running'):
+                                pending.book.record_gate_running_start(pending.attempt, pending.instance, int(pending.clock()))
+                                pending = replace(pending, first_running_saved=True)
+                                self.pending = pending
                         if launched_at == 'unreported':
                             continue
                         pending = replace(pending, report=dict(pending.report, launched_at=launched_at))
@@ -5636,14 +5649,16 @@ class GpuTrialWorker:
                 else:
                     launched = ledger.rows(reply, 'Instances')[0]
                     instance = ledger.text(launched, 'InstanceId')
-                    self.gates.book.resolve_gate(attempt, ledger.GateRunning(instance), instance_type=size)
+                    self.gates.book.resolve_gate(attempt, ledger.GateRunning(instance), instance_type=size,
+                                                running_started_at=cloud_gate.running_start(launched.get('LaunchTime')))
                     self.gates.record_launch(request, size, zone, 'launched')
                     report = gpu_launch_report(launched, instance, region, zone, size, offer, ranked_offers)
                     # The journal already has the location for cleanup.
                     with suppress(OSError):
                         cloud_gate.save(launch_path, report)
                     if 'launched_at' not in report:
-                        self.launch_times.pending = PendingGpuLaunchTime(launch_path, region, instance, report)
+                        self.launch_times.pending = PendingGpuLaunchTime(
+                            launch_path, region, instance, report, attempt, self.gates.book, self.gates.clock)
                     if isinstance(mode, HanaGpuRequest):
                         save_hana_capacity_round(folder, online, 'launched', self.gates.clock())
                         self.collect_nextest(box, request, online, poll_seconds, instance=instance)

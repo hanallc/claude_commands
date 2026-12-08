@@ -2986,6 +2986,13 @@ gpu_size_trial_lifetime_minutes=60
                 if launched_price:
                     expected['spot_price'] = {'usd_per_hour': launched_price, 'zone': launched_zone}
                 self.assertEqual(trial.read_json(box / 'launch.json'), expected)
+                booking, = self.book.gate_claim_reservations(attempt)
+                assert isinstance(booking.state, ledger.GateTerminated)
+                self.assertEqual(booking.termination_observed_at, booking.state.at)
+                if case in ('AWS launch time', 'first describe has the launch time'):
+                    self.assertEqual(booking.running_started_at, int(launched_at))
+                if case == 'AWS omits the launch time':
+                    self.assertIsNotNone(booking.running_started_at)
                 self.assertEqual(self.fake.events[start:].count('describe-spot-price-history'), 2)
                 self.assertEqual(sum(index >= start for index in self.fake.discoveries), 2)
 
