@@ -87,7 +87,7 @@ from scripts.accounts import outage_alerts
 if TYPE_CHECKING:
     from scripts.aws_target import gate_dispatch
     from scripts.build_targets.build_targets import MacDiskRecoveryRequest, MacDiskRecoveryState
-    from scripts.build_targets.mac_linux import EndProofSaved, GuestCleanupAlert, GuestSshIdentity, SavedGuestAttempt
+    from scripts.build_targets.mac_linux import EndProofSaved, GuestCleanupAlert, GuestSettings, GuestSshIdentity, SavedGuestAttempt
     from scripts.mac_test import eligibility, offload
     from scripts.mac_test.claim_state import ClaimScope, HeldClaim, RemoteJobClaim
     from scripts.production.gate_routes import SuiteMode
@@ -1928,6 +1928,15 @@ class MacLinuxProbeFailureEvidence(MacLinuxProbeEvidence):
 
 
 @dataclass(frozen=True)
+class GuestProbeAnswer:
+    """One Mac Linux guest probe answer that every run reads in a waiting pass."""
+    started_at: float
+    outcome: Literal["allowed", "backoff", "unavailable", "failed", "declined"]
+    reason: str = ""
+    answered: bool = False
+
+
+@dataclass(frozen=True)
 class GuestProbeOutage:
     """Measure the grace period in the current service process."""
 
@@ -1993,6 +2002,16 @@ class _ReadProviderPerKey:
 
 _MAC_HOST_PROBE_CYCLE: ContextVar[_MacHostProbeCycle | _ReadProviderPerKey] = ContextVar(
     "mac_host_probe_cycle", default=_ReadProviderPerKey())
+
+
+@dataclass
+class _GuestProbeCycle:
+    """The first key of a cycle probes the guest; every later key of the cycle reads that answer."""
+    answer: GuestProbeAnswer | None = None
+
+
+_GUEST_PROBE_CYCLE: ContextVar[_GuestProbeCycle | _ReadProviderPerKey] = ContextVar(
+    "guest_probe_cycle", default=_ReadProviderPerKey())
 
 
 class GuestProbeResult(Enum):
@@ -2212,6 +2231,9 @@ class HostEvidenceWorker:
             elif ready[0].destination.provider == "mac":
                 if not self._probe_mac_cycle(ready[0]):
                     return
+            elif is_mac_linux_guest(ready[0].destination):
+                if not self._probe_guest_cycle(ready[0]):
+                    return
             elif not self._probe(*ready):
                 return
 
@@ -2241,6 +2263,34 @@ class HostEvidenceWorker:
                     return False
         finally:
             _MAC_HOST_PROBE_CYCLE.reset(token)
+        return True
+
+    def _probe_guest_cycle(self, first: placement.HostEvidenceKey) -> bool:
+        """Probe the guest once and publish the answer for every key of the same guest (List 407 step 1).
+
+        Each run used to probe the guest itself. The queue now reads the guest once for all waiting runs.
+        """
+        with self.lock:
+            subscription = self.subscriptions.get(first)
+            if subscription is None:
+                return True
+            keys = {first: subscription}
+            keys.update({key: subscription for key, subscription in self.subscriptions.items()
+                         if (key.destination.host == first.destination.host
+                             and key.configuration_generation == first.configuration_generation
+                             and key.settings == first.settings)})
+        token = _GUEST_PROBE_CYCLE.set(_GuestProbeCycle())
+        try:
+            for key, subscription in keys.items():
+                with self.lock:
+                    if self.stopped.is_set():
+                        return False
+                    if self.subscriptions.get(key) is not subscription:
+                        continue
+                if not self._probe(key, subscription):
+                    return False
+        finally:
+            _GUEST_PROBE_CYCLE.reset(token)
         return True
 
     def _probe(self, key: placement.HostEvidenceKey, subscription: object) -> bool:
@@ -7151,7 +7201,7 @@ class AdmissionServer:
 
     def _read_mac_linux_guest(self, key: placement.HostEvidenceKey) -> placement.HostEvidence:
         from scripts.build_targets import mac_linux
-        from scripts.mac_test import mac_test, offload
+        from scripts.mac_test import mac_test
 
         started_at = self.clock.now()
         backoff = mac_linux_backoff(started_at)
@@ -7169,17 +7219,41 @@ class AdmissionServer:
             return placement.FreshHostEvidence(key, started_at, "",
                 placement.TemporaryExclusion("The configured SSH route names a different guest"))
         route = GuestProbeRoute(settings.ssh_hops, settings.guest_user)
+        answer = self._shared_guest_probe(settings, started_at)
+        if answer.outcome == "backoff":
+            return placement.FreshHostEvidence(key, answer.started_at, "", placement.TemporaryExclusion("mac_linux_backoff"))
+        if answer.outcome == "unavailable":
+            return placement.HostEvidenceUnavailable(key, answer.started_at, answer.reason)
+        if answer.outcome == "failed":
+            return MacLinuxProbeFailureEvidence(key, answer.started_at, "", declined, route=route)
+        if answer.outcome == "declined":
+            return MacLinuxProbeEvidence(key, answer.started_at, "", declined, route=route, probe_answered=answer.answered)
+        return MacLinuxProbeEvidence(key, answer.started_at, "", placement.AllowedHost(), route=route, probe_answered=True)
+
+    def _shared_guest_probe(self, settings: "GuestSettings", started_at: float) -> GuestProbeAnswer:
+        """Probe the guest once for every key of a guest probe cycle (List 407 step 1, List 563)."""
+        cycle = _GUEST_PROBE_CYCLE.get()
+        if not isinstance(cycle, _GuestProbeCycle):
+            return self._probe_guest(settings, started_at)
+        if cycle.answer is None:
+            cycle.answer = self._probe_guest(settings, started_at)
+        return cycle.answer
+
+    def _probe_guest(self, settings: "GuestSettings", started_at: float) -> GuestProbeAnswer:
+        from scripts.build_targets import mac_linux
+        from scripts.mac_test import offload
+
         try:
             if self.closing.is_set():
                 raise offload.CaptureStopped
             _ = mac_linux.read_guest_main(settings, wait_limit_seconds=mac_linux.GUEST_REF_TIMEOUT_SECONDS,
                                          runner=partial(offload.run_probe_ssh, errors="replace"), placement_probe=True)
         except mac_linux.GuestProbeBackoff:
-            return placement.FreshHostEvidence(key, started_at, "", placement.TemporaryExclusion("mac_linux_backoff"))
+            return GuestProbeAnswer(started_at, "backoff")
         except (mac_linux.GuestConnectDeadlineBeforeLaunch, OSError, ValueError) as error:
-            return placement.HostEvidenceUnavailable(key, started_at, str(error))
+            return GuestProbeAnswer(started_at, "unavailable", str(error))
         except (mac_linux.GuestConnectionFailed, subprocess.TimeoutExpired):
-            return MacLinuxProbeFailureEvidence(key, started_at, "", declined, route=route)
+            return GuestProbeAnswer(started_at, "failed")
         except mac_linux.GuestUnavailable as error:
             # A failed command can still prove that the guest answered. SSH exit 255 is ambiguous.
             # Exit 127 for a missing SSH client also clears the guard and keeps the slot held.
@@ -7189,10 +7263,10 @@ class AdmissionServer:
             answered = (message == "the guest main probe returned an invalid commit ID"
                         or message.startswith(prefix) and separator == ":"
                         and status.isascii() and status.isdecimal() and 0 < int(status) < 255)
-            return MacLinuxProbeEvidence(key, started_at, "", declined, route=route, probe_answered=answered)
+            return GuestProbeAnswer(started_at, "declined", answered=answered)
         except subprocess.SubprocessError as error:
-            return placement.HostEvidenceUnavailable(key, started_at, str(error))
-        return MacLinuxProbeEvidence(key, started_at, "", placement.AllowedHost(), route=route, probe_answered=True)
+            return GuestProbeAnswer(started_at, "unavailable", str(error))
+        return GuestProbeAnswer(started_at, "allowed", answered=True)
 
     def _observe_provider_execution(self, request: wire.PlacementRequest, destination: placement.PlacementDestination,
                                     claim_path: Path, record: RemoteJobClaim,

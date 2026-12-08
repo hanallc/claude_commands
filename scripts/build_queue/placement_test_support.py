@@ -385,5 +385,9 @@ class ManualEvidenceWorker(service.HostEvidenceWorker):
         _ = self._probe(*ready)
         return ready[0]
 
+    def probe_guest_cycle(self, key: placement.HostEvidenceKey) -> None:
+        if not self._probe_guest_cycle(key):
+            raise AssertionError("the guest probe stopped")
+
     def probe_mac(self, key: placement.HostEvidenceKey) -> None:
         _ = self._probe_mac_cycle(key)

@@ -881,6 +881,36 @@ class PlacementStatusTests(unittest.TestCase):
             self.assertNotIn(prior.reservation, fixture.server.slots)
             self.assertNotIn(younger.episode, fixture.server.reservations)
 
+    def test_runs_share_one_guest_probe_in_a_cycle(self) -> None:
+        """List 407 step 1: the queue probes the guest once, and every waiting run reads that answer."""
+        from scripts.build_queue.placement_test_support import (
+            ManualEvidenceWorker, PlacementFixture, mac_linux_candidate, mac_linux_fixture, placement_request,
+        )
+        from scripts.build_targets import mac_linux
+
+        with PlacementFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker):
+            _ = mac_linux_fixture(fixture)
+            guest = mac_linux_candidate()
+            keys: list[placement.HostEvidenceKey] = []
+            for session in ("first", "second"):
+                request = placement_request(fixture, session=OwningSession(session))
+                request = replace(request, constraints=replace(request.constraints, candidates=(guest,)))
+                waiting, = fixture.connect(request).replies()
+                assert isinstance(waiting, wire.PlacementWait), waiting
+                keys.append(fixture.server.host_evidence_key(request, guest.destination))
+            worker = fixture.server.host_targets["ssh", "mac-linux"]
+            assert isinstance(worker, ManualEvidenceWorker)
+            fixture.server.host_probe = fixture.read_host_evidence
+
+            with mock.patch.object(mac_linux, "read_guest_main", return_value=mac_linux.EmptyGuestMain()) as probe:
+                worker.probe_guest_cycle(keys[0])
+            probe.assert_called_once()
+            first, second = (worker.evidence(key) for key in keys)
+            assert isinstance(first, service.MacLinuxProbeEvidence), first
+            assert isinstance(second, service.MacLinuxProbeEvidence), second
+            self.assertEqual((first.eligibility, second.eligibility), (placement.AllowedHost(), placement.AllowedHost()))
+            self.assertEqual(first.observed_at, second.observed_at)
+
     def test_mac_linux_placement_probe_shares_one_deadline_across_connect_retries(self) -> None:
         from scripts.build_queue.placement_test_support import (
             PlacementFixture, mac_linux_candidate, mac_linux_fixture, placement_request,
