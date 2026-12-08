@@ -53,9 +53,9 @@ The tool checks the archive SHA-256 before it extracts files. It refuses absolut
 
 ## Test-role peer backup
 
-Run the peer commands from the Mac backup sender. Use the unit's recorded work order and the four continuing test staff IDs.
+Run the peer commands from the member host. Use the unit's recorded work order and the four continuing test staff IDs.
 
-The Mac stores peer archives under `~/backups/<linux-alias>/test-role-state`. The tool reads the Linux alias from `config/machines.conf`.
+The Mac stores peer archives under `~/backups/<source-alias>/test-role-state`. The tool reads the workstation aliases from `config/machines.conf`. Each source has its own revision sequence.
 
 ```sh
 ~/.claude/scripts/lib/py ~/.claude/scripts/backup/state_backup_peer.py peer-export \
@@ -71,13 +71,23 @@ The Mac stores peer archives under `~/backups/<linux-alias>/test-role-state`. Th
 
 Pass `--operation` to `peer-export` to stage one revision under the admitted switch claim. Pass the same ID to `peer-restore` to select that operation. Workers of one test unit can export under their own claims. Their director does not need a claim. A managed export includes the saved catch-up context. An unfenced export skips transcript reads.
 
+Managed export reads claims, run files, and transcripts on the member host. It stages the revision on that host. Separate locks protect staging and copying.
+
+The staff authority writes the owner fences and publishes owners. When the member host owns the staff record, it takes row locks for these writes. On a peer, the staff API sends conditional writes to the authority without holding the local row locks.
+
+Call `preflight_for_switch` with the selected staff IDs before the first fence or stop. Preflight checks the selection, the source run, and the saved assignments. It checks peer reachability when the recorded launch host differs from the source host. Preflight writes no files and takes no claim.
+
+After all selected members stop, call `state_backup_peer.export_for_switch` with the operation ID and staff IDs. Both checks return immediately for a selection of only live roles or unknown IDs. They refuse a selection that mixes test roles with live roles or unknown IDs. They also refuse a test worker whose unit director is a live role. Start the destinations after the export succeeds. The export reads work orders from the recorder passes. An operation with no open run exports only the member files.
+
+Run both switch entries on the member host for a same-host switch. The export stages the revision locally and returns without contacting the backup peer. A retry reuses the staged revision. A later peer export or `peer-copy` sends the queued revisions in order. A known cross-host export still copies the revision before it returns.
+
 The switch can use `state_backup_peer.restore_for_switch` after it records `DESTINATION_PROVED`. The entry takes the member's staff ID, the new native ID, the encoded `NativeOwnerStart`, and the proved account home. It returns immediately for live roles or unknown member IDs.
 
-For a test role, the entry checks the admitted claim and the switch journal. The Mac verifies the archive bytes and checksum. If the local queue is missing, the entry fetches the archive from the Mac.
+For a test role, the entry checks the admitted claim and the switch journal. It compares the source host in the journal with the proved destination host. On the same host, restore checks the local archive's SHA-256 checksum and predecessor chain. For a cross-host switch, it uses the peer's verified revision list. It fetches the archive from the peer if necessary.
 
-The test unit's open run must match the saved run ID. A same-host switch can import into that unit's original open run. All other restores require a separate destination outside the source run. The restore imports assignments, work orders, phase mappings, and staff inbox messages. It preserves accepted deliveries and newer inbox entries.
+The test unit's open run must match the saved run ID. A same-host switch can import into that unit's original open run. All other restores require a separate destination outside the source run. The restore imports assignments, work orders, and phase mappings. It preserves accepted deliveries.
 
-For a worker-only revision, each worker can publish after its own destination proves live. The restore checks a Mac process over the same SSH route as the archive. The backup lock serializes import and publication. The restore takes the member's row lock for publication and rechecks the claim generations under the shared claim lock. A published member with a finished claim counts as restored. A failed check raises `BackupRefused` and leaves the affected destination fenced.
+A member-only revision restores delivery evidence without opening a recorder run. For a switch export or a worker-only revision, `restore_for_switch` publishes each owner after it proves that member's destination. Managed `peer-restore` proves all members before it publishes any owner. The restore checks a Mac process over the same SSH route as the archive. The backup lock serializes import and publication. The restore rechecks the claim generations under the shared claim lock before publication. A published member with a finished claim counts as restored. A completed rollback leaves the original owner active and allows the other members to restore. A failed check raises `BackupRefused` and leaves the affected destination fenced.
 
 ## NixOS user service and timer
 
