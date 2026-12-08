@@ -10,9 +10,11 @@ import signal
 import stat
 import subprocess
 import sys
+from typing import cast
+from unittest import TestCase, mock
 
 from scripts.buildlog.store import host_name
-from scripts.lib import conf
+from scripts.lib import build_folders, conf
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment, write_fixture_git_config
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint import memory_test_support
@@ -26,6 +28,22 @@ class CopyTestConfiguration:
     settings: Path
     machine: str
     environment: Mapping[str, str]
+
+
+def fixture_live_build_root(test: TestCase, root: Path) -> Path:
+    """Give the test a private home, configuration, and live build root."""
+    home = root / "home"
+    live = home / "build"
+    config = home / ".claude" / "config"
+    machine = "linux-guest"
+    write_private_build_roots(config / "build_folders.conf", home, machine)
+    _ = cast(object, test.enterContext(mock.patch("socket.gethostname", return_value=machine)))
+    _ = cast(object, test.enterContext(mock.patch.dict(os.environ, {
+        **config_environment(config),
+        "HOME": str(home),
+        build_folders.TEST_LIVE_BUILD_ROOT_ENV: str(live),
+    })))
+    return live
 
 
 def write_private_build_roots(settings: Path, root: Path, machine: str) -> None:

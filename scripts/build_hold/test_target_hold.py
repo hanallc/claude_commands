@@ -10,7 +10,9 @@ from unittest import mock
 import unittest
 
 from scripts.mac_test.test_target_state import IsolatedTargetState, SCRIPTS, TARGET_NAMES, build_hold
+from scripts.build_hold.build_hold_test_support import fixture_hold_main
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
+from scripts.build_hold.build_hold_test_support import FUTURE_RELEASE_ETA
 
 ORIGINAL_RUN = subprocess.run
 ORIGINAL_POPEN = subprocess.Popen
@@ -39,7 +41,7 @@ class TargetHoldTests(IsolatedTargetState):
         output, errors = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(errors):
             try:
-                status = build_hold.main(arguments)
+                status = fixture_hold_main(arguments)
             except SystemExit as error:
                 status = error.code if isinstance(error.code, int) else 1
         return subprocess.CompletedProcess(arguments, status, output.getvalue(), errors.getvalue())
@@ -69,7 +71,7 @@ class TargetHoldTests(IsolatedTargetState):
                      mock.patch.object(build_hold, "print_hold_audit"), \
                      mock.patch.object(build_hold, "record_hold_event"):
                     result = self.invoke_hold([action, *selection, "--holder", "alice", "--for", "inspect local",
-                                               "--release-eta", "23:59", "--zone", "Etc/GMT+12",
+                                               *FUTURE_RELEASE_ETA,
                                                "--proc-root", str(self.root / "proc")])
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     path = self.root / "holders" / build_hold.holder_of("alice").key

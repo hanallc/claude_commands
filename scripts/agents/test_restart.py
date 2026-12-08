@@ -615,18 +615,21 @@ class SessionLaunchTests(RestartTestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         registry = root / "models.conf"
         _ = write_registry(registry)
+        _ = (root / "cli.conf").write_text("[interactive]\n")
         snapshot_key = models_registry.OPERATION_ENVIRONMENT[0]
+        fixture = {"CONF_DIR": str(root), "MODELS_CONFIG_FILE": str(registry),
+                   "MODELS_CONFIG_TIER_ONLY": "1", snapshot_key: ""}
+        expected = models_registry.launch_configuration(fixture).environment({})
         directories = [str(root / "postmaster"), str(root / "second plugin")]
         entry = pane_record.launch("w1:p2", "saved", str(root), {},
             ["claude", "--plugin-dir", directories[0], "--plugin-dir=" + directories[1]])
         with (patch.object(pane_record, "RECORD_DIR", root / "panes"),
               patch.object(restart, "named_account_environment", return_value={"CLAUDE_CONFIG_DIR": "/account"}),
-              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), snapshot_key: ""})):
+              patch.dict(os.environ, fixture)):
             pane_record.write("agents", entry)
             kind, environment, arguments = restart.session_launch("saved", "current-name")
         self.assertEqual(kind, "claude")
-        self.assertEqual(environment, {"CLAUDE_CONFIG_DIR": "/account",
-                                       snapshot_key: json.dumps([str(registry), registry.read_text()])})
+        self.assertEqual(environment, {**expected, "CLAUDE_CONFIG_DIR": "/account"})
         parsed = pane_record.parse_claude_arguments(["claude", *arguments])
         self.assertEqual(parsed.plugin_directories, tuple(directories))
         self.assertEqual(parsed.values["--resume"], "saved")
@@ -1363,6 +1366,7 @@ class RestartTests(RestartTestCase):
                                                      "AGENT_NOTES_DIR": str(self.root / "notes"),
                                                      "CODEX_HOME": str(self.root / ".codex"),
                                                      "CLAUDE_CONFIG_DIR": str(config)})))
+        _ = os.environ.pop(code_mode.CODE_MODE_ENV, None)
         seed_restart_accounts(self.root)
         settings = config / ".claude.json"
         fields = cast(dict[str, object], json.loads(settings.read_text()))
@@ -2760,11 +2764,13 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
             write_text_atomic(source, "".join(json.dumps({"type": role, "message": {"role": role, "content": text}}) + "\n"
                 for role, text in (("user", line), ("assistant", f"The report is ready.\nDONE {dispatch}"))))
 
-            def recover_after_send(row: staff.StaffRow, parent: staff.StaffRow, path: Path,
-                                   hold: worker_panes.WorkerLockHold, *, record: staff.StaffSnapshot,
-                                   pane: worker.CloseCompletedPane | worker.KeepCompletedPane) -> worker.CompletionRecovery:
+            def recover_after_send(
+                row: staff.StaffRow, parent: staff.StaffRow, path: Path,
+                hold: worker_panes.WorkerLockHold, *, record: staff.StaffSnapshot,
+                pane: worker_panes.CloseCompletedPane | worker_panes.KeepCompletedPane,
+            ) -> worker.CompletionRecovery:
                 send.assert_called_once()
-                self.assertIs(pane, worker.KeepCompletedPane.KEEP)
+                self.assertIs(pane, worker_panes.KeepCompletedPane.KEEP)
                 result = recover(row, parent, path, hold, record=record, pane=pane)
                 self.assertIs(result, worker.CompletionRecovery.WAITING_ON_RUNS)
                 return result
@@ -4576,7 +4582,12 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                     member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
                     del configured
                     _ = client
-                    del session, destination, prepared, kind, arguments, timeout, agent, reported_unknown, codex
+                    del session, destination, prepared, kind, arguments, timeout, reported_unknown, codex
+                    if agent == held.name:
+                        assert isinstance(opening, herdr.OpeningPrompt)
+                        self.assertIn("You are paused:", opening.text)
+                        return herdr.AgentLaunched("w1:p1", herdr.PromptSubmissionNotRequired())
+                    self.assertEqual(agent, row.name)
                     if isinstance(opening, herdr.OpeningPrompt):
                         _ = opening.before_prompt(herdr.SessionTranscript(home, native_id))
                     message = (opening.text if isinstance(opening, herdr.OpeningPrompt) else
@@ -4613,11 +4624,13 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                           ["--resume" if family == "claude" else "resume", str(row.current_session)])),
                       patch.object(accounts, "configured_launch_account", return_value=account),
                       patch.object(worker, "restore", side_effect=restore_worker),
-                      patch.object(herdr, "launch_prepared_agent", side_effect=launched),
+                      patch.object(herdr, "launch_prepared_agent", side_effect=launched) as launch,
                       patch.object(time, "monotonic", side_effect=lambda: now[0]),
                       patch.object(time, "sleep", side_effect=advance),
                       redirect_stdout(io.StringIO()) as output):
                     self.assertEqual(restart.restart(only=tuple(str(item.id) for item in requested)), 0)
+                expected_launches = [row.name, held.name] if transcript_case is TranscriptAfterRestart.HELD_AND_WORKER else [row.name]
+                self.assertCountEqual([attempt.kwargs["agent"] for attempt in launch.call_args_list], expected_launches)
                 lines = [line for line in output.getvalue().splitlines() if "restart check:" in line]
                 self.assertEqual(lines, ([f"{row.name}: restart check: {failure}"] if failure else []) +
                                  [f"restart check: {passed} of 1 directors resumed"])
