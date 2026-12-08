@@ -23,7 +23,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.accounts import accounts, moves, pane_moves, role_map, unit_watchdog
-from scripts.agents import catch_up, stop_resume
+from scripts.agents import catch_up, pane_record, stop_resume
 from scripts.agents.stop_results import ClaudeUp, shutdown_state_root
 from scripts.backup import state_backup, state_backup_peer
 from scripts.backup.state_backup import ALERT_KEY, READ_BLOCK_SIZE, LastBackup, checksum_path
@@ -153,6 +153,8 @@ if os.environ.get("FIXTURE_PEER_DISCONNECTED"):
 if status := os.environ.get("FIXTURE_SSH_EXIT"):
     sys.exit(int(status))
 remote = shlex.split(sys.argv[-1])
+if remote == ["true"]:
+    sys.exit(0)
 if remote[:2] == ["$HOME/.claude/scripts/lib/py", "-c"]:
     pane, native, family = remote[-3:]
     fixtures = json.loads(Path(os.environ["FIXTURE_PEER_PROCESSES"]).read_text())
@@ -555,6 +557,10 @@ os.execvp("mv", sys.argv)
     def peer_archive(self, revision: int) -> Path:
         return self.root / "mac/backups/natedev/test-role-state" / state_backup_peer.revision_name(revision)
 
+    def staged_peer_archive(self, revision: int) -> Path:
+        name = state_backup_peer.revision_name(revision)
+        return self.state / "test-role-peer" / name.removesuffix(".tar.gz") / name
+
     def recorder_fixture(self, run: Path, unit: staff.StaffRow, reviewer: staff.StaffRow, key: pass_record.AssignmentRecoveryKey,
                          source: bool, recorded: pass_record.AssignmentDeliveryState) -> None:
         run.mkdir()
@@ -621,7 +627,7 @@ os.execvp("mv", sys.argv)
                 showrunner = replace(showrunner, doc=staff.LiveDoc("natedev", document))
                 unit = replace(unit, worktree=staff.PresentWorktree("natedev", checkout))
                 rows = (producer, showrunner, unit, reviewer)
-                staff_file = self.save_recovery_staff(rows)
+                _ = self.save_recovery_staff(rows)
                 instance = str(uuid4())
                 key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", instance, f"{instance}-2")
                 source, target = self.root / f"{family}-source", self.root / f"{family}-restore"
@@ -633,9 +639,6 @@ os.execvp("mv", sys.argv)
                 _ = worktree_file.write_bytes(worktree_bytes)
                 captured = pass_record.pass_slots(pass_record.read_state(source, resolve_staff=False))[key.slot]
                 self.assertEqual(captured["called_agent"], {"model": "saved-review-model", "effort": "high"})
-                inbox = staff_file.parent / "inbox" / f"{reviewer.id}.pending.json"
-                inbox.parent.mkdir(exist_ok=True)
-                _ = inbox.write_text('{"messages":["held review"]}', encoding="utf-8")
                 with patch.dict(os.environ, self.env, clear=True):
                     claims = moves.member_move_claim_folder()
                     claims.mkdir(parents=True, exist_ok=True)
@@ -657,7 +660,7 @@ os.execvp("mv", sys.argv)
                 self.assertEqual(assignment.artifacts[worktree_file].content, worktree_bytes)
                 self.assertEqual(sum(name.startswith("members/") for name in revision.files), 4)
                 member = state_backup_peer.read_object(revision.files[f"members/{reviewer.id}.json"], "member")
-                self.assertEqual(member["messages"], {"messages": ["held review"]})
+                self.assertNotIn("messages", member)
                 self.assertEqual(member["pending_request"], {"account": "codex2", "driver": "pane", "operation": "next", "revision": "2"})
                 self.assertIn(b'"operation": "first"', revision.files[f"members/{reviewer.id}.json"])
                 self.assertEqual(member["profiles"], [{"instance_id": instance, "agent": {
@@ -885,16 +888,13 @@ fixture-peer.hosts = fixture-peer
             home=staff.SessionHome(self.root / "private-account"),
             owner_receipts=(staff.OwnerReceipt(row.id, row.current_session, "claude", host, now),))
             for row, host in zip(rows, hosts, strict=True))
-        staff_file = self.save_recovery_staff(members)
+        _ = self.save_recovery_staff(members)
         _, _, unit, reviewer = members
         instance, operation = str(uuid4()), str(uuid4())
         key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", instance, f"{instance}-2")
         source, target = self.root / "fenced-source", self.root / "fenced-restore"
         self.recorder_fixture(source, unit, reviewer, key, True, pass_record.AssignmentDeliveryState.PREPARED)
         self.recorder_fixture(target, unit, reviewer, key, False, pass_record.AssignmentDeliveryState.PREPARED)
-        inbox = staff_file.parent / "inbox" / f"{reviewer.id}.pending.json"
-        inbox.parent.mkdir()
-        _ = inbox.write_text('{"messages":["saved fixture message"]}')
         fields = pass_record.object_dict(cast(object, json.loads(pass_record.state_path(source).read_text()))) or {}
         passed = pass_record.pass_slots(fields)[key.slot]
         delivery = pass_record.dispatch_delivery(passed)
@@ -968,7 +968,6 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
             revision = state_backup_peer.read_revision(archive)
             self.assertFalse(any(b"older fixture marker" in data for data in revision.files.values()))
             shutil.rmtree(source)
-            inbox.unlink()
 
             with patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("claude", (123,))):
                 incomplete = self.command(*restore)
@@ -1012,7 +1011,6 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
                     self.assertEqual((target / "phases/3/work-order.md").read_bytes(), b"Review the fixture work.")
                     self.assertEqual((target / "phases/3" / phase_reservation.STATE_FILE).read_bytes(),
                                      b'{"reservation_id":"fixture-only"}')
-                    self.assertEqual(json.loads(inbox.read_text()), {"messages": ["saved fixture message"]})
                     check_watchdogs("account move in progress")
                     checkpoints.append("publish")
                 return real_publish(row, native, proof, home=home)
@@ -1033,12 +1031,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
                     restored = self.command(*restore)
             self.assertEqual(restored.returncode, 0, restored.stderr)
             self.assertEqual(checkpoints, ["import", "publish"])
-            inbox.unlink()
             self.assertEqual(self.command(*restore).returncode, 0)
-            self.assertFalse(inbox.exists())
-            _ = inbox.write_text('{"messages":["new fixture message"]}')
-            self.assertEqual(self.command(*restore).returncode, 0)
-            self.assertEqual(json.loads(inbox.read_text()), {"messages": ["new fixture message"]})
             for row in members:
                 owner = staff.resolve_owner(staff.authority_snapshot(), row.id)
                 assert isinstance(owner, staff.StaffOwner)
@@ -1114,6 +1107,485 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         stop_resume.ProfileSwitchJournal(row, started, stop_resume.ProfileSwitchStep.DESTINATION_PROVED,
                                         pane=member, destination=destination).save(path)
         return path
+
+    def stop_switch_fixture(self, operation: str, started: datetime, members: tuple[staff.StaffRow, ...]) -> None:
+        request = moves.MemberMoveRequest(operation, "fixture revision", "codex1", moves.ProfileFamilyMove.SWITCH)
+        switch_folder = shutdown_state_root() / "profile-switches" / moves.native_row_key(operation)
+        for row in members:
+            _ = moves.queue_member_move(row.id, request)
+            self.assertIsInstance(moves.admit_member_move(row.id, request, request.revision), moves.MemberMoveClaim)
+            fenced = staff.fence_switch_owner(row)
+            stop_resume.ProfileSwitchJournal(fenced, started, stop_resume.ProfileSwitchStep.STOPPED).save(
+                switch_folder / moves.native_row_key(row.id))
+
+    def test_switch_export_refuses_a_test_worker_with_a_live_director(self) -> None:
+        self.use_private_recovery_config()
+        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3g")
+        run = self.root / "live-director-run"
+        run.mkdir()
+        live = replace(unit, name="fixture-live-director", run=staff.OpenRun(run))
+        record = self.save_recovery_staff((producer, showrunner, live, reviewer))
+        operation = str(uuid4())
+
+        with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
+              patch.object(state_backup_peer, "stage_revision", side_effect=AssertionError("staged a revision"))):
+            before = record.read_bytes()
+            with self.assertRaisesRegex(state_backup.BackupRefused, "worker with a live unit director"):
+                state_backup_peer.preflight_for_switch(members=(reviewer.id,))
+            self.assertEqual(record.read_bytes(), before)
+            self.assertFalse(moves.member_move_claim_folder().exists())
+            self.stop_switch_fixture(operation, datetime.now(UTC), (reviewer,))
+            before = record.read_bytes()
+            with self.assertRaisesRegex(state_backup.BackupRefused, "worker with a live unit director"):
+                state_backup_peer.export_for_switch(operation=operation, members=(reviewer.id,))
+            self.assertEqual(record.read_bytes(), before)
+            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), reviewer.id), staff.OwnerFenced)
+        self.assertFalse(self.ssh_log.exists())
+
+    def test_switch_export_skips_all_live_or_unknown_members_and_refuses_mixed_groups(self) -> None:
+        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3g")
+        live = replace(unit, name="fixture-live-director", ownership=reviewer.ownership)
+        record = self.save_recovery_staff((producer, showrunner, live, reviewer))
+        before = record.read_bytes()
+        unknown = staff.StaffId(str(uuid4()))
+
+        with (patch.dict(os.environ, self.env, clear=True),
+              patch.object(role_map, "is_role_map_host", side_effect=AssertionError("checked the role-map host")),
+              patch.object(state_backup_peer, "peer_destination", side_effect=AssertionError("read the peer"))):
+            selections = ((live.id,), (unknown,), (live.id, unknown))
+            for members in selections:
+                with self.subTest(members=members):
+                    state_backup_peer.preflight_for_switch(members=members)
+                    state_backup_peer.export_for_switch(operation=str(uuid4()), members=members)
+            for others, names in (((live.id,), live.name), ((unknown,), unknown),
+                                  ((live.id, unknown), f"{live.name}, {unknown}")):
+                members = (reviewer.id, *others)
+                with self.subTest(members=members):
+                    reason = f"the switch mixes test roles with live or unknown members: {names}"
+                    with self.assertRaisesRegex(state_backup.BackupRefused, reason):
+                        state_backup_peer.preflight_for_switch(members=members)
+                    with self.assertRaisesRegex(state_backup.BackupRefused, reason):
+                        state_backup_peer.export_for_switch(operation=str(uuid4()), members=members)
+        self.assertEqual(record.read_bytes(), before)
+        self.assertFalse(self.ssh_log.exists())
+
+    def test_mac_switch_exports_and_restores_on_the_member_host(self) -> None:
+        self.use_private_recovery_config()
+        _ = shutil.copyfile(ROOT / "config/catch_up.conf", self.root / "config/catch_up.conf")
+        self.env["USER_ZONE"] = "UTC"
+        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3g")
+        source_host = "mac"
+        run = self.root / "member-run"
+        unit = replace(unit, run=staff.OpenRun(run))
+        reviewer = replace(reviewer, ownership=staff.RecordedOwnership(1, "claude", source_host))
+        authority_file = self.save_recovery_staff((producer, showrunner, unit, reviewer))
+        member_file = self.root / "member" / "staff.json"
+        instance, operation = str(uuid4()), str(uuid4())
+        key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", instance, instance)
+        self.recorder_fixture(run, unit, reviewer, key, True, pass_record.AssignmentDeliveryState.PREPARED)
+        order = run / "phases/3/work-order.md"
+        original = order.read_bytes()
+        transcript = self.root / "member-transcript.jsonl"
+        _ = transcript.write_text('{"type":"user","message":{"content":"member fixture context"}}\n', encoding="utf-8")
+        request = moves.MemberMoveRequest(operation, "fixture revision", "codex1", moves.ProfileFamilyMove.SWITCH)
+        proof = staff.NativeOwnerStart("codex", source_host, datetime.now(UTC))
+        destination = staff.StaffId(str(uuid4()))
+        home = self.root / ".codex1"
+        owner_writes: list[str] = []
+
+        def role_map_transport(arguments: list[str], *, input_text: str | None = None,
+                               machine: str = staff.OWNER_MACHINE) -> object:
+            self.assertEqual(machine, role_map.ROLE_MAP_HOST)
+            self.assertIsInstance(staff.row_activity(reviewer.id), staff.RowAvailable)
+            with (patch.dict(os.environ, {"STAFF_FILE": str(authority_file)}),
+                  patch("socket.gethostname", return_value=machine), patch.object(staff, "is_owner", return_value=True)):
+                if arguments == ["show", "--snapshot", "--gzip"]:
+                    return cast(object, json.loads(staff.authority_snapshot().encode()))
+                self.assertEqual(arguments[0], "owner-write")
+                assert input_text is not None
+                with patch("sys.stdin", StringIO(input_text)), redirect_stdout(StringIO()) as output:
+                    self.assertEqual(staff.main([*arguments, "--json"]), 0)
+                if arguments[1] in ("fence-switch", "publish-switch"):
+                    owner_writes.append(arguments[1])
+                return cast(object, json.loads(output.getvalue()))
+
+        linux_queue = self.root / "authority-queue"
+        linux_queue.mkdir()
+        with (patch.dict(os.environ, self.env, clear=True),
+              patch("socket.gethostname", return_value=role_map.ROLE_MAP_HOST)):
+            prior = state_backup_peer.stage_revision(linux_queue, {"file": b"authority backup"})
+            _ = state_backup_peer.copy_peer_revisions(linux_queue, state_backup_peer.peer_destination())
+        with (patch.dict(os.environ, {**self.env, "STAFF_FILE": str(member_file)}, clear=True),
+              patch("socket.gethostname", return_value=source_host),
+              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(staff, "is_owner", return_value=False),
+              patch.object(staff, "_remote", side_effect=role_map_transport),
+              patch.object(catch_up, "find_transcript", return_value=transcript) as find,
+              patch.object(state_backup_peer, "_foreground_account", return_value=str(home))):
+            _ = moves.queue_member_move(reviewer.id, request)
+            self.assertIsInstance(moves.admit_member_move(reviewer.id, request, request.revision), moves.MemberMoveClaim)
+            members = (reviewer.id,)
+            state_backup_peer.export_for_switch(operation=operation, members=members)
+            find.assert_called_once_with(f"session:{reviewer.current_session}")
+            queue = self.state / "test-role-peer"
+            archive, = state_backup_peer.queued_revisions(queue)
+            revision = state_backup_peer.read_revision(archive)
+            self.assertEqual(revision.files["work-orders/1.md"], original)
+            self.assertTrue(any(b"member fixture context" in content for content in revision.files.values()))
+            self.assertEqual(owner_writes, ["fence-switch"])
+            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), reviewer.id), staff.OwnerFenced)
+
+            order.unlink()
+            _ = self.prove_switch_fixture(reviewer.id, operation, proof.started_at, destination)
+            state_backup_peer.restore_for_switch(member=reviewer.id, destination=destination,
+                                                 native_start=proof.encode(), account_home=home)
+            self.assertEqual(order.read_bytes(), original)
+            owner = staff.resolve_owner(staff.authority_snapshot(), reviewer.id)
+            assert isinstance(owner, staff.StaffOwner), owner
+            self.assertEqual((owner.native_session, owner.generation), (destination, 2))
+            _ = state_backup_peer.copy_peer_revisions(queue, state_backup_peer.peer_destination())
+        self.assertEqual(owner_writes, ["fence-switch", "publish-switch"])
+        self.assertFalse(member_file.exists())
+        member_archive = self.root / "mac/backups" / source_host / "test-role-state" / archive.name
+        self.assertEqual(state_backup_peer.read_revision(member_archive), revision)
+        self.assertEqual(state_backup_peer.read_revision(self.peer_archive(1)), prior)
+
+    def test_switch_export_requires_a_claim_for_its_operation(self) -> None:
+        self.use_private_recovery_config()
+        producer, _, _, reviewer = self.staff_for_recovery("claude", phase="3e")
+        row = replace(producer, ownership=reviewer.ownership)
+        record = self.save_recovery_staff((row,))
+        operation = str(uuid4())
+
+        with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
+              patch.object(state_backup_peer, "stage_revision", side_effect=AssertionError("staged a revision"))):
+            before = record.read_bytes()
+            with self.assertRaisesRegex(state_backup.BackupRefused, "no admitted claim for the recovery operation"):
+                state_backup_peer.export_for_switch(operation=operation, members=(row.id,))
+            self.assertEqual(record.read_bytes(), before)
+
+            self.stop_switch_fixture(operation, datetime.now(UTC), (row,))
+            before = record.read_bytes()
+            with self.assertRaisesRegex(state_backup.BackupRefused, "no admitted claim for the recovery operation"):
+                state_backup_peer.export_for_switch(operation=str(uuid4()), members=(row.id,))
+            self.assertEqual(record.read_bytes(), before)
+        self.assertFalse(self.ssh_log.exists())
+
+    def test_cross_host_switch_requires_the_peer_and_retries_an_existing_revision(self) -> None:
+        self.use_private_recovery_config()
+        producer, _, _, reviewer = self.staff_for_recovery("claude", phase="3g")
+        row = replace(producer, ownership=reviewer.ownership, worktree=staff.PresentWorktree("mac", self.root))
+        record = self.save_recovery_staff((row,))
+        operation, destination = str(uuid4()), staff.StaffId(str(uuid4()))
+        proof = staff.NativeOwnerStart("codex", "mac", datetime.now(UTC))
+        home = self.root / ".codex1"
+        queue = self.state / "test-role-peer"
+        peer_processes = self.root / "cross-host-peer-processes.json"
+        self.env["FIXTURE_PEER_PROCESSES"] = str(peer_processes)
+
+        with patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"):
+            before = record.read_bytes()
+            with patch.dict(os.environ, {"FIXTURE_PEER_DISCONNECTED": "1"}):
+                with self.assertRaisesRegex(state_backup.BackupRefused, "the switch peer fixture-mac is unreachable"):
+                    state_backup_peer.preflight_for_switch(members=(row.id,))
+                self.assertEqual(record.read_bytes(), before)
+                self.assertFalse(moves.member_move_claim_folder().exists())
+                self.assertFalse(queue.exists())
+                self.stop_switch_fixture(operation, proof.started_at, (row,))
+                with self.assertRaisesRegex(state_backup.BackupRefused, "SSH to fixture-mac failed"):
+                    state_backup_peer.export_for_switch(operation=operation, members=(row.id,))
+                _ = self.prove_switch_fixture(row.id, operation, proof.started_at, destination)
+                with self.assertRaisesRegex(state_backup.BackupRefused, "peer revision verification failed"):
+                    state_backup_peer.restore_for_switch(member=row.id, destination=destination,
+                                                         native_start=proof.encode(), account_home=home)
+            archive, = state_backup_peer.queued_revisions(queue)
+            revision = state_backup_peer.read_revision(archive)
+            self.assertFalse(self.peer_archive(1).exists())
+            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), row.id), staff.OwnerFenced)
+
+            state_backup_peer.preflight_for_switch(members=(row.id,))
+            with patch.object(state_backup_peer, "stage_revision", side_effect=AssertionError("staged a second revision")):
+                state_backup_peer.export_for_switch(operation=operation, members=(row.id,))
+            self.assertEqual(state_backup_peer.queued_revisions(queue), [archive])
+            self.assertEqual(state_backup_peer.read_revision(self.peer_archive(1)), revision)
+            shutil.rmtree(archive.parent)
+            _ = peer_processes.write_text(json.dumps({row.id: [destination, proof.family, str(home)]}), encoding="utf-8")
+            state_backup_peer.restore_for_switch(member=row.id, destination=destination,
+                                                 native_start=proof.encode(), account_home=home)
+            owner = staff.resolve_owner(staff.authority_snapshot(), row.id)
+            assert isinstance(owner, staff.StaffOwner), owner
+            self.assertEqual((owner.native_session, owner.generation), (destination, 2))
+        self.assertFalse(self.send_log.exists())
+
+    def test_switch_export_and_restore_select_the_same_host_route(self) -> None:
+        self.use_private_recovery_config()
+        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3g")
+        local = replace(unit, ownership=reviewer.ownership, worktree=staff.PresentWorktree("NateDev.fixture", self.root))
+        remote = replace(producer, ownership=reviewer.ownership, worktree=staff.PresentWorktree("mac", self.root))
+        _ = self.save_recovery_staff((showrunner, local, remote))
+        home = self.root / ".codex1"
+        peer_processes = self.root / "switch-route-processes.json"
+        self.env["FIXTURE_PEER_PROCESSES"] = str(peer_processes)
+
+        with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
+              patch.object(state_backup_peer, "_foreground_account", return_value=str(home)) as foreground):
+            cases = ((local, "NateDev.fixture", False), (remote, "mac", True))
+            for number, (row, host, crosses_hosts) in enumerate(cases, 1):
+                with self.subTest(host=host):
+                    operation, destination = str(uuid4()), staff.StaffId(str(uuid4()))
+                    proof = staff.NativeOwnerStart("codex", host, datetime.now(UTC))
+                    self.stop_switch_fixture(operation, proof.started_at, (row,))
+                    state_backup_peer.export_for_switch(operation=operation, members=(row.id,))
+                    archive = self.staged_peer_archive(number)
+                    self.assertTrue(archive.is_file())
+                    self.assertEqual(self.peer_archive(number).exists(), crosses_hosts)
+                    _ = self.prove_switch_fixture(row.id, operation, proof.started_at, destination)
+                    if crosses_hosts:
+                        shutil.rmtree(archive.parent)
+                        _ = peer_processes.write_text(json.dumps({row.id: [destination, proof.family, str(home)]}))
+                    state_backup_peer.restore_for_switch(member=row.id, destination=destination,
+                                                         native_start=proof.encode(), account_home=home)
+                    owner = staff.resolve_owner(staff.authority_snapshot(), row.id)
+                    assert isinstance(owner, staff.StaffOwner), owner
+                    self.assertEqual((owner.native_session, owner.generation), (destination, 2))
+                    if not crosses_hosts:
+                        self.assertFalse(self.ssh_log.exists())
+                        foreground.assert_called_once_with(row.id, destination, proof.family)
+                    else:
+                        self.assertTrue(self.ssh_log.is_file())
+                        self.assertEqual(foreground.call_count, 1)
+
+    def test_switch_export_keeps_its_fence_when_staging_fails(self) -> None:
+        self.use_private_recovery_config()
+        producer, _, _, reviewer = self.staff_for_recovery("claude", phase="3f")
+        row = replace(producer, ownership=reviewer.ownership)
+        _ = self.save_recovery_staff((row,))
+        operation = str(uuid4())
+        request = moves.MemberMoveRequest(operation, "fixture revision", "codex1", moves.ProfileFamilyMove.SWITCH)
+        queue = self.state / "test-role-peer"
+
+        with patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"):
+            _ = moves.queue_member_move(row.id, request)
+            self.assertIsInstance(moves.admit_member_move(row.id, request, request.revision), moves.MemberMoveClaim)
+            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), row.id), staff.StaffOwner)
+            with (patch.object(state_backup_peer, "stage_revision", side_effect=OSError("fixture staging failure")),
+                  self.assertRaisesRegex(state_backup.BackupRefused, "fixture staging failure")):
+                state_backup_peer.export_for_switch(operation=operation, members=(row.id,))
+            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), row.id), staff.OwnerFenced)
+            self.assertEqual(state_backup_peer.queued_revisions(queue), [])
+            self.assertFalse(self.ssh_log.exists())
+
+            state_backup_peer.export_for_switch(operation=operation, members=(row.id,))
+            archive, = state_backup_peer.queued_revisions(queue)
+            revision = state_backup_peer.read_revision(archive)
+            scope = state_backup_peer.read_object(revision.files[state_backup_peer.RECOVERY_SCOPE], "recovery scope")
+            self.assertEqual(scope["operation"], operation)
+            self.assertFalse(self.peer_archive(1).exists())
+            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), row.id), staff.OwnerFenced)
+        self.assertFalse(self.send_log.exists())
+
+    def test_switch_export_refuses_a_row_change_during_export(self) -> None:
+        self.use_private_recovery_config()
+        producer, _, _, reviewer = self.staff_for_recovery("claude", phase="3e")
+        row = replace(producer, ownership=reviewer.ownership)
+        _ = self.save_recovery_staff((row,))
+        operation = str(uuid4())
+        new_home = staff.SessionHome(self.root / "changed-home")
+        real_export = state_backup_peer.export_member
+
+        def export_member(member: staff.StaffRow, profiles: list[dict[str, object]]) -> dict[str, object]:
+            saved = real_export(member, profiles)
+            _ = staff.set_home(member.id, new_home)
+            return saved
+
+        with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
+              patch.object(state_backup_peer, "export_member", side_effect=export_member) as exported):
+            self.stop_switch_fixture(operation, datetime.now(UTC), (row,))
+            with self.assertRaisesRegex(state_backup.BackupRefused, "staff or assignment changed during export"):
+                state_backup_peer.export_for_switch(operation=operation, members=(row.id,))
+            exported.assert_called_once()
+            changed = staff.authority_snapshot().by_id(row.id)
+            assert changed is not None
+            self.assertEqual(changed.home, new_home)
+            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), row.id), staff.OwnerFenced)
+        self.assertFalse(self.ssh_log.exists())
+        self.assertFalse(self.peer_archive(1).exists())
+
+    def test_switch_export_and_restore_a_producer_without_an_open_run(self) -> None:
+        self.use_private_recovery_config()
+        producer, _, _, _ = self.staff_for_recovery("claude", phase="3d")
+        now = datetime.now(UTC)
+        receipt_id = str(uuid4())
+        producer = replace(producer, worktree=staff.PresentWorktree("natedev", self.root),
+                           home=staff.SessionHome(self.root / ".claude3"),
+                           ownership=staff.RecordedOwnership(1, "claude", "natedev"),
+                           delivery_receipts={receipt_id: now})
+        _ = self.save_recovery_staff((producer,))
+        operation, destination = str(uuid4()), staff.StaffId(str(uuid4()))
+        proof = staff.NativeOwnerStart("codex", "natedev", now)
+        home = self.root / ".codex1"
+
+        with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
+              patch.object(state_backup_peer, "_foreground_account", return_value=str(home)),
+              patch.object(progress_history, "assignment_recovery_keys", side_effect=AssertionError("read a run")),
+              patch.object(progress_history, "has_peer_revision", side_effect=AssertionError("checked a run"))):
+            self.stop_switch_fixture(operation, now, (producer,))
+            state_backup_peer.export_for_switch(operation=operation, members=(producer.id,))
+            revision = state_backup_peer.read_revision(self.staged_peer_archive(1))
+            self.assertEqual(set(revision.files), {state_backup_peer.RECOVERY_SCOPE, f"members/{producer.id}.json"})
+            scope = state_backup_peer.read_object(revision.files[state_backup_peer.RECOVERY_SCOPE], "recovery scope")
+            self.assertNotIn("source_run", scope)
+            self.assertNotIn("assignments", scope)
+            self.assertNotIn("run_artifacts", scope)
+
+            fenced = staff.authority_snapshot().by_id(producer.id)
+            assert fenced is not None
+            self.assertEqual(fenced.ownership, staff.RecordedOwnership(1, "claude", "natedev", fenced=True))
+            _ = self.save_recovery_staff((replace(fenced, delivery_receipts={}),))
+            _ = self.prove_switch_fixture(producer.id, operation, now, destination)
+            state_backup_peer.restore_for_switch(member=producer.id, destination=destination, native_start=proof.encode(),
+                                                 account_home=home)
+            owner = staff.resolve_owner(staff.authority_snapshot(), producer.id)
+            assert isinstance(owner, staff.StaffOwner), owner
+            self.assertEqual((owner.native_session, owner.family, owner.generation), (destination, "codex", 2))
+            self.assertEqual(owner.row.run, staff.NoRun())
+            self.assertEqual(owner.row.delivery_receipts, {receipt_id: now})
+        self.assertFalse(self.send_log.exists())
+
+    def test_switch_export_for_a_group_without_an_open_run_restores_each_proved_member(self) -> None:
+        self.use_private_recovery_config()
+        producer, showrunner, _, _ = self.staff_for_recovery("claude", phase="3e")
+        ownership = staff.RecordedOwnership(1, "claude", "natedev")
+        rows = (replace(producer, ownership=ownership), replace(showrunner, ownership=ownership))
+        _ = self.save_recovery_staff(rows)
+        operation = str(uuid4())
+        proof = staff.NativeOwnerStart("codex", "natedev", datetime.now(UTC))
+        home = self.root / ".codex1"
+        identities = tuple(row.id for row in rows)
+
+        with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
+              patch.object(state_backup_peer, "_foreground_account", return_value=str(home))):
+            self.stop_switch_fixture(operation, proof.started_at, rows)
+            state_backup_peer.export_for_switch(operation=operation, members=identities)
+            with self.assertRaisesRegex(state_backup.BackupRefused, "export already uses this recovery operation"):
+                state_backup_peer.export_for_switch(operation=operation, members=(identities[0],))
+            for row in rows:
+                self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), row.id), staff.OwnerFenced)
+                destination = staff.StaffId(str(uuid4()))
+                _ = self.prove_switch_fixture(row.id, operation, proof.started_at, destination)
+                state_backup_peer.restore_for_switch(member=row.id, destination=destination, native_start=proof.encode(),
+                                                     account_home=home)
+                owner = staff.resolve_owner(staff.authority_snapshot(), row.id)
+                assert isinstance(owner, staff.StaffOwner), owner
+                self.assertEqual((owner.native_session, owner.generation), (destination, 2))
+            self.assertEqual(state_backup_peer.queued_revisions(self.state / "test-role-peer"), [self.staged_peer_archive(1)])
+        self.assertFalse(self.send_log.exists())
+
+    def test_switch_group_restores_the_second_member_after_the_first_rolls_back(self) -> None:
+        self.use_private_recovery_config()
+        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3e")
+        run = self.root / "group-run"
+        source_home = staff.SessionHome(self.root / ".claude1")
+        first = replace(reviewer, home=source_home)
+        second = replace(unit, run=staff.OpenRun(run), ownership=reviewer.ownership)
+        _ = self.save_recovery_staff((producer, showrunner, second, first))
+        instance, operation = str(uuid4()), str(uuid4())
+        key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), first.id, "review", instance, instance)
+        self.recorder_fixture(run, second, first, key, True, pass_record.AssignmentDeliveryState.PREPARED)
+        work_order = run / "phases/3/work-order.md"
+        original = work_order.read_bytes()
+        now = datetime.now(UTC)
+        proof = staff.NativeOwnerStart("codex", "natedev", now)
+        destination = staff.StaffId(str(uuid4()))
+        home = self.root / ".codex1"
+
+        with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
+              patch.object(state_backup_peer, "_foreground_account", return_value=str(home)),
+              patch("scripts.production.worker_admission.catch_up_context", return_value=b"private catch-up context"),
+              patch.object(progress_history, "restore_assignment", side_effect=AssertionError("imported the rolled back pass"))):
+            self.stop_switch_fixture(operation, now, (first, second))
+            state_backup_peer.export_for_switch(operation=operation, members=(first.id, second.id))
+            work_order.unlink()
+            fenced = staff.authority_snapshot().by_id(first.id)
+            assert fenced is not None
+            journal_path = (shutdown_state_root() / "profile-switches" / moves.native_row_key(operation)
+                            / moves.native_row_key(first.id))
+            journal = stop_resume.ProfileSwitchJournal.read(journal_path, fenced)
+            original_proof = staff.NativeOwnerStart("claude", "natedev", now)
+            rolled_back = staff.publish_switch_owner(fenced, first.current_session, original_proof, home=source_home)
+            _ = self.prove_switch_fixture(second.id, operation, now, destination)
+            with self.assertRaisesRegex(state_backup.BackupRefused, "saved owner identity changed"):
+                state_backup_peer.restore_for_switch(member=second.id, destination=destination,
+                                                     native_start=proof.encode(), account_home=home)
+            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), second.id), staff.OwnerFenced)
+            self.assertFalse(work_order.exists())
+
+            replace(journal, step=stop_resume.ProfileSwitchStep.ROLLED_BACK, destination=first.current_session,
+                    rollback_owner=fenced).save(journal_path)
+            state_backup_peer.restore_for_switch(member=second.id, destination=destination,
+                                                 native_start=proof.encode(), account_home=home)
+            claim = moves.read_member_move_claims(first.id).admitted
+            assert isinstance(claim, moves.MemberMoveClaim)
+            self.assertTrue(moves.finish_member_move(first.id, claim))
+            state_backup_peer.restore_for_switch(member=second.id, destination=destination,
+                                                 native_start=proof.encode(), account_home=home)
+            record = staff.authority_snapshot()
+            self.assertEqual(record.by_id(first.id), rolled_back)
+            owner = staff.resolve_owner(record, second.id)
+            assert isinstance(owner, staff.StaffOwner), owner
+            self.assertEqual((owner.native_session, owner.generation), (destination, 2))
+            self.assertEqual(work_order.read_bytes(), original)
+        self.assertFalse(self.send_log.exists())
+
+    def test_switch_export_derives_director_work_orders_and_replays_the_same_operation(self) -> None:
+        self.use_private_recovery_config()
+        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3d")
+        run = self.root / "director-open-run"
+        unit = replace(unit, run=staff.OpenRun(run), ownership=reviewer.ownership)
+        _ = self.save_recovery_staff((producer, showrunner, unit, reviewer))
+        instance, operation = str(uuid4()), str(uuid4())
+        key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", instance, instance)
+        self.recorder_fixture(run, unit, reviewer, key, True, pass_record.AssignmentDeliveryState.PREPARED)
+        order = run / "phases/3/work-order.md"
+        original = order.read_bytes()
+        proof = staff.NativeOwnerStart("codex", "natedev", datetime.now(UTC))
+        destination = staff.StaffId(str(uuid4()))
+        home = self.root / ".codex1"
+        real_stage = state_backup_peer.stage_revision
+
+        def stage(state: Path, files: Mapping[str, bytes]) -> state_backup_peer.VerifiedRevision:
+            self.assertIsInstance(staff.row_activity(unit.id), staff.RowAvailable)
+            return real_stage(state, files)
+
+        with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
+              patch.object(state_backup_peer, "_foreground_account", return_value=str(home))):
+            self.stop_switch_fixture(operation, proof.started_at, (unit,))
+            with patch.object(state_backup_peer, "stage_revision", side_effect=stage) as staged:
+                state_backup_peer.export_for_switch(operation=operation, members=(unit.id,))
+            staged.assert_called_once()
+            revision = state_backup_peer.read_revision(self.staged_peer_archive(1))
+            self.assertEqual(revision.files["work-orders/1.md"], original)
+            self.assertNotIn(f"members/{reviewer.id}.json", revision.files)
+            self.assertFalse(any(name.startswith("assignments/") for name in revision.files))
+            order.unlink()
+            journal = self.prove_switch_fixture(unit.id, operation, proof.started_at, destination)
+            state_backup_peer.restore_for_switch(member=unit.id, destination=destination, native_start=proof.encode(),
+                                                 account_home=home)
+            self.assertEqual(order.read_bytes(), original)
+            published = staff.resolve_owner(staff.authority_snapshot(), unit.id)
+            assert isinstance(published, staff.StaffOwner), published
+            self.assertEqual((published.native_session, published.generation), (destination, 2))
+            claim = moves.read_member_move_claims(unit.id).admitted
+            assert isinstance(claim, moves.MemberMoveClaim)
+            saved = stop_resume.ProfileSwitchJournal.read(journal, published.row)
+            replace(saved, step=stop_resume.ProfileSwitchStep.WORK_CONFIRMED).save(journal)
+            self.assertTrue(moves.finish_member_move(unit.id, claim))
+            with patch.object(state_backup_peer, "stage_revision", side_effect=AssertionError("staged a second revision")):
+                state_backup_peer.export_for_switch(operation=operation, members=(unit.id,))
+            self.assertEqual(state_backup_peer.read_revision(self.staged_peer_archive(1)).digest, revision.digest)
+            self.assertFalse(self.staged_peer_archive(2).exists())
+            self.assertFalse(self.ssh_log.exists())
+        self.assertFalse(self.send_log.exists())
 
     def test_worker_only_switch_group_restores_each_worker_without_a_director_claim(self) -> None:
         self.use_private_recovery_config()
@@ -1206,36 +1678,161 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
             self.assertEqual(owner.native_session, second_destination)
         self.assertFalse(self.send_log.exists())
 
-    def test_local_unit_switch_restores_its_open_run_in_place_and_replays(self) -> None:
+    def test_managed_export_and_import_allow_a_move_of_the_same_staff_row(self) -> None:
         self.use_private_recovery_config()
-        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3c")
-        run = self.root / "unit-open-run"
-        unit = replace(unit, run=staff.OpenRun(run), ownership=reviewer.ownership)
+        _ = shutil.copyfile(ROOT / "config/shutdown.conf", self.root / "config/shutdown.conf")
+        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3d")
+        source, target = self.root / "source", self.root / "target"
+        unit = replace(unit, run=staff.OpenRun(target), ownership=reviewer.ownership)
         _ = self.save_recovery_staff((producer, showrunner, unit, reviewer))
+        instance, operation = str(uuid4()), str(uuid4())
+        key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", instance, instance)
+        prepared = pass_record.AssignmentDeliveryState.PREPARED
+        self.recorder_fixture(source, unit, reviewer, key, True, prepared)
+        self.recorder_fixture(target, unit, reviewer, key, False, prepared)
+        proof = staff.NativeOwnerStart("codex", "natedev", datetime.now(UTC))
+        destination, review_destination = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
+        home = self.root / "switch-account"
+        real_stage = state_backup_peer.stage_revision
+        real_import = progress_history.restore_assignment
+        started = ClaudeUp(unit.current_session, "private-move-pane", "claude2")
+
+        def begin_native_move(selected: list[str], account: str, **_options: object) -> list[ClaudeUp]:
+            self.assertEqual(selected, [unit.id])
+            self.assertEqual(account, started.account)
+            self.assertEqual(staff.row_activity(unit.id), staff.RowMoving(account))
+            return [started]
+
+        def request_move() -> None:
+            record = staff.authority_snapshot()
+            row = record.by_id(unit.id)
+            assert row is not None
+            move_id = str(uuid4())
+            self.assertEqual(accounts.move_profile_account(row, record, started.account, move_id, "claude1"), started)
+            moves.remove_latest_request(row.current_session, move_id)
+
+        def move_same_row() -> None:
+            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), unit.id), staff.OwnerFenced)
+            self.assertIsInstance(staff.row_activity(unit.id), staff.RowAvailable)
+            move_worker.submit(request_move).result(timeout=5)
+
+        def read_context(row: staff.StaffRow) -> bytes:
+            self.assertEqual(row.id, reviewer.id)
+            move_same_row()
+            return b"private catch-up context"
+
+        def stage(state: Path, files: Mapping[str, bytes]) -> state_backup_peer.VerifiedRevision:
+            move_same_row()
+            return real_stage(state, files)
+
+        def import_assignment(run: Path, assignment: pass_record.AssignmentRecoveryKey, saved: progress_history.SavedAssignment,
+                              paths: Mapping[Path, Path], *, allow_in_place: bool = False) -> (
+                progress_history.RestoredAssignment | progress_history.NoVerifiedRevision | progress_history.UncertainDispatch):
+            move_same_row()
+            return real_import(run, assignment, saved, paths, allow_in_place=allow_in_place)
+
+        with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
+              ThreadPoolExecutor(max_workers=1) as move_worker,
+              patch.object(herdr, "shared_session", return_value="fixture"),
+              patch.object(pane_record, "read_strict", return_value={}),
+              patch.object(stop_resume, "_read_move_source", return_value=stop_resume.StoppedMoveSource()),
+              patch.object(stop_resume, "_move_now", side_effect=begin_native_move) as native_move,
+              patch.object(stop_resume, "_alert_pending_moves"),
+              patch.object(stop_resume, "_await_row_operation", side_effect=AssertionError("the move waited for a row")),
+              patch.object(state_backup_peer, "_foreground_account", return_value=str(home))):
+            with (patch("scripts.production.worker_admission.catch_up_context", side_effect=read_context),
+                  patch.object(state_backup_peer, "stage_revision", side_effect=stage)):
+                self.export_switch_fixture(source, operation, (unit, reviewer))
+            self.assertEqual(native_move.call_count, 2)
+            revision = state_backup_peer.read_revision(self.peer_archive(1))
+            shutil.rmtree(source)
+            _ = self.prove_switch_fixture(unit.id, operation, proof.started_at, destination)
+            _ = self.prove_switch_fixture(reviewer.id, operation, proof.started_at, review_destination)
+            with patch.object(progress_history, "restore_assignment", side_effect=import_assignment):
+                state_backup_peer.restore_for_switch(member=unit.id, destination=destination, native_start=proof.encode(),
+                                                     account_home=home)
+            self.assertEqual(native_move.call_count, 3)
+            self.assertTrue(progress_history.has_peer_revision(target, revision.digest, (key,)))
+            owner = staff.resolve_owner(staff.authority_snapshot(), unit.id)
+            assert isinstance(owner, staff.StaffOwner), owner
+            self.assertEqual((owner.native_session, owner.generation), (destination, 2))
+        self.assertFalse(self.send_log.exists())
+
+    def test_switch_preflight_refuses_invalid_runs_and_assignments_without_writes(self) -> None:
+        self.use_private_recovery_config()
+        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3g")
+        run = self.root / "preflight-run"
+        unit = replace(unit, run=staff.OpenRun(run))
+        other_id = staff.StaffId(str(uuid4()))
+        other = replace(unit, id=other_id, name=unit.name + "-other", current_session=other_id,
+                        run=staff.OpenRun(self.root / "other-run"))
+        record = self.save_recovery_staff((producer, showrunner, unit, reviewer, other))
+        instance = str(uuid4())
+        key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", instance, instance)
+        self.recorder_fixture(run, unit, reviewer, key, True, pass_record.AssignmentDeliveryState.PREPARED)
+        state_path = pass_record.state_path(run)
+        original = state_path.read_bytes()
+
+        with patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"):
+            before = record.read_bytes()
+            paths = set(self.root.rglob("*"))
+            with self.assertRaisesRegex(state_backup.BackupRefused, "no unique source run"):
+                state_backup_peer.preflight_for_switch(members=(unit.id, other.id))
+            fields = state_backup_peer.read_object(original, "recorder state")
+            _ = state_path.write_bytes(state_backup_peer.json_bytes({**fields, "owner_staff_id": other.id}))
+            with self.assertRaisesRegex(state_backup.BackupRefused, "no selected test unit director"):
+                state_backup_peer.preflight_for_switch(members=(reviewer.id,))
+            _ = state_path.write_bytes(original)
+            _ = (run / "phases/3/prompt").write_bytes(b"different prompt bytes")
+            with self.assertRaisesRegex(state_backup.BackupRefused, "saved prompt digest differs"):
+                state_backup_peer.preflight_for_switch(members=(reviewer.id,))
+            self.assertEqual(set(self.root.rglob("*")), paths)
+            self.assertEqual(record.read_bytes(), before)
+            self.assertFalse(moves.member_move_claim_folder().exists())
+
+    def test_same_host_switch_restores_locally_with_the_peer_down_and_copies_later(self) -> None:
+        self.use_private_recovery_config()
+        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3g")
+        run = self.root / "unit-open-run"
+        unit = replace(unit, run=staff.OpenRun(run), ownership=reviewer.ownership,
+                       worktree=staff.PresentWorktree("NateDev.fixture", self.root))
+        producer = replace(producer, ownership=reviewer.ownership)
+        record = self.save_recovery_staff((producer, showrunner, unit, reviewer))
         instance, operation = str(uuid4()), str(uuid4())
         key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", instance, instance)
         self.recorder_fixture(run, unit, reviewer, key, True, pass_record.AssignmentDeliveryState.PREPARED)
         prompt = run / "phases/3/prompt"
         original = prompt.read_bytes()
-        proof = staff.NativeOwnerStart("codex", "natedev", datetime.now(UTC))
+        proof = staff.NativeOwnerStart("codex", "NateDev.fixture", datetime.now(UTC))
         dest, review_dest = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
         home = self.root / "unit-destination-account"
 
-        with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
+        with (patch.dict(os.environ, {**self.env, "FIXTURE_PEER_DISCONNECTED": "1"}, clear=True),
+              patch("socket.gethostname", return_value="natedev"),
               patch("scripts.production.worker_admission.catch_up_context", return_value=b"local fixture context"),
               patch.object(state_backup_peer, "_foreground_account", return_value=str(home))):
-            self.export_switch_fixture(run, operation, (unit, reviewer))
+            members = (unit.id, reviewer.id)
+            before = record.read_bytes()
+            paths = set(self.root.rglob("*"))
+            state_backup_peer.preflight_for_switch(members=members)
+            self.assertEqual(set(self.root.rglob("*")), paths)
+            self.assertEqual(record.read_bytes(), before)
+            self.assertFalse(moves.member_move_claim_folder().exists())
+
+            earlier = str(uuid4())
+            self.stop_switch_fixture(earlier, proof.started_at, (producer,))
+            state_backup_peer.export_for_switch(operation=earlier, members=(producer.id,))
+            self.stop_switch_fixture(operation, proof.started_at, (unit, reviewer))
+            state_backup_peer.export_for_switch(operation=operation, members=members)
             _ = self.prove_switch_fixture(unit.id, operation, proof.started_at, dest)
             _ = self.prove_switch_fixture(reviewer.id, operation, proof.started_at, review_dest)
-            revision = state_backup_peer.read_revision(self.peer_archive(1))
+            first = state_backup_peer.read_revision(self.staged_peer_archive(1))
+            revision = state_backup_peer.read_revision(self.staged_peer_archive(2))
+            self.assertEqual(revision.previous, first.digest)
             saved = state_backup_peer.decode_assignment(revision, "assignments/1", run)
             prompt.unlink()
             refused = progress_history.restore_assignment(run, key, saved, {run: run})
             self.assertEqual(refused, progress_history.NoVerifiedRevision("An assignment artifact has an invalid destination or digest"))
-            remote_proof = replace(proof, host="mac")
-            with self.assertRaisesRegex(state_backup.BackupRefused, "overlaps the source run"):
-                state_backup_peer.restore_for_switch(member=unit.id, destination=dest, native_start=remote_proof.encode(),
-                                                     account_home=home)
             self.assertFalse(prompt.exists())
             for _attempt in range(2):
                 state_backup_peer.restore_for_switch(member=unit.id, destination=dest, native_start=proof.encode(),
@@ -1247,7 +1844,60 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
                 self.assertEqual(published.current_session, dest)
                 self.assertEqual(published.run, staff.OpenRun(run))
                 self.assertEqual(published.ownership, staff.RecordedOwnership(2, proof.family, proof.host))
+            self.assertFalse(self.ssh_log.exists())
+            self.assertFalse(self.peer_archive(1).exists())
+            self.assertFalse(self.peer_archive(2).exists())
+            with patch.dict(self.env, {"FIXTURE_PEER_DISCONNECTED": "1"}):
+                self.assertEqual(self.command("peer-copy").returncode, 1)
+        copied = self.command("peer-copy")
+        self.assertEqual(copied.returncode, 0, copied.stderr)
+        self.assertEqual((self.root / "peer-transfers.log").read_text().splitlines(),
+                         [self.peer_archive(number).name for number in (1, 2)])
+        self.assertEqual(state_backup_peer.read_revision(self.peer_archive(1)), first)
+        self.assertEqual(state_backup_peer.read_revision(self.peer_archive(2)), revision)
         self.assertFalse(self.send_log.exists())
+
+    def test_same_host_restore_refuses_a_bad_checksum_or_predecessor(self) -> None:
+        producer, showrunner, _, reviewer = self.staff_for_recovery("claude", phase="3g")
+        first = replace(producer, ownership=reviewer.ownership)
+        second = replace(showrunner, ownership=reviewer.ownership)
+        _ = self.save_recovery_staff((first, second))
+        operation, destination = str(uuid4()), staff.StaffId(str(uuid4()))
+        proof = staff.NativeOwnerStart("codex", "natedev", datetime.now(UTC))
+        home = self.root / ".codex1"
+        alternative = self.root / "alternative-queue"
+        alternative.mkdir()
+
+        with (patch.dict(os.environ, {**self.env, "FIXTURE_PEER_DISCONNECTED": "1"}, clear=True),
+              patch("socket.gethostname", return_value="natedev"),
+              patch.object(state_backup_peer, "_foreground_account", side_effect=AssertionError("published an owner"))):
+            previous = str(uuid4())
+            self.stop_switch_fixture(previous, proof.started_at, (first,))
+            state_backup_peer.export_for_switch(operation=previous, members=(first.id,))
+            self.stop_switch_fixture(operation, proof.started_at, (second,))
+            state_backup_peer.export_for_switch(operation=operation, members=(second.id,))
+            _ = self.prove_switch_fixture(second.id, operation, proof.started_at, destination)
+
+            archive = self.staged_peer_archive(2)
+            content = archive.read_bytes()
+            _ = archive.write_bytes(content + b"damaged bytes")
+            with self.assertRaisesRegex(state_backup.BackupRefused, "local switch revision verification failed: .*SHA-256"):
+                state_backup_peer.restore_for_switch(member=second.id, destination=destination,
+                                                     native_start=proof.encode(), account_home=home)
+            _ = archive.write_bytes(content)
+
+            _ = state_backup_peer.stage_revision(alternative, {
+                state_backup_peer.RECOVERY_SCOPE: state_backup_peer.json_bytes({"operation": previous}),
+            })
+            replacement, = state_backup_peer.queued_revisions(alternative)
+            predecessor = self.staged_peer_archive(1)
+            _ = shutil.copyfile(replacement, predecessor)
+            _ = shutil.copyfile(checksum_path(replacement), checksum_path(predecessor))
+            with self.assertRaisesRegex(state_backup.BackupRefused, "local switch revision verification failed: .*predecessor"):
+                state_backup_peer.restore_for_switch(member=second.id, destination=destination,
+                                                     native_start=proof.encode(), account_home=home)
+            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), second.id), staff.OwnerFenced)
+        self.assertFalse(self.ssh_log.exists())
 
     def test_switch_restore_checks_claim_generation_before_publishing_a_proved_destination(self) -> None:
         self.use_private_recovery_config()
@@ -1315,9 +1965,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
             })
             copied = self.command("peer-copy")
             self.assertEqual(copied.returncode, 0, copied.stderr)
-            first, second, third = state_backup_peer.queued_revisions(queue)
-            shutil.rmtree(first.parent)
-            shutil.rmtree(second.parent)
+            _, _, third = state_backup_peer.queued_revisions(queue)
 
             read_claims = moves.read_member_move_claims
 
@@ -1399,7 +2047,6 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
             claim = moves.read_member_move_claims(reviewer.id).admitted
             assert isinstance(claim, moves.MemberMoveClaim)
             self.assertTrue(moves.finish_member_move(reviewer.id, claim))
-            shutil.rmtree(queue)
             state_backup_peer.restore_for_switch(member=unit.id, destination=unit_destination,
                                                  native_start=proof.encode(), account_home=home)
             actual = staff.authority_snapshot().by_id(unit.id)

@@ -2296,10 +2296,26 @@ def has_peer_revision(run: Path, digest: str, keys: tuple[pass_recorder.Assignme
         return False
 
 
-def assignment_recovery_keys(run: Path) -> tuple[pass_recorder.AssignmentRecoveryKey, ...]:
-    """List recorded stages by their full recovery identity."""
+@contextmanager
+def _assignment_capture_lock(run: Path, *, read_only: bool) -> Generator[None]:
+    if read_only:
+        try:
+            stream = pass_recorder.recorder_lock_path(run).open("r", encoding="utf-8")
+        except FileNotFoundError:
+            yield
+        else:
+            with stream:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_SH)
+                yield
+        return
     with _recorder_lock(run) as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_SH)
+        yield
+
+
+def assignment_recovery_keys(run: Path, *, read_only: bool = False) -> tuple[pass_recorder.AssignmentRecoveryKey, ...]:
+    """List recorded stages by their full recovery identity."""
+    with _assignment_capture_lock(run, read_only=read_only):
         state = _read_state(run, resolve_staff=False)
         run_id = pass_recorder.string(state.get("run_id"))
         return tuple(dict.fromkeys(pass_recorder.AssignmentRecoveryKey(run_id, pass_recorder.pass_phase_instance(passed),
@@ -2368,10 +2384,10 @@ def prepare_assignment_delivery(run: Path, identity: staff.StaffId, instance: st
         _write_state(run, state)
 
 
-def capture_assignment(run: Path, key: pass_recorder.AssignmentRecoveryKey) -> SavedAssignment | NoVerifiedRevision:
+def capture_assignment(run: Path, key: pass_recorder.AssignmentRecoveryKey, *,
+                       read_only: bool = False) -> SavedAssignment | NoVerifiedRevision:
     """Read the exact pass and its evidence under the recorder lock."""
-    with _recorder_lock(run) as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_SH)
+    with _assignment_capture_lock(run, read_only=read_only):
         state = _read_state(run, resolve_staff=False)
         passed = _recovery_pass(state, key)
         if not key.matches(passed):
