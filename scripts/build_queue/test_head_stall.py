@@ -18,7 +18,7 @@ from unittest import mock
 from scripts.build_queue import admission_records as records, head_stall
 from scripts.build_queue.queue_fixture import fixture_reservation
 from scripts.build_queue.queue_snapshot import QueueSnapshot, write_queue_snapshot
-from scripts.buildlog import cli, machine_facts, machine_watch, sample
+from scripts.buildlog import ci, cli, machine_facts, machine_watch, sample
 from scripts.lib import conf
 from scripts.lint.memory_test_support import admission_policy_fixture, config_environment, write_config_fixture
 
@@ -266,6 +266,7 @@ class WatchTests(unittest.TestCase):
         config = Path(folder) / "config"
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, config_environment(config))))
         write_tail_limit(config, 1024)
+        _ = self.enterContext(mock.patch.object(ci, "check_runner_losses"))
         self.sent = []
 
     def run_send(self, result: bool) -> Callable[[list[str], str], bool]:

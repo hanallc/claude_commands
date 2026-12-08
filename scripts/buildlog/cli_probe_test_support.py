@@ -69,7 +69,7 @@ def probe_cli() -> None:
     raise SystemExit(status)
 
 
-def measure_cli_work(command: str, environment: dict[str, str], row_count: int) -> MeasuredCliRun:
+def measure_cli_work(command: str, environment: dict[str, str], row_count: int, *arguments: str) -> MeasuredCliRun:
     from scripts.buildlog import record
 
     with mock.patch.dict(os.environ, environment, clear=True):
@@ -77,7 +77,7 @@ def measure_cli_work(command: str, environment: dict[str, str], row_count: int) 
     result = subprocess.run(
         [str(Path(__file__).resolve().parents[1] / "lib/py"), "-c", "from scripts.buildlog.cli_probe_test_support import probe_cli; "
          + "from scripts.buildlog import store; "
-         + f"store.host_name = lambda: {host!r}; probe_cli()", command],
+         + f"store.host_name = lambda: {host!r}; probe_cli()", command, *arguments],
         cwd=Path(__file__).resolve().parents[2],
         env={**environment, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "lib/python_startup"), "BUILDLOG_TEST_INSTRUCTION_LIMIT": str(row_count * 500)},
         capture_output=True, text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS,

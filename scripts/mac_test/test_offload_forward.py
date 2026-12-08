@@ -8,6 +8,7 @@ import json
 import os
 import shlex
 import signal
+import sys
 import time
 from pathlib import Path
 from typing import cast
@@ -19,9 +20,10 @@ from scripts.build_queue import placement
 from scripts.mac_test import eligibility, nextest_log, offload
 from scripts.mac_test.abandoned_sessions import removal_script
 from scripts.mac_test.claim_state import RepositoryScope
+from scripts.mac_test.offload_test_commands import write_shell
 from scripts.buildlog import sync as buildlog_sync
 from scripts.mac_test.offload_test_support import HANA, CommandEvent, OffloadCommandFixture, hold_fixture_offload_folder
-from scripts.lib import conf, free_space, test_hang_guard
+from scripts.lib import build_folders, conf, free_space, test_hang_guard
 
 
 class OffloadForwardTests(OffloadCommandFixture):
@@ -143,20 +145,9 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         )
         command = offload.remote_test_command(config, request, HANA)
         self.assertEqual(command, expected)
-        fetch = offload.remote_test_command(config, replace(request, fetch=offload.FetchFolder("target/shots")), HANA)
-        guarded_fetch = (
-            '"$HOME/.claude/scripts/lib/py" -c '
-            + shlex.quote(
-                "import sys\n"
-                + "from scripts.copies.copies import CopyError, clear_mirror_fetch_folder\n"
-                + "try:\n"
-                + "    clear_mirror_fetch_folder(sys.argv[1])\n"
-                + "except (CopyError, OSError, ValueError) as error:\n"
-                + '    sys.exit(f"mac_test: {error}")'
-            )
-            + " target/shots && "
-        )
-        self.assertTrue(fetch.startswith(setup + guarded_fetch + "run_nextest_logged() "))
+        fetch = offload.remote_test_command(config, replace(request, fetch=offload.FetchFolder("target/shots")), HANA,
+                                            fetch_prepared_by_mirror=True)
+        self.assertTrue(fetch.startswith(setup + "run_nextest_logged() "))
         self.assertTrue(fetch.endswith("; echo mac_cleanup=kept"))
         self.assertNotIn(free_space.IMPORTANT_USAGE_KEY, fetch)
         self.assertNotIn("rm -rf -- target/shots", command)
@@ -273,7 +264,10 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         self.assertTrue(checkout.is_relative_to(self.root))
         self.assertEqual(pull[-2], f"mac:{shlex.quote(str(checkout / 'target/shots'))}/")
         self.assertTrue(any(arg.startswith("--rsync-path=") and "run_after_mac_floor_group" in arg for arg in pull))
-        self.assertTrue(pull[-1].endswith("/fetched/call-forward.partial/target/shots/"))
+        if sys.platform == "darwin":
+            self.assertEqual(pull[-1], "./")
+        else:
+            self.assertRegex(pull[-1], r"^/proc/self/fd/[0-9]+/$")
         rows = [cast(dict[str, object], json.loads(line))
                 for path in (self.root / "buildlog").glob("*/*.jsonl")
                 for line in path.read_text().splitlines()]
@@ -383,7 +377,7 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         self.assert_fetch_wire("not_run", "lost", "cleanup_unconfirmed")
         self.assertFalse((self.stub_directory / "pull-started").exists())
         self.assert_claim_is_kept()
-        self.config["offload"] = "off"
+        self.mac_enabled: str = "off"
         self.sync_config()
         self.clear_events()
         answer = self.command(
@@ -398,14 +392,38 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         landing = self.state_directory / "fetched/call-forward"
         landing.mkdir(parents=True)
         _ = (landing / "keep").write_text("original")
-        answer = self.command(
-            "--workspace", runner_options=("--fetch", "target/shots"), call_id="call-forward",
-            subprocess_cli=True, separate_stderr=True, assigned_adapter=True,
-        )
-        self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
-        self.assert_fetch_wire("failed")
-        self.assertEqual((landing / "keep").read_text(), "original")
-        self.assertEqual(len(self.events_for("rsync")), 1)
+        for boot_identity, status in ((False, 0), (True, 42)):
+            with self.subTest(boot_identity=boot_identity):
+                self.clear_events()
+                if boot_identity:
+                    machine = "11111111-2222-3333-4444-555555555555"
+                    boot = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                    self.configure_fetch(probe_lines=["free_gib=120", "host=Mac", "rc=0",
+                                                     f"dispatch_mac_id={machine}", f"dispatch_mac_boot={boot}"],
+                                         run_status_line=f"mac_exit={status}")
+                    write_shell(self.bin_directory / "ioreg", f"""printf '%s\n' '"IOPlatformUUID" = "{machine}"'""")
+                    write_shell(self.bin_directory / "sysctl", f"printf '%s\n' {boot}")
+                    ssh = self.bin_directory / "ssh"
+                    source = ssh.read_text()
+                    ssh.unlink()
+                    _ = ssh.write_text(source.replace('remote=${!#}\n', '''remote=${!#}
+if [[ $remote == *dispatch_reconnect_end=* ]]; then
+    exec /bin/sh -c "$remote"
+fi
+''', 1))
+                    ssh.chmod(0o755)
+                answer = self.command(
+                    "--workspace", runner_options=("--fetch", "target/shots"), call_id="call-forward",
+                    subprocess_cli=True, separate_stderr=True, assigned_adapter=True,
+                )
+                self.assertEqual(answer.returncode, status, answer.stdout + answer.stderr)
+                self.assert_fetch_wire("failed", mac="failed" if status else "passed")
+                self.assertEqual((landing / "keep").read_text(), "original")
+                self.assertEqual(len(self.events_for("rsync")), 1)
+                if boot_identity:
+                    self.assertFalse(self.claim_file.exists())
+                    checkout = Path((self.stub_directory / "fixed-checkout").read_text().strip())
+                    self.assertFalse(build_folders.copy_keep_file(checkout).exists())
 
     def test_prune_removes_only_entries_older_than_fourteen_days(self) -> None:
         fetched = self.state_directory / "fetched"
@@ -424,7 +442,8 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         def rmdir_with_sigterm(
             path: str | bytes | os.PathLike[str] | os.PathLike[bytes], *, dir_fd: int | None = None,
         ) -> None:
-            if os.fsdecode(path) == str(expired):
+            if (os.fsdecode(path) == expired.name and dir_fd is not None
+                    and os.path.samestat(os.fstat(dir_fd), fetched.stat())):
                 signal.raise_signal(signal.SIGTERM)
             rmdir(path, dir_fd=dir_fd)
 

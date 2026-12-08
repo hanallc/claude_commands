@@ -16,7 +16,7 @@ import unittest
 from typing import cast, override
 from unittest import mock
 
-from scripts.lib import build_folders, session_folder, showrunner_state, testing_folders, unit_runs
+from scripts.lib import build_folders, conf, limit_stops, session_folder, showrunner_state, testing_folders, unit_runs
 from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, copy_test_runner,
                                               direct_test_fixture_environment, run_gate_test_fixture,
                                               without_user_test_manager)
@@ -152,6 +152,16 @@ class TestRunFolderTests(unittest.TestCase):
                     _ = testing_folders.prepare_test_runs_parent(checkout)
         for parent in (current, former, unit_root, former_unit_root, build):
             self.assertFalse(parent.exists())
+
+    def test_the_runner_tree_reads_the_scratch_root(self) -> None:
+        # The Mac Linux guest walk asks build_folders for the scratch root, so the runner tree needs its reader.
+        shim = self.checkout_shim(self.root / "runner")
+        check = ("from pathlib import Path; from scripts.lib import build_folders; "
+                 "build_folders._is_configured_scratch_root(Path('/'))")
+        result = subprocess.run([str(shim), "-B", "-c", check], cwd=self.root / "runner",
+                                env=without_user_test_manager(self.root, self.environment()),
+                                capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_a_numbered_copy_run_uses_its_own_target(self) -> None:
         checkout = self.root / "build/claude/verify/7"
@@ -313,9 +323,27 @@ class Child(unittest.TestCase):
         live = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/showrunner"
         self.assertNotEqual(showrunner_state.state_root().absolute(), live)
 
+    def test_a_run_uses_a_private_stop_record_and_restores_the_callers_state(self) -> None:
+        caller = str(self.root / "caller-state")
+        with mock.patch.dict(os.environ, {**self.environment(), "XDG_STATE_HOME": caller}):
+            with testing_folders.test_run_folder() as run:
+                self.assertEqual(limit_stops.record_path(), run / "state" / limit_stops.RECORD_NAME)
+                self.assertFalse((run / "state").exists())
+            self.assertEqual(os.environ["XDG_STATE_HOME"], caller)
+
     def test_the_context_resets_tempfile_and_restores_the_callers_environment(self) -> None:
-        with mock.patch.dict(os.environ, self.environment()), mock.patch.object(tempfile, "tempdir", str(self.root)):
+        repository = self.root / "repository"
+        configuration = repository / "config/build_folders.conf"
+        configuration.parent.mkdir(parents=True)
+        host_root = self.root / "live"
+        _ = configuration.write_text(f"roots.build={self.root / 'other'}\n"
+                                     + f"roots.build.{conf.local_host_key_name()}={host_root}\n")
+        with (mock.patch.dict(os.environ, {**self.environment(), build_folders.TEST_LIVE_BUILD_ROOT_ENV: "",
+                                         "VERIFY_SCRIPT_PIN": str(Path(conf.__file__).resolve().parents[2]),
+                                         "VERIFY_SCRIPT_REPO": str(repository)}),
+              mock.patch.object(tempfile, "tempdir", str(self.root))):
             with testing_folders.test_run_folder() as path:
+                self.assertEqual(os.environ[build_folders.TEST_LIVE_BUILD_ROOT_ENV], str(host_root))
                 self.assertEqual(tempfile.gettempdir(), str(path))
                 child = subprocess.run([sys.executable, "-c", "import os; print(os.environ['TMPDIR'])"],
                                        text=True, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
@@ -328,3 +356,31 @@ class Child(unittest.TestCase):
             self.assertEqual(os.environ["TMPDIR"], str(self.root))
             self.assertEqual(tempfile.tempdir, str(self.root))
             self.assertFalse(path.exists())
+
+        live = self.root / "build"
+        live.mkdir()
+        with (self.subTest(config="live build root"), mock.patch.dict(os.environ, {
+                  **self.environment(), testing_folders.RUN_FOLDER_ENV: "",
+                  build_folders.TEST_LIVE_BUILD_ROOT_ENV: str(live),
+              }), mock.patch.object(build_folders, "_test_run_folder", None),
+              mock.patch.object(os, "open", wraps=os.open) as opened):
+            with testing_folders.test_run_folder() as path:
+                (path / "build").mkdir()
+                opened.reset_mock()
+            self.assertEqual([call.args[0] for call in opened.call_args_list if call.args[0] == live], [])
+            self.assertFalse(path.exists())
+
+
+class CopyCommandHoldTests(unittest.TestCase):
+    def test_a_command_with_the_copy_lease_puts_its_test_runs_outside_the_copy(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        checkout = root / "1"
+        checkout.mkdir()
+        lease = (root / "1.lock").open("w")
+        self.addCleanup(lease.close)
+        other = (root / "other.lock").open("w")
+        self.addCleanup(other.close)
+        for value, holds in ((str(lease.fileno()), True), (f"{other.fileno()},{lease.fileno()}", True),
+                             (str(other.fileno()), False), ("", False), ("x", False)):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {testing_folders.COPY_COMMAND_LEASE_ENV: value}):
+                self.assertEqual(testing_folders._copy_command_holds(checkout), holds)  # pyright: ignore[reportPrivateUsage]

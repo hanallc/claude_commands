@@ -91,9 +91,9 @@ def for_page(names: StaffNames | NameReading, members: staff.StaffSnapshot) -> S
 class StaffNames:
     """One staff snapshot and one color reading for a page render."""
 
-    def __init__(self, members: staff.StaffSnapshot) -> None:
+    def __init__(self, members: staff.StaffSnapshot, *, read_colors: bool = True) -> None:
         self.members: staff.StaffSnapshot = members
-        self.colors: dict[str, str] = accounts.role_colors()
+        self.colors: dict[str, str] = accounts.role_colors() if read_colors else {}
         candidates: dict[str, list[staff.StaffRow]] = {}
         for member in members.rows:
             parent = members.parent_of(member)

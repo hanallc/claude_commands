@@ -255,6 +255,10 @@ buildlog_sample_anon() {
     local near_peak_temporary="$near_peak.tmp.${BASHPID:-$$}"
     local phase_file=${4:-} sampling_context=${5:-} phase_context="" phase_started=null phase_peak=null
     local phase_temporary="$phase_file.tmp.${BASHPID:-$$}" membership pid executable
+    local proc=${BUILDLOG_PROC:-/proc} nextest=0 test_flag
+    if [[ ${OSTYPE:-} == linux* && ${6:-} == cargo && ${7:-} == nextest && ${8:-} == run ]]; then
+        nextest=1
+    fi
     local executables=()
     if [[ -n "$phase_file" && -n "$sampling_context" ]]; then
         phase_context=$(buildlog_memory_python "$BUILDLOG_RECORD" test-phase-context "$sampling_context" "${@:6}") || phase_context=""
@@ -293,10 +297,24 @@ buildlog_sample_anon() {
                             while IFS= read -r membership; do
                                 while IFS= read -r pid; do
                                     [[ "$pid" =~ ^[0-9]+$ ]] || continue
-                                    executables+=("${BUILDLOG_PROC:-/proc}/$pid/exe")
+                                    if (( nextest )); then
+                                        # Nextest uses --exact to run a test. Listing also opens the test binary.
+                                        if ! {
+                                            IFS= read -r -d '' executable &&
+                                                IFS= read -r -d '' test_flag && [[ "$test_flag" == --exact ]]
+                                        } 2>/dev/null < "$proc/$pid/cmdline"; then
+                                            continue
+                                        fi
+                                        # Cargo's new layout puts test binaries in each unit's out directory.
+                                        if [[ "$executable" =~ /build/[^/]+/[[:xdigit:]]{16}/out/[^/]+-[[:xdigit:]]{16}$ ]]; then
+                                            phase_started=$sampled_at
+                                            break 2
+                                        fi
+                                    fi
+                                    executables+=("$proc/$pid/exe")
                                 done < "$membership"
                             done < <(find "$scope" -name cgroup.procs -type f 2>/dev/null)
-                            if (( ${#executables[@]} )); then
+                            if [[ "$phase_started" == null ]] && (( ${#executables[@]} )); then
                                 # One readlink process per tick, rather than one per
                                 # compiler in a wide compilation before tests begin.
                                 while IFS= read -r executable; do
@@ -633,9 +651,16 @@ sweep_after_step() {
         # An assignment, not unset: unset can uncover an exported value below a call prefix.
         LINT_CONFIG_FORCE=0
         if [[ "${RUN_LOG_STDERR:-}" == 76 ]]; then exec 76>&-; fi
-        local pin=""
+        local pin="" pin_identity=""
+        local -a cleanup_python=()
         if [[ -n "${VERIFY_SCRIPT_PIN:-}" && "$BUILD_HELPER_ROOT" == "$VERIFY_SCRIPT_PIN/scripts" ]]; then
             pin="$VERIFY_SCRIPT_PIN"
+            cleanup_python=("$BASH" "$pin/scripts/lib/py")
+            pin_identity="${VERIFY_SCRIPT_PIN_IDENTITY:-}"
+            if [[ -z "$pin_identity" ]]; then
+                pin_identity="$("${cleanup_python[@]}" -c \
+                    'import os, sys; info = os.lstat(sys.argv[1]); print(f"{info.st_dev}:{info.st_ino}")' "$pin")" || exit 2
+            fi
             exec 75<"$pin/.sweep-lock" || exit 2
             flock -s 75 || exit 2
         fi
@@ -660,7 +685,8 @@ sweep_after_step() {
                     exec 75<&-
                     # Verify leaves this marker when the sweep holds the copy.
                     if [[ -f "$pin/.removing" ]]; then
-                        flock -x -F "$pin/.sweep-lock" rm -rf -- "$pin" || true
+                        "${cleanup_python[@]}" "$pin/scripts/lib/build_folders.py" \
+                            remove-verify-pin "$pin" 0 "$pin_identity" --phase sweep || true
                     fi
                 ' EXIT
                 trap 'stop_pin_sweep INT 130' INT

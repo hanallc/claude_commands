@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 from scripts.buildlog import store
 from scripts.lib import conf
 from scripts.lib.display_text import display_field
+from scripts.production import hold_words
 
 if TYPE_CHECKING:
     from zoneinfo import ZoneInfo
@@ -55,6 +56,11 @@ def state_dir() -> Path:
     return Path(os.environ.get("MAC_IDLE_STATE_DIR", str(store.root().parent / "mac-idle"))).expanduser()
 
 
+class SavedMirrorBusy(TypedDict):
+    repository: str
+    until: float
+
+
 class SavedAlert(TypedDict):
     version: int
     written: float
@@ -62,13 +68,16 @@ class SavedAlert(TypedDict):
     since: float
     changed: float
     waiting: int
-    cause: Literal["blocked", "claim_idle", "free", "disk", ""]
+    cause: Literal["blocked", "claim_idle", "free", "disk", "mirror_busy", ""]
     holder: str
     detail: str
     until: float
     messaged: bool
     admission_error: NotRequired[str]
     kept_claims: NotRequired[int]
+    mirror_busy: NotRequired[SavedMirrorBusy]
+    since_first_failure: NotRequired[Literal[True]]
+    words: NotRequired[hold_words.HoldWordsRecord]
 
 
 @dataclass(frozen=True)
@@ -99,7 +108,7 @@ def read_alert(path: Path) -> SavedAlert | NoSavedAlert | UnreadableAlert:
             return UnreadableAlert(f"invalid {field}")
     if row.get("state") not in ("busy", "idle", "unreachable", "unreadable"):
         return UnreadableAlert("invalid state")
-    if row.get("cause") not in ("blocked", "claim_idle", "free", "disk", ""):
+    if row.get("cause") not in ("blocked", "claim_idle", "free", "disk", "mirror_busy", ""):
         return UnreadableAlert("invalid cause")
     waiting = row.get("waiting")
     if type(waiting) is not int or waiting < 0:
@@ -112,8 +121,21 @@ def read_alert(path: Path) -> SavedAlert | NoSavedAlert | UnreadableAlert:
             return UnreadableAlert(f"invalid {field}")
     if "admission_error" in row and not isinstance(row["admission_error"], str):
         return UnreadableAlert("invalid admission_error")
+    if "mirror_busy" in row:
+        raw_backoff = row["mirror_busy"]
+        if not isinstance(raw_backoff, dict):
+            return UnreadableAlert("invalid mirror_busy")
+        backoff = cast(dict[str, object], raw_backoff)
+        if not isinstance(backoff.get("repository"), str) or not nonnegative_time(backoff.get("until")):
+            return UnreadableAlert("invalid mirror_busy")
     if type(row.get("messaged")) is not bool:
         return UnreadableAlert("invalid messaged")
+    try:
+        _ = hold_words.read_words(row)
+    except ValueError as error:
+        return UnreadableAlert(str(error))
+    if row.get("since_first_failure") is not True:
+        _ = row.pop("since_first_failure", None)
     return cast(SavedAlert, cast(object, row))
 
 
@@ -122,6 +144,10 @@ def clock_text(at: float, zone: ZoneInfo, *, include_zone: bool = False) -> str:
         return datetime.fromtimestamp(at, zone).strftime("%H:%M %Z" if include_zone else "%H:%M")
     except (OSError, OverflowError, ValueError):
         return "unknown time"
+
+
+def mirror_busy_text(repository: str, until: float, zone: ZoneInfo) -> str:
+    return f"busy for {display_field(repository)} until {clock_text(until, zone)}"
 
 
 class BlockText(Enum):
@@ -143,18 +169,27 @@ def waiting_steps_text(count: int) -> str:
 
 
 def alert_line(path: Path, now: float, zone: ZoneInfo, *, block: BlockText = BlockText.SHOWN,
-               live_agrees: Callable[[SavedAlert], bool] | None = None) -> str | None:
-    """Format the saved reading.
-
-    A view passes `live_agrees`, and a Mac condition line shows only when the live Mac state agrees with it.
-    The watch passes None, because it formats the reading that it just wrote from the live state.
-    A view calls `mac_idle.view_alert_line`, never this function directly.
-    """
+               live_agrees: Callable[[SavedAlert], bool] | None = None,
+               mirror_busy_agrees: Callable[[SavedMirrorBusy], bool] | None = None) -> str | None:
+    """Format the saved reading and its mirror backoff."""
     saved = read_alert(path)
     if isinstance(saved, NoSavedAlert):
         return None
     if isinstance(saved, UnreadableAlert):
         return f"MAC IDLE WATCH: Mac state unreadable: {display_field(saved.reason)}."
+    line = _state_line(saved, now, zone, block, live_agrees)
+    mirror_busy: SavedMirrorBusy | None = saved.get("mirror_busy")
+    if mirror_busy is None and saved["cause"] == "mirror_busy":
+        mirror_busy = {"repository": saved["detail"], "until": saved["until"]}
+    if (mirror_busy is None or mirror_busy["until"] <= now
+            or (mirror_busy_agrees is not None and not mirror_busy_agrees(mirror_busy))):
+        return line
+    busy = mirror_busy_text(mirror_busy["repository"], mirror_busy["until"], zone)
+    return f"{line.removesuffix('.')} · {busy}." if line else f"MAC IDLE WATCH: {busy}."
+
+
+def _state_line(saved: SavedAlert, now: float, zone: ZoneInfo, block: BlockText,
+                live_agrees: Callable[[SavedAlert], bool] | None) -> str | None:
     try:
         settings = read_idle_config()
     except MacIdleConfigError as error:
@@ -183,8 +218,9 @@ def alert_line(path: Path, now: float, zone: ZoneInfo, *, block: BlockText = Blo
     holder, detail = display_field(saved["holder"]), display_field(saved["detail"])
     suffix = f"; {query_reason}" if query_reason else ""
     if saved["cause"] == "blocked":
+        words = hold_words.words_line(hold_words.read_words(saved))
         return (f"MAC BLOCKED by {holder} since {clock_text(saved['since'], zone)} ({detail}): {waiting_steps_text(waiting)} "
-                f"for the Mac, idle {int(elapsed // 60)} min; /build:mac unblock clears it{suffix}.")
+                + f"for the Mac, idle {int(elapsed // 60)} min; /build:mac unblock clears it{suffix}. | {words}")
     if saved["cause"] == "claim_idle":
         cause = f"Claim of {holder} ({detail}) runs no build or test on the Mac"
     elif saved["cause"] == "disk":

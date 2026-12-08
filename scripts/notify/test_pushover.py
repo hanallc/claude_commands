@@ -1284,6 +1284,24 @@ class PushoverTests(unittest.TestCase):
         self.assertEqual(form["title"], ["Power is back on natedev"])
         self.assertEqual(form["message"], ["Sent by: ups · Template: nixos.ups_power_back"])
 
+    def test_aws_refused_read_posts_the_approved_text_with_one_empty_line(self) -> None:
+        url = "http://console.test:8769/console/?page=for-you"
+        code, form = self.run_send([
+            "--text-id", "aws.snapshot_failed",
+            "--value", 'failures=[{"region": "us-east-2", "read": "price"}]',
+            "--value", f"for_you_url={url}",
+        ])
+        self.assertEqual(code, 0)
+        self.assertEqual(form["title"], ["AWS refused a price read"])
+        self.assertEqual(form["message"], [footed(
+            "Action: Do the step under For you on the console.\n\n"
+            + "AWS refused the us-east-2 price read, because our AWS setup does not allow it yet. "
+            + "The step adds the permission. After 2 hours without the read, "
+            + "test runs on AWS can pick a region that costs more.\n"
+            + f"For you: {url}",
+            "buildlog", "aws.snapshot_failed",
+        )])
+
     def test_emergency_repeats_until_acknowledged(self) -> None:
         code, form = self.run_send(["--priority", "2", "--action", "run github-warmup", "Hana: blocked",
                                     "GitHub credentials are cold."], body=b'{"status":1,"receipt":"r1"}')

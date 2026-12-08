@@ -48,15 +48,18 @@ def sample_timeline(root: Path, repository: Path, *, marked: bool = True) -> Sam
     proc = root / "proc"
     ticks = root / "ticks"
     ticks.mkdir()
-    for pid, executable in ((101, repository / "tools" / "rustc"),
-                            (201, repository / "target" / "debug" / "deps" / "one-ab12"),
-                            (202, repository / "target" / "debug" / "deps" / "two-cd34"),
-                            (999, repository / "target" / "release" / "deps" / "unrelated-ef56")):
+    for pid, executable, args in (
+        (101, repository / "tools" / "rustc", b"--crate-name\0hana\0"),
+        (201, repository / "target" / "debug" / "deps" / "one-ab12", b"--exact\0one\0"),
+        (202, repository / "target" / "debug" / "deps" / "two-cd34", b"--exact\0two\0"),
+        (999, repository / "target" / "release" / "deps" / "unrelated-ef56", b"--exact\0unrelated\0"),
+    ):
         process = proc / str(pid)
         process.mkdir(parents=True)
         executable.parent.mkdir(parents=True, exist_ok=True)
         executable.touch()
         (process / "exe").symlink_to(executable)
+        _ = (process / "cmdline").write_bytes(os.fsencode(executable) + b"\0" + args)
     for index, anon in enumerate((9000, 500, 1700, 800)):
         tick = ticks / str(index)
         tick.mkdir()
@@ -117,7 +120,7 @@ class TestPhasePeakTests(unittest.TestCase):
             BUILDLOG_SYNC="1", BUILDLOG_OFF="0", LINT_INVOKE_SOURCED="",
             TEST_PHASE_RECORDER=str(Path(record.__file__).resolve()),
             **self.recovery.runner_sessions, BUILDLOG_CALLER=caller,
-            BUILDLOG_CALL_ID="original-phase-call", USER_ZONE="UTC", TZ="UTC",
+            BUILDLOG_CALL_ID="original-phase-call", USER_ZONE="UTC", TZ="UTC", OSTYPE="linux-gnu",
         )
 
     def sample(self, *, marked: bool = True, filtered: bool = True) -> SampledTestPhase:
@@ -173,12 +176,23 @@ buildlog_sample_anon "$scope_path" "$maximum" "$BASHPID" "$phase_file" "$reserva
             path.unlink()
 
     def test_first_scoped_test_opens_the_window_and_parallel_tests_share_its_peak(self) -> None:
-        sampled = self.sample()
-        fields = cast(dict[str, object], json.loads(sampled.source.read_text()))
-        self.assertEqual(fields["test_phase_started_at"], 1001)
-        self.assertEqual(fields["test_phase_peak_bytes"], 1700)
-        self.assert_phase_context(fields)
-        self.assertEqual(sampled.timeline.files.maximum.read_text(), "9000\n")
+        for name, argv, args, start, peak in (
+            ("nextest-list", ("cargo", "nextest", "run"), b"--list\0--format\0terse\0", None, None),
+            ("nextest-test", ("cargo", "nextest", "run"), b"--exact\0one\0", 1001, 1700),
+            ("cargo-test", ("cargo", "test", "--"), b"--test-threads\08\0", 1001, 1700),
+        ):
+            with self.subTest(name=name):
+                timeline = self.timeline(name=name)
+                for pid in (201, 202):
+                    process = timeline.proc / str(pid)
+                    executable = (process / "exe").readlink()
+                    _ = (process / "cmdline").write_bytes(os.fsencode(executable) + b"\0" + args)
+                sampled = self.sample_scope(timeline, argv=(*argv, "--test-threads", "8"))
+                fields = cast(dict[str, object], json.loads(sampled.source.read_text()))
+                self.assertEqual(fields["test_phase_started_at"], start)
+                self.assertEqual(fields["test_phase_peak_bytes"], peak)
+                self.assert_phase_context(fields)
+                self.assertEqual(timeline.files.maximum.read_text(), "9000\n")
 
     def test_build_script_beneath_a_deps_ancestor_does_not_open_the_test_window(self) -> None:
         repository = self.recovery.fixture.repo

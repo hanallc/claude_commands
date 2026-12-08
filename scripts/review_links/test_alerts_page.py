@@ -15,6 +15,7 @@ from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 from scripts.review_links import alerts_page, console_tune
 from scripts.review_links.browser_test_support import firefox_probe_results
+from scripts.review_links.setting_controls_test_support import assert_shared_switches
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 SPEND = active.ActiveAlert("AWS spend reached the daily limit: $21 of $20.", 1_000.0, "New AWS work drains to natedev.",
@@ -79,9 +80,11 @@ class AlertsPageTests(unittest.TestCase):
 
     def test_each_working_row_has_a_switch_and_the_rest_show_locked(self) -> None:
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / f"{switch.FILE}.conf", f"{switch.KEY}=4\n")
-        body = alerts_page.render().decode()
+        page = alerts_page.render()
+        assert_shared_switches(self, page)
+        body = page.decode()
         switchable = [alert for alert in registry.alerts() if alerts_page.switchable(alert)]
-        self.assertEqual(body.count('class="alert-switch" role="switch"'), len(switchable))
+        self.assertEqual(body.count('class="setting-switch" role="switch"'), len(switchable))
         self.assertIn('aria-checked="false"', self.row(body, 4))
         self.assertIn('aria-checked="true"', self.row(body, 5))
         for number, name in ((6, "UPS"), (7, "GPU stopped"), (8, "Setup check")):
@@ -107,7 +110,9 @@ class AlertsPageTests(unittest.TestCase):
             self.assertIsInstance(alerts_page.save_switch("4", "off"), console_tune.Saved)
             self.assertEqual(publish.call_args.args, (switch.FILE, switch.KEY, "4"))
             self.assertIsInstance(alerts_page.save_switch("1", "off"), console_tune.Saved)
-            self.assertEqual(publish.call_args.args, (*alerts_page.OWN_SETTINGS[1], "off"))
+            self.assertEqual(publish.call_args.args, (switch.FILE, switch.KEY, "1"))
+            self.assertIsInstance(alerts_page.save_switch("18", "off"), console_tune.Saved)
+            self.assertEqual(publish.call_args.args, (*alerts_page.OWN_SETTINGS[18], "off"))
 
         def publish_to_fixture(file: str, key: str, value: str, *, why: str, user_words: str) -> console_tune.Saved:
             del why, user_words

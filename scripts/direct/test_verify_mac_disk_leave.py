@@ -55,8 +55,8 @@ runpy.run_path(os.environ["TEST_REAL_TARGETS"], run_name="__main__")
     def test_mac_disk_with_second_mac_off_leaves_memory_wait_for_a_free_mac(self) -> None:
         config = self.root / "build_targets.conf"
         _ = config.write_text(config.read_text().replace("targets=mac,natedev", "targets=mac,natedev,mac2")
-                              + "kind.mac2=ssh\nplatform.mac2=macos\nsettings.mac2=mac2.conf\n")
-        _ = write_config_fixture(self.root / "mac2.conf", "host=fixture-mac2\noffload=off\nkinds=test\n",
+                              + "kind.mac2=ssh\nplatform.mac2=macos\nsettings.mac2=mac2.conf\nenabled.mac2=off\n")
+        _ = write_config_fixture(self.root / "mac2.conf", "host=fixture-mac2\nkinds=test\n",
                                  template="mac_test")
         self.assert_disk_decline_leaves_for_mac()
 
@@ -209,11 +209,12 @@ class StepRetryPermissionTests(unittest.TestCase):
                         for name in dict(ordered):
                             configuration += f"kind.{name}=ssh\nplatform.{name}=macos\n"
                             configuration += f"settings.{name}={name}.conf\n"
+                            configuration += f"enabled.{name}=on\nlanes.{name}.hana=1\n"
                             _ = write_config_fixture(fixture.root / f"{name}.conf",
-                                "offload=on\nlinux_only.hana=\nkinds=test,check,lint,doc,build,example\n",
+                                "linux_only.hana=\nkinds=test,check,lint,doc,build,example\n",
                                 template="mac_test")
                         configuration += "kind.natedev=local\nplatform.natedev=linux\n"
-                        _ = (fixture.root / "build_targets.conf").write_text(configuration + UNREACHABLE_WAIT_FIXTURE)
+                        _ = write_config_fixture(fixture.root / "build_targets.conf", configuration + UNREACHABLE_WAIT_FIXTURE)
                         request = placement_request(fixture)
                         constraints = build_targets.fixed_placement_constraints(repository, "hana", kind,
                             ("cargo", kind), request.constraints.session, "fixed-source",
