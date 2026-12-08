@@ -119,52 +119,25 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 
 wednesday phase 1 supplies the encoded row writer and public CLI. pugsley phase 1 supplies generation checks and owns the preceding changes to `staff.py`.
 
-#### Work Order
+#### As-built
 
-**Goal:** Keep a member’s explicit profile when its name or parent changes.
-
-**Test roles.** Two showrunners, namesake units, two retired units with different profiles, a producer and workers.
-
-**Spec:**
-
-1. Resolve old and new keys from staff IDs, parents and unencoded names. Use wednesday phase 1’s component encoder. Check destination ownership and row absence before either write. Preserve worker ID keys and inherited defaults.
-2. Extend the existing rename transaction. Rename a showrunner row and its qualified child keys in the same registry publication. Use the normal `agents rename OLD NEW` command. Preserve existing rename eligibility and unrelated namesakes.
-3. Protect local and peer reparenting in the authoritative `staff.move` transaction. Make `transfer_unit.py apply` and `verify` recover the same operation. In `staff.change_director`, enumerate the director and every child director that changes parent from one owner snapshot. Include retained units when the showrunner has no override. Preserve the existing demotion eligibility checks and worker parents.
-4. Before either store changes, journal the operation ID and expected staff and registry revisions. For each affected ID, save its generation, old and new role, parent, encoded keys, and exact row values or absence. Validate every destination and the full child set before publication. Use the existing staff write alone when the full set requires no registry edit.
-5. Fence profile reads and conflicting writes for all affected IDs and keys. Return pending for those reads. Publish all row moves in one conditional commit. Record that commit. Apply the saved staff changes in one conditional transaction. Release the fence only when both stores agree for every member. Keep network waits outside filesystem locks.
-6. Recover an open receipt before name lookup, an already-moved check, a transfer notice or tab placement. Use the existing keyed notice once. On collision or conflicting edit, preserve the operator’s rows and report the affected IDs.
-7. Link the demotion journal to the owner receipt before conversion. On restore, use the saved member set and exact inverse changes, including absent overrides. Complete or recover one inverse transaction before relaunch. Replace the separate per-child restore loop. Check the recorded post-demotion state before reversing it. Preserve later edits on conflict. For an older journal, recover only from proven staff IDs and row ownership.
-8. Run `agents rename 'ops#1=on' 'ops=2#on'`. Verify the old encoded showrunner and child keys disappear on disk. Resolve the new keys in a fresh process. Keep a literal percent-escape namesake separate.
-9. Interrupt `transfer_unit.py apply GIVING UNIT RECEIVING` after registry publication and after the parent write. Retry through `apply` and `verify`. Require the new parent key, original triple, one live unit and one notice. Prove the next launch follows the destination row. Test a destination collision, a foreign namesake and the existing parent-only case.
-10. Demote a showrunner with no override and two eligible retired units with different qualified triples. Use the normal demotion command. In the restore case, fail the unit restart and run the printed restore command. In each direction, interrupt after registry publication and after the staff write, before receipt completion. Check pending reads before recovery. Retry twice. From a fresh process, resolve both children by staff ID. Require the expected parents, original triples and no stale keys. Preserve a foreign namesake and the workers’ parents. Reject a collision on the second child before moving either child.
-11. Keep these refusals. Each protects a saved operation.
-    - `run rename on <machine>`: a showrunner rename runs on the document host, for the document checks and log cleanup. A unit rename runs on the worktree host, for the folders and branch.
-    - `restore is pending`: a demotion does not start while a restore journal is open.
-    - `ambiguous profile`: a registry row stays in place until its owner is known.
-    - `multiple pending renames`: recovery does not select one of two open receipts.
-    A resume, restart or native session change is never refused during an open receipt.
-12. Two races stay open after this phase. A launch during a rename publication can read the role default; wednesday phase 5 closes it with the launch read of the named row. A `set_model` write on the Mac during a rename can leave a second row; Phase 8 closes it when it rejects stale writes against earlier revisions.
+- `agents rename OLD NEW` (`scripts/agents/shutdown.py`) moves a showrunner row and its qualified child keys in one registry publication. Keys come from staff IDs, parents and unencoded names through wednesday phase 1's component encoder. Worker ID keys, inherited defaults and literal percent-escape namesakes stay unchanged.
+- `staff.move`, `staff.change_director` and `transfer_unit.py apply`/`verify` journal one operation (ID, expected staff and registry revisions, and each member's generation, roles, parent, keys and exact rows). They fence profile reads for affected IDs (reads return pending), publish all row moves in one conditional commit, and then apply the staff change in one conditional transaction.
+- `change_director` takes the route from the destination name. A live director converted to an `i1716-` name goes through `_profile_edit`.
+- Recovery reads an open receipt before name lookup, the already-moved check, the transfer notice and tab placement. The keyed transfer notice is sent once.
+- `demote_showrunner.py` links its journal to the owner receipt. Restore applies the saved member set and exact inverse changes in one transaction before relaunch.
+- A receipt on disk with notice `started` is unreadable (test roles only).
+- Kept refusals: `run rename on <machine>`, `restore is pending`, `ambiguous profile`, `multiple pending renames`.
 
 **Files:**
+- `scripts/agents/shutdown.py`, `commands/agents.md`, `scripts/agents/test_shutdown_cli.py` — rename entry, usage and regressions.
+- `scripts/production/staff.py`, `scripts/lib/models_registry.py` — owner transaction, receipt and profile-read fence.
+- `scripts/production/transfer_unit.py`, `scripts/production/test_transfer_unit.py` — transfer retry, notice and next-launch regressions.
+- `scripts/production/demote_showrunner.py`, `scripts/production/test_demote_showrunner.py` — demotion and restoration through the saved group receipt.
 
-- `scripts/agents/shutdown.py` — impl owns rename recovery and encoded name selection.
-- `commands/agents.md` — impl owns rename usage.
-- `scripts/agents/test_shutdown_cli.py` — impl owns public rename regressions.
-- `scripts/production/staff.py` — test owns the owner-side parent transaction and its recovery receipt.
-- `scripts/lib/models_registry.py` — test owns the profile-read fence during ownership changes.
-- `scripts/production/transfer_unit.py` — test owns transfer retry, notice and tab reconciliation.
-- `scripts/production/test_transfer_unit.py` — test owns interrupted transfer and next-launch regressions.
-- `scripts/production/demote_showrunner.py` — test owns conversion and restoration through the saved group receipt.
-- `scripts/production/test_demote_showrunner.py` — test owns interrupted demotion and restoration with retained children.
-
-**Workers:** 2 writers
-
-- `impl` — hub: `scripts/agents/shutdown.py`. Own the rename entry, documentation and CLI tests.
-- `test` — opens as impl. Own the staff transaction, profile-read fence, transfer, demotion, restoration and their tests.
-
-**Constraints from prior phases:** Use wednesday phase 1’s conditional encoded-row edit and pugsley phase 1’s verified owner generation. Preserve the existing keyed notice and running unit. These are on `familyplan-worktree` before this phase starts: wednesday phase 1 and pugsley phase 1.
-
-**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.agents.test_shutdown_cli scripts.production.test_transfer_unit scripts.production.test_demote_showrunner` and the affected gate. Require each saved triple under its expected key after each retry. Verify both retained children after demotion and restoration. Check zero stale rows, unchanged neighbors and one transfer notice. Test named and inherited units, worker ID keys and a refused producer rename. A failed rename must preserve the original profile.
+**Binds later work:**
+- A launch during a rename publication can read the role default; wednesday phase 5 closes it with the launch read of the named row.
+- A `set_model` write on the Mac during a rename can leave a second row; Phase 8 closes it when it rejects stale writes.
 
 ### Phase 3 — Read since the last compaction  · status: done
 
