@@ -229,7 +229,7 @@ def _model_context(context: review.QuestionReview, draft: review.ConsoleDraft) -
 def _check_draft(draft: review.ConsoleDraft, kind: Kind, context: review.QuestionReview,
                  key: review.QuestionKey | None, *, runner: review.ProcessRunner | None = None
                  ) -> review.QuestionOutcome:
-    if review.accept_approved_console_rewrite(context, draft):
+    if kind not in _FAST_ONLY and review.accept_approved_console_rewrite(context, draft):
         if key is not None:
             clear_refusal(key)
         return review.QuestionAccepted(draft.text)
@@ -270,7 +270,7 @@ type HeldDraft = review.QuestionReviewFailed | review.QuestionAwaitingFacts
 
 def _check_rewrite(draft: review.ConsoleDraft, kind: Kind, context: review.QuestionReview,
                    held: HeldDraft, prepare_rewrite: RewritePreparation, *, keep_title: bool) -> HeldDraft:
-    if isinstance(held, review.QuestionReviewFailed) and not held.failures:
+    if kind in _FAST_ONLY or (isinstance(held, review.QuestionReviewFailed) and not held.failures):
         return held
     rewritten = review.rewrite_console_text(context, draft, held, keep_title=keep_title)
     if rewritten == "no rewrite":
@@ -401,7 +401,7 @@ def settle(text: str, kind: Kind, *, key: review.QuestionKey,
     result = check(text, kind, key=key, prepare_rewrite=prepare_rewrite)
     if isinstance(result, review.QuestionReviewUnavailable):
         return Settled(text, result.reason)
-    if not isinstance(result, (review.QuestionAwaitingFacts, review.QuestionReviewFailed)):
+    if kind in _FAST_ONLY or not isinstance(result, (review.QuestionAwaitingFacts, review.QuestionReviewFailed)):
         return Settled(text)
     if isinstance(result, review.QuestionRewriteSuggested):
         rewrite = result.checked_rewrite.text.replace("\r\n", "\n").strip()
@@ -434,7 +434,7 @@ def simple_form(text: str, kind: Kind, key: review.QuestionKey, reason: str, *,
         return ""
     draft = review.ConsoleDraft(rewrite)
     context = review.QuestionReview(review.QuestionKey(kind, ""), kind)
-    return "" if refusal_reason(_check_draft(draft, kind, context, None), kind) else rewrite
+    return rewrite if isinstance(_check_draft(draft, kind, context, None), review.QuestionAccepted) else ""
 
 
 def refusal_reason(result: review.QuestionOutcome, kind: Kind) -> str:

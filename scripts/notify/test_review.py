@@ -1290,7 +1290,7 @@ class LocalReviewTests(unittest.TestCase):
             moment += timedelta(minutes=1)
             self.assertFalse(review.accept_approved_console_rewrite(context, draft))
 
-    def test_console_require_rewrites_code_rule_failures(self) -> None:
+    def test_console_require_rewrites_a_reply_that_fails_a_code_rule(self) -> None:
         from scripts.console_text import check as console_text
 
         class FilingRefused(ValueError):
@@ -1298,29 +1298,20 @@ class LocalReviewTests(unittest.TestCase):
 
         text = "The settings are in /tmp/layout.toml."
         rewritten = "The layout settings show the current view."
-        for kind in ("list field", "efficiency candidate", "reply"):
-            with self.subTest(kind=kind):
-                draft = review.Draft("demo", "0", "", NoActionRequired(), rewritten, False)
-                responses: list[Mapping[str, object] | Literal["timeout"]] = [{"title": "", "text": rewritten}]
-                if kind == "reply":
-                    responses.append(verdict(draft) | {"preserves_original": True})
-                else:
-                    responses.append({"preserves_original": True})
-                runner = ConsoleEditingReviewer(responses)
-                real_review = review.review_question
-
-                def run(key: review.QuestionKey, text: str, *, console_kind: str) -> review.QuestionOutcome:
-                    return real_review(key, text, runner=runner, console_kind=console_kind)
-
-                with (mock.patch.object(review, "review_question", new=run),
-                      mock.patch.object(review, "run_process", new=runner)):
-                    with self.assertRaises(FilingRefused) as held:
-                        console_text.require(text, kind, refusal=FilingRefused)
-                    self.assertIn("omit-file-path: /tmp/layout.toml", str(held.exception))
-                    self.assertIn(rewritten, str(held.exception))
-                    self.assertIn("omit-file-path", runner.prompts[0])
-                    console_text.require(rewritten, kind, refusal=FilingRefused)
-                    self.assertEqual(len(runner.prompts), 2)
+        draft = review.Draft("demo", "0", "", NoActionRequired(), rewritten, False)
+        runner = ConsoleEditingReviewer((
+            {"title": "", "text": rewritten},
+            verdict(draft) | {"preserves_original": True},
+        ))
+        with (mock.patch.object(review, "review_question", new=partial(review.review_question, runner=runner)),
+              mock.patch.object(review, "run_process", new=runner)):
+            with self.assertRaises(FilingRefused) as held:
+                console_text.require(text, "reply", refusal=FilingRefused)
+            self.assertIn("omit-file-path: /tmp/layout.toml", str(held.exception))
+            self.assertIn(rewritten, str(held.exception))
+            self.assertIn("omit-file-path", runner.prompts[0])
+            console_text.require(rewritten, "reply", refusal=FilingRefused)
+            self.assertEqual(len(runner.prompts), 2)
 
     def test_console_rewrite_rejects_changed_facts_and_choices(self) -> None:
         from scripts.console_text import check as console_text
@@ -1351,25 +1342,6 @@ class LocalReviewTests(unittest.TestCase):
             self.assertEqual(console_text.check(revised, "reply", key=key),
                              review.QuestionReviewUnavailable(revised, "timeout"))
             self.assertEqual(len(runner.prompts), 4)
-
-    def test_console_list_field_rejects_and_does_not_cache_changed_facts(self) -> None:
-        from scripts.console_text import check as console_text
-
-        key = review.QuestionKey("demo", "list field")
-        original = "Ada sees 12 items at /tmp/panel. Choose Keep or Remove."
-        rewritten = "Mia sees 21 items. Choose Keep."
-        context = review.QuestionReview(key, "list field")
-        for facts in ({"preserves_original": False},
-                      {"preserves_original": True, "finding": "The name and count changed."},
-                      {}, {"preserves_original": "true"}, {"preserves_original": 1}):
-            runner = ConsoleEditingReviewer(({"title": "", "text": rewritten}, facts))
-            with self.subTest(facts=facts), mock.patch.object(review, "run_process", new=runner):
-                with self.assertRaisesRegex(ValueError, r"^Revise the list field draft\. omit-file-path: /tmp/panel$"):
-                    console_text.require(original, "list field", identity=key)
-                self.assertIn(original, runner.prompts[1])
-                self.assertIn(rewritten, runner.prompts[1])
-                self.assertEqual(len(runner.prompts), 2)
-                self.assertFalse(review.accept_approved_console_rewrite(context, review.ConsoleDraft(rewritten)))
 
     def test_console_question_accepts_a_checked_rewrite_with_a_revised_title(self) -> None:
         from scripts.console_text import check as console_text
@@ -1617,28 +1589,13 @@ class LocalReviewTests(unittest.TestCase):
             self.assertEqual(path.read_text(), saved)
             self.assertEqual(len(runner.prompts), 3)
 
-    def test_console_require_shows_all_field_findings_before_one_rewrite(self) -> None:
+    def test_console_require_shows_all_list_field_findings(self) -> None:
         from scripts.console_text import check as console_text
 
-        rewritten = "Open the layout settings."
-        runner = ConsoleEditingReviewer((
-            {"title": "", "text": rewritten},
-            {"preserves_original": True},
-        ))
-        with mock.patch.object(review, "run_process", new=runner):
-            with self.assertRaises(ValueError) as held:
-                console_text.require(("Open /tmp/layout.toml.", "Open /tmp/result.txt."), "list field")
-        message = str(held.exception)
-        first = message.index("omit-file-path: /tmp/layout.toml")
-        second = message.index("omit-file-path: /tmp/result.txt")
-        rewrite = message.index(rewritten)
-        resend = message.index("Send this text again as written")
-        self.assertLess(first, second)
-        self.assertLess(second, rewrite)
-        self.assertLess(rewrite, resend)
-        self.assertEqual(message.count(rewritten), 1)
-        self.assertEqual(message.count("Send this text again as written"), 1)
-        self.assertEqual(len(runner.prompts), 2)
+        with self.assertRaises(ValueError) as held:
+            console_text.require(("Open /tmp/layout.toml.", "Open /tmp/result.txt."), "list field")
+        self.assertEqual(str(held.exception), "Revise the list field draft. " +
+                         "omit-file-path: /tmp/layout.toml; omit-file-path: /tmp/result.txt")
 
     def test_console_require_keeps_original_refusal_when_reviewer_config_is_missing(self) -> None:
         from scripts.console_text import check as console_text
@@ -1650,8 +1607,8 @@ class LocalReviewTests(unittest.TestCase):
         runner = ConsoleEditingReviewer(())
         with (mock.patch.object(review, "run_process", new=runner),
               mock.patch.object(subprocess, "run", new=REAL_PROCESS_RUN)):
-            with self.assertRaisesRegex(FilingRefused, r"^Revise the list field draft\. omit-file-path: /tmp/layout\.toml$"):
-                console_text.require("See /tmp/layout.toml.", "list field", refusal=FilingRefused)
+            with self.assertRaisesRegex(FilingRefused, r"^Revise the reply draft\. omit-file-path: /tmp/layout\.toml$"):
+                console_text.require("See /tmp/layout.toml.", "reply", refusal=FilingRefused)
         self.assertEqual(runner.prompts, [])
 
     def test_console_require_keeps_original_refusal_when_reviewer_uid_is_unknown(self) -> None:
@@ -1662,8 +1619,8 @@ class LocalReviewTests(unittest.TestCase):
               mock.patch.object(pwd, "getpwuid", side_effect=KeyError(os.getuid())) as lookup,
               mock.patch.object(review, "_review") as reader):
             _ = os.environ.pop("USER", None)
-            with self.assertRaisesRegex(ValueError, r"^Revise the list field draft\. omit-file-path: /tmp/layout\.toml$"):
-                console_text.require("See /tmp/layout.toml.", "list field")
+            with self.assertRaisesRegex(ValueError, r"^Revise the reply draft\. omit-file-path: /tmp/layout\.toml$"):
+                console_text.require("See /tmp/layout.toml.", "reply")
         lookup.assert_called_once_with(os.getuid())
         reader.assert_not_called()
 

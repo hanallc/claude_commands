@@ -87,6 +87,20 @@ class ConsoleTextCheckTests(unittest.TestCase):
             self.assertEqual(check.settle("The run passed.", "reply", key=check.draft_key("test-reply", "2498")),
                              check.Settled("The run passed.", "timeout"))
 
+    def test_settle_keeps_the_answer_when_the_rewrite_has_no_valid_approval(self) -> None:
+        original = "Keep the current display."
+        rewrite = "Replace the current display."
+        refused = review.QuestionReviewFailed(original, ("The reviewer returned invalid verdict fields.",))
+        for recheck in (review.QuestionReviewUnavailable(rewrite, "timeout"),
+                        review.QuestionReviewFailed(rewrite, ("The reviewer returned invalid verdict fields.",))):
+            with (self.subTest(recheck=recheck),
+                  patch.object(review, "review_question", side_effect=[refused, recheck]) as reader,
+                  patch.object(review, "rewrite_question", return_value=rewrite)):
+                key = check.draft_key("test-reply", type(recheck).__name__)
+                self.assertEqual(check.settle(original, "reply", key=key), check.Settled(original))
+                self.assertEqual(check.saved_form(original, key), original)
+                self.assertEqual(reader.call_count, 2)
+
     def test_reviewer_outage_leaves_the_one_refusal_available(self) -> None:
         key = check.draft_key("test-reply", "8")
         draft = "The check passed."
@@ -228,6 +242,24 @@ class ConsoleTextCheckTests(unittest.TestCase):
                 with self.subTest(kind=kind):
                     self.assertEqual(check.check(text, kind), review.QuestionAccepted(text))
             reviewer.assert_not_called()
+
+    def test_keyed_list_fields_and_efficiency_candidates_keep_the_original_refusal(self) -> None:
+        text = "Step B finished."
+        failure = review.RuleFailure("console-standard-5", "Step B")
+        held = review.QuestionReviewFailed(text, (), (failure,))
+        rewrite = review.ConsoleDraft("The step finished.")
+        for kind in ("list field", "efficiency candidate"):
+            with (self.subTest(kind=kind), patch.object(review, "review_question", return_value=held) as reader,
+                  patch.object(review, "rewrite_console_text", return_value=rewrite) as rewriter,
+                  patch.object(review, "console_rewrite_passes", return_value=True),
+                  patch.object(review, "accept_approved_console_rewrite", return_value=False) as approval):
+                key = check.draft_key("test-field", kind)
+                with self.assertRaises(ValueError) as refused:
+                    check.require(text, kind, identity=key)
+                self.assertEqual(str(refused.exception), f"Revise the {kind} draft. console-standard-5: Step B")
+                reader.assert_called_once()
+                rewriter.assert_not_called()
+                approval.assert_not_called()
 
     def test_cli_prints_the_full_quote_mismatch(self) -> None:
         text = "Retry the download?\n\n1. The download stopped.\n\nRecommended: Yes."
