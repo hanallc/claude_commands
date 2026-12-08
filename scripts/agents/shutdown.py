@@ -901,9 +901,11 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("--session", dest="account", required=True)
     options = parser.parse_args(arguments, namespace=CommandLine())
     if options.command == set_model.COMMAND:
-        if not options.model and not options.remove_override:
+        extended_account = bool(options.account) and (not options.model or not options.dry_run) and (
+            options.dry_run or bool(options.preview_id and options.request_id)) and set_model.is_test_member_name(options.member)
+        if not options.model and not options.remove_override and not extended_account:
             model_command.error("the following arguments are required: MODEL")
-        if options.account is not None and not options.dry_run:
+        if options.account is not None and not (options.dry_run or extended_account):
             model_command.error("--account requires --dry-run")
         if options.remove_override and (not options.member or options.model or options.effort or options.account):
             model_command.error("--remove-override needs --member and accepts no model, effort or account")

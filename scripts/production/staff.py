@@ -3870,6 +3870,79 @@ def _remote_owner_write(action: str, row: StaffRow, fields: dict[str, object]) -
     return _remote(["owner-write", action], input_text=json.dumps({"expected": row.to_json(), **fields}))
 
 
+def _check_switch_version(row: StaffRow, expected: StaffRow) -> None:
+    _check_owner_version(row, expected)
+    if ((row.kind, row.name, row.role, row.design_claim, row.paused, row.home, row.worktree, row.run)
+            != (expected.kind, expected.name, expected.role, expected.design_claim, expected.paused,
+                expected.home, expected.worktree, expected.run)):
+        raise StaffRefused(f"{row.id}: owner changed")
+
+
+def _switch_ownership(row: StaffRow) -> RecordedOwnership:
+    if (not is_test_role(row.name) or row.kind not in ("producer", "showrunner", "unit", "worker")
+            or isinstance(row.design_claim, DesignWorkerClaim)
+            or (row.kind == "worker" and isinstance(row.role, KnownWorkerRole)
+                and row.role.value in ("astra-designer", "astra-reviewer"))):
+        raise StaffRefused(f"{row.id}: the member is outside the test switch")
+    if not isinstance(row.ownership, RecordedOwnership):
+        raise StaffRefused(f"{row.id}: the switch source has no native owner proof")
+    return row.ownership
+
+
+def fence_switch_owner(expected: StaffRow) -> StaffRow:
+    """Fence the expected native owner until a verified switch publishes a successor."""
+    owner = _switch_ownership(expected)
+    if not is_owner():
+        return StaffRow.from_json(_remote_owner_write("fence-switch", expected, {}))
+    fenced = replace(expected, ownership=replace(owner, fenced=True))
+
+    def edit(rows: list[StaffRow]) -> StaffRow:
+        row = _required(rows, expected.id)
+        if row.ownership == fenced.ownership:
+            _check_switch_version(row, fenced)
+            return row
+        _check_switch_version(row, expected)
+        changed = replace(row, ownership=fenced.ownership)
+        rows[rows.index(row)] = changed
+        return changed
+
+    return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
+
+
+def publish_switch_owner(expected: StaffRow, native_session: StaffId, proof: NativeOwnerStart, *,
+                         home: SessionHome) -> StaffRow:
+    """Publish a verified successor and its account as one conditional staff write."""
+    owner = _switch_ownership(expected)
+    if not owner.fenced:
+        raise StaffRefused(f"{expected.id}: the switch source is not fenced")
+    _ = native_id(native_session)
+    if not proof.host or proof.host != proof.host.strip() or proof.started_at.utcoffset() is None:
+        raise StaffRefused(f"{expected.id}: incomplete native owner proof")
+    if not is_owner():
+        return StaffRow.from_json(_remote_owner_write("publish-switch", expected, {
+            "native_session": native_session, "proof": proof.encode(), "home": str(home.path),
+        }))
+    receipt = OwnerReceipt(expected.id, native_session, proof.family, proof.host, proof.started_at)
+    successor = replace(expected, current_session=native_session, home=home, exited=Active(),
+                        ownership=RecordedOwnership(owner.generation + 1, proof.family, proof.host))
+
+    def edit(rows: list[StaffRow]) -> StaffRow:
+        row = _required(rows, expected.id)
+        if receipt in row.owner_receipts and row.ownership == successor.ownership:
+            _check_switch_version(row, successor)
+            return row
+        _check_switch_version(row, expected)
+        if any(native_session in (other.id, other.current_session) for other in rows if other.id != row.id):
+            raise StaffRefused(f"{native_session}: runtime identity already belongs to another member")
+        changed = replace(row, current_session=native_session, home=home, exited=Active(),
+                          ownership=successor.ownership)
+        changed = _with_owner_receipt(changed, proof.family, proof.host, proof.started_at)
+        rows[rows.index(row)] = changed
+        return changed
+
+    return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
+
+
 @dataclass(frozen=True)
 class DeliveryReservation:
     """Only the holder of this reservation can settle the delivery."""
@@ -6630,8 +6703,9 @@ def _parser() -> argparse.ArgumentParser:
     _ = hold.add_argument("--hold-write", choices=tuple(HoldWrite), help=argparse.SUPPRESS)
     _ = hold.add_argument("--json", action="store_true")
     owner_write = verbs.add_parser("owner-write", help=argparse.SUPPRESS)
-    _ = owner_write.add_argument("value", choices=("publish", "reserve-delivery", "start-delivery", "prove-delivery",
-                                                   "confirm-delivery", "release-delivery"))
+    _ = owner_write.add_argument("value", choices=("publish", "fence-switch", "publish-switch", "reserve-delivery",
+                                                   "start-delivery", "prove-delivery", "confirm-delivery",
+                                                   "release-delivery"))
     _ = owner_write.add_argument("--json", action="store_true")
     start = verbs.add_parser("record-start", help=argparse.SUPPRESS)
     _ = start.add_argument("target")
@@ -7001,6 +7075,14 @@ def _owner_write(action: str, value: object) -> StaffRow | bool | str | dict[str
     if action in ("confirm-delivery", "release-delivery"):
         return _settle_delivery(DeliveryReservation.from_json(fields), accepted=action == "confirm-delivery")
     expected = StaffRow.from_json(fields.get("expected"))
+    if action == "fence-switch":
+        return fence_switch_owner(expected)
+    if action == "publish-switch":
+        session, proof, home = (fields.get(key) for key in ("native_session", "proof", "home"))
+        if not isinstance(session, str) or not isinstance(proof, str) or not isinstance(home, str) or not home:
+            raise StaffRefused("incomplete switch owner proof")
+        return publish_switch_owner(expected, native_id(session), NativeOwnerStart.decode(proof),
+                                    home=SessionHome(Path(home)))
     if action == "publish":
         family, host, session, started_at = (fields.get(key) for key in ("family", "host", "native_session", "started_at"))
         if (not isinstance(family, str) or family not in ("claude", "codex") or not isinstance(host, str)
