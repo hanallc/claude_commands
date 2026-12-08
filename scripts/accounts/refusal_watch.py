@@ -46,7 +46,7 @@ from scripts.whoami.quota_alert import (RefusedAt, _refusal_window, blocked_next
                          TargetLoginRenewalFailed as TargetLoginRenewalFailed,
                          TargetAtOrBelowThreshold as TargetAtOrBelowThreshold,
                          TargetUnresolvedRefusal as TargetUnresolvedRefusal,
-                         TargetPreparationRefused,
+                         TargetPreparationRefused, RefreshedTargetReading, check_claude_move_targets,
                          TargetAccountUnavailable as TargetAccountUnavailable)
 
 if TYPE_CHECKING:
@@ -1692,12 +1692,6 @@ class BlockedAutoMoveTargets:
     reasons: tuple[tuple[AutoMoveRule, BlockedHeadReason], ...]
 
 
-@dataclass(frozen=True)
-class RefreshedTargetReading:
-    reading: refusals.FreshReading
-    checked_at: datetime
-
-
 def _usage_matches_claim(usage: usage_store.StoredUsage, claimed_at: datetime) -> bool:
     return (usage.get("attempt_outcome") == agent_accounts.UsageReadOutcome.OK
             and usage.get("attempted_at") == claimed_at.isoformat()
@@ -1740,80 +1734,20 @@ def _read_reset_target(destination: agent_accounts.NumberedAccount, reset: datet
 
 def _choose_auto_move_target(rule: AutoMoveRule, current_account: str, now: datetime,
                              account_config: conf.ConfigRead, *, dry_run: bool = False) -> AutoMoveRule | BlockedAutoMoveTargets:
-    held_refusals = refusals.load()
-    families = accounts.group_model_families(rule.group)
-    family = next(iter(families)) if len(families) == 1 else refusals.UNKNOWN_FAMILY
-    needs_fable = refusals.FABLE_FAMILY in families
-    measures_fable = rule.when.measure is next_moves.QuotaMeasure.FABLE
+    def refresh(sign_in: agent_accounts.NumberedAccount, reset: datetime, usage: usage_store.StoredUsage,
+                checked_at: datetime, stale_after: timedelta) -> RefreshedTargetReading | refusals.NoReading:
+        if _target_read_completed_in_pass(usage, now, checked_at):
+            return refusals.NoReading()
+        return _read_reset_target(sign_in, reset, checked_at, stale_after)
+
     stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
-    blocked: list[tuple[AutoMoveRule, BlockedHeadReason]] = []
-    for label in (rule.to, *rule.fallback_targets):
-        candidate = replace(rule, to=label)
-        if current_account == label:
-            return candidate
-        try:
-            destination = accounts.NamedAccount(label, accounts.claude_account_dir(label))
-        except accounts.AccountsError as error:
-            blocked.append((candidate, TargetAccountUnavailable(str(error).splitlines()[0])))
-            continue
-        checked_at = max(now, datetime.now(timezone.utc))
-        sign_in = accounts.move_target_sign_in(destination, checked_at)
-        if isinstance(sign_in, accounts.MoveRefused):
-            blocked.append((candidate, TargetPreparationRefused(sign_in.reason)))
-            continue
-        target_usage = usage_store.load().get(usage_store.key("Claude", sign_in.login), {})
-        checked_at = max(checked_at, datetime.now(timezone.utc))
-        target = refusals.usage_reading_with_age("claude", target_usage, checked_at, stale_after)
-        weekly = target.weekly if not isinstance(target, refusals.NoReading) else refusals.NoWindow()
-        last_read = weekly.at if isinstance(weekly, refusals.ReadingWindow) else NoTargetReading()
-        fable = (target.weekly_fable if (needs_fable or measures_fable) and not isinstance(target, refusals.NoReading)
-                 else refusals.NoWindow())
-        passed_resets = [window.reset.at for window in (weekly, fable)
-                         if isinstance(window, refusals.ReadingWindow)
-                         and isinstance(window.reset, refusals.KnownReset) and window.reset.at <= checked_at]
-        if passed_resets:
-            if dry_run or _target_read_completed_in_pass(target_usage, now, checked_at):
-                blocked.append((candidate, TargetReadingUnavailable(last_read)))
-                continue
-            refreshed = _read_reset_target(sign_in, max(passed_resets), checked_at, stale_after)
-            if isinstance(refreshed, refusals.NoReading):
-                blocked.append((candidate, TargetReadingUnavailable(last_read)))
-                continue
-            target, checked_at = refreshed.reading, refreshed.checked_at
-        reason: BlockedHeadReason
-        if not passed_resets and usage_store.latest_read_outcome(target_usage) in (agent_accounts.UsageReadOutcome.STALE_TOKEN,
-                                                          agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN):
-            attempt = accounts.login_renewal_attempts().get(label)
-            reason = (TargetLoginRenewalFailed(attempt.result.detail)
-                      if attempt is not None and isinstance(attempt.result, accounts.LoginRenewalFailed)
-                      else TargetReadingUnavailable(last_read))
-        elif not isinstance(target, refusals.FreshReading):
-            reason = TargetReadingUnavailable(last_read)
-        else:
-            if measures_fable or needs_fable:
-                fable = accounts.fable_weekly_reading(target, checked_at, stale_after)
-            window = fable if measures_fable else target.weekly
-            if isinstance(window, refusals.NoWindow):
-                reason = TargetAccountUnavailable("no readable Fable weekly window")
-            elif window.left <= rule.when.percent:
-                reason = TargetAtOrBelowThreshold(window.left, rule.when.percent)
-            elif target.weekly.left <= 0:
-                reason = TargetAtOrBelowThreshold(0, 0)
-            elif refusals.blocking(held_refusals, "claude", sign_in.login, family, target, checked_at) is not None:
-                reason = TargetUnresolvedRefusal()
-            elif isinstance(usage := accounts.claude_move_usage_refusal(label, target, checked_at), accounts.MoveRefused):
-                reason = TargetPreparationRefused(usage.reason)
-            elif needs_fable:
-                if isinstance(fable, refusals.NoWindow):
-                    reason = TargetAccountUnavailable("no readable Fable weekly window")
-                elif fable.left <= 0 or isinstance(target.five_hour, refusals.ReadingWindow) and target.five_hour.left <= 0:
-                    reason = TargetAtOrBelowThreshold(0, 0)
-                else:
-                    return candidate
-            else:
-                return candidate
-        blocked.append((candidate, reason))
-    return BlockedAutoMoveTargets(tuple(blocked))
+    chosen = check_claude_move_targets(rule.to, rule.fallback_targets, current_account, rule.when.percent,
+                                       rule.when.measure, accounts.group_model_families(rule.group),
+                                       now, stale_after, clock=lambda: datetime.now(timezone.utc),
+                                       refresh=None if dry_run else refresh)
+    if isinstance(chosen, str):
+        return replace(rule, to=chosen)
+    return BlockedAutoMoveTargets(tuple((replace(rule, to=label), reason) for label, reason in chosen))
 
 
 def _remove_auto_move_entries(entry_ids: frozenset[str]) -> None:

@@ -612,7 +612,46 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         self.assertEqual(next_moves.read_next_moves(), (head, later))
         self.assertEqual((self.sent, self.pushed), ([], []))
 
+    def test_claude_reminder_checks_the_current_model_and_the_first_entry(self) -> None:
+        self.configure_move_models()
+        head = next_moves.add_next_move("units", 1, "claude3")
+        later = next_moves.add_next_move("units", 1, "claude1")
+        self.save_move_target("claude1", 80, self.now)
+        note = self.note("claude2.md", "active", "1")
+        selection = accounts.claude_account_selection(usage_only=True)
+        cases = ((80, 80, "opus", 0, False), (80, 0, "opus", 0, False),
+                 (80, 0, "fable", 0, True), (0, 80, "opus", 0, True),
+                 (None, 80, "opus", 0, True), (80, 80, "opus", 300, True))
+        for left, fable, model, age_minutes, sends in cases:
+            with self.subTest(left=left, fable=fable, model=model, age_minutes=age_minutes):
+                self.configure_move_models(units=model)
+                self.save_move_target("claude3", left, self.now - timedelta(minutes=age_minutes), fable=fable)
+                notice = quota_alert.claude_next_move_push(note, selection, self.now)
+                self.assertEqual(isinstance(notice, quota_alert.UserPush), sends)
+        self.assertEqual(next_moves.read_next_moves(), (head, later))
+
+    def test_a_fallback_with_room_covers_a_claude_move(self) -> None:
+        self.configure_move_models()
+        head = next_moves.add_next_move("units", 1, "claude3", fallback_targets=("claude1",))
+        self.save_move_target("claude3", 0, self.now)
+        self.save_move_target("claude1", 80, self.now)
+        note = self.note("claude2.md", "active", "1")
+
+        _ = self.alert([note], self.now)
+        self.assertEqual(self.noted, [])
+        with quota_alert.state_file() as state:
+            self.assertEqual(state["episodes"]["claude2"].get("push"), "due")
+
+        self.save_move_target("claude1", 0, self.now)
+        _ = self.alert([note], self.now + timedelta(minutes=1))
+        self.assertEqual([push.id for push in self.noted], ["quota.claude_next_move"])
+        self.assertIn("claude3 has 0% left", self.noted[0].title)
+        self.assertEqual(next_moves.read_next_moves(), (head,))
+
     def test_claude_reminder_is_suppressed_only_when_every_group_on_the_account_has_an_entry(self) -> None:
+        self.configure_move_models()
+        self.save_move_target("claude3", 80, self.now)
+        self.save_move_target("claude1", 80, self.now)
         note = self.note("claude2.md", "active", "1")
         _ = note.path.write_text(note.path.read_text().replace("role: unit", "role: [units, showrunners]"))
         note = note_file.read_note(note.path)
@@ -620,6 +659,8 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         unit = next_moves.add_next_move("units", 1, "claude3")
         _ = next_moves.add_next_move("showrunners", 1, "claude1")
         _ = self.alert([note], self.now)
+        self.save_move_target("claude3", 80, self.now + timedelta(minutes=30))
+        self.save_move_target("claude1", 80, self.now + timedelta(minutes=30))
         _ = self.alert([note], self.now + timedelta(minutes=30))
         self.assertEqual((self.noted, self.sent, self.pushed), ([], [], []))
         next_moves.remove_next_move("showrunners", next_moves.GroupPosition(1))

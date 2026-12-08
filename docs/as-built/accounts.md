@@ -82,8 +82,15 @@ The newest saved reading must be at most 15 minutes old.
 The weekly balance used for the forecast must come from the current weekly window.
 An in-use Claude account qualifies when its remaining weekly quota is at or below the threshold and the forecast falls before its weekly reset.
 The quota check sends at most one expiry push per account per weekly period.
-Both pushes use the same scheduled move coverage rule.
-Role history removes consumed entries from coverage.
+Both pushes use the queue runner's target check.
+Coverage requires a current reading that proves the role's model can use the target.
+The check reads the first unconsumed entry for each role.
+It checks that entry's fallback targets in order.
+A self-target, an unavailable reading, or insufficient quota leaves the role uncovered.
+A future reset or a hold does not supply proof of quota.
+A covered role stays out of the reminder, including producers when the account qualifies for a reminder.
+The low quota reminder still requires a units or showrunners role on the account.
+The reminder names the blocked target and the reason when the target check fails.
 The phone push title names the account, its roles, and the estimated time, for example `claude1 (units) runs out Mon 18:59`.
 The roles use the Accounts page names and order.
 The title shows the time alone for today and the weekday and time for later days.
@@ -102,6 +109,14 @@ If a previous attempt exists, the check restores it.
 A timeout or output error after the sender starts keeps the attempt.
 A new weekly period starts when the reported reset is at least half a week after the reset saved with the last attempt.
 The expiry template needs a current approval and uses the approved text without live review.
+
+## Codex queued move reminders
+
+A low quota or queued zero reminder stays silent when the first unconsumed workers entry has a usable target.
+If the target lacks capacity, the reminder names the target and the reason.
+A suppressed reminder stays due while the quota episode is open.
+The queue still controls move timing and sends its due-move notices.
+Paid credit, actual refusal, failed move, and restart failure pushes keep their existing rules.
 
 ## Preventive login reminders
 

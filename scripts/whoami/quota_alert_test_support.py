@@ -28,7 +28,7 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 from scripts.message import session_send
 from scripts.lib.test_models_registry import ExactRows, registry_text, write_registry
 from scripts.whoami.credit_accounts_test_support import hold_credit_accounts, set_credits
-from scripts.whoami.account_test_support import create_claude_account
+from scripts.whoami.account_test_support import create_claude_account, store_usage
 
 
 from scripts.whoami import quota_alert
@@ -529,6 +529,30 @@ always=natedev
             updatedAt=1, tmux="", formerNames=[])]))
         _ = self.enterContext(mock.patch.object(account, "account_of",
             return_value=account.Account("claude", identity.login, identity.label)))
+
+    def configure_move_models(self, *, units: str = "opus") -> None:
+        _ = write_registry(conf.path("models"), {
+            "claude.agents": {"fable": "high"},
+            "claude.families": {"opus": "opus", "fable": "fable"},
+            "production.claude": {"director": f"{units}:high", "showrunner": "opus:high"},
+            "roles": {"producer.model": "claude:opus:high"},
+        }, update=True)
+
+    def save_move_target(self, label: str, left: float | None, at: datetime, *, fable: float = 80,
+                         reset: datetime | None = None) -> None:
+        login = f"{label}@example.invalid"
+        if not accounts.account_dir(label).is_dir():
+            create_claude_account(label, login)
+        credentials = accounts.account_dir(label) / ".credentials.json"
+        _ = credentials.write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "fixture", "expiresAt": int((at + timedelta(days=2)).timestamp() * 1000),
+        }}))
+        window_reset = (reset or at + timedelta(days=1)).isoformat()
+        quota = usage_store.StoredUsage()
+        if left is not None:
+            quota["weekly"] = usage_store.StoredWindow(left=left, at=at.isoformat(), resets=window_reset)
+            quota["weekly_fable"] = usage_store.StoredWindow(left=fable, at=at.isoformat(), resets=window_reset)
+        store_usage("Claude", login, quota)
 
     def configure_claude_roles(self) -> None:
         _ = (self.root / ".claude").mkdir(exist_ok=True)

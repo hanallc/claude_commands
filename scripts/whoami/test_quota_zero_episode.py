@@ -528,6 +528,29 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         self.swap.assert_called_once_with("workers", "codex2", why="codex1 weekly usage used; credits off", cause="credits off", worker_moves="detach")
         self.assertEqual(len([row for row in moves.read_moves() if row["kind"] == "requested"]), 1)
 
+    def test_queued_zero_advice_stays_due_until_the_target_loses_capacity(self) -> None:
+        _ = self.note(1, "off")
+        head = next_moves.add_next_move("workers", 1, "codex2")
+
+        def wait_for_move(readings: quota_alert.CodexAlertPassReadings, _now: datetime
+                          ) -> quota_alert.WorkersNextMovePass:
+            return quota_alert.WorkersNextMovePass(readings, moves.RecordedAutoEntries(frozenset()))
+
+        with mock.patch.object(quota_alert, "_workers_next_move_pass", new=wait_for_move):
+            _ = self.alert(spare_left=80)
+            self.assertEqual(self.zero_pushes(), [])
+            with quota_alert.state_file() as state:
+                self.assertEqual(state.get("codex_zero", {})["codex1"]["phone"], "due")
+
+            _ = self.alert(self.now + timedelta(minutes=1), spare_left=0)
+            _ = self.alert(self.now + timedelta(minutes=2), spare_left=0)
+
+        pushes = self.zero_pushes()
+        self.assertEqual([push.id for push in pushes], ["quota.codex_workers_stay"])
+        self.assertIn("codex2 has 0% left", pushes[0].message)
+        self.assertEqual(next_moves.read_next_moves(), (head,))
+        self.swap.assert_not_called()
+
     def test_workers_target_allowance_changes_below_the_same_threshold_send_one_notice(self) -> None:
         head = next_moves.add_next_move("workers", 20, "codex3")
         with mock.patch.object(quota_alert, "recipients", return_value=["director"]):
@@ -1499,6 +1522,8 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
                         else:
                             self.assertEqual(notice["values"], example.values)
                         expected_values = dict(example.values)
+                        if entry.id == "quota.codex_workers_stay" and example.name == "queued":
+                            expected_values["outcome"] = f"codex{source} is the current account"
                         self.assertEqual(self.zero_pushes()[-1].values, expected_values)
                         push = self.zero_pushes()[-1]
                         self.assertEqual(push, render_entry(entry, expected_values))

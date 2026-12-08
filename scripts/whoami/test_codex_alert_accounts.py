@@ -469,7 +469,7 @@ always=director
                 if left == 1:
                     self.assertEqual(quota_alert.codex_next_move_push(self.note(1, "active", left), now=self.now,
                         history=moves.UnreadableMoveJournal()),
-                        quota_alert.QuotaStatusNote("codex1", "what happens next is set up"))
+                        quota_alert.QuotaStatusNote("codex1", "recorded workers moves are unavailable"))
 
     def test_torn_final_workers_journal_line_does_not_block_the_entry(self) -> None:
         source, target = self.account(1), self.account(2)
@@ -585,7 +585,8 @@ always=director
         self.assertNotIn(same.id, self.relayed[0])
         for text in ("workers 1", "codex1", "due", "already the current account"):
             self.assertIn(text, self.relayed[0])
-        self.assertEqual(self.pushes, [])
+        self.assertEqual([push.id for push in self.pushes], ["quota.codex_next_move"])
+        self.assertIn("codex1 is the current account", self.pushes[0].message)
 
     def test_workers_head_target_exceeds_its_own_threshold_despite_a_higher_successor_threshold(self) -> None:
         source, target = self.account(1), self.account(2)
@@ -616,25 +617,25 @@ always=director
                 self.assertIn("at or below 1%", self.relayed[0])
         self.assertEqual(moves.read_journal(), [])
 
-    def test_queued_workers_head_suppresses_fallback_push_and_self_target_has_a_status_note(self) -> None:
-        source, target = self.account(1), self.account(2)
-        readings = self.readings(source, self.report(source), self.report(target, 80))
-        for target_label, expected in (("codex1", "the queued next entry targets the current account"),
-                                       ("codex2", "what happens next is set up")):
-            with self.subTest(target=target_label):
-                head = next_moves.add_next_move("workers", 1, target_label)
-                note = self.note(1, "active", 1)
-                set_credits(self.credits, "codex1", "off")
-                reminder = quota_alert.codex_next_move_push(note, now=self.now)
-                self.assertEqual(reminder, quota_alert.QuotaStatusNote("codex1", expected))
-                with patch.object(accounts, "swap", wraps=accounts.swap) as swap:
-                    _ = quota_alert.alert([note], self.now, codex_readings=readings)
-                self.assertEqual(self.pushes, [])
-                if target_label == "codex1":
-                    swap.assert_not_called()
-                    self.assertEqual(next_moves.read_next_moves(), (head,))
-                    self.assertIn("already the current account", self.relayed[-1])
-                    next_moves.remove_next_move("workers", next_moves.GroupPosition(1))
+    def test_only_a_workers_head_with_current_capacity_covers_the_codex_reminder(self) -> None:
+        source, target, later = self.account(1), self.account(2), self.account(3)
+        head = next_moves.add_next_move("workers", 1, "codex2")
+        later_entry = next_moves.add_next_move("workers", 1, "codex3")
+        note = self.note(1, "active", 1)
+        for left in (80, 0, None):
+            with self.subTest(left=left):
+                reports = [self.report(source, 1), self.report(later, 80)]
+                if left is not None:
+                    reports.append(self.report(target, left))
+                readings = self.readings(source, *reports)
+                reminder = quota_alert.codex_next_move_push(note, now=self.now, readings=readings)
+                if left == 80:
+                    self.assertEqual(reminder, quota_alert.QuotaStatusNote("codex1", "what happens next is set up"))
+                else:
+                    assert isinstance(reminder, quota_alert.UserPush)
+                    expected = "codex2 has 0% left" if left == 0 else "codex2 quota is unavailable"
+                    self.assertIn(expected, reminder.rendered.message)
+        self.assertEqual(next_moves.read_next_moves(), (head, later_entry))
 
     def test_due_codex_head_runs_with_an_unknown_source_weekly_reset(self) -> None:
         source, target = self.account(1), self.account(2)

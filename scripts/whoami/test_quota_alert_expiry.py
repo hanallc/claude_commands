@@ -276,11 +276,32 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.assertEqual(self.expiry_accounts(), ["claude2"])
 
     def test_only_the_account_with_scheduled_coverage_stays_silent(self) -> None:
+        self.configure_move_models()
+        self.save_move_target("claude3", 80, self.now)
         _ = next_moves.add_next_move("units", 1, "claude3")
         self.save_rates(self.now, {"claude2": 2, "claude3": 2})
-        _ = self.alert([self.note("claude2.md", "active", "10"), self.note("claude3.md", "active", "10")])
+        _ = self.alert([self.note("claude2.md", "active", "10"), self.note("claude3.md", "active", "10", login="claude3@example.invalid")])
 
         self.assertEqual(self.expiry_accounts(), ["claude3"])
+
+    def test_producer_expiry_sends_when_the_same_head_loses_capacity(self) -> None:
+        self.configure_move_models()
+        head = next_moves.add_next_move("producers", 1, "claude3")
+        self.save_move_target("claude3", 80, self.now)
+        self.save_rates(self.now, {"claude2": 2})
+        path = self.note("claude2.md", "active", "10").path
+        _ = path.write_text(path.read_text().replace("role: unit", "role: producer"))
+        note = note_file.read_note(path)
+        assert isinstance(note, note_file.Note)
+
+        _ = self.alert([note])
+        self.assertEqual(self.expiry_accounts(), [])
+        self.save_move_target("claude3", 0, self.now)
+        _ = self.alert([note])
+
+        self.assertEqual(self.expiry_accounts(), ["claude2"])
+        self.assertIn("claude3 has 0% left", self.noted[0].title)
+        self.assertEqual(next_moves.read_next_moves(), (head,))
 
     def test_codex_never_sends_an_expiry_push(self) -> None:
         self.save_rates(self.now, {"claude2": 2, "codex1": 2})
