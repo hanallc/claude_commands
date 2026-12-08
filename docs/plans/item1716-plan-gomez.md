@@ -393,30 +393,18 @@ familyplan 00:04 PST Dec 8, showrunner order after brain's go for bddea0c034. Bu
 
 ### Phase 15 — Clean up after the phase 14 review  · status: done
 
-**Depends on:** Phase 14 (530ceb9c7e).
+familyplan 01:21 PST Dec 8, brain notes on 530ceb9c7e ("reviewed, go"). Checkpoint 0f242fffe5.
 
-familyplan 01:21 PST Dec 8, brain notes on 530ceb9c7e ("reviewed, go"); no new tip before the pilot.
+#### As-built
 
-#### Work Order
-
-**Goal:** A deferred switch member leaves no old journal, and stop_resume uses no private moves function.
-
-**Spec:**
-
-1. N3: when a deferred member moves to its new journal, remove the old journal file.
-2. N4: `stop_resume.py` near 1564 calls the private `moves._write_member_move_claims`. Add one small public function in `moves.py` that replaces the admitted claim's request under the claim lock, and call it.
-3. N5: a test for a deferred recovery from `STOPPED`.
+- Deferred recovery removes the old journal and work file after the claim points to the new operation.
+- `moves.replace_admitted_member_move_request` replaces the admitted request under the claim lock. `stop_resume` calls no private `moves` function.
+- The profile switch journal types live in `scripts/agents/profile_switch_journal.py`. `stop_resume` and `state_backup_peer` import them from there, so the two modules have no import cycle.
+- A test covers deferred recovery from `STOPPED`.
 
 **Files:**
 
-- `scripts/accounts/moves.py`, `scripts/agents/stop_resume.py` — impl.
-- `scripts/agents/test_stop_resume.py`, `scripts/accounts/test_moves.py` — test.
+- `scripts/accounts/moves.py`, `scripts/agents/stop_resume.py`, `scripts/agents/profile_switch_journal.py`, `scripts/backup/state_backup_peer.py` (one import line), `docs/as-built/staff-accessors.md` — the code and its accessor entry.
+- `scripts/agents/test_stop_resume.py`, `scripts/accounts/test_moves.py` — tests.
 
-**Workers:** 2 writers
-
-- `impl` — hub: `scripts/agents/stop_resume.py`. Own the files marked impl.
-- `test` — opens as impl. Own the files marked test.
-
-**Constraints from prior phases:** live roles keep the 0f87c0ce99 behavior. Add no new check or refusal for live roles. An account move never waits.
-
-**Acceptance gate:** tests for Spec 1 to 3 pass; the affected gate passes.
+**Binds later work:** deferred minor: a power loss right after the old journal removal can restore the old files, and Retry does not repeat the cleanup.
