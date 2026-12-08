@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
-from typing import Literal, cast, final, override
+from typing import BinaryIO, Literal, cast, final, override
 import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
@@ -269,8 +269,9 @@ class GuestTests(unittest.TestCase):
             real_run = subprocess.run
             def transport(arguments: Sequence[str], **options: object
                           ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
-                if arguments[0] == 'awk':
-                    return real_run(arguments, input=cast(bytes, options['input']), stdout=subprocess.PIPE, check=True)
+                if arguments[0] == 'perl':
+                    return real_run(arguments, input=cast(bytes, options['input']),
+                                    stdout=cast(int | BinaryIO, options['stdout']), check=True)
                 if arguments[0] == 'curl':
                     self.assertIn(arguments[arguments.index('--max-time') + 1], ('30', '60'))
                     configuration = Path(arguments[arguments.index('--config') + 1])
@@ -279,7 +280,8 @@ class GuestTests(unittest.TestCase):
                         content = json.dumps(timings).encode() if url == links['module_seconds'] else b'fixture bundle'
                         _ = Path(arguments[arguments.index('-o') + 1]).write_bytes(content)
                     else:
-                        uploads[url] = cast(bytes, options['input'])
+                        source = cast(BinaryIO | None, options.get('stdin'))
+                        uploads[url] = source.read() if source is not None else cast(bytes, options['input'])
                     return subprocess.CompletedProcess(arguments, 0, b'200')
                 return subprocess.CompletedProcess(arguments, 0, 'version', '')
             code = trial.GUEST.replace("'/proc/meminfo'", repr(str(root / 'meminfo'))).replace("'/var/lib/gate-trial'", repr(str(root)))
@@ -1139,7 +1141,10 @@ import json, pathlib, sys
 config = pathlib.Path(sys.argv[sys.argv.index('--config') + 1])
 name = json.loads(config.read_text().partition('= ')[2])
 root = pathlib.Path({str(box)!r})
-if '--data-binary' in sys.argv:
+if '--upload-file' in sys.argv:
+    source = pathlib.Path(sys.argv[sys.argv.index('--upload-file') + 1])
+    (root / ('uploaded-' + name)).write_bytes(source.read_bytes())
+elif '--data-binary' in sys.argv:
     (root / ('uploaded-' + name)).write_bytes(sys.stdin.buffer.read())
 else:
     source = root / name
