@@ -69,6 +69,16 @@ The Mac stores peer archives under `~/backups/<linux-alias>/test-role-state`. Th
 
 `peer-copy` retries the queued revisions in order. `peer-status` reports the verified revision and lag. `peer-restore` restores the selected assignment into an existing test run.
 
+Pass `--operation` to `peer-export` to stage one revision under the admitted switch claim. Pass the same ID to `peer-restore` to select that operation. A managed export includes the saved catch-up context. An unfenced export skips transcript reads.
+
+The switch calls `state_backup_peer.restore_for_switch` after it records `DESTINATION_PROVED`. It passes the new native ID, the encoded `NativeOwnerStart`, and the proved account home. A live role returns immediately.
+
+For a test role, the entry finds the admitted claim from the switch journal. The Mac verifies the archive bytes and checksum. If the local queue is missing, the entry fetches the archive from the Mac.
+
+The test unit's open run must match the saved run ID and be outside the source run. The restore imports assignments, work orders, phase mappings, and staff inbox messages. It preserves accepted deliveries and newer inbox entries.
+
+The restore checks that each fenced destination process is live before it publishes an owner. It checks a Mac process over the same SSH route as the archive. A published member with a finished claim counts as restored. A failed check raises `BackupRefused` and leaves the affected destination fenced.
+
 ## NixOS user service and timer
 
 Save this module next to a copy of `state_backup.conf` in the NixOS configuration. Use the same interval value as the live configuration.

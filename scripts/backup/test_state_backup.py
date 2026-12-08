@@ -1,6 +1,7 @@
 """Check backup and restore with private folders and local substitutes."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
@@ -20,13 +21,15 @@ from uuid import uuid4
 import unittest
 from unittest.mock import patch
 
-from scripts.accounts import moves
+from scripts.accounts import moves, role_map, unit_watchdog
+from scripts.agents import catch_up, stop_resume
+from scripts.agents.stop_results import shutdown_state_root
 from scripts.backup import state_backup, state_backup_peer
 from scripts.backup.state_backup import ALERT_KEY, READ_BLOCK_SIZE, LastBackup, checksum_path
 from scripts.direct import pass_record, phase_reservation, progress_history
 from scripts.herdr import herdr, worker_panes
 from scripts.lib.atomic_file import prepared_replacement
-from scripts.production import staff, worker
+from scripts.production import showrunners, staff, worker
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
 
 
@@ -134,7 +137,9 @@ leftover_timeout_s = 10
             "FIXTURE_EXPECTED_MAC_HOST": "fixture-mac",
         }
         self.write_program(programs / "ssh", r"""
+import json
 import os
+from pathlib import Path
 import shlex
 import subprocess
 import sys
@@ -147,6 +152,15 @@ if os.environ.get("FIXTURE_PEER_DISCONNECTED"):
 if status := os.environ.get("FIXTURE_SSH_EXIT"):
     sys.exit(int(status))
 remote = shlex.split(sys.argv[-1])
+if remote[:2] == ["$HOME/.claude/scripts/lib/py", "-c"]:
+    pane, native, family = remote[-3:]
+    fixtures = json.loads(Path(os.environ["FIXTURE_PEER_PROCESSES"]).read_text())
+    proof = fixtures.get(pane)
+    assert "foreground_launch" in remote[2]
+    if proof is None or proof[:2] != [native, family]:
+        sys.exit(1)
+    print(json.dumps(proof[2]))
+    sys.exit(0)
 peer_transfer = remote[3] == "state-backup-peer"
 if peer_transfer:
     with open(os.environ["FIXTURE_PEER_TRANSFERS"], "a", encoding="utf-8") as log:
@@ -514,9 +528,9 @@ os.execvp("mv", sys.argv)
         self.assertEqual(sorted(path.name for path in self.state.iterdir()), ["last.json", "run.lock"])
 
 
-    def staff_for_recovery(self, family: staff.NativeFamily) -> tuple[staff.StaffRow, ...]:
+    def staff_for_recovery(self, family: staff.NativeFamily, *, phase: str = "3") -> tuple[staff.StaffRow, ...]:
         ids = [staff.StaffId(str(uuid4())) for _ in range(4)]
-        names = [f"i1716-{ids[0][:8]}-3-{role}" for role in ("producer", "showrunner", "unit", "review")]
+        names = [f"i1716-{ids[0][:8]}-{phase}-{role}" for role in ("producer", "showrunner", "unit", "review")]
         return (
             staff.StaffRow(ids[0], "producer", names[0], staff.StaffRoot(), current_session=ids[0]),
             staff.StaffRow(ids[1], "showrunner", names[1], staff.StaffRoot(), current_session=ids[1]),
@@ -563,8 +577,9 @@ os.execvp("mv", sys.argv)
             _ = order.write_bytes(b"Review the fixture work.")
             _ = (stage / phase_reservation.STATE_FILE).write_bytes(b'{"reservation_id":"fixture-only"}')
             actions = pass_record.CompletionActions(summary_file=str(stage / "summary"), status_file=str(stage / "status"))
-            line = (f"Stage 2: the final diff is at {json.dumps(str(final_diff))}. "
-                    + f"Read the unchanged prompt file {json.dumps(str(next_prompt))}. "
+            stage_two = key.completion_id != key.instance_id
+            prefix = f"Stage 2: the final diff is at {json.dumps(str(final_diff))}. " if stage_two else ""
+            line = (prefix + f"Read the unchanged prompt file {json.dumps(str(next_prompt if stage_two else prompt))}. "
                     + f"End your final reply with this line alone: DONE {key.completion_id}\n")
             delivery = pass_record.DispatchDelivery(line, key.completion_id, str(reply), str(ready), actions)
             assert isinstance(reviewer.ownership, staff.RecordedOwnership)
@@ -576,10 +591,12 @@ os.execvp("mv", sys.argv)
                 "called_agent": agent, **pass_record.assignment_identity_fields(phase, agent, reviewer),
                 "prompt_file": str(prompt), "prompt_digest": sha256(prompt.read_bytes()).hexdigest(),
                 "launcher_command": ["worker", "assign", "--prompt", str(prompt), "--reply-file", str(reply)],
-                "delivery": asdict(delivery), "review_stage_hashes": {
-                    str(path): sha256(path.read_bytes()).hexdigest() for path in (final_diff, first_reply, ready, next_prompt)
-                },
+                "delivery": asdict(delivery),
             }
+            if stage_two:
+                passed["review_stage_hashes"] = {
+                    str(path): sha256(path.read_bytes()).hexdigest() for path in (final_diff, first_reply, ready, next_prompt)
+                }
             pass_record.set_assignment_delivery_state(passed, key.completion_id, recorded)
             fields["pass"] = {key.slot: passed}
             fields["frozen_main_agent"] = {"family": reviewer.ownership.family, "model": "saved-director-model", "effort": "low"}
@@ -851,7 +868,481 @@ fixture-peer.hosts = fixture-peer
         self.assertEqual(len(state_backup_peer.queued_revisions(self.state / "test-role-peer")), 1)
         self.assertFalse(self.send_log.exists())
 
+    def test_operation_fence_holds_through_interrupted_export_and_restore(self) -> None:
+        self.use_private_recovery_config()
+        for name in ("catch_up.conf", "agent_notes.conf", "machines.conf"):
+            _ = shutil.copyfile(ROOT / "config" / name, self.root / "config" / name)
+        self.env["USER_ZONE"] = "UTC"
+        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3b")
+        now = datetime.now(UTC)
+        checkout = self.root / "checkout"
+        checkout.mkdir()
+        unit = replace(unit, worktree=staff.PresentWorktree("natedev", checkout))
+        rows = (producer, showrunner, unit, reviewer)
+        hosts = ("natedev", "mac", "natedev", "mac")
+        members = tuple(replace(row, ownership=staff.RecordedOwnership(1, "claude", host),
+            home=staff.SessionHome(self.root / "private-account"),
+            owner_receipts=(staff.OwnerReceipt(row.id, row.current_session, "claude", host, now),))
+            for row, host in zip(rows, hosts, strict=True))
+        staff_file = self.save_recovery_staff(members)
+        _, _, unit, reviewer = members
+        instance, operation = str(uuid4()), str(uuid4())
+        key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", instance, f"{instance}-2")
+        source, target = self.root / "fenced-source", self.root / "fenced-restore"
+        self.recorder_fixture(source, unit, reviewer, key, True, pass_record.AssignmentDeliveryState.PREPARED)
+        self.recorder_fixture(target, unit, reviewer, key, False, pass_record.AssignmentDeliveryState.PREPARED)
+        inbox = staff_file.parent / "inbox" / f"{reviewer.id}.pending.json"
+        inbox.parent.mkdir()
+        _ = inbox.write_text('{"messages":["saved fixture message"]}')
+        fields = pass_record.object_dict(cast(object, json.loads(pass_record.state_path(source).read_text()))) or {}
+        passed = pass_record.pass_slots(fields)[key.slot]
+        delivery = pass_record.dispatch_delivery(passed)
+        legacy = (f"Read the transcript extract: {source / 'fixture.handoff.md'}.\n"
+                  f"Full source transcript: {source / 'unselected-transcript.jsonl'}\n"
+                  "Read the full transcript only when the extract does not answer your question.\n")
+        line = delivery.line.replace("Read the unchanged prompt file ", legacy + "Read the unchanged prompt file ", 1)
+        passed["delivery"] = asdict(replace(delivery, line=line))
+        pass_record.write_state(source, fields)
+        transcript = self.root / "fixture.jsonl"
+        _ = transcript.write_text("\n".join(json.dumps(entry) for entry in (
+            {"type": "user", "message": {"content": "older fixture marker"}},
+            {"type": "system", "subtype": "compact_boundary"},
+            {"type": "user", "isCompactSummary": True, "message": {"content": "saved fixture summary"}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "later fixture reply"}]}},
+        )) + "\n", encoding="utf-8")
+        export = ("peer-export", "--run", str(source), "--work-order", "phases/3/work-order.md",
+                  "--operation", operation, *(argument for row in members for argument in ("--member", row.id)))
+        archive = self.peer_archive(1)
+        restore = ("peer-restore", str(archive), "--into", str(target), "--completion-id", key.completion_id,
+                   "--operation", operation)
+        home = self.root / "new-account"
+        destinations = {row.id: staff.StaffId(str(uuid4())) for row in members}
+        remote_processes = self.root / "peer-processes.json"
+        self.env["FIXTURE_PEER_PROCESSES"] = str(remote_processes)
+        remote_panes = {row.id: [destinations[row.id], "codex", str(home)]
+                        for row, host in zip(members, hosts, strict=True) if host == "mac"}
+        _ = remote_processes.write_text("{}")
+
+        with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
+              patch.object(catch_up, "find_transcript", return_value=transcript),
+              patch.object(stop_resume, "resume", side_effect=AssertionError("watchdog released the fence")) as resume):
+            for member in members:
+                request = moves.MemberMoveRequest(operation, "fixture revision", "claude1", moves.ProfileFamilyMove.SWITCH)
+                _ = moves.queue_member_move(member.id, request)
+                self.assertIsInstance(moves.admit_member_move(member.id, request, request.revision), moves.MemberMoveClaim)
+
+            with patch.object(staff, "assignment_delivery_evidence", side_effect=InterruptedError("interrupted staff read")):
+                interrupted = self.command(*export)
+            self.assertEqual(interrupted.returncode, 1, interrupted.stderr)
+            self.assertIn("interrupted staff read", interrupted.stderr)
+            self.assertFalse(archive.exists())
+
+            queued = self.root / "watchdog-result.json"
+            watchdog = """\
+import runpy
+from unittest.mock import patch
+with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watchdog released the fence')):
+    runpy.run_module('scripts.accounts.unit_watchdog', run_name='__main__')
+"""
+            def check_watchdogs(recovery_result: str) -> None:
+                with patch.object(showrunners, "registered_showrunners", return_value=showrunners.ShowrunnerDiscovery()):
+                    lines = unit_watchdog.run(now, dry_run=False)
+                self.assertTrue(any("owner transfer is fenced" in line for line in lines), lines)
+                recovery = subprocess.run([sys.executable, "-c", watchdog, "--recover",
+                    "claude1", unit.id, str(queued), unit.current_session, "1"], cwd=self.root, env=self.env,
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20, check=False)
+                self.assertEqual(recovery.returncode, 0, recovery.stderr)
+                self.assertIn(recovery_result, queued.read_text(encoding="utf-8"))
+                self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), unit.id), staff.OwnerFenced)
+
+            check_watchdogs("owner transfer is fenced")
+            with patch.object(role_map, "is_role_map_host", return_value=False):
+                self.assertEqual(unit_watchdog.run(now, dry_run=False), [])
+            resume.assert_not_called()
+            self.assertEqual(self.command(*restore).returncode, 1)
+            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), unit.id), staff.OwnerFenced)
+
+            exported = self.command(*export)
+            self.assertEqual(exported.returncode, 0, exported.stderr)
+            revision = state_backup_peer.read_revision(archive)
+            self.assertFalse(any(b"older fixture marker" in data for data in revision.files.values()))
+            shutil.rmtree(source)
+            inbox.unlink()
+
+            with patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("claude", (123,))):
+                incomplete = self.command(*restore)
+            self.assertEqual(incomplete.returncode, 2, incomplete.stderr)
+            self.assertIn("the switch has no proved destination", incomplete.stderr)
+            self.assertIsInstance(progress_history.restored_assignment(target, instance, key.completion_id),
+                                  progress_history.UncertainDispatch)
+            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), reviewer.id), staff.OwnerFenced)
+
+            context = target / f"{reviewer.id}.catch-up.md"
+            verified_context = context.read_bytes()
+            _ = context.write_bytes(b"changed catch-up artifact")
+            switch = shutdown_state_root() / "profile-switches" / moves.native_row_key(operation)
+            for row in members:
+                fenced = staff.authority_snapshot().by_id(row.id)
+                assert fenced is not None
+                stop_resume.ProfileSwitchJournal(fenced, now, stop_resume.ProfileSwitchStep.DESTINATION_PROVED,
+                    pane=row.id, destination=destinations[row.id]).save(switch / moves.native_row_key(row.id))
+
+            real_import = progress_history.restore_assignment
+            real_publish = staff.publish_switch_owner
+            checkpoints: list[str] = []
+
+            def during_import(run: Path, selected: pass_record.AssignmentRecoveryKey, saved: progress_history.SavedAssignment,
+                              paths: Mapping[Path, Path]) -> (progress_history.RestoredAssignment
+                                                             | progress_history.NoVerifiedRevision
+                                                             | progress_history.UncertainDispatch):
+                if "import" not in checkpoints:
+                    check_watchdogs("account move in progress")
+                    checkpoints.append("import")
+                return real_import(run, selected, saved, paths)
+
+            def before_release(row: staff.StaffRow, native: staff.StaffId, proof: staff.NativeOwnerStart, *,
+                               home: staff.SessionHome) -> staff.StaffRow:
+                if "publish" not in checkpoints:
+                    self.assertTrue(progress_history.has_peer_revision(target, revision.digest, (key,)))
+                    self.assertEqual((target / "phases/3/work-order.md").read_bytes(), b"Review the fixture work.")
+                    self.assertEqual((target / "phases/3" / phase_reservation.STATE_FILE).read_bytes(),
+                                     b'{"reservation_id":"fixture-only"}')
+                    self.assertEqual(json.loads(inbox.read_text()), {"messages": ["saved fixture message"]})
+                    check_watchdogs("account move in progress")
+                    checkpoints.append("publish")
+                return real_publish(row, native, proof, home=home)
+
+            with patch.object(state_backup_peer, "_foreground_account", return_value=str(home)):
+                changed = self.command(*restore)
+                self.assertEqual(changed.returncode, 1, changed.stderr)
+                self.assertIn("different bytes", changed.stderr)
+                self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), reviewer.id), staff.OwnerFenced)
+                _ = context.write_bytes(verified_context)
+                stopped_peer = self.command(*restore)
+                self.assertEqual(stopped_peer.returncode, 2, stopped_peer.stderr)
+                self.assertIn("peer did not prove the destination is live", stopped_peer.stderr)
+                _ = remote_processes.write_text(json.dumps(remote_panes))
+                with (patch.object(progress_history, "restore_assignment", side_effect=during_import),
+                      patch.object(staff, "publish_switch_owner", side_effect=before_release)):
+                    restored = self.command(*restore)
+            self.assertEqual(restored.returncode, 0, restored.stderr)
+            self.assertEqual(checkpoints, ["import", "publish"])
+            inbox.unlink()
+            self.assertEqual(self.command(*restore).returncode, 0)
+            self.assertFalse(inbox.exists())
+            _ = inbox.write_text('{"messages":["new fixture message"]}')
+            self.assertEqual(self.command(*restore).returncode, 0)
+            self.assertEqual(json.loads(inbox.read_text()), {"messages": ["new fixture message"]})
+            for row in members:
+                owner = staff.resolve_owner(staff.authority_snapshot(), row.id)
+                assert isinstance(owner, staff.StaffOwner)
+                self.assertEqual(owner.generation, 2)
+                self.assertEqual(owner.native_session, destinations[row.id])
+
+            recovered = progress_history.restored_assignment(target, instance, key.completion_id)
+            assert isinstance(recovered, progress_history.RestoredAssignment), recovered
+            self.assertIn(f"Read the catch-up context in {json.dumps(str(context))}.",
+                          pass_record.dispatch_delivery(recovered.record).line)
+            self.assertNotIn(".handoff.md", pass_record.dispatch_delivery(recovered.record).line)
+            self.assertNotIn("unselected-transcript.jsonl", pass_record.dispatch_delivery(recovered.record).line)
+            captured = progress_history.capture_assignment(target, key)
+            assert isinstance(captured, progress_history.SavedAssignment)
+            self.assertEqual(captured.catch_up, context)
+            self.assertEqual(captured.artifacts[context].content, verified_context)
+            second = self.root / "second-restore"
+            self.recorder_fixture(second, unit, reviewer, key, False, pass_record.AssignmentDeliveryState.PREPARED)
+            replay = progress_history.restore_assignment(second, key, captured, {target: second})
+            assert isinstance(replay, progress_history.RestoredAssignment), replay
+            self.assertEqual((second / context.name).read_bytes(), verified_context)
+            self.assertIn(str(second / context.name), pass_record.dispatch_delivery(replay.record).line)
+            text = context.read_text(encoding="utf-8")
+            self.assertIn("saved fixture summary", text)
+            self.assertIn("later fixture reply", text)
+            self.assertNotIn("older fixture marker", text)
+        self.prepare_private_launcher()
+        sessions = home / "sessions"
+        sessions.mkdir(parents=True)
+        self.env["FIXTURE_CODEX_TRANSCRIPT"] = str(sessions / f"fixture-{destinations[reviewer.id]}.jsonl")
+        launched = self.resume_fixture(target, key, replace(unit, current_session=destinations[unit.id]))
+        self.assertEqual(launched.returncode, 0, launched.stdout + launched.stderr)
+        delivered = (self.root / "native-sends.log").read_text(encoding="utf-8")
+        self.assertIn(f"Read the catch-up context in {json.dumps(str(context))}.", delivered)
+        self.assertNotIn("Read the transcript extract", delivered)
+        self.assertNotIn("Full source transcript", delivered)
+        self.assertEqual(delivered.count(f"DONE {key.completion_id}"), 1)
+        self.assertFalse(self.send_log.exists())
+
+    def test_switch_restore_returns_for_a_live_role(self) -> None:
+        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3b")
+        live = replace(unit, name="fixture-production-unit", ownership=reviewer.ownership)
+        record = self.save_recovery_staff((producer, showrunner, live))
+        before = record.read_bytes()
+
+        with (patch.dict(os.environ, self.env, clear=True),
+              patch.object(moves, "read_member_move_claims", side_effect=AssertionError("read a live role claim")),
+              patch.object(staff, "publish_switch_owner", side_effect=AssertionError("published a live role"))):
+            state_backup_peer.restore_for_switch(destination=live.current_session, native_start="", account_home=Path())
+
+        self.assertEqual(record.read_bytes(), before)
+        self.assertFalse(self.ssh_log.exists())
+
+    def test_switch_restore_checks_claim_generation_before_publishing_a_proved_destination(self) -> None:
+        self.use_private_recovery_config()
+        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3b")
+        instance, operation, destination = str(uuid4()), str(uuid4()), staff.StaffId(str(uuid4()))
+        source, target = self.root / "switch-source", self.root / "switch-destination"
+        unit = replace(unit, run=staff.OpenRun(target), ownership=reviewer.ownership)
+        _ = self.save_recovery_staff((producer, showrunner, unit, reviewer))
+        key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", instance, f"{instance}-2")
+        self.recorder_fixture(source, unit, reviewer, key, True, pass_record.AssignmentDeliveryState.ACCEPTED)
+        self.recorder_fixture(target, unit, reviewer, key, False, pass_record.AssignmentDeliveryState.PREPARED)
+        home = self.root / "destination-account"
+        now = datetime.now(UTC)
+        proof = staff.NativeOwnerStart("codex", "natedev", now)
+        request = moves.MemberMoveRequest(operation, "fixture revision", "codex1", moves.ProfileFamilyMove.SWITCH)
+
+        context = b"accepted stage catch-up context\n"
+        with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
+              patch.object(state_backup_peer, "_foreground_account", return_value=str(home)) as observe):
+            with patch.object(catch_up, "find_transcript", side_effect=AssertionError("unfenced export read a transcript")):
+                earlier = self.command("peer-export", "--run", str(source), "--work-order", "phases/3/work-order.md",
+                                       "--member", unit.id, "--member", reviewer.id)
+            self.assertEqual(earlier.returncode, 0, earlier.stderr)
+            local_archive, = state_backup_peer.queued_revisions(self.state / "test-role-peer")
+            ssh_before = self.ssh_log.read_bytes()
+            with patch.dict(self.env, {"FIXTURE_PEER_DISCONNECTED": "1"}):
+                earlier_restore = self.command("peer-restore", str(local_archive), "--into", str(target),
+                                               "--completion-id", key.completion_id)
+            self.assertEqual(earlier_restore.returncode, 0, earlier_restore.stderr)
+            self.assertEqual(self.ssh_log.read_bytes(), ssh_before)
+            for row in (unit, reviewer):
+                _ = moves.queue_member_move(row.id, request)
+                self.assertIsInstance(moves.admit_member_move(row.id, request, request.revision), moves.MemberMoveClaim)
+            with patch("scripts.production.worker_admission.catch_up_context", return_value=context):
+                exported = self.command("peer-export", "--run", str(source), "--work-order", "phases/3/work-order.md",
+                                        "--operation", operation, "--member", unit.id, "--member", reviewer.id)
+            self.assertEqual(exported.returncode, 0, exported.stderr)
+            current = staff.authority_snapshot().by_id(reviewer.id)
+            director = staff.authority_snapshot().by_id(unit.id)
+            assert current is not None and director is not None
+            unit_destination = staff.StaffId(str(uuid4()))
+            switch = shutdown_state_root() / "profile-switches" / moves.native_row_key(operation)
+            journal = stop_resume.ProfileSwitchJournal(current, now, stop_resume.ProfileSwitchStep.DESTINATION_PROVED,
+                                                       pane="review-pane", destination=destination)
+            journal.save(switch / moves.native_row_key(reviewer.id))
+            stop_resume.ProfileSwitchJournal(director, now, stop_resume.ProfileSwitchStep.DESTINATION_PROVED,
+                pane="director-pane", destination=unit_destination).save(switch / moves.native_row_key(unit.id))
+            shutil.rmtree(source)
+            archive = self.peer_archive(2)
+            revision = state_backup_peer.read_revision(archive)
+            queue = self.state / "test-role-peer"
+            _, staged = state_backup_peer.queued_revisions(queue)
+            away = archive.with_suffix(".held")
+            _ = archive.rename(away)
+            refused = self.command("peer-restore", str(staged), "--into", str(target),
+                                   "--completion-id", key.completion_id, "--operation", operation)
+            self.assertEqual(refused.returncode, 1, refused.stderr)
+            self.assertIn("the peer has not verified these revision bytes", refused.stderr)
+            self.assertFalse(progress_history.has_peer_revision(target, revision.digest, (key,)))
+            _ = away.rename(archive)
+            scope = state_backup_peer.read_object(revision.files[state_backup_peer.RECOVERY_SCOPE], "recovery scope")
+            _ = state_backup_peer.stage_revision(queue, {
+                **revision.files,
+                state_backup_peer.RECOVERY_SCOPE: state_backup_peer.json_bytes({**scope, "operation": str(uuid4())}),
+            })
+            copied = self.command("peer-copy")
+            self.assertEqual(copied.returncode, 0, copied.stderr)
+            first, second, third = state_backup_peer.queued_revisions(queue)
+            shutil.rmtree(first.parent)
+            shutil.rmtree(second.parent)
+
+            read_claims = moves.read_member_move_claims
+
+            def later_claim(member: staff.StaffId) -> moves.MemberMoveClaims:
+                claims = read_claims(member)
+                if member != reviewer.id or not isinstance(claims.admitted, moves.MemberMoveClaim):
+                    return claims
+                return replace(claims, generation=claims.generation + 1,
+                               admitted=replace(claims.admitted, generation=claims.admitted.generation + 1))
+
+            with patch.object(moves, "read_member_move_claims", side_effect=later_claim):
+                with self.assertRaisesRegex(state_backup.BackupRefused, "earlier operation generation"):
+                    state_backup_peer.restore_for_switch(destination=destination, native_start=proof.encode(),
+                                                         account_home=home)
+            self.assertEqual(staff.authority_snapshot().by_id(reviewer.id), current)
+            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), reviewer.id), staff.OwnerFenced)
+            self.assertFalse(progress_history.has_peer_revision(target, revision.digest, (key,)))
+
+            recorded_context = target / "recorded-catch-up.md"
+            fields = pass_record.read_state(target, resolve_staff=False)
+            passed = pass_record.pass_slots(fields)[key.slot]
+            recovery = pass_record.object_dict(passed.get("assignment_recovery")) or {}
+            hashes = pass_record.object_dict(recovery.get("artifact_hashes")) or {}
+            passed["assignment_recovery"] = {**recovery, "catch_up_file": str(recorded_context),
+                "artifact_hashes": {**hashes, str(recorded_context): sha256(context).hexdigest()}}
+            pass_record.write_state(target, fields)
+            recorded_context.mkdir()
+            with self.assertRaisesRegex(state_backup.BackupRefused, "catch-up artifact is missing or has different bytes"):
+                state_backup_peer.restore_for_switch(destination=destination, native_start=proof.encode(),
+                                                     account_home=home)
+            self.assertFalse(progress_history.has_peer_revision(target, revision.digest, (key,)))
+            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), reviewer.id), staff.OwnerFenced)
+            recorded_context.rmdir()
+
+            observe.side_effect = state_backup.BackupRefused("stopped fixture destination")
+            with self.assertRaisesRegex(state_backup.BackupRefused, "stopped fixture destination"):
+                state_backup_peer.restore_for_switch(destination=destination, native_start=proof.encode(), account_home=home)
+            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), reviewer.id), staff.OwnerFenced)
+            self.assertTrue(progress_history.has_peer_revision(target, revision.digest, (key,)))
+            observe.side_effect = None
+            for _attempt in range(2):
+                state_backup_peer.restore_for_switch(destination=destination, native_start=proof.encode(),
+                                                     account_home=home)
+            recovered = staff.authority_snapshot().by_id(reviewer.id)
+            assert recovered is not None
+            self.assertEqual(recovered.current_session, destination)
+            self.assertEqual(recovered.ownership, staff.RecordedOwnership(2, proof.family, proof.host))
+            self.assertEqual(recovered.home, staff.SessionHome(home))
+            self.assertTrue(progress_history.has_peer_revision(target, revision.digest, (key,)))
+            self.assertTrue(third.is_file())
+            captured = progress_history.capture_assignment(target, key)
+            assert isinstance(captured, progress_history.SavedAssignment), captured
+            self.assertEqual(captured.catch_up, recorded_context)
+            self.assertEqual(captured.artifacts[recorded_context].content, context)
+            self.assertFalse((target / f"{reviewer.id}.catch-up.md").exists())
+            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), unit.id), staff.OwnerFenced)
+            replace(journal, step=stop_resume.ProfileSwitchStep.WORK_CONFIRMED).save(switch / moves.native_row_key(reviewer.id))
+            claim = moves.read_member_move_claims(reviewer.id).admitted
+            assert isinstance(claim, moves.MemberMoveClaim)
+            self.assertTrue(moves.finish_member_move(reviewer.id, claim))
+            shutil.rmtree(queue)
+            state_backup_peer.restore_for_switch(destination=unit_destination, native_start=proof.encode(), account_home=home)
+            actual = staff.authority_snapshot().by_id(unit.id)
+            assert actual is not None
+            self.assertEqual(actual.current_session, unit_destination)
+            self.assertEqual(actual.ownership, staff.RecordedOwnership(2, proof.family, proof.host))
+        self.assertFalse(self.send_log.exists())
+
+    def test_managed_restore_records_an_accepted_stage_before_the_current_stage(self) -> None:
+        self.use_private_recovery_config()
+        rows = self.staff_for_recovery("claude", phase="3b")
+        _, _, unit, reviewer = rows
+        _ = self.save_recovery_staff(rows)
+        instance = str(uuid4())
+        stage_one = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", instance, instance)
+        stage_two = replace(stage_one, completion_id=f"{instance}-2")
+        source, target = self.root / "earlier-stage", self.root / "later-stage"
+        accepted = pass_record.AssignmentDeliveryState.ACCEPTED
+        self.recorder_fixture(source, unit, reviewer, stage_one, True, accepted)
+        self.recorder_fixture(target, unit, reviewer, stage_two, True, accepted)
+        digest = sha256(b"verified earlier revision").hexdigest()
+
+        with patch.dict(os.environ, self.env, clear=True):
+            saved = progress_history.capture_assignment(source, stage_one)
+            assert isinstance(saved, progress_history.SavedAssignment)
+            restored = progress_history.restore_assignment(target, stage_one, replace(saved, peer_revision=digest),
+                                                          {source: target})
+            assert isinstance(restored, progress_history.RestoredAssignment), restored
+            self.assertEqual(restored.delivery_state, accepted)
+            self.assertEqual(pass_record.dispatch_delivery(restored.record).completion_id, stage_two.completion_id)
+            self.assertTrue(progress_history.has_peer_revision(target, digest, (stage_one,)))
+
+    def test_accepted_stage_one_catch_up_replay_preserves_stage_two_reservation(self) -> None:
+        self.use_private_recovery_config()
+        rows = self.staff_for_recovery("claude", phase="3b")
+        _, _, unit, reviewer = rows
+        _ = self.save_recovery_staff(rows)
+        instance = str(uuid4())
+        stage_one = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", instance, instance)
+        stage_two = replace(stage_one, completion_id=f"{instance}-2")
+        source, target = self.root / "accepted-stage-one", self.root / "prepared-stage-two"
+        self.recorder_fixture(source, unit, reviewer, stage_one, True, pass_record.AssignmentDeliveryState.ACCEPTED)
+        self.recorder_fixture(target, unit, reviewer, stage_two, True, pass_record.AssignmentDeliveryState.PREPARED)
+        catch_up_file = source / "catch-up.md"
+        _ = catch_up_file.write_bytes(b"saved stage-one context")
+        context = progress_history.SavedAssignmentArtifact.read(catch_up_file)
+        digest = sha256(b"verified stage-one revision").hexdigest()
+
+        with patch.dict(os.environ, self.env, clear=True):
+            saved = progress_history.capture_assignment(source, stage_one)
+            assert isinstance(saved, progress_history.SavedAssignment), saved
+            replay = replace(saved, artifacts={**saved.artifacts, catch_up_file: context},
+                             catch_up=catch_up_file, peer_revision=digest)
+            restored = progress_history.restore_assignment(target, stage_one, replay, {source: target})
+            assert isinstance(restored, progress_history.RestoredAssignment), restored
+            stage_two_prompt = target / "phases/3/next prompt"
+            self.assertEqual(pass_record.assignment_delivery_prompt(pass_record.dispatch_delivery(restored.record).line),
+                             str(stage_two_prompt))
+            self.assertEqual((target / catch_up_file.name).read_bytes(), context.content)
+            proof = staff.NativeOwnerStart("claude", "natedev", datetime.now(UTC))
+            reservation = progress_history.begin_assignment_input(target, reviewer, instance, stage_two.completion_id, proof)
+            self.assertIsInstance(reservation, staff.DeliveryReservation)
+            self.assertEqual(pass_record.assignment_delivery_state(
+                pass_record.pass_slots(pass_record.read_state(target, resolve_staff=False))[stage_two.slot],
+                stage_two.completion_id), pass_record.AssignmentDeliveryState.STARTED)
+        self.assertFalse(self.send_log.exists())
+
+    def test_managed_replay_records_stage_one_after_the_published_worker_advances(self) -> None:
+        self.use_private_recovery_config()
+        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3b")
+        unit = replace(unit, ownership=reviewer.ownership)
+        _ = self.save_recovery_staff((producer, showrunner, unit, reviewer))
+        instance, operation = str(uuid4()), str(uuid4())
+        key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", instance, instance)
+        source, target = self.root / "stage-one-source", self.root / "stage-one-restore"
+        prepared = pass_record.AssignmentDeliveryState.PREPARED
+        self.recorder_fixture(source, unit, reviewer, key, True, prepared)
+        self.recorder_fixture(target, unit, reviewer, key, False, prepared)
+        request = moves.MemberMoveRequest(operation, "fixture revision", "codex1", moves.ProfileFamilyMove.SWITCH)
+        home = self.root / "destination-account"
+        archive = self.peer_archive(1)
+        restore = ("peer-restore", str(archive), "--into", str(target), "--completion-id", instance, "--operation", operation)
+
+        with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
+              patch("scripts.production.worker_admission.catch_up_context", return_value=b""),
+              patch.object(state_backup_peer, "_foreground_account", return_value=str(home))):
+            for row in (unit, reviewer):
+                _ = moves.queue_member_move(row.id, request)
+                self.assertIsInstance(moves.admit_member_move(row.id, request, request.revision), moves.MemberMoveClaim)
+            exported = self.command("peer-export", "--run", str(source), "--work-order", "phases/3/work-order.md",
+                                    "--operation", operation, "--member", unit.id, "--member", reviewer.id)
+            self.assertEqual(exported.returncode, 0, exported.stderr)
+            switch = shutdown_state_root() / "profile-switches" / moves.native_row_key(operation)
+            membership = staff.authority_snapshot()
+            for member in (unit, reviewer):
+                fenced = membership.by_id(member.id)
+                assert fenced is not None
+                stop_resume.ProfileSwitchJournal(fenced, datetime.now(UTC), stop_resume.ProfileSwitchStep.DESTINATION_PROVED,
+                    pane=member.id, destination=staff.StaffId(str(uuid4()))).save(switch / moves.native_row_key(member.id))
+            imported = self.command(*restore)
+            self.assertEqual(imported.returncode, 0, imported.stderr)
+            self.assertIn("prepared", imported.stdout)
+            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), reviewer.id), staff.StaffOwner)
+            progress_history.confirm_assignment_submission(target, instance, instance)
+            first = progress_history.restored_assignment(target, instance, instance)
+            assert isinstance(first, progress_history.RestoredAssignment), first
+            delivery = pass_record.dispatch_delivery(first.record)
+            final_diff, ready = target / "phases/3/final.diff", Path(delivery.early_ready)
+            _ = final_diff.write_bytes(b"stage two diff")
+            _ = ready.write_bytes(b"ready")
+            stage_two = f"{instance}-2"
+            line = f"Stage 2: the final diff is at {json.dumps(str(final_diff))}. " + delivery.line.replace(
+                f"DONE {instance}", f"DONE {stage_two}")
+            progress_history.prepare_assignment_delivery(target, reviewer.id, instance,
+                replace(delivery, completion_id=stage_two, line=line))
+            before = pass_record.pass_slots(pass_record.read_state(target, resolve_staff=False))[key.slot]
+            replay = self.command(*restore)
+            self.assertEqual(replay.returncode, 0, replay.stderr)
+            self.assertIn("accepted", replay.stdout)
+            after = pass_record.pass_slots(pass_record.read_state(target, resolve_staff=False))[key.slot]
+            digest = state_backup_peer.read_revision(archive).digest
+            self.assertEqual(after, {**before, "accepted_peer_revisions": {instance: digest}})
+            self.assertEqual(pass_record.dispatch_delivery(after).completion_id, stage_two)
+            self.assertEqual(pass_record.assignment_delivery_state(after, stage_two), prepared)
+        self.assertFalse(self.send_log.exists())
+
     def prepare_private_launcher(self) -> None:
+        _ = shutil.copyfile(ROOT / "config/direct.conf", self.root / "config/direct.conf")
         startup = self.root / "launcher-startup"
         startup.mkdir()
         launcher_path = ROOT / "scripts/direct/assign.py"
@@ -873,13 +1364,18 @@ if sys.argv[0] == {str(launcher_path)!r}:
         director = self.root / "bin/codex"
         director.symlink_to(sys.executable)
         self.env["FIXTURE_NATIVE_SENDS"] = str(self.root / "native-sends.log")
-        self.write_program(self.root / "bin/herdr", """\
+        self.write_program(self.root / "bin/herdr", r"""\
+import json
 import os
 import sys
 
 assert sys.argv[1:6] == ["--session", "fixture", "agent", "prompt", "fixture-pane"]
 with open(os.environ["FIXTURE_NATIVE_SENDS"], "a", encoding="utf-8") as sends:
     sends.write(sys.argv[6])
+if path := os.environ.get("FIXTURE_CODEX_TRANSCRIPT"):
+    with open(path, "a", encoding="utf-8") as transcript:
+        entry = {"type": "event_msg", "payload": {"type": "user_message", "message": sys.argv[6]}}
+        transcript.write(json.dumps(entry) + "\n")
 """)
 
     def resume_fixture(self, run: Path, key: pass_record.AssignmentRecoveryKey,

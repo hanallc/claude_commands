@@ -2238,12 +2238,18 @@ class SavedAssignmentArtifact:
         return cls(content, hashlib.sha256(content).hexdigest())
 
 
+class NoSavedCatchUp(Enum):
+    NONE = "no saved catch-up context"
+
+
 @dataclass(frozen=True)
 class SavedAssignment:
     key: pass_recorder.AssignmentRecoveryKey
     record: dict[str, object]
     artifacts: Mapping[Path, SavedAssignmentArtifact]
     evidence: staff.DeliveryEvidence
+    catch_up: Path | NoSavedCatchUp = NoSavedCatchUp.NONE
+    peer_revision: str = ""
 
 
 @dataclass(frozen=True)
@@ -2263,6 +2269,31 @@ def _recovery_pass(state: dict[str, object], key: pass_recorder.AssignmentRecove
         return current
     retained = pass_recorder.retained_passes(state).get(key.instance_id, {})
     return retained if key.matches_pass(retained) else {}
+
+
+def has_peer_revision(run: Path, digest: str, keys: tuple[pass_recorder.AssignmentRecoveryKey, ...]) -> bool:
+    """Check that the recorder imported every stage in the verified revision."""
+    try:
+        with _recorder_lock(run) as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_SH)
+            state = _read_state(run, resolve_staff=False)
+            for key in keys:
+                passed = _recovery_pass(state, key)
+                recovery = pass_recorder.object_dict(passed.get("assignment_recovery")) or {}
+                revisions = pass_recorder.object_dict(passed.get("accepted_peer_revisions")) or {}
+                earlier = key.precedes_current_stage(passed)
+                accepted = (pass_recorder.assignment_delivery_state(passed, key.completion_id)
+                            is pass_recorder.AssignmentDeliveryState.ACCEPTED)
+                if accepted and (earlier or key.matches(passed)) and revisions.get(key.completion_id) == digest:
+                    continue
+                if recovery.get("peer_revision") != digest:
+                    return False
+                if not key.matches(passed) and not (earlier and accepted
+                        and recovery.get("completion_id") == key.completion_id):
+                    return False
+            return True
+    except (OSError, ValueError, SystemExit):
+        return False
 
 
 def assignment_recovery_keys(run: Path) -> tuple[pass_recorder.AssignmentRecoveryKey, ...]:
@@ -2354,6 +2385,11 @@ def capture_assignment(run: Path, key: pass_recorder.AssignmentRecoveryKey) -> S
             prompt = Path(pass_recorder.string(passed.get("prompt_file")))
             delivery_prompt = Path(pass_recorder.assignment_delivery_prompt(delivery.line))
             required = (prompt, delivery_prompt, *stage_files)
+            recovery = pass_recorder.object_dict(passed.get("assignment_recovery")) or {}
+            context: Path | NoSavedCatchUp = NoSavedCatchUp.NONE
+            if path := pass_recorder.string(recovery.get("catch_up_file")):
+                context = Path(path)
+                required = (*required, context)
             optional = (delivery.reply_file, delivery.actions.summary_file, delivery.actions.status_file,
                         delivery.actions.report_file, pass_recorder.assignment_status_file(passed),
                         str(_stage_one_reply(Path(delivery.reply_file), key.instance_id)) if delivery.early_ready else "")
@@ -2362,6 +2398,10 @@ def capture_assignment(run: Path, key: pass_recorder.AssignmentRecoveryKey) -> S
             if not all(_recovery_artifact(run, path) for path in required):
                 return NoVerifiedRevision("The saved assignment has an artifact outside the run")
             files = {path: SavedAssignmentArtifact.read(path) for path in dict.fromkeys((*required, *extra))}
+            if isinstance(context, Path):
+                hashes = pass_recorder.object_dict(recovery.get("artifact_hashes")) or {}
+                if files[context].sha256 != hashes.get(str(context)):
+                    return NoVerifiedRevision("The saved catch-up digest differs from the recorder")
             if files[prompt].sha256 != passed.get("prompt_digest"):
                 return NoVerifiedRevision("The saved prompt digest differs from the recorder")
             if stage_files:
@@ -2369,7 +2409,7 @@ def capture_assignment(run: Path, key: pass_recorder.AssignmentRecoveryKey) -> S
                 recorded = pass_recorder.object_dict(passed.get("review_stage_hashes"))
                 if recorded != stage_hashes:
                     return NoVerifiedRevision("The final review artifacts have no matching recorder proof")
-            return SavedAssignment(key, passed, files, evidence)
+            return SavedAssignment(key, passed, files, evidence, context)
         except (OSError, ValueError, staff.StaffUnreadable) as error:
             return NoVerifiedRevision(str(error))
 
@@ -2416,11 +2456,21 @@ def _restored_record(saved: SavedAssignment, paths: Mapping[Path, Path]) -> dict
     prompt = _recovery_path(pass_recorder.assignment_delivery_prompt(delivery.line), paths)
     diff = _recovery_path(pass_recorder.assignment_final_diff(delivery.line), paths)
     line = pass_recorder.relocate_assignment_line(delivery.line, prompt, diff, saved.key.completion_id)
+    line = re.sub(r"Read the transcript extract: [^\n]*\n" +
+                  r"(?:Full source transcript: [^\n]*\n" +
+                  r"Read the full transcript only when the extract does not answer your question\.\n)?", "", line)
+    prior = pass_recorder.object_dict(original.get("assignment_recovery")) or {}
+    if prior_context := pass_recorder.string(prior.get("catch_up_file")):
+        line = line.replace(f"Read the catch-up context in {json.dumps(prior_context)}. ", "", 1)
+    catch_up_file = ""
+    if isinstance(saved.catch_up, Path):
+        catch_up_file = _recovery_path(str(saved.catch_up), paths)
+        instruction = "Read the unchanged prompt file "
+        line = line.replace(instruction, f"Read the catch-up context in {json.dumps(catch_up_file)}. " + instruction, 1)
     rebound["delivery"] = asdict(replace(delivery, line=line, reply_file=_recovery_path(delivery.reply_file, paths),
                                         early_ready=_recovery_path(delivery.early_ready, paths), actions=actions))
     if isinstance(completion := hook_completion(original), HookCompletion):
         rebound["hook_completion"] = asdict(replace(completion, reply_file=_recovery_path(completion.reply_file, paths)))
-    prior = pass_recorder.object_dict(original.get("assignment_recovery")) or {}
     relocations = prior.get("relocations", [])
     rebound["assignment_recovery"] = {"completion_id": saved.key.completion_id,
         "original_prompt_file": prior.get("original_prompt_file", original.get("prompt_file")),
@@ -2429,7 +2479,8 @@ def _restored_record(saved: SavedAssignment, paths: Mapping[Path, Path]) -> dict
         "relocations": [*(relocations if isinstance(relocations, list) else []),
                         {str(source): str(target) for source, target in paths.items()}],
         "artifact_hashes": {_recovery_path(str(path), paths): file.sha256 for path, file in saved.artifacts.items()},
-        "staff_evidence": staff.delivery_evidence_json(saved.evidence)}
+        "staff_evidence": staff.delivery_evidence_json(saved.evidence), "catch_up_file": catch_up_file,
+        "peer_revision": saved.peer_revision}
     if stage_hashes := pass_recorder.object_dict(original.get("review_stage_hashes")):
         rebound["review_stage_hashes"] = {_recovery_path(path, paths): digest for path, digest in stage_hashes.items()}
         stage_one = _review_stage_files(original, delivery)[1]
@@ -2511,6 +2562,8 @@ def _restore_result(run: Path, state: dict[str, object], passed: dict[str, objec
     prompt = Path(pass_recorder.assignment_delivery_prompt(delivery.line))
     expected = pass_recorder.object_dict(direction.get("artifact_hashes")) or {}
     files = (prompt, Path(pass_recorder.string(passed.get("prompt_file"))), *_review_stage_files(passed, delivery))
+    if catch_up_file := pass_recorder.string(direction.get("catch_up_file")):
+        files = (*files, Path(catch_up_file))
     checkout = _recovery_worktree_file(run, passed)
     if str(checkout) in expected or checkout.exists():
         files = (*files, checkout)
@@ -2540,6 +2593,28 @@ def _assignment_open_phase(state: dict[str, object], passed: dict[str, object]) 
     return pass_recorder.open_phase_named(state, pass_recorder.string(stamp.get("id")))
 
 
+def _restore_accepted_catch_up(run: Path, saved: SavedAssignment, paths: Mapping[Path, Path],
+                               recovery: dict[str, object]) -> dict[str, object]:
+    from scripts.lib.atomic_file import write_bytes_atomic
+
+    if not isinstance(saved.catch_up, Path):
+        return recovery
+    context = saved.artifacts[saved.catch_up]
+    path = pass_recorder.string(recovery.get("catch_up_file")) or _recovery_path(str(saved.catch_up), paths)
+    target = Path(path)
+    hashes = pass_recorder.object_dict(recovery.get("artifact_hashes")) or {}
+    digest = hashes.get(path, context.sha256)
+    if not _recovery_artifact(run, target):
+        raise ValueError("The relocated catch-up artifact is outside the run")
+    if not target.exists() and digest == context.sha256:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        write_bytes_atomic(target, context.content)
+    if not target.is_file() or SavedAssignmentArtifact.read(target).sha256 != digest:
+        raise ValueError("The relocated catch-up artifact is missing or has different bytes")
+    return {"completion_id": saved.key.completion_id, **recovery, "catch_up_file": path,
+            "artifact_hashes": {**hashes, path: digest}}
+
+
 def restore_assignment(run: Path, key: pass_recorder.AssignmentRecoveryKey, saved: SavedAssignment,
                        paths: Mapping[Path, Path]) -> RestoredAssignment | NoVerifiedRevision | UncertainDispatch:
     """Relocate one verified assignment without replacing newer delivery evidence."""
@@ -2557,6 +2632,8 @@ def restore_assignment(run: Path, key: pass_recorder.AssignmentRecoveryKey, save
         original_prompt = Path(pass_recorder.string(saved.record.get("prompt_file")))
         delivery_prompt = Path(pass_recorder.assignment_delivery_prompt(source_delivery.line))
         required = {original_prompt, delivery_prompt, *stage_files}
+        if isinstance(saved.catch_up, Path):
+            required.add(saved.catch_up)
         if not required.issubset(saved.artifacts) or saved.artifacts[original_prompt].sha256 != saved.record.get("prompt_digest"):
             return NoVerifiedRevision("The revision lacks the saved prompt or review artifacts")
         if stage_files and pass_recorder.object_dict(saved.record.get("review_stage_hashes")) != {
@@ -2611,8 +2688,23 @@ def restore_assignment(run: Path, key: pass_recorder.AssignmentRecoveryKey, save
             if (proof is AssignmentDeliveryState.ACCEPTED and (
                     key.precedes_current_stage(previous) or (key.matches(previous) and (
                         previous is not current or current_recovery)))):
+                changed = False
+                if saved.peer_revision:
+                    recovery = _restore_accepted_catch_up(run, saved, paths, current_recovery)
+                    if recovery != current_recovery:
+                        previous["assignment_recovery"] = recovery
+                        changed = True
+                    evidence = staff.import_assignment_delivery(key.staff_id, key.completion_id, saved.evidence)
+                    if evidence is staff.DeliveryEvidenceUnavailable.ROLE_CHANGED:
+                        return NoVerifiedRevision(evidence.value)
+                    revisions = pass_recorder.object_dict(previous.get("accepted_peer_revisions")) or {}
+                    if revisions.get(key.completion_id) != saved.peer_revision:
+                        previous["accepted_peer_revisions"] = {**revisions, key.completion_id: saved.peer_revision}
+                        changed = True
                 if pass_recorder.assignment_delivery_state(previous, key.completion_id) is not proof:
                     pass_recorder.set_assignment_delivery_state(previous, key.completion_id, proof)
+                    changed = True
+                if changed:
                     _write_state(run, state)
                 return _restore_result(run, state, previous, key, worker)
             if current and not key.matches(current):
@@ -2624,6 +2716,8 @@ def restore_assignment(run: Path, key: pass_recorder.AssignmentRecoveryKey, save
                 incoming_recovery = pass_recorder.object_dict(rebound.get("assignment_recovery")) or {}
                 if current_recovery.get("artifact_hashes") != incoming_recovery.get("artifact_hashes"):
                     return UncertainDispatch("An earlier restore used a different verified revision")
+                if saved.peer_revision and current_recovery.get("peer_revision") != saved.peer_revision:
+                    return UncertainDispatch("An earlier restore used a different peer revision")
                 rebound = {**previous}
             elif any(name in previous and previous[name] != saved.record.get(name) for name in
                      ("hook_completion", "submitted_worker_thread", "parked_completion_id", "parked_launch")):
@@ -2678,9 +2772,14 @@ def restored_assignment(run: Path, instance: str, completion: str) -> RestoredAs
             passed = matches[0]
             slot = pass_recorder.record_slot(passed)
             identity = staff.StaffId(pass_recorder.string(passed.get("worker_id")))
-            row = _recovery_worker(state, identity, staff.authority_snapshot())
+            membership = staff.authority_snapshot()
+            row = _recovery_worker(state, identity, membership)
             if row is None:
                 return NoVerifiedRevision("The restored assignment has no current test staff row")
+            if isinstance(row.parent, staff.ReportsTo) and any(
+                    isinstance(staff.resolve_owner(membership, owner), staff.OwnerFenced)
+                    for owner in (row.id, row.parent.id)):
+                return UncertainDispatch("The restored assignment owner is fenced by a recovery operation")
             key = pass_recorder.AssignmentRecoveryKey(pass_recorder.string(state.get("run_id")),
                 pass_recorder.pass_phase_instance(passed), identity, slot, instance, completion)
             if not (key.matches(passed) or key.precedes_current_stage(passed)):
@@ -2723,7 +2822,11 @@ def begin_assignment_input(run: Path, row: staff.StaffRow, instance: str, comple
         passed = _assignment_input_pass(state, row.id, instance, completion_id)
         if not passed:
             return AssignmentDeliveryState.UNKNOWN
-        owner = staff.resolve_owner(staff.authority_snapshot(), row.id)
+        membership = staff.authority_snapshot()
+        if isinstance(row.parent, staff.ReportsTo) and isinstance(
+                staff.resolve_owner(membership, row.parent.id), staff.OwnerFenced):
+            return AssignmentDeliveryState.UNKNOWN
+        owner = staff.resolve_owner(membership, row.id)
         if (isinstance(owner, staff.LegacyOwner) and is_test_role(owner.row.name)
                 and owner.row.current_session == row.current_session):
             published = staff.publish_owner(owner.row, row.current_session, native_start.family,
@@ -2744,7 +2847,9 @@ def begin_assignment_input(run: Path, row: staff.StaffRow, instance: str, comple
         if recovery:
             prompt = pass_recorder.assignment_delivery_prompt(delivery.line)
             artifacts = pass_recorder.object_dict(recovery.get("artifact_hashes")) or {}
-            hashes = {**hashes, prompt: artifacts.get(prompt)}
+            hashes = {prompt: artifacts.get(prompt), **hashes}
+            if catch_up_file := pass_recorder.string(recovery.get("catch_up_file")):
+                hashes[catch_up_file] = artifacts.get(catch_up_file)
         if any(not _recovery_artifact(run, Path(path)) or not Path(path).is_file()
                or SavedAssignmentArtifact.read(Path(path)).sha256 != digest for path, digest in hashes.items()):
             return AssignmentDeliveryState.UNKNOWN
