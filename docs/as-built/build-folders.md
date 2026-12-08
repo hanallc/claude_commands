@@ -505,6 +505,7 @@ sudo "$(command -v python3)" -IB "$HOME/.claude/scripts/disks/cleanup_old_folder
 ```
 
 With sudo, the parent checks processes of all users. Any unreadable process blocks removal.
+Without sudo, the command checks the processes of the caller only. The kernel hides the paths of a process with capabilities that the caller lacks, or of a process that is not dumpable. Desktop services such as systemd, kwin and upsmon are such processes. Such a process does not count, as in the build folder sweep. Each other unreadable process keeps every row.
 The parent starts only `setpriv`. The SSH child reads the time limit after it changes to the caller's user.
 The child uses `SUDO_UID` and `SUDO_GID` for all writes and removals.
 It starts with no supplementary groups or capabilities. The command refuses a root run without the sudo identity.
