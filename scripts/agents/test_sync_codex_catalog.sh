@@ -441,17 +441,18 @@ test_approved_role_pins() (
     MODELS_CACHE="$TEST_DIR/approved-cache.json"
     SYNC_STATE="$TEST_DIR/approved-state/last_success"
     write_test_registry "$AGENTS" --replace-provided-sections assignments/cli=claude \
-        roles/producer=claude:opus:high \
-        roles/showrunner=claude:opus:high \
-        roles/unit=claude:opus:high \
-        roles/worker.implement=codex:gpt-retired:high \
-        roles/worker.test=codex:sol:high \
-        roles/worker.fix=claude:opus:high \
-        roles/worker.review=claude:opus:high \
-        roles/designer=claude:opus:high \
-        roles/reviewer=codex:sol:high \
-        roles/reviewer.layout=codex:gpt-retired:high \
-        'roles/reviewer.design%231=codex:gpt-retired:high' \
+        roles/producer.model=claude:opus:high \
+        roles/showrunner.model=claude:opus:high \
+        roles/unit.model=claude:opus:high \
+        roles/worker.implement.model=codex:gpt-retired:high \
+        roles/worker.test.model=codex:sol:high \
+        roles/worker.fix.model=claude:opus:high \
+        roles/worker.review.model=claude:opus:high \
+        roles/designer.model=claude:opus:high \
+        roles/reviewer.model=codex:sol:high \
+        roles/reviewer.layout.model=codex:gpt-retired:high \
+        'roles/reviewer.design%231.model=codex:gpt-retired:high' \
+        roles/worker.service_tier=flex roles/unit.compact_window=283800 \
         codex.families/sol=gpt-9-sol \
         codex.agents/gpt-retired=low,medium,high,xhigh \
         codex.agents/gpt-9-sol=medium,high \
@@ -460,8 +461,10 @@ test_approved_role_pins() (
         'merge_branch.claude.model=opus:high' > "$(dirname "$AGENTS")/cli.conf"
     printf '%s\n' '{"models":[{"slug":"gpt-9-sol","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}]}' \
         > "$MODELS_CACHE"
+    local roles_before
+    roles_before="$(registry_records < "$AGENTS" | awk '/^\[roles\] /')"
     run_sync >/dev/null 2>"$STDERR_FILE" || fail "approved pin sync failed: $(<"$STDERR_FILE")"
-    for key in worker.implement reviewer.layout 'reviewer.design%231'; do
+    for key in worker.implement.model reviewer.layout.model 'reviewer.design%231.model'; do
         [[ "$(grep -Fc "$key is assigned to 'gpt-retired'" "$STDERR_FILE")" -eq 1 ]] \
             || fail "expected one warning for $key: $(<"$STDERR_FILE")"
     done
@@ -471,6 +474,8 @@ test_approved_role_pins() (
     assert_contains "$(<"$STDERR_FILE")" '--member layout' "reviewer warning omits the member selector"
     [[ "$(grep -c '^gpt-retired=low,medium,high,xhigh$' "$AGENTS")" -eq 1 ]] \
         || fail "approved pin did not preserve one retired catalog row"
+    [[ "$(registry_records < "$AGENTS" | awk '/^\[roles\] /')" == "$roles_before" ]] \
+        || fail "catalog sync changed a role setting"
 )
 test_approved_role_pins
 

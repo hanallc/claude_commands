@@ -194,7 +194,7 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 6. Remove each `is_test_role` gate that pugsley's repair adds; pugsley names them in its as-built doc (brain). No second path stays.
 7. Before live claim traffic starts, remove each `member-move-claims` file of an `i1716-` row, and the folder when it is empty. Today no code removes a claim file or the folder: `finish_member_move` writes the file back with no admitted move.
 8. Own every `is_test_role` gate listed in `docs/as-built/staff-accessors.md`, including the gates pugsley phases 3-5 add. Remove the packaged predicate only after all callers are gone.
-9. Close three rare-timing minors from the Phase 2 code review, before the single path serves live members: a pane Retry resends when a delayed transcript write has not yet shown the receipt (`pane_moves.py` near 157 and 178); a profile edit between the last profile check and the source stop (`stop_resume.py` near 1520-1536); a same-account hand move removes a newer request whose target matches (`accounts.py` near 4704). Pass 2 added three more: a hand move clears a group start reservation after its last check (`moves.py` near 1805, `restart.py` near 1909); Retry of a saved account request checks only the native ID, not the owner generation (`set_model.py` near 982 and 1031); the Codex receipt path resends while a first receipt is late (`restart.py` near 423). Pass 3 added one: an exit between the idle pane close and the `scheduled` save leaves exact Retry pending with `nothing to move` (`set_model.py` near 1094, `pane_moves.py` near 327). Phase 8 review pass 3 added three bad-input or rare minors: a test member named by UUID takes the base path, so a model-only change publishes before the in-place switch (`set_model.py` near 1424 and 745); a saved UUID submission for a test member cannot be retried by name (`shutdown.py` near 913, `set_model.py` near 1189); rollback of an old checkpoint with no saved row deletes an explicit default-equal override when the old row has an inline comment (`set_model.py` near 1215). Phase 3 review added two: a Codex demotion restore Retry fails while an exited Codex leaves its shell open in the saved pane (`demote_showrunner.py` near 297, `herdr.py` near 4190); the reverse-release test calls `finish_checkpoint` directly, not the merge command (`test_phase_reservation.py` near 2346).
+9. Close three rare-timing minors from the Phase 2 code review, before the single path serves live members: a pane Retry resends when a delayed transcript write has not yet shown the receipt (`pane_moves.py` near 157 and 178); a profile edit between the last profile check and the source stop (`stop_resume.py` near 1520-1536); a same-account hand move removes a newer request whose target matches (`accounts.py` near 4704). Pass 2 added three more: a hand move clears a group start reservation after its last check (`moves.py` near 1805, `restart.py` near 1909); Retry of a saved account request checks only the native ID, not the owner generation (`set_model.py` near 982 and 1031); the Codex receipt path resends while a first receipt is late (`restart.py` near 423). Pass 3 added one: an exit between the idle pane close and the `scheduled` save leaves exact Retry pending with `nothing to move` (`set_model.py` near 1094, `pane_moves.py` near 327). Phase 8 review pass 3 added three bad-input or rare minors: a test member named by UUID takes the base path, so a model-only change publishes before the in-place switch (`set_model.py` near 1424 and 745); a saved UUID submission for a test member cannot be retried by name (`shutdown.py` near 913, `set_model.py` near 1189); rollback of an old checkpoint with no saved row deletes an explicit default-equal override when the old row has an inline comment (`set_model.py` near 1215). Phase 3 review added two: a Codex demotion restore Retry fails while an exited Codex leaves its shell open in the saved pane (`demote_showrunner.py` near 297, `herdr.py` near 4190); the reverse-release test calls `finish_checkpoint` directly, not the merge command (`test_phase_reservation.py` near 2346). Phase 9 review added three for the role-first keys: a 6a setting-less `[roles]` row for an instance named like a setting (`model`) reads as the role default (`registry_rows.py` near 113); a receipt saved before the migration names the old row address, so demotion restore refuses after it (`models_registry.py` near 812, `staff.py` near 5139); the migration refuses a partial 6a registry with a worker model override (`models_registry.py` near 1843).
 
 **Files:**
 
@@ -276,3 +276,38 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 - `scripts/agents/test_set_model.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/accounts/test_moves.py`, `scripts/agents/test_stop_resume.py` — live controls, crash points, UUID and named Retry, rollback row tests.
 
 **Binds later work:** Phase 5 item 9 holds the three pass 3 minors.
+
+### Phase 9 — Role-first keys in the model registry  · status: done
+
+**Depends on:** wednesday 6a (merged into gomez at 39feeb1a52)
+
+nate, 18:43 EST Dec 7 (brain tab): "implement the showrunner setting and make the other settings consistent with the not dumb approach"; 18:53 EST: "no - just implement it". brain set the names: keep each setting word, put the role first; the family:model:effort value is `model`. List 2537.
+
+#### Work Order
+
+**Goal:** Every role setting in `config/models.conf` uses the key `role[.instance].setting` in one `[roles]` section, read by one parser and one reader.
+
+**Test roles.** Private registries with producer, showrunner, unit (unique and namesake), the four worker passes, a worker staff ID, designer and reviewer with named instances.
+
+**Spec:**
+
+1. Keys: `<role>[.<instance>].model` (the 6a `[roles]` value), `<role>[.<instance>].service_tier` (from `[role_service_tiers]`), `<role>.compact_window` (from `[compact_windows]`). The instance is encoded with `encode_component` and has no dots; a namesake unit keeps one literal `/`. code-on adds `code_mode` on the same parser.
+2. `registry_rows.RoleKey` gains `setting`. `parse_role_key` splits role, instance and setting, and refuses a missing or unknown setting and a noncanonical instance. One parser.
+3. `models_registry.role_setting(snapshot, role, instance, setting)` is the one reader: the instance row, then the role row, then a named absent state (compact window: settings.json; service tier: the native setting; model: the existing refusal). The profile, tier and compact window readers go through it. No second reader path for `[role_service_tiers]` or `[compact_windows]`.
+4. The migration (`models_registry` near 1565-1712) writes the final form in one step from the installed format. No effective value changes. A second run changes nothing. The installed format keeps working until the 6b publication.
+5. Writers move to the new keys: `agents set-model`, `/default_models` (`models_config.sh`, `default_models.sh`), the Accounts page, `add_unit.py`, `add_showrunner.py`, `autocompact.py`, `sync_codex_catalog.sh`.
+6. Docs state the new form: `config/README.md`, `docs/as-built/agent-registry.md`, `docs/as-built/accounts.md`, `docs/as-built/shutdown-and-restart.md`, `commands/set_model.md`, `commands/default_models.md`.
+
+**Files:**
+
+- `scripts/lib/registry_rows.py`, `scripts/lib/models_registry.py`, `scripts/lib/autocompact.py`, `scripts/lib/conf_fixture.py`, `scripts/agents/set_model.py`, `scripts/agents/member_launch.py`, `scripts/agents/worker_lifecycle.py`, `scripts/review_links/accounts_page.py`, `scripts/accounts/accounts.py`, `scripts/whoami/quota_alert.py`, `scripts/production/add_unit.py`, `scripts/production/add_showrunner.py`, `scripts/production/staff.py`, `scripts/notify/push_catalog.py`, `config/README.md`, `docs/as-built/agent-registry.md`, `docs/as-built/accounts.md`, `docs/as-built/shutdown-and-restart.md`, `commands/set_model.md`, `commands/default_models.md` — impl.
+- `scripts/agents/models_config.sh`, `scripts/agents/default_models.sh`, `scripts/agents/sync_codex_catalog.sh`, `scripts/lib/test_models_registry.py`, `scripts/agents/test_models_config.sh`, `scripts/agents/test_models_conf_publish.py`, `scripts/review_links/test_accounts_page.py`, `scripts/agents/test_member_launch.py`, `scripts/whoami/test_quota_alert.py`, `scripts/production/test_add_unit_accounts.py`, `scripts/production/test_add_showrunner.py`, `scripts/herdr/test_worker_panes.py`, `scripts/agents/test_sync_codex_catalog.sh` — test.
+
+**Workers:** 2 writers
+
+- `impl` — hub: `scripts/lib/models_registry.py`. Own the files marked impl.
+- `test` — opens as impl. Own the files marked test.
+
+**Constraints from prior phases:** wednesday 6a readers accept the installed format and `[roles]`; the live file has no `[roles]` section until the 6b publication, which stays nate's go. Live roles keep their effective values. Agree the parser and reader with code-on.
+
+**Acceptance gate:** Parser round trip with encoded and namesake instances. Fallback order for each setting. Migrate a copy of the live `config/models.conf` and require each role, instance and pass to resolve the same family, model, effort, tier and compact window before and after; a second run is a no-op. Each writer writes only role-first rows. Run `bash scripts/agents/test_models_config.sh`, `bash scripts/agents/test_sync_codex_catalog.sh` and the affected gate.

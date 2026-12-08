@@ -2520,7 +2520,7 @@ window.fetch=(url,options)=>{
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_max_context_rounds_labels_and_keeps_the_last_saved_value(self) -> None:
         registry = Path(os.environ["CONF_DIR"]) / "models.conf"
-        _ = registry.write_text("[compact_windows]\nproducer=300000\nunit=283800\n", encoding="utf-8")
+        _ = registry.write_text("[roles]\nproducer.compact_window=300000\nunit.compact_window=283800\n", encoding="utf-8")
         with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
               patch.object(accounts, "read_status", return_value=sort_reading())):
             markup = accounts_page.page()
@@ -2575,7 +2575,7 @@ window.fetch=(url,options)=>{
 
     def test_max_context_keeps_the_last_render_when_the_registry_is_unreadable(self) -> None:
         registry = Path(os.environ["CONF_DIR"]) / "models.conf"
-        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
+        _ = registry.write_text("[roles]\nunit.compact_window=283800\n", encoding="utf-8")
         cache = serve.AccountsPageCache()
 
         def render() -> accounts_page.AccountsRender:
@@ -2590,14 +2590,14 @@ window.fetch=(url,options)=>{
             unavailable = cache.get()
             self.assertIn(b'data-context-value="283800"', unavailable)
             self.assertIn(b'data-read-error="The Accounts render failed."', unavailable)
-            _ = registry.write_text("[compact_windows]\nunit=308000\n", encoding="utf-8")
+            _ = registry.write_text("[roles]\nunit.compact_window=308000\n", encoding="utf-8")
             recovered = cache.get()
             self.assertIn(b'data-context-value="308000"', recovered)
             self.assertNotIn(b"data-read-error=", recovered)
 
     def test_max_context_keeps_the_last_windows_when_a_section_header_is_malformed(self) -> None:
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
-        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
+        _ = registry.write_text("[roles]\nunit.compact_window=283800\n", encoding="utf-8")
         cache = serve.AccountsPageCache()
 
         def render() -> accounts_page.AccountsRender:
@@ -2618,8 +2618,8 @@ window.fetch=(url,options)=>{
         _ = (home / ".claude.json").write_text("{}", encoding="utf-8")
         configuration = Path(os.environ["CONF_DIR"])
         write_machine_config(configuration)
-        first = "[compact_windows]\nunit=283800\n[claude.families]\nopus=claude-opus-5-5\n"
-        newer = "[compact_windows]\nunit=308000\n[claude.families]\nsonnet=claude-sonnet-4-6\n"
+        first = "[roles]\nunit.compact_window=283800\n[claude.families]\nopus=claude-opus-5-5\n"
+        newer = "[roles]\nunit.compact_window=308000\n[claude.families]\nsonnet=claude-sonnet-4-6\n"
         registry = configuration / "models.conf"
         physical_reads = iter((first, newer))
         read_paths: list[Path] = []
@@ -2654,11 +2654,27 @@ window.fetch=(url,options)=>{
 
     def test_max_context_tooltips_distinguish_the_saved_window_from_the_next_save(self) -> None:
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
-        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
+        _ = registry.write_text("[roles]\nunit.compact_window=283800\n", encoding="utf-8")
         with patch.object(accounts, "read_status", return_value=sort_reading()):
             page = accounts_page.page()
         self.assertIn(b'id="context-value-units-tip" hidden>Saves 283,800 so the session compacts at 250,800</span>', page)
         self.assertIn(b'id="context-draft-units-tip" hidden>Saves 284,000 so the session compacts at 251,000</span>', page)
+
+    def test_max_context_save_uses_the_registry_format(self) -> None:
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        installed = "[compact_windows]\nunit=283800\nproducer=300000\n"
+        for source, expected in (
+            (installed, {"compact_windows": {"unit": "284000", "producer": "300000"}}),
+            (installed + "[roles]\nunit.model=claude:opus:high\n", {
+                "compact_windows": {"producer": "300000"},
+                "roles": {"unit.compact_window": "284000", "unit.model": "claude:opus:high"},
+            }),
+        ):
+            with self.subTest(source=source), patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"}):
+                _ = registry.write_text(source, encoding="utf-8")
+                saved = accounts_page.save_context("unit", "251000")
+                self.assertEqual(saved, accounts_page.ContextWindowSaved("unit", 284000))
+                self.assertEqual(models_registry.parse_registry(registry.read_text(encoding="utf-8")), expected)
 
     def test_roles_shows_each_account_and_keeps_the_total(self) -> None:
         rows = (
@@ -5068,7 +5084,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             rendered = accounts_page.page(profile_revision=1)
             models = Path(os.environ["MODELS_CONFIG_FILE"])
             defaults = models.read_text(encoding="utf-8")
-            _ = models.write_text(defaults + "\n[roles]\ndesigner=codex:astra:medium\n", encoding="utf-8")
+            _ = models.write_text(defaults + "\n[roles]\ndesigner.model=codex:astra:medium\n", encoding="utf-8")
             saved_settings = accounts_page.page(profile_revision=2).decode()
             _ = models.write_text(defaults, encoding="utf-8")
             later_settings = accounts_page.page(profile_revision=3).decode()
@@ -5174,7 +5190,7 @@ window.accountsMoveAdapter={
   freshPage=SAVED_SETTINGS;
   await refresh();
   check(!initialJob.isConnected && jobSetting().textContent==='codex:astra:medium' &&
-   jobSetting().title==='roles.designer' && !receipt(designer,'saved'),
+   jobSetting().title==='roles.designer.model' && !receipt(designer,'saved'),
    'F010: the refreshed server setting changes without a receipt');
   freshPage=initialPage;await refresh();
 
@@ -5442,7 +5458,7 @@ window.accountsMoveAdapter={
    previews.at(-1)?.request.scope.member===worker.id,'the next preview follows the new inherited default');
   cancel();
 
-  const nextJob={...row(designer,updatedDefault,'','roles.designer',2),next_job:true};
+  const nextJob={...row(designer,updatedDefault,'','roles.designer.model',2),next_job:true};
   previewRows=[nextJob];
   document.querySelector('[data-move-profile-key="designer"]').click();
   choose(profile(),updatedDefault);await flush();

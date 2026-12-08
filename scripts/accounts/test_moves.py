@@ -2286,7 +2286,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
                 passed_rows = cast(list[staff.StaffRow], update.call_args.args[0])
                 self.assertEqual([row.id for row in passed_rows], [worker.id])
                 saved = models_registry.parse_registry(registry.read_text())
-                self.assertEqual(saved["roles"]["worker." + key], "codex:sol:medium")
+                self.assertEqual(saved["roles"][f"worker.{key}.model"], "codex:sol:medium")
 
     def test_live_set_model_keeps_the_account_usage_errors(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
@@ -2324,7 +2324,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
 
         registry = fixture.root / "conf/models.conf"
         model = "opus" if family == "claude" else "gpt-test"
-        return write_registry(registry, {"roles": {"worker.implement": f"{family}:{model}:high"}},
+        return write_registry(registry, {"roles": {"worker.implement.model": f"{family}:{model}:high"}},
                               base_text=registry.read_text() + APPROVED_MODEL_PROFILES)
 
     def test_a_paused_worker_saves_the_profile_for_its_next_authorized_start(self) -> None:

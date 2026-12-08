@@ -552,7 +552,7 @@ def _save(configuration: models_registry.RegistryEditBase, changes: tuple[regist
           description: str, *, report_receipt: bool = True) -> bool:
     """Save the role default with ordinary publication."""
     before = configuration.text
-    after = registry_rows.replay(before, list(changes), False)
+    after = registry_rows.replay_role_edits(before, changes)
     if registry_rows.values(before) == registry_rows.values(after):
         return True
     label = "role default"
@@ -580,8 +580,9 @@ def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings
                   configuration: models_registry.RegistryEditBase,
                   ) -> tuple[tuple[models_registry.RoleDefaultOwner, ...], tuple[registry_rows.RowChange, ...]]:
     names: tuple[str, ...] = (role.kind,)
+    role_first = models_registry.roles_configured(configuration)
     if role.kind == "worker":
-        passes = ORDINARY_WORKER_ROLES if configuration.approved_roles or target.kind == "claude" else staff.WORKER_ROLES
+        passes = ORDINARY_WORKER_ROLES if role_first or target.kind == "claude" else staff.WORKER_ROLES
         names = role.worker_roles or passes
     owners: list[models_registry.RoleDefaultOwner] = []
     record = staff.StaffSnapshot(())
@@ -591,7 +592,7 @@ def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings
         owners.append(owner)
     changes = (
         [_change("roles", owner.key, f"{target.kind}:{model}:{target.effort}") for owner in owners]
-        if configuration.approved_roles else default_changes(role, model, target)
+        if role_first else default_changes(role, model, target)
     )
     return tuple(owners), tuple(changes)
 
@@ -600,7 +601,7 @@ def _apply_default(role_name: str, role: Role, model: str, target: models_regist
                    configuration: models_registry.RegistryEditBase, record: staff.StaffSnapshot, *,
                    revalidate: bool = False) -> int:
     rows = role_rows(record, role)
-    if configuration.approved_roles and role.kind == "worker":
+    if models_registry.roles_configured(configuration) and role.kind == "worker":
         names = role.worker_roles or ORDINARY_WORKER_ROLES
         rows = [row for row in rows if isinstance(row.role, staff.KnownWorkerRole) and row.role.value in names]
     if role.kind in ("producer", "unit", "showrunner", "worker") and any(
@@ -724,6 +725,8 @@ def _removal_target(request: ModelRequest, owner: models_registry.ProfileOwner,
     binding = _removal_binding(request, owner, configuration, key)
     if not preview_id.startswith(binding) or not re.fullmatch("[a-f0-9]{64}", preview_id.removeprefix(binding)):
         raise ValueError("the preview is stale or belongs to a different request")
+    if not models_registry.roles_configured(configuration):
+        key += ".model"
     return models_registry.RemoveProfileOverride(key)
 
 
@@ -811,6 +814,16 @@ def _member_preview(row: staff.StaffRow, actual: models_registry.LaunchSettings,
                                revision=preview["revision"], operation_id="", status="preview")
 
 
+def _preview_key(key: str, role_first: bool) -> str:
+    if role_first:
+        return key
+    try:
+        role_key = registry_rows.parse_role_key(key)
+    except ValueError:
+        return key
+    return key.removesuffix(".model") if role_key.setting == "model" else key
+
+
 def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarget, request_id: str,
                           preview_id: str = "", *, test_worker_group: bool = True,
                           member_record: staff.StaffSnapshot | None = None) -> PreparedProfileMove:
@@ -818,6 +831,7 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
     member = selection.member
     model, effort, account, remove_override = desired.model, desired.effort, desired.account, desired.remove_override
     configuration = models_registry.preview_snapshot({**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""})
+    role_first = models_registry.roles_configured(configuration)
     scope = ad_hoc_role or next(iter(role.worker_roles), role.kind)
     profile_role = "impl" if scope == "worker" and not member else scope
     group_scope = test_worker_group and role.kind == "worker" and bool(request_id) and not member and not ad_hoc_role
@@ -843,7 +857,9 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
                 models_registry.role_profile(target.kind, model, effort))
             target = edit.result.settings
     key = edit.key if edit is not None else owner.key
-    source = edit.result.key if edit is not None else actual.key if ad_hoc_role and not configuration.approved_roles else key
+    source = edit.result.key if edit is not None else actual.key if ad_hoc_role and not role_first else key
+    key = _preview_key(key, role_first)
+    source = _preview_key(source, role_first)
     enrolled = record.by_id(staff.StaffId(owner.staff_id)) if isinstance(owner, models_registry.EnrolledProfileOwner) else None
     pin = _profile_removal_pin(enrolled, target.kind) if remove_override and enrolled is not None else ""
     preview = _profile_preview(request, role, owner, actual, target, key, source, configuration, preserved_account=pin)
@@ -865,7 +881,9 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
             result = _member_preview(row, current.settings, worker_edit.result.settings, preview)
             members.append(PreparedProfileMember(row, worker_edit, "worker", result))
         if members:
-            binding = [(item.result, item.edit.key, item.edit.owner) for item in members]
+            binding = [(item.result, _preview_key(item.edit.key, role_first),
+                        item.edit.owner._replace(key=_preview_key(item.edit.owner.key, role_first)))
+                       for item in members]
             preview["preview_id"] = sha256(json.dumps((preview["preview_id"], binding), sort_keys=True).encode()).hexdigest()
         else:
             preview["members"] = []
@@ -1139,7 +1157,7 @@ def _apply_prepared_profile(scope: ProfileMoveScope, desired: ProfileMoveTarget,
         return _apply_named_edit(edit, prepared.profile_role, preview, prepared.record, report=report)
     if prepared.ad_hoc_role:
         owners, changes = _default_edit(role, desired.model, target, configuration)
-        if not configuration.approved_roles:
+        if not models_registry.roles_configured(configuration):
             if not _save(configuration, changes, f"Set {scope.role} to {desired.model} {target.effort}", report_receipt=False):
                 return 1
             if report:
@@ -1200,26 +1218,32 @@ def _profile_row_rollback(edit: models_registry.ConditionalProfileEdit, original
                           resumed: bool) -> ProfileRowRollback:
     snapshot = edit.rows.snapshot
     before = snapshot.text
-    after = registry_rows.replay(before, list(edit.rows.changes), False)
-    address = ("roles", edit.key)
-    previous, published = registry_rows.rows(before).get(address), registry_rows.rows(after).get(address)
-    previous_line = previous.line if previous is not None else ""
+    after = registry_rows.replay_role_edits(before, edit.rows.changes)
+    change = edit.rows.changes[-1]
+    address = (change.section, change.key)
+    previous = registry_rows.rows(before).get(address)
+    if previous is not None:
+        previous_line = previous.line
+    else:
+        prior = next((row for row in snapshot.rows if row.section == "roles" and row.key == edit.key), None)
+        previous_line = f"{change.key}={prior.line.partition('=')[2]}" if prior is not None else ""
+    published = registry_rows.rows(after).get(address)
     published_line = published.line if published is not None else ""
     if resumed and previous_line == published_line and snapshot.revision != original["revision"]:
-        inherited_text = registry_rows.replay(before, [registry_rows.RowChange(*address, "")], False)
+        inherited_text = registry_rows.replay_role_edits(before, [registry_rows.RowChange(*address, "")])
         inherited_snapshot = snapshot._replace(text=inherited_text, rows=registry_rows.configuration_rows(inherited_text))
         inherited = models_registry.resolve_owned_profile(edit.owner, inherited_snapshot)
         source = original["actual_profile"]
         if _profile_values(inherited.settings) == source:
             # The old preview has a revision but no row. Check the explicit row against that revision.
-            explicit = f"{edit.key}={inherited.triple.value()}"
+            explicit = f"{change.key}={inherited.triple.value()}"
             explicit_text = registry_rows.replay(before, [registry_rows.RowChange(*address, explicit)], False)
             previous_line = explicit if snapshot._replace(text=explicit_text).revision == original["revision"] else ""
         else:
             settings = _settings_from_profile(source)
             profile = models_registry.role_profile(settings.kind, settings.model, settings.effort)
-            previous_line = f"{edit.key}={profile.value()}"
-    return ProfileRowRollback(key=edit.key, previous=previous_line, published=published_line)
+            previous_line = f"{change.key}={profile.value()}"
+    return ProfileRowRollback(key=change.key, previous=previous_line, published=published_line)
 
 
 def _restore_profile_row(change: ProfileRowRollback) -> None:
