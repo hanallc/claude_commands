@@ -629,7 +629,7 @@ def blocker_fields(blocker: Blocker) -> dict[str, str]:
 class UsableAdmissionConfiguration:
     config: MemoryConfig
     cloud_gate_lane: target_config.LaneLimit | target_config.MissingLane
-    hana_gpu_slots: int | None
+    hana_gpu_lane_count: int
     cloud_gate_stale_pushes: int
     progress_profile_rank: int
     peak_history_share_percent: int
@@ -637,7 +637,7 @@ class UsableAdmissionConfiguration:
     remote_start_hold_seconds: int
 
     @property
-    def cloud_gate_slots(self) -> int | None:
+    def cloud_gate_lane_count(self) -> int:
         lane = self.cloud_gate_lane
         return 0 if isinstance(lane, target_config.MissingLane) else target_config.lane_count(lane)
 
@@ -657,7 +657,7 @@ def read_admission_configuration() -> UsableAdmissionConfiguration | UnusableAdm
             cloud_key = target_config.lane_key("claude-aws", "claude_commands")
             cloud_gate_lane = (target_config.MissingLane(cloud_key) if target_config.lane_key_is_missing(registry, cloud_key)
                                else cloud_limit)
-            hana_gpu_slots = target_config.lane_count(target_config.enabled_lane_limit(registry, "hana-gpu", "hana"))
+            hana_gpu_lane_count = target_config.lane_count(target_config.enabled_lane_limit(registry, "hana-gpu", "hana"))
             cloud_gate_stale_pushes = settings.whole("cloud_gate_stale_pushes")
             progress_profile_rank = settings.whole("progress_profile_rank")
             peak_history_share_percent = settings.whole("peak_history_share_percent")
@@ -666,7 +666,7 @@ def read_admission_configuration() -> UsableAdmissionConfiguration | UnusableAdm
         config = records.read_memory_config(report=False, settings=settings, registry=registry)
         return UsableAdmissionConfiguration(replace(config,
             diagnostics=(*config.diagnostics, *records.configuration_diagnostics(messages))),
-            cloud_gate_lane, hana_gpu_slots, cloud_gate_stale_pushes, progress_profile_rank, peak_history_share_percent,
+            cloud_gate_lane, hana_gpu_lane_count, cloud_gate_stale_pushes, progress_profile_rank, peak_history_share_percent,
             progress_profile_sweep_seconds, remote_start_hold_seconds)
     except conf.Unusable as error:
         return UnusableAdmissionConfiguration(str(error))
@@ -2474,7 +2474,7 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         gpu_step = gpu.holds(row.get("repository_name", ""), row.get("step", ""))
         gpu_key, gpu_limit = gpu.count_key(repository), gpu.limit(repository)
         gpu_wait = (GpuSlotWait(gpu_used[gpu_key], gpu_limit)
-                    if gpu_step and gpu_limit is not None and gpu_used[gpu_key] >= gpu_limit
+                    if gpu_step and gpu_used[gpu_key] >= gpu_limit
                     else GpuSlotFree())
         order_hold: NoOrderHold | HeldBehindHead = NoOrderHold()
         ahead = first_held_other_than_gpu if GPU_WAIT_MAY_PASS and not gpu_step else first_held

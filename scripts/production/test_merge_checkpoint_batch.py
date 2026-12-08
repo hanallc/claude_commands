@@ -1029,11 +1029,29 @@ raise SystemExit(1)
 
     def test_a_stale_batch_allows_a_change_to_shrink(self) -> None:
         commit = self.checkpoint("docs/plans/alpha.md", "Phase 2 is complete\n")
-        _ = self.interrupt_batch(self.batch_line("alpha", "2", commit))
+        with (patch.object(merge_checkpoint, "publish_checkpoint", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            _ = self.land_batch([self.batch_line("alpha", "2", commit)])
         result = self.land_batch([self.batch_line("alpha", "2", commit, "--shrink")])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("batch: retired — the stale batch record", result.stdout)
         self.assertEqual(self.git("rev-parse", "production^2", cwd=self.origin), commit)
+
+    def test_docs_only_batch_pushes_without_tests(self) -> None:
+        alpha = self.checkpoint("docs/plans/alpha.md", "# Plan\n")
+        beta = self.beta_checkpoint("docs/as-built/beta.md", "# As built\n")
+        main = self.push_main_change("scripts/main.py", "VALUE = 1\n")
+        rows = [self.batch_line("alpha", "2", alpha), self.batch_line("beta", "2", beta)]
+
+        result = self.land_batch(rows)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("test: skipped — docs-only (2 paths under docs/plans, docs/as-built)"), 1)
+        self.assertEqual(self.events("checkpoint-test"), [])
+        tip = self.git("rev-parse", "production", cwd=self.origin)
+        for commit in (alpha, beta, main):
+            self.assertEqual(self.git("merge-base", commit, tip), commit)
+        self.assertFalse(self.batch_record().exists())
 
     def test_a_stale_batch_with_a_pruned_checkpoint_allows_new_rows(self) -> None:
         tree = self.git("rev-parse", "HEAD^{tree}")

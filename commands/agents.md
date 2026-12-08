@@ -56,7 +56,8 @@ Send messages to the clone by its new name.
 
 Use `agents add-producer NAME [--job TEXT]` to create a producer.
 Each producer starts with `producer_defaults.model` in `config/models.conf`. `agents set-model producers` writes it.
-It creates the README if needed and prints the staff id, account and tab.
+
+The creation command creates the README if needed and prints the staff ID, account and tab.
 Repeat the command with the same options after an interruption.
 
 First admission adopts one proved live Claude session or Codex thread with the producer name.
@@ -93,6 +94,24 @@ It saves the proved cleanup targets before the first change.
 A repeated command uses that record to complete failed steps.
 It deletes the cleanup record after every step completes.
 A repeated command prints `unchanged` when no cleanup record or selected resource remains.
+
+## Set a model
+
+`agents set-model units sol high` sets the group default. Add `--dry-run` to preview the change.
+Add `--member NAME` to select one member. Use a staff ID or `SHOWRUNNER/UNIT` to select a namesake unit.
+Use `agents set-model units --member STAFF_ID --remove-override` to remove the selected override.
+The command reports the inherited profile after removal.
+
+`astra-designer` and `astra-reviewer` save the role default and update live sessions for that role.
+The command reports each session that it cannot update.
+Use `--account` with `--dry-run` to check the selected numbered account in a group preview.
+`--request-id` identifies the request.
+Use the same request ID with `--preview-id` to submit or retry a model change.
+Use `agents move` for an account change.
+
+```sh
+agents set-model units sol high --account codex2 --request-id R --dry-run
+```
 
 ## Rename or retire a producer
 
@@ -136,6 +155,10 @@ Use a staff id, a staff path, or a unique name for rename.
 A bare name first selects the calling showrunner or unit and its direct children.
 A unit rename changes matching folder and branch suffixes.
 A unit or showrunner rename updates its worker agent names and pane labels to `<new>-<worker>`.
+For `i1716-` test roles, rename moves the named profile to the new encoded key.
+A test showrunner rename also moves qualified unit profiles in the same registry publication.
+The profile move requires test names for all affected members.
+A worker profile uses its staff ID, so rename keeps its key.
 Use `--to-branch NAME` for an explicit unit branch.
 Keep OLD and NEW equal to change that branch and migrate old qualified worker names.
 A showrunner document move requires both `--to-doc PATH` and `--to-branch NAME`.
@@ -156,7 +179,7 @@ A retirement refusal keeps both rows and prints the refusal text.
 The migration then continues with the next worker.
 An undecided prefix prints `/agents rename <id> <bare>`.
 A repeated run keeps completed changes and reports only unresolved rows.
-Repeat an interrupted rename to complete its saved move.
+Retry the same command to complete an interrupted rename.
 Show each anomaly and the final output.
 See `docs/as-built/production-rename.md` and `docs/as-built/unit-rename.md`.
 

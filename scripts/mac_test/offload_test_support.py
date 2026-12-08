@@ -9,6 +9,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 import faulthandler
+import fcntl
 from functools import partial
 import json
 import os
@@ -92,10 +93,29 @@ with patch.object(remote, "this_machine", return_value=machine), \
 '''
 
 OFFLOAD_COMMAND_STUB = r'''
+if [[ ${0##*/} == ssh && ${!#} == *' publication-unmanaged '* ]]; then
+    exec "$MAC_TEST_STUB_DIR/check-staff-publication" "$@"
+fi
 if [[ ${0##*/} == ssh && ${!#} == *'mac_queue_run.py hold-offload-folder '* ]]; then
     MAC_TEST_ZERO_HELD_STATUS=1 exec "$MAC_TEST_STUB_DIR/fixed-folder-holder" "${!#}"
 fi
 ''' + COMMAND_STUB
+
+CHECK_STAFF_PUBLICATION = '''
+from pathlib import Path
+import shlex
+import sys
+
+from scripts.production.fake_ssh import STAFF_COMMAND, publication_reply
+
+command = shlex.split(sys.argv[-1])
+if command[:2] != STAFF_COMMAND:
+    raise SystemExit("unexpected staff publication command")
+reply = publication_reply(command[2:], sys.argv[-2], Path(__file__).parent.parent)
+sys.stdout.write(reply.stdout)
+sys.stderr.write(reply.stderr)
+raise SystemExit(reply.status)
+'''
 
 
 def write_mac_target_registry(directory: Path, settings_name: str, *, stall_timeout_seconds: int = 120) -> None:
@@ -535,6 +555,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         write_shell(stub, OFFLOAD_COMMAND_STUB)
         (self.stub_directory / "scripts").symlink_to(SCRIPT.resolve().parent.parent, target_is_directory=True)
         self.write_executable(self.stub_directory / "fixed-folder-holder", FIXED_FOLDER_HOLDER)
+        self.write_executable(self.stub_directory / "check-staff-publication", CHECK_STAFF_PUBLICATION)
         for name in ("ssh", "rsync", "gh", "systemd-run"):
             (self.bin_directory / name).symlink_to(stub)
         self.write_executable(self.bin_directory / "pgrep", "raise SystemExit(1)\n")
@@ -942,10 +963,14 @@ raise SystemExit(offload.main())
 
     def events(self) -> list[CommandEvent]:
         path = self.stub_directory / "events.jsonl"
-        if not path.exists():
+        try:
+            stream = path.open(encoding="utf-8")
+        except FileNotFoundError:
             return []
-        events = [cast(CommandEvent, json.loads(line))
-                  for line in path.read_text(encoding="utf-8").splitlines()]
+        with stream:
+            fcntl.flock(stream, fcntl.LOCK_SH)
+            contents = stream.read()
+        events = [cast(CommandEvent, json.loads(line)) for line in contents.splitlines()]
         for event in events:
             if event["command"] == "ssh" and "copies.py mirror-use " in event["args"][-1]:
                 event["args"] = mirror_use_payload(self, event["args"])

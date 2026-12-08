@@ -21,9 +21,10 @@ from scripts.build_queue.queue_fixture import fixture_reservation, head_reading
 from scripts.lint import memory_admit
 from scripts.lint.memory_test_support import admission_policy_fixture
 from scripts.build_hold.owning_session import NoOwningSession
+from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.mac_test.claim_state import RepositoryScope, WholeMacScope
 from scripts.build_queue.scope_activity import LiveBuildRun, NotServiceSlice, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob
-from scripts.production import staff
+from scripts.production import hold_words, staff
 from scripts.production.staff import StaffId
 
 
@@ -498,9 +499,16 @@ class SnapshotCodecTests(unittest.TestCase):
 
     def test_a_saved_hold_record_of_the_old_kind_reads_as_a_home_hold(self) -> None:
         saved: dict[str, object] = {"kind": "NatedevHeld", "holder": "fps", "purpose": "Phase 3 timing"}
-        self.assertEqual(codec.parse_snapshot_value(saved, records.WaitReason), records.HomeHeld("fps", "Phase 3 timing"))
-        self.assertEqual(codec.parse_snapshot_value({**saved, "kind": "HomeHeld"}, records.HomeHeld),
-                         records.HomeHeld("fps", "Phase 3 timing"))
+        legacy = records.HomeHeld("fps", "Phase 3 timing", words=hold_words.WordsNotRecorded())
+        words = fixture_hold_words()
+        for payload, schema, expected in (
+            (saved, records.WaitReason, legacy),
+            ({**saved, "kind": "HomeHeld"}, records.HomeHeld, legacy),
+            ({**saved, "kind": "HomeHeld", "words": hold_words.words_record(words)}, records.HomeHeld,
+             replace(legacy, words=words)),
+        ):
+            with self.subTest(payload=payload):
+                self.assertEqual(codec.parse_snapshot_value(payload, schema), expected)
         with self.assertRaises(ValueError):
             _ = codec.parse_snapshot_value({**saved, "kind": "NatedevHeld"}, records.BehindHead)
 
@@ -524,27 +532,8 @@ class SnapshotCodecTests(unittest.TestCase):
                 gpu = cast(object, getattr(cast(object, getattr(older_snapshot, "decision")), "gpu", None))
                 self.assertEqual(type(gpu).__name__, "NoneType" if revision == "7fdfd9a6a" else "GpuSlotWait")
 
-    def test_pinned_clients_read_an_unlimited_cloud_wait_and_view(self) -> None:
-        base = head_reading()
-        reading = wire.CloudQueueRead(base.view, base.explanation, base.ordered,
-                                     cloud_slots=None, cloud_gate_stale_pushes=0)
-        waiting = wire.CloudSlotWait(2, None)
-        wait = replace(wait_reply(records.NeedsMemory()), reason=waiting, text=waiting.text)
-        for revision in (*OLDER_CLIENTS, CI_CLIENT, "1be2f8932", "429f57a6c"):
-            with self.subTest(revision=revision), pinned_snapshot_reader(revision) as (_parse, _schema, pinned):
-                parse_reply = cast(Callable[[str], object], getattr(pinned, "parse_reply"))
-                lines = (wire.encode_reply(wait), wire.encode_reply(wire.ViewReply(reading)))
-                self.assertEqual(wire.parse_reply(lines[0]), wait)
-                self.assertEqual(wire.parse_reply(lines[1]), wire.ViewReply(reading))
-                old_wait, old_view = map(parse_reply, lines)
-                old_reason = cast(object, getattr(old_wait, "reason"))
-                old_reading = cast(object, getattr(old_view, "reading"))
-                self.assertEqual(cast(object, getattr(old_reason, "slots")), 0)
-                self.assertEqual(cast(object, getattr(old_reading, "cloud_slots")), 0)
-
-    def test_repository_run_limits_keep_the_legacy_integer_map(self) -> None:
-        limits = records.RepositoryRunLimits({"natedev.capped": 2, "natedev.closed": 0, "natedev.open": None},
-                                             configured=True)
+    def test_repository_run_limits_write_the_integer_map(self) -> None:
+        limits = records.RepositoryRunLimits({"natedev.capped": 2, "natedev.closed": 0}, configured=True)
         written = cast(dict[str, object], codec.snapshot_value(limits))
         self.assertEqual(written["by_machine_and_repository"], {"natedev.capped": 2, "natedev.closed": 0})
         self.assertEqual(codec.parse_snapshot_value(written, records.RepositoryRunLimits), limits)

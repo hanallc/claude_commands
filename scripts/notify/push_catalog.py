@@ -5,6 +5,7 @@ import shlex
 from functools import partial
 from typing import cast
 
+from scripts.lib.display_text import display_field
 from scripts.notify.gpu_xid import XID_MEANINGS
 from scripts.notify.push_texts import (ActionTemplate, NoActionNeeded, PushExample, PushText, SessionTemplate,
                                        TemplateValues, decision_values, display_values)
@@ -21,6 +22,11 @@ PAID_CREDIT_ACTION_PREFIX = "To stop it, run in a natedev Claude session: /tune 
 def waiting_tests(count: int) -> str:
     """Name the tests that wait for the Mac."""
     return "1 test waits" if count == 1 else f"{count} tests wait"
+
+
+def mac_lock_values(given: dict[str, str]) -> TemplateValues:
+    """Use one line for the owner."""
+    return display_values(given | {"owner": display_field(given.get("owner", "")) or "unknown"})
 
 
 def mac_idle_unreachable_values(given: dict[str, str]) -> TemplateValues:
@@ -244,6 +250,14 @@ def credits_forecast_values(given: dict[str, str]) -> TemplateValues:
     return values
 
 
+def codex_refusal_values(given: dict[str, str]) -> TemplateValues:
+    """Use the observed work state when the sender supplies it."""
+    displayed = dict(given)
+    displayed["outcome"] = given.get("outcome",
+        "Moving those jobs to Claude, the other coding assistant, also failed, so the work is paused.")
+    return TemplateValues(displayed, dict(given))
+
+
 def rust_result_values(given: dict[str, str], *, hidden: tuple[str, ...], title: str,
                        short_title: str = "", count_field: str = "") -> TemplateValues:
     """Fit the result in the phone title."""
@@ -384,11 +398,12 @@ ENTRIES = (
             "recommendation_reason": "The small fix removes the stall without resuming the rest of the held cable work."}),),
         purpose="A decision with structured choices and a recommendation.", session=SessionTemplate("{session}"),
         agent_written=True, expand_values=decision_values),
-    PushText("hana_shot.mac_locked", "Hana screenshot", "blocked", "Hana screenshot waits for the Mac",
-        ActionTemplate("Unlock the Mac."),
-        "The screenshot starts when the Mac is ready. This alert stops on its own.",
-        (PushExample("typical", {}),),
-        purpose="A Hana screenshot waits for the Mac to unlock."),
+    PushText("hana_shot.mac_locked", "Hana screenshot", "blocked", "Mac lock blocks a Hana app screenshot",
+        ActionTemplate("Unlock the Mac or log in. This clears the alert."),
+        "This session needs a screenshot of the Hana app to continue its work.",
+        (PushExample("typical", {"owner": "phases"}),),
+        purpose="A locked Mac blocks a session's Hana app screenshot.",
+        session=SessionTemplate("{owner}"), expand_values=mac_lock_values),
     PushText("mac_idle.unreachable", "Mac idle watch", "blocked", "Mac does not answer; {tests}",
         ActionTemplate("Wake the Mac or check its network."),
         "",
@@ -470,7 +485,9 @@ ENTRIES = (
         "",
         (PushExample("no_room", {"account": "codex1", "outcome": "we're in self-actualize mode; worker work moves to claude3"}),
          PushExample("failed_move", {"account": "codex2", "outcome": "we're in self-actualize mode; worker work moves to claude3"}),
-         PushExample("queued", {"account": "codex1", "outcome": "workers wait for their queued move"})),
+         PushExample("queued", {"account": "codex1", "outcome": "workers wait for their queued move"}),
+         PushExample("manual_wait", {"account": "codex1", "outcome": "workers wait for Codex capacity"}),
+         PushExample("manual_no_workers", {"account": "codex1", "outcome": "Codex workers are paused."})),
         purpose="A Codex account ran out; its workers wait or their work moves.", one_line=True),
     PushText("quota.codex_credits_forecast", "quota_alert", "note", "{account} is running on paid credits",
         NoActionNeeded(),
@@ -497,6 +514,10 @@ ENTRIES = (
             "forecast": "2,114 credits left; the run-out time is unknown.",
             "destination": "When they run out, Codex work moves to Claude, the other coding assistant, until Tue 2026-10-20 00:58 AST.",
             "horizon": "run-out unknown"}),
+         PushExample("manual_wait", {"account": "codex2",
+            "forecast": "2,114 credits left; the run-out time is unknown.",
+            "destination": "When credits run out, workers wait for Codex capacity.",
+            "horizon": "run-out unknown"}),
          PushExample("queued", {"account": "codex1",
             "forecast": "6,370 credits left; they run out about Fri 13:05.",
             "destination": "When credits run out, workers wait for the account move you queued.",
@@ -506,11 +527,13 @@ ENTRIES = (
     PushText("quota.codex_refused", "quota_alert", "decision", "Codex work stopped for lack of usage",
         ActionTemplate("At chatgpt.com/codex/settings/usage, add credits for account {account}."),
         "Codex hit its usage limit on account {account} and stopped accepting coding jobs. "
-        + "Moving those jobs to Claude, the other coding assistant, also failed, so the work is paused. "
-        + "Adding credits lets Codex accept jobs again.",
+        + "{outcome} Adding credits lets Codex accept jobs again.",
         (PushExample("typical", {"account": "codex1"}),
-         PushExample("long_account", {"account": "codex999"})),
-        purpose="Codex stopped work for lack of usage, and Claude could not take it."),
+         PushExample("long_account", {"account": "codex999"}),
+         PushExample("manual_wait", {"account": "codex1", "outcome": "The affected work is waiting."}),
+         PushExample("manual_no_workers", {"account": "codex2", "outcome": "Codex workers are paused."})),
+        purpose="Reports a Codex quota refusal and the state of the affected work.",
+        expand_values=codex_refusal_values),
     PushText("rust.passed", "rust_release", "decision", "{result}",
         ActionTemplate("In the hana session, reply upgrade (recommended) or wait."),
         "",

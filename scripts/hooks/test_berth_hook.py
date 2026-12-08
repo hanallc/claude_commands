@@ -23,6 +23,7 @@ from scripts.direct import phase_reservation  # noqa: E402
 from scripts.direct.test_phase_reservation import isolate_fixture_git, make_fixture_worktree, model_worktree_environment
 from scripts.astra import design_roles  # noqa: E402
 from scripts.production import staff  # noqa: E402
+from scripts.astra import astra_work  # noqa: E402
 from scripts.production.staff_test_support import (  # noqa: E402
     fixture_runtime_id, fixture_worker, fixture_unit_location, isolated_staff_file, showrunner_relationship, unit_membership,
 )
@@ -159,6 +160,22 @@ class BerthHookTests(unittest.TestCase):
         log = self.root / "berth.log"
         lines = log.read_text().splitlines() if log.exists() else []
         return [cast(dict[str, object], json.loads(line)) for line in lines]
+
+    def test_document_job_checks_the_plan_before_requesting_a_berth(self) -> None:
+        repo = self.repo.resolve()
+        allowed = repo / "plan.md"
+        folder = self.root / "fresh-job"
+        brief = astra_work.DocumentBrief("i1716-berth-5a-caller", "edit-plan", "designer", "", str(repo),
+                                        "Edit the plan.", (), (str(allowed),))
+        profile = astra_work.JobProfile("codex", "gpt-test", "high", "", "codex1")
+        _ = astra_work.reserve_document_job(folder, brief, profile)
+        self.environment[astra_work.JOB_ENV] = str(folder)
+        accepted = self.hook("*** Begin Patch\n*** Add File: plan.md\n+# Plan\n*** End Patch", cwd=repo)
+        self.assertEqual((accepted.returncode, accepted.stdout, accepted.stderr), (0, "", ""))
+        refused = self.hook("*** Begin Patch\n*** Add File: outside.md\n+# Outside\n*** End Patch", cwd=repo)
+        self.assertEqual(refused.returncode, 0, refused.stderr)
+        self.assertIn("outside the named plan paths", refused.stdout)
+        self.assertEqual(self.berth_calls(), [])
 
     def hook(self, patch: str, tool: str = "apply_patch", cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
         payload = {"tool_name": tool, "cwd": str(cwd or self.repo), "tool_input": {"command": patch}}

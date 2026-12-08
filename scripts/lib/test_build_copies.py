@@ -2605,6 +2605,8 @@ with folders.temporary_build_folder(request) as path:
         self.assertTrue(path.is_relative_to(build_root))
         self.assertTrue(path.resolve().is_relative_to(real_root))
 
+        info = self.root.stat()
+        self.enterContext(build_folders.verified_guest_removal_root(self.root, (info.st_dev, info.st_ino)))
         lock_path = path / "target.lock"
         with lock_path.open("r+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

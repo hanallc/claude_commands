@@ -98,6 +98,7 @@ class ReportSpeedTests(unittest.TestCase):
                     call("saved", started_at=stamp, outcome="reused", saved_s=120, hold_wait_s=0),
                     call("blocked", started_at=stamp, mac="declined", mac_reason="blocked",
                          mac_s=1, target="natedev", hold_wait_s=600, wall_s=40),
+                    call("bad-time", started_at=stamp[:16] + ":badZ", verb="check", command="check bad-time"),
                     step("confirmation", started_at=stamp, ended_at=stamp, call_id="passed",
                          step="nextest", caller="verify", status=1, tests_flaky=2),
                 )))
@@ -113,6 +114,7 @@ class ReportSpeedTests(unittest.TestCase):
                 self.assertIn("Mac when usable: 1 of 1", result.stdout)
                 self.assertIn("| Held target | 10.0 min", result.stdout)
                 self.assertIn("| Mac ran | Mac passed | Mac failed |", result.stdout)
+                self.assertNotIn("check bad-time", result.stdout)
                 print(result.stdout, flush=True)
 
     def test_report_command_refuses_an_unknown_user_zone(self) -> None:
@@ -138,7 +140,12 @@ class ReportSpeedTests(unittest.TestCase):
                            "BUILDLOG_TRANSCRIPTS": str(transcripts), "TZ": "America/Los_Angeles", "USER_ZONE": "America/Los_Angeles"}
             with mock.patch.dict(os.environ, environment):
                 time.tzset()
-                midnight = datetime.combine(datetime.now().date(), datetime.min.time()).astimezone(UTC)
+                now = datetime.now(UTC)
+                span = timedelta(seconds=call_count * 2 + 5)
+                report_day = (now - span).astimezone().date()
+                # Keep all calls in the local day that the report reads.
+                day_end = datetime.combine(report_day + timedelta(days=1), datetime.min.time()).astimezone(UTC)
+                start = min(now, day_end) - span
                 path = root / "natedev" / "timing.jsonl"
                 quarter_path = Path(temporary) / "quarter.jsonl"
                 path.parent.mkdir(parents=True)
@@ -146,7 +153,7 @@ class ReportSpeedTests(unittest.TestCase):
                 # Write both fixtures in one pass. Keep the quarter log outside the index root.
                 with path.open("wb") as full_log, quarter_path.open("wb") as quarter_log:
                     for number in range(call_count):
-                        at = midnight + timedelta(seconds=number * 2)
+                        at = start + timedelta(seconds=number * 2)
                         started_at = at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
                         ended_at = (at + timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
                         timestamps.append((started_at, ended_at))
@@ -175,7 +182,7 @@ class ReportSpeedTests(unittest.TestCase):
                         _ = full_log.write(row)
                         if number % stride == 0:
                             _ = quarter_log.write(row)
-                    hold_rows = timed_hold_events(midnight, datetime.now(UTC))
+                    hold_rows = timed_hold_events(start, now)
                     for hold_row in hold_rows:
                         row = encode(hold_row)
                         _ = full_log.write(row)
@@ -183,10 +190,10 @@ class ReportSpeedTests(unittest.TestCase):
                 quarter_size = len(range(0, call_count, stride)) + len(range(0, step_count, stride)) + len(hold_rows)
                 full_size = call_count + step_count + len(hold_rows)
                 self.assertEqual(index.update(), full_size)
-                full_runs = [measure_cli_work("report", environment, full_size) for _ in range(3)]
+                full_runs = [measure_cli_work("report", environment, full_size, report_day.isoformat()) for _ in range(3)]
                 _ = quarter_path.replace(path)
                 _ = index.reindex()
-                quarter_runs = [measure_cli_work("report", environment, quarter_size) for _ in range(3)]
+                quarter_runs = [measure_cli_work("report", environment, quarter_size, report_day.isoformat()) for _ in range(3)]
                 for size, measurements in ((quarter_size, quarter_runs), (full_size, full_runs)):
                     for measured in measurements:
                         result = measured.result
@@ -782,6 +789,7 @@ class ReportTests(unittest.TestCase):
         lead = [line for line in lines[2:lines.index("### Waiting")] if line]
         self.assertEqual(lead, [
             "Now: Mac blocked by mac-holder for preview since 2026-10-12 08:00 PDT",
+            "nate's words: not recorded",
             "Mac when usable: 1 of 1 candidates finished there (100%).",
             "Longest wait: 10.0 min for Held target.",
             "Failed steps: 1; flaky tests: 2.", "Pass records saved: 2.0 min.",
@@ -1603,6 +1611,15 @@ class ReportTests(unittest.TestCase):
                 mac_reason="",
                 mac_s=10.0,
             ),
+            call("mac-lint", command="lint hana", target="mac", wall_s=0, ended_at="2026-10-02T16:35:00.000Z"),
+            call("mac-check", command="check hana", target="mac", wall_s=35, ended_at="2026-10-02T12:00:35.000Z"),
+            call("short-wall", command="check widget", target="mac", wall_s=0, ended_at="2026-10-02T12:00:34.000Z"),
+        )
+        self.write(
+            self.root / "Mac" / "2026-10.jsonl",
+            step("mac-lint-step", host="Mac", call_id="mac-lint", duration_s=300.0),
+            step("mac-check-step", host="Mac", call_id="mac-check", duration_s=35.0),
+            step("mac-long-step", host="Mac", call_id="short-wall", duration_s=35.0),
         )
 
         lines = self.render().splitlines()
@@ -1612,6 +1629,23 @@ class ReportTests(unittest.TestCase):
             )
         ]
         self.assertIn("| reused | 1 |  | 1.0 min |", section)
+        self.assertIn("| Command | Worktree | Start | Wall | Wait | Run |", section)
+        self.assertIn(
+            f"| lint hana | feature | {report.local_time(STAMP)} | 4.6 h | 4.5 h | 5.0 min |",
+            section,
+        )
+        self.assertIn(
+            f"| check hana | feature | {report.local_time(STAMP)} | 35.0 s | 0.0 s | 35.0 s |",
+            section,
+        )
+        self.assertIn(
+            f"| check widget | feature | {report.local_time(STAMP)} | 34.0 s | unknown | unknown |",
+            section,
+        )
+        self.assertIn(
+            f"| test hana | feature | {report.local_time(STAMP)} | 0.0 s | unknown | unknown |",
+            section,
+        )
         self.assertFalse(any(line.startswith("| failed |") for line in section))
         self.assertFalse(any(line.startswith("| ran |") for line in section))
 

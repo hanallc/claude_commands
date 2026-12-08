@@ -5,17 +5,47 @@ import json
 import os
 from pathlib import Path
 import subprocess
+from contextlib import redirect_stdout
+from io import StringIO
 from unittest import mock
 from typing import cast
 
-from scripts.aws_target import admin_secrets, box, ledger, teardown
+from scripts.aws_target import admin_secrets, box, ledger, remote, teardown
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable
 from scripts.aws_target.ledger_test_support import CostFixture
 from scripts.lib import conf
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.mac_test import mac_test
 
 
 FIXTURE_ACCOUNT = '0' * 12
+
+
+class ImageRemovalTests(CostFixture):
+    def test_cpu_replacement_keeps_images_in_regions_without_a_ready_copy(self) -> None:
+        home, unavailable = 'us-east-2', 'us-west-2'
+        saved: dict[str, dict[str, object]] = {
+            region: {'region': region, 'cpu_gate': True, 'image': 'ami-' + region, 'name': 'old-' + region, 'snapshots': []}
+            for region in (home, unavailable)}
+        path = self.state / 'regional-images.json'
+        write_text_atomic(path, json.dumps(saved))
+
+        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(list(arguments[3:9]), ['--region', home, 'ec2', 'deregister-image', '--image-id',
+                                                    'ami-' + home])
+            return subprocess.CompletedProcess(arguments, 0, '{}', '')
+
+        api = AwsCli('fixture', home, 1, execute=execute)
+        self.assertFalse(teardown.remove_regional_images(api, self.state, teardown.SupersededCpuImages(frozenset())))
+        self.assertEqual(remote.read_record(path), saved)
+        scope = teardown.SupersededCpuImages(frozenset({(home, 'ami-new')}))
+        with redirect_stdout(StringIO()) as output:
+            self.assertFalse(teardown.remove_regional_images(api, self.state, scope))
+        self.assertEqual(output.getvalue(), f'kept: old-{home} in {home}: not in the image removal list\n')
+        self.assertEqual(remote.read_record(path), saved)
+        approval = teardown.ImageRemovalList(frozenset('old-' + region for region in saved))
+        self.assertTrue(teardown.remove_regional_images(api, self.state, scope, approval))
+        self.assertEqual(json.loads(path.read_text()), {unavailable: saved[unavailable]})
 
 
 class RoutingRemovalTests(CostFixture):

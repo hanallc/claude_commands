@@ -256,6 +256,26 @@ class CodexDaemonTests(unittest.TestCase):
         run.assert_not_called()
         self.assertEqual(methods, ["initialize", "initialized", "thread/queue/add"])
 
+        class ReservationChanged(RuntimeError):
+            pass
+
+        def cancel() -> None:
+            raise ReservationChanged("fixture replaced the reservation")
+
+        def canceled_conversation(connection: socket.socket) -> None:
+            initialize = receive_frame(connection)
+            self.assertEqual(initialize["method"], "initialize")
+            reply(connection, initialize, {})
+            self.assertEqual(receive_frame(connection)["method"], "initialized")
+            connection.settimeout(TEST_HANG_GUARD_SECS)
+            self.assertEqual(connection.recv(1), b"")
+
+        canceled = self.root / "canceled.sock"
+        with FakeDaemon(canceled, canceled_conversation):
+            with self.assertRaises(ReservationChanged):
+                _ = codex_daemon.queue(codex_daemon.CodexDaemon(self.root, canceled), "thread", "message",
+                                       timeout=1, before_request=cancel)
+
     def test_explicit_daemon_socket_failure_does_not_fall_back_to_another_home(self) -> None:
         chosen = self.root / "refused.sock"
         def conversation(connection: socket.socket) -> None:
@@ -278,6 +298,7 @@ class CodexDaemonTests(unittest.TestCase):
         for waiting_on in ("initialize", "thread/queue/add"):
             with self.subTest(waiting_on=waiting_on):
                 chosen = self.root / f"{waiting_on.replace('/', '-')}.sock"
+                started: list[str] = []
 
                 def conversation(connection: socket.socket) -> None:
                     initialize = receive_frame(connection)
@@ -292,9 +313,11 @@ class CodexDaemonTests(unittest.TestCase):
                 with FakeDaemon(chosen, conversation), mock.patch.dict(os.environ, {
                     "CODEX_HOME": str(self.root / "caller"), "ROSTER_CODEX_SOCKET": str(chosen),
                 }), mock.patch.object(subprocess, "run") as run:
-                    result = codex_daemon.queue(codex_daemon.CodexDaemon(chosen.parent.parent, chosen), "thread", "message", timeout=0.25)
+                    result = codex_daemon.queue(codex_daemon.CodexDaemon(chosen.parent.parent, chosen), "thread", "message",
+                                               timeout=0.25, before_request=lambda: started.append(waiting_on))
 
                 self.assertEqual(result, codex_daemon.QueueTimedOut(0.25))
+                self.assertEqual(started, [waiting_on] if waiting_on == "thread/queue/add" else [])
                 run.assert_not_called()
 
     def test_timeout_cases_fail_when_queue_returns_without_contacting_the_daemon(self) -> None:

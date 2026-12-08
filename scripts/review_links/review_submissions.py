@@ -70,9 +70,19 @@ def is_draft_id(value: object) -> bool:
     return isinstance(value, str) and BROWSER_DRAFT_ID.fullmatch(value) is not None
 
 
-def submission_title(words: str) -> str:
-    """The title of a New item: its first line with words, at most 120 characters."""
-    return next(line.strip() for line in words.splitlines() if line.strip())[:120].rstrip()
+def submission_title(words: str, *, word_cut: bool = False) -> str:
+    """The title of a New item: its first line with words, at most 120 characters.
+
+    With word_cut (a Bug or an Enhancement, List 2495), a longer line is cut at its last full word
+    and ends with an ellipsis. Other kinds keep the first 120 characters.
+    """
+    line = next(line.strip() for line in words.splitlines() if line.strip())
+    if len(line) <= 120 or not word_cut:
+        return line[:120].rstrip()
+    # 119 characters leave one for the ellipsis.
+    cut = line[:119] if line[119].isspace() else line[:119].rpartition(" ")[0] or line[:119]
+    # A cut with only punctuation keeps the characters.
+    return (cut.rstrip(" ,;:-") or line[:119].rstrip()) + "…"
 
 
 @dataclass(frozen=True)
@@ -228,12 +238,21 @@ class ListWindowAssignee(Enum):
     RECIPIENT = "recipient"
 
 
+class NewItemAuthor(Enum):
+    DECIDING_USER = "nate"
+
+
 @dataclass(frozen=True)
 class InitialDelivery:
     """File a console item and send its first message."""
 
     evidence_origin: str = ""
     list_assignee: ListCommandAssignee | ListWindowAssignee = ListWindowAssignee.RECIPIENT
+    author: staff.StaffRow | NewItemAuthor = NewItemAuthor.DECIDING_USER
+
+    def command_source(self) -> str:
+        name = self.author.name if isinstance(self.author, staff.StaffRow) else self.author.value
+        return f"{name} via /new_item"
 
 
 @dataclass(frozen=True)
@@ -386,6 +405,8 @@ class ListDraftSend:
     prepare: Callable[[NewItemLimits], ListDraftFiling]
     check_first_send: Callable[[], None] = lambda: None
     preview: ListPreviewRequest = NoRequestedListPreview.ABSENT
+    title_refusal: FreshTitleRefusal | None = None
+    verify_author: Callable[[], staff.StaffRow] | NewItemAuthor = NewItemAuthor.DECIDING_USER
 
 
 @dataclass(frozen=True)
@@ -648,6 +669,10 @@ class DraftAlreadyFiled(SubmissionConflict):
 class DraftPending(SubmissionConflict):
     def __init__(self) -> None:
         super().__init__("Retry the original Send for this draft.")
+
+
+class FreshTitleRefusal(SubmissionError):
+    """Refuse a new title after checking for a saved item."""
 
 
 @dataclass(frozen=True)
@@ -1397,6 +1422,7 @@ class ListFilingRoute(TypedDict):
     unit: str
     source: str
     unit_id: NotRequired[staff.StaffId]
+    author: NotRequired[staff.StaffId]
 
 
 @dataclass(frozen=True)
@@ -1407,6 +1433,7 @@ class PendingProducerFiling:
     producer: staff.StaffId
     unit: str
     source: str
+    author: staff.StaffId | NewItemAuthor = NewItemAuthor.DECIDING_USER
 
 
 @dataclass(frozen=True)
@@ -1496,8 +1523,11 @@ def _plan_producer_filing(filing: PendingProducerFiling,
     keeper = list_producer(conf.read_or_repository("console"), members)
     if isinstance(keeper, PageOwnerUnavailable):
         return ListFilingUnavailable("The List has no active producer.", filing)
-    return ListFilingRoute(keeper=keeper.id, owner=filing.owner, producer=filing.producer,
-                           unit=filing.unit, source=filing.source)
+    route = ListFilingRoute(keeper=keeper.id, owner=filing.owner, producer=filing.producer,
+                            unit=filing.unit, source=filing.source)
+    if isinstance(filing.author, str):
+        route["author"] = filing.author
+    return route
 
 
 @dataclass(frozen=True)
@@ -1520,6 +1550,8 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
     values = cast(dict[str, object], fields)
     if isinstance(values.get("skipped"), str):
         return NoListFiling()
+    author_field = values.get("author")
+    author = staff.StaffId(author_field) if isinstance(author_field, str) else NewItemAuthor.DECIDING_USER
     reason = values.get("unavailable")
     if isinstance(reason, str):
         if "owner" in values:
@@ -1529,7 +1561,7 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
                     and isinstance(unit, str) and isinstance(source, str)):
                 raise OSError(f"Invalid List route for request {saved.request_id}.")
             return ListFilingUnavailable(reason, PendingProducerFiling(
-                staff.StaffId(owner), staff.StaffId(producer), unit, source))
+                staff.StaffId(owner), staff.StaffId(producer), unit, source, author))
         assignee = (list_command_assignee(values["assignee"]) if "assignee" in values
                     else ListWindowAssignee.RECIPIENT)
         return ListFilingUnavailable(reason, assignee)
@@ -1540,6 +1572,8 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
         raise OSError(f"Invalid List route for request {saved.request_id}.")
     route = ListFilingRoute(keeper=staff.StaffId(keeper), owner=staff.StaffId(owner), producer=staff.StaffId(producer),
                            unit=unit, source=source)
+    if isinstance(author, str):
+        route["author"] = author
     if "unit_id" in values:
         unit_id = values["unit_id"]
         if not isinstance(unit_id, str) or not unit_id:
@@ -1728,7 +1762,7 @@ def page_owners(page: str, settings: conf.ConfigRead, members: staff.StaffSnapsh
     # A page outside the console navigation, such as rebuilds, has no label setting.
     label = values.get(label_key) or label_page.replace("_", " ").title()
     route = _page_owner_route(label, designated, default, members)
-    shown = members.rows_by_id.get(designated)
+    shown = page_frame.owner_row(members, designated) if designated in members.rows_by_id else None
     if shown is not None and shown.kind in ("unit", "showrunner", "producer") and _page_owner_is_active(shown, members):
         return PageOwners(shown, route)
     return PageOwners(route.row if isinstance(route, PageOwnerRoute) else route, route)
@@ -1790,7 +1824,7 @@ def _default_owner_cause(label: str, designated: staff.StaffId, owner: staff.Sta
 
 def _available_page_owner(identity: staff.StaffId, members: staff.StaffSnapshot, *,
                           allow_producer: bool) -> staff.StaffRow | PageOwnerUnavailable:
-    row = members.rows_by_id.get(identity)
+    row = page_frame.owner_row(members, identity) if identity in members.rows_by_id else None
     if row is not None and _page_owner_is_active(row, members) and (
             row.kind == "showrunner" or row.kind == "producer" and allow_producer):
         return row
@@ -2529,14 +2563,44 @@ def _submit_list_draft(send: ListDraftSend, members: staff.StaffSnapshot | None,
         if isinstance(capture_target, ScopedSubmissionKey):
             raise SubmissionConflict("This screenshot belongs to another item.")
         send.check_first_send()
+        if callable(send.verify_author):
+            assert isinstance(initial_delivery, InitialDelivery)
+            initial_delivery = replace(initial_delivery, author=send.verify_author())
         filing = send.prepare(limits)
         request = filing.request
         if not new_item_dialog.is_list_submission_page(request.page) or request.request_id != send.request_id:
             raise SubmissionError("Invalid List draft request.")
         return _submit(request, members=members, limits=limits, screenshot=filing.screenshot,
-                       capture_requested=filing.capture_requested, refusal=filing.refusal,
+                       capture_requested=filing.capture_requested, refusal=filing.refusal or send.title_refusal,
                        capture_intent=capture_intent, capture_target=capture_target, initial_delivery=initial_delivery,
                        list_preview=send.preview)
+
+
+def _legacy_list_fingerprints(legacy_id: str, request: NewItemRequest, words: str,
+                              uploads: tuple[_ImageUpload, ...]) -> tuple[str, ...]:
+    exact = _legacy_draft_fingerprint(legacy_id, request, words, uploads)
+    if request.notice == new_item_dialog.SubmissionNotice("feedback"):
+        legacy = replace(request, notice=new_item_dialog.DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW)
+        return exact, _legacy_draft_fingerprint(legacy_id, legacy, words, uploads)
+    return (exact,)
+
+
+def may_recover_legacy_draft(request: NewItemRequest, limits: NewItemLimits) -> bool:
+    """Check for a legacy lookup path without writing any files."""
+    draft = request.request_id
+    on_list = new_item_dialog.is_list_submission_page(request.page)
+    migrated = is_draft_id(draft) and on_list
+    if not migrated and DRAFT_ID.fullmatch(draft) is None:
+        return False
+    if on_list:
+        folder = _request_folder(draft)
+        if (folder / "list-capture-target.json").is_file() or (migrated and (folder / "list-receipt-key").is_file()):
+            return True
+    words = new_item_dialog.request_words(request, limits.words_chars)
+    uploads = _decode_images(request.images, limits)
+    fingerprints = (_legacy_list_fingerprints("r2-" + draft[3:], request, words, uploads) if migrated
+                    else (_legacy_draft_fingerprint(draft, request, words, uploads),))
+    return any(_request_folder(f"r4-{fingerprint}").is_dir() for fingerprint in fingerprints)
 
 
 def _recover_pre_upgrade_native_draft(draft_folder: Path, address: SubmissionAddress, words: str,
@@ -2546,12 +2610,7 @@ def _recover_pre_upgrade_native_draft(draft_folder: Path, address: SubmissionAdd
                                       ) -> SavedSubmission | None:
     """Recover a native record from the base draft format."""
     legacy_id = "r2-" + address.request_id[3:]
-    exact = _legacy_draft_fingerprint(legacy_id, request, words, uploads)
-    fingerprints = [exact]
-    default_notice = new_item_dialog.DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW
-    if request.notice == new_item_dialog.SubmissionNotice("feedback"):
-        legacy = replace(request, notice=default_notice)
-        fingerprints.append(_legacy_draft_fingerprint(legacy_id, legacy, words, uploads))
+    fingerprints = _legacy_list_fingerprints(legacy_id, request, words, uploads)
     address = replace(address, request_id=legacy_id)
     for fingerprint in fingerprints:
         folder = _request_folder(f"r4-{fingerprint}")
@@ -2564,7 +2623,8 @@ def _recover_pre_upgrade_native_draft(draft_folder: Path, address: SubmissionAdd
                     if (item is None or item.destination.payload_hash != fingerprint
                             or address.recipient_id not in (item.destination.recipient_id, item.destination.owner)):
                         continue
-                    if fingerprint != exact and item.details.notice != default_notice:
+                    if (fingerprint != fingerprints[0]
+                            and item.details.notice != new_item_dialog.DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW):
                         continue
                     saved = item.destination
                     _check_capture_target(capture_target, saved)
@@ -2654,6 +2714,9 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
             capture_target: ScopedSubmissionKey | new_item_dialog.NoBoundCaptureTarget,
             initial_delivery: InitialDelivery | NoInitialDelivery,
             list_preview: ListPreviewRequest = NoRequestedListPreview.ABSENT) -> SavedSubmission:
+    title_refusal = refusal if isinstance(refusal, FreshTitleRefusal) else None
+    if title_refusal is not None:
+        refusal = None
     check_recipient_id(request.recipient_id)
     request_id = read_request_id(request.request_id)
     submitted_draft_id = request_id
@@ -2691,6 +2754,8 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                                                     request=request, capture_target=capture_target)
         if previous is not None:
             return previous
+        if title_refusal is not None:
+            raise title_refusal
     state = request.page_state
     missing_capture = capture_requested and isinstance(screenshot, new_item_dialog.NoPageScreenshot)
     unverified = refusal is not None or missing_capture
@@ -2788,6 +2853,8 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                 return replace(completed, reused=True) if legacy_draft else completed
             if isinstance(capture_target, ScopedSubmissionKey):
                 raise SubmissionConflict("This screenshot belongs to another item.")
+            if title_refusal is not None:
+                raise title_refusal
             if refusal is not None:
                 raise refusal
             if isinstance(capture_intent, new_item_dialog.DeferredCaptureIntent) and len(uploads) >= limits.images:
@@ -2818,10 +2885,12 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
             if producer_route:
                 member = assigned_member(request.assignment, recipient, current)
                 if isinstance(initial_delivery, InitialDelivery):
-                    source = ("nate via /new_item" if isinstance(notice, new_item_dialog.SubmissionNotice)
+                    source = (initial_delivery.command_source() if isinstance(notice, new_item_dialog.SubmissionNotice)
                               and notice.from_command else "nate via New item")
                     unit = member.name if member.kind == "unit" else ""
-                    route = _plan_producer_filing(PendingProducerFiling(member.id, recipient.id, unit, source), current)
+                    author = initial_delivery.author
+                    route = _plan_producer_filing(PendingProducerFiling(
+                        member.id, recipient.id, unit, source, author.id if isinstance(author, staff.StaffRow) else author), current)
             elif list_page_request and isinstance(initial_delivery, InitialDelivery):
                 route = _plan_list_filing(initial_delivery.list_assignee, recipient, current)
             pending_file = folder / "pending.json"
@@ -2831,7 +2900,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                                        page_state=request.page_state or NoBugPageState(), capture_intent=capture_intent,
                                        reply_proof=proof, notice=notice, assignment=request.assignment,
                                        image_digests=tuple((upload.reference.id, upload.digest) for upload in uploads))
-            title = submission_title(words)
+            title = submission_title(words, word_cut=kind == SubmissionKind.BUG or listed == "enhancement")
             destinations: list[NativeSubmissionDestination] = []
             staging_started = False
 
@@ -2874,6 +2943,8 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                         fields["assignee"] = retry.id
                     elif isinstance(retry, PendingProducerFiling):
                         fields.update(owner=retry.owner, producer=retry.producer, unit=retry.unit, source=retry.source)
+                        if isinstance(retry.author, str):
+                            fields["author"] = retry.author
                     _write_request_file(folder / "list-filing.json", fields)
                 if isinstance(list_preview, RequestedListPreview) and isinstance(screenshot, new_item_dialog.PageScreenshot):
                     _write_request_file(folder / "list-preview.json",

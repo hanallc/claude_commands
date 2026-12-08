@@ -31,17 +31,6 @@ The detached run records this release before it waits for admission or starts th
 The rename keeps the run ID, the queue place, and the numbered copy paths.
 A remote Verify step finds the current checkout through the linked Git admin directory.
 It checks that directory against the identity saved with the snapshot.
-The AWS gate takes its assigned numbered copy under `~/build/hana/aws-hana`.
-
-The Hana AWS guest uses its main checkout at `~/rust/hana` for bundle fetches.
-The sender accepts the main checkout or a model worktree linked to it.
-The sender stages the capture index, Git bundle, and archive in the main checkout's Git directory.
-The guest downloads the archive inside the main checkout.
-The guest stages the runtime in a per-command mount at `~/rust/hana/.git/hana-payload`.
-The guest stages the verified bundle inside the main checkout's Git directory.
-The runner takes the assigned copy number under `~/build/hana/aws-hana`.
-The receiver probes that numbered copy's lock before it reports lease release.
-The shell cache lives at `~/build/hana/main/shells`.
 
 The caller holds the copy lease through preparation and execution.
 The lease records the source checkout, commit, Git directory identities, and holder.
