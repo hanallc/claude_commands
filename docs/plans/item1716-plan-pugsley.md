@@ -154,6 +154,10 @@ Stopped by nate's order of 08:49 PST. Its `/quota_refresh` part is in Phase 6e.
 
 **As built:** on branch `pugsley-qk` (`028a4057c9`), brain's repair round 1 on `6519a31b9a`. A failed Claude pane move is recorded, clears the pending move and never stops the quota pass. A new move of nate replaces an unfinished one. The refusal handler uses `readings.workers` and checks the role map under the lock. Queued Codex moves keep cause `auto`. A queued move from Claude may return to the selected Codex account. A test role runs queued Claude moves only with a private registry and a private queue. `append_routing` is gone; old journal rows stay readable. `move_workers_now(target, initiator)` is unchanged.
 
+### Phase 6g — Follow-up to Phase 6f: every move error and the notices  · status: todo
+
+brain's follow-up on `028a4057c9` (13:01 PST). Any error from the workers move is recorded and the pass continues. The notice for a pane move failure says the family changed and names the workers that did not move. A failure found at a later pass start sends the blocked notice once. Explain or remove the role map read in the refusal handler, and the `by hand` cause of a resumed hand swap. Fix the `docs/plans` lines.
+
 ### Phase 6a — `/default_models` writes for the role tables  · status: done
 
 **As built:** Phase 6 specs 16 and 17, on branch `pugsley-w6a` (`1c278dfdb9`, brain text fix `547c93b16f`) from join `52d8c5eb2e`. Role-table writes apply only to tasks the role tables resolve; installed-format output matches main byte for byte. `commands/default_models.md` keeps main's text and adds only the after-migration lines; the full new text goes in with the 6b publication. The drain of stale operator editors (spec 16) is a publication step.
