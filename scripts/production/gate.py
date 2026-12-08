@@ -3953,7 +3953,8 @@ def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> No
     A run counts on an origin/main first-parent commit. A run on a main candidate, a commit whose
     first parent is on main such as a merge gate's merge commit, is kept; record_pushed_main counts
     it after the push. A team run on its own change does not count. A run stopped at its time limit
-    or by SIGTERM did not finish. A red on a newer main commit joins the open result of its module,
+    or by SIGTERM did not finish. A run of a checkout with uncommitted changes does not count: its
+    results are not those of the commit. A red on a newer main commit joins the open result of its module,
     and a pass on a later main commit closes it. With owner_told, the production owner already has
     the notice, so a red without a team gets no second one.
     """
@@ -3967,6 +3968,9 @@ def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> No
         commit = checked_git(repo, "rev-parse", "HEAD")
         parent = git(repo, "rev-parse", "--verify", "-q", "HEAD^1").stdout.strip()
         if commit not in main and parent not in main:
+            return
+        if checked_git(repo, "status", "--porcelain", "--untracked-files=normal"):
+            print(f"Main red: the checkout at {commit[:10]} has uncommitted changes; its run does not count.", flush=True)
             return
         result = _main_run(repo, run, commit, parent)
         with main_red_lock(wait=True) as directory:
