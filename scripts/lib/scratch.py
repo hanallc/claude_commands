@@ -93,6 +93,7 @@ from urllib.parse import unquote, unquote_to_bytes, urlsplit
 
 from scripts.lib import build_folder_lock, build_folders, cargo_output, conf, copy_record, git_files, removal_guard, session_folder, time_limit  # noqa: E402
 from scripts.lib import recorder_snapshot  # noqa: E402
+from scripts.lib.cargo_output import CACHE_TAG as CACHE_TAG, CARGO_TAG_LINE as CARGO_TAG_LINE, STYLE_TARGET_NAME as STYLE_TARGET_NAME
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.copy_record import RemovalIntentAccess as RemovalIntentAccess
 
@@ -147,10 +148,7 @@ class _HeldRemovalLock:
 
 _REMOVAL_LOCKS: ContextVar[tuple[_HeldRemovalLock, ...]] = ContextVar("scratch_removal_locks", default=())
 USE_STAMP = ".lint-sweep-used"
-CACHE_TAG = "CACHEDIR.TAG"
 CACHE_TAG_SIGNATURE = "Signature: 8a477f597d28d172789f06886806bc55"
-CARGO_TAG_LINE = "# This file is a cache directory tag created by cargo."
-STYLE_TARGET_NAME = "style-sync-target"
 STYLE_LOCK_NAME = "sync.lock"
 
 
