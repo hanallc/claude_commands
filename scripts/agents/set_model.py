@@ -581,6 +581,9 @@ def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings
                   ) -> tuple[tuple[models_registry.RoleDefaultOwner, ...], tuple[registry_rows.RowChange, ...]]:
     names: tuple[str, ...] = (role.kind,)
     role_first = models_registry.roles_configured(configuration)
+    if (role_first and role.kind in ("unit", "showrunner") and target.kind == "codex"
+            and not any(row.section == "production.claude" for row in configuration.rows)):
+        raise ValueError("'production' runs only on claude.")
     if role.kind == "worker":
         passes = ORDINARY_WORKER_ROLES if target.kind == "claude" else staff.WORKER_ROLES
         names = role.worker_roles or passes
@@ -590,11 +593,9 @@ def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings
         owner = models_registry.resolve_profile_owner(name, "", record)
         assert isinstance(owner, models_registry.RoleDefaultOwner)
         owners.append(owner)
-    # A Codex director resume uses the dormant pair. Ordinary starts use the Claude profile.
-    ordinary_profile = role.kind not in ("unit", "showrunner") or target.kind == "claude"
     changes = (
         [_change("roles", owner.key, f"{target.kind}:{model}:{target.effort}") for owner in owners]
-        if role_first and ordinary_profile else default_changes(role, model, target)
+        if role_first else default_changes(role, model, target)
     )
     return tuple(owners), tuple(changes)
 

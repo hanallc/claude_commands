@@ -372,7 +372,13 @@ done
     def test_default_models_cli_family_edit_keeps_the_mac_override(self) -> None:
         _ = self.cli.write_text(self.cli.read_text() + "\n# one of: claude, codex\nfamily.mac=codex\n")
         candidate = self.migrate_default_models_fixture()
-        self.assert_ok(self.default_models("cli", "claude"))
+        receipt = "main: waiting; the next merge or the notes timer adds this row"
+        changed = self.default_models("cli", "claude")
+        self.assert_ok(changed)
+        self.assertIn(receipt, changed.stdout)
+        unchanged = self.default_models("cli", "claude")
+        self.assert_ok(unchanged)
+        self.assertNotIn(receipt, unchanged.stdout)
         cli = self.committed("config/cli.conf")
         self.assertEqual(cli, candidate.cli.replace("\nfamily=codex\n", "\nfamily=claude\n"))
         configuration = models_registry.LaunchModelConfiguration(
@@ -393,7 +399,7 @@ done
             with self.subTest(arguments=arguments):
                 result = self.default_models(*arguments)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn("'production' runs only on claude", result.stderr)
+                self.assertEqual(result.stderr, "ERROR: 'production' runs only on claude.\n")
                 self.assertEqual(self.registry.read_text(), candidate.models)
 
     def test_default_models_sweeps_use_task_only_cli_families(self) -> None:

@@ -283,7 +283,9 @@ New refusals the preview and publication add (named for nate):
 3. `scripts/lib/models_registry.py:2347` and `:2363`: publication refuses when the local configuration revision differs from the preview.
 4. `scripts/lib/models_registry.py:1787`: the preview refuses a unit director default that resolves to a family other than Claude.
 
-The go ask states that a pass on natedev does not prove the Mac.
+The go ask states what the preview reads: the login email file and the model catalog cache of each Claude account home, and the output of `claude --version`. The preview makes no write and no network call. A pass on natedev does not prove the Mac.
+
+The byte comparison against main leaves out one shell test row, `0|direct.test fast|worker-tier` in `scripts/agents/test_models_config.sh`. Main writes `[direct.options] codex_service_tier.test`; the role-first form writes `[role_service_tiers] worker.test` by design.
 
 Phase 5 supplies named launch and clone readers. morticia phase 2 protects named rows during rename and normal parent transfer. Both consume the compatibility reader from Phase 1.
 

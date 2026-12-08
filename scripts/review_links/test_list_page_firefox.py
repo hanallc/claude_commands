@@ -1255,7 +1255,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
             self._chrome.close()
         for browser in WINDOW_BROWSERS:
             with self.subTest(browser=browser):
-                self.assertEqual(window_probe_results({studio_page.PAGE_PATH: page, review_page.PAGE_PATH: card},
+                self.assertEqual(window_probe_results({studio_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card},
                                                       studio_page.PAGE_PATH, browser), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
@@ -1329,7 +1329,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         if self._chrome is not None:
             self._chrome.close()
         self.assertEqual(window_probe_results(
-            {studio_page.PAGE_PATH: page, review_page.PAGE_PATH: card}, studio_page.PAGE_PATH, "firefox"), [[]])
+            {studio_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, studio_page.PAGE_PATH, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_linked_response_stays_open_until_the_undo_toast_shows(self) -> None:
@@ -1375,7 +1375,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
 </script>'''
         page = page.replace(b"</body>", probe + b"</body>", 1)
         self.assertEqual(window_probe_results(
-            {list_page.PAGE_PATH: page, review_page.PAGE_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
+            {list_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_linked_response_closes_after_got_it_with_whitespace(self) -> None:
@@ -1405,7 +1405,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
 </script>'''
         page = page.replace(b"</body>", probe + b"</body>", 1)
         self.assertEqual(window_probe_results(
-            {list_page.PAGE_PATH: page, review_page.PAGE_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
+            {list_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_linked_response_keeps_words_edited_during_a_successful_send(self) -> None:
@@ -1465,7 +1465,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
 </script>'''
         page = page.replace(b"</body>", probe + b"</body>", 1)
         self.assertEqual(window_probe_results(
-            {list_page.PAGE_PATH: page, review_page.PAGE_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
+            {list_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     @closes_idle_chrome

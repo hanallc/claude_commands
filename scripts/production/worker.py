@@ -3712,11 +3712,21 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     if isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
                         failed(state.row, state.reason)
                         continue
+                    evidence = detached_runs.restore_result_evidence(run, state, passed, current_record)
+                    plan = None
                     if isinstance(worker_panes.enrolled_worker_owner(current_holder), EnrolledPaths):
+                        if (isinstance(state, worker_panes.ClosedWorker) and not passed
+                                and state.row.id not in reaped_panes
+                                and evidence is detached_runs.NoCurrentResultDelivery.NONE
+                                and (plan := _resume_needed(state, (run, *held_runs), current_record)) is None):
+                            if only != "all" and report is None:
+                                print(f"{name}: closed; its next assign resumes it")
+                            if report is not None:
+                                report.skipped[state.row.id] = "The worker has no active dispatch"
+                            continue
                         _require_review_delivery(current_holder, current, run, passed)
                         if isinstance(state, worker_panes.OpenWorker):
                             _require_running_review(current_holder, _client(), state)
-                    evidence = detached_runs.restore_result_evidence(run, state, passed, current_record)
                     if isinstance(evidence, detached_runs.UncertainResultDelivery):
                         failed(state.row, evidence.reason, action=RestoreFailureAction.INSPECT_WORKER)
                         continue
@@ -3728,7 +3738,8 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     # A result delivery can reopen the pane before restore checks the transcript.
                     recover_first = (parked or passed.get("status") == "canceled" or state.row.id in reaped_panes
                                      or isinstance(evidence, detached_runs.WorkerResultReceipt))
-                    plan = None if recover_first else _resume_needed(state, (run, *held_runs), current_record)
+                    if plan is None and not recover_first:
+                        plan = _resume_needed(state, (run, *held_runs), current_record)
                     recovery = CompletionRecovery.NO_PENDING_NOTICE
                     if recover_first or plan is None:
                         recovery = completion_notices.recover_completion(state.row, current_holder, run, hold,

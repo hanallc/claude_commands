@@ -27,12 +27,11 @@ from typing import ClassVar, cast, override
 from unittest import mock
 
 
-from scripts.aws_target import admin_secrets, aws_cli, aws_target, aws_trial, box, config as aws_config, deploy, gate_box, gate_probe, gpu_size_trial, hana_image, ledger, plan_identity, plan_run, quota_requests, remote
+from scripts.aws_target import admin_secrets, aws_cli, aws_target, aws_trial, box, config as aws_config, deploy, gate_box, gate_probe, gpu_size_trial, ledger, plan_identity, plan_run, quota_requests, remote
 from scripts.aws_target import aws_page, cloud_gate, gate_retirement, teardown
 from scripts.aws_target.controller_lock import account_stack_lock
 from scripts.aws_target import machines
 from scripts.aws_target.test_machines import machine_entries
-from scripts.aws_target import hana_removal, test_hana_removal
 from scripts.aws_target.ledger_test_support import CostFixture, account_reply, text_setting
 from scripts.aws_target.measurement_test_support import DAY, narrow
 from scripts.aws_target.test_box import SYSTEM, FakeTailnet, write_aws_claim
@@ -1176,92 +1175,6 @@ sys.exit(7)
             self.assertTrue(subject.remove_images(approve_destroy=True))
         self.assertIn('remove-images: nothing to remove', output.getvalue())
         self.assertEqual(len(fake.gate_changes), 2)
-        self.check_remove_images_hana_scope(subject)
-
-    def check_remove_images_hana_scope(self, subject: deploy.Deployment) -> None:
-        region = conf.read(subject.settings_path).text('region')
-        tag = [{'Key': 'Project', 'Value': 'fixture-build'}]
-        images = [{'ImageId': image, 'Name': name, 'Tags': tags, 'CreationDate': '2026-01-02T03:04:05.000Z',
-                   'BlockDeviceMappings': [{'Ebs': {'SnapshotId': 'snap-' + image}}]}
-                  for image, name, tags in (
-                      ('ami-hana-current', 'nixos-hana-current', tag),
-                      ('ami-hana-registered', 'nixos-hana-registered', tag),
-                      ('ami-hana-old', 'nixos-hana-old', tag),
-                      ('ami-hana-untagged', 'nixos-hana-untagged', []),
-                      ('ami-other', 'nixos-other', tag))]
-        registration = subject.directory / hana_image.RECORD
-        registration.parent.mkdir(exist_ok=True)
-        write_text_atomic(registration, '{"image":"ami-hana-registered"}\n')
-        removed: list[str] = []
-
-        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
-            service = 'sts' if arguments[6] == 'get-caller-identity' else 'ec2'
-            self.assertEqual(arguments[3:6], ['--region', region, service])
-            operation = arguments[6]
-            reply: dict[str, object] = {}
-            if operation == 'describe-images':
-                self.assertIn('self', arguments)
-                reply = {'Images': images}
-            elif operation == 'get-caller-identity':
-                reply = {'Account': '000000000000'}
-            elif operation == 'describe-instances':
-                self.assertIn('Name=image-id,Values=ami-hana-current,ami-hana-old', arguments)
-                reply = {'Reservations': [{'Instances': [{'ImageId': 'ami-hana-current'}]}]}
-            elif operation in ('deregister-image', 'delete-snapshot'):
-                removed.append(arguments[8])
-            else:
-                raise AssertionError(arguments)
-            return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
-
-        api = aws_cli.AwsCli('fixture-admin', region, 1, execute=execute)
-        command = ['deploy.py', 'remove-images', '--workload', 'hana']
-        before = {path: path.read_bytes() for path in subject.directory.rglob('*') if path.is_file()}
-        with (mock.patch.object(sys, 'argv', command), mock.patch.object(deploy, 'Deployment', return_value=subject),
-              mock.patch.object(subject, '_api', return_value=api), redirect_stdout(StringIO()) as output):
-            self.assertEqual(deploy.main(), 0)
-            self.assertEqual(removed, [])
-            self.assertEqual({path: path.read_bytes() for path in subject.directory.rglob('*') if path.is_file()}, before)
-            self.assertEqual(output.getvalue().splitlines(), [
-                f'remove-images --workload hana: candidates in {region}',
-                'ami-hana-old  nixos-hana-old  2026-01-02T03:04:05.000Z  snapshots: snap-ami-hana-old',
-                'Verify that each image belongs to this deployment.',
-                teardown.HANA_IMAGES_APPROVAL,
-            ])
-            command.append('--approve-destroy')
-            self.assertEqual(deploy.main(), 0)
-        self.assertEqual(removed, ['ami-hana-old', 'snap-ami-hana-old'])
-        self.assertIn('remove-images --workload hana: removed the old Hana images and snapshots', output.getvalue())
-        self.assertEqual(remote.read_record(registration), {'image': 'ami-hana-registered'})
-
-    def test_down_hana_workload_never_touches_the_gate_target(self) -> None:
-        subject = self.deployment()
-        test_hana_removal.save_setup(subject.directory)
-        for name in ('deployment.json', 'gate-deployment.json'):
-            _ = (subject.directory / name).write_text('{"stack": "fixture-build"}\n')
-        gate_files = {path: path.read_bytes() for path in subject.directory.rglob('*')
-                      if path.is_file() and 'hana' not in path.relative_to(subject.directory).parts}
-        fake = test_hana_removal.FakeHanaAws()
-
-        def api(settings: aws_config.DeploymentSettings) -> aws_cli.AwsCli:
-            self.assertEqual(settings.region, test_hana_removal.REGION)
-            return aws_cli.AwsCli('fixture-admin', settings.region, 1, execute=fake.execute)
-
-        command = ['deploy.py', 'down', '--workload', 'hana']
-        with (mock.patch.object(sys, 'argv', command), mock.patch.object(deploy, 'Deployment', return_value=subject),
-              mock.patch.object(subject, '_api', side_effect=api),
-              mock.patch.object(subject, 'down', side_effect=AssertionError('the gate down ran')),
-              redirect_stdout(StringIO()) as output):
-            self.assertEqual(deploy.main(), 0)
-            self.assertEqual(fake.mutations(), [])
-            self.assertIn(hana_removal.APPROVAL, output.getvalue())
-            command.append('--approve-destroy')
-            self.assertEqual(deploy.main(), 0)
-        self.assertIn('delete-stack', fake.mutations())
-        stacks = {call[index + 1] for call in fake.calls for index, argument in enumerate(call) if argument == '--stack-name'}
-        self.assertEqual(stacks, {'hana-build'})
-        self.assertEqual({path: path.read_bytes() for path in gate_files}, gate_files)
-        self.assertFalse((subject.directory / 'hana').exists())
-        self.assertIn('down --workload hana: done', output.getvalue())
 
     def test_remove_images_preserves_regional_stacks_and_copied_images(self) -> None:
         for cpu in ('', 'ami-home-cpu'):

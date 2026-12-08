@@ -1224,36 +1224,6 @@ def cli_family(key: str, configuration: LaunchModelConfiguration | RegistryEditB
     return family
 
 
-def _edit_cli_family(family: str, description: str, *, apply: bool, sweep: bool) -> None:
-    from scripts.lib import live_settings, main_publish, waiting_rows
-
-    path = conf.path("cli")
-    with ExitStack() as stack:
-        pending = None
-        if apply:
-            try:
-                checkout = main_publish.checkout_of(path)
-            except main_publish.Refusal as error:
-                raise ValueError(str(error)) from error
-            pending = stack.enter_context(waiting_rows.locked_journal(waiting_rows.journal_path()))
-            pending.restore(checkout, "HEAD")
-        settings = conf.settings(path.read_text(encoding="utf-8"))
-        keys = [key for key in settings
-                if key == "family" or (sweep and re.fullmatch(r"[a-z][a-z0-9_]*\.family", key))]
-        if not keys:
-            raise ValueError(f"{path}: family: exact stored key is missing")
-        if pending is None:
-            return
-        for key in keys:
-            setting = settings[key]
-            if setting.value == family:
-                continue
-            message = f"tune(cli): {key} {setting.value} -> {family}\n\n{description}"
-            change = waiting_rows.WaitingChange("cli", key, family, message)
-            exact = live_settings.ExistingSetting(setting.line, setting.value)
-            _ = live_settings._record_save(pending, change, exact)  # pyright: ignore[reportPrivateUsage]
-
-
 def worker_registry_tier(text: str) -> str:
     """Return the worker default without a pass override."""
     configuration = ConfigurationSources(registry_path(), text, registry_rows.configuration_rows(text))
@@ -1695,27 +1665,31 @@ def _migrate_cli(rows: ConfigurationRows, source: str,
     from scripts.lib import waiting_rows
 
     cli = conf.settings(source)
-    candidates: dict[str, tuple[str, str]] = {}
-    family_limit = "# one of: claude, codex"
+    candidates: dict[str, str] = {}
     for (section, key), value in rows.items():
         if section == "assignments" and (key == "cli" or key.startswith("cli.")):
             if key == "cli":
-                candidates["family"] = value, family_limit
+                candidates["family"] = value
             elif "family" not in cli:
                 task_family = f"{key.removeprefix('cli.')}.family"
                 if task_family not in cli:
-                    candidates[task_family] = value, family_limit
+                    candidates[task_family] = value
                     # A task key takes precedence over a host's CLI family.
                     for setting, current in cli.items():
                         if setting.startswith("family."):
                             host = setting.removeprefix("family.")
-                            candidates[f"{task_family}.{host}"] = current.value, family_limit
+                            candidates[f"{task_family}.{host}"] = current.value
         else:
             continue
         edits[section, key] = ""
-    for key, (value, limit) in candidates.items():
-        if key not in cli:
-            source = waiting_rows.append_setting(source.rstrip() + f"\n\n{limit}\n", key, value)
+    new_keys = [key for key in candidates if key not in cli]
+    if new_keys:
+        source = source.rstrip() + "\n\n# Omit :effort from a model setting to use the native effort.\n"
+    for key in new_keys:
+        description = ("Default CLI family. A task or host can override this value." if key == "family"
+                       else "CLI family for this task.")
+        source = waiting_rows.append_setting(
+            source.rstrip() + f"\n\n# {description}\n# one of: claude, codex\n", key, candidates[key])
     return source
 
 
@@ -1818,7 +1792,7 @@ def _migration_pinned_selections(
 ) -> tuple[dict[str, MigrationSelection], dict[str, MigrationSelection]]:
     from scripts.production import staff
 
-    worker_panes = cast(MigrationWorkerProfileReader, import_module("scripts.herdr.worker_panes").migration_worker_accounts)
+    worker_panes = _migration_worker_accounts()
     roles = {launch.role for launches in (before, after) for launch in launches.values() if launch.settings.kind == "claude"}
     selections: dict[str, MigrationSelection] = {}
     candidate: dict[str, MigrationSelection] = {}
@@ -1892,6 +1866,11 @@ class MigrationWorkerProfileReader(Protocol):
     def claude_member_pin(self, row: staff.StaffRow) -> str: ...
 
 
+def _migration_worker_accounts() -> MigrationWorkerProfileReader:
+    worker_panes = import_module("scripts.herdr.worker_panes")
+    return cast(MigrationWorkerProfileReader, worker_panes._migration_worker_accounts)
+
+
 class MigrationClaudeAccountReader(Protocol):
     def account_identity(self, config_dir: Path | agent_accounts.ClaudeConfigHome) -> agent_accounts.AccountIdentity: ...
 
@@ -1960,7 +1939,7 @@ def _migration_role_claude_home(
     with role_map.stored_role_map():
         routes = role_map.read_role_map()
         if row is not None:
-            worker_panes = cast(MigrationWorkerProfileReader, import_module("scripts.herdr.worker_panes").migration_worker_accounts)
+            worker_panes = _migration_worker_accounts()
             if pin := worker_panes.claude_member_pin(row):
                 return accounts.claude_workers_account(pin)
         target = routes.workers_claude
@@ -1983,7 +1962,7 @@ def _migration_worker_hold_account(settings: LaunchSettings, row: staff.StaffRow
 
     if not canonical and settings.kind == "codex":
         return role_map.read_role_map().workers
-    worker_panes = cast(MigrationWorkerProfileReader, import_module("scripts.herdr.worker_panes").migration_worker_accounts)
+    worker_panes = _migration_worker_accounts()
     if canonical:
         return worker_panes.worker_profile(row, settings).account.label
     return worker_panes.claude_hold_label(row, datetime.now(timezone.utc))
@@ -2068,28 +2047,46 @@ def _role_migration_candidate(before: ConfigurationPair) -> ConfigurationPair:
             removed.add(section)
     source = registry_rows.without_sections(before.models, frozenset(removed))
     if "roles" not in sections:
-        # Replace the installed introduction. Preserve the comments in retained sections.
         first_section = re.search(r"^\s*\[", source, re.MULTILINE)
         remainder = source[first_section.start():].lstrip("\n") if first_section else source
+        remainder = re.sub(
+            r"^\[direct\.codex\]\n(?:# Model and effort for each unit worker pass\.\n)?",
+            "[direct.codex]\n# Use these rows when a caller requests Codex for a pass with a Claude role profile.\n",
+            remainder, count=1, flags=re.MULTILINE)
         source = """\
 # Model settings for the agent launchers.
 
 [roles]
 # Set family, model, and effort as family:model:effort.
 # Use a model or alias from the selected family catalog.
-# Set compact windows to auto or a token count from 100k to 1M.
-# Claude uses settings.json when no compact window applies.
+# Leave the effort empty to use the native effort.
 
 """ + remainder
-    replacements = [registry_rows.RowChange("roles", key, f"{key}={value}") for (section, key), value in canonical.items()
-                    if section == "roles" and (section, key) not in rows and (section, key) not in edits]
+    replacements: list[registry_rows.RowChange] = []
     for key, task in ROLE_LAUNCH_TASKS.items():
         if ("roles", key) not in canonical:
             role = registry_rows.parse_role_key(key).role
-            edits["roles", key] = _legacy_role_profile(role, task, rows).value()
-    comment = "# A call for a designer or a reviewer asks for a high end design or a high end review.\n"
-    replacements.extend(registry_rows.RowChange(section, key, (comment if (section, key) == ("roles", "designer.model") else "")
-                        + f"{key}={value}" if value else "") for (section, key), value in edits.items() if section not in removed)
+            profile = _legacy_role_profile(role, task, rows).value()
+            comment = ("# A call for a designer or a reviewer asks for a high end design or a high end review.\n"
+                       if key == "designer.model" else "")
+            replacements.append(registry_rows.RowChange("roles", key, f"{comment}{key}={profile}"))
+    translated = {key: value for (section, key), value in canonical.items()
+                  if section == "roles" and (section, key) not in rows and (section, key) not in edits}
+    windows: list[registry_rows.RowChange] = []
+    for role in COMPACT_ROLES:
+        key = f"{role}.compact_window"
+        if key in translated:
+            windows.append(registry_rows.RowChange("roles", key, f"{key}={translated.pop(key)}"))
+    if windows and "roles" not in sections:
+        first = windows[0]
+        windows[0] = first._replace(replacement=f"""\
+# Set compact windows to auto or a token count from 100k to 1M.
+# Claude uses settings.json when no compact window applies.
+{first.replacement}""")
+    replacements.extend(registry_rows.RowChange("roles", key, f"{key}={value}") for key, value in translated.items())
+    replacements.extend(registry_rows.RowChange(section, key, f"{key}={value}" if value else "")
+                        for (section, key), value in edits.items() if section not in removed)
+    replacements.extend(windows)
     return ConfigurationPair(registry_rows.replay(source, replacements, False) if replacements else source, cli)
 
 
@@ -2877,7 +2874,6 @@ class Arguments(argparse.Namespace):
     unique_name: bool = False
     value: str = ""
     keys_only: bool = False
-    sweep: bool = False
     repo: Path
     migration_base: str = ""
     migration_id: str = ""
@@ -2894,7 +2890,7 @@ class Arguments(argparse.Namespace):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("command", choices=(
-        "store", "catalog", "shell", "worker-window", "cli-rows", "cli-tier", "cli-value", "cli-family", "cli-family-edit", "cli-refresh",
+        "store", "catalog", "shell", "worker-window", "cli-rows", "cli-tier", "cli-value", "cli-family", "cli-refresh",
         "role-store", "role-tier", "role-profile", "changed-rows", "codex-pins", "migration-preview", "migration-publish",
         "migration-reconcile", "migration-reader-revision"))
     _ = parser.add_argument("--launch", action="store_true")
@@ -2912,7 +2908,6 @@ def main() -> int:
     _ = parser.add_argument("--unique-name", action="store_true")
     _ = parser.add_argument("--value", default="")
     _ = parser.add_argument("--keys-only", action="store_true")
-    _ = parser.add_argument("--sweep", action="store_true")
     _ = parser.add_argument("--repo", type=Path, default=Path.cwd())
     _ = parser.add_argument("--migration-base", default="")
     _ = parser.add_argument("--migration-id", default="")
@@ -2952,9 +2947,6 @@ def main() -> int:
             updated = RegistryEditBase(
                 snapshot.path, snapshot.text, (), _read_cli(_cli_path(os.environ)), snapshot.frozen_catalog)
             print(f"{OPERATION_ENVIRONMENT[0]}={shlex.quote(_encoded(updated))}")
-            return 0
-        if arguments.command == "cli-family-edit":
-            _edit_cli_family(arguments.family, arguments.description, apply=arguments.edit, sweep=arguments.sweep)
             return 0
         if arguments.command in ("cli-tier", "cli-value", "cli-family", "cli-rows"):
             configuration = launch_snapshot()

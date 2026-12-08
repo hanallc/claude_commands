@@ -3435,19 +3435,32 @@ def list_report_delivery_prefix(record: investigation.Investigation, prefix: str
     destination = require_report_list_item(record)
     if not isinstance(destination, investigation.ListDestination):
         return prefix
-    text, separator, evidence = prefix.rpartition("\n\nEvidence in Review\n")
-    if not separator:
-        return prefix
+    text, studio, evidence = prefix.rpartition("\n\nEvidence in Studio\n")
+    if not studio:
+        text, separator, evidence = prefix.rpartition("\n\nEvidence in Review\n")
+        if not separator:
+            return prefix
     try:
         route = urlsplit(evidence)
+        if studio:
+            query = parse_qs(route.query)
+            card = urlsplit(query.get("at.studio", [""])[0])
+            if (route.path != f"/{CONSOLE_FOLDER}/" or query.get("page") != ["studio"]
+                    or card.netloc or card.path != new_item_dialog.STUDIO_CARD_PATH):
+                return prefix
+            item_key = parse_qs(card.query).get("body", [])
+        else:
+            if route.path != f"/{CONSOLE_FOLDER}/review.html":
+                return prefix
+            item_key = parse_qs(route.fragment).get("item", [])
     except ValueError:
         return prefix
-    item_key = parse_qs(route.fragment).get("item", [])
-    if (route.path != f"/{CONSOLE_FOLDER}/review.html" or not route.netloc or len(item_key) != 1
+    if (not route.netloc or len(item_key) != 1
             or re.fullmatch(r"investigation/[^/]+/" + re.escape(record.id), item_key[0]) is None):
         return prefix
-    url = route._replace(path=page_frame.STUDIO_PAGE_PATH,
-                         fragment=page_frame.list_item_fragment(destination.keeper, destination.number)[1:])
+    place = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(destination.keeper, destination.number)
+    target = urlsplit(new_item_dialog.console_place_url("studio", place) if studio else place)
+    url = route._replace(path=target.path, query=target.query, fragment=target.fragment)
     return text + "\n\nEvidence on the List\n" + url.geturl()
 
 def outbound_review_message(delivery: MessageDelivery) -> OutboundReviewMessage:

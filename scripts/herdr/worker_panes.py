@@ -1845,13 +1845,13 @@ def _worker_hold_claude_label_for_preview(director: staff.StaffRow | None, now: 
         return _configured_claude_label(now, workers=True, caller_home=home, local_only=True)
 
 
-class MigrationWorkerAccounts(NamedTuple):
+class _MigrationWorkerAccounts(NamedTuple):
     worker_profile: Callable[[staff.StaffRow | None, models_registry.LaunchSettings], member_launch.ConfiguredLaunch]
     claude_hold_label: Callable[[staff.StaffRow | None, datetime], str]
     claude_member_pin: Callable[[staff.StaffRow], str]
 
 
-migration_worker_accounts = MigrationWorkerAccounts(
+_migration_worker_accounts = _MigrationWorkerAccounts(
     _worker_profile_for_preview, _worker_hold_claude_label_for_preview, _claude_member_pin_for_preview)
 
 
