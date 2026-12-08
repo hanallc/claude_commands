@@ -218,6 +218,30 @@ Systemd restarts the service with the new code.
 The supervisor continues after a failed or timed-out child.
 It releases all child-owned locks when the child exits.
 
+### CPU gate image alert
+
+While an AWS target is on, the account tick starts the image worker before it refreshes charges.
+The process uses the scaler profile to read self-owned images in each `cloud_gate.conf` gate region.
+Before each regional read, the worker checks for a refused key.
+A refused key stops queued reads and keeps the last complete result.
+Each region needs one available image with the description for the configured packages and the host's locked nixpkgs revision.
+An absent image or a failed AWS read sends one urgent `RED ALERT` to bob.
+The alert names the failed regions and tells bob to run the CPU gate image step.
+
+`cpu_gate_image_check_interval_s` sets the check interval to 300 seconds.
+`cpu_gate_image_alert_repeat_s` sets the repeat interval to 900 seconds while any region fails.
+The worker repeats the latest known failures on the first tick at or after the repeat deadline.
+When every region passes again, the worker resets the repeat deadline and sends bob one recovery message if the switch is on.
+`cpu-gate-image-alert.json` records the check and alert times, the first failure time, and the failed regions.
+The AWS section of the Alerts page shows alert 68, `CPU gate images unavailable`.
+The row shows the configured intervals and turns red while a region fails.
+Open the row to see the failed regions, their reasons, and the date and time of the first failure.
+Use the row's switch to silence messages. The row still shows the current state.
+The row returns to green when all regions pass.
+
+Run `scripts/lib/py scripts/aws_target/aws_target.py cpu-gate-image-preview` to print the current result.
+The preview sends no message and saves no alert state.
+
 Every AWS launch uses a one-time Spot request that terminates its box. `test_one_time_spot.py` checks the gate template and the launch calls.
 
 Fixtures in `scripts/aws_target/fixtures/` supply settings for `aws_target` tests.
