@@ -12,9 +12,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from scripts.herdr.pane_launch import CODE_MODE_ENV as CODE_MODE_ENV
-from scripts.lib import atomic_file, file_lock
+from scripts.lib import atomic_file, file_lock, registry_rows
 from scripts.lib.transcripts import config_dirs, transcript_lines, transcript_paths
-from scripts.production import staff
+from scripts.production import development_roles, staff
 
 if TYPE_CHECKING:
     from scripts.lib.models_registry import LaunchModelConfiguration
@@ -25,18 +25,23 @@ DEFAULT_MODE = staff.NoCodeMode()
 
 def role_mode(role: str, instance: tuple[str, ...], configuration: LaunchModelConfiguration) -> staff.CodeMode | staff.NoCodeMode:
     """Read the Code Mode setting for a Claude director."""
-    from scripts.lib import models_registry
-
     if role not in ("unit", "showrunner"):
         return DEFAULT_MODE
-    setting = models_registry.role_setting(configuration, role, instance, "code_mode")
-    if isinstance(setting, models_registry.RoleSettingAbsent):
-        return DEFAULT_MODE
-    if setting.value == "true":
-        return staff.CodeMode()
-    if setting.value != "false":
-        print(f"anomaly: {setting.key}: expected true or false, got {setting.value!r}. Code Mode is off.",
-              file=sys.stderr)
+    return _address_mode(role, (instance,), configuration)
+
+
+def _address_mode(role: registry_rows.RoleKind, addresses: Sequence[tuple[str, ...]],
+                  configuration: LaunchModelConfiguration) -> staff.CodeMode | staff.NoCodeMode:
+    settings = {row.key: row.value for row in configuration.rows if row.section == "roles" and row.key}
+    for address in (*addresses, ()):
+        key = registry_rows.RoleKey(role, address, "code_mode").encoded()
+        if key in settings:
+            value = settings[key]
+            if value == "true":
+                return staff.CodeMode()
+            if value != "false":
+                print(f"anomaly: {key}: expected true or false, got {value!r}. Code Mode is off.", file=sys.stderr)
+            break
     return DEFAULT_MODE
 
 
@@ -44,11 +49,31 @@ def member_mode(row: staff.StaffRow, record: staff.StaffSnapshot, configuration:
                 ) -> staff.CodeMode | staff.NoCodeMode:
     """Read the setting for a staff row at its role address."""
     if row.kind == "unit":
+        from scripts.lib import models_registry
+
         parent = record.parent_of(row)
-        instance = (parent.name, row.name) if parent is not None else ()
-    else:
-        instance = (row.name,)
-    return role_mode(row.kind, instance, configuration)
+        if parent is None or parent.kind != "showrunner":
+            return role_mode("unit", (), configuration)
+        if not development_roles.is_test_role(row.name):
+            record = staff.StaffSnapshot((parent, *staff.active(record, "unit")))
+        keys = models_registry.member_profile_keys(record, row)
+        addresses = tuple(registry_rows.parse_role_key(key).components for key in keys)
+        return _address_mode("unit", addresses, configuration)
+    return role_mode(row.kind, (row.name,), configuration)
+
+
+def unit_mode(name: str, parent: staff.StaffRow, record: staff.StaffSnapshot,
+              configuration: LaunchModelConfiguration) -> staff.CodeMode | staff.NoCodeMode:
+    """Use the model addresses for an enrolled or prospective unit."""
+    reports_to = staff.ReportsTo(parent.id)
+    units = staff.active(record, "unit")
+    for row in units:
+        if row.name == name and row.parent == reports_to:
+            return member_mode(row, record, configuration)
+    # Include the proposed unit in the address lookup before it has a native ID.
+    unassigned = staff.StaffId("")
+    proposed = staff.StaffRow(unassigned, "unit", name, reports_to, current_session=unassigned)
+    return member_mode(proposed, staff.StaffSnapshot((parent, *units, proposed)), configuration)
 
 
 @dataclass(frozen=True)

@@ -171,6 +171,55 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         args, = self.claude_arguments()
         self.assertNotIn("--remote-control", args)
 
+    def test_unpublished_code_mode_showrunner_recovers_its_takeover_prompt(self) -> None:
+        name = "i1716-00e4a339-5-child-code-mode-recovery"
+        doc = self.doc(name)
+        home = Path(self.env["HOME"]) / ".claude2"
+        source = fixture_runtime_id("showrunner-recovery-source")
+        native = fixture_runtime_id(name)
+        transcript = home / "projects" / "fixture" / f"{source}.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(transcript, '{"type":"repl-mode","replMode":false}\n')
+        key = f"showrunner.{name}.code_mode"
+        registry = write_registry(self.root / "director-models.conf", {"roles": {
+            f"showrunner.{name}.model": "claude:opus:high", key: "true",
+        }})
+        self.env.update({"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""})
+        self.starts(native, registers=name)
+        timer = self.timer_conf(name)
+        timer_text = self.on_start.pop(str(timer))
+        arguments = ["--production", name, "--doc", str(doc), "--resume", source, "--cwd", str(doc.parent)]
+        self.prepare_herdr(name)
+        with (patch.object(add_unit, "prove_claude_director"),
+              patch.object(add_showrunner, "ensure_staff_showrunner", side_effect=OSError("fixture publication failed"))):
+            result = self.invoke(arguments)
+        self.assertIn("fixture publication failed", result.stderr)
+        receipt_path = self.root / "showrunner" / native / "add_showrunner.json"
+        receipt = completion_receipt.read_launch_receipt(receipt_path, staff.initial_snapshot())
+        assert isinstance(receipt, completion_receipt.UnpublishedReceipt), receipt
+        self.assertIs(receipt.fields["code_mode"], True)
+        prompt = receipt.fields["opening_prompt"]
+        assert isinstance(prompt, str)
+        self.assertIn(f"Take over session {source}.", prompt)
+        _ = write_registry(registry, {"roles": {key: "false"}}, update=True)
+
+        def submit(_pane: str, opening: herdr.OpeningPrompt, since: datetime,
+                   _timeout_ms: int) -> herdr.PromptSubmitted:
+            self.assertEqual(opening.text, prompt)
+            self.assertFalse(opening.may_type)
+            _ = timer.write_text(timer_text)
+            return herdr.PromptSubmitted(since)
+
+        with (patch.object(add_unit, "prove_claude_director") as prove,
+              patch.object(herdr, "process_placement", return_value=herdr.HerdrPlace("agents", "w1:p1")),
+              patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=submit) as opening):
+            recovered = self.invoke(arguments)
+        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        prove.assert_called_once_with(herdr.SessionTranscript(home, native),
+                                      models_registry.LaunchSettings("claude", "opus", "high", ""), 90, bridge=False)
+        opening.assert_called_once()
+        self.assertEqual(len(self.claude_arguments()), 1)
+
     def test_a_named_codex_child_uses_its_native_home_and_profile(self) -> None:
         cases: tuple[tuple[str, herdr.PromptNotSubmitted | None, list[bool]], ...] = (
             ("ready", None, [True]),

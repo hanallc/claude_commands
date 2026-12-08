@@ -586,7 +586,7 @@ def _main(argv: list[str]) -> int:
                     pane, prompt, identity.started_at, 90_000, may_type=not prompt_attempted)
             else:
                 in_code_mode = False
-                if isinstance(saved, completion_receipt.OwnedReceipt):
+                if isinstance(saved, (completion_receipt.OwnedReceipt, completion_receipt.UnpublishedReceipt)):
                     previous_prompt = saved.fields.get("opening_prompt")
                     if isinstance(previous_prompt, str):
                         prompt = previous_prompt

@@ -233,7 +233,7 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
         raise ValueError("document jobs keep their launch profile")
     configuration = models_registry.current_launch_snapshot()
     mode = code_mode.member_mode(row, record, configuration)
-    if isinstance(mode, staff.CodeMode) and settings.kind != "claude":
+    if isinstance(mode, staff.CodeMode) and settings.kind != "claude" and not resume_source:
         raise ValueError("the current Code Mode role requires Claude")
     machine, directory = shutdown_record.launch_folder(row, record)
     if machine != remote.local_machine():

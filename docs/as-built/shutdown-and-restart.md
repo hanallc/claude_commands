@@ -1166,7 +1166,8 @@ The record holds only rows that a restart starts:
 - `worker.not_restored` names that worker: a Codex worker in no-worker mode, or a worker with no active dispatch and no detached run.
 - `restart` removes a saved id with no staff row or a saved worker that `worker.not_restored` names.
 - Set `showrunner.code_mode=true` or `unit.code_mode=true` in `[roles]` in `models.conf` to enable Code Mode for that Claude role.
-  An instance setting such as `unit.scenic/rails.code_mode=false` overrides the role setting for that unit.
+  A unit uses its qualified setting first, such as `unit.scenic/rails.code_mode=false`.
+  A unique unit name can use a bare setting, such as `unit.rails.code_mode=false`, before the role default.
   Code Mode starts omit Remote Control.
 - Director starts, restarts, resumes, and account moves use the role setting.
   A Code Mode conversation keeps its session ID.

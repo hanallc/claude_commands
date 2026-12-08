@@ -1151,27 +1151,26 @@ def require_stopped_session(handoff: RunningSessionHandoff) -> None:
         raise Refusal(f"cannot attach {handoff.session_id}: processes still run after shutdown; pids found: {pids}")
 
 
-def attached_pid(handoff: RunningSessionHandoff) -> int:
-    processes = sessions.session_processes(handoff.session_id)
+def attached_pid(session_id: str, old_pid: int) -> int:
+    processes = sessions.session_processes(session_id)
     if isinstance(processes, sessions.SessionLivenessUnknown):
-        raise Refusal(f"ATTACH UNPROVEN for {handoff.session_id}: {processes.reason}")
-    if len(processes.pids) != 1 or handoff.pid in processes.pids:
-        raise Refusal(f"ATTACH UNPROVEN for {handoff.session_id}: expected one new process; "
-                      + f"pids found: {list(processes.pids)}; old pid: {handoff.pid}")
+        raise Refusal(f"ATTACH UNPROVEN for {session_id}: {processes.reason}")
+    if len(processes.pids) != 1 or old_pid in processes.pids:
+        raise Refusal(f"ATTACH UNPROVEN for {session_id}: expected one new process; "
+                      + f"pids found: {list(processes.pids)}; old pid: {old_pid}")
     return processes.pids[0]
 
 
 def finish_attach(handoff: StoppedSessionHandoff,
-                  selected: ClaudeLaunchAccount, outcome: herdr.PromptSubmitOutcome, timeout: float) -> int:
-    del selected
+                  session_id: str, outcome: herdr.PromptSubmitOutcome, timeout: float) -> int:
     from scripts.agents import restart
 
     if isinstance(outcome, herdr.PromptNotSubmitted):
-        raise Refusal(f"ATTACH UNPROVEN for {handoff.session_id}: {outcome.reason}")
-    confirmed = restart.wait_for_confirmation(frozenset({handoff.session_id}), timeout)
-    if handoff.session_id not in confirmed.live_ids:
-        raise Refusal(f"ATTACH UNPROVEN for {handoff.session_id}: session did not return")
-    return attached_pid(handoff.source)
+        raise Refusal(f"ATTACH UNPROVEN for {session_id}: {outcome.reason}")
+    confirmed = restart.wait_for_confirmation(frozenset({session_id}), timeout)
+    if session_id not in confirmed.live_ids:
+        raise Refusal(f"ATTACH UNPROVEN for {session_id}: session did not return")
+    return attached_pid(session_id, handoff.source.pid)
 
 
 def write_stub(request: UnitLaunch) -> None:
@@ -1345,12 +1344,12 @@ def submit_codex_director(pane: VerifiedDirectorPane, text: str, at: datetime, t
     return herdr.Herdr(pane.place.session).submit_opening_prompt(pane.place.pane, opening, at, timeout_ms)
 
 
-def unit_launch_mode(request: UnitLaunch, configuration: models_registry.LaunchModelConfiguration
+def unit_launch_mode(request: UnitLaunch, record: staff.StaffSnapshot, configuration: models_registry.LaunchModelConfiguration
                      ) -> staff.CodeMode | staff.NoCodeMode:
     if (isinstance(request.code_mode, staff.CodeMode)
             or isinstance(request.session, ResumedSession) and isinstance(request.session.handoff, AttachRunningSession)):
         return request.code_mode
-    return code_mode.role_mode("unit", (request.production.name, request.identity.unit), configuration)
+    return code_mode.unit_mode(request.unit_id, request.production.owner, record, configuration)
 
 
 def require_claude_director(request: UnitLaunch, transcript: herdr.SessionTranscript,
@@ -1546,7 +1545,7 @@ def launch_session(
         "unit", configuration=configuration, unit_window=autocompact_window))
     saved_name = request.identity.session
     session_name = LaunchNames.read().name(session_id, saved_name)
-    mode = unit_launch_mode(request, configuration)
+    mode = unit_launch_mode(request, record, configuration)
     if isinstance(mode, staff.CodeMode):
         environment = code_mode.launch_environment(mode, environment)
     elif (isinstance(intent, member_launch.NoUnitLaunchIntent)
@@ -2431,15 +2430,19 @@ def _main(argv: list[str]) -> int:
             if reservation is not None:
                 confirm_admission(request, reservation)
             if isinstance(handoff, StoppedSessionHandoff):
-                assert isinstance(unit_account, accounts.NamedAccount)
-                pid = finish_attach(handoff, unit_account, outcome, request.timeout)
+                admitted = checked_unit_member(request.production, request.unit_id, staff.authority_snapshot(),
+                                               allow_namesakes=request.allow_namesakes)
+                if not isinstance(admitted, staff_sources.MemberFound):
+                    raise Refusal(f"ATTACH UNPROVEN for {handoff.session_id}: no unit owner was published")
+                session_id = admitted.row.current_session
+                pid = finish_attach(handoff, session_id, outcome, request.timeout)
                 record(request)
                 if isinstance(intent, member_launch.UnitLaunchIntent):
                     launch_intent_path(request).unlink(missing_ok=True)
-                print(f"attached {handoff.session_id} as {request.identity.unit}: one process, pid {pid}")
+                print(f"attached {session_id} as {request.identity.unit}: one process, pid {pid}")
                 return 0
             if (isinstance(intent, member_launch.NoUnitLaunchIntent)
-                    and isinstance(unit_launch_mode(request, configuration), staff.NoCodeMode)):
+                    and isinstance(unit_launch_mode(request, identity_record, configuration), staff.NoCodeMode)):
                 _ = wait_for_remote_control(request)
             record(request)
             if isinstance(intent, member_launch.UnitLaunchIntent):

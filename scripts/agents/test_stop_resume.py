@@ -4509,6 +4509,49 @@ class StopResumeTests(unittest.TestCase):
             with self.subTest(failure=failure):
                 self.check_profile_source_recovery(failure)
 
+    def test_failed_code_mode_profile_switch_restores_the_codex_source(self) -> None:
+        name = "i1716-gomez-8-rollback-code-mode"
+        doc = self.root / "production.md"
+        _ = doc.write_text("# Fixture production\n")
+        member = fixture_member("showrunner", name=name, doc=staff.LiveDoc(remote.local_machine(), doc))
+        home = staff.SessionHome(self.root / ".codex1")
+        member = staff.set_home(member.id, home)
+        member = staff.publish_owner(member, member.current_session, "codex", remote.local_machine(),
+                                     started_at=datetime.now(timezone.utc))
+        original = models_registry.LaunchSettings("codex", "gpt-test", "high", "")
+        target = models_registry.LaunchSettings("claude", "opus", "high", "")
+        _ = write_registry(models_registry.registry_path(), {"roles": {f"showrunner.{name}.code_mode": "true"}},
+                           update=True)
+        attempted: list[str] = []
+
+        def start(launch: restart.ProfileSwitchLaunch, pane: str, _client: herdr.Herdr, *,
+                  started_at: datetime) -> restart.ProvedSwitchDestination:
+            attempted.append(launch.settings.kind)
+            if launch.settings.kind == "claude":
+                self.assertEqual(launch.environment[code_mode.CODE_MODE_ENV], "1")
+                raise restart.ProfileDestinationNotStarted("fixture Claude start failed")
+            self.assertEqual(launch.home, home)
+            self.assertIn(member.current_session, launch.arguments)
+            self.assertNotIn(code_mode.CODE_MODE_ENV, launch.environment)
+            return restart.ProvedSwitchDestination(member.current_session, pane,
+                staff.NativeOwnerStart("codex", remote.local_machine(), started_at))
+
+        with (patch.object(accounts, "check_profile_switch_account",
+                           return_value=accounts.NamedAccount("claude3", self.root / ".claude3")),
+              patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(member.current_session, 123)) as stopped,
+              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              patch.object(restart, "profile_switch_pane", side_effect=["w1:p6", "w1:p2"]),
+              patch.object(restart, "start_profile_destination", side_effect=start),
+              patch.object(restart, "resume_profile_work", return_value=herdr.PromptSubmitted(datetime.now(timezone.utc)))):
+            result = stop_resume.switch_profile(member, staff.snapshot(), target, "claude3", sha256(name.encode()).hexdigest()[:32],
+                "fixture revision", original, publish_profile=lambda: None, verify_profile=lambda: None,
+                restore_profile=lambda: None)
+        assert isinstance(result, stop_resume.ProfileSwitchRolledBack), result
+        self.assertEqual(result.member.current_session, member.current_session)
+        self.assertEqual(result.member.ownership, staff.RecordedOwnership(2, "codex", remote.local_machine()))
+        self.assertEqual(attempted, ["claude", "codex"])
+        stopped.assert_called_once_with(member.current_session, "codex")
+
     def check_profile_source_recovery(self, failure: str) -> None:
         from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
 
@@ -7355,6 +7398,7 @@ class StopResumeTests(unittest.TestCase):
         started.assert_called_once()
         self.start.assert_not_called()
 
+    def test_paused_move_prompts(self) -> None:
         for backend, source, target, route in (
                 ("claude", "claude3", "claude4", "move"),
                 ("claude", "claude3", "claude4", "same pane"),

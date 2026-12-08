@@ -31,7 +31,8 @@ from unittest.mock import call, patch
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import accounts
-from scripts.agents import code_mode, member_launch, remote
+from scripts.agents import code_mode, member_launch, remote, restart
+from scripts.agents.test_support import registry_confirmation
 from scripts.production import add_unit
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.test_add_unit_accounts import PILOT_PROFILE, pilot_cli, prepare_pilot_launch
@@ -1198,6 +1199,29 @@ class AddUnitLaunchTests(AddUnitTestCase):
             row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
         self.assertEqual(row.code_mode, staff.CodeMode())
 
+    def test_attach_confirms_the_code_mode_replacement(self) -> None:
+        prior, trace = self.prepare_attach()
+        source = "62ccbd64-f22e-5647-b20e-7899aa39d766"
+        replacement = fixture_runtime_id("attach-code-mode-replacement")
+        home = Path(self.env["HOME"]) / ".claude2"
+        transcript = home / "projects" / "fixture" / f"{source}.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(transcript, '{"type":"repl-mode","replMode":false}\n')
+        _ = write_registry(self.agent_config, {"roles": {"unit.alpha.code_mode": "true"}}, update=True)
+        backend = ClaudeBackendFixture(replacement, home)
+        with (patch.object(herdr, "start_server"),
+              patch.object(herdr, "launch_agent", side_effect=backend.launch),
+              patch.object(restart, "wait_for_confirmation",
+                           return_value=registry_confirmation(frozenset({replacement}))) as confirmed,
+              patch.object(sessions, "session_processes", wraps=sessions.session_processes) as processes):
+            result = self.successful("alpha", "--permanent", "--attach", source, "--cwd", str(prior))
+        self.assertEqual(trace, ["stop", "launch"])
+        self.assertNotIn("--resume", backend.arguments)
+        self.assertEqual(backend.environment[code_mode.CODE_MODE_ENV], "1")
+        confirmed.assert_called_once_with(frozenset({replacement}), 90.0)
+        processes.assert_called_with(replacement)
+        self.assertIn(f"attached {replacement} as alpha: one process, pid 202", result.stdout)
+
     def test_a_default_launch_keeps_remote_control_and_no_code_mode(self) -> None:
         for name, named in (("alpha", False), ("i1716-00e4a339-5-ordinary", True)):
             with self.subTest(named_sibling=named):
@@ -1207,7 +1231,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                         "roles": {
                             "unit.i1716-00e4a339-5-sibling": "codex:gpt-test:high",
                             "unit.code_mode": "true",
-                            f"unit.{self.production_name}/{name}.code_mode": "false",
+                            f"unit.{name}.code_mode": "false",
                         },
                     })
                     (self.state / "claude-arguments.jsonl").unlink()

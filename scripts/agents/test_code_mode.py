@@ -66,6 +66,8 @@ class CodeModeTests(unittest.TestCase):
         ))
         self.assertEqual(code_mode.member_mode(scenic_unit, record, configuration), staff.NoCodeMode())
         self.assertEqual(code_mode.member_mode(other_unit, record, configuration), staff.CodeMode())
+        unique = staff.StaffSnapshot(tuple(row for row in record.rows if row != scenic_unit))
+        self.assertEqual(code_mode.member_mode(other_unit, unique, configuration), staff.NoCodeMode())
 
     def test_last_mode_entry_wins_over_the_last_tool(self) -> None:
         for enabled in (True, False):
