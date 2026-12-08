@@ -17,13 +17,13 @@ from dataclasses import dataclass
 from enum import Enum
 from importlib import import_module
 from pathlib import Path
-from typing import NamedTuple, NotRequired, TypedDict, cast, override
+from typing import NamedTuple, TypedDict, cast, override
 
 
 from scripts.lib.atomic_file import write_bytes_atomic
 
 from scripts.lib import conf as tunables
-from scripts.lib.showrunner_state import state_root
+from scripts.lib.showrunner_state import Showrunner as Showrunner, state_root
 from scripts.message import session_send
 
 NOTIFIER_STATE_DIR = Path(os.environ.get("NOTIFIER_STATE_DIR") or Path.home() / ".local/state/notifier")
@@ -40,22 +40,6 @@ from scripts.production import staff  # noqa: E402
 from scripts.agents import remote  # noqa: E402
 
 RULES = "Read the Nested showrunners rules in ~/.claude/commands/showrunner/produce.md."
-
-
-class Showrunner(TypedDict):
-    """A staff showrunner with its timer and current session data."""
-
-    # The current staff name. Empty while the session is not running.
-    session: str
-    # Where a message reaches it now. Empty while it is not running.
-    socket: str
-    address: NotRequired[str]
-    # The production name comes from the showrunner staff row.
-    name: str
-    # The user's zone setting. A production doc's own User zone line is no longer read.
-    zone: str
-    # The production doc. The staff rows whose parent is this showrunner are its units.
-    doc: str
 
 
 class ShowrunnerSettings(TypedDict):
@@ -152,13 +136,8 @@ def showrunner_rows(record: staff.StaffSnapshot) -> list[staff.StaffRow]:
 
 
 def owner_for(reference: str, record: staff.StaffSnapshot | None = None) -> staff.StaffRow:
-    """Resolve a staff id or production label through the staff file."""
-    record = record if record is not None else staff.snapshot()
-    found = next((row for row in showrunner_rows(record)
-                  if row.id == reference or row.name == reference), None)
-    if found is None:
-        raise ValueError(f"{reference}: no showrunner staff row")
-    return found
+    """Find the showrunner row for a staff ID or production name."""
+    return staff.showrunner_owner(reference, record)
 
 
 def timer_name(reference: str, record: staff.StaffSnapshot | None = None) -> str:

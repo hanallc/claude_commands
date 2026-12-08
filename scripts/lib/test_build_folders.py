@@ -37,7 +37,7 @@ from scripts.lib.process_supervisor import launch
 from scripts.lib.sigint_test_support import with_default_sigint
 from scripts.buildlog.store import host_name
 from scripts.lib import (build_folder_lock, build_folders as folders, conf, conf_fixture, conf_reads, copy_record, git_files,
-                         process_group, removal_guard, scratch, testing_folders, unit_runs)
+                         process_group, removal_guard, scratch, testing_folders, testing_marker, unit_runs)
 from scripts.lib.build_copies_test_support import fixture_live_build_root, write_private_build_roots
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.process_start import Started, process_start
@@ -5429,7 +5429,7 @@ assert not loaded, loaded
             with self.subTest(form=form, mark="process"), folders.mark_test_run_folder(run):
                 self.assertEqual(folders.build_root(form=form), run / "build")
             with (self.subTest(form=form, mark="environment"),
-                  mock.patch.object(folders, "_test_run_folder", None),
+                  mock.patch.object(testing_marker, "_test_run_folder", None),
                   mock.patch.dict(os.environ, {folders.TEST_RUN_FOLDER_ENV: str(run)})):
                 self.assertEqual(folders.build_root(form=form), run / "build")
             with self.subTest(form=form, mark="outside"), folders.mark_test_run_folder(outside):
@@ -5563,7 +5563,7 @@ assert not loaded, loaded
               mock.patch.object(folders, "_template_build_root", return_value=str(live))):
             with self.subTest(marked="process"), folders.mark_test_run_folder(run):
                 check()
-            with (self.subTest(marked="environment"), mock.patch.object(folders, "_test_run_folder", None),
+            with (self.subTest(marked="environment"), mock.patch.object(testing_marker, "_test_run_folder", None),
                   mock.patch.dict(os.environ, {folders.TEST_RUN_FOLDER_ENV: str(run)})):
                 check()
 
@@ -5591,7 +5591,7 @@ assert not loaded, loaded
 
         with (mock.patch.dict(os.environ, {"CONF_DIR": str(template), folders.TEST_RUN_FOLDER_ENV: str(run),
                                            folders.GATE_MODULE_TEMP_DIR: str(module)}),
-              mock.patch.object(folders, "_test_run_folder", None),
+              mock.patch.object(testing_marker, "_test_run_folder", None),
               mock.patch.object(folders, "_template_build_root", return_value=str(live))):
             _ = os.environ.pop(folders.GATE_MODULE_FOLDER_ENV, None)
             with self.subTest(path="in the module folder"):
@@ -5753,7 +5753,7 @@ else:
         write_private_build_roots(Path(os.environ["CONF_DIR"]) / "build_folders.conf", private.parent, host_name())
         with folders.mark_test_run_folder(run):
             self.assertEqual(folders.build_root(), private)
-        with (mock.patch.object(folders, "_test_run_folder", None),
+        with (mock.patch.object(testing_marker, "_test_run_folder", None),
               mock.patch.dict(os.environ, {folders.TEST_RUN_FOLDER_ENV: str(run)})):
             self.assertEqual(folders.build_root(), private)
 

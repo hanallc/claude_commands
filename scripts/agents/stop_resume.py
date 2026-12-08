@@ -55,6 +55,7 @@ from scripts.agents.profile_switch_journal import (
     NoProfileRollbackFence as NoProfileRollbackFence,
     ProfileSwitchJournal as ProfileSwitchJournal,
     ProfileSwitchStep as ProfileSwitchStep,
+    legacy_destination_owner, saved_switch_pane,
 )
 from scripts.herdr import pane_launch
 from scripts.production import development_roles, staff
@@ -83,7 +84,7 @@ from scripts.agents.stop_results import shutdown_state_root
 
 if TYPE_CHECKING:
     from scripts.accounts.unit_watchdog import RestartFailureNotice
-    from scripts.agents.restart import ProfileSwitchLaunch, ProfileWorkState, StopReadArguments
+    from scripts.agents.restart import ProfileSwitchLaunch, ProfileSwitchPane, ProfileWorkState, StopReadArguments
     from scripts.herdr import worker_panes
     from scripts.notify.push_texts import RenderedPush
     from scripts.production import unit_lookup
@@ -1375,7 +1376,10 @@ def _record_launches(selected: list[str]) -> None:
         client = herdr.Herdr(herdr.shared_session())
         entries = pane_record.read(client.session)
         record = staff.initial_snapshot()
-        references = {reference for name in selected for reference in pane_launch.named_references(name, record, entries)}
+        source = _profile_stop_source.get()
+        references: set[pane_launch.StaffLaunchReference | pane_launch.NativeLaunchReference] = (
+            {pane_launch.StaffLaunchReference(source.id)} if source is not None else
+            {reference for name in selected for reference in pane_launch.named_references(name, record, entries)})
         identities = set(selected)
         for reference in references:
             if isinstance(reference, pane_launch.StaffLaunchReference):
@@ -1430,6 +1434,35 @@ type ProfileSwitchResult = ProfileSwitchConfirmed | ProfileSwitchPending | Profi
 class ProfileSwitchStopped:
     needs_export: bool
     start: Callable[[], ProfileSwitchResult]
+
+
+@dataclass(frozen=True)
+class ProfileRollbackTarget:
+    client: herdr.Herdr
+    pane: ProfileSwitchPane
+    foreground: herdr.ForegroundLaunch
+
+    def verify(self, family: staff.NativeFamily, pid: int, process: herdr.NativeAgentProcess) -> None:
+        try:
+            current = self.pane.observe(self.client, family)
+            if (current.pid, current.process.started, current.process.current_identity) == (
+                    self.foreground.pid, self.foreground.process.started, self.foreground.process.current_identity
+                    ) == (pid, process.started, process.current_identity):
+                return
+        except (OSError, ValueError, herdr_types.HerdrFailure) as error:
+            raise ValueError(f"{ROLLBACK_PANE_MISMATCH}: {error}") from error
+        raise ValueError(ROLLBACK_PANE_MISMATCH)
+
+
+ROLLBACK_PANE_MISMATCH = "the rollback destination does not match the saved pane and native ID"
+
+
+_profile_stop_source: ContextVar[StaffRow | None] = ContextVar("profile_stop_source", default=None)
+_profile_rollback_target: ContextVar[ProfileRollbackTarget | None] = ContextVar("profile_rollback_target", default=None)
+
+
+def _matches_profile_source(row: StaffRow | None, source: StaffRow, session: str) -> bool:
+    return row is not None and row.current_session == source.current_session == session and row.ownership == source.ownership
 
 
 def _profile_switch_path(operation: str, member: str) -> Path:
@@ -1517,16 +1550,25 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
     return stopped.start()
 
 
-def preflight_profile_switch(members: tuple[staff.StaffId, ...]) -> None:
-    from scripts.backup import state_backup_peer
+class ProfileSwitchBackup(Protocol):
+    def preflight_for_switch(self, *, members: tuple[staff.StaffId, ...]) -> None: ...
 
-    state_backup_peer.preflight_for_switch(members=members)
+    def export_for_switch(self, *, operation: str, members: tuple[staff.StaffId, ...]) -> None: ...
+
+    def restore_for_switch(self, *, member: staff.StaffId, destination: staff.StaffId, native_start: str,
+                           account_home: Path) -> None: ...
+
+
+def _profile_switch_backup() -> ProfileSwitchBackup:
+    return cast(ProfileSwitchBackup, cast(object, import_module("scripts.backup.state_backup_peer")))
+
+
+def preflight_profile_switch(members: tuple[staff.StaffId, ...]) -> None:
+    _profile_switch_backup().preflight_for_switch(members=members)
 
 
 def export_profile_switch(operation: str, members: tuple[staff.StaffId, ...]) -> None:
-    from scripts.backup import state_backup_peer
-
-    state_backup_peer.export_for_switch(operation=operation, members=members)
+    _profile_switch_backup().export_for_switch(operation=operation, members=members)
 
 
 def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_registry.LaunchSettings, account: str,
@@ -1614,10 +1656,13 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
             launch = restart.retain_profile_berth(launch, handoff)
         if journal.step is ProfileSwitchStep.FENCED:
             active = staff.authority_snapshot().by_id(fenced.id)
-            if (active is None or active.ownership != fenced.ownership
-                    or active.current_session != fenced.current_session):
+            if not _matches_profile_source(active, fenced, fenced.current_session):
                 raise ValueError("the fenced source changed before the stop")
-            stopped = stop(fenced.current_session, before)
+            token = _profile_stop_source.set(fenced)
+            try:
+                stopped = stop(fenced.current_session, before)
+            finally:
+                _profile_stop_source.reset(token)
             if not isinstance(stopped, (Stopped, NotRunning)):
                 return ProfileSwitchPending(stopped.reason if isinstance(stopped, StopFailed) else "source stop is unproved")
             if not isinstance(herdr.read_conversation(fenced.current_session, before), herdr.StoppedConversation):
@@ -1670,21 +1715,45 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
         client = herdr.Herdr(herdr.shared_session())
         if journal.step in (ProfileSwitchStep.STOPPED, ProfileSwitchStep.EXPORTED):
             pane = restart.profile_switch_pane(launch, client)
-            journal = replace(journal, pane=pane, step=ProfileSwitchStep.PANE_RESERVED)
+            marker = (launch.arguments[launch.arguments.index("--session-id") + 1]
+                      if settings.kind == "claude" else uuid4().hex)
+            journal = replace(journal, version=1, pane=pane, herdr_session=client.session,
+                              terminal_id=client.command_terminal(pane), launch_marker=marker,
+                              step=ProfileSwitchStep.PANE_RESERVED)
             journal.save(path)
+
+        def bind_destination(identity: staff.StaffId) -> None:
+            nonlocal journal
+            if identity == fenced.current_session:
+                raise ValueError("the destination uses the fenced source native ID")
+            if not journal.destination:
+                bound = replace(journal, destination=identity)
+                bound.save(path)
+                journal = bound
+
         try:
-            if journal.destination and isinstance(client.pane_activity(journal.pane), herdr.PaneAtShell):
-                launch = restart.resume_proved_profile_destination(launch, journal.destination)
+            saved_pane = saved_switch_pane(journal, current, settings.kind, legacy_client=client)
+            if not journal.version:
+                journal = replace(journal, version=1, herdr_session=saved_pane.session, terminal_id=saved_pane.terminal)
+                journal.save(path)
+            if journal.destination:
+                saved_pane.verify(client)
+                start = restart.SavedProfileDestination(saved_pane, journal.destination)
+            else:
+                if not journal.launch_marker:
+                    raise ValueError("the switch has no saved launch marker")
+                start = restart.NewProfileDestination(saved_pane, journal.launch_marker, bind_destination)
+            launch = replace(launch, start=start)
             destination = restart.start_profile_destination(launch, journal.pane, client, started_at=journal.started)
         except restart.ProfileDestinationNotStarted as error:
             return _recover_profile_source(record, original, settings.kind, operation, path,
                                            replace(journal, reason=str(error)), claim, restore_profile,
                                            retain_claim=retain_claim)
         except restart.ProfileDestinationRejected as error:
-            if error.identity == fenced.current_session or (journal.destination and error.identity != journal.destination):
+            if error.identity != journal.destination:
                 raise ValueError("the failed destination does not match the saved switch") from error
             return _recover_profile_source(record, original, settings.kind, operation, path,
-                replace(journal, destination=error.identity, reason=str(error)), claim, restore_profile,
+                replace(journal, reason=str(error)), claim, restore_profile,
                 retain_claim=retain_claim)
         except herdr_types.HerdrFailure as error:
             if error.code != "pane_not_found":
@@ -1695,7 +1764,8 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
             return _recover_profile_source(record, original, settings.kind, operation, path,
                                            replace(journal, reason=str(error)), claim, restore_profile,
                                            retain_claim=retain_claim)
-        if destination.identity == fenced.current_session or (journal.destination and destination.identity != journal.destination):
+        if (destination.pane != journal.pane or destination.identity == fenced.current_session
+                or (journal.destination and destination.identity != journal.destination)):
             raise ValueError("the destination does not match the saved switch")
         journal = replace(journal, destination=destination.identity, step=ProfileSwitchStep.DESTINATION_PROVED)
         journal.save(path)
@@ -1704,10 +1774,8 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
                 return ProfileSwitchPending("the profile move claim changed before the Berth binding")
             phase_reservation.bind_phase_handoff(fenced, destination.identity, operation, handoff)
         if journal.exported is not None and is_test_role(fenced.name):
-            from scripts.backup import state_backup_peer
-
-            state_backup_peer.restore_for_switch(member=fenced.id, destination=destination.identity,
-                                                 native_start=destination.proof.encode(), account_home=launch.home.path)
+            _profile_switch_backup().restore_for_switch(member=fenced.id, destination=destination.identity,
+                                                        native_start=destination.proof.encode(), account_home=launch.home.path)
         if isinstance(launch.admission, worker_admission.WorkerStartAllowed) and row.current_session == fenced.current_session:
             published = worker_admission.publish_switch_worker(launch.admission, fenced, destination.identity,
                                                                 destination.proof, launch_home=launch.home).row
@@ -1746,24 +1814,45 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
     current = staff.authority_snapshot().by_id(source.id)
     if current is None or current.current_session not in (source.current_session, journal.destination):
         return ProfileSwitchPending("the original profile owner changed")
+    if (not journal.version and current.current_session != source.current_session
+            and not legacy_destination_owner(journal, current, failed_family)):
+        return ProfileSwitchPending("the legacy successor has no ownership receipt")
     if journal.step is not ProfileSwitchStep.ROLLBACK_RESERVED:
         expected = source if current.current_session == source.current_session else current
-        journal = replace(journal, step=ProfileSwitchStep.ROLLBACK_RESERVED, pane="", rollback_owner=expected)
+        journal = replace(journal, step=ProfileSwitchStep.ROLLBACK_RESERVED, rollback_owner=expected)
         journal.save(path)
+    client = herdr.Herdr(herdr.shared_session())
     expected = journal.rollback_owner if isinstance(journal.rollback_owner, staff.StaffRow) else source
-    if expected.current_session != source.current_session and current.current_session == expected.current_session:
-        expected = staff.fence_switch_owner(expected)
-        current = expected
+    rollback_target: ProfileRollbackTarget | None = None
     if journal.destination:
         destination = herdr.read_conversation(journal.destination, failed_family)
         if isinstance(destination, herdr.LiveConversation):
             owner = staff.authority_snapshot().by_current_session(journal.destination)
             if owner is not None and owner.id != source.id:
                 return ProfileSwitchPending("the failed destination belongs to another member")
+            try:
+                saved_pane = saved_switch_pane(journal, current, failed_family, legacy_client=client)
+                foreground = saved_pane.observe(client, failed_family)
+                if foreground.process.current_identity != journal.destination:
+                    return ProfileSwitchPending(ROLLBACK_PANE_MISMATCH)
+            except (OSError, ValueError, herdr_types.HerdrFailure) as error:
+                return ProfileSwitchPending(f"{ROLLBACK_PANE_MISMATCH}: {error}")
+            rollback_target = ProfileRollbackTarget(client, saved_pane, foreground)
+        elif not isinstance(destination, herdr.StoppedConversation):
+            return ProfileSwitchPending("the failed destination has no stop proof")
+    if expected.current_session != source.current_session and current.current_session == expected.current_session:
+        expected = staff.fence_switch_owner(expected)
+        current = expected
+    if rollback_target is not None:
+        token = _profile_rollback_target.set(rollback_target)
+        try:
             stopped = stop(journal.destination, failed_family, exact_native=True)
-            if isinstance(stopped, (Stopped, NotRunning)):
-                destination = herdr.read_conversation(journal.destination, failed_family)
-        if not isinstance(destination, herdr.StoppedConversation):
+        finally:
+            _profile_rollback_target.reset(token)
+        if isinstance(stopped, StopFailed):
+            return ProfileSwitchPending(stopped.reason)
+        if not isinstance(stopped, (Stopped, NotRunning)) or not isinstance(
+                herdr.read_conversation(journal.destination, failed_family), herdr.StoppedConversation):
             return ProfileSwitchPending("the failed destination has no stop proof")
     launch = restart.prepare_profile_switch(replace(current, home=source.home), record, original, label, operation,
                                             resume_source=True)
@@ -1774,13 +1863,24 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
         launch = restart.retain_profile_berth(launch, handoff)
     if current.current_session != source.current_session:
         launch = restart.resume_proved_profile_destination(launch, source.current_session)
-    client = herdr.Herdr(herdr.shared_session())
-    if not journal.pane:
+    if not journal.rollback_pane:
         pane = restart.profile_switch_pane(launch, client)
-        journal = replace(journal, pane=pane, rollback_owner=expected)
+        journal = replace(journal, rollback_pane=pane, rollback_owner=expected,
+                          rollback_herdr_session=client.session, rollback_terminal=client.command_terminal(pane))
         journal.save(path)
-    recovered = restart.start_profile_destination(launch, journal.pane, client, started_at=journal.started)
-    if recovered.identity != source.current_session:
+    rollback_pane = restart.ProfileSwitchPane(journal.rollback_herdr_session, journal.rollback_pane, journal.rollback_terminal)
+    if not journal.rollback_terminal:
+        # An old rollback can reuse a running owner only when staff proves its native ID.
+        if current.current_session != source.current_session:
+            return ProfileSwitchPending("the legacy rollback has no proved source pane")
+        rollback_pane = restart.ProfileSwitchPane(client.session, journal.rollback_pane, client.command_terminal(journal.rollback_pane))
+        if rollback_pane.observe(client, original.kind).process.current_identity != source.current_session:
+            return ProfileSwitchPending("the legacy rollback has no proved source pane")
+        journal = replace(journal, rollback_herdr_session=rollback_pane.session, rollback_terminal=rollback_pane.terminal)
+        journal.save(path)
+    launch = replace(launch, start=restart.ProfileSourceRecovery(rollback_pane, source.current_session))
+    recovered = restart.start_profile_destination(launch, journal.rollback_pane, client, started_at=journal.started)
+    if (recovered.pane, recovered.identity) != (journal.rollback_pane, source.current_session):
         return ProfileSwitchPending("the rollback did not resume the original native ID")
     if isinstance(handoff, dict):
         if moves.read_member_move_claims(source.id).admitted != claim:
@@ -1792,12 +1892,14 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
     restart.restore_profile_work(launch, source, published, work)
     if journal.destination:
         moves.transfer_profile_move_request(journal.destination, published.current_session)
-    outcome = restart.resume_profile_work(launch, published, journal.pane, source, original.kind, operation,
+    outcome = restart.resume_profile_work(launch, published, journal.rollback_pane, source, original.kind, operation,
                                           journal.started, client)
     if isinstance(outcome, herdr.PromptNotSubmitted):
         return ProfileSwitchPending(f"continuation unconfirmed: {outcome.reason}")
     shutdown_record.forget_moved(published.id)
-    replace(journal, step=ProfileSwitchStep.ROLLED_BACK, destination=recovered.identity).save(path)
+    replace(journal, step=ProfileSwitchStep.ROLLED_BACK, version=1, pane=journal.rollback_pane,
+            herdr_session=rollback_pane.session, terminal_id=rollback_pane.terminal,
+            destination=recovered.identity).save(path)
     if not retain_claim and not moves.finish_member_move(source.id, claim):
         return ProfileSwitchPending("the profile move claim changed before completion")
     return ProfileSwitchRolledBack(published, journal.reason)
@@ -1806,7 +1908,9 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
 def stop(session: str, kind: str = "", *, deadline: float = math.inf,
          codex: herdr.CodexConversations | None = None, exact_native: bool = False) -> StopResult:
     try:
-        with operation_deadline.within(deadline), staff.row_operation(session):
+        source = _profile_stop_source.get()
+        row_lock = staff.slot_operation(source.id, source.name) if source is not None else staff.row_operation(session)
+        with operation_deadline.within(deadline), row_lock:
             shared: StopReadArguments = {"codex": codex} if codex is not None else {}
             if exact_native:
                 return _stop(staff.native_id(session), kind, exact_native=True, **shared)
@@ -1862,7 +1966,10 @@ def _stop_recorded(session: str, kind: str = "", *,
         record = staff.initial_snapshot()
     except (OSError, ValueError):
         record = staff.StaffSnapshot(())
-    row = _stop_staff_row(record, session)
+    source = _profile_stop_source.get()
+    row = record.by_id(source.id) if source is not None else _stop_staff_row(record, session)
+    if source is not None and not _matches_profile_source(row, source, session):
+        return StopFailed(session, "the fenced source changed before the stop")
     if row is not None and development_roles.is_test_role(row.name) and isinstance(row.job_binding, staff.DocumentJobBinding):
         return stop_document_job(record, row)
     before = None
@@ -2064,7 +2171,13 @@ def _stop(session: str, kind: str = "", *,
         stop_grace, kill_grace = stop_grace_seconds(), float(settings.text("kill_grace_seconds"))
         attempt = _move_stop_target.get()
         pinned = attempt.target if isinstance(attempt, MoveStopAttempt) else attempt
-        if exact_native:
+        source = _profile_stop_source.get()
+        rollback = _profile_rollback_target.get()
+        if source is not None:
+            if not _matches_profile_source(staff.authority_snapshot().by_id(source.id), source, session):
+                return StopFailed(session, "the fenced source changed before the stop")
+            target = session
+        elif exact_native:
             target = session
         elif isinstance(pinned, MoveStopTarget):
             target = (pinned.identity if isinstance(pinned.member.owner, pane_launch.StaffLaunchReference)
@@ -2130,6 +2243,8 @@ def _stop(session: str, kind: str = "", *,
                         return moves.MoveSuperseded(identity)
                     _signal_process(live.pid, signal.SIGTERM)
             else:
+                if rollback is not None:
+                    rollback.verify(observed.kind, live.pid, proved)
                 _signal_process(live.pid, signal.SIGTERM)
             last_signal = "SIGTERM"
             signal_pid = live.pid
@@ -2156,6 +2271,8 @@ def _stop(session: str, kind: str = "", *,
             except (OSError, ValueError, herdr_types.HerdrFailure) as error:
                 print(f"{identity}: stop identity anomaly after SIGTERM: {error}; waiting for exit", file=sys.stderr)
             else:
+                if rollback is not None:
+                    rollback.verify(observed.kind, live.pid, proved)
                 _signal_process(live.pid, signal.SIGKILL)
                 last_signal = "SIGKILL"
             deadline = monotonic() + kill_grace
