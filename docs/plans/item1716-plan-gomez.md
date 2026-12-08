@@ -305,7 +305,7 @@ familyplan 19:28 and 20:35 EST Dec 7, from pugsley's phase 3b review: a stopped 
 
 #### As-built
 
-- A test-role switch in `stop_resume.py` calls `state_backup_peer.restore_for_switch(member, destination, native_start=<encoded start proof>, account_home)` after `DESTINATION_PROVED` and before owner publication. On `BackupRefused` the switch stays pending, publishes no owner and keeps the fence; Retry calls the entry again. Live roles skip the call.
+- A test-role switch in `stop_resume.py` calls `state_backup_peer.restore_for_switch(member, destination, native_start=<encoded start proof>, account_home)` after `DESTINATION_PROVED`. The entry imports the revision and publishes the owner; the switch publication after it is idempotent. On `BackupRefused` the switch stays pending, publishes no owner and keeps the fence; Retry calls the entry again. Live roles skip the call.
 - A group switch in `set_model.py` keeps each member claim while any member is pending. At a terminal group result, `moves.finish_profile_switch_group` clears the claims of all confirmed and rolled-back members under one lock and keeps pending requests. Retry of a saved result repeats the cleanup with no new write.
 - The Berth and shutdown CLI fixtures pass a native start proof and a private peer revision to the real restore entry.
 
@@ -351,3 +351,22 @@ familyplan 22:20 EST Dec 7: brain's go for Phases 9 and 11 (natemerge order 21) 
 
 - `scripts/agents/set_model.py` — the fix.
 - `scripts/agents/test_set_model.py` — the three preview cases.
+
+### Phase 13 — Repair the phase 10 producer review  · status: done
+
+familyplan 00:00 EST Dec 8, brain review of 164c5c13a5: "NOT go alone". Built on pugsley 3c-3f (merged in 2e06219dae, ddcf79adde, 62c3782ea3, bc0705c860).
+
+#### As-built
+
+- A test-role `set_model` switch calls `state_backup_peer.export_for_switch(operation, members)` through `stop_resume.export_profile_switch`. A single member exports after `STOPPED` and before the destination starts. A group partitions its test workers by unit director; each partition stops every member, exports once, then starts each destination. Live roles make no call.
+- Retry from a journal at `PANE_RESERVED` or `DESTINATION_PROVED` with no recorded export exports first.
+- A group submission saves `group_parents` before the first admission. Each partition's operation ID comes from the submission operation and the parent, so Retry reuses the admitted claims. There is one progress format.
+- An admission refusal for one member gives a pending result for that member only. No SWITCH claim exists without a journal.
+- Real peer tests run `set_model` to a completed switch for a unit, a worker group across two directors and a producer with no run, with no replaced recovery helpers.
+
+**Files:**
+
+- `scripts/agents/set_model.py`, `scripts/agents/stop_resume.py` — the code.
+- `scripts/agents/test_set_model.py`, `scripts/agents/test_stop_resume.py`, `scripts/agents/test_shutdown_cli.py` — tests.
+
+**Binds later work:** deferred minor: a worker paused between its stop and the saved export gets a new operation ID on Retry.

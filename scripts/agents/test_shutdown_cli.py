@@ -343,6 +343,34 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             with self.subTest(kind=kind):
                 self.check_combined_director_submission(kind)
 
+    def test_set_model_switch_restores_a_real_peer_revision_for_a_producer_without_a_run(self) -> None:
+        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
+        from scripts.lib.fixture_test_support import set_up_fixture
+
+        fixture = set_up_fixture(self.addCleanup, test_stop_resume.StopResumeTests())
+        machine = remote.local_machine()
+        name = "i1716-gomez-13-peer-producer"
+        member = fixture_member("producer", name=name, worktree=staff.PresentWorktree(machine, fixture.root))
+        member = staff.set_home(member.id, staff.SessionHome(fixture.root / ".claude3"))
+        member = staff.publish_owner(member, member.current_session, "claude", machine,
+                                     started_at=datetime.now(timezone.utc))
+        self.assertIsInstance(member.run, staff.NoRun)
+        registry = models_registry.registry_path()
+        _ = write_registry(registry, {"roles": {f"producer.{name}.model": "claude:opus:high"}},
+                           base_text=registry.read_text() + APPROVED_MODEL_PROFILES)
+        fixture.select_launch_account("workers", "codex1")
+        account = accounts.CodexWorkersAccount("codex1", fixture.root / ".codex1")
+        peer = test_stop_resume.ProfileSwitchRevision(self)
+        with (peer.connected((member,)), mock.patch.object(accounts, "check_profile_switch_account", return_value=account)):
+            code, output, errors = self.invoke(["set-model", "producers", "gpt-test", "high", "--member", name])
+            self.assertEqual(code, 0, errors or output)
+            report = cast(set_model.ModelPreview, json.loads(output))
+            self.assertEqual(report.get("status"), "confirmed", report)
+            _ = peer.assert_revision(report.get("operation_id", ""), (member,))
+            published = staff.authority_snapshot().by_id(member.id)
+            assert published is not None
+            self.assertIsInstance(published.run, staff.NoRun)
+
     def test_i1716_named_model_command_resumes_its_open_switch_without_a_request_id(self) -> None:
         from scripts.accounts import moves
         from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES

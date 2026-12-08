@@ -78,7 +78,7 @@ from scripts.agents.stop_results import shutdown_state_root
 
 if TYPE_CHECKING:
     from scripts.accounts.unit_watchdog import RestartFailureNotice
-    from scripts.agents.restart import StopReadArguments
+    from scripts.agents.restart import ProfileSwitchLaunch, ProfileWorkState, StopReadArguments
     from scripts.herdr import worker_panes
     from scripts.notify.push_texts import RenderedPush
     from scripts.production import unit_lookup
@@ -1418,10 +1418,25 @@ class ProfileSwitchRolledBack:
     reason: str
 
 
+type ProfileSwitchResult = ProfileSwitchConfirmed | ProfileSwitchPending | ProfileSwitchRolledBack
+
+
+@dataclass(frozen=True)
+class ProfileSwitchAdmissionRefused(ProfileSwitchPending):
+    pass
+
+
+@dataclass(frozen=True)
+class ProfileSwitchStopped:
+    needs_export: bool
+    start: Callable[[], ProfileSwitchResult]
+
+
 class ProfileSwitchStep(Enum):
     ADMITTED = "admitted"
     FENCED = "fenced"
     STOPPED = "stopped"
+    EXPORTED = "exported"
     PANE_RESERVED = "pane reserved"
     DESTINATION_PROVED = "destination proved"
     WORK_CONFIRMED = "work confirmed"
@@ -1443,6 +1458,12 @@ class ProfileSwitchJournal:
     reason: str = ""
     account_applied: bool = False
     rollback_owner: StaffRow | NoProfileRollbackFence = NoProfileRollbackFence.UNFENCED
+    exported: bool = False
+
+    @property
+    def needs_export(self) -> bool:
+        return (not self.exported and is_test_role(self.source.name)
+                and self.step in (ProfileSwitchStep.STOPPED, ProfileSwitchStep.PANE_RESERVED, ProfileSwitchStep.DESTINATION_PROVED))
 
     @classmethod
     def read(cls, path: Path, source: StaffRow) -> ProfileSwitchJournal:
@@ -1460,7 +1481,7 @@ class ProfileSwitchJournal:
                    ProfileSwitchStep(fields.get("step")), herdr.json_text(fields.get("pane"), "profile switch pane"),
                    herdr.json_text(fields.get("destination"), "profile switch destination"),
                    herdr.json_text(fields.get("reason", ""), "profile switch reason"), fields.get("account_applied") is True,
-                   rollback_owner)
+                   rollback_owner, fields.get("exported") is True)
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1468,6 +1489,8 @@ class ProfileSwitchJournal:
                   "pane": self.pane, "destination": self.destination, "reason": self.reason, "account_applied": self.account_applied}
         if isinstance(self.rollback_owner, staff.StaffRow):
             record["rollback_owner"] = self.rollback_owner.to_json()
+        if self.exported:
+            record["exported"] = True
         write_text_atomic(path, json.dumps(record, sort_keys=True), new_file_mode=0o600)
 
 
@@ -1498,8 +1521,33 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
                    operation: str, revision: str, original: models_registry.LaunchSettings, *,
                    publish_profile: Callable[[], object], verify_profile: Callable[[], None],
                    restore_profile: Callable[[], None], pin_account: bool = False, retain_claim: bool = False
-                   ) -> ProfileSwitchConfirmed | ProfileSwitchPending | ProfileSwitchRolledBack:
-    """Fence one admitted test owner and reconcile its destination and work receipt."""
+                   ) -> ProfileSwitchResult:
+    """Switch one test owner and confirm its continuation."""
+    stopped = stop_profile_switch(row, record, settings, account, operation, revision, original,
+                                  publish_profile=publish_profile, verify_profile=verify_profile,
+                                  restore_profile=restore_profile, pin_account=pin_account, retain_claim=retain_claim)
+    if not isinstance(stopped, ProfileSwitchStopped):
+        return stopped
+    if stopped.needs_export:
+        try:
+            export_profile_switch(operation, (row.id,))
+        except ValueError as error:
+            return ProfileSwitchPending(str(error))
+    return stopped.start()
+
+
+def export_profile_switch(operation: str, members: tuple[staff.StaffId, ...]) -> None:
+    from scripts.backup import state_backup_peer
+
+    state_backup_peer.export_for_switch(operation=operation, members=members)
+
+
+def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_registry.LaunchSettings, account: str,
+                        operation: str, revision: str, original: models_registry.LaunchSettings, *,
+                        publish_profile: Callable[[], object], verify_profile: Callable[[], None],
+                        restore_profile: Callable[[], None], pin_account: bool, retain_claim: bool
+                        ) -> ProfileSwitchStopped | ProfileSwitchResult:
+    """Save the switch journal, fence the owner and prove the source stopped."""
     from scripts.agents import restart
     from scripts.direct import phase_reservation
     from scripts.production import worker_admission
@@ -1536,7 +1584,12 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
                                              started_at=journal.started)
                 journal = replace(journal, source=source)
             journal.save(path)
-        claim = admit_profile_switch(source, request)
+        try:
+            claim = admit_profile_switch(source, request)
+        except ValueError as error:
+            if journal.step is ProfileSwitchStep.ADMITTED:
+                return ProfileSwitchAdmissionRefused(str(error))
+            raise
         if journal.step is ProfileSwitchStep.ADMITTED:
             try:
                 work = cast(restart.ProfileWorkState, json.loads(work_path.read_text(encoding="utf-8")))
@@ -1582,6 +1635,32 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
                 return ProfileSwitchPending("source stop is unproved")
             journal = replace(journal, step=ProfileSwitchStep.STOPPED)
             journal.save(path)
+        return ProfileSwitchStopped(journal.needs_export,
+            lambda: _start_profile_switch(row, record, source, original, operation, path, journal, claim, launch, work,
+                                          restore_profile, retain_claim=retain_claim))
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure,
+            worker_admission.AdmissionRefused, subprocess.SubprocessError) as error:
+        return ProfileSwitchPending(str(error))
+
+
+def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow, original: models_registry.LaunchSettings,
+                          operation: str, path: Path, journal: ProfileSwitchJournal, claim: moves.MemberMoveClaim,
+                          launch: ProfileSwitchLaunch, work: ProfileWorkState, restore_profile: Callable[[], None], *,
+                          retain_claim: bool) -> ProfileSwitchResult:
+    """Start the destination after export and confirm its continuation."""
+    from scripts.agents import restart
+    from scripts.direct import phase_reservation
+    from scripts.production import worker_admission
+
+    before = original.kind
+    settings = launch.settings
+    fenced = journal.source
+    handoff = work.get("berth")
+    try:
+        if journal.needs_export:
+            step = ProfileSwitchStep.EXPORTED if journal.step is ProfileSwitchStep.STOPPED else journal.step
+            journal = replace(journal, step=step, exported=True)
+            journal.save(path)
         current = staff.authority_snapshot().by_id(fenced.id)
         if current is None or not isinstance(fenced.ownership, staff.RecordedOwnership):
             return ProfileSwitchPending("the fenced source is unavailable")
@@ -1596,7 +1675,7 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
         if moves.read_member_move_claims(row.id).admitted != claim:
             return ProfileSwitchPending("the profile move claim changed before destination start")
         client = herdr.Herdr(herdr.shared_session())
-        if journal.step is ProfileSwitchStep.STOPPED:
+        if journal.step in (ProfileSwitchStep.STOPPED, ProfileSwitchStep.EXPORTED):
             pane = restart.profile_switch_pane(launch, client)
             journal = replace(journal, pane=pane, step=ProfileSwitchStep.PANE_RESERVED)
             journal.save(path)

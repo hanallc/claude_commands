@@ -2616,7 +2616,8 @@ def _restore_accepted_catch_up(run: Path, saved: SavedAssignment, paths: Mapping
 
 
 def restore_assignment(run: Path, key: pass_recorder.AssignmentRecoveryKey, saved: SavedAssignment,
-                       paths: Mapping[Path, Path]) -> RestoredAssignment | NoVerifiedRevision | UncertainDispatch:
+                       paths: Mapping[Path, Path], *,
+                       allow_in_place: bool = False) -> RestoredAssignment | NoVerifiedRevision | UncertainDispatch:
     """Relocate one verified assignment without replacing newer delivery evidence."""
     from scripts.direct.pass_record import AssignmentDeliveryState
     from scripts.lib.atomic_file import write_bytes_atomic
@@ -2652,7 +2653,7 @@ def restore_assignment(run: Path, key: pass_recorder.AssignmentRecoveryKey, save
         checkout = _recovery_worktree_file(run, rebound)
         for source, artifact in saved.artifacts.items():
             target = Path(_recovery_path(str(source), paths))
-            if (source == target or target in targets or not _recovery_artifact(run, target)
+            if ((source == target and not allow_in_place) or target in targets or not _recovery_artifact(run, target)
                     or hashlib.sha256(artifact.content).hexdigest() != artifact.sha256):
                 return NoVerifiedRevision("An assignment artifact has an invalid destination or digest")
             targets[target] = artifact
