@@ -34,7 +34,7 @@ from scripts.message.sessions import SessionRecord, UnreadableSessionRecord, rea
 from scripts.production import showrunners
 from scripts.accounts import accounts
 from scripts.accounts.home_test_support import scratch_accounts_config
-from scripts.agents import member_launch
+from scripts.agents import member_launch, remote
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff, fake_unit_host
@@ -831,7 +831,10 @@ class StandaloneLaunchTests(unittest.TestCase):
         configuration = self.enterContext(scratch_accounts_config())
         templates = Path(__file__).resolve().parents[2] / "config"
         _ = copy_config_file_fixture(templates / "script_prompts.conf", configuration / "script_prompts.conf")
-        _ = copy_config_file_fixture(templates / "machines.conf", configuration / "machines.conf")
+        platform = "darwin" if sys.platform == "darwin" else "linux"
+        write_text_atomic(configuration / "machines.conf",
+                          f"aliases=fixture-local\nfixture-local.platform={platform}\n"
+                          f"fixture-local.hosts={remote.local_machine()}\n")
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {"CLAUDE_CONFIG_DIR": ""}))
         self.responses = {"default": {"stdout": json.dumps({"result": {
             "workspaces": [], "workspace": {"workspace_id": "w1"}, "root_pane": {"pane_id": "w1:p1"}, "tab": {"tab_id": "w1:t1"}, "tabs": [], "panes": [],
@@ -1102,7 +1105,7 @@ class StandaloneLaunchTests(unittest.TestCase):
 
     def test_resume_standalone_session_has_no_role_window(self) -> None:
         identity = fixture_runtime_id("registered-session")
-        _ = staff.create_session("solo", identity, staff.SessionLaunchFolder("natedev", self.root),
+        _ = staff.create_session("solo", identity, staff.SessionLaunchFolder(remote.local_machine(), self.root),
                                  staff.SessionHome(self.root / "home/.claude"))
         _ = write_registry(Path(os.environ["MODELS_CONFIG_FILE"]), {"compact_windows": {"session": "300000"}})
         self.destination()
@@ -1166,7 +1169,7 @@ class StandaloneLaunchTests(unittest.TestCase):
         account = self.numbered_account()
         document = self.root / "production.md"
         _ = document.write_text("# Fixture production\n")
-        row = fixture_member("showrunner", name="runner", doc=staff.LiveDoc("natedev", document))
+        row = fixture_member("showrunner", name="runner", doc=staff.LiveDoc(remote.local_machine(), document))
         if retry:
             row = staff.update_current_session(row.current_session, staff.native_id(fixture_runtime_id("original-director")))
         _ = staff.set_home(row.id, staff.SessionHome(account))
@@ -1278,7 +1281,7 @@ class StandaloneLaunchTests(unittest.TestCase):
         self.assertEqual(transcript.read_text(), original)
 
     def test_start_uses_the_qualified_unit_code_mode_setting(self) -> None:
-        from scripts.agents import code_mode, remote
+        from scripts.agents import code_mode
 
         unit = unit_membership("scenic", "rails")
         _ = staff.set_worktree(unit.id, staff.PresentWorktree(remote.local_machine(), self.root), expected=unit.worktree)
