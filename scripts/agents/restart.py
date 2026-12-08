@@ -39,7 +39,7 @@ from scripts.production.development_roles import is_test_role
 from scripts.accounts import accounts, moves
 from scripts.lib import conf, limit_stops, models_registry, nix_env, operation_deadline, session_folder, session_footer, unit_runs, resume_message
 from scripts.lib.atomic_file import create_text_atomic
-from scripts.lib.script_envelope import script_prompt
+from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START, script_prompt
 from scripts.lib.transcripts import codex_transcript_homes, open_transcript, transcript_paths
 from scripts.agents import code_mode, member_account, member_launch, shutdown_record, pane_record
 from scripts.agents.stop_results import StopResult, Stopped, NotRunning, StopFailed, shutdown_state_root
@@ -231,7 +231,9 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
         raise ValueError("profile switches require a continuing test role")
     if isinstance(row.design_claim, staff.DesignWorkerClaim):
         raise ValueError("document jobs keep their launch profile")
-    if isinstance(row.code_mode, staff.CodeMode) and settings.kind != "claude":
+    configuration = models_registry.current_launch_snapshot()
+    mode = code_mode.member_mode(row, record, configuration)
+    if isinstance(mode, staff.CodeMode) and settings.kind != "claude":
         raise ValueError("the current Code Mode role requires Claude")
     machine, directory = shutdown_record.launch_folder(row, record)
     if machine != remote.local_machine():
@@ -244,7 +246,6 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                    else accounts.NamedAccount(label, row.home.path))
     else:
         account = accounts.check_profile_switch_account(settings.kind, label)
-    configuration = models_registry.current_launch_snapshot()
     admission: worker_admission.WorkerStartAllowed | DirectorSwitchAdmission = DirectorSwitchAdmission()
     identity = str(row.current_session) if resume_source else ""
     if row.kind == "worker":
@@ -266,13 +267,13 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                                                   settings=settings, codex_home=home, trust_folder=directory)
             environment, arguments = command.environment, command.arguments
         else:
-            environment = code_mode.launch_environment(row.code_mode, named_account_environment(home))
+            environment = code_mode.launch_environment(mode, named_account_environment(home))
             if row.kind == "producer":
-                arguments = producer_arguments(row.name, settings, configuration, mode=row.code_mode)
+                arguments = producer_arguments(row.name, settings, configuration, mode=mode)
             else:
                 environment["ENABLE_TOOL_SEARCH"] = "true"
-                names = (code_mode.launch_form(row.code_mode, row.name, remote_control=False)
-                         if isinstance(row.code_mode, staff.CodeMode) else ["--remote-control", row.name, "--name", row.name])
+                names = (code_mode.launch_form(mode, row.name, remote_control=False)
+                         if isinstance(mode, staff.CodeMode) else ["--remote-control", row.name, "--name", row.name])
                 arguments = [*names, "--model", settings.model,
                              *(["--effort", settings.effort] if settings.effort else []),
                              *models_registry.compact_window_arguments(row.kind, configuration=configuration),
@@ -355,6 +356,8 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
                                                           herdr.NO_ENVIRONMENT_REMOVALS)
         if isinstance(environment, nix_env.Refused):
             raise ValueError(str(environment))
+        if launch.settings.kind == "claude":
+            code_mode.ensure_launch(environment.env)
         terminal = client.command_terminal(pane)
         configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label(launch.account.label, launch.settings.kind),
             member_launch.ModelId(launch.settings.model), member_launch.Effort(launch.settings.effort), launch.home.path)
@@ -1196,7 +1199,7 @@ class MemberLifecycle(Protocol):
                              ) -> code_mode.TakeoverSourcePane | code_mode.NoTakeoverSourcePane: ...
     def code_mode_opening(self, row: staff.StaffRow, record: staff.StaffSnapshot, folder: Path, home: Path,
                           switch: code_mode.CodeModeSwitch, *, source_pane: code_mode.TakeoverSourcePane |
-                          code_mode.NoTakeoverSourcePane = ...) -> herdr.OpeningPrompt: ...
+                          code_mode.NoTakeoverSourcePane = ..., pause_notice: str = "") -> herdr.OpeningPrompt: ...
     def confirm_director_opening(self, row: staff.StaffRow, pending: code_mode.PendingDirectorOpening,
                                  live: herdr.LiveConversation, client: herdr.Herdr) -> str: ...
     def detach(self, arguments: list[str], task: str, *, program: Path, log: Path | None = None,
@@ -1724,7 +1727,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                         row.kind, session_id=row.current_session, configuration=configuration)]
         role_mode: staff.CodeMode | staff.NoCodeMode = staff.NoCodeMode()
         if kind == "claude" and row.kind in ("unit", "showrunner") and configuration is not None:
-            role_mode = code_mode.role_mode(row.kind, row.name, configuration)
+            role_mode = code_mode.member_mode(row, record, configuration)
         switch = source_switch
         if isinstance(pending, code_mode.DirectorOpeningDelivery) and isinstance(switch, code_mode.ResumeConversation):
             home = pane_launch.config_home(projected, record=record) if projected is not None else row.home
@@ -1792,7 +1795,11 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 raise ValueError(f"{row.name}: the Code Mode takeover requires Claude")
             arguments = [*code_mode.fresh_arguments(arguments), *code_mode.launch_form(mode, row.name, remote_control=False)]
             source_pane_proof = stop_resume.takeover_source_pane(publication)
-            opening = stop_resume.code_mode_opening(row, record, Path(folder), selected_home, switch, source_pane=source_pane_proof)
+            pause_notice = (opening.text.removeprefix(SCRIPT_ENVELOPE_START).removesuffix(SCRIPT_ENVELOPE_END).strip()
+                            if isinstance(opening, herdr.OpeningPrompt) and takeover_mode is PendingTakeoverMode.STANDARD
+                            else "")
+            opening = stop_resume.code_mode_opening(row, record, Path(folder), selected_home, switch,
+                                                     source_pane=source_pane_proof, pause_notice=pause_notice)
         elif isinstance(pending, code_mode.PendingDirectorOpening):
             saved_transcript = transcript_paths(pending.home / "projects", f"*/{pending.session}.jsonl")
             selector = "--resume" if saved_transcript else "--session-id"

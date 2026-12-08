@@ -23,7 +23,7 @@ START_SCREEN_KEYS = ("codeModeCaveatsAcceptedV1", "codeModeAutoModeCaveatAccepte
 DEFAULT_MODE = staff.NoCodeMode()
 
 
-def role_mode(role: str, instance: str, configuration: LaunchModelConfiguration) -> staff.CodeMode | staff.NoCodeMode:
+def role_mode(role: str, instance: tuple[str, ...], configuration: LaunchModelConfiguration) -> staff.CodeMode | staff.NoCodeMode:
     """Read the Code Mode setting for a Claude director."""
     from scripts.lib import models_registry
 
@@ -38,6 +38,17 @@ def role_mode(role: str, instance: str, configuration: LaunchModelConfiguration)
         print(f"anomaly: {setting.key}: expected true or false, got {setting.value!r}. Code Mode is off.",
               file=sys.stderr)
     return DEFAULT_MODE
+
+
+def member_mode(row: staff.StaffRow, record: staff.StaffSnapshot, configuration: LaunchModelConfiguration
+                ) -> staff.CodeMode | staff.NoCodeMode:
+    """Read the setting for a staff row at its role address."""
+    if row.kind == "unit":
+        parent = record.parent_of(row)
+        instance = (parent.name, row.name) if parent is not None else ()
+    else:
+        instance = (row.name,)
+    return role_mode(row.kind, instance, configuration)
 
 
 @dataclass(frozen=True)
@@ -140,12 +151,18 @@ def switch_for(row: staff.StaffRow, home: staff.SessionHome | staff.HomeUnknown,
     """Convert a director in Code Mode with a proved ordinary transcript."""
     if not isinstance(mode, staff.CodeMode) or row.kind not in ("unit", "showrunner"):
         return ResumeConversation.CURRENT
+    return session_switch(row.current_session, home)
+
+
+def session_switch(session: str, home: staff.SessionHome | staff.HomeUnknown
+                   ) -> CodeModeSwitch | ResumeConversation | TranscriptUnavailable:
+    """Check if a Code Mode launch must replace the source conversation."""
     try:
-        path = _saved_transcript(row.current_session, (home.path,) if isinstance(home, staff.SessionHome) else ())
+        path = _saved_transcript(session, (home.path,) if isinstance(home, staff.SessionHome) else ())
     except OSError as error:
         return TranscriptUnavailable(str(error))
     if path is None:
-        return TranscriptUnavailable(f"no transcript for {row.current_session}")
+        return TranscriptUnavailable(f"no transcript for {session}")
     saved = transcript_mode(path)
     if isinstance(saved, TranscriptUnavailable):
         return TranscriptUnavailable(f"{path}: {saved.reason}")

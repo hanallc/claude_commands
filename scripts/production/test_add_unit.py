@@ -30,7 +30,8 @@ from uuid import UUID
 from unittest.mock import call, patch
 from zoneinfo import ZoneInfo
 
-from scripts.agents import member_launch
+from scripts.accounts import accounts
+from scripts.agents import code_mode, member_launch, remote
 from scripts.production import add_unit
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.test_add_unit_accounts import PILOT_PROFILE, pilot_cli, prepare_pilot_launch
@@ -92,6 +93,36 @@ class NativeClaudeUnitTests(StaffTestCase):
         write_text_atomic(pending, json.dumps({"session_id": native, "prompt": text,
             "config_dir": str(self.root), "launched_at": LAUNCHED_AT.isoformat()}))
         return request, marked, pending, native, text
+
+    def test_resume_starts_a_code_mode_takeover_on_the_same_unit_row(self) -> None:
+        request, _, pending, source, prompt = self.pending_opening_fixture()
+        row = fixture_member("unit", name="alpha", parent=request.production.owner.id, runtime_id=source,
+                             worktree=staff.PresentWorktree(remote.local_machine(), self.root))
+        request = add_unit.UnitLaunch(production=request.production, branch=request.branch, worktree=self.root,
+            plan=request.plan, port=request.port, session=add_unit.ResumedSession(source, self.root),
+            timeout=5, identity=request.identity)
+        home = self.root / "unit-account"
+        transcript = home / "projects" / "fixture" / f"{source}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        write_text_atomic(transcript, '{"type":"repl-mode","replMode":false}\n')
+        write_text_atomic(home / ".claude.json", "{}\n")
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf",
+                           {"roles": {"unit.demo/alpha.code_mode": "true"}}, update=True)
+        fresh = fixture_runtime_id("unit-takeover")
+        backend = ClaudeBackendFixture(fresh, home)
+        with (patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
+              patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", side_effect=backend.launch)):
+            outcome = add_unit.launch_session(request, add_unit.director_agent(request), prompt,
+                                             accounts.NamedAccount("claude2", home))
+        self.assertIsInstance(outcome, herdr.PromptSubmitted)
+        self.assertEqual(backend.environment[code_mode.CODE_MODE_ENV], "1")
+        self.assertNotIn("--resume", backend.arguments)
+        self.assertNotIn("--remote-control", backend.arguments)
+        admitted = backend.before_opening.by_id(row.id)
+        assert admitted is not None
+        self.assertEqual(admitted.current_session, fresh)
+        self.assertEqual(admitted.code_mode, staff.NoCodeMode())
+        self.assertFalse(pending.exists())
 
     def test_pending_unit_with_empty_composer_reports_manual_recovery(self) -> None:
         request, marked, pending, _native, _text = self.pending_opening_fixture()
@@ -1176,7 +1207,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                         "roles": {
                             "unit.i1716-00e4a339-5-sibling": "codex:gpt-test:high",
                             "unit.code_mode": "true",
-                            f"unit.{name}.code_mode": "false",
+                            f"unit.{self.production_name}/{name}.code_mode": "false",
                         },
                     })
                     (self.state / "claude-arguments.jsonl").unlink()

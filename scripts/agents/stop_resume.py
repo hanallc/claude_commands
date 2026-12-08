@@ -188,9 +188,14 @@ def _unit_takeover_opening(row: StaffRow, record: StaffSnapshot, folder: Path) -
     return f"You are the {row.name} unit director{production}. Read ~/.claude/commands/{command_file}.md."
 
 
+def _takeover_text(opening: str, session: str, transcript: Path, run: str) -> str:
+    return (f"{opening}\nTake over session {session}. Transcript {transcript}. Run folder {run}. "
+            "Continue as after compaction. Follow ~/.claude/docs/direct/restart_takeover.md.")
+
+
 def code_mode_opening(row: StaffRow, record: StaffSnapshot, folder: Path, home: Path, switch: code_mode.CodeModeSwitch, *,
                       source_pane: code_mode.TakeoverSourcePane | code_mode.NoTakeoverSourcePane =
-                      code_mode.NoTakeoverSourcePane.CURRENT) -> herdr.OpeningPrompt:
+                      code_mode.NoTakeoverSourcePane.CURRENT, pause_notice: str = "") -> herdr.OpeningPrompt:
     """Bind the new session before sending its role opening."""
     if row.kind == "unit":
         opening = _unit_takeover_opening(row, record, folder)
@@ -199,10 +204,9 @@ def code_mode_opening(row: StaffRow, record: StaffSnapshot, folder: Path, home: 
     else:
         raise ValueError(f"{row.name}: the staff row has no director opening")
     run = str(row.run.path) if isinstance(row.run, staff.OpenRun) else "none"
-    text = (f"{opening}\nTake over session {row.current_session}. Transcript {switch.transcript}. Run folder {run}. "
-            "Continue as after compaction. Follow ~/.claude/docs/direct/restart_takeover.md.")
+    text = _takeover_text(opening, row.current_session, switch.transcript, run)
     if isinstance(row.paused, staff.Paused):
-        text += "\n" + paused_message(row.paused)
+        text += "\n" + (pause_notice or paused_message(row.paused))
     since = datetime.now(timezone.utc)
     path = _director_opening_path(row)
 
@@ -231,6 +235,41 @@ def code_mode_opening(row: StaffRow, record: StaffSnapshot, folder: Path, home: 
         _ = pane_launch.staff_admitted(admitted)
 
     return herdr.OpeningPrompt(text, herdr.SessionTranscript(home, ""), publish)
+
+
+def director_resume_opening(row: StaffRow | None, record: StaffSnapshot, folder: Path, home: Path,
+                            session: str, opening: herdr.OpeningPrompt) -> herdr.OpeningPrompt:
+    """Prepare the opening for a director that resumes in Code Mode."""
+    if row is not None:
+        if row.current_session != session:
+            raise ValueError(f"{row.name}: the saved conversation changed before launch")
+        if _takeover_pending(row):
+            raise OSError(f"{row.name}: a takeover remains pending. Run agents resume {row.id}.")
+    source_home = row.home if row is not None and isinstance(row.home, staff.SessionHome) else staff.SessionHome(home)
+    switch = code_mode.session_switch(session, source_home)
+    if isinstance(switch, code_mode.TranscriptUnavailable):
+        raise OSError(" ".join(switch.reason.splitlines()))
+    if isinstance(switch, code_mode.ResumeConversation):
+        return opening
+    if row is None:
+        return replace(opening, text=_takeover_text(opening.text, session, switch.transcript, "none"),
+                       transcript=herdr.SessionTranscript(home, ""))
+    publication = pane_record.publication_for_session(session, record=record)
+    takeover = code_mode_opening(row, record, folder, home, switch, source_pane=takeover_source_pane(publication))
+
+    def publish(transcript: herdr.SessionTranscript) -> None:
+        _ = takeover.before_prompt(transcript)
+        _ = opening.before_prompt(transcript)
+
+    return replace(takeover, before_prompt=publish)
+
+
+def confirm_resume_opening(row: StaffRow | None, text: str, outcome: herdr.PromptSubmitted) -> None:
+    """Clear the saved takeover after the launcher proves the opening."""
+    if row is not None and outcome.publication_error is None:
+        pending = pending_director_opening(row)
+        if isinstance(pending, code_mode.PendingDirectorOpening) and pending.text == text:
+            pending.confirm()
 
 
 class DirectorTakeoverCursor(herdr.TranscriptCursor):
@@ -2145,9 +2184,8 @@ def _pane_environment(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
         names = _resume_names.get()
         record = (LaunchNames.read() if isinstance(names, LaunchNamesNotRead) else names).tab_record
         row = record.by_member_reference(pane_launch.reference_id(entry))
-        if (isinstance(_move_resume.get(), ResumeOutsideMove) and configuration is not None
-                and row is not None and row.kind in ("unit", "showrunner")):
-            mode = code_mode.role_mode(row.kind, row.name, configuration)
+        if configuration is not None and row is not None and row.kind in ("unit", "showrunner"):
+            mode = code_mode.member_mode(row, record, configuration)
         if isinstance(mode, staff.NoCodeMode):
             mode = pane_record.claude_resume_mode(entry, record)
         environment = code_mode.launch_environment(mode, environment)
@@ -2795,10 +2833,11 @@ def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_la
                             began: float) -> ResumeResult | ResumeInPane:
     identity = row.current_session
     switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT
-    if (isinstance(_move_resume.get(), ResumeOutsideMove) and kind == "claude"
-            and configuration is not None and row.kind in ("unit", "showrunner") and not pending):
-        home = pane_launch.config_home(entry, record=record) if entry is not None else row.home
-        mode = code_mode.role_mode(row.kind, row.name, configuration)
+    director = kind == "claude" and row.kind in ("unit", "showrunner")
+    mode = (code_mode.member_mode(row, record, configuration)
+            if director and configuration is not None else staff.NoCodeMode())
+    if entry is not None and isinstance(mode, staff.CodeMode) and not pending:
+        home = pane_launch.config_home(entry, record=record)
         reading = code_mode.switch_for(row, home, mode)
         if isinstance(reading, code_mode.TranscriptUnavailable):
             return ResumeFailed(identity, " ".join(reading.reason.splitlines()))
@@ -2827,8 +2866,8 @@ def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_la
                          worker_scope=restart.WorkerRestartScope.SELECTED_ROWS)
     else:
         pane = start_row(row, record, client, target_account=to)
-    if replacing or (isinstance(row.code_mode, staff.CodeMode) and isinstance(move, MoveResume)):
-        current = staff.by_id(row.id)
+    if replacing or isinstance(mode, staff.CodeMode):
+        current = staff.authority_snapshot().by_id(row.id)
         if current is None:
             return ResumeFailed(identity, f"{row.name}: the new session binding is unavailable")
         identity = current.current_session
@@ -3013,8 +3052,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             kind = pane_launch.saved_kind(entry)
         else:
             kind = pane_launch.current_kind(row) if row is not None else "claude"
-        if (isinstance(move, ResumeOutsideMove) and kind == "claude"
-                and row is not None and row.kind in ("unit", "showrunner")):
+        if kind == "claude" and row is not None and row.kind in ("unit", "showrunner"):
             configuration = models_registry.optional_launch_snapshot()
         codex_launch = _paused_codex_move_launch(row, kind, (to or "") if paused_move else "")
         if entry is None and row is not None and not pending and isinstance(codex_launch, member_launch.ConfiguredLaunch):

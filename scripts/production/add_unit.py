@@ -1347,9 +1347,10 @@ def submit_codex_director(pane: VerifiedDirectorPane, text: str, at: datetime, t
 
 def unit_launch_mode(request: UnitLaunch, configuration: models_registry.LaunchModelConfiguration
                      ) -> staff.CodeMode | staff.NoCodeMode:
-    if isinstance(request.code_mode, staff.CodeMode) or isinstance(request.session, ResumedSession):
+    if (isinstance(request.code_mode, staff.CodeMode)
+            or isinstance(request.session, ResumedSession) and isinstance(request.session.handoff, AttachRunningSession)):
         return request.code_mode
-    return code_mode.role_mode("unit", request.identity.unit, configuration)
+    return code_mode.role_mode("unit", (request.production.name, request.identity.unit), configuration)
 
 
 def require_claude_director(request: UnitLaunch, transcript: herdr.SessionTranscript,
@@ -1488,6 +1489,7 @@ def launch_session(
 ) -> herdr.PromptSubmitOutcome:
     """Start the selected director in a tab of the shared Herdr session."""
     from scripts.accounts import accounts
+    from scripts.agents import stop_resume
     from scripts.agents.launch_names import LaunchNames
     from scripts.whoami.account import named_account_environment
 
@@ -1525,8 +1527,9 @@ def launch_session(
             _ = environment.pop(key, None)
     else:
         environment.update(named_account_environment(selected.dir))
+    record = staff.initial_snapshot()
     if owner is None:
-        owner = staff.initial_snapshot().by_id(staff.StaffId(request.unit_id))
+        owner = record.by_id(staff.StaffId(request.unit_id))
     configured = (intent.launch() if isinstance(intent, member_launch.UnitLaunchIntent) else
                   member_launch.configured_launch(owner.id) if owner is not None and owner.kind == "unit"
                   else member_launch.director_launch("unit"))
@@ -1546,7 +1549,6 @@ def launch_session(
     mode = unit_launch_mode(request, configuration)
     if isinstance(mode, staff.CodeMode):
         environment = code_mode.launch_environment(mode, environment)
-        code_mode.ensure_launch(environment)
     elif (isinstance(intent, member_launch.NoUnitLaunchIntent)
           or isinstance(read_pilot_approval(launch_intent_path(request)), NoPilotLaunch)):
         arguments.extend(["--remote-control", session_name])
@@ -1559,26 +1561,45 @@ def launch_session(
         at = launched_at or datetime.now(UTC)
         fields = {
             "session_id": transcript.session_id, "unit_type": request.unit_type,
-            "prompt": prompt, "launched_at": at.isoformat(),
+            "prompt": opening.text, "launched_at": at.isoformat(),
         }
         launched_in_code_mode = isinstance(mode, staff.CodeMode)
         if launched_in_code_mode:
             fields["code_mode"] = "true"
+        if opening is not source_opening:
+            fields["takeover"] = "true"
         write_text_atomic(pending, json.dumps(fields) + "\n")
         publish_unit_director(request, transcript, request.unit_type, at, intent,
                               launched_in_code_mode=launched_in_code_mode)
 
+    opening = herdr.OpeningPrompt(prompt, herdr.SessionTranscript(selected.dir, session_id), published)
+    source_opening = opening
+    director_owner = None
+    if (isinstance(mode, staff.CodeMode) and isinstance(request.session, ResumedSession)
+            and isinstance(request.session.handoff, ResumeStoppedSession)):
+        candidate = record.by_current_session(session_id)
+        if (candidate is not None and candidate.kind == "unit" and candidate.name == request.unit_id
+                and candidate.parent == staff.ReportsTo(request.production.owner.id)):
+            director_owner = candidate
+        opening = stop_resume.director_resume_opening(director_owner, record, request.session_cwd, selected.dir,
+                                                      session_id, opening)
+        if opening is not source_opening:
+            arguments = [*code_mode.fresh_arguments(arguments), "-n", session_name]
+    if isinstance(mode, staff.CodeMode):
+        code_mode.ensure_launch(environment)
     host = herdr.shared_session()
     _ = herdr.start_server(host, timeout_ms)
     production = request.production
     launched = herdr.launch_agent(host, production.name,
         session_name, str(request.session_cwd), environment, kind="claude", agent=host_session_name(request),
-        agent_arguments=arguments, opening=herdr.OpeningPrompt(prompt, herdr.SessionTranscript(selected.dir, session_id), published),
+        agent_arguments=arguments, opening=opening,
         timeout_ms=timeout_ms, configured=configured)
     if isinstance(launched, herdr.nix_env.Refused):
         raise Refusal(launched.reason)
     outcome = launched.outcome
     if isinstance(outcome, herdr.PromptSubmitted) and outcome.publication_error is None:
+        if opening is not source_opening:
+            stop_resume.confirm_resume_opening(director_owner, opening.text, outcome)
         pending.unlink(missing_ok=True)
     return outcome if isinstance(outcome, (herdr.PromptSubmitted, herdr.PromptNotSubmitted)) else herdr.PromptNotSubmitted("launcher returned no submit proof")
 
@@ -1653,7 +1674,11 @@ def finish_opening(request: UnitLaunch, marked: LabeledSessionFound, *,
         place = marked.unit.place
         opening = herdr.OpeningPrompt(fields["prompt"], transcript, may_type=False)
         outcome = herdr.Herdr(place.session).submit_opening_prompt(place.pane, opening, at, int(request.timeout * 1000))
-    if outcome.state == "confirmed" and outcome.publication_error is None:
+    if isinstance(outcome, herdr.PromptSubmitted) and outcome.publication_error is None:
+        if fields.get("takeover") == "true":
+            from scripts.agents import stop_resume
+
+            stop_resume.confirm_resume_opening(staff.by_current_session(transcript.session_id), fields["prompt"], outcome)
         pending.unlink(missing_ok=True)
     return outcome
 

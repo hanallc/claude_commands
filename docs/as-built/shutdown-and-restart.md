@@ -1166,9 +1166,9 @@ The record holds only rows that a restart starts:
 - `worker.not_restored` names that worker: a Codex worker in no-worker mode, or a worker with no active dispatch and no detached run.
 - `restart` removes a saved id with no staff row or a saved worker that `worker.not_restored` names.
 - Set `showrunner.code_mode=true` or `unit.code_mode=true` in `[roles]` in `models.conf` to enable Code Mode for that Claude role.
-  An instance setting such as `unit.cargo-liner.code_mode=false` overrides the role setting.
+  An instance setting such as `unit.scenic/rails.code_mode=false` overrides the role setting for that unit.
   Code Mode starts omit Remote Control.
-- Restart, resume, reboot, watchdog recovery, and manual Herdr resume use the role setting.
+- Director starts, restarts, resumes, and account moves use the role setting.
   A Code Mode conversation keeps its session ID.
   When the setting is true, an ordinary conversation starts a new Code Mode session on the same staff row.
   The opening prompt names the old session, its transcript, and the run folder.

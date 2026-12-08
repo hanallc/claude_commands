@@ -205,7 +205,7 @@ def _launch(verb: str, arguments: list[str]) -> int:
             configuration = models_registry.optional_launch_snapshot(prepared.env)
             prepared = replace(prepared, model_configuration=configuration)
             if owner is not None and is_director:
-                mode = code_mode.role_mode(owner.kind, owner.name, configuration)
+                mode = code_mode.member_mode(owner, record, configuration)
             if member is not None and member.kind != "session":
                 claude_arguments.extend(models_registry.compact_window_arguments(
                     member.kind, session_id=options.session_id, configuration=configuration))
@@ -268,6 +268,25 @@ def _launch(verb: str, arguments: list[str]) -> int:
                 launched = herdr.launch_prepared_agent(shared, herdr.NewTab(name, name), prepared,
                     kind="claude", agent=name, agent_arguments=claude_arguments, opening=opening, timeout_ms=90_000,
                     configured=configured)
+    elif owner is not None and owner.kind == "unit":
+        prepared = herdr.prepare_session_environment("", str(folder), pane_environment, frozenset(unset_variables))
+        if isinstance(prepared, herdr.nix_env.Refused):
+            raise herdr_types.HerdrFailure(prepared.reason)
+        configuration = models_registry.optional_launch_snapshot(prepared.env)
+        mode = code_mode.member_mode(owner, record, configuration)
+        environment = code_mode.launch_environment(mode, prepared.env)
+        unset = prepared.unset_environment
+        if isinstance(mode, staff.CodeMode):
+            code_mode.ensure_launch(environment)
+            claude_arguments = code_mode.fresh_arguments(claude_arguments)
+            unset -= {code_mode.CODE_MODE_ENV}
+        else:
+            unset |= {code_mode.CODE_MODE_ENV}
+        prepared = replace(prepared, env=environment, unset_environment=unset, model_configuration=configuration)
+        claude_arguments.extend(["-n", name])
+        launched = herdr.launch_prepared_agent(shared, herdr.NewTab(name, name), prepared,
+            kind="claude", agent=name, agent_arguments=claude_arguments, opening=opening, timeout_ms=90_000,
+            configured=configured)
     else:
         claude_arguments.extend(["-n", name])
         launched = herdr.launch_agent(shared, name, name, str(folder), pane_environment,

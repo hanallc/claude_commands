@@ -40,13 +40,32 @@ class CodeModeTests(unittest.TestCase):
             encoding="utf-8",
         )
         configuration = models_registry.launch_snapshot({"MODELS_CONFIG_FILE": str(path), "HOME": str(self.home)})
-        self.assertEqual(code_mode.role_mode("unit", "other", configuration), staff.CodeMode())
-        self.assertEqual(code_mode.role_mode("unit", "cargo-liner", configuration), staff.NoCodeMode())
-        self.assertEqual(code_mode.role_mode("showrunner", "demo", configuration), staff.NoCodeMode())
-        self.assertEqual(code_mode.role_mode("producer", "demo", configuration), staff.NoCodeMode())
+        self.assertEqual(code_mode.role_mode("unit", ("other",), configuration), staff.CodeMode())
+        self.assertEqual(code_mode.role_mode("unit", ("cargo-liner",), configuration), staff.NoCodeMode())
+        self.assertEqual(code_mode.role_mode("showrunner", ("demo",), configuration), staff.NoCodeMode())
+        self.assertEqual(code_mode.role_mode("producer", ("demo",), configuration), staff.NoCodeMode())
         with redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(code_mode.role_mode("unit", "invalid", configuration), staff.NoCodeMode())
+            self.assertEqual(code_mode.role_mode("unit", ("invalid",), configuration), staff.NoCodeMode())
         self.assertIn("unit.invalid.code_mode: expected true or false", errors.getvalue())
+
+    def test_unit_addresses_use_the_production_and_unit_names(self) -> None:
+        path = self.home / "models.conf"
+        _ = path.write_text("[roles]\nunit.code_mode=true\nunit.rails.code_mode=false\n"
+                            + "unit.scenic/rails.code_mode=false\n", encoding="utf-8")
+        configuration = models_registry.launch_snapshot({"MODELS_CONFIG_FILE": str(path), "HOME": str(self.home)})
+        scenic = staff.StaffId("scenic")
+        other = staff.StaffId("other")
+        first = staff.StaffId("first")
+        second = staff.StaffId("second")
+        scenic_unit = staff.StaffRow(first, "unit", "rails", staff.ReportsTo(scenic), current_session=first)
+        other_unit = staff.StaffRow(second, "unit", "rails", staff.ReportsTo(other), current_session=second)
+        record = staff.StaffSnapshot((
+            staff.StaffRow(scenic, "showrunner", "scenic", staff.STAFF_ROOT, current_session=scenic),
+            staff.StaffRow(other, "showrunner", "other", staff.STAFF_ROOT, current_session=other),
+            scenic_unit, other_unit,
+        ))
+        self.assertEqual(code_mode.member_mode(scenic_unit, record, configuration), staff.NoCodeMode())
+        self.assertEqual(code_mode.member_mode(other_unit, record, configuration), staff.CodeMode())
 
     def test_last_mode_entry_wins_over_the_last_tool(self) -> None:
         for enabled in (True, False):

@@ -6110,18 +6110,41 @@ class CodeModeTakeoverTests(RestartTestCase):
             parent = fixture_member("showrunner", name="takeover-parent", doc=document)
             row = fixture_member(kind, name="takeover", parent=parent.id,
                                  worktree=staff.PresentWorktree(remote.local_machine(), self.folder))
+            instance = f"{parent.name}/{row.name}"
         else:
             row = fixture_member(kind, name="takeover", doc=document)
+            instance = row.name
         _ = staff.set_home(row.id, staff.SessionHome(self.account))
         _ = staff.set_run(row.id, staff.OpenRun(self.run_dir))
         transcript = self.transcript(row.current_session)
         transcript.parent.mkdir(parents=True)
         write_text_atomic(transcript, '{"type":"repl-mode","replMode":false}\n')
-        _ = write_registry(models_registry.registry_path(), {"roles": {f"{kind}.{row.name}.code_mode": "true"}},
+        _ = write_registry(models_registry.registry_path(), {"roles": {f"{kind}.{instance}.code_mode": "true"}},
                            update=True)
         current = staff.by_id(row.id)
         assert current is not None
         return current
+
+    def test_profile_switch_uses_the_role_setting_for_claude(self) -> None:
+        name = "i1716-00e4a339-5-profile-switch"
+        row = fixture_member("showrunner", name=name, doc=staff.LiveDoc(remote.local_machine(), self.document))
+        account = accounts.NamedAccount("claude2", self.account)
+        claude = models_registry.LaunchSettings("claude", "opus", "high", "")
+        codex = models_registry.LaunchSettings("codex", "gpt-test", "high", "")
+        key = f"showrunner.{name}.code_mode"
+        _ = write_registry(models_registry.registry_path(), {"roles": {key: "true"}}, update=True)
+        with (patch.object(shutdown_record, "launch_folder", return_value=(remote.local_machine(), self.folder)),
+              patch.object(accounts, "check_profile_switch_account", return_value=account)):
+            with self.assertRaisesRegex(ValueError, "Code Mode role requires Claude"):
+                _ = restart.prepare_profile_switch(row, staff.initial_snapshot(), codex, "codex2", "fixture")
+            launch = restart.prepare_profile_switch(row, staff.initial_snapshot(), claude, "claude2", "fixture")
+            self.assertEqual(launch.environment[code_mode.CODE_MODE_ENV], "1")
+            self.assertNotIn("--remote-control", launch.arguments)
+            _ = write_registry(models_registry.registry_path(), {"roles": {key: "false"}}, update=True)
+            row = staff.set_code_mode(row.id)
+            normal = restart.prepare_profile_switch(row, staff.initial_snapshot(), claude, "claude2", "fixture")
+            self.assertNotIn(code_mode.CODE_MODE_ENV, normal.environment)
+            self.assertIn("--remote-control", normal.arguments)
 
     def transcript(self, identity: str) -> Path:
         return self.account / "projects" / worktree_links.project_folder(self.folder) / f"{identity}.jsonl"

@@ -26,7 +26,7 @@ from uuid import UUID, uuid4
 
 from scripts.accounts import accounts, role_map, worker_names
 from scripts.agents import code_mode, member_launch, pane_record, worker_lifecycle
-from scripts.production import add_showrunner
+from scripts.production import add_showrunner, add_unit
 from scripts.production.production_doc import ProductionDocument, read_new_production, read_production
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.production import showrunners
@@ -65,6 +65,33 @@ class RoleCodeModeUnitTests(AddUnitTestCase):
 
 
 class NativeClaudeShowrunnerTests(StaffTestCase):
+    def test_resume_starts_a_code_mode_takeover_on_the_same_showrunner_row(self) -> None:
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
+        document = self.root / "demo-production.md"
+        _ = document.write_text("# Demo production\n")
+        row = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document))
+        home = self.root / "showrunner-account"
+        transcript = home / "projects" / "fixture" / f"{row.current_session}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        write_text_atomic(transcript, '{"type":"repl-mode","replMode":false}\n')
+        write_text_atomic(home / ".claude.json", "{}\n")
+        fresh = fixture_runtime_id("showrunner-takeover")
+        backend = ClaudeBackendFixture(fresh, home)
+        models = write_registry(self.root / "models.conf", {"roles": {"showrunner.demo.code_mode": "true"}})
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models), "MODELS_LAUNCH_CONFIGURATION": "",
+                                     "SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
+              patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", side_effect=backend.launch)):
+            outcome = add_showrunner.launch(read_production("demo"), "", "", row.current_session, self.root,
+                                             accounts.NamedAccount("claude1", home))
+        self.assertIsInstance(outcome, herdr.PromptSubmitted)
+        self.assertEqual(backend.environment[code_mode.CODE_MODE_ENV], "1")
+        self.assertNotIn("--resume", backend.arguments)
+        self.assertNotIn("--remote-control", backend.arguments)
+        admitted = backend.before_opening.by_id(row.id)
+        assert admitted is not None
+        self.assertEqual(admitted.current_session, fresh)
+        self.assertEqual(admitted.code_mode, staff.NoCodeMode())
+
     def test_resume_uses_the_row_name_after_rename_and_conversation_change(self) -> None:
         _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "demo-production.md"
@@ -126,6 +153,24 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
 
 
 class AddShowrunnerTests(AddShowrunnerFixture):
+    def test_new_named_claude_showrunner_admits_without_remote_control_in_code_mode(self) -> None:
+        name = "i1716-00e4a339-5-child-code-mode"
+        home = Path(self.env["HOME"]) / ".claude2"
+        registry = write_registry(self.root / "director-models.conf", {"roles": {
+            f"showrunner.{name}.model": "claude:opus:high", f"showrunner.{name}.code_mode": "true",
+        }})
+        self.env.update({"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""})
+        _ = self.doc(name)
+        identity = fixture_runtime_id(name)
+        self.starts(identity, registers=name)
+        with patch.object(add_unit, "prove_claude_director") as prove:
+            result = self.run_command(name)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        prove.assert_called_once_with(herdr.SessionTranscript(home, identity),
+                                      models_registry.LaunchSettings("claude", "opus", "high", ""), 90, bridge=False)
+        args, = self.claude_arguments()
+        self.assertNotIn("--remote-control", args)
+
     def test_a_named_codex_child_uses_its_native_home_and_profile(self) -> None:
         cases: tuple[tuple[str, herdr.PromptNotSubmitted | None, list[bool]], ...] = (
             ("ready", None, [True]),

@@ -7184,7 +7184,7 @@ class StopResumeTests(unittest.TestCase):
         _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
         home = self.root / ".claude3"
         row = self.paused_move_unit(home)
-        _ = write_registry(models_registry.registry_path(), {"roles": {f"unit.{row.name}.code_mode": "true"}},
+        _ = write_registry(models_registry.registry_path(), {"roles": {f"unit.demo/{row.name}.code_mode": "true"}},
                            update=True)
         source = home / "projects/fixture" / f"{row.current_session}.jsonl"
         _ = source.write_text('{"type":"repl-mode","replMode":false}\n', encoding="utf-8")
@@ -7312,6 +7312,48 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(command[command.index("exec") + 1], "claude4")
         self.assertEqual(command[command.index("--resume") + 1], row.current_session)
         self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["requested", "confirmed"])
+
+    def test_move_checks_the_replacement_identity_with_or_without_a_saved_pane(self) -> None:
+        for saved_pane in (True, False):
+            with self.subTest(saved_pane=saved_pane), ExitStack() as scope:
+                case = set_up_fixture(scope.callback, StopResumeTests())
+                case.check_move_starts_role_takeover(saved_pane)
+
+    def check_move_starts_role_takeover(self, saved_pane: bool) -> None:
+        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
+        document = self.root / "production.md"
+        _ = document.write_text("# Fixture production\n")
+        source = self.entry["session_id"]
+        row = fixture_member("showrunner", name="alpha", runtime_id=source,
+                             doc=staff.LiveDoc(remote.local_machine(), document))
+        home = self.root / ".claude3"
+        row = staff.set_home(row.id, staff.SessionHome(home))
+        transcript = home / "projects" / "fixture" / f"{source}.jsonl"
+        _ = transcript.write_text('{"type":"repl-mode","replMode":false}\n')
+        _ = write_registry(models_registry.registry_path(), {"roles": {"showrunner.alpha.code_mode": "true"}},
+                           update=True)
+        fresh = staff.native_id(fixture_runtime_id("move-code-mode-takeover"))
+
+        def start(member: staff.StaffRow, record: staff.StaffSnapshot, _client: herdr.Herdr, *,
+                  target_account: str, configuration: models_registry.LaunchModelConfiguration,
+                  source_switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT,
+                  **_options: object) -> str:
+            self.assertEqual(member.id, row.id)
+            self.assertEqual(target_account, "claude4")
+            self.assertEqual(code_mode.member_mode(member, record, configuration), staff.CodeMode())
+            self.assertEqual(source_switch, code_mode.CodeModeSwitch(transcript) if saved_pane else code_mode.ResumeConversation.CURRENT)
+            _ = staff.update_current_session(row.current_session, fresh, home=staff.SessionHome(self.root / ".claude4"))
+            self.launched.add(fresh)
+            return "w1:p2"
+
+        with ExitStack() as scope:
+            if not saved_pane:
+                _ = scope.enter_context(patch.object(pane_record, "publication_for_session", return_value=None))
+            started = scope.enter_context(patch.object(restart, "start_row", side_effect=start))
+            result = stop_resume.move(row.id, "claude4", why="account move")
+        self.assertEqual(result, stop_resume.ClaudeUp(fresh, "w1:p2", "claude4"), repr(result))
+        started.assert_called_once()
+        self.start.assert_not_called()
 
         for backend, source, target, route in (
                 ("claude", "claude3", "claude4", "move"),
