@@ -2134,6 +2134,7 @@ class LocalUnitOutcome(TypedDict):
     work_kept: NotRequired[bool]
     active_retry: NotRequired[bool]
     publication_required: NotRequired[bool]
+    copy_cleanup_required: NotRequired[bool]
     retirement_removal: NotRequired[object]
 
 
@@ -2221,6 +2222,11 @@ def unit_remote_command(action: str, row: staff.StaffRow, record: staff.StaffSna
             if not isinstance(required, bool):
                 raise ValueError("remote command did not classify the checkout publication")
             result["publication_required"] = required
+        if action == RetirementRun.CHECK.value and "copy_cleanup_required" in fields:
+            copy_cleanup_required = fields["copy_cleanup_required"]
+            if not isinstance(copy_cleanup_required, bool):
+                raise ValueError("remote command did not classify copy cleanup")
+            result["copy_cleanup_required"] = copy_cleanup_required
         if action == "retired-remove" and status == 0:
             result["retirement_removal"] = fields.get("retirement_removal")
         result["code"] = status
@@ -2317,7 +2323,7 @@ def require_retirement_production(row: staff.StaffRow, parent: staff.StaffRow, m
 
 
 def retire_remote_unit(row: staff.StaffRow, record: staff.StaffSnapshot, fields: dict[str, object],
-                       *, run: RetirementRun) -> RetirementResult:
+                       *, run: RetirementRun) -> tuple[RetirementResult, bool]:
     settings = conf.read("production")
     location = row.worktree
     if isinstance(location, staff.WorktreeUnfilled):
@@ -2352,7 +2358,9 @@ def retire_remote_unit(row: staff.StaffRow, record: staff.StaffSnapshot, fields:
         raise RetirementDeferred("worktree and retirement journal are absent; branch is unknown")
     production = Production(Path(), parent.name, merge_branch, checkout, Path(), ZoneInfo("UTC"), parent)
     unit = RetiringUnit(production, row.name, location.path, branch, row)
-    return retire_local_unit(unit, settings=settings, record=record, saved=saved, kept_work=kept_work, run=run)
+    copy_cleanup_required = retirement_removes_copies(saved)
+    retirement = retire_local_unit(unit, settings=settings, record=record, saved=saved, kept_work=kept_work, run=run)
+    return retirement, copy_cleanup_required
 
 
 def unit_local_command() -> int:
@@ -2437,7 +2445,10 @@ def unit_local_command() -> int:
             elif fields["action"] in (RetirementRun.CHECK.value, RetirementRun.RETIRE.value):
                 run = RetirementRun(fields["action"])
                 with retirement_member_locks(row, record):
-                    retirement = retire_remote_unit(row, retirement_staff(row, record), fields, run=run)
+                    retirement, copy_cleanup_required = retire_remote_unit(
+                        row, retirement_staff(row, record), fields, run=run)
+                if run is RetirementRun.CHECK:
+                    result["copy_cleanup_required"] = copy_cleanup_required
                 result["code"] = retirement.code
                 result["cleanup_pending"] = retirement is RetirementResult.PENDING
                 result["retirement_started"] = (run is RetirementRun.RETIRE
@@ -3135,14 +3146,18 @@ def read_peer_retirement_mirrors(identity: staff.StaffId) -> tuple[int, str]:
 
 
 @contextmanager
-def check_retirement_registries(identity: staff.StaffId, registries: RetirementRegistries
+def check_retirement_registries(identity: staff.StaffId, registries: RetirementRegistries, *,
+                               copy_cleanup_required: bool = True
                                ) -> Generator[RetirementResult]:
     """Check the selected registries and hold the local mirror leases."""
+    if not copy_cleanup_required:
+        yield RetirementResult.COMPLETE
+        return
     with ExitStack() as locks:
         checked = RetirementResult.COMPLETE
         try:
-            _ = locks.enter_context(copies.hold_retirement_mirror_leases(str(identity)))
-            if registries is RetirementRegistries.BOTH:
+            mirrors = locks.enter_context(copies.hold_retirement_mirror_leases(str(identity)))
+            if registries is RetirementRegistries.BOTH and (mirrors or other_machine() != "mac"):
                 status, output = read_peer_retirement_mirrors(identity)
                 if status in (MIRROR_CHECK_PENDING, 255):
                     raise copies.RemoteHostUnreachable("the peer mirror check is incomplete")
@@ -3156,6 +3171,10 @@ def check_retirement_registries(identity: staff.StaffId, registries: RetirementR
             print(f"refused: {error}")
             checked = RetirementResult.REFUSED
         yield checked
+
+
+def retirement_removes_copies(saved: dict[str, object]) -> bool:
+    return saved.get("pane_only") is not True and saved.get("checkout_cleanup_complete") is not True
 
 
 def retire_local_unit(unit: RetiringUnit, *, settings: conf.ConfigRead,
@@ -3192,7 +3211,8 @@ def retire_local_unit(unit: RetiringUnit, *, settings: conf.ConfigRead,
     parent = record.parent_of(row)
     assert parent is not None
     retirement_list_ownership(row.id, parent.id, write=False)
-    with check_retirement_registries(row.id, registries) as checked_mirrors:
+    with check_retirement_registries(
+            row.id, registries, copy_cleanup_required=retirement_removes_copies(saved)) as checked_mirrors:
         if checked_mirrors is not RetirementResult.COMPLETE:
             return checked_mirrors
         _ = retirement_staff(row, record, before_publish=True)
@@ -3306,7 +3326,7 @@ def clean_retired_unit(unit: RetiringUnit, record: staff.StaffSnapshot, saved: d
     except ValueError as error:
         report_retirement_cleanup(row, "Pane cleanup is unconfirmed", str(error))
         return RetirementResult.PENDING
-    if saved.get("pane_only") is not True and saved.get("checkout_cleanup_complete") is not True:
+    if retirement_removes_copies(saved):
         pane_workers, reasons = retirement_stop_members(row, record)
         if reasons:
             report_retirement_cleanup(row, "Session cleanup is incomplete", ". ".join(dict.fromkeys(reasons)))
@@ -3375,7 +3395,9 @@ def retire_forwarded_unit(unit: RetiringUnit, record: staff.StaffSnapshot) -> in
     checked = unit_remote_command(RetirementRun.CHECK.value, row, record, merge_branch=unit.production.merge_branch)
     if checked["code"] or checked.get("cleanup_pending"):
         return checked["code"]
-    with check_retirement_registries(row.id, RetirementRegistries.HERE) as checked_mirrors:
+    with check_retirement_registries(
+            row.id, RetirementRegistries.HERE,
+            copy_cleanup_required=checked.get("copy_cleanup_required", True)) as checked_mirrors:
         if checked_mirrors is not RetirementResult.COMPLETE:
             return checked_mirrors.code
         journal = retirement_journal(row)

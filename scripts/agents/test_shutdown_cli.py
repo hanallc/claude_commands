@@ -5036,6 +5036,42 @@ fi
         self.assertEqual(list(remote_registry.glob("*.json")), [])
         self.assertFalse((self.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json").exists())
 
+    def test_pane_only_retirement_retry_keeps_a_busy_mirror(self) -> None:
+        row = self.move_to_other_machine()
+        _ = git(self.checkout, "worktree", "remove", "--force", str(self.worktree))
+        row = staff.set_worktree(row.id, staff.RemovedWorktree("mac", self.worktree,
+                                 staff.ParkedBranch("alpha-branch")), expected=row.worktree)
+        self.worktree.mkdir()
+        _ = self.stop_session(DIRECTOR)
+        _ = self.stop_session(SEAT)
+        self.calls.clear()
+        with mock.patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "remote-shutdown")}):
+            _ = self.save_retirement_before_staff_write(row, pane_only=True)
+            journal = shutdown.retirement_journal(row)
+        mirror = copies.RemoteMirror(str(row.id), copies.SelectedRepository("hana"), "mac", "mirror/alpha", "alpha-session")
+        copies.register_remote(mirror)
+        with copies.remote_lease(mirror), mock.patch.object(copies, "remove_trees") as remove:
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertIsNone(staff.by_id(row.id))
+        self.assertFalse(journal.exists())
+        self.assertFalse(shutdown.retirement_journal(row).exists())
+        self.assertTrue(self.worktree.is_dir())
+        self.assertTrue(copies.remote_record_path(mirror).is_file())
+        remove.assert_not_called()
+
+    def test_local_retirement_without_a_mirror_does_not_need_the_mac(self) -> None:
+        other = copies.RemoteMirror("beta-unit", copies.SelectedRepository("hana"), "mac", "mirror/beta", "beta-session")
+        copies.register_remote(other)
+        with (mock.patch.object(shutdown, "other_machine", return_value="mac"),
+              mock.patch.object(shutdown, "read_peer_retirement_mirrors", return_value=(255, "")) as peer):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertIsNone(staff.by_id(self.unit_staff_id), output)
+        self.assertFalse(self.worktree.exists())
+        self.assertTrue(copies.remote_record_path(other).is_file())
+        peer.assert_not_called()
+
     def test_local_mac_retirement_refuses_a_busy_mirror_in_the_natedev_registry(self) -> None:
         row = staff.by_id(self.unit_staff_id)
         assert row is not None

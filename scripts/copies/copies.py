@@ -2246,7 +2246,7 @@ ORDINARY_COPY_REMOVAL = OrdinaryCopyRemoval()
 
 
 @contextmanager
-def hold_retirement_mirror_leases(owner: str) -> Generator[None]:
+def hold_retirement_mirror_leases(owner: str) -> Generator[frozenset[RemoteMirror]]:
     """Reserve the owner's mirrors before retirement changes staff or sessions."""
     with ExitStack() as locks:
         try:
@@ -2261,7 +2261,7 @@ def hold_retirement_mirror_leases(owner: str) -> Generator[None]:
             raise RemoteMirrorKept(str(error)) from error
         token = _retirement_mirror_leases.set(mirrors)
         try:
-            yield
+            yield mirrors
         finally:
             _retirement_mirror_leases.reset(token)
 
