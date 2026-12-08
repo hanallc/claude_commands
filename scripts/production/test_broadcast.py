@@ -1570,21 +1570,28 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual((code, errors), (0, ""), output)
         self.assertEqual(set(self.sent_texts()), {f"session:{producer}", "session:id-hana", "session:id-trunk"})
 
-    def test_announcement_omits_unselected_producer_failure(self) -> None:
+    def test_announcement_showrunners_reports_blocked_roster_and_keeps_peer_deliveries(self) -> None:
+        self.peer_rows = [replace(entry("peer", "session:peer", role="showrunner"), machine="mac")]
         with patch.object(staff, "initial_snapshot", side_effect=staff.StaffUnreadable("unreadable staff")) as read:
-            code, output, errors = self.run_main("--announcement", "--showrunners", "Update", roster_reads=1)
-        self.assertEqual((code, errors), (0, ""), output)
-        read.assert_not_called()
+            code, output, errors = self.run_main("--announcement", "--showrunners", "Update",
+                                                 here=False, roster_reads=0)
+        self.assertEqual(code, 1, output + errors)
+        read.assert_called_once_with()
+        self.assertEqual([line for line in output.splitlines() if line.startswith(broadcast.NOT_REACHED_SUMMARY)],
+                         ["Sessions not reached - fixture (staff membership: unreadable staff)"])
         self.assertNotIn("producers - NOT sent", output)
-        self.assertEqual(set(self.sent_texts()), {"session:id-hana"})
+        self.assertEqual(output.splitlines()[-1], "Sent to 1 sessions.")
+        self.assertEqual(self.sends(), [])
+        self.assertEqual([command[1] for command in self.peer_sends()], ["session:peer"])
 
     def test_announcement_all_reports_local_roster_failure_and_keeps_peer_deliveries(self) -> None:
         self.rows = []
         self.peer_rows = [replace(entry(name, f"session:{name}"), machine="mac") for name in ("peer-a", "peer-b")]
         with patch.object(staff, "initial_snapshot", side_effect=staff.StaffUnreadable("unreadable staff")):
-            for here, sent in ((True, 0), (False, 2)):
+            for here, sent, extra in ((True, 0, ()), (False, 2, ("--producers", "Producer update"))):
                 with self.subTest(here=here):
-                    code, output, errors = self.run_main("--announcement", "--all", "Update", here=here, roster_reads=1)
+                    code, output, errors = self.run_main("--announcement", "--all", "Update", *extra,
+                                                         here=here, roster_reads=1)
                     self.assertEqual(code, 1, output + errors)
                     self.assertEqual([line for line in output.splitlines() if line.startswith(broadcast.NOT_REACHED_SUMMARY)],
                                      ["Sessions not reached - fixture (staff membership: unreadable staff)"])
@@ -1593,6 +1600,17 @@ class BroadcastTests(unittest.TestCase):
                     self.assertEqual(errors, "broadcast: roster: staff membership: unreadable staff\n")
         self.assertEqual(self.sends(), [])
         self.assertCountEqual([command[1] for command in self.peer_sends()], ["session:peer-a", "session:peer-b"])
+
+    def test_announcement_reports_blocked_roster_when_a_group_needs_name_resolution(self) -> None:
+        for selector, name, group in (("--of", "trunk", "--workers"), ("--production", "hana", "--units")):
+            with (self.subTest(selector=selector),
+                  patch.object(staff, "initial_snapshot", side_effect=staff.StaffUnreadable("unreadable staff"))):
+                code, output, errors = self.run_main("--announcement", selector, name, group, "Update", roster_reads=0)
+                self.assertEqual(code, 1, output + errors)
+                self.assertEqual([line for line in output.splitlines() if line.startswith(broadcast.NOT_REACHED_SUMMARY)],
+                                 ["Sessions not reached - fixture (staff membership: unreadable staff)"])
+                self.assertNotIn("producers - NOT sent", output)
+        self.assertEqual(self.sends(), [])
 
     def test_announcement_all_reports_peer_roster_failure_and_keeps_local_deliveries(self) -> None:
         self.rows = [entry("local", "session:local")]

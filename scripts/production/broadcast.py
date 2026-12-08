@@ -168,7 +168,7 @@ class SendAttempt(NamedTuple):
     failed_before_submission: bool = False
 
 
-def _producer_membership(requested: bool) -> staff.StaffSnapshot | staff.StaffUnreadable | None:
+def _initial_membership(requested: bool) -> staff.StaffSnapshot | staff.StaffUnreadable | None:
     if not requested:
         return None
     try:
@@ -617,7 +617,7 @@ def broadcast(
 ) -> list[Delivery]:
     """The same local and peer orchestration used by the command line."""
     identity = roster.sender_identity(os.environ)
-    membership = _producer_membership(Producers() in texts)
+    membership = _initial_membership(Producers() in texts)
     return _orchestrate(sender, texts, recipients(membership), identity, scope, membership,
                         SessionMessageKind.ORDINARY, uuid4().hex)
 
@@ -960,12 +960,10 @@ def _orchestrate(
             )
             peer = pool.submit(_remote_broadcast, sender, peer_texts, message_kind,
                                delivery_id if share_id else "", retry_only=retry_only)
-        if Producers() in here_texts and isinstance(membership, staff.StaffUnreadable):
+        if (message_kind is SessionMessageKind.ORDINARY and Producers() in here_texts
+                and isinstance(membership, staff.StaffUnreadable)):
             deliveries.append(_producer_failure(membership))
             _ = here_texts.pop(Producers(), None)
-        elif (here_texts and message_kind is SessionMessageKind.USER_ANNOUNCEMENT
-              and isinstance(membership, staff.StaffUnreadable)):
-            deliveries.append(_machine_not_sent(roster.machine_name(), f"staff membership: {membership}", message_kind))
         deliveries.extend(_broadcast(sender, here_texts, entries, scope, producer_names, message_kind, delivery_id,
                                      identity, retry_only=retry_only))
         if peer is not None:
@@ -1022,7 +1020,12 @@ def main(arguments: list[str]) -> int:
     announcement = message_kind is SessionMessageKind.USER_ANNOUNCEMENT
     producer_group_selected = any(flag == "--producers" for flag, _ in pairs)
     includes_producers = announcement and any(flag in ("--all", "--agents", "--top-level") for flag, _ in pairs)
-    membership = _producer_membership(producer_group_selected or includes_producers)
+    membership = _initial_membership(announcement or producer_group_selected)
+    producer_membership = membership if producer_group_selected or includes_producers else None
+    initial_failures = (
+        [_machine_not_sent(roster.machine_name(), f"staff membership: {membership}", message_kind)]
+        if announcement and isinstance(membership, staff.StaffUnreadable) else []
+    )
     production_scope = any(flag in ("--production", "--resolved-production") for flag, _ in pairs)
     if production_scope or any(flag == "--of" for flag, _ in pairs):
         result = _read_roster(scope, membership)
@@ -1037,8 +1040,9 @@ def main(arguments: list[str]) -> int:
                     [problem for problem in result.problems if problem.startswith(f"{host}: not reached:")])
         if failures:
             # Production delivery needs every row; unit name resolution needs a reachable peer.
-            failed = ([_producer_failure(membership)]
-                      if producer_group_selected and isinstance(membership, staff.StaffUnreadable) else [])
+            failed = initial_failures.copy()
+            if not failed and producer_group_selected and isinstance(membership, staff.StaffUnreadable):
+                failed.append(_producer_failure(membership))
             if not failed or not production_scope:
                 failed.append(Delivery(PeerOutput(host, f"NOT sent: {failures[0]}"), "NOT sent", ""))
             _ = report(failed)
@@ -1077,13 +1081,16 @@ def main(arguments: list[str]) -> int:
             return 2
     except ValueError as error:
         print(f"broadcast: {error}", file=sys.stderr)
+        if initial_failures:
+            _ = report(initial_failures)
+            return 1
         return 2
     supplied_id = os.environ.get("BROADCAST_DELIVERY_ID")
     peer = bool(os.environ.get("BROADCAST_CLOSING_MACHINES"))
     retry_only = bool(supplied_id) and (not peer or os.environ.get("BROADCAST_RETRY_ONLY") == "1")
     delivery_id = supplied_id or uuid4().hex
-    deliveries = _orchestrate(sender, texts, entries, identity, scope, membership, message_kind, delivery_id,
-                              retry_only=retry_only)
+    deliveries = initial_failures + _orchestrate(sender, texts, entries, identity, scope, producer_membership,
+                                                 message_kind, delivery_id, retry_only=retry_only)
     human_announcement = announcement and not peer
     every = _report_announcement(deliveries) if human_announcement else report(deliveries)
     if not every and (retry_id := _retry_delivery_id(deliveries)):
