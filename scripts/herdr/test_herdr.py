@@ -948,6 +948,7 @@ class NativePaneSessionTests(StaffTestCase):
                 client = herdr.Herdr("agents")
                 with redirect_stderr(io.StringIO()) as notes:
                     scan = client.scan_row_panes(staff.initial_snapshot(), [pane])
+                with redirect_stderr(io.StringIO()):
                     for action in ("keys", "close", "signal"):
                         self.assertFalse(herdr.check_target(
                             current, action=action, place=herdr.HerdrPlace("agents", "w1:p1"),
@@ -955,9 +956,7 @@ class NativePaneSessionTests(StaffTestCase):
                 self.assertEqual(scan.found, {})
                 self.assertEqual([(item.pane, item.tab) for item in scan.unknown], [("w1:p1", "w1:t1")])
                 if starting:
-                    self.assertIn("starting", notes.getvalue())
-                    self.assertNotIn("unknown", notes.getvalue())
-                    self.assertNotIn("anomaly", notes.getvalue())
+                    self.assertEqual(notes.getvalue(), "")
                     with (patch.object(codex_daemon, "read_daemons", return_value=[]),
                           patch.object(herdr, "herdr_places", return_value={998070: herdr.HerdrPlace("agents", "w1:p1")}),
                           redirect_stderr(io.StringIO()) as conversations_notes):
@@ -971,7 +970,7 @@ class NativePaneSessionTests(StaffTestCase):
                     self.assertNotIn("starting", notes.getvalue())
 
 
-    def test_cached_starting_pane_reports_once_in_each_run(self) -> None:
+    def test_cached_starting_pane_stays_quiet_in_each_run(self) -> None:
         _ = self.enterContext(patch.object(herdr, "_PLATFORM", "linux"))
         with codex_launch_evidence(self.root, ["codex"]) as evidence:
             pane = herdr.json_object(evidence["pane"], "fixture pane")
@@ -985,9 +984,9 @@ class NativePaneSessionTests(StaffTestCase):
                         first = client.scan_row_panes(staff.initial_snapshot(), [pane])
                         second = client.scan_row_panes(staff.initial_snapshot(), [pane])
                         self.assertEqual(first.found, {})
-                        self.assertEqual(first.unknown, [herdr.UnknownPane("w1:p1", "w1:t1", "starting")])
+                        self.assertEqual(first.unknown, [herdr.UnknownPane("w1:p1", "w1:t1", "starting", starting=True)])
                         self.assertEqual(second, first)
-                        self.assertEqual(notes.getvalue(), "herdr agents:w1:p1: pane is starting\n")
+                        self.assertEqual(notes.getvalue(), "")
                         self.assertEqual(reads.call_count, run + 1)
 
     def test_launch_argument_cannot_prove_the_current_pane_session(self) -> None:
@@ -8933,7 +8932,7 @@ class RowTabTests(StaffTestCase):
         for text in ("p2", "t1", "private process facts are unavailable"):
             self.assertIn(text, errors.getvalue())
 
-    def test_layout_scan_reports_missing_claude_arguments_only_after_start(self) -> None:
+    def test_layout_scan_retries_missing_claude_arguments_before_warning(self) -> None:
         configuration = self.root / "configuration"
         _ = write_config_fixture(configuration / "shutdown.conf", "start_seconds=20\n")
         proc = self.root / "proc"
@@ -8957,21 +8956,27 @@ class RowTabTests(StaffTestCase):
         for arguments_arrive in (True, False):
             with (self.subTest(arguments_arrive=arguments_arrive),
                   patch.dict(os.environ, config_environment(configuration)),
-                  patch.object(self.client, "result", side_effect=supervised),
+                  patch.object(self.client, "result", side_effect=supervised) as reads,
                   herdr.pane_evidence_run(), redirect_stderr(io.StringIO()) as errors):
                 self.client.missing_argv = {"p0"}
                 _ = uptime.write_text("101.0 0.0\n")
                 starting = self.client.scan_row_panes(record, [pane])
                 self.assertEqual(starting.found, {})
-                self.assertEqual(starting.unknown, [herdr.UnknownPane("p0", "t0", "starting")])
                 self.assertEqual(errors.getvalue(), "")
+                self.assertEqual(reads.call_count, 2)
+                self.assertEqual(starting.unknown, [herdr.UnknownPane("p0", "t0", "starting", starting=True)])
 
                 if arguments_arrive:
-                    self.client.missing_argv.clear()
-                else:
-                    _ = uptime.write_text("120.0 0.0\n")
+                    def current(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
+                        reply = supervised(*arguments, deadline=deadline)
+                        self.client.missing_argv.clear()
+                        return reply
+
+                    reads.side_effect = current
+                _ = uptime.write_text("120.0 0.0\n")
                 observed = self.client.scan_row_panes(record, [pane])
                 self.assertEqual(self.client.scan_row_panes(record, [pane]), observed)
+                self.assertEqual(reads.call_count, 4)
                 if arguments_arrive:
                     self.assertEqual(observed.found, {self.rows["unit"].id: [pane]})
                     self.assertEqual(observed.unknown, [])

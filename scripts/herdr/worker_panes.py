@@ -707,6 +707,8 @@ def _parent_evidence(parent: StaffId, record: staff.StaffSnapshot,
         if launch_owners.get(_text(pane, "pane_id")) == parent
         and not any(pane in found for owner, found in scan.found.items() if owner != parent)]
     parent_tabs = {_text(pane, "tab_id") for pane in parent_panes} - {""}
+    blocking = [item for item in scan.unknown if item.tab in parent_tabs]
+    incomplete = any(not item.starting for item in blocking)
     # Only a worker that launched a pane in a parent tab can recover one.
     launched_here = {launch_owners[pane_id] for pane in panes
                      if (pane_id := _text(pane, "pane_id")) in launch_owners and _text(pane, "tab_id") in parent_tabs}
@@ -753,8 +755,11 @@ def _parent_evidence(parent: StaffId, record: staff.StaffSnapshot,
                 states.append(_uncertain(row, "recovery pane belongs to another native session"))
                 continue
             states.append(StoppedWorker(row, identity, terminal))
-        elif not isinstance(selection, SelectedWorkers) and any(item.tab in parent_tabs for item in scan.unknown):
-            states.append(_uncertain(row, "pane evidence is incomplete; absence is unproved"))
+        elif not isinstance(selection, SelectedWorkers) and blocking:
+            if incomplete:
+                states.append(_uncertain(row, "pane evidence is incomplete; absence is unproved"))
+            else:
+                states.append(UncertainWorker(row, "a pane is starting; absence is unproved"))
         else:
             states.append(ClosedWorker(row))
     terminals: frozenset[str] = frozenset()

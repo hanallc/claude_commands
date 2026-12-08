@@ -4581,6 +4581,31 @@ class WorkerPaneTests(StaffTestCase):
         found = {item.row.id: item for item in worker_panes.observe(self.parent.id, staff.snapshot())}
         self.assertIsInstance(found[absent.id], worker_panes.UncertainWorker)
 
+    def test_starting_pane_keeps_worker_absence_unproved_without_a_warning(self) -> None:
+        row = self.worker(family="codex")
+        pane = "w1:p9"
+        self.world.add(row, pane, live=False, family="codex", label="starting")
+        self.world.activate(row.current_session, pane, "codex")
+        pid = self.world.foreground[pane][0]
+        process = self.world.processes[pid]
+        self.world.processes[pid] = replace(process, identity=herdr.LaunchArgument(row.current_session))
+        with redirect_stderr(io.StringIO()) as errors:
+            state = self.observation(row)
+            self.assertIsInstance(state, worker_panes.UncertainWorker)
+            self.assertEqual(errors.getvalue(), "")
+
+            self.world.add(self.parent, "w1:p8", live=False, label="unreadable")
+            self.world.unknown["w1:p8"] = "process permission denied"
+            self.assertIsInstance(self.observation(row), worker_panes.UncertainWorker)
+            self.assertIn("pane evidence is unknown: process permission denied", errors.getvalue())
+            self.assertIn("pane evidence is incomplete; absence is unproved", errors.getvalue())
+
+        self.world.remove_pane("w1:p8")
+        self.world.processes[pid] = process
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertIsInstance(self.observation(row), worker_panes.OpenWorker)
+        self.assertEqual(errors.getvalue(), "")
+
     def test_unreadable_parent_pane_leaves_an_absent_worker_uncertain(self) -> None:
         absent = self.worker("absent")
         self.world.record(self.parent, "w1:p0")

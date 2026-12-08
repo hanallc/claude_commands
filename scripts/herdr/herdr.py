@@ -1064,6 +1064,7 @@ class UnknownPane:
     pane: str
     tab: str
     reason: str
+    starting: bool = False
 
 
 @dataclass(frozen=True)
@@ -1676,7 +1677,7 @@ SUBMIT_UNPROVED = SubmitUnproved()
 
 class PaneSessionsStarting(Enum):
     CODEX_IDENTITY = "Codex has no current session identity"
-    CLAUDE_ARGUMENTS = "a new Claude process has no readable arguments"
+    AGENT_ARGUMENTS = "a new agent process has no readable arguments"
 
 
 @dataclass(frozen=True)
@@ -2501,24 +2502,52 @@ class Herdr:
         terminal = pane.get("terminal_id")
         return self.session, str(pane.get("pane_id", "")), terminal if isinstance(terminal, str) else ""
 
+    def _retry_row_pane_session(self, pane: dict[str, object], info: _PaneProcessInfo,
+                                missing: _PaneArgvUnavailable
+                                ) -> ClaudePaneSession | CodexPaneSession | PaneSessionsStarting | PaneSessionsChanging:
+        shell, foreground = _pane_process_ids(info, "native pane processes")
+        before = _foreground_start(missing.pid, shell, foreground)
+        fresh = info.read_again()
+        if (_pane_process_ids(fresh, "fresh pane processes") != (shell, foreground)
+                or all(process.get("pid") != missing.pid for process in _foreground_processes(fresh))):
+            return PaneSessionsChanging()
+        after = _foreground_start(missing.pid, shell, foreground)
+        if before is None or after is None:
+            raise missing
+        started, age = after
+        if started != before[0]:
+            return PaneSessionsChanging()
+        try:
+            observed = _pane_session(fresh, pane)
+        except _PaneArgvUnavailable as error:
+            if error.pid != missing.pid:
+                return PaneSessionsChanging()
+            if 0 <= age < conf.read("shutdown").number("start_seconds"):
+                return PaneSessionsStarting.AGENT_ARGUMENTS
+            raise
+        if isinstance(observed, NoForegroundAgent) or observed.pid != missing.pid:
+            return PaneSessionsChanging()
+        return observed
+
     def _row_pane_sessions(self, pane: dict[str, object], run: PaneEvidenceRun) -> PaneSessions:
         key = self._pane_evidence_key(pane)
         with run.lock:
             if key in run.sessions:
                 return run.sessions[key]
             try:
-                arguments = ("pane", "process-info", "--pane", json_text(pane.get("pane_id"), "pane id"))
+                identity = json_text(pane.get("pane_id"), "pane id")
+                arguments = ("pane", "process-info", "--pane", identity)
                 info = json_object(self.result(*arguments).get("process_info"), "native pane processes")
                 shell, foreground = _pane_process_ids(info, "native pane processes")
                 try:
                     observed = _pane_session(info, pane)
-                except _ClaudeArgvUnavailable as error:
-                    if not _claude_start_in_progress(error.pid, shell, foreground):
-                        raise
-                    # Read again on the next scan so an expired start reports an unknown.
-                    if (snapshot := _pane_observations.get()) is not None:
-                        _ = snapshot.replies.pop((self.session, arguments), None)
-                    return PaneSessionsStarting.CLAUDE_ARGUMENTS
+                except _PaneArgvUnavailable as error:
+                    reader = info if isinstance(info, _PaneProcessInfo) else self._pane_process_info(info, identity, math.inf)
+                    observed = self._retry_row_pane_session(pane, reader, error)
+                    if isinstance(observed, (PaneSessionsStarting, PaneSessionsChanging)):
+                        if (snapshot := _pane_observations.get()) is not None:
+                            _ = snapshot.replies.pop((self.session, arguments), None)
+                        return observed
                 sessions: PaneSessions = (frozenset() if isinstance(observed, NoForegroundAgent)
                                           else frozenset({observed.session_id}))
                 if not sessions and foreground == shell:
@@ -2560,29 +2589,26 @@ class Herdr:
                     sessions = uncertain
             if isinstance(sessions, (PaneSessionsStarting, PaneSessionsChanging, PaneSessionsUnknown)):
                 reason = "starting" if isinstance(sessions, PaneSessionsStarting) else sessions.reason
-                unread = UnknownPane(str(pane.get("pane_id", "")), str(pane.get("tab_id", "")), reason)
+                unread = UnknownPane(str(pane.get("pane_id", "")), str(pane.get("tab_id", "")), reason,
+                                     starting=isinstance(sessions, PaneSessionsStarting))
                 unknown.append(unread)
-                if isinstance(sessions, PaneSessionsChanging) or sessions is PaneSessionsStarting.CLAUDE_ARGUMENTS:
+                if not isinstance(sessions, PaneSessionsUnknown):
                     continue
-                if isinstance(sessions, PaneSessionsUnknown):
-                    if launches is None:
-                        try:
-                            launches = pane_launch.read_strict(pane_launch.record_directory() / f"{self.session}.json")
-                        except (OSError, ValueError):
-                            launches = {}
-                    launch = launches.get(unread.pane)
-                    member = launch.get("staff_id", "") if launch is not None else ""
-                    if member and member not in record.rows_by_id:
-                        continue
+                if launches is None:
+                    try:
+                        launches = pane_launch.read_strict(pane_launch.record_directory() / f"{self.session}.json")
+                    except (OSError, ValueError):
+                        launches = {}
+                launch = launches.get(unread.pane)
+                member = launch.get("staff_id", "") if launch is not None else ""
+                if member and member not in record.rows_by_id:
+                    continue
                 notice = (self.session, unread.pane, unread.reason)
                 with run.lock:
                     if notice in run.reported:
                         continue
-                    if isinstance(sessions, PaneSessionsStarting):
-                        print(f"herdr {self.session}:{unread.pane}: pane is starting", file=sys.stderr)
-                    else:
-                        print(f"herdr {self.session}:{unread.pane} tab {unread.tab}: pane evidence is unknown: "
-                              + f"{' '.join(unread.reason.splitlines())}; row placement retained", file=sys.stderr)
+                    print(f"herdr {self.session}:{unread.pane} tab {unread.tab}: pane evidence is unknown: "
+                          + f"{' '.join(unread.reason.splitlines())}; row placement retained", file=sys.stderr)
                     run.reported.add(notice)
             else:
                 for identity in sessions:
@@ -3853,10 +3879,13 @@ class UnprovedForegroundOwner:
 
 
 @dataclass(frozen=True)
-class ClaudeForegroundWithoutArgv(UnprovedForegroundOwner):
-    """One foreground Claude PID has no readable arguments."""
-
+class ForegroundWithoutArgv(UnprovedForegroundOwner):
     pid: int
+
+
+@dataclass(frozen=True)
+class ClaudeForegroundWithoutArgv(ForegroundWithoutArgv):
+    """One foreground Claude PID has no readable arguments."""
 
 
 @dataclass(frozen=True)
@@ -4082,7 +4111,7 @@ def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message
     claude: list[tuple[dict[str, object], list[str]]] = []
     codex: list[tuple[dict[str, object], list[str]]] = []
     claude_without_argv: list[dict[str, object]] = []
-    missing_argv: set[str] = set()
+    codex_without_argv: list[dict[str, object]] = []
     for process in foreground:
         arguments = _foreground_arguments(process)
         if is_codex_process(arguments):
@@ -4093,11 +4122,20 @@ def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message
             program = _foreground_program(process)
             if program == "claude":
                 claude_without_argv.append(process)
-            missing_argv.add(program)
-    if codex or missing_argv.intersection({"codex", "node", "nodejs"}):
+            elif program in {"codex", "node", "nodejs"}:
+                codex_without_argv.append(process)
+    if codex_without_argv and not codex:
+        programs = ", ".join(_foreground_program(process) for process in foreground)
+        reason = f"agent argv is unavailable. Foreground programs are {programs}"
+        process = codex_without_argv[0]
+        pid = process.get("pid")
+        if (len(codex_without_argv) == 1 and _foreground_program(process) == "codex"
+                and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+                and sum(item.get("pid") == pid for item in foreground) == 1):
+            return ForegroundWithoutArgv("codex", reason, pid)
+        return UnprovedForegroundOwner("codex", reason)
+    if codex:
         try:
-            if not codex:
-                raise HerdrFailure("agent argv is unavailable")
             if _platform() == "linux" and len(codex) > 1:
                 # A Linux task can have the leader's arguments and a different name.
                 threads = _linux_codex_thread_rows(codex)
@@ -4278,34 +4316,34 @@ class CodexPaneSession:
     terminal_input: CodexTerminalInput | CodexTerminalInputUnavailable
 
 
-class _ClaudeArgvUnavailable(HerdrFailure):
-    """Herdr reports one foreground Claude process without arguments."""
+class _PaneArgvUnavailable(HerdrFailure):
+    """Herdr reports one foreground agent process without arguments."""
 
-    def __init__(self, owner: ClaudeForegroundWithoutArgv) -> None:
+    def __init__(self, owner: ForegroundWithoutArgv) -> None:
         super().__init__(owner.reason)
         self.pid: int = owner.pid
 
 
-def _claude_start_in_progress(pid: int, shell: int, foreground: int) -> bool:
-    """Check whether the foreground Claude process is within its start period."""
+def _foreground_start(pid: int, shell: int, foreground: int) -> tuple[int, float] | None:
+    """Read the start time and age of a live process in the foreground group."""
     if pid == shell or foreground == shell:
-        return False
+        return None
     try:
         if _platform() == "darwin":
             info = _darwin_process_bsd_info(pid)
             if info.pbi_pgid != foreground or not info.pbi_start_tvsec:
-                return False
-            age = time.time() - (info.pbi_start_tvsec + info.pbi_start_tvusec / 1_000_000)
+                return None
+            started = info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
+            return started, time.time() - started / 1_000_000
         else:
             fields = _linux_process_stat(pid)
             started = int(fields[19])
             if fields[0] in {"Z", "X", "x"} or int(fields[2]) != foreground or started <= 0:
-                return False
+                return None
             uptime = float((proc_root() / "uptime").read_text().split(maxsplit=1)[0])
-            age = uptime - started / os.sysconf("SC_CLK_TCK")
-        return 0 <= age < conf.read("shutdown").number("start_seconds")
+            return started, uptime - started / os.sysconf("SC_CLK_TCK")
     except (HerdrFailure, OSError, ValueError, IndexError):
-        return False
+        return None
 
 
 @dataclass(frozen=True)
@@ -4384,8 +4422,8 @@ def _relaunch_leads_opening_group(leader: int, claude_pid: int) -> bool:
 def _pane_session(info: dict[str, object], pane: Mapping[str, object], *,
                   for_input: bool = False, for_opening: bool = False) -> ClaudePaneSession | CodexPaneSession | NoForegroundAgent:
     owner = foreground_pane_owner(info, for_input=for_input)
-    if isinstance(owner, ClaudeForegroundWithoutArgv):
-        raise _ClaudeArgvUnavailable(owner)
+    if isinstance(owner, ForegroundWithoutArgv):
+        raise _PaneArgvUnavailable(owner)
     if isinstance(owner, UnprovedForegroundOwner):
         raise HerdrFailure(owner.reason)
     if isinstance(owner, NoForegroundAgent):
