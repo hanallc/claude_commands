@@ -2221,7 +2221,7 @@ function doneText(row) {
 function durationColor(minutes) {
   const m = Math.max(0, Math.min(60, minutes));
   if (m < 20) return [135 - m / 20 * 30, 60, 55];
-  if (m < 40) return [58 - (m - 20) / 20 * 12, 88, 57];
+  if (m <= 40) return [58 - (m - 20) / 20 * 12, 88, 57];
   const t = (m - 40) / 20;
   return [4, 55 + 37 * t, 64 - 8 * t];
 }
