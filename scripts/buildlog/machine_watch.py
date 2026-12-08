@@ -643,7 +643,7 @@ def watch_once(paths: WatchPaths, now: float) -> None:
     from scripts.aws_target import launch_watch
 
     try:
-        launch_watch.watch_once(launch_watch.state_directory())
+        launch_watch.start(launch_watch.state_directory())
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"Machine watch: AWS launch watch failed: {error}", file=sys.stderr)
     try:

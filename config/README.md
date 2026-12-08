@@ -736,7 +736,8 @@ The configured platform selects the mirror layout.
 ## launch_watch.conf
 
 `launch_watch.receiver` names the session that receives the first notice for an open AWS launch problem.
-`launch_watch.capacity_codes` lists the codes and reasons that the watch skips. Separate entries with commas.
+`launch_watch.capacity_codes` lists more codes and reasons for the watch to skip.
+Separate entries with commas.
 
 ## build_targets.conf
 

@@ -683,20 +683,28 @@ The result fields and transfer links keep their existing format.
 
 ### AWS launch problems
 
-The minute `buildlog sample` runs `scripts/aws_target/launch_watch.py` beside the machine watch on natedev.
-The watch reads complete new rows of `cloud-gate-launches.jsonl` in the AWS build-targets state folder.
-It skips `launched` and `finished` rows and the causes in `launch_watch.capacity_codes`.
-The result, error code and reason identify a cause. The watch replaces quoted values in the reason with `<word>`.
+The minute `buildlog sample` starts the AWS launch watch as a separate user service on natedev.
+The watch reads complete rows of `cloud-gate-launches.jsonl` in the AWS build-targets state folder.
+It skips `launched`, `finished` and `expired` rows.
+It also skips the cloud gate capacity errors and the causes in `launch_watch.capacity_codes`.
+The result, error code and reason identify a cause.
+The watch replaces quoted values in the reason with `<word>`.
 
-`aws-launch-problems.json` saves the journal offset and one line per open cause.
-Each line holds the count, first and last time, steps, a sample row, its unit when available and any mark.
-The first row sends one notice to `launch_watch.receiver` when Alert 70 is on. Repeats increase the count.
+`aws-launch-problems.json` saves the journal position, open causes and their clear times.
+The watch checks a fingerprint at the saved position before it resumes reading.
+The watch reads a changed journal from the start and uses row fingerprints to avoid counting a row twice.
+Each open cause holds the count, first and last time, steps, a sample row, its unit when available and any mark.
+The first row sends one notice to `launch_watch.receiver` when Alert 70 is on.
+The notice removes AWS identifiers and omits the sample row.
+The service can send several notices at the same time.
+Repeats increase the count.
 
 1. Run `scripts/lib/py scripts/aws_target/launch_problems.py mark <key> --bug L<N>` to record a bug.
 2. Run `scripts/lib/py scripts/aws_target/launch_problems.py mark <key> --duplicate L<N>` to mark a duplicate.
 3. Run `scripts/lib/py scripts/aws_target/launch_problems.py clear <key>` to remove the cause.
 
-A later row can open a cleared cause and send a new notice. Causes stay open until someone clears them.
+Only rows with a time later than the clear time can open a cleared cause.
+Causes stay open until someone clears them.
 
 ### Current files for a gate run
 

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 
-from scripts.aws_target import launch_problems
+from scripts.aws_target import launch_problems, launch_watch
 from scripts.aws_target.test_launch_watch import LaunchJournal, suite_refusal
 
 
@@ -29,7 +29,16 @@ class LaunchProblemsTests(unittest.TestCase):
         journal.append(suite_refusal("targeted-test", 110))
         journal.watch()
         self.assertEqual(journal.causes()[key].get("mark"), {"kind": "duplicate", "item": "L100"})
-        self.assertEqual(launch_problems.main(["clear", key]), 0)
+        journal.append(suite_refusal("targeted-test", 114), suite_refusal("targeted-test", 115))
+        with patch("scripts.aws_target.launch_problems.time.time", return_value=115):
+            self.assertEqual(launch_problems.main(["clear", key]), 0)
+        journal.watch()
+        self.assertEqual(journal.causes(), {})
+        self.assertEqual(journal.notices, [initial_notice])
+
+        path = journal.directory / launch_watch.JOURNAL
+        _ = path.rename(path.with_suffix(".old"))
+        journal.append(suite_refusal("merge-gate", 100), suite_refusal("targeted-test", 114))
         journal.watch()
         self.assertEqual(journal.causes(), {})
         self.assertEqual(journal.notices, [initial_notice])

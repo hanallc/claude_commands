@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+import time
 from typing import cast
 
 from scripts.aws_target import launch_watch
@@ -37,6 +38,8 @@ def main(arguments: list[str]) -> int:
                 state = launch_watch.read_state(directory)
                 if key in state["causes"]:
                     if marking is None:
+                        cause = state["causes"][key]
+                        state.setdefault("cleared", {})[key] = max(time.time(), cause["last_at"])
                         del state["causes"][key]
                     else:
                         state["causes"][key]["mark"] = marking

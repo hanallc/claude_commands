@@ -8,6 +8,7 @@ import unittest
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
+from threading import Barrier
 from typing import cast, final
 from unittest.mock import patch
 
@@ -81,6 +82,10 @@ class LaunchWatchTests(unittest.TestCase):
             {"time": 125, "result": "fallback", "error_code": "Spot",
              "reason": "Spot interruption on 2 attempts; daily_limit"},
             {"time": 126, "result": "launched"}, {"time": 127, "result": "finished"},
+            {"time": 128, "result": "expired", "reason": "The run expired"},
+            {"time": 129, "result": "refused", "error_code": "InsufficientSpotCapacity"},
+            {"time": 130, "result": "fallback", "reason": "Spot capacity is unavailable in every configured region"},
+            {"time": 131, "result": "fallback", "reason": "Spot interruption on 1 attempts; No cloud capacity choice remains"},
         )
         self.journal.watch()
         (key, cause), = self.journal.causes().items()
@@ -90,14 +95,96 @@ class LaunchWatchTests(unittest.TestCase):
         notice, = self.journal.notices
         self.assertEqual(notice.receiver, "bob")
         for text in (key, "<word> is not a valid SuiteMode", "Count: 2", "First: 1970-01-01T00:01:40.000Z",
-                     "Steps: merge_gate, test_named", "Unit: aws", "merge-gate"):
+                     "Steps: merge_gate, test_named", "Unit: aws"):
             self.assertIn(text, notice.text)
 
         self.journal.append(suite_refusal("another-suite", 130, step="test_named"))
         self.journal.watch()
         self.journal.watch()
-        self.assertEqual(self.journal.causes(), {key: {**cause, "count": 3, "last_at": 130}})
+        updated, = self.journal.causes().values()
+        self.assertEqual((updated["count"], updated["last_at"]), (3, 130))
         self.assertEqual(self.journal.notices, [notice])
+
+    def test_a_replacement_replays_only_unseen_occurrences(self) -> None:
+        row = suite_refusal("merge-gate", 100)
+        self.journal.append(row, row)
+        self.journal.watch()
+        journal = self.journal.directory / launch_watch.JOURNAL
+        _ = journal.rename(journal.with_suffix(".old"))
+        self.journal.append(row, row, row, suite_refusal("new-step", 90, step="test_named"))
+        self.journal.watch()
+        cause, = self.journal.causes().values()
+        self.assertEqual((cause["count"], cause["first_at"], cause["last_at"]), (4, 90, 100))
+        self.assertEqual(len(self.journal.notices), 1)
+
+    def test_in_place_truncation_and_refill_read_the_new_rows(self) -> None:
+        row = suite_refusal("merge-gate", 100)
+        self.journal.append(row, row)
+        self.journal.watch()
+        journal = self.journal.directory / launch_watch.JOURNAL
+        original = journal.stat()
+        for index, (prefix, expected_count) in enumerate((((), 3), ((row, row, row), 5)), start=1):
+            with self.subTest(prefix=len(prefix)):
+                _ = journal.write_bytes(b"")
+                self.journal.append(*prefix, suite_refusal("test-named", 100 + index))
+                self.assertEqual(journal.stat().st_ino, original.st_ino)
+                self.journal.watch()
+                cause, = self.journal.causes().values()
+                self.assertEqual((cause["count"], cause["last_at"]), (expected_count, 100 + index))
+        self.assertEqual(len(self.journal.notices), 1)
+
+    def test_legacy_state_reads_new_rows_without_recounting_old_rows(self) -> None:
+        row = suite_refusal("merge-gate", 100)
+        self.journal.append(row)
+        self.journal.watch()
+        state = launch_watch.read_state(self.journal.directory)
+        cause, = state["causes"].values()
+        del state["journal"]["anchor"]
+        del cause["rows"]
+        launch_watch.save_state(self.journal.directory, state)
+
+        self.journal.append(suite_refusal("test-named", 110))
+        self.journal.watch()
+        path = self.journal.directory / launch_watch.JOURNAL
+        _ = path.rename(path.with_suffix(".old"))
+        self.journal.append(row, suite_refusal("test-named", 110))
+        self.journal.watch()
+        updated, = self.journal.causes().values()
+        self.assertEqual((updated["count"], updated["last_at"]), (2, 110))
+        self.assertEqual(len(self.journal.notices), 1)
+
+    def test_notice_redacts_the_cause_and_does_not_send_its_sample(self) -> None:
+        self.journal.append({"time": 100, "result": "refused", "error_code": "AuthFailure",
+                             "reason": "Account 123456789012 cannot use ami-0123456789abcdef0",
+                             "account": "987654321098", "image": "ami-12345678", "sample_only": "private detail"})
+        self.journal.watch()
+        notice, = self.journal.notices
+        self.assertIn("refused · AuthFailure · Account [redacted] cannot use [redacted]", notice.text)
+        for text in ("123456789012", "ami-0123456789abcdef0", "987654321098", "ami-12345678", "private detail"):
+            self.assertNotIn(text, notice.text)
+
+    def test_sample_submits_the_watch_without_waiting_for_notices(self) -> None:
+        self.journal.append(suite_refusal("merge-gate", 100))
+        with patch("scripts.aws_target.launch_watch.subprocess.run") as run:
+            launch_watch.start(self.journal.directory)
+        run.assert_called_once()
+        command = cast(list[str], run.call_args.args[0])
+        self.assertEqual(command[:6], ["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--"])
+        self.assertEqual(command[-3:], ["-m", "scripts.aws_target.launch_watch", str(self.journal.directory)])
+        self.assertEqual(self.journal.causes(), {})
+
+    def test_slow_notices_start_together(self) -> None:
+        self.journal.append(suite_refusal("merge-gate", 100),
+                            {"time": 101, "result": "refused", "error_code": "AuthFailure"})
+        both_sending = Barrier(2, timeout=5)
+
+        def send(receiver: str, text: str, key: str) -> bool:
+            _ = both_sending.wait()
+            return self.journal.send(receiver, text, key)
+
+        launch_watch.watch_once(self.journal.directory, send=send)
+        self.assertEqual(len(self.journal.notices), 2)
+        self.assertTrue(all("pending_notice" not in cause for cause in self.journal.causes().values()))
 
     def test_incomplete_row_remains_available_after_the_next_sample(self) -> None:
         self.journal.append({"time": 90, "result": "launched"})
