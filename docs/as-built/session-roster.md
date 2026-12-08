@@ -583,9 +583,9 @@ broadcast.py [--here] [--announcement] --from NAME (--all TEXT | --producers TEX
 `BroadcastGroup = AllRoles | Producers | Showrunners | UnitDirectors | UnitsOfProduction(address, production) | Agents | Workers | WorkersOfUnit(address, unit, machine) | TopLevel`.
 The group type stays separate from the roster's `Role` because flags overlap.
 An ordinary broadcast omits workers whose reach is `CannotReceiveMessages`.
-An announcement selects running sessions with a roster delivery address.
-It omits held design roles and workers whose roster shows a closed session.
-It reports a running Claude session without a messaging socket as `not reached`.
+An announcement selects running sessions.
+It omits workers whose roster shows that they do not run.
+It reports a running session without a delivery route as `not reached`.
 The same filter applies to delivery and empty-group checks.
 The roster keeps these rows for direct sends and other readers.
 
@@ -608,9 +608,10 @@ The roster keeps these rows for direct sends and other readers.
   If a recipient disappears after the roster read, the delivery fails on that machine.
   An ordinary broadcast prints the refusal from `send.py` for each selected non-worker with `CannotReceiveMessages`.
   These refusals do not affect the sent count or the exit status.
-- For an announcement, each machine reads its roster once more after its first send pass.
+- For an announcement to a group that includes workers, each machine reads its roster again after its first send pass.
   It sends to selected workers that start during the first pass.
   It retries a worker only when the first send failed before submission.
+  Each read prints roster problems as diagnostics and uses the rows it can read.
   A message that `send.py` forwards to a worker's director counts as delivered.
   A Mac worker can miss the announcement if it starts after the Mac refresh while the first local pass is still sending.
   Recorded test recipients keep their staff identity for delivery and retry.
@@ -637,11 +638,12 @@ The roster keeps these rows for direct sends and other readers.
   The report shows one sent count for the other machine and lists each failed delivery.
   The terminal displays the headings in blue and the successful second-pass deliveries in green.
   An announcement reports each failed delivery to a running session as `not reached`.
-  The `Sessions not reached - ` line lists those sessions, unreachable machines, and machines whose roster refresh failed.
-  The line `Not running, not sent: N workers (no error)` counts omitted workers and held design roles on both machines.
+  The `Sessions not reached - ` line lists those sessions and unreachable machines.
+  The report also lists the other machine's `kept`, `held` and `skipped` results.
+  The line `Not running, not sent: N workers (no error)` counts only workers that do not run on both machines.
   The terminal displays the count in gray when it supports color.
   An empty group prints `<group> - none on this machine` on each machine.
-  If the staff read fails, `--producers` reports `producers - NOT sent` with the reason.
+  A failed staff read reports `producers - NOT sent` only when the command selects `--producers`.
   An ordinary report ends with `<N> sent in <S> s` and the message footer.
   An announcement report ends with `Sent to N sessions.`.
   The command exits 1 on `NOT sent` or `not reached`. It exits 2 on a usage error and 0 on success.
