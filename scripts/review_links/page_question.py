@@ -3,22 +3,13 @@ from __future__ import annotations
 
 import html
 import secrets
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Protocol
 
 from scripts.production.delivery_state import QuestionAttempt, QuestionSendState
 from scripts.review_links import change_page, question_record
-
-
-@dataclass(frozen=True)
-class Answered:
-    question: question_record.Question
-
-
-@dataclass(frozen=True)
-class AnswerRefused:
-    reason: str
+from scripts.review_links.question_answers import Answered as Answered, AnswerRefused as AnswerRefused, answer as answer
 
 
 class QuestionStore(Protocol):
@@ -89,32 +80,6 @@ def ask(store: QuestionStore, target: change_page.QuestionDeliveryTarget,
             if question not in store.questions(item):
                 raise question_record.AnswerRefused("The saved question does not match this delivery.")
         return change_page.ready_and_claim_question(status, path, record, saved)
-
-
-def answer(store: QuestionStore, item: str, question_id: str, text: str) -> Answered | AnswerRefused:
-    """Write one answer; the store checks the id again under its record lock."""
-    if not text.strip():
-        return AnswerRefused('Enter an answer first.')
-    questions = store.questions(item)
-    question = next((question for question in questions if question.question_id == question_id), None)
-    if question is None:
-        return AnswerRefused(_unknown_question_text(question_id, questions))
-    if question.answer is not None:
-        return AnswerRefused('This question already has an answer.')
-    response = question_record.Answer(text.strip(), datetime.now(UTC).isoformat())
-    try:
-        store.set_answer(item, question_id, response)
-    except question_record.AnswerRefused as error:
-        return AnswerRefused(str(error))
-    return Answered(replace(question, answer=response))
-
-
-def _unknown_question_text(question_id: str, questions: tuple[question_record.Question, ...]) -> str:
-    """Name the open questions, so a caller with a wrong id needs no guess."""
-    open_ids = [question.question_id for question in questions if question.answer is None]
-    if not open_ids:
-        return f'Unknown question id {question_id}. This item has no open question.'
-    return f'Unknown question id {question_id}. Open question: {", ".join(open_ids)}.'
 
 
 def open_question_html(question: question_record.Question, *, asked_time_html: str = "", failed: bool = False) -> str:
