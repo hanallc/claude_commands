@@ -5234,7 +5234,7 @@ class AdmissionServer:
         evidence_keys: PlacementEvidenceKeys = {}
         self._settle_attempt_reports(evidence_keys)
         remote_start_hold_seconds = self.configuration.remote_start_hold_seconds
-        self._prepare_placements(evidence_keys, remote_start_hold_seconds)
+        mac_busy_refusals = self._prepare_placements(evidence_keys, remote_start_hold_seconds)
         self._mark_gpu_claims()
         self.local_holds = self._local_hold_reasons()
         held_owners = self._held_owners()
@@ -5248,7 +5248,7 @@ class AdmissionServer:
         inputs = replace(inputs, verify_slot_requests={owner: slot.run_key for owner, slot in verify_slots.items()})
         # The placement pass rebuilds the local order from the queue order, so remove held waiters again.
         inputs, deferred = self._placement_pass(inputs, captured.queue_order, policy, remote_start_hold_seconds,
-                                                evidence_keys)
+                                                evidence_keys, mac_busy_refusals)
         inputs, returned = with_guest_claim_returns(without_owners(inputs, held_owners),
                                                     captured.queue_order, deferred, policy)
         result = gate.admission_pass(inputs, inputs.now, policy)
@@ -7994,7 +7994,7 @@ done
             if key not in needed or not isinstance(self.host_observations.get(key), placement.FreshHostEvidence):
                 _ = self.host_requests.pop(key, None)
 
-    def _prepare_placements(self, keys: PlacementEvidenceKeys, remote_start_hold_seconds: int) -> None:
+    def _prepare_placements(self, keys: PlacementEvidenceKeys, remote_start_hold_seconds: int) -> dict[str, float]:
         """Refresh provider evidence and prepare waiting placement rows on the loop thread."""
         self._refresh_host_observations()
         # Keep the current holder label without retaining local process evidence.
@@ -8055,6 +8055,7 @@ done
             if episode in self.placement_requests and episode not in prepared:
                 self._remove_waiter(waiting)
         self._prune_host_evidence()
+        return mac_busy_refusals
 
     def _new_assignment(self, request: wire.PlacementRequest,
                         destination: placement.PlacementDestination, remote_start_hold_seconds: int
@@ -8514,7 +8515,8 @@ done
 
     def _placement_pass(self, inputs: records.QueueInputs, ordered: list[tuple[Path, records.RankedWaiter]],
                         policy: records.AdmissionPolicy,
-                        remote_start_hold_seconds: int, keys: PlacementEvidenceKeys
+                        remote_start_hold_seconds: int, keys: PlacementEvidenceKeys,
+                        mac_busy_refusals: Mapping[str, float]
                         ) -> tuple[records.QueueInputs, set[str]]:
         """Keep pending remote starts in the local order until their holds end."""
         if not any(self._placement_waiting(request) for request in self.placement_requests.values()):
@@ -8525,7 +8527,7 @@ done
                   for request in self.placement_requests.values() if self._placement_waiting(request)}
         queued = [request for _, row in ordered if (request := owners.get(records.waiter_owner(row))) is not None]
         for request in queued:
-            self._use_finished_mac_probe(request, keys)
+            self._use_finished_mac_probe(request, keys, mac_busy_refusals)
         shared_free_at = self._newer_remote_free_readings(queued)
         local_occupied = inputs.occupied_cargo_folders
         choices = {owner: self._placement_choices(request) for owner, request in owners.items()}
@@ -8823,7 +8825,8 @@ done
             and mac_test.copy_gives_way(claim.record)
             for claim in claims)
 
-    def _use_finished_mac_probe(self, request: wire.PlacementRequest, keys: PlacementEvidenceKeys) -> None:
+    def _use_finished_mac_probe(self, request: wire.PlacementRequest, keys: PlacementEvidenceKeys,
+                                mac_busy_refusals: Mapping[str, float]) -> None:
         """Read the candidates again when a waiting Mac probe finished free after the pass prepared them.
 
         The older waiter then uses its own free reading in this pass, and a younger waiter cannot take its place.
@@ -8842,7 +8845,7 @@ done
                 continue
             evidence = self.host_evidence(key)
             if isinstance(evidence, placement.FreshHostEvidence) and isinstance(evidence.eligibility, placement.AllowedHost):
-                candidates, local_holder, provider_holders = self._candidate_eligibility(request, keys)
+                candidates, local_holder, provider_holders = self._candidate_eligibility(request, keys, mac_busy_refusals)
                 self.placement_eligibility[request.episode] = candidates
                 self.local_hold_holders[request.episode] = local_holder
                 self.provider_hold_holders[request.episode] = provider_holders

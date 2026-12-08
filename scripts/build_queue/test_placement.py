@@ -7222,8 +7222,8 @@ class MacOrderTests(unittest.TestCase):
             "MAC_TEST_STATE_DIR": str(fixture.root / "mac-probe-state"),
         }))
         fixture.configure(waiting_pass_seconds=1)
-        _ = (fixture.root / "build_targets.conf").write_text(
-            "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+        _ = write_config_fixture(fixture.root / "build_targets.conf",
+            "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\nenabled.mac=on\n"
             + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
         _ = write_config_fixture(fixture.root / "mac_test.conf", "probe_timeout_s=5\n", template="mac_test")
         _ = fixture.run_pass()
@@ -7256,6 +7256,11 @@ class MacOrderTests(unittest.TestCase):
             with (self.subTest(answer=answer), MacProbeFixture() as fixture,
                   mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)):
                 order = self.probe_mac_order(fixture, answer, placement.ConfiguredOrder(), target_config.MAC_ONLY)
+                reply, = fixture.server.handle_request(wire.ViewRequest())
+                assert isinstance(reply, wire.ViewReply), reply
+                first, second = service.numbered_waiting_view(reply.reading).view.waiting
+                self.assertEqual((first.pid, first.route), (order.older.owner.pid, target_config.MAC_ONLY))
+                self.assertEqual(second.pid, order.younger.owner.pid)
                 self.assert_probe_recovers_in_order(fixture, order)
 
     def test_waiting_mac_pin_holds_its_place_during_a_block(self) -> None:
@@ -7331,15 +7336,16 @@ class MacOrderTests(unittest.TestCase):
         with MacProbeFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker):
             order = self.probe_mac_order(fixture, "blocked", placement.ConfiguredOrder(), target_config.MAC_ONLY)
             self.assertEqual(self.assigned(fixture, order.older, order.younger), [])
-            prepare = cast(Callable[[service.PlacementEvidenceKeys, int], None],
+            prepare = cast(Callable[[service.PlacementEvidenceKeys, int], dict[str, float]],
                            getattr(fixture.server, "_prepare_placements"))
 
-            def finish_probe(keys: service.PlacementEvidenceKeys, hold_seconds: int) -> None:
-                prepare(keys, hold_seconds)
+            def finish_probe(keys: service.PlacementEvidenceKeys, hold_seconds: int) -> dict[str, float]:
+                mac_busy_refusals = prepare(keys, hold_seconds)
                 candidate, = fixture.server.placement_eligibility[order.older.episode]
                 self.assertEqual(candidate.eligibility, placement.TemporaryExclusion("blocked"))
                 fixture.answers[order.older.constraints.session] = "free"
                 self.assertEqual(order.worker.probe_next(), order.older_key)
+                return mac_busy_refusals
 
             fixture.clock.advance(1)
             with mock.patch.object(fixture.server, "_prepare_placements", side_effect=finish_probe) as prepared:
