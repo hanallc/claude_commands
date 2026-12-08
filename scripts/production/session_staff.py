@@ -1532,14 +1532,5 @@ def inbox_path(identity: staff.StaffId) -> Path:
     return staff.record_path().parent / "inbox" / f"{identity}.pending.json"
 
 
-def worker_inbox_path(session_dir: str | Path, name: str) -> Path:
-    """Select the fixed staff inbox or the unpublished admission inbox."""
-    folder = Path(session_dir)
-    find_member = cast(Callable[[Path, str], staff.StaffRow | None],
-                       import_module("scripts.production.worker_admission").member)
-    member = find_member(folder, name)
-    return inbox_path(member.id) if member is not None else folder / f"{name}.pending.json"
-
-
 if __name__ == "__main__":
     sys.exit(main())
