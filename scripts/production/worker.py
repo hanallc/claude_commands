@@ -1668,6 +1668,7 @@ def _recover_stop_before_assignment(row: staff.StaffRow, record: staff.StaffSnap
 def admit_dispatch(parent: StaffId, name: WorkerName | progress_history.DispatchTargetAtUse, role: WorkerRole, prompt: Path, *,
                    session_dir: Path, slot: str, phase: str, launcher_command: list[str],
                    work: progress_history.DispatchWork, prompt_source: Path | bytes, record: staff.StaffSnapshot,
+                   dispatch_id: str = "",
                    lock: worker_panes.WorkerLockAtUse | worker_panes.WorkerLockHold = worker_panes.WorkerLockAtUse.ACQUIRE,
                    ) -> pass_recorder.DispatchSelection | ExitCode:
     """Check the proposed dispatch without changing files or sending a prompt."""
@@ -1675,6 +1676,25 @@ def admit_dispatch(parent: StaffId, name: WorkerName | progress_history.Dispatch
         prompt=prompt, launcher_command=launcher_command, work=work, target=name, prompt_source=prompt_source)
     if isinstance(selection, pass_recorder.ActiveDispatchPromptConflict):
         return _prompt_conflict(selection)
+    matched = selection.action
+    if dispatch_id:
+        if isinstance(matched, pass_recorder.MatchedDispatch) and dispatch_id in (
+                matched.instance_id, worker_panes.stage_two_completion_id(matched.instance_id)):
+            predecessor = selection.predecessor
+            assert isinstance(predecessor, pass_recorder.DispatchPredecessor)
+            if dispatch_id != (predecessor.completion_id or matched.instance_id):
+                print("dispatch id differs from the recorded delivery", file=sys.stderr)
+                return ExitCode.REFUSED
+        else:
+            try:
+                requested = uuid.UUID(dispatch_id)
+            except ValueError:
+                print("dispatch id differs from the recorder pass", file=sys.stderr)
+                return ExitCode.REFUSED
+            if str(requested) != dispatch_id:
+                print("dispatch id must use the canonical UUID form", file=sys.stderr)
+                return ExitCode.REFUSED
+            selection = replace(selection, action=pass_recorder.NewDispatchWithId(requested))
     # Under the lock, recovery precedes startup. Dispatch uses the startup observation.
     if isinstance(lock, worker_panes.WorkerLockHold) or isinstance(name, progress_history.DispatchTargetAtUse):
         return selection
@@ -1734,6 +1754,10 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
              configuration: models_registry.LaunchModelConfiguration | None = None,
              ) -> DispatchSubmission | ExitCode:
     """Record the hook destinations, submit one prompt, and return at once."""
+    if dispatch_id and new_pass_instance_id is not None and dispatch_id not in (
+            str(new_pass_instance_id), worker_panes.stage_two_completion_id(str(new_pass_instance_id))):
+        print("dispatch id differs from the requested pass", file=sys.stderr)
+        return ExitCode.REFUSED
     record = staff.snapshot()
     owner = record.by_id(parent)
     if owner is None:
@@ -1784,7 +1808,7 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
                 return ExitCode.REFUSED
         selection = admit_dispatch(parent, name, role, prompt, session_dir=session_dir, slot=slot, phase=phase,
             launcher_command=launcher_command, work=progress_history.DispatchWork(kind, lens, fix_pass),
-            prompt_source=prompt, record=record, lock=hold)
+            prompt_source=prompt, record=record, dispatch_id=dispatch_id, lock=hold)
         if isinstance(selection, ExitCode):
             return selection
         matched = selection.action
@@ -1816,6 +1840,10 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
         if dispatch_id and new_pass_instance_id is not None and is_test_role(owner.name) and (
                 row is None or not is_test_role(row.name)):
             print("The restored assignment has no current test worker", file=sys.stderr)
+            return ExitCode.REFUSED
+        if isinstance(matched, pass_recorder.NewDispatchWithId) and (
+                is_test_role(owner.name) or row is not None and is_test_role(row.name)):
+            print("The test worker requires a verified dispatch restore", file=sys.stderr)
             return ExitCode.REFUSED
         fields = worker_panes.dispatch_run_fields(parent, session_dir, record=record)
         if isinstance(fields, worker_panes.AdmissionRefused):
@@ -1925,6 +1953,8 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
             _ = cleanup.pop_all()
             _ = on_submission()
 
+        if isinstance(matched, pass_recorder.NewDispatchWithId):
+            new_pass_instance_id = matched.instance_id
         try:
             if enrolled and record_status:
                 _ = os.environ.pop(progress_history.ASSIGN_STATUS_FILE_ENV, None)
@@ -1939,9 +1969,6 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
         finally:
             if enrolled and record_status:
                 os.environ[progress_history.ASSIGN_STATUS_FILE_ENV] = record_status
-        if dispatch_id and dispatch_id not in (instance, worker_panes.stage_two_completion_id(instance)):
-            print("dispatch id differs from the recorder pass", file=sys.stderr)
-            return ExitCode.REFUSED
         saved = pass_recorder.dispatch_delivery(worker_panes.worker_pass(started.row, session_dir))
         if not saved.line:
             dispatch_id = dispatch_id or instance
@@ -2672,7 +2699,8 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
             source = prompt.resolve()
             selection = admit_dispatch(parent, progress_history.DispatchTargetAtUse.FROM_LAUNCHER, role, source,
                 session_dir=session_dir, slot=slot, phase=phase, launcher_command=launcher_command,
-                work=progress_history.DispatchWork(kind, lens, fix_pass), prompt_source=source, record=record)
+                work=progress_history.DispatchWork(kind, lens, fix_pass), prompt_source=source, record=record,
+                dispatch_id=dispatch_id)
             if isinstance(selection, ExitCode):
                 return selection
             if isinstance(selection.action, pass_recorder.MatchedDispatch):
