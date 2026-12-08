@@ -3307,7 +3307,12 @@ def resume_step(row: staff.StaffRow, dispatch: progress_history.ActiveDispatch, 
     """Use the transcript receipt to select one step for every resume path."""
     receipt = resume_receipt(row, dispatch, run=run)
     if isinstance(receipt, DispatchNotSubmitted):
-        return UnsubmittedAssignment(dispatch.instance_id, dispatch.launcher_command)
+        command = dispatch.launcher_command
+        if len(command) > 1 and command[0] == "bash" and Path(command[1]).name == "assign.sh":
+            passed = worker_panes.worker_pass(row, run)
+            if passed.get("instance_id") == dispatch.instance_id and passed.get("dispatch_kind") == "assign":
+                command += ("--retry-pass", dispatch.instance_id, "--session-dir", str(run.absolute()))
+        return UnsubmittedAssignment(dispatch.instance_id, command)
     if isinstance(receipt, (DispatchSubmitted, DispatchAwaitingReply)):
         return BusyPass(dispatch.instance_id)
     return receipt if isinstance(receipt, DispatchEvidenceUnknown) else NO_OWN_PASS

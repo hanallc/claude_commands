@@ -7,6 +7,7 @@ import inspect
 import json
 import os
 import select
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1453,6 +1454,37 @@ class AssignLauncherTests(HookAssignmentFixture):
                 self.assertEqual(len(self.native.fixture.world.launches), launches + 1)
 
 
+    def test_restore_retries_the_recorded_pass_before_the_first_prompt(self) -> None:
+        opened = self.native.opened("impl")
+        with patch.object(progress_history, "save_dispatch_delivery", side_effect=SystemExit(worker.ExitCode.UNCERTAIN)):
+            failed = self.launch("implement", "--to", "impl")
+        self.assertEqual(failed.returncode, worker.ExitCode.UNCERTAIN, failed.stdout + failed.stderr)
+        self.assertEqual(self.turn_starts, 0)
+        passed = worker_panes.worker_pass(opened.row, self.session_dir)
+        self.assertNotIn("delivery", passed)
+        parent = self.native.fixture.parent
+        director = herdr.TabSession("director-pane", "unit", "workspace", str(parent.current_session))
+        world = self.native.fixture.world
+        with (patch.object(world, "tab_sessions", return_value=[director]),
+              patch.object(world, "prompt") as instruction):
+            self.assertIs(worker.restore(parent.id, only=frozenset({opened.row.id})), worker.ExitCode.OK)
+        instruction.assert_called_once()
+        message = cast(str, instruction.call_args.args[1])
+        command = shlex.split(message.split("Run this saved command from your session shell: ", 1)[1])
+        self.assertEqual(command[:2], ["bash", str(ASSIGN)])
+        self.write_phase_prompt("7", "Assignment core", "Implement a different change.")
+        resumed = invoke_assignment(command[2:], os.environ.copy())
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertEqual(self.turn_starts, 1)
+        self.assertIn(f"DONE {passed['instance_id']}\n", self.turn_inputs[0])
+        saved_prompt = Path(pass_record.assignment_delivery_prompt(self.turn_inputs[0]))
+        self.assertIn("Implement the assigned change.", saved_prompt.read_text())
+        self.assertEqual(worker_panes.worker_pass(opened.row, self.session_dir)["instance_id"], passed["instance_id"])
+        self.assertIs(self.native.finish("impl"), turn_end.TurnOutcome.DONE)
+        repeated = invoke_assignment(command[2:], os.environ.copy())
+        self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
+        self.assertEqual(self.turn_starts, 1)
+
     def test_incomplete_dispatch_rerun_keeps_its_pass_and_only_waits(self) -> None:
         commands = record_worker_assignments(self)
         self.native.agent.without_done = True
@@ -2123,7 +2155,7 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertIn("fixture", summary.read_text())
         self.assertEqual((summary.parent / f"{name}_status_contract_1").read_text(), "done\n")
 
-    def test_style_assignment_is_prepared_and_captured_through_assign_on_retry(self) -> None:
+    def test_identical_style_assignments_prepare_a_new_diff(self) -> None:
         self.prepare_style_project()
         _ = (self.project / "new.rs").write_text("fn first() {}\n")
         outcomes = ["Error", "Findings"]
@@ -2146,10 +2178,10 @@ class AssignLauncherTests(HookAssignmentFixture):
         name, record = next(iter(self.assignment_records().items()))
         before = prepared[0].read_bytes()
         _ = (self.project / "new.rs").write_text("fn second() {}\n")
-        _ = self.successful("review", "--to", name, "--pass", "2", "--style-since", "HEAD")
+        _ = self.successful("review", "--lens", "contract", "--style-since", "HEAD")
         self.assertEqual(read_object(phase / "style_review_state.json")["state"], "complete")
         self.assertIn("Style review: Findings", (phase / "phase_style_review.md").read_text())
-        self.assertIn("fixture finding", (phase / f"{name}_summary_2.txt").read_text())
+        self.assertIn("fixture finding", (phase / f"{name}_summary_contract_1.txt").read_text())
         self.assertNotEqual(prepared[0].parent, prepared[1].parent)
         self.assertEqual(prepared[0].read_bytes(), before)
         self.assertIn("+fn second", prepared[1].read_text())
