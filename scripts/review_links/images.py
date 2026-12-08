@@ -420,6 +420,21 @@ def question_html(question: question_record.Question, open_questions: Mapping[st
     return page_question.open_question_html(question, failed=failed)
 
 
+def question_history_html(record: image_store.ImageRecord, open_questions: Mapping[str, QuestionSendState]) -> str:
+    """Show the newest question above the fold for earlier questions."""
+    questions = sorted((question_record.read(saved) for saved in record.get('questions', [])),
+                       key=lambda question: int(question.question_id[1:]))
+    if not questions:
+        return ""
+    newest = question_html(questions[-1], open_questions)
+    earlier = questions[:-1]
+    if not earlier:
+        return newest
+    history = ''.join(question_html(question, open_questions) for question in earlier)
+    return newest + page_frame.counted_fold_html(
+        f'image-{record["id"]}-questions', 'Earlier questions', len(earlier), history)
+
+
 def _answer_form(identity: str, token: str, round_id: str, feedback_rows: int, *,
                  receiver: page_frame.SendReceiver = page_frame.SendWithoutName.UNAVAILABLE,
                  question_receiver: page_frame.SendReceiver = page_frame.SendWithoutName.UNAVAILABLE,
@@ -464,8 +479,6 @@ def card(record: image_store.ImageRecord, token: str, members: staff.StaffSnapsh
     member = members.by_id(staff.StaffId(record["owner"]))
     shown_owner = (names.html(record["owner"], name) + f" ({names.role_label(member.kind, member.kind)})"
                    if member is not None else html.escape(owner))
-    questions = sorted((question_record.read(saved) for saved in record.get('questions', [])),
-                       key=lambda question: (question.answer is not None, int(question.question_id[1:])))
     actions = ""
     if not linked_picture:
         receiver = change_browser.receiver_names(members, (staff.StaffId(record["owner"]),))
@@ -484,7 +497,7 @@ def card(record: image_store.ImageRecord, token: str, members: staff.StaffSnapsh
             + f'<dt>Added:</dt><dd><time datetime="{html.escape(record["registered_at"], quote=True)}">'
             + f'{shown_time(added)}</time></dd></dl>'
             + (f'<div class="image-pair" data-image-zoom-group>{pictures}</div>' if pair else pictures)
-            + ''.join(question_html(question, open_questions) for question in questions)
+            + question_history_html(record, open_questions)
             + actions
             + '</article>')
 
@@ -1108,7 +1121,7 @@ def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_
 # column keeps its full 680px while the index is 300px or narrower. 1108 = 32 + 300 + 64 + 680 + 32.
 # There a single card keeps 680px, and a pair card takes up to two of them: 1376 = 680 + 16 + 680.
 # A pair stacks, before on top, when its card is narrower than 600px.
-STYLE = """<style>[hidden]{display:none!important}
+STYLE = "<style>" + page_frame.COUNTED_FOLD_STYLE + """[hidden]{display:none!important}
 [data-images] article{padding:24px 0;border-top:1px solid #8886}[data-images] article:first-child{border-top:0;padding-top:8px}
 [data-images] img{display:block;max-width:100%;height:auto;border:1px solid #8886;border-radius:6px}
 [data-images] article{container-type:inline-size}
@@ -1123,6 +1136,8 @@ STYLE = """<style>[hidden]{display:none!important}
 [data-images] textarea{font:inherit;width:100%;box-sizing:border-box;color:CanvasText;background:Canvas}
 [data-image-form] .review-actions button{margin:0}
 .page-question p,.image-answer-words{white-space:pre-wrap;overflow-wrap:anywhere}
+[data-images] .list-log-toggle{margin-top:4px}
+[data-images] .list-log-fold>.page-question+.page-question{margin-top:36px;padding-top:28px;border-top:1px solid var(--line)}
 @media (max-width:480px){[data-image-form] .review-actions button{font-size:15px;padding:6px 8px}
 [data-unsent-image-draft] .image-title{font-size:14px}}
 [data-image-layout]{display:grid;grid-template-columns:max-content minmax(0,680px);gap:32px;align-items:start}
@@ -1165,13 +1180,14 @@ background:none;cursor:pointer;opacity:.6}
 </style>"""
 
 SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame.MOTION_SCRIPT
-          + page_frame.ACTION_STATUS_SCRIPT) + r"""(() => {
+          + page_frame.ACTION_STATUS_SCRIPT + page_frame.COUNTED_FOLD_SCRIPT) + r"""(() => {
 const empty = document.querySelector('[data-empty]');
 const actionFailure = document.getElementById('image-action-failure');
 const groups = document.querySelector('[data-image-groups]');
 const layout = document.querySelector('[data-image-layout]');
 const waiting = document.querySelector('[data-image-waiting]');
 let list = document.querySelector('[data-images]');
+const questionFolds = createCountedFolds(button => button.closest('[data-image]')?.dataset.image);
 const motion = createCardMotion(() => list);
 let refreshRequest = 0;
 const pendingAnswers = () => [...pictureStates.values()].filter(state => state.answer);
@@ -1621,6 +1637,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) 
     }
     showActionFailure(actionFailure);
     restoreForms(fresh, previous);
+    questionFolds.restore(fresh);
     const top = scrollY;
     const wasWaiting = !waiting.hidden;
     const previousTarget = linkedScrollTarget()?.id;
@@ -1666,6 +1683,7 @@ addEventListener('hashchange', () => {
 });
 const pageRefresh = createPageRefresh(refresh, refreshSeconds);
 document.addEventListener('click', event => {
+  if (questionFolds.handleClick(event)) return;
   if (event.target.matches('[data-retry-image-read]')) void pageRefresh.refresh(true);
 });
 restoreForms(list);
