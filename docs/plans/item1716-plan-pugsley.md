@@ -173,14 +173,9 @@ gomez's switch review found three blockers in `restore_for_switch`. Fix them in 
 
 **As built:** on branch `pugsley-w3dx` (`1da85aa796`) from Phase 3c (`8f9b2de6aa`). Managed export holds member row locks only for the fence write. Inbox import holds the inbox file lock (`worker_lifecycle.py:250`) around each read-merge-write. Host compare uses `staff.worktree_host()`. `export_for_switch(*, operation, members)` derives the run and work orders, is idempotent per operation, and stages member-only revisions for roles with no open run; `restore_for_switch` then skips the run step. gomez owns the caller.
 
-### Phase 3e — Inbox writer lock and switch export edges  · status: todo
+### Phase 3e — Inbox writer lock and switch export edges  · status: done
 
-**Depends on:** Phase 3d (`1da85aa796`). Branch `pugsley-w3e`. brain requires it before the joined gomez 10 + 13 review.
-
-1. The production writer of `inbox/<id>.pending.json` takes the same `<inbox>.lock` that the import takes.
-2. A test worker whose unit director is live gets no member-only revision; export refuses that case as 3c did.
-3. `export_for_switch` returns at once for live rows, as `restore_for_switch` does, also in a group with an unknown ID.
-4. Tests: wrong operation, a member with no claim, a different member set on retry, a retry after a partial failure, the return for a live row, and the refusal when a row changes during export. The as-built says that `export_for_switch` returns at once for live roles.
+**As built:** on branch `pugsley-w3e` (`fdd9b5f2df`) from Phase 3d (`1da85aa796`). No production inbox writer exists since `ce529466f2`; the import keeps the inbox lock. `export_for_switch` returns at once for live rows and unknown IDs, refuses a test worker whose unit director is live, and accepts a rolled-back group member on retry. Export reads and stages on the member host; fence and owner writes go through the staff authority route, so the caller needs no host check. Each source host has its own test-role archive sequence.
 
 ### Phase 4 — Resolve console owners and attribute usage  · status: done
 
