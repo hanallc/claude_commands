@@ -582,7 +582,7 @@ def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings
     names: tuple[str, ...] = (role.kind,)
     role_first = models_registry.roles_configured(configuration)
     if role.kind == "worker":
-        passes = ORDINARY_WORKER_ROLES if role_first or target.kind == "claude" else staff.WORKER_ROLES
+        passes = ORDINARY_WORKER_ROLES if target.kind == "claude" else staff.WORKER_ROLES
         names = role.worker_roles or passes
     owners: list[models_registry.RoleDefaultOwner] = []
     record = staff.StaffSnapshot(())
@@ -590,9 +590,11 @@ def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings
         owner = models_registry.resolve_profile_owner(name, "", record)
         assert isinstance(owner, models_registry.RoleDefaultOwner)
         owners.append(owner)
+    # A Codex director resume uses the dormant pair. Ordinary starts use the Claude profile.
+    ordinary_profile = role.kind not in ("unit", "showrunner") or target.kind == "claude"
     changes = (
         [_change("roles", owner.key, f"{target.kind}:{model}:{target.effort}") for owner in owners]
-        if role_first else default_changes(role, model, target)
+        if role_first and ordinary_profile else default_changes(role, model, target)
     )
     return tuple(owners), tuple(changes)
 
@@ -601,7 +603,7 @@ def _apply_default(role_name: str, role: Role, model: str, target: models_regist
                    configuration: models_registry.RegistryEditBase, record: staff.StaffSnapshot, *,
                    revalidate: bool = False) -> int:
     rows = role_rows(record, role)
-    if models_registry.roles_configured(configuration) and role.kind == "worker":
+    if models_registry.roles_configured(configuration) and role.kind == "worker" and target.kind == "claude":
         names = role.worker_roles or ORDINARY_WORKER_ROLES
         rows = [row for row in rows if isinstance(row.role, staff.KnownWorkerRole) and row.role.value in names]
     if role.kind in ("producer", "unit", "showrunner", "worker") and any(

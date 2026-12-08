@@ -216,6 +216,10 @@ merge_branch.claude.model=opus:high
                     self.assertEqual(models_registry.cli_family("interactive", configuration, host_name=host), family)
 
     def test_role_migration_on_the_repository_registry_is_idempotent(self) -> None:
+        from scripts.accounts import accounts
+        from scripts.review_links import accounts_page
+        from scripts.whoami import quota_alert
+
         config = Path(__file__).resolve().parents[2] / "config"
         registry = self.write(self.repo / "config/models.conf", (config / "models.conf").read_text())
         cli = self.write(self.repo / "config/cli.conf", (config / "cli.conf").read_text())
@@ -233,20 +237,86 @@ merge_branch.claude.model=opus:high
             preview = models_registry.preview_role_migration(self.repo)
             self.assertEqual((registry.read_text(), cli.read_text()), (preview.before.models, preview.before.cli))
             sections = registry_rows.parse_registry(preview.after.models)
-            self.assertNotIn("compact_windows", sections)
-            self.assertNotIn("role_service_tiers", sections)
+            self.assertTrue({"assignments", "producer_defaults", "compact_windows", "role_service_tiers",
+                             "production.claude", "production.codex", "design_roles.codex"}.isdisjoint(sections))
+            self.assertEqual(next(iter(sections)), "roles")
+            self.assertNotIn("Family for CLI aliases", preview.after.models)
+            self.assertIn("# Set compact windows to auto or a token count from 100k to 1M.", preview.after.models)
             for key in sections["roles"]:
                 self.assertEqual(registry_rows.parse_role_key(key).encoded(), key)
             for role, window in installed.get("compact_windows", {}).items():
                 self.assertEqual(sections["roles"][f"{role}.compact_window"], window)
+            reader_path = models_registry.registry_path()
+            before_snapshot = models_registry.RegistryReadSnapshot(reader_path, preview.before.models)
+            after_snapshot = models_registry.RegistryReadSnapshot(reader_path, preview.after.models)
+            with before_snapshot.share():
+                families = tuple(accounts.group_model_families(group) for group in ("producers", "showrunners", "units"))
+                self.assertIn("direct", quota_alert.codex_work(quota_alert.registry_assignments()))
+            with after_snapshot.share():
+                self.assertEqual(families, tuple(accounts.group_model_families(group)
+                                                for group in ("producers", "showrunners", "units")))
+                assignments = quota_alert.registry_assignments()
+                self.assertEqual({key for key in quota_alert.codex_work(assignments) if key.startswith("worker.")},
+                                 {"worker.implement", "worker.test", "worker.fix", "worker.review"})
+                self.assertEqual(quota_alert.codex_work(assignments, switchable_only=True), [])
+            for models, section in ((preview.before.models, "design_roles.codex"), (preview.after.models, "roles")):
+                markup = accounts_page._role_profiles(models, 1)  # pyright: ignore[reportPrivateUsage]
+                for role in ("designer", "reviewer"):
+                    key = f"{section}.{role}" + (".model" if section == "roles" else "")
+                    self.assertIn(f'title="{key}">codex:astra:xhigh</span>', markup)
             _ = registry.write_text(preview.after.models)
             _ = cli.write_text(preview.after.cli)
             _ = self.git("commit", "--quiet", "-am", "Migrate the fixture registry")
             second = models_registry.preview_role_migration(self.repo)
+        expected = {
+            "producer": ("claude:fable:medium", "", "383000"),
+            "showrunner": ("claude:opus:high", "", "283800"),
+            "unit": ("claude:opus:medium", "", "283800"),
+            "designer": ("codex:gpt-6.2-astra:xhigh", "", ""),
+            "reviewer": ("codex:gpt-6.2-astra:xhigh", "", ""),
+            "cli.hand_made": ("claude:opus:high", "", ""),
+            "cli.interactive": ("codex:gpt-6.2-sol:high", "", ""),
+            "cli.merge_branch": ("codex:gpt-6-luna:high", "", ""),
+        }
+        for task in ("implement", "test", "fix", "review"):
+            label = f"worker.{task}"
+            expected[label] = expected[f"{label}@codex"] = ("codex:gpt-6.2-sol:high", "", "")
+            effort = "xhigh" if task == "review" else "high"
+            expected[f"{label}@claude"] = (f"claude:opus:{effort}", "", "")
+        self.assertEqual({key: (selection.profile.value(), selection.tier, selection.compact_window)
+                          for key, selection in preview.selections.items()}, expected)
         self.assertEqual(second.selections, preview.selections)
         self.assertEqual(second.before, preview.after)
         self.assertEqual(second.after, second.before)
         self.assertEqual(second.diffs, {models_registry.REGISTRY_PATH: "", models_registry.CLI_PATH: ""})
+
+    def test_role_migration_refuses_a_changed_compact_window(self) -> None:
+        _ = write_registry(self.repo / "config/models.conf", {
+            "producer_defaults": {"model": "claude:opus:high"}, "compact_windows": {"unit": "300000"},
+        })
+        self.seed()
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
+            preview = models_registry.preview_role_migration(self.repo)
+            edit = registry_rows.RowChange("roles", "unit.compact_window", "unit.compact_window=400000")
+            after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+            with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
+                  self.assertRaisesRegex(ValueError, r"effective migration settings changed: unit")):
+                _ = models_registry.preview_role_migration(self.repo)
+
+    def test_role_migration_refuses_losing_a_configured_alternate_role_model(self) -> None:
+        _ = write_registry(self.repo / "config/models.conf", {
+            "producer_defaults": {"model": "claude:opus:high"},
+            "production.codex": {"director": "gpt-test:high", "showrunner": "gpt-test:high"},
+            "design_roles.claude": {"designer": "opus:high", "reviewer": "opus:high"},
+        })
+        _ = self.claude_account_fixture("claude1")
+        _ = self.write(self.home / ".local/state/accounts/groups.json", '{"showrunners":"claude1"}')
+        self.seed()
+        with (patch.dict(os.environ, self.environment, clear=True),
+              self.assertRaisesRegex(ValueError, r"effective migration settings changed: "
+                                     + r"designer@claude, reviewer@claude, showrunner@codex, unit@codex")):
+            _ = models_registry.preview_role_migration(self.repo)
 
     def test_role_migration_refuses_worker_settings_that_change_hold_scope(self) -> None:
         registry = write_registry(self.repo / "config/models.conf", {
@@ -417,6 +487,7 @@ hand_made.claude.role=units
             "producer_defaults": {"model": "claude:opus:high"},
             "assignments": {"cli": "claude", "design_roles": "claude"},
             "design_roles.claude": {"designer": "opus:high", "reviewer": "opus:high"},
+            "design_roles.codex": ExactRows({}),
         })
         _ = self.write(self.repo / "config/cli.conf", "# agent: claude\ninteractive.claude.model=opus:high\n")
         notes = self.root / "notes"
@@ -454,6 +525,7 @@ hand_made.claude.role=units
             "producer_defaults": {"model": "claude:opus:high"},
             "assignments": {"design_roles": "claude"},
             "design_roles.claude": {"designer": "opus:high", "reviewer": "opus:high"},
+            "design_roles.codex": ExactRows({}),
         })
         group = self.claude_account_fixture("claude1")
         pinned = self.claude_account_fixture("claude2")
@@ -1554,11 +1626,14 @@ class LaunchSettingsTests(unittest.TestCase):
                 parsed = registry_rows.parse_role_key(key)
                 self.assertEqual((parsed.role, parsed.components, parsed.setting), (role, components, setting))
                 self.assertEqual(parsed.encoded(), key)
-        for key in ("unit", "unit.east", "unit.east/color.unknown", "unit.east/%63opy.model",
-                    "unit.east/caf%c3%a9.model", "producer.east/west.model", "unit.east.compact_window",
+        for key in ("unit", "unit.east", "unit.east/color.unknown", "producer.east/west.model", "unit.east.compact_window",
                     "designer.compact_window", "reviewer.compact_window"):
-            with self.subTest(key=key), self.assertRaises(ValueError):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"invalid role key {re.escape(repr(key))}"):
                 _ = registry_rows.parse_role_key(key)
+        for component in ("%63opy", "caf%c3%a9"):
+            with (self.subTest(component=component),
+                  self.assertRaisesRegex(ValueError, f"noncanonical role key component {re.escape(repr(component))}")):
+                _ = registry_rows.parse_role_key(f"unit.east/{component}.model")
 
     def test_role_setting_prefers_the_instance_then_the_role(self) -> None:
         _ = write_registry(self.path, {"roles": {

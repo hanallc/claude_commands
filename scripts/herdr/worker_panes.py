@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from enum import Enum, IntEnum
 from functools import cache, partial
 from importlib import import_module
-from typing import TYPE_CHECKING, Protocol, Literal, cast, final
+from typing import TYPE_CHECKING, NamedTuple, Protocol, Literal, cast, final
 
 from scripts.accounts import moves, role_map, session_state
 from scripts.herdr import herdr, pane_launch
@@ -1638,9 +1638,7 @@ def _configured_worker_profile(row: staff.StaffRow | None,
         if local_only:
             if not role_map.is_role_map_host():
                 raise ValueError(f"{row.id}: worker account pins are unavailable locally")
-            pin = moves._local_member_pin(row.id, group, test_pin=test_pin)  # pyright: ignore[reportPrivateUsage]
-        else:
-            pin = moves.member_pin(row.id, group, test_pin=test_pin)
+        pin = moves.member_pin(row.id, group, test_pin=test_pin)
         if isinstance(pin, note_file.NumberedAccountLabel):
             return member_launch.ConfiguredLaunch(pin, member_launch.ModelId(settings.model),
                                                   member_launch.Effort(settings.effort))
@@ -1648,18 +1646,18 @@ def _configured_worker_profile(row: staff.StaffRow | None,
         settings, role_map.read_role_map(), "showrunners", claude_worker=True)
 
 
-def worker_profile_for_preview(row: staff.StaffRow | None,
+def _worker_profile_for_preview(row: staff.StaffRow | None,
                                settings: models_registry.LaunchSettings) -> member_launch.ConfiguredLaunch:
     """Resolve a worker profile from local account data."""
     with role_map.stored_role_map():
         return _configured_worker_profile(row, settings, local_only=True)
 
 
-def claude_member_pin_for_preview(row: staff.StaffRow) -> str:
+def _claude_member_pin_for_preview(row: staff.StaffRow) -> str:
     """Read the Claude member pin from local data."""
     if not role_map.is_role_map_host():
         raise ValueError(f"{row.id}: member account pins are unavailable locally")
-    pin = moves._local_member_pin(  # pyright: ignore[reportPrivateUsage]
+    pin = moves.member_pin(
         row.id, moves.member_group(row), test_pin=development_roles.is_test_role(row.name))
     return pin.label if isinstance(pin, note_file.NumberedAccountLabel) else ""
 
@@ -1810,11 +1808,21 @@ def _configured_claude_label(now: datetime, *, workers: bool, caller_home: Path 
         return accounts.role_account("showrunner").label
 
 
-def worker_hold_claude_label_for_preview(director: staff.StaffRow | None, now: datetime) -> str:
+def _worker_hold_claude_label_for_preview(director: staff.StaffRow | None, now: datetime) -> str:
     """Read the legacy hold account from local data."""
     home = director.home.path if director is not None and isinstance(director.home, staff.SessionHome) else None
     with role_map.stored_role_map():
         return _configured_claude_label(now, workers=True, caller_home=home, local_only=True)
+
+
+class MigrationWorkerAccounts(NamedTuple):
+    worker_profile: Callable[[staff.StaffRow | None, models_registry.LaunchSettings], member_launch.ConfiguredLaunch]
+    claude_hold_label: Callable[[staff.StaffRow | None, datetime], str]
+    claude_member_pin: Callable[[staff.StaffRow], str]
+
+
+migration_worker_accounts = MigrationWorkerAccounts(
+    _worker_profile_for_preview, _worker_hold_claude_label_for_preview, _claude_member_pin_for_preview)
 
 
 def start_hold(

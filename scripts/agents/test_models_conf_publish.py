@@ -299,6 +299,140 @@ done
         self.assertEqual(self.committed("config/cli.conf"), original)
         self.assertNotIn("[cli.options]", self.committed("config/models.conf"))
 
+    def migrate_default_models_fixture(self, *, cli_family: str | None = "codex",
+                                       interactive_family: str | None = None,
+                                       merge_family: str | None = None) -> models_registry.ConfigurationPair:
+        _ = write_registry(self.registry, {
+            "assignments": {"design_roles": "codex", "cli": cli_family,
+                            "cli.interactive": interactive_family, "cli.merge_branch": merge_family},
+            "producer_defaults": {"model": "claude:opus:high"},
+            "design_roles.codex": {"designer": "gpt-a:high", "reviewer": "gpt-a:high"},
+            "direct.codex": {"test": "gpt-a:high", "fix": "gpt-a:high"},
+        }, replace_sections=("cli.claude", "cli.codex"), update=True)
+        before = models_registry.ConfigurationPair(self.registry.read_text(), self.cli.read_text())
+        candidate = models_registry._role_migration_candidate(before)  # pyright: ignore[reportPrivateUsage]
+        self.assertNotIn("[assignments]", candidate.models)
+        _ = self.registry.write_text(candidate.models)
+        _ = self.cli.write_text(candidate.cli)
+        self.assert_ok(self.command(GIT, "commit", "-qam", "Migrate the fixture"))
+        self.assert_ok(self.command(GIT, "push", "-q"))
+        return candidate
+
+    def test_default_models_edits_the_migrated_cli_without_assignments(self) -> None:
+        candidate = self.migrate_default_models_fixture()
+        result = self.default_models("cli.interactive", "fast")
+        self.assert_ok(result)
+        self.assertIn("task=cli.interactive family=codex agent=gpt-a effort=high active=yes tier=fast", result.stdout)
+        cli_with_tier = self.committed("config/cli.conf")
+        self.assertIn("interactive.codex.service_tier=fast\n", cli_with_tier)
+
+        result = self.default_models("cli", "claude")
+        self.assert_ok(result)
+        self.assertIn("task=cli.interactive family=claude agent=opus effort=high active=yes tier=-", result.stdout)
+        self.assertEqual(self.committed("config/cli.conf"), cli_with_tier.replace("\nfamily=codex\n", "\nfamily=claude\n"))
+        self.assertEqual(self.committed("config/models.conf"), candidate.models)
+        self.assertEqual(self.registry.read_text(), candidate.models)
+
+        result = self.default_models("cli", "gpt-b")
+        self.assert_ok(result)
+        self.assertIn("task=cli.interactive family=codex agent=gpt-b effort=high active=yes tier=fast", result.stdout)
+        self.assert_ok(self.default_models("claude"))
+        self.assertIn("\nfamily=claude\n", self.committed("config/cli.conf"))
+        self.assert_ok(self.default_models("flex"))
+        cli = self.committed("config/cli.conf")
+        self.assertIn("interactive.codex.service_tier=flex\n", cli)
+        self.assertIn("merge_branch.codex.service_tier=flex\n", cli)
+        self.assertIn("worker.service_tier=flex\n", self.committed("config/models.conf"))
+
+    def test_default_models_cli_sweeps_switch_exact_task_families(self) -> None:
+        candidate = self.migrate_default_models_fixture(merge_family="claude")
+        self.assertIn("\nmerge_branch.family=claude\n", candidate.cli)
+        for arguments in (("cli", "gpt-b"), ("codex",)):
+            with self.subTest(arguments=arguments):
+                self.assert_ok(self.default_models("claude"))
+                self.assert_ok(self.default_models(*arguments))
+                cli = self.committed("config/cli.conf")
+                self.assertIn("\nmerge_branch.family=codex\n", cli)
+                result = self.default_models("cli")
+                self.assert_ok(result)
+                self.assertIn("task=cli.merge_branch family=codex agent=gpt-b effort=high active=yes", result.stdout)
+
+    def test_default_models_model_sweep_keeps_migrated_director_profiles(self) -> None:
+        _ = self.migrate_default_models_fixture()
+        result = self.default_models("gpt-b")
+        self.assert_ok(result)
+        self.assertIn("task=production.director family=claude agent=opus effort=high", result.stdout)
+        self.assertIn("task=production.showrunner family=claude agent=opus effort=high", result.stdout)
+        self.assertIn("task=direct.impl family=codex agent=gpt-b effort=high", result.stdout)
+        self.assertEqual(self.value("roles", "unit.model"), "claude:opus:high")
+        self.assertEqual(self.value("roles", "showrunner.model"), "claude:opus:high")
+        self.assertEqual(self.value("roles", "designer.model"), "codex:gpt-a:high")
+        self.assertEqual(self.value("roles", "reviewer.model"), "codex:gpt-a:high")
+
+    def test_default_models_cli_family_edit_keeps_the_mac_override(self) -> None:
+        _ = self.cli.write_text(self.cli.read_text() + "\n# one of: claude, codex\nfamily.mac=codex\n")
+        candidate = self.migrate_default_models_fixture()
+        self.assert_ok(self.default_models("cli", "claude"))
+        cli = self.committed("config/cli.conf")
+        self.assertEqual(cli, candidate.cli.replace("\nfamily=codex\n", "\nfamily=claude\n"))
+        configuration = models_registry.LaunchModelConfiguration(
+            self.registry, candidate.models, registry_rows.configuration_rows(candidate.models),
+            models_registry.CliConfiguration(self.cli, cli))
+        self.assertEqual(models_registry.cli_family("interactive", configuration, host_name="mac"), "codex")
+        self.assertEqual(models_registry.cli_family("interactive", configuration, host_name="natedev"), "claude")
+
+    def test_default_models_skills_lists_the_migrated_cli(self) -> None:
+        _ = self.migrate_default_models_fixture()
+        result = self.default_models("skills")
+        self.assert_ok(result)
+        self.assertEqual(result.stdout.splitlines().count("cli"), 1)
+
+    def test_default_models_keeps_the_ordinary_unit_profile_on_claude(self) -> None:
+        candidate = self.migrate_default_models_fixture()
+        for arguments in (("production", "gpt-b"), ("production.director", "gpt-b:high")):
+            with self.subTest(arguments=arguments):
+                result = self.default_models(*arguments)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("'production' runs only on claude", result.stderr)
+                self.assertEqual(self.registry.read_text(), candidate.models)
+
+    def test_default_models_sweeps_use_task_only_cli_families(self) -> None:
+        candidate = self.migrate_default_models_fixture(
+            cli_family=None, interactive_family="claude", merge_family="claude")
+        self.assertNotIn("\nfamily=", candidate.cli)
+
+        self.assert_ok(self.default_models("fast"))
+        cli = self.committed("config/cli.conf")
+        self.assertIn("\ninteractive.codex.service_tier=fast\n", cli)
+        self.assertIn("\nmerge_branch.codex.service_tier=fast\n", cli)
+
+        for arguments in (("codex",), ("cli", "gpt-b")):
+            with self.subTest(arguments=arguments):
+                self.assert_ok(self.default_models("claude"))
+                result = self.default_models(*arguments)
+                self.assert_ok(result)
+                cli = self.committed("config/cli.conf")
+                self.assertIn("\ninteractive.family=codex\n", cli)
+                self.assertIn("\nmerge_branch.family=codex\n", cli)
+                self.assertNotIn("\nfamily=", cli)
+        self.assertIn("\nmerge_branch.codex.model=gpt-b:high\n", cli)
+
+    def test_default_models_preserves_an_explicit_cli_override_equal_to_the_default(self) -> None:
+        _ = self.migrate_default_models_fixture(merge_family="codex")
+        result = self.default_models("cli", "claude")
+        self.assert_ok(result)
+        self.assertIn("task=cli.interactive family=claude agent=opus effort=high active=yes", result.stdout)
+        self.assertIn("task=cli.merge_branch family=codex agent=gpt-a effort=high active=yes", result.stdout)
+        self.assertIn("\nmerge_branch.family=codex\n", self.committed("config/cli.conf"))
+
+    def test_default_models_family_sweep_reports_retained_directors(self) -> None:
+        _ = self.migrate_default_models_fixture()
+        result = self.default_models("codex")
+        self.assert_ok(result)
+        for key in ("unit.model", "showrunner.model"):
+            self.assertIn(f"# kept [roles] {key} on claude:", result.stdout)
+            self.assertEqual(self.value("roles", key), "claude:opus:high")
+
 
 @final
 class RoleMigrationPublicationTests(NixFixture):
