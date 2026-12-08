@@ -1,12 +1,12 @@
 ---
-description: Clear, drain, or release natedev build work.
+description: Clear, drain, or release builds by target.
 ---
 
 `$ARGUMENTS` accepts `clear [target] <why>`, `drain [target] <why>`, `release [target]`, `quiet`, or `status`.
 The shared `config/build_targets.conf` sets `default_target=natedev`.
-Only natedev supports `clear`, `drain`, and `release` in this delivery.
-Mac, AWS, and `all` return exit 2 without changing any target.
-Use `/build:mac block <why>` and `/build:mac unblock` for the Mac.
+Use `natedev`, `mac`, or `mac-linux`, as listed in the target configuration.
+An unknown target returns exit 2 and lists the valid names.
+Use `/build:mac block <why>` and `/build:mac unblock` for a Mac maintenance block.
 Only Nate's typed words from the last `quote_max_age_hours` hours allow a hold.
 Ask Nate for those words before you take a hold.
 Use the session record of the natedev tab where Nate typed them.
@@ -22,10 +22,11 @@ Your fixed staff ID owns the hold.
 Repeated calls add checked PID and start-time pairs to the same keep list.
 The command stops existing queued gates and running work outside the allow rules.
 It keeps the sole holder's work, explicit keep entries and their children, user terminal work, and shared sccache work.
-Live Mac or AWS claims also keep their runs.
-Unreadable claim records prevent enforcement until those records become readable.
+On natedev, live Mac or AWS claims keep their runs.
+On an SSH target, clear signals the local controller of each selected run.
+Unreadable work records delay enforcement.
 The release notifies stopped sessions.
-New natedev work waits until release.
+New work for the named target waits until release.
 CI work that the service cannot stop continues if already admitted.
 Other CI requests stay queued until release.
 
@@ -35,21 +36,22 @@ Other CI requests stay queued until release.
 2. Add `--keep <pid>` for an additional run that must continue.
 3. Use `YYYY-MM-DDTHH:MM` instead of `HH:MM` for a later date.
 
-The command keeps CI workers, builds that the enforcer could stop, and outermost gates that hold work.
+On natedev, the command keeps CI workers, builds that the enforcer could stop, and outermost gates that hold work.
 A gate holds work when it has a cargo child, an admission reservation, a live Mac or AWS claim, or a remote waiter.
-It publishes the hold and repeats discovery before starting the enforcer.
+On an SSH target, the command keeps each controller with launch permission for that target.
+The command publishes the hold and repeats discovery before it starts the enforcer.
 The second discovery adds only processes whose boot-relative start ticks do not exceed the publication bound.
 A concurrent release ends the command without restoring the hold.
 Kept runs finish.
 A gate that only waits in the queue is not kept: it waits for the release like new work.
-New natedev work waits until explicit release.
+New work for the named target waits until release.
 Each 60 seconds, the command prints `draining: N runs remain`.
-Completion prints `drained; natedev stays held until release` and returns 0.
+Completion prints `drained; <target> stays held until release` and returns 0.
 Ctrl-C returns 130 and retains the hold.
 
 ## Status and release
 
-1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/build_hold/build_hold.py status` to inspect the hold.
+1. Run `/build:status` to inspect the holds by target.
 2. Run `~/.claude/scripts/lib/py ~/.claude/scripts/build_hold/build_hold.py quiet` before a test that needs quiet builds.
 3. Run `~/.claude/scripts/lib/py ~/.claude/scripts/build_hold/build_hold.py release [target]` when the work ends.
 
@@ -86,7 +88,8 @@ The existing Bash guard uses the same hold and caller check.
 Eligible `verify.sh` test steps can use the Mac while natedev remains held.
 
 Inspect any path named by `state unreadable`.
-Repeat the clear command to repair your natedev holder record, or use `release` to remove it.
+Repeat the clear command for the target to repair your holder record.
+Use `release <target>` to remove the record.
 `/build:hold release` sets a damaged release record aside.
 For a damaged Mac claim, check its holder and running job before repairing the file.
 Use `/build:mac block` or `/build:mac unblock` for a Mac block.

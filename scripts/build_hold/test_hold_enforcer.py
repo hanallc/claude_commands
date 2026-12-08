@@ -25,8 +25,10 @@ from unittest import mock
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import build_hold, hold_enforcer, override_guard
 from scripts.build_hold.build_hold_test_support import FUTURE_RELEASE_ETA, fixture_hold_main, fixture_hold_words
-from scripts.build_queue import admission_protocol, admission_service, admission_records
+from scripts.build_hold.shared_state_defaults import ssh_hold_target
+from scripts.build_queue import admission_protocol, admission_service, admission_records, execution_identity, placement
 from scripts.agents import detached_run_record, detached_runs
+from scripts.buildlog import store
 from scripts.build_targets import target_config
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.mac_test import claim_state
@@ -508,13 +510,38 @@ class HoldEnforcerTests(unittest.TestCase):
             with self.subTest(name):
                 self.assert_kept(self.drain_keep(state), 60, 70)
 
-    def test_drain_command_refuses_remote_targets(self) -> None:
-        for target in ("mac", "aws", "all"):
+    def test_drain_command_refuses_unknown_targets(self) -> None:
+        for target in ("aws", "all"):
             with self.subTest(target=target), \
                  mock.patch.object(build_hold, "start_hold") as start, redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(fixture_hold_main(["drain", target, "--for", "private drain"]), 2)
-                self.assertEqual(output.getvalue(), f"drain {target} is not supported yet\n")
+                self.assertIn(f"unknown hold target {target}; valid targets: ", output.getvalue())
                 start.assert_not_called()
+
+    def test_named_clear_and_drain_use_only_the_selected_controllers(self) -> None:
+        state = self.run_state()
+        for pid, target, started in ((10, "mac", True), (20, "mac", False), (30, "mac-linux", True)):
+            _ = self.process(pid, "python3", argv=("python3", "fixture-runner.py"))
+            episode = f"episode-{pid}"
+            owner = placement.SubmittingOwner(store.host_name(), pid, "11000")
+            destination = placement.PlacementDestination("ssh", target, "fixture", claim_state.WholeMacScope())
+            assignment = placement.PlacementAssignment(episode, episode, destination,
+                execution_identity.SourceKeyKnown("fixture"), owner, NoOwningSession(), 100)
+            permission = placement.PermissionConsumed(101) if started else placement.PermissionAvailable()
+            state.assignments[episode] = admission_records.SavedPlacementAssignment(assignment, permission=permission,
+                holder=placement.ClaimHolderIdentity(owner.host, pid, owner.start_time))
+            state.current_assignments[episode] = episode
+        with (ssh_hold_target("mac"), mock.patch.object(admission_service, "read_state", return_value=state),
+                mock.patch.object(hold_enforcer, "read_clear_cutoff", return_value=12000),
+                mock.patch.object(hold_enforcer, "stop_waiting_run") as stop, redirect_stdout(io.StringIO())):
+            directory = build_hold.holder_directory()
+            identity = build_hold.HolderIdentity("holder", "holder")
+            _ = build_hold.start_hold(directory, identity, "private test", build_hold.NoReleaseEta(),
+                                     datetime.now(timezone.utc), words=fixture_hold_words())
+            self.assert_kept(hold_enforcer.drain_identities(self.proc, identity), 10)
+            hold_enforcer.clear_queued_runs(self.proc)
+            stopped = [cast(hold_enforcer.WaitingRun, call.args[0]).process.identity.pid for call in stop.call_args_list]
+            self.assertCountEqual(stopped, (10, 20))
 
     def test_kept_drain_interrupt_retains_the_hold(self) -> None:
         _ = self.process(10, "Runner.Worker")

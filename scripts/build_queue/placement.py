@@ -637,6 +637,9 @@ PLACEMENT_REASON_TEXT = {
 }
 
 
+TARGET_HELD = "build hold"
+
+
 def retry_decision(destination: PlacementDestination, reason: str | execution_identity.HanaCommandAdmissionRefused,
                    now: float, wait_seconds: float, kind: DeclineKind = "temporary") -> RetryDecision:
     """Keep the remote decline wait separate from evidence age.
@@ -654,7 +657,7 @@ def retry_decision(destination: PlacementDestination, reason: str | execution_id
     if destination.provider == "scaler":
         return RetryAt(now + wait_seconds)
     remote_decline = destination.provider == "mac"
-    delay = wait_seconds if remote_decline and reason not in ("busy", "blocked", "disk") else 0
+    delay = wait_seconds if remote_decline and reason not in ("busy", "blocked", "disk", TARGET_HELD) else 0
     return RetryAt(now + delay)
 
 
