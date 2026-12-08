@@ -6154,7 +6154,7 @@ window.fetch=()=>new Promise(resolve=>{
             self.open_studio_review_fixture(origin, "#show=all")
             self.studio_review_check(r"""
  const answered=await openRow(row(2));
- const card=answered.querySelector('.list-lead-cards > [data-filed-answer]');
+ const card=answered.querySelector('.list-lead-cards [data-filed-answer]');
  check(card?.textContent.includes('Which width?') && card.textContent.includes('Use 800 pixels.'),
   'The lead card shows the question and its answer.');
  check(!answered.querySelector('.list-field-latest_status'),'The answered lead card replaces Latest status.');

@@ -2730,7 +2730,9 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     latest_status = progress.latest_status
     status_time = progress.status_time if isinstance(progress.status_time, datetime) else None
     followup_open = question and the_list.has_open_followup(item)
-    if question and not followup_open and (not latest_status.strip() or repeats_question(latest_status, asked)):
+    answered_by = question and not followup_open and (not latest_status.strip()
+                                                      or repeats_question(latest_status, asked))
+    if answered_by:
         latest_status = answer_state_text(item, names, entry.keeper)
         status_time = None
     delivered = the_list.delivered_status_lines(item)
@@ -2743,7 +2745,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     created = item_created_text(item.opened, today.tzinfo)
     created_line = f'<span class="list-created">{html.escape(created)}</span>' if created else ''
     status = ''
-    lead_has_answer = question and any(card.has_answer for card in shown_cards)
+    # List 1678: an answer card replaces a written status; the List 2495 "Answered by" line stays.
+    lead_has_answer = question and not answered_by and any(card.has_answer for card in shown_cards)
     if (latest_status and not duplicate_status and not stale_status and not lead_has_answer
             and not (question_is_newest and not question)):
         stamp = " · " + time_html(status_time, today) if status_time is not None else ""
