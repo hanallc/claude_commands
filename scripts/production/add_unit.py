@@ -1352,7 +1352,7 @@ def unit_launch_mode(request: UnitLaunch, record: staff.StaffSnapshot, configura
     if isinstance(session, ResumedSession):
         if isinstance(session.handoff, AttachRunningSession):
             return staff.NoCodeMode()
-        publication = pane_record.publication_for_session(session.session_id, record=record)
+        publication = pane_record.resume_publication_for_session(session.session_id, record)
         saved = code_mode.saved_mode(publication.entry["environment"] if publication is not None else None)
         if saved is not None:
             return saved

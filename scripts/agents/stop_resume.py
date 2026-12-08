@@ -257,7 +257,7 @@ def director_resume_opening(row: StaffRow | None, record: StaffSnapshot, folder:
         if _takeover_pending(row):
             raise OSError(f"{row.name}: a takeover remains pending. Run agents resume {row.id}.")
     source_home = row.home if row is not None and isinstance(row.home, staff.SessionHome) else staff.SessionHome(home)
-    publication = pane_record.publication_for_session(session, record=record)
+    publication = pane_record.resume_publication_for_session(session, record)
     saved = publication.entry["environment"] if publication is not None else None
     switch = code_mode.session_switch(session, source_home, saved=saved)
     if isinstance(switch, code_mode.TranscriptUnavailable):

@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 
 
 from scripts.agents import code_mode, member_launch
-from scripts.herdr import herdr_types, pane_launch  # noqa: E402
+from scripts.herdr import herdr_types, launch_records, pane_launch  # noqa: E402
 from scripts.lib import legacy_identity, models_registry
 from scripts.lib.transcripts import open_transcript, transcript_paths, transcript_source
 from scripts.message import sessions
@@ -162,6 +162,27 @@ def publication_for_session(session_id: str, *, record: staff.StaffSnapshot | No
     owner = (staff.initial_snapshot() if record is None else record).by_current_session(session_id)
     reference = owner.id if owner is not None else session_id
     return pane_launch.newest_publication(record_directory(), (reference, session_id))
+
+
+def resume_publication_for_session(session_id: str, record: staff.StaffSnapshot) -> pane_launch.LaunchPublication | None:
+    """Validate only launch entries that identify this conversation."""
+    owner = record.by_current_session(session_id)
+    references = (session_id, owner.id) if owner is not None else (session_id,)
+    required_strings = frozenset({"session_id", "written_at"})
+    matches: list[pane_launch.LaunchPublication] = []
+    for path in sorted(record_directory().glob("*.json")):
+        try:
+            entries = pane_launch.read_entries(path)
+        except (OSError, ValueError):
+            continue
+        for pane, value in entries.items():
+            if not isinstance(value, dict):
+                continue
+            fields = cast(dict[str, object], value)
+            if fields.get("staff_id") in references or fields.get("session_id") in references:
+                entry = launch_records.validate_pane_launch(path, pane, fields, required_strings=required_strings)
+                matches.append(pane_launch.LaunchPublication(path, entry))
+    return max(matches, key=lambda publication: publication.entry["written_at"], default=None)
 
 
 def resume_launch(entry: PaneLaunch) -> pane_launch.CurrentLaunch:

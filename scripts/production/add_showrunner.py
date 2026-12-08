@@ -106,6 +106,7 @@ NEW_SHOWRUNNER_LAUNCH = NewShowrunnerLaunch()
 
 class ShowrunnerResumeOptions(TypedDict, total=False):
     retained_owner: staff.StaffRow
+    promoting_unit: bool
 
 
 def finish_publication(receipt: completion_receipt.OwnedReceipt) -> completion_receipt.OwnedReceipt:
@@ -259,7 +260,8 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
            before_prompt: Callable[[herdr.SessionTranscript, str, bool], object] | None = None,
            configuration: models_registry.LaunchModelConfiguration | None = None,
            profile: models_registry.ResolvedProfile | None = None,
-           retained_owner: staff.StaffRow | None = None) -> herdr.PromptSubmitOutcome:
+           retained_owner: staff.StaffRow | None = None,
+           promoting_unit: bool = False) -> herdr.PromptSubmitOutcome:
     """Start once and prove the opening prompt reached this showrunner's transcript."""
     from scripts.accounts import accounts
     from scripts.agents import pane_record, stop_resume
@@ -325,10 +327,11 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
     from scripts.agents.launch_names import LaunchNames
 
     name = LaunchNames.read().name(session_id, child.name)
-    publication = pane_record.publication_for_session(session_id, record=record) if resuming else None
+    keep_saved_mode = resuming and not promoting_unit
+    publication = pane_record.resume_publication_for_session(session_id, record) if keep_saved_mode else None
     saved_mode = code_mode.saved_mode(publication.entry["environment"] if publication is not None else None)
     mode = saved_mode if saved_mode is not None else code_mode.role_mode("showrunner", (child.name,), configuration)
-    if resuming and saved_mode is None and isinstance(mode, staff.NoCodeMode):
+    if keep_saved_mode and saved_mode is None and isinstance(mode, staff.NoCodeMode):
         mode = code_mode.resume_mode(owner, session_id, None, selected.dir)
     if isinstance(mode, staff.NoCodeMode):
         arguments.extend(["--remote-control", name])
@@ -409,7 +412,7 @@ def showrunner_appeared(production_name: str) -> bool:
 
 
 
-def _main(argv: list[str]) -> int:
+def _main(argv: list[str], *, promoting_unit: bool) -> int:
     parser = argparse.ArgumentParser(description="Start a lower production's showrunner in herdr and attach it.")
     _ = parser.add_argument("--production", required=True)
     _ = parser.add_argument("--doc", type=Path, help="the production doc; needed only when the showrunner has no staff row yet")
@@ -608,6 +611,8 @@ def _main(argv: list[str]) -> int:
                     stop_resume.confirm_resume_opening(saved.owner, prompt, outcome)
         else:
             resume_options: ShowrunnerResumeOptions = {}
+            if promoting_unit:
+                resume_options["promoting_unit"] = True
             if (owner is not None and development_roles.is_test_role(owner.name)
                     and isinstance(owner.run, staff.OpenRun) and owner.current_session == identity.session_id):
                 resume_options["retained_owner"] = owner
@@ -655,10 +660,10 @@ def _main(argv: list[str]) -> int:
     return showrunners.main(["attach", child.name, caller])
 
 
-def main(argv: list[str]) -> int:
+def main(argv: list[str], *, promoting_unit: bool = False) -> int:
     def run() -> int:
         with staff.operation():
-            return _main(argv)
+            return _main(argv, promoting_unit=promoting_unit)
     return staff.cli_result(run)
 
 

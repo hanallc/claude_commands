@@ -583,7 +583,8 @@ def _main(argv: list[str]) -> int:
                 else:
                     started = add_showrunner.main(["--production", promotion.child.name, "--model", model,
                                                    "--effort", effort, "--resume", promotion.native.session_id,
-                                                   "--cwd", str(promotion.worktree), "--config-dir", str(target_directory)])
+                                                   "--cwd", str(promotion.worktree), "--config-dir", str(target_directory)],
+                                                  promoting_unit=True)
         except (staff.StaffRefused, staff.StaffUnreadable):
             raise
         except (Refusal, OSError, herdr_types.HerdrFailure) as error:

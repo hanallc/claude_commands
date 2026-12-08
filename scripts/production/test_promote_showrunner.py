@@ -389,7 +389,8 @@ class PromoteShowrunnerTests(unittest.TestCase):
         if self.child_refusal:
             raise Refusal(f"{self.child_refusal} (ending {ending})")
 
-    def start(self, argv: list[str]) -> int:
+    def start(self, argv: list[str], *, promoting_unit: bool = False) -> int:
+        del promoting_unit
         self.events.append("start " + " ".join(argv))
         return self.started
 
@@ -515,8 +516,10 @@ class PromoteShowrunnerTests(unittest.TestCase):
                         *, identity: add_showrunner.ShowrunnerLaunch,
                         before_prompt: Callable[[herdr.SessionTranscript, str, bool], object],
                         configuration: models_registry.LaunchModelConfiguration,
-                        profile: models_registry.ResolvedProfile | None) -> herdr.PromptSubmitted:
+                        profile: models_registry.ResolvedProfile | None,
+                        promoting_unit: bool = False) -> herdr.PromptSubmitted:
             _ = configuration, profile
+            self.assertTrue(promoting_unit)
             self.assertEqual((resume, cwd), (SESSION, self.worktree))
             self.assertEqual(identity.session_id, SESSION)
             prompt = f"/showrunner:produce {child.doc} resume"
@@ -561,7 +564,8 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.assertFalse(pending.exists())
 
     def test_saved_parent_after_interrupted_attach_still_sends_routing_notices(self) -> None:
-        def start_and_attach(_argv: list[str]) -> int:
+        def start_and_attach(_argv: list[str], *, promoting_unit: bool = False) -> int:
+            self.assertTrue(promoting_unit)
             self.marked.clear()
             return showrunners.main(["attach", "child", "parent"])
 
@@ -947,11 +951,19 @@ class PromoteShowrunnerTests(unittest.TestCase):
         configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label(selected.label, "claude"),
             member_launch.ModelId("opus"), member_launch.Effort("high"), selected.dir)
 
-        def interrupt(*args: object, **kwargs: object) -> herdr.AgentLaunched:
+        def interrupt(name: str, space: str, title: str, cwd: str, environment: dict[str, str],
+                      kind: str, agent_arguments: list[str], opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt,
+                      timeout_ms: int, *, agent: str, unset_environment: frozenset[str] = herdr.NO_ENVIRONMENT_REMOVALS,
+                      reported_unknown: str = "",
+                      configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff =
+                      member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched | herdr.nix_env.Refused:
+            del reported_unknown
             binding = (mock.patch.object(staff, "update_current_session", side_effect=InterruptedError("fixture bind failed"))
                        if bind_fails else nullcontext())
+            environment = {key: value for key, value in environment.items() if key not in unset_environment}
             with binding:
-                _ = cast(Callable[..., object], backend.launch)(*args, **kwargs)
+                _ = backend.launch(name, space, title, cwd, environment, kind, agent_arguments, opening, timeout_ms,
+                                   agent=agent, configured=configured)
             return herdr.AgentLaunched("w1:p1", herdr.PromptNotSubmitted("fixture opening interrupted"))
 
         def resume(identity: str, *, keep_workers: bool) -> stop_resume.ClaudeUp:
