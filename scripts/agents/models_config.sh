@@ -1204,13 +1204,18 @@ _agents_list_function_from_table() {
     fi
 }
 
-agents_set_assignment() { models_registry_edit _agents_set_assignment "$@"; }
-
-# Switch the worker profiles named in the quota record in one write.
-agents_set_worker_assignments() { models_registry_edit _agents_set_worker_assignments "$@"; }
+agents_set_assignment() {
+    if [[ "${3:-}" == --quota-worker ]]; then
+        local family="$2"
+        shift 3
+        models_registry_edit _agents_set_worker_assignments "$family" "$@"
+    else
+        models_registry_edit _agents_set_assignment "$@"
+    fi
+}
 
 _agents_set_worker_assignments() {
-    local family="$1" index key task current pair tmp_file edits="" saved_codex=""
+    local family="$1" index key task current pair tmp_file edits="" saved_codex="" current_family
     local -a cli_changes=()
     shift
     for index in "${!_models_role_keys[@]}"; do
@@ -1219,13 +1224,19 @@ _agents_set_worker_assignments() {
         key="${_models_role_keys[index]}"
         [[ " $* " == *" ${key%.model} "* ]] || continue
         current="$(_models_registry_get roles "$key")"
-        [[ -n "$current" && "${current%%:*}" != "$family" ]] || continue
+        [[ -n "$current" ]] || current="$(_models_registry_get roles worker.model)"
+        current_family="${current%%:*}"
+        if [[ -z "$current_family" ]]; then
+            current_family="$(_models_registry_get assignments "$task")"
+            [[ -n "$current_family" ]] || current_family="$(_models_registry_get assignments direct)"
+        fi
+        [[ -n "$current_family" && "$current_family" != "$family" ]] || continue
         task="${task#direct.}"
         pair="$(_models_registry_get "direct.$family" "$task")"
         _agents_validate_pair "direct.$task" "$family" "${pair%:}" || return 1
         [[ "$pair" == *:* ]] || pair+=:
         edits+="$key=$family:$pair"$'\n'
-        if [[ "$family" == claude ]]; then
+        if [[ "$family" == claude && -n "$current" ]]; then
             current="${current#codex:}"
             current="${current%:}"
             if [[ "$current" != "$(_models_registry_get direct.codex "$task")" ]]; then
@@ -1238,10 +1249,19 @@ _agents_set_worker_assignments() {
     models_registry_text > "$tmp_file"
     _models_apply_role_edits "$tmp_file" "$edits" || return $?
     _models_apply_role_edits "$tmp_file" "$saved_codex" direct.codex || return $?
-    # The legacy switch changes the shared CLI family and restores only the worker passes.
-    if [[ "$family" == claude && "$(_models_cli_family "" 2>/dev/null)" == codex ]] \
-        && ! _models_registry_has_key assignments cli && [[ -z "$(_agents_pinned_family cli)" ]]; then
-        cli_changes=(family claude)
+    # Legacy recovery leaves the CLI family on Claude.
+    if [[ "$family" == claude && -z "$(_agents_pinned_family cli)" ]]; then
+        if _models_registry_has_key assignments cli; then
+            local row assignment cli_edits=""
+            while IFS= read -r row; do
+                assignment="${row%%=*}"
+                [[ "$assignment" == cli || "$assignment" == cli.* ]] || continue
+                cli_edits+="$assignment=claude"$'\n'
+            done < <(_models_config_section_values assignments)
+            _models_apply_role_edits "$tmp_file" "$cli_edits" assignments || return $?
+        elif _agents_cli_function_family >/dev/null; then
+            cli_changes=(family-sweep claude)
+        fi
     fi
     _models_registry_store_with_cli "$tmp_file" "set worker assignments to $family" set "${cli_changes[@]}"
 }

@@ -1030,14 +1030,16 @@ always=always-there
 class QuotaAlertRerunTests(support.CodexRerunFixture):
     def test_empty_codex_pool_switches_and_restores_the_same_work_across_migration(self) -> None:
         checkout = Path(__file__).resolve().parents[2]
-        registry = conf.path("models")
-        self.assertTrue(registry.resolve().is_relative_to(self.root.resolve()))
+        registry = self.root / "config" / "models.conf"
         cli_path = registry.with_name("cli.conf")
         cache = self.root / "models_cache.json"
         owner = self.readings(self.now).selected_account
         assert isinstance(owner, agent_accounts.KnownCodexAccount)
         worker_tasks = ("impl", "test", "fix", "review")
         cli_tasks = ("interactive", "merge_branch")
+
+        class InterruptedSwitch(BaseException):
+            pass
 
         def selections() -> dict[str, str]:
             snapshot = models_registry.launch_snapshot()
@@ -1056,13 +1058,28 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
               mock.patch.object(quota_alert, "edit_registry", new=REAL_EDIT_REGISTRY),
               mock.patch.object(quota_alert, "quota_test_role", return_value=""),
               mock.patch.object(accounts, "pick", return_value=accounts.NoAccountWithRoom(accounts.NoResetKnown(), ()))):
-            for label, revision, days in (("legacy", "93d06844f6^", 0), ("migrated", "93d06844f6", 4),
-                                          ("migrate during fallback", "93d06844f6^", 8)):
+            cases = (
+                ("legacy", "93d06844f6^", False), ("migrated", "93d06844f6", False),
+                ("migrate during fallback", "93d06844f6^", False), ("legacy overrides", "93d06844f6^", True),
+                ("migrated overrides", "93d06844f6^", True), ("partial roles", "93d06844f6^", True),
+                ("migrate during pending switch", "93d06844f6^", True),
+            )
+            for index, (label, revision, overrides) in enumerate(cases):
                 with self.subTest(format=label), mock.patch.object(quota_alert, "STATE", self.root / f"{label}.json"):
-                    at = self.now + timedelta(days=days)
+                    at = self.now + timedelta(days=4 * index)
                     models, cli = (subprocess.check_output(["git", "show", f"{revision}:config/{path.name}"],
                                                            cwd=checkout, timeout=TEST_HANG_GUARD_SECS)
                                    for path in (registry, cli_path))
+                    if overrides:
+                        models = models.replace(b"\ndirect=codex\n", b"\ndirect=codex\ndirect.test=claude\n")
+                        models = models.replace(b"\ncli=codex\n", b"\ncli=claude\ncli.merge_branch=codex\n")
+                    if label == "migrated overrides":
+                        candidate = models_registry._role_migration_candidate(  # pyright: ignore[reportPrivateUsage]
+                            models_registry.ConfigurationPair(models.decode(), cli.decode()))
+                        models, cli = candidate.models.encode(), candidate.cli.encode()
+                    if label == "partial roles":
+                        test_model = registry_rows.parse_registry(models.decode())["direct.claude"]["test"]
+                        models += f"\n[roles]\nworker.test.model=claude:{test_model}\n".encode()
                     _ = registry.write_bytes(models)
                     _ = cli_path.write_bytes(cli)
                     original = registry_rows.parse_registry(models.decode())
@@ -1072,17 +1089,30 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                     git("add", str(registry), str(cli_path))
                     git("commit", "-qm", f"Seed the {label} registry")
                     before = selections()
-                    refused = quota_alert.blocked([self.note(1)], owner, at, selection=self.readings(at),
-                                                 window=refusals.KnownWindow("weekly"))
-                    self.assertIsInstance(refused, quota_alert.RefusalRecordedAndRouted)
-                    self.assertTrue(any(line.startswith("switched to claude for ") for line in refused.lines), refused.lines)
+                    if label == "migrate during pending switch":
+                        with (mock.patch.object(quota_alert, "_record_claude_switch", side_effect=InterruptedSwitch),
+                              self.assertRaises(InterruptedSwitch)):
+                            _ = quota_alert.blocked([self.note(1)], owner, at, selection=self.readings(at),
+                                                    window=refusals.KnownWindow("weekly"))
+                    else:
+                        refused = quota_alert.blocked([self.note(1)], owner, at, selection=self.readings(at),
+                                                     window=refusals.KnownWindow("weekly"))
+                        self.assertIsInstance(refused, quota_alert.RefusalRecordedAndRouted)
+                        self.assertTrue(any(line.startswith("switched to claude for ") for line in refused.lines), refused.lines)
                     after = selections()
                     switched = tuple(task for task, family in before.items() if family == "codex" and after[task] == "claude")
-                    if label == "migrate during fallback":
+                    if label in ("migrate during fallback", "migrate during pending switch"):
                         with quota_alert.state_file() as state:
-                            fallback = state["fallback"]
-                            assert isinstance(fallback, quota_alert.AccountCodexQuotaFallback)
-                            self.assertEqual(fallback.moved, ("direct",))
+                            if label == "migrate during pending switch":
+                                pending = state.get("pending_switch")
+                                assert pending is not None
+                                self.assertEqual(pending.assignment_keys, ("direct",))
+                                self.assertEqual(pending.legacy_worker_keys,
+                                                 ("worker.implement", "worker.fix", "worker.review"))
+                            else:
+                                fallback = state["fallback"]
+                                assert isinstance(fallback, quota_alert.AccountCodexQuotaFallback)
+                                self.assertEqual(fallback.moved, ("direct",))
                         pair = models_registry.ConfigurationPair(registry.read_text(), cli_path.read_text())
                         candidate = models_registry._role_migration_candidate(pair)  # pyright: ignore[reportPrivateUsage]
                         _ = registry.write_text(candidate.models)
@@ -1090,34 +1120,41 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                         self.assertEqual(selections(), after)
                     later = at + timedelta(days=3)
                     with quota_alert.state_file() as state:
-                        self.assertIsInstance(state["fallback"], quota_alert.AccountCodexQuotaFallback)
+                        if label != "migrate during pending switch":
+                            self.assertIsInstance(state["fallback"], quota_alert.AccountCodexQuotaFallback)
                         _ = quota_alert.switch_back(state, later, self.readings(later, left=100))
+                        self.assertNotIn("pending_switch", state)
                         self.assertIsInstance(state["fallback"], quota_alert.NoCodexQuotaFallback)
                     recovered = selections()
                     restored = tuple(task for task in switched if recovered[task] == before[task])
-                    if label != "migrate during fallback":
+                    if label in ("legacy", "migrated"):
                         expected_models = models.replace(b"\ncli=codex\n", b"\ncli=claude\n") if label == "legacy" else models
                         expected_cli = cli.replace(b"\nfamily=codex\n", b"\nfamily=claude\n") if label == "migrated" else cli
                         self.assertEqual(registry.read_bytes(), expected_models)
                         self.assertEqual(cli_path.read_bytes(), expected_cli)
                     results[label] = switched, restored, recovered
-        self.assertEqual(results.keys(), {"legacy", "migrated", "migrate during fallback"})
         self.assertEqual(results["migrated"], results["legacy"])
         self.assertEqual(results["migrate during fallback"], results["legacy"])
         self.assertEqual(results["legacy"][0], tuple(f"direct.{task}" for task in worker_tasks)
                          + tuple(f"cli.{task}" for task in cli_tasks))
         self.assertEqual(results["legacy"][1], tuple(f"direct.{task}" for task in worker_tasks))
+        for label in ("partial roles", "migrated overrides", "migrate during pending switch"):
+            with self.subTest(format=label):
+                self.assertEqual(results.get(label), results["legacy overrides"])
+        self.assertEqual(results["legacy overrides"][0], ("direct.impl", "direct.fix", "direct.review", "cli.merge_branch"))
+        self.assertEqual(results["legacy overrides"][1], ("direct.impl", "direct.fix", "direct.review"))
+        self.assertEqual(results["legacy overrides"][2]["direct.test"], "claude")
 
     def test_cli_save_failure_reports_failure_and_keeps_the_worker_restore(self) -> None:
-        registry = conf.path("models")
-        self.assertTrue(registry.resolve().is_relative_to(self.root.resolve()))
+        registry = self.root / "config" / "models.conf"
         before = "[roles]\nworker.implement.model=codex:sol:high\n[direct.claude]\nimpl=opus:high\n"
         _ = registry.write_text(before)
         owner = self.readings(self.now).selected_account
         assert isinstance(owner, agent_accounts.KnownCodexAccount)
 
         def save_worker_then_fail(editor: str, *arguments: str) -> str:
-            self.assertEqual((editor, *arguments), ("agents_set_worker_assignments", "claude", "worker.implement"))
+            self.assertEqual((editor, *arguments), ("agents_set_assignment", "worker", "claude", "--quota-worker",
+                                                   "worker.implement"))
             _ = registry.write_text(before.replace("codex:sol:high", "claude:opus:high"))
             return "cannot save cli.conf"
 
