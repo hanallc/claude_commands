@@ -37,14 +37,15 @@ class GateLockReportTests(CostFixture):
         now = 100_000
         field = ledger.GATE_COST_LEDGER_LOCKS_FIELD
         rows: list[dict[str, object]] = [
-            {'time': now - 7200, field: [{'step': 'reserve_gate', 'wait_s': 100, 'hold_s': 100}]}]
+            {'time': now - 7200, field: [{'step': 'prepare_gate_booking', 'wait_s': 100, 'hold_s': 100}]}]
         rows.extend(
-            {'time': now - 1800, field: [{'step': 'reserve_gate', 'wait_s': number, 'hold_s': number * 2}]}
+            {'time': now - 1800, field: [{'step': 'prepare_gate_booking', 'wait_s': number, 'hold_s': number * 2}]}
             for number in range(1, 11))
         rows.extend((
-            {'time': now, field: [{'step': 'gate_owner', 'wait_s': 0, 'hold_s': 0.5},
-                                  {'step': 'gate_owner', 'wait_s': 'nan', 'hold_s': 1}]},
-            {'time': now + 1, field: [{'step': 'gate_owner', 'wait_s': 100, 'hold_s': 100}]},
+            {'time': now, field: [{'step': 'prepare_gate_launch', 'wait_s': 0, 'hold_s': 0.5},
+                                  {'step': 'prepare_gate_launch', 'wait_s': 'nan', 'hold_s': 1}]},
+            {'time': now + 1, field: [{'step': 'prepare_gate_launch', 'wait_s': 100, 'hold_s': 100}]},
+            {'time': now - 1, field: [{'step': 'reserve_gate', 'wait_s': 1, 'hold_s': 2}]},
             {'time': now - 1, 'local_steps': [{'name': 'gate_owner'}]},
         ))
         journal = ledger.CostLedger(self.state).launch_history_path
@@ -54,11 +55,12 @@ class GateLockReportTests(CostFixture):
               mock.patch.object(subprocess, 'run', side_effect=AssertionError('No external command')),
               redirect_stdout(StringIO()) as output):
             self.assertEqual(aws_target.main(), 0)
-        header, owner, reserve = output.getvalue().splitlines()
+        header, booking, launch, old_reserve = output.getvalue().splitlines()
         self.assertIn('Wait p90 (s)', header)
         self.assertIn('Hold median (s)', header)
-        self.assertEqual(owner.split(), ['gate_owner', '1', '0.000000', '0.000000', '0.500000', '0.500000'])
-        self.assertEqual(reserve.split(), ['reserve_gate', '10', '5.500000', '9.000000', '11.000000', '18.000000'])
+        self.assertEqual(booking.split(), ['prepare_gate_booking', '10', '5.500000', '9.000000', '11.000000', '18.000000'])
+        self.assertEqual(launch.split(), ['prepare_gate_launch', '1', '0.000000', '0.000000', '0.500000', '0.500000'])
+        self.assertEqual(old_reserve.split(), ['reserve_gate', '1', '1.000000', '1.000000', '2.000000', '2.000000'])
 
     def test_cli_reports_an_empty_window(self) -> None:
         args = ['aws_target.py', 'gate-lock-timings', '--directory', str(self.state)]

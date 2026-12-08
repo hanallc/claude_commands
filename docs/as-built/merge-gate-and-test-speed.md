@@ -293,6 +293,9 @@ Git's `cloud-gates/<attempt>` directory retains each request, bundle, launch, re
 The AWS state folder retains `cloud-gate-launches.jsonl`.
 Each launch call records its time, attempt, instance type, vCPUs, zone, result, error code, and reason.
 The `cost_ledger_locks` field records each measured lock acquisition with `step`, `wait_s`, and `hold_s`.
+`prepare_gate_booking` uses one hold for saved charges, reservation, worker ownership, and the initial cap check when these steps apply.
+`prepare_gate_launch` uses one hold to record the launch region and check the current cap for an assigned run.
+The worker releases the cost ledger lock before each AWS call in the launch path.
 The fallback row includes pending lock samples from the worker.
 Run `scripts/lib/py scripts/aws_target/aws_target.py gate-lock-timings --hours 24` to see median and p90 seconds per step.
 Launch, refusal, fallback, and finish rows record the queue's tagged job record in `gate_job`.

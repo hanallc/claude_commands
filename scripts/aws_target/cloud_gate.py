@@ -1728,46 +1728,57 @@ class GateWorker:
             if self.cpu_trial_type and (price := offer_prices.get((variant.region, size, zone))) is not None:
                 launch[CPU_TRIAL_OFFER_RATE] = str(price)
             api = self.regional_api(self.box_region)
-            with self._cli_timing.cost_ledger_step('gate_region'):
-                self.book.gate_region(attempt, self.box_region)
-            self.size_vcpus = vcpus
-            if not fresh_assignment and self.clock() >= expires:
-                self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
-                record_lifetime_stop(request, 'launch refused')
-                return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
-            launch_json = json.dumps(arguments)
+            launch_json = ''
             try:
                 for retry in range(settings().whole('launch_reply_tries')):
                     try:
-                        if retry == 0:
-                            cloud_progress.publish(self.sidecar, cloud_progress.CloudProgress(
-                                'requesting', self.size_vcpus, 0, self.clock(), stage='launch'))
-                            self.publish_use()
-                        access = (gate_source.source_write_access(self.book.directory, ledger.text(deployment, 'deployment_id'))
-                                  if cpu_image or self.cpu_trial_type else self._launch_access(request, deployment))
-                        with access:
+                        with ExitStack() as access, ExitStack() as hold:
+                            launch_booking = None
+                            if retry == 0:
+                                _ = hold.enter_context(self._cli_timing.cost_ledger_step('prepare_gate_launch'))
+                                launch_booking = hold.enter_context(self.book.gate_booking_transaction())
+                                launch_booking.gate_region(attempt, self.box_region)
+                                self.size_vcpus = vcpus
+                                if not fresh_assignment and self.clock() >= expires:
+                                    launch_booking.close_gate(attempt, int(self.clock()))
+                                    hold.close()
+                                    record_lifetime_stop(request, 'launch refused')
+                                    return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
+                                launch_json = json.dumps(arguments)
+                                cloud_progress.publish(self.sidecar, cloud_progress.CloudProgress(
+                                    'requesting', self.size_vcpus, 0, self.clock(), stage='launch'))
+                                self.publish_use()
+                            def close_unsent_booking() -> None:
+                                if earlier_call_may_have_launched:
+                                    return
+                                now = int(self.clock())
+                                if launch_booking is None:
+                                    self.book.resolve_gate(attempt, ledger.GateAbsent(now))
+                                else:
+                                    launch_booking.close_gate(attempt, now)
+                            # The stack lock does not wait. Keep it through the AWS call.
+                            _ = access.enter_context(
+                                gate_source.source_write_access(self.book.directory, ledger.text(deployment, 'deployment_id'))
+                                if cpu_image or self.cpu_trial_type else self._launch_access(request, deployment))
                             if cpu_image or self.cpu_trial_type:
                                 live = read(self.book.directory / 'gate-deployment.json')
                                 if self.cpu_trial_type and variant not in cpu_trial_variants(live, self.cpu_trial_type):
-                                    if not earlier_call_may_have_launched:
-                                        self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
+                                    close_unsent_booking()
                                     return CloudDeclined('The gate stack no longer allows the CPU trial launch', 'aws_closed')
                                 if cpu_image and not any(row.get('region') == self.box_region and row.get('cpu_image') == cpu_image
                                                          for row in ledger.rows(live, 'regions')):
-                                    if not earlier_call_may_have_launched:
-                                        self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
+                                    close_unsent_booking()
                                     return CloudDeclined('The CPU gate image changed. Submit the gate again.', 'aws_closed')
                             permission = self.launch_switch(request)
                             if isinstance(permission, CloudDeclined):
-                                if not earlier_call_may_have_launched:
-                                    self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
+                                close_unsent_booking()
                                 return permission
-                            if retry == 0 and fresh_assignment:
-                                with self._cli_timing.cost_ledger_step('final_check_launch_booking'):
-                                    reason = self._check_launch_booking(attempt)
-                                if reason:
-                                    return CloudDeclined(reason)
-                            if retry == 0:
+                            if launch_booking is not None:
+                                if fresh_assignment:
+                                    reason = launch_booking.check_launch_booking(self.settings_path, attempt, int(self.clock()))
+                                    if reason:
+                                        return CloudDeclined(reason)
+                                hold.close()
                                 save(path, launch)
                             self.book.require_gate_launchable(attempt)
                             sent_at = self.clock()
@@ -1857,14 +1868,6 @@ class GateWorker:
         return {ledger.text(row, 'Key'): ledger.text(row, 'ETag')
                 for row in ledger.rows({'Contents': listing.get('Contents', [])}, 'Contents')}
 
-    def _check_launch_booking(self, attempt: str) -> str:
-        """Close the booking if the current cap blocks launch."""
-        now = int(self.clock())
-        reason = self.book.recheck_gate_booking(self.settings_path, attempt, now)
-        if reason:
-            self.book.resolve_gate(attempt, ledger.GateAbsent(now))
-        return reason
-
     def _start(self, folder: Path, request: dict[str, object], deployment: dict[str, object], *,
                new_launch: bool) -> str | CloudDeclined:
         with ExitStack() as stack:
@@ -1950,34 +1953,41 @@ class GateWorker:
             new_launch = not (folder / 'launch.json').exists()
             if self.cpu_trial_type and previous is None:
                 return {'status': 'fallback', 'reason': 'The CPU gate trial has no cost reservation'}
-            if new_launch and previous is None:
-                if request.get('task') != 'paired':
-                    with step('charges'):
-                        self.charges()
-                values = settings()
-                offer_policy = trial_spot_policy(values) if request.get('task') == 'paired' else None
-                offered = ledger.gate_booking(values, attempt, int(self.clock()), ledger.instant(request, 'expires'),
-                                              policy=offer_policy)
-                with step('reserve_gate'):
-                    reservation = self.book.reserve_gate(self.settings_path, replace(offered, placement_claim=str(claim or ''),
-                        daily_limit=daily_limit_scope(ledger.text(request, OUTSIDE_DAILY_LIMIT)) if OUTSIDE_DAILY_LIMIT in request
-                        else COUNTED_IN_DAILY_LIMIT))
-                if isinstance(reservation, (ledger.GateCapReached, ledger.GateAttemptEnded)):
-                    return {'status': 'fallback', 'reason': reservation.reason}
-            identity = process_start(os.getpid())
-            if not isinstance(identity, Started):
-                raise ValueError('The worker has no readable process identity')
-            owner = ledger.GateWorkerOwner(os.getpid(), identity.start, str(folder.resolve()))
-            with step('gate_owner'):
-                self.book.gate_owner(attempt, owner, now=self.clock())
-            if new_launch and claim is not None:
-                if previous is not None:
-                    with step('charges'):
-                        self.charges()
-                with step('check_launch_booking'):
-                    reason = self._check_launch_booking(attempt)
-                if reason:
-                    return {'status': 'fallback', 'reason': reason}
+            with ExitStack() as hold:
+                _ = hold.enter_context(self._cli_timing.cost_ledger_step('prepare_gate_booking'))
+                booking = hold.enter_context(self.book.gate_booking_transaction())
+                if new_launch and previous is None:
+                    if not paired:
+                        with step('charges'):
+                            booking.saved_charges(self.settings_path)
+                    values = settings()
+                    offer_policy = trial_spot_policy(values) if paired else None
+                    offered = ledger.gate_booking(values, attempt, int(self.clock()), ledger.instant(request, 'expires'),
+                                                  policy=offer_policy)
+                    with step('reserve_gate'):
+                        reservation = booking.reserve_gate(self.settings_path, replace(offered, placement_claim=str(claim or ''),
+                            daily_limit=daily_limit_scope(ledger.text(request, OUTSIDE_DAILY_LIMIT)) if OUTSIDE_DAILY_LIMIT in request
+                            else COUNTED_IN_DAILY_LIMIT))
+                    if isinstance(reservation, (ledger.GateCapReached, ledger.GateAttemptEnded)):
+                        hold.close()
+                        if isinstance(reservation, ledger.GateCapReached) and reservation.reason in ledger.LIMIT_REASONS:
+                            with self._cli_timing.cost_ledger_step('deliver_limit_notices'):
+                                self.book.deliver_limit_notices(self.settings_path, offered.at)
+                        return {'status': 'fallback', 'reason': reservation.reason}
+                identity = process_start(os.getpid())
+                if not isinstance(identity, Started):
+                    raise ValueError('The worker has no readable process identity')
+                owner = ledger.GateWorkerOwner(os.getpid(), identity.start, str(folder.resolve()))
+                with step('gate_owner'):
+                    booking.gate_owner(attempt, owner, self.clock())
+                if new_launch and claim is not None:
+                    if previous is not None:
+                        with step('charges'):
+                            booking.saved_charges(self.settings_path)
+                    with step('check_launch_booking'):
+                        reason = booking.check_launch_booking(self.settings_path, attempt, int(self.clock()))
+                    if reason:
+                        return {'status': 'fallback', 'reason': reason}
             launched = self._start(folder, request, deployment, new_launch=new_launch)
             if isinstance(launched, CloudDeclined):
                 return worker_declined(launched)

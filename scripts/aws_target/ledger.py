@@ -12,6 +12,7 @@ from datetime import UTC, date, datetime, time as day_time, timedelta
 from decimal import Decimal
 from enum import Enum
 import fcntl
+from functools import partial
 from hashlib import sha256
 import json
 from math import ceil, inf, isfinite, isnan
@@ -3336,6 +3337,24 @@ _gate_lock_measurement: ContextVar[tuple[CostLedger, str, list[GateCostLedgerLoc
     'gate_lock_measurement', default=None)
 
 
+@dataclass(frozen=True)
+class GateBookingTransaction:
+    """Run local booking steps with the ledger lock already held."""
+
+    saved_charges: Callable[[Path], None]
+    reserve_gate: Callable[[Path, GateReservation], GateReserved | GateCapReached | GateAttemptEnded]
+    gate_owner: Callable[[str, GateWorkerOwner, float], None]
+    gate_region: Callable[[str, str], None]
+    close_gate: Callable[[str, int], None]
+    _recheck_gate_booking: Callable[[Path, str, int], str]
+
+    def check_launch_booking(self, settings_path: Path, attempt: str, now: int) -> str:
+        reason = self._recheck_gate_booking(settings_path, attempt, now)
+        if reason:
+            self.close_gate(attempt, now)
+        return reason
+
+
 class CostLedger:
     def __init__(self, directory: Path) -> None:
         self.directory: Path = directory
@@ -3787,29 +3806,33 @@ class CostLedger:
     def _reserve_gate_locked(self, settings_path: Path, request: GateReservation
                              ) -> GateReserved | GateCapReached | GateAttemptEnded:
         with self._locked() as state:
-            if self.reconcile_gpu_closure_copies(state, request.at):
-                self._save(state)
-            for previous in state.gate_reservations:
-                if previous.attempt == request.attempt:
-                    if isinstance(previous.state, (GateAbsent, GateTerminated)):
-                        return GateAttemptEnded()
-                    return GateReserved(previous, created=False)
-            settings = read_settings(settings_path)
-            if isinstance(request.trial, GateTrialBudget):
-                if request.mode != 'gpu-size-trial' or not request.trial.trial_id or request.trial.limit_usd <= 0:
-                    raise LedgerUnavailable('The GPU trial budget is invalid')
-                self.price_gates(state, self.read_bills(), request.at)
-                limit, total = _gpu_trial_budget(state, request.trial, settings.box_minimum_seconds)
-                request = replace(request, trial=GateTrialBudget(request.trial.trial_id, limit))
-                if total + trial_gate_cost(request, settings.box_minimum_seconds) > limit:
-                    return GateCapReached('gpu_size_trial_limit_usd')
-            breach = self._book_gate(state, settings, request)
-            if isinstance(breach, LimitBreach):
-                record_limit_event(state, settings, breach.period, breach.key, breach.count, breach.limit, request.at)
+            return self._reserve_gate(state, settings_path, request)
+
+    def _reserve_gate(self, state: LedgerEvidence, settings_path: Path, request: GateReservation
+                      ) -> GateReserved | GateCapReached | GateAttemptEnded:
+        if self.reconcile_gpu_closure_copies(state, request.at):
             self._save(state)
-            if isinstance(breach, LimitBreach):
-                return GateCapReached(breach.reason)
-            return GateReserved(state.gate_reservations[-1])
+        for previous in state.gate_reservations:
+            if previous.attempt == request.attempt:
+                if isinstance(previous.state, (GateAbsent, GateTerminated)):
+                    return GateAttemptEnded()
+                return GateReserved(previous, created=False)
+        settings = read_settings(settings_path)
+        if isinstance(request.trial, GateTrialBudget):
+            if request.mode != 'gpu-size-trial' or not request.trial.trial_id or request.trial.limit_usd <= 0:
+                raise LedgerUnavailable('The GPU trial budget is invalid')
+            self.price_gates(state, self.read_bills(), request.at)
+            limit, total = _gpu_trial_budget(state, request.trial, settings.box_minimum_seconds)
+            request = replace(request, trial=GateTrialBudget(request.trial.trial_id, limit))
+            if total + trial_gate_cost(request, settings.box_minimum_seconds) > limit:
+                return GateCapReached('gpu_size_trial_limit_usd')
+        breach = self._book_gate(state, settings, request)
+        if isinstance(breach, LimitBreach):
+            record_limit_event(state, settings, breach.period, breach.key, breach.count, breach.limit, request.at)
+        self._save(state)
+        if isinstance(breach, LimitBreach):
+            return GateCapReached(breach.reason)
+        return GateReserved(state.gate_reservations[-1])
 
     def gate_booking_refusal(self, snapshot: LedgerEvidence, settings_path: Path, request: GateReservation) -> str:
         """Project the booking against local account evidence without changing the ledger."""
@@ -3828,15 +3851,32 @@ class CostLedger:
     def recheck_gate_booking(self, settings_path: Path, attempt: str, now: int) -> str:
         """Check the pending booking against the current account bill."""
         with self._locked() as state:
-            if self.reconcile_gpu_closure_copies(state, now):
-                self._save(state)
-            booking = self._launchable_gate(state, attempt)
-            if not isinstance(booking.state, GateLaunchPending) or booking.expires <= now:
-                raise LedgerUnavailable('The gate booking cannot launch a box')
-            settings = read_settings(settings_path)
-            prior = replace(state, gate_reservations=[row for row in state.gate_reservations if row is not booking])
-            costs = _charges(prior, settings, now, current_window=True, require_fresh=False)
-            return self.reservation_cap(state, settings, now, costs, daily_limit=booking.daily_limit)
+            return self._recheck_gate_booking(state, settings_path, attempt, now)
+
+    def _recheck_gate_booking(self, state: LedgerEvidence, settings_path: Path, attempt: str, now: int) -> str:
+        if self.reconcile_gpu_closure_copies(state, now):
+            self._save(state)
+        booking = self._launchable_gate(state, attempt)
+        if not isinstance(booking.state, GateLaunchPending) or booking.expires <= now:
+            raise LedgerUnavailable('The gate booking cannot launch a box')
+        settings = read_settings(settings_path)
+        prior = replace(state, gate_reservations=[row for row in state.gate_reservations if row is not booking])
+        costs = _charges(prior, settings, now, current_window=True, require_fresh=False)
+        return self.reservation_cap(replace(state), settings, now, costs, daily_limit=booking.daily_limit)
+
+    @contextmanager
+    def gate_booking_transaction(self) -> Generator[GateBookingTransaction]:
+        """Share one ledger lock across local steps before a gate launch."""
+        with self._locked() as state:
+            def saved_charges(settings_path: Path) -> None:
+                _ = self._recover_saved_bills(state, read_settings(conf.read(settings_path)))
+
+            def close_gate(attempt: str, now: int) -> None:
+                self._resolve_gate(state, attempt, GateAbsent(now))
+
+            yield GateBookingTransaction(saved_charges, partial(self._reserve_gate, state),
+                partial(self._set_gate_owner, state), partial(self._set_gate_region, state), close_gate,
+                partial(self._recheck_gate_booking, state))
 
     @contextmanager
     def locked_snapshot(self) -> Generator[LedgerEvidence]:
@@ -3955,18 +3995,24 @@ class CostLedger:
     def gate_region(self, attempt: str, region: str) -> None:
         """Retain the region before AWS can accept a launch."""
         with self._locked() as state:
-            booking = self._launchable_gate(state, attempt)
-            state.gate_reservations[state.gate_reservations.index(booking)] = replace(booking, region=region)
-            self._save(state)
+            self._set_gate_region(state, attempt, region)
+
+    def _set_gate_region(self, state: LedgerEvidence, attempt: str, region: str) -> None:
+        booking = self._launchable_gate(state, attempt)
+        state.gate_reservations[state.gate_reservations.index(booking)] = replace(booking, region=region)
+        self._save(state)
 
     def gate_owner(self, attempt: str, owner: GateWorkerOwner, *, now: float = 0) -> None:
         """Save the worker identity before an attempt can launch a box."""
         with self._locked() as state:
-            booking = self._launchable_gate(state, attempt)
-            if booking.placement_claim and booking.expires <= now:
-                raise LedgerUnavailable('The gate booking cannot take a worker')
-            state.gate_reservations[state.gate_reservations.index(booking)] = replace(booking, owner=owner)
-            self._save(state)
+            self._set_gate_owner(state, attempt, owner, now)
+
+    def _set_gate_owner(self, state: LedgerEvidence, attempt: str, owner: GateWorkerOwner, now: float) -> None:
+        booking = self._launchable_gate(state, attempt)
+        if booking.placement_claim and booking.expires <= now:
+            raise LedgerUnavailable('The gate booking cannot take a worker')
+        state.gate_reservations[state.gate_reservations.index(booking)] = replace(booking, owner=owner)
+        self._save(state)
 
     def record_gate_quota_refusal(self, pool: SpotQuotaPool, now: float) -> None:
         """Save the latest refusal time and live vCPU count for the pool."""
@@ -4003,73 +4049,83 @@ class CostLedger:
                      lock_wait: LedgerLockDeadline | Literal['until available'] = 'until available') -> None:
         """Preserve termination and clear quota refusals only with a later launch send."""
         with self._locked(lock_wait=lock_wait) as state:
-            if isinstance(expected_owner, NoGateCleanupOwnerCheck):
-                booking = next((row for row in state.gate_reservations if row.attempt == attempt), None)
-            else:
-                booking = require_gate_cleanup_owner(state, attempt, expected_owner)
-            if booking is not None and isinstance(booking.state, GateTerminated):
-                if isinstance(cleanup, GateCleanupTargets) and (booking.region != cleanup.region
-                        or not booking.state.confirms(cleanup.instances)):
-                    raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the selected instances changed')
-                return
-            termination_observed_at = outcome.at if isinstance(outcome, GateTerminated) else None
-            running_started_at: int | None = None
-            instance_last_seen_at: int | None = None
-            guest_boot_at: int | None = None
-            termination_reason_code = ''
-            if isinstance(cleanup, GateCleanupTargets):
-                if (booking is None or not isinstance(booking.cleanup, GateCleanupPending)
-                        or booking.cleanup.targets != cleanup or not isinstance(outcome, GateTerminated)
-                        or outcome.instance_id not in cleanup.instances):
-                    raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the selected instances changed')
-                if isinstance(booking.cleanup.result_seen_at, int):
-                    outcome = replace(outcome, at=booking.cleanup.result_seen_at)
-                outcome = replace(outcome, additional_instances=tuple(
-                    sorted(set(cleanup.instances) - {outcome.instance_id})))
-            elif booking is not None and isinstance(booking.cleanup, GateCleanupPending):
-                raise GateCleanupInProgress('The gate booking is in cleanup')
-            if booking is not None:
-                same_instance = (outcome == booking.state or
-                                 isinstance(booking.state, GateRunning) and isinstance(outcome, GateTerminated)
-                                 and booking.state.instance_id in (outcome.instance_id, *outcome.additional_instances)
-                                 or isinstance(booking.state, GateLaunchPending) and isinstance(cleanup, GateCleanupTargets))
-                if same_instance or isinstance(outcome, GateRunning) and isinstance(booking.state, GateLaunchPending):
-                    if observation is not None:
-                        booking = booking.with_runtime_observation(observation)
-                    running_started_at = booking.running_started_at
-                    instance_last_seen_at = booking.instance_last_seen_at
-                    guest_boot_at = booking.guest_boot_at
-                    termination_reason_code = booking.termination_reason_code
-                    if booking.termination_observed_at is not None:
-                        termination_observed_at = booking.termination_observed_at
-                    elif instance_not_found:
-                        termination_observed_at = next(at for at in (
-                            instance_last_seen_at, running_started_at, booking.at) if at is not None)
-            now = int(time.time()) if isinstance(outcome, GateRunning) else outcome.at
-            cooldown = inf
-            if state.gate_quota_refusals:
-                try:
-                    cooldown = conf.read_or_repository('cloud_gate').whole('capacity_cooldown_seconds')
-                except conf.Unusable:
-                    # Keep refusal marks when the cooldown is unavailable.
-                    pass
-            state.gate_reservations = [replace(row, state=outcome, instance_type=instance_type or row.instance_type,
-                                               running_started_at=running_started_at,
-                                               termination_observed_at=termination_observed_at,
-                                               termination_reason_code=termination_reason_code,
-                                               instance_last_seen_at=instance_last_seen_at,
-                                               guest_boot_at=guest_boot_at,
-                                               cleanup=GATE_CLEANUP_NOT_STARTED)
-                                       if row.attempt == attempt else row for row in state.gate_reservations]
-            if (isinstance(outcome, GateRunning) and booking is not None
-                and not isinstance(launch_sent_at, NoGateLaunchSend) and isfinite(launch_sent_at)):
-                pool = SpotQuotaPool(booking.region, spot_quota_class(instance_type or booking.instance_type))
-                # An integer refusal time cannot establish order within the same second.
-                state.gate_quota_refusals = [row for row in state.gate_quota_refusals
-                                            if row.pool != pool or launch_sent_at < row.at + 1]
-            state.clear_expired_quota_refusals(now, cooldown)
-            self.price_gates(state, self.read_bills(), now)
-            self._save(state)
+            self._resolve_gate(state, attempt, outcome, instance_type=instance_type, expected_owner=expected_owner,
+                               cleanup=cleanup, launch_sent_at=launch_sent_at, observation=observation,
+                               instance_not_found=instance_not_found)
+
+    def _resolve_gate(self, state: LedgerEvidence, attempt: str, outcome: GateRunning | GateAbsent | GateTerminated, *,
+                      instance_type: str = '',
+                      expected_owner: GateWorkerOwner | GateOwnerUnknown | NoGateCleanupOwnerCheck = NO_GATE_CLEANUP_OWNER_CHECK,
+                      cleanup: GateCleanupTargets | GateCleanupNotStarted = GATE_CLEANUP_NOT_STARTED,
+                      launch_sent_at: float | NoGateLaunchSend = NO_GATE_LAUNCH_SEND,
+                      observation: GateRuntimeObservation | None = None, instance_not_found: bool = False) -> None:
+        if isinstance(expected_owner, NoGateCleanupOwnerCheck):
+            booking = next((row for row in state.gate_reservations if row.attempt == attempt), None)
+        else:
+            booking = require_gate_cleanup_owner(state, attempt, expected_owner)
+        if booking is not None and isinstance(booking.state, GateTerminated):
+            if isinstance(cleanup, GateCleanupTargets) and (booking.region != cleanup.region
+                    or not booking.state.confirms(cleanup.instances)):
+                raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the selected instances changed')
+            return
+        termination_observed_at = outcome.at if isinstance(outcome, GateTerminated) else None
+        running_started_at: int | None = None
+        instance_last_seen_at: int | None = None
+        guest_boot_at: int | None = None
+        termination_reason_code = ''
+        if isinstance(cleanup, GateCleanupTargets):
+            if (booking is None or not isinstance(booking.cleanup, GateCleanupPending)
+                    or booking.cleanup.targets != cleanup or not isinstance(outcome, GateTerminated)
+                    or outcome.instance_id not in cleanup.instances):
+                raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the selected instances changed')
+            if isinstance(booking.cleanup.result_seen_at, int):
+                outcome = replace(outcome, at=booking.cleanup.result_seen_at)
+            outcome = replace(outcome, additional_instances=tuple(
+                sorted(set(cleanup.instances) - {outcome.instance_id})))
+        elif booking is not None and isinstance(booking.cleanup, GateCleanupPending):
+            raise GateCleanupInProgress('The gate booking is in cleanup')
+        if booking is not None:
+            same_instance = (outcome == booking.state or
+                             isinstance(booking.state, GateRunning) and isinstance(outcome, GateTerminated)
+                             and booking.state.instance_id in (outcome.instance_id, *outcome.additional_instances)
+                             or isinstance(booking.state, GateLaunchPending) and isinstance(cleanup, GateCleanupTargets))
+            if same_instance or isinstance(outcome, GateRunning) and isinstance(booking.state, GateLaunchPending):
+                if observation is not None:
+                    booking = booking.with_runtime_observation(observation)
+                running_started_at = booking.running_started_at
+                instance_last_seen_at = booking.instance_last_seen_at
+                guest_boot_at = booking.guest_boot_at
+                termination_reason_code = booking.termination_reason_code
+                if booking.termination_observed_at is not None:
+                    termination_observed_at = booking.termination_observed_at
+                elif instance_not_found:
+                    termination_observed_at = next(at for at in (
+                        instance_last_seen_at, running_started_at, booking.at) if at is not None)
+        now = int(time.time()) if isinstance(outcome, GateRunning) else outcome.at
+        cooldown = inf
+        if state.gate_quota_refusals:
+            try:
+                cooldown = conf.read_or_repository('cloud_gate').whole('capacity_cooldown_seconds')
+            except conf.Unusable:
+                # Keep refusal marks when the cooldown is unavailable.
+                pass
+        state.gate_reservations = [replace(row, state=outcome, instance_type=instance_type or row.instance_type,
+                                           running_started_at=running_started_at,
+                                           termination_observed_at=termination_observed_at,
+                                           termination_reason_code=termination_reason_code,
+                                           instance_last_seen_at=instance_last_seen_at,
+                                           guest_boot_at=guest_boot_at,
+                                           cleanup=GATE_CLEANUP_NOT_STARTED)
+                                   if row.attempt == attempt else row for row in state.gate_reservations]
+        if (isinstance(outcome, GateRunning) and booking is not None
+            and not isinstance(launch_sent_at, NoGateLaunchSend) and isfinite(launch_sent_at)):
+            pool = SpotQuotaPool(booking.region, spot_quota_class(instance_type or booking.instance_type))
+            # An integer refusal time cannot establish order within the same second.
+            state.gate_quota_refusals = [row for row in state.gate_quota_refusals
+                                        if row.pool != pool or launch_sent_at < row.at + 1]
+        state.clear_expired_quota_refusals(now, cooldown)
+        self.price_gates(state, self.read_bills(), now)
+        self._save(state)
 
     def observe(self, observation: InstanceObservation, *, confirms_transition: bool = False) -> None:
         if observation.state == "unknown":
