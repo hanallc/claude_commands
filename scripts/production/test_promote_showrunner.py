@@ -510,16 +510,17 @@ class PromoteShowrunnerTests(unittest.TestCase):
     def test_started_child_without_timer_finishes_registration_without_second_start(self) -> None:
         submitted = herdr.PromptSubmitted(datetime.now(UTC))
 
-        def start_child(_child: ProductionDocument, _model: str, _effort: str, resume: str | None,
-                        cwd: Path, _selected: accounts.ClaudeLaunchAccount,
+        def start_child(child: ProductionDocument, _model: str, _effort: str, resume: str | None,
+                        cwd: Path, selected: accounts.ClaudeLaunchAccount,
                         *, identity: add_showrunner.ShowrunnerLaunch,
-                        before_prompt: Callable[[herdr.SessionTranscript], object],
+                        before_prompt: Callable[[herdr.SessionTranscript, str, bool], object],
                         configuration: models_registry.LaunchModelConfiguration,
                         profile: models_registry.ResolvedProfile | None) -> herdr.PromptSubmitted:
             _ = configuration, profile
             self.assertEqual((resume, cwd), (SESSION, self.worktree))
             self.assertEqual(identity.session_id, SESSION)
-            _ = before_prompt(herdr.SessionTranscript(_selected.dir, SESSION))
+            prompt = f"/showrunner:produce {child.doc} resume"
+            _ = before_prompt(herdr.SessionTranscript(selected.dir, SESSION), prompt, False)
             row = staff.by_id(staff.native_id(SESSION))
             assert row is not None
             self.assertEqual((row.kind, row.name), ("showrunner", "child"))

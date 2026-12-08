@@ -29,6 +29,7 @@ import sys
 
 GIT: str = shutil.which("git") or "git"
 
+from scripts.lib import models_registry
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 from scripts.accounts import accounts, next_moves, outage_alerts, refusal_watch, role_map, unit_watchdog
@@ -724,7 +725,9 @@ class UnitWatchdogTests(unittest.TestCase):
             replace(row, current_session=staff.StaffId(owner["session_id"])) if row.id == member.id else row
             for row in staff.snapshot().rows))
 
-        def start(tab: herdr.TabSession, entry: pane_launch.CurrentLaunch, label: str, message: str) -> sessions.LiveSessionProcess:
+        def start(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, label: str, message: str, *,
+                  configuration: models_registry.LaunchModelConfiguration | None = None) -> sessions.LiveSessionProcess:
+            _ = configuration
             self.assertIn("maintenance", message)
             self.assertEqual((tab.pane_id, entry["session_id"], label), ("alpha", "alpha", "claude2"))
             environment = {**entry["environment"], "HERDR_ENV": "1", "HERDR_SESSION": "shared",
@@ -954,8 +957,9 @@ class UnitWatchdogTests(unittest.TestCase):
             nonlocal holder_present
             holder_present = False
 
-        def start(tab: herdr.TabSession, entry: pane_launch.CurrentLaunch, label: str,
-                  _message: str) -> sessions.LiveSessionProcess:
+        def start(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, label: str, _message: str, *,
+                  configuration: models_registry.LaunchModelConfiguration | None = None) -> sessions.LiveSessionProcess:
+            _ = configuration
             self.assertFalse(holder_present)
             self.assertEqual((tab.pane_id, entry["session_id"], label), ("alpha", "alpha", "claude4"))
             self.revive("alpha", label)

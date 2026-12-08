@@ -23,6 +23,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.rename_test_support import FolderMoveFixture
 from scripts.herdr import herdr_types
 from scripts.production.cli_fixture import invoke_cli
+from scripts.lib import models_registry
 from scripts.lib.state_home_test_support import isolate_state_home
 from scripts.accounts import accounts
 from scripts.whoami import agent_accounts
@@ -441,8 +442,9 @@ class PaneMoveRecoveryTests(FolderMoveFixture):
                 client.rows.append({"pane_id": "w1:p3", "workspace_id": "w1", "label": name})
                 return "w1:p3"
 
-            def start(tab: herdr.TabSession, entry: pane_launch.CurrentLaunch,
-                      _account: str, _message: str) -> runtime_sessions.LiveSessionProcess:
+            def start(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, _account: str, _message: str, *,
+                      configuration: models_registry.LaunchModelConfiguration | None = None) -> runtime_sessions.LiveSessionProcess:
+                _ = configuration
                 replacement = pane_record.launch(tab.pane_id, self.owner.current_session, entry["cwd"],
                     {"CLAUDE_CONFIG_DIR": str(cast(staff.SessionHome, pane_launch.config_home(entry)).path)}, ["claude", "--resume", self.owner.current_session])
                 pane_record.write("agents", replacement)

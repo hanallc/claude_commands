@@ -167,7 +167,8 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
                   mock.patch.object(add_unit, "submit_codex_director", return_value=receipt)):
                 _ = add_showrunner.launch(read_production(promoted), "", "", promoted.current_session,
                                           case.child_tree, selected, retained_owner=promoted,
-                                          before_prompt=lambda transcript: self.assertEqual(transcript, director_pane.transcript),
+                                          before_prompt=lambda transcript, _prompt, _code_mode: self.assertEqual(
+                                              transcript, director_pane.transcript),
                                           configuration=configuration, profile=resolved_profile)
             self.assertEqual(launch.call_args.kwargs["kind"], family)
             environment = cast(dict[str, str], launch.call_args.args[4])

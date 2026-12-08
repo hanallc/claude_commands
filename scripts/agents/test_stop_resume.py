@@ -55,7 +55,7 @@ from scripts.agents.stop_results import ClaudeStartState, StopResult, shutdown_s
 
 from scripts.agents.stop_results import SourceReleased, SourceReleaseUnknown
 from scripts.agents.launch_names import LaunchNames
-from scripts.production import showrunners, staff, staff_sources, stall_watch, worker_admission
+from scripts.production import session_staff, showrunners, staff, staff_sources, stall_watch, worker_admission
 from scripts.lib.resume_message import ClaudeChildResume
 from scripts.production.staff_test_support import (
     StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_worker, fixture_runtime_id, fixture_session,
@@ -2486,7 +2486,7 @@ class StopResumeTests(unittest.TestCase):
         pane_record.write("agents", self.entry)
         session_root = self.root / "session"
         session_root.mkdir(exist_ok=True)
-        _ = write_config_fixture(conf.directory() / "build_folders.conf", f"roots.scratch={self.root / 'scratch'}\n")
+        _ = write_config_fixture(self.root / "configuration" / "build_folders.conf", f"roots.scratch={self.root / 'scratch'}\n")
         with (patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2", "SESSION_TEMP_ROOT": str(session_root)}),
               patch.object(os, "chdir") as directory,
               patch.object(os, "execvpe", side_effect=SystemExit(0)) as execute):
@@ -4537,7 +4537,8 @@ class StopResumeTests(unittest.TestCase):
             return restart.ProvedSwitchDestination(member.current_session, pane,
                 staff.NativeOwnerStart("codex", remote.local_machine(), started_at))
 
-        with (patch.object(accounts, "check_profile_switch_account",
+        with (patch.object(session_staff, "production_session_directory", return_value=self.root),
+              patch.object(accounts, "check_profile_switch_account",
                            return_value=accounts.NamedAccount("claude3", self.root / ".claude3")),
               patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(member.current_session, 123)) as stopped,
               patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
