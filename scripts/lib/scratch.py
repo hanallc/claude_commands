@@ -92,7 +92,7 @@ from typing import Literal, Protocol, TypedDict, cast
 from urllib.parse import unquote, unquote_to_bytes, urlsplit
 
 from scripts.lib import build_folder_lock, build_folders, cargo_output, conf, copy_record, git_files, removal_guard, session_folder, time_limit  # noqa: E402
-from scripts.direct import recorder_state  # noqa: E402
+from scripts.lib import recorder_snapshot  # noqa: E402
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.copy_record import RemovalIntentAccess as RemovalIntentAccess
 
@@ -989,7 +989,7 @@ def checked_task(task: str) -> re.Match[str]:
 def registered_plan(unit: str) -> Path:
     """Resolve the plan from the unit's staff parent and production record."""
     from scripts.direct import phase_table
-    from scripts.production import proposals_table, staff, unit_lookup
+    from scripts.production import staff, unit_lookup
     from scripts.production.production_doc import Refusal
 
     try:
@@ -1000,13 +1000,13 @@ def registered_plan(unit: str) -> Path:
     if not isinstance(value, dict):
         raise ScratchError(f"{unit}: production plan records are not an object")
     records = cast(dict[str, object], value)
-    plans = proposals_table.unit_plan_paths(records)
-    if unit not in plans:
-        record = records.get(unit)
-        cause = cast(dict[str, object], record).get("unavailable") if isinstance(record, dict) else None
-        raise ScratchError(f"{unit}: no registered plan in production {parent.doc}: "
-                           + (str(cause) if cause else "no staff row or plan"))
-    return plans[unit]
+    record = records.get(unit)
+    fields: dict[str, object] = cast(dict[str, object], record) if isinstance(record, dict) else {}
+    if isinstance(plan := fields.get("plan"), str):
+        return Path(plan)
+    cause = fields.get("unavailable")
+    raise ScratchError(f"{unit}: no registered plan in production {parent.doc}: "
+                       + (str(cause) if cause else "no staff row or plan"))
 
 
 def validate_phase_task(match: re.Match[str]) -> None:
@@ -1844,9 +1844,9 @@ def record_lifetime(path: Path, now: float, ending_task: str = "", *,
         run, phase = record.fields.get("run_dir"), record.fields.get("phase_id")
         if not isinstance(run, str) or not run or not isinstance(phase, str) or not phase:
             return Unknown(f"repair record {path / copy_record.RECORD}: phase needs run_dir and phase_id")
-        progress = Path(run) / recorder_state.STATE_FILENAME
+        progress = Path(run) / recorder_snapshot.STATE_FILENAME
         try:
-            state = recorder_state.read_state(progress)
+            state = recorder_snapshot.read_state(progress)
             current = state.get("phase")
             opened = state.get("open_phases", [])
             if (current is not None and not isinstance(current, dict)) or not isinstance(opened, list):
@@ -1865,7 +1865,7 @@ def record_lifetime(path: Path, now: float, ending_task: str = "", *,
             if record.task == ending_task or task_has_end_evidence(record):
                 return Ended(f"task {record.task} ended; phase is no longer open in {progress}") if isinstance(protection, Ended) else protection
             raise ValueError(f"phase {phase} has no end record")
-        except recorder_state.OldRecorderState as error:
+        except recorder_snapshot.OldRecorderState as error:
             return Unknown(str(error))
         except (OSError, ValueError, UnicodeError) as error:
             return Unknown(f"repair progress file {progress}: {error}")

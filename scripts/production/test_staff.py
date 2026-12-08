@@ -3889,7 +3889,7 @@ class StaffTests(StaffCommandTestCase):
 
         roles = role_map.RoleMap({"units": "claude2"}, "codex1")
         owner_roles = role_map.RoleMap({"units": "claude3"}, "codex2")
-        authority = staff.PeerStatusAuthority(record, roles)
+        authority = status_entry.PeerStatusAuthority(record, roles)
         anomalous_roles = json.dumps({
             "groups": {"units": {"label": "claude2", "move_id": [], "cause": "by hand", "window": "weekly"}},
             "workers": "codex1",
