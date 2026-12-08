@@ -5146,9 +5146,9 @@ class HerdrTests(unittest.TestCase):
         registry.mkdir()
         unavailable = "pid 992001: native registry identity is unavailable"
         for agent, case, births, record, notice in (
-                ("claude", "starting", ["birth", "birth"], False, ""),
                 ("claude", "exits during the check",
-                 ["birth", ValueError("pid 992001: process start is unavailable")], True, ""),
+                 ["birth", herdr.NativeRegistryChanging(herdr.process_exit_reason(992001))], True, ""),
+                ("claude", "PID was reused", ["birth", "new birth"], False, ""),
                 ("claude", "exits before the read", [herdr.NativeRegistryChanging(herdr.process_exit_reason(992001))], True, ""),
                 ("codex", "exits before the read", [herdr.NativeRegistryChanging(herdr.process_exit_reason(992001))], False, ""),
                 ("claude", "steady", ["birth", "birth"], True,
@@ -5170,6 +5170,33 @@ class HerdrTests(unittest.TestCase):
             self.assertEqual(scan, herdr.RowPaneScan({}, [
                 herdr.UnknownPane("w1:p1", "w1:t1", reason, changing=not notice)]))
             self.assertEqual(errors.getvalue(), notice)
+
+    def test_layout_scan_warns_when_a_live_claude_registry_record_stays_missing(self) -> None:
+        configuration = self.root / "configuration"
+        _ = write_config_fixture(configuration / "shutdown.conf", "start_seconds=20\n")
+        registry = self.root / "missing-sessions"
+        registry.mkdir()
+        pid = 992001
+        ticks = os.sysconf("SC_CLK_TCK")
+        fake_unit_host.process(os.environ, pid, 992000, ["claude"], {}, started=str(100 * ticks))
+        info = {"process_info": {"shell_pid": 992000, "foreground_process_group_id": pid,
+                                "foreground_processes": [{"pid": pid, "argv": ["claude"]}]}}
+        pane: dict[str, object] = {"pane_id": "w1:p1", "tab_id": "w1:t1"}
+        client = self.herdr
+        with (patch.dict(os.environ, {**config_environment(configuration), "NOTIFIER_SESSIONS_DIR": str(registry)}),
+              patch.object(client, "result", return_value=info),
+              patch.object(herdr, "_process_birth", return_value=str(100 * ticks)),
+              patch.object(staff, "runtime_id", return_value=""),
+              herdr.pane_evidence_run(), redirect_stderr(io.StringIO()) as errors):
+            _ = (self.proc / "uptime").write_text("119.0 0.0\n")
+            self.assertEqual(client.scan_row_panes(staff.StaffSnapshot(()), [pane]).unknown,
+                             [herdr.UnknownPane("w1:p1", "w1:t1", "starting", starting=True)])
+            self.assertEqual(errors.getvalue(), "")
+            _ = (self.proc / "uptime").write_text("120.0 0.0\n")
+            scan = client.scan_row_panes(staff.StaffSnapshot(()), [pane])
+        reason = f"pid {pid}: native registry identity is unavailable"
+        self.assertEqual(scan.unknown, [herdr.UnknownPane("w1:p1", "w1:t1", reason)])
+        self.assertIn(reason, errors.getvalue())
 
     def test_process_birth_names_an_exited_process_as_changing(self) -> None:
         for case, present, expected in (("exited", False, herdr.NativeRegistryChanging),
@@ -9044,6 +9071,95 @@ class RowTabTests(StaffTestCase):
                     self.assertFalse(scan.unknown[0].starting)
                     self.assertIn("agent argv is unavailable", errors.getvalue())
                     read_native.assert_not_called()
+
+    def test_codex_row_retries_the_pid_without_arguments_and_checks_its_generation(self) -> None:
+        pane: dict[str, object] = dict(self.client.tabs[2])
+        current = self.rows["worker"].current_session
+        native = herdr.NativeAgentProcess(herdr.PaneSessionReport(current), "fixture-start", {})
+        leader, child, shell = 991002, 991003, 990002
+        first = {"pid": child, "name": "codex"}
+        second = {"pid": child, "name": "tool", "argv": ["tool"]}
+        owner = {"pid": leader, "name": "codex", "argv": ["codex"]}
+        proc = self.root / "proc"
+        fake_unit_host.process(os.environ, child, leader, [], {})
+        state = proc / str(child) / "stat"
+        _ = (proc / "uptime").write_text("101.0 0.0\n")
+
+        def reply(process: Mapping[str, object]) -> dict[str, object]:
+            return {"process_info": {"shell_pid": shell, "foreground_process_group_id": leader,
+                                    "foreground_processes": [owner, process]}}
+
+        for fresh, start in ((second, 100), (second, 101), (first, 100)):
+            with self.subTest(fresh=fresh, start=start):
+                ticks = os.sysconf("SC_CLK_TCK")
+                before = f"{child} (codex) S {leader} {leader} {shell} 0 {leader} " + "0 " * 13
+                _ = state.write_text(before + str(100 * ticks))
+                def reads(*_arguments: str) -> dict[str, object]:
+                    if queries.call_count == 1:
+                        return reply(first)
+                    _ = state.write_text(before + str(start * ticks))
+                    return reply(fresh)
+                with (patch.object(self.client, "result", side_effect=reads) as queries,
+                      patch.object(herdr, "native_process", return_value=native) as read_native,
+                      redirect_stderr(io.StringIO()) as errors):
+                    scan = self.client.scan_row_panes(staff.snapshot(), [pane])
+                self.assertEqual(queries.call_count, 2)
+                if start == 101:
+                    self.assertFalse(scan.found)
+                    self.assertTrue(scan.unknown[0].changing)
+                    self.assertEqual(errors.getvalue(), "")
+                    read_native.assert_not_called()
+                elif fresh is first:
+                    self.assertFalse(scan.found)
+                    self.assertIn("another foreground Codex process has no arguments", errors.getvalue())
+                    read_native.assert_not_called()
+                else:
+                    self.assertEqual(scan, herdr.RowPaneScan({self.rows["worker"].id: [pane]}, []))
+                    self.assertEqual(errors.getvalue(), "")
+                    read_native.assert_called_once_with(leader, "codex", current)
+
+    def test_mac_layout_scan_uses_the_active_worker_launch_when_argv_and_environment_are_unreadable(self) -> None:
+        configuration = self.root / "configuration"
+        _ = write_config_fixture(configuration / "shutdown.conf", "start_seconds=20\n")
+        _ = write_config_fixture(configuration / "direct.conf", "pane_agent_start_seconds=90\n")
+        pid = 991002
+        pane: dict[str, object] = dict(self.client.tabs[2])
+        self.client.missing_argv = {"p2"}
+        info = DARWIN_BSD_INFO()
+        info.pbi_pgid = pid
+        info.pbi_start_tvsec = 100
+        worker = self.rows["worker"]
+        record = staff.snapshot()
+
+        def observe_start(*_arguments: object, **_options: object) -> herdr.PromptSubmissionNotRequired:
+            with patch.object(time, "time", return_value=130):
+                scan = self.client.scan_row_panes(record, [pane])
+            self.assertEqual(scan.unknown, [herdr.UnknownPane("p2", "t1", "starting", starting=True)])
+            self.assertEqual(errors.getvalue(), "")
+            with patch.object(time, "time", return_value=190):
+                expired = self.client.scan_row_panes(record, [pane])
+            self.assertFalse(expired.unknown[0].starting)
+            self.assertIn("agent argv is unavailable", errors.getvalue())
+            _ = errors.truncate(0)
+            _ = errors.seek(0)
+            return herdr.PromptSubmissionNotRequired()
+
+        with (patch.dict(os.environ, {**config_environment(configuration), "HERDR_PLATFORM": "darwin",
+                                     "HERDR_PANE_RECORD_DIR": str(self.root / "launch-records")}),
+              patch.object(herdr, "_darwin_process_bsd_info", return_value=info),
+              patch.object(herdr, "process_environment", side_effect=PermissionError("process argv unavailable")),
+              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              patch.object(herdr, "trust_claude_launch"), patch.object(self.client, "run_in_pane"),
+              patch.object(herdr, "start_agent", side_effect=observe_start) as launch,
+              patch.object(time, "time", return_value=100), redirect_stderr(io.StringIO()) as errors):
+            _ = herdr.launch_prepared_agent(self.client.session, herdr.ExistingPane("p2", "terminal-2"),
+                herdr.PreparedAgentEnvironment(self.root, {"UNIT_TEAM_ROLE": "worker"}), "claude", [],
+                herdr.NoOpeningPrompt(), 90_000, agent=worker.name, client=self.client)
+            launch.assert_called_once()
+            with patch.object(time, "time", return_value=130):
+                scan = self.client.scan_row_panes(record, [pane])
+            self.assertFalse(scan.unknown[0].starting)
+            self.assertIn("agent argv is unavailable", errors.getvalue())
 
     def test_transfer_continues_for_a_proved_tab_and_keeps_an_unknown_tab(self) -> None:
         unknown = dict(self.client.tabs[2])
