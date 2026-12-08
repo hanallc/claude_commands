@@ -1042,11 +1042,12 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
         class InterruptedSwitch(BaseException):
             pass
 
-        def selections() -> dict[str, str]:
+        def selections(*, cli_host: str = "") -> dict[str, str]:
             snapshot = models_registry.launch_snapshot()
             return {**{f"direct.{task}": models_registry.worker_launch_settings(task, configuration=snapshot).kind
                        for task in worker_tasks},
-                    **{f"cli.{task}": models_registry.cli_family(task, snapshot) for task in cli_tasks},
+                    **{f"cli.{task}": models_registry.cli_family(task, snapshot, host_name=cli_host)
+                       for task in cli_tasks},
                     "cli.hand_made": models_registry.launch_settings("cli", "hand_made", "claude",
                                                                     configuration=snapshot).kind}
 
@@ -1085,6 +1086,9 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
         codex_cli_tasks = "cli.interactive=codex\ncli.merge_branch=codex"
         missing_cli = "Missing Claude merge model"
         no_worker_switch = "Claude group with all passes on Claude"
+        no_worker_group = "No group with all passes on Claude"
+        host_override = "Host CLI family on Codex"
+        manual_edit = "Manual Claude edit of an exact pass"
         cases = (
             ("inherited worker defaults", "direct=codex", "cli=codex", all_codex, (),
              ("named producer", "historical", "migrated", "migrate after switch", "migrated CLI save failure")),
@@ -1101,6 +1105,10 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
             ("CLI task assignments with all passes on Claude", all_claude_overrides,
              codex_cli_tasks, (), (), ("partial roles", "migrated")),
             (no_worker_switch, claude_group, codex_cli_tasks, (), (), ("partial roles", "migrated")),
+            (no_worker_group, all_claude_overrides.split("\n", 1)[1], "", (), (), ("migrated",)),
+            (host_override, "direct=codex", "cli=codex", all_codex, (), ("migrated", "migrate after switch")),
+            (manual_edit, "direct=codex\ndirect.test=claude", "cli=codex", except_test, (),
+             ("migrated", "migrate after switch")),
             (missing_cli, all_claude_overrides, codex_cli_tasks, (), (), ("partial roles", "migrated")),
         )
         at = self.now
@@ -1123,6 +1131,10 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                         if label == missing_cli:
                             cli_text = "".join(line for line in cli_text.splitlines(keepends=True)
                                                if not line.startswith("merge_branch.claude.model="))
+                        if label == no_worker_group:
+                            cli_text += "\n# one of: claude, codex\nfamily=codex\n"
+                        if label == host_override:
+                            cli_text += f"\n# one of: claude, codex\nfamily.{role_map.ROLE_MAP_HOST}=codex\n"
                         pair = models_registry.ConfigurationPair(legacy_models, cli_text)
                         cli_failed = variant == "migrated CLI save failure"
                         if variant == "historical":
@@ -1140,7 +1152,7 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                         git("add", str(registry), str(cli_path))
                         git("commit", "--allow-empty", "-qm", "Seed the quota registry")
                         before = selections()
-                        if label in (no_worker_switch, missing_cli):
+                        if label in (no_worker_switch, no_worker_group, missing_cli):
                             with quota_alert.state_file() as state:
                                 switch = quota_alert.switch_to_claude(state, self.note(1), at.isoformat(), owner)
                                 if label == missing_cli:
@@ -1204,6 +1216,13 @@ _models_cli_edit() {{
                                 _ = quota_alert.STATE.write_text(json.dumps(saved))
                             install(migrate(models_registry.ConfigurationPair(registry.read_text(), cli_path.read_text())))
                             self.assertEqual(selections(), switched)
+                        if label == manual_edit:
+                            if variant == "legacy":
+                                error = quota_alert.edit_registry("agents_set_row", "direct.test", "sonnet:medium")
+                            else:
+                                error = quota_alert.edit_registry("agents_set_role_profile", "worker.test.model",
+                                                                  "claude:sonnet:medium")
+                            self.assertIsNone(error)
                         later = at + timedelta(days=3)
                         with quota_alert.state_file() as state:
                             self.assertEqual("pending_switch" in state, pending or cli_failed)
@@ -1221,6 +1240,12 @@ _models_cli_edit() {{
                                 self.assertIsInstance(fallback, quota_alert.NoCodexQuotaFallback)
                         recovered = selections()
                         self.assertEqual(recovered, after_switch | dict.fromkeys(restored, "codex"))
+                        if label == host_override:
+                            self.assertEqual(selections(cli_host=role_map.ROLE_MAP_HOST),
+                                             recovered | {f"cli.{task}": "codex" for task in cli_tasks})
+                        if label == manual_edit:
+                            settings = models_registry.worker_launch_settings("test", configuration=models_registry.launch_snapshot())
+                            self.assertEqual((settings.kind, settings.model, settings.effort), ("claude", "sonnet", "medium"))
                         if not owed:
                             recovery = registry_rows.parse_registry(registry.read_text()).get(
                                 models_registry.LEGACY_QUOTA_OVERRIDES, {})

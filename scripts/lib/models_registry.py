@@ -1226,14 +1226,14 @@ def cli_family(key: str, configuration: LaunchModelConfiguration | RegistryEditB
 
 
 def quota_cli_families(configuration: LaunchModelConfiguration, tasks: tuple[str, ...]) -> dict[str, str]:
-    """Read the family of each CLI task when the CLI can switch families."""
+    """Read the CLI families that the quota editor can change."""
     keys = _cli_config(configuration).keys()
     if not all(any(f"{task}.{family}.model" in keys for task in tasks) for family in ("claude", "codex")):
         return {}
     families: dict[str, str] = {}
     for task in tasks:
         try:
-            families[task] = cli_family(task, configuration)
+            families[task] = cli_family(task, configuration, host_name="")
         except ValueError:
             continue
     return families
@@ -2828,9 +2828,11 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
             after = registry_rows.replay_role_edits(after, role_edits)
         if role_edits and not keep_quota_overrides and roles_configured(before):
             overrides = registry_rows.values(before)
+            profiles = registry_rows.role_values(after)
             removed = [registry_rows.RowChange(LEGACY_QUOTA_OVERRIDES, task, "")
                        for change in role_edits if change.replacement
                        and (task := ROLE_LAUNCH_TASKS.get(change.key, "")).startswith("direct.")
+                       and not profiles.get(("roles", change.key), "").startswith("claude:")
                        and (LEGACY_QUOTA_OVERRIDES, task) in overrides]
             if removed:
                 after = registry_rows.replay(after, removed, False)

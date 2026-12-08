@@ -1276,7 +1276,7 @@ def codex_work(assignments: dict[str, str], *, switchable_only: bool = False) ->
     sections = models_registry.parse_registry(text)
     role_workers = models_registry.roles_configured(text) and _has_worker_profile(assignments)
     direct = assignments.get("direct") or sections.get(models_registry.LEGACY_QUOTA_OVERRIDES, {}).get("direct")
-    cli = list(_codex_cli_keys(assignments)) if role_workers and direct != "claude" else []
+    cli = list(_codex_cli_keys(assignments)) if role_workers and direct == "codex" else []
     if switchable_only and role_workers:
         claude = sections.get("direct.claude", {})
         return [key for task, key in _WORKER_ASSIGNMENT_KEYS.items()
