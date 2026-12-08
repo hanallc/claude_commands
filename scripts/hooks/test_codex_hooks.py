@@ -510,7 +510,26 @@ class CodexHookInstallerTests(unittest.TestCase):
         installed = self.run_installer("install", private_home=self.codex_home)
         self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
         if claude:
-            installed = self.run_installer("install-claude", private_home=self.root / "claude-home")
+            home = self.root / "claude-home"
+            home.mkdir()
+            script = codex_hooks.PythonHookScript
+            groups: tuple[tuple[str, dict[str, str], tuple[str, ...]], ...] = (
+                ("PreToolUse", {"matcher": "Bash"}, ("fixture-check",)),
+                ("SessionStart", {"matcher": "startup|resume|clear|compact"}, (
+                    script("session-start-pane-record.py").command(),
+                    script("session-start-direct-resume.py").command(),
+                    script("showrunner-compaction.py").command(),
+                )),
+                ("PreCompact", {}, (script("pre-compact-marker.py", ("--family", "claude")).command(),)),
+                ("Stop", {}, (script("hook_dispatch.py", ("stop",)).command(),
+                              script("stop-direct-continue.py").command())),
+                ("UserPromptSubmit", {}, (script("user-prompt-submit-conversation-pause.py").command(),)),
+            )
+            settings = {"hooks": {event: [{**matcher, "hooks": [
+                {"type": "command", "command": command} for command in commands
+            ]}] for event, matcher, commands in groups}}
+            _ = (home / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+            installed = self.run_installer("install-claude", private_home=home)
             self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
 
     def private_registration(self, event: str, suffix: str, *, family: str = "codex",
@@ -607,19 +626,15 @@ raise SystemExit(codex_hooks.main())
                 self.assertEqual(workspace.returncode, int(disabled), workspace.stdout + workspace.stderr)
                 if disabled:
                     self.assertIn("the checkout has no trusted native role hook", workspace.stderr)
-        checkout = INSTALLER.parents[2]
-        live_settings = cast(dict[str, object], json.loads((checkout / "settings.json").read_text(encoding="utf-8")))
-        live_hooks = cast(dict[str, list[dict[str, object]]], live_settings["hooks"])
-        for event, suffix, matcher in (("PreToolUse", "role-tool claude", "*"),
-                                        ("SessionStart", " --restore-role", "startup|resume|clear|compact")):
-            private_command = self.private_registration(event, suffix, family="claude", matcher=matcher)
-            self.assertNotIn(private_command, [
-                handler.get("command") for group in live_hooks[event]
-                for handler in cast(list[dict[str, object]], group["hooks"])
-            ])
+        self.assertEqual(self.private_registration("PreToolUse", "fixture-check", family="claude", matcher="Bash"),
+                         "fixture-check")
+        script = codex_hooks.PythonHookScript
+        start = [handler["command"] for group in self.private_claude_groups("SessionStart")
+                 for handler in cast(list[dict[str, object]], group["hooks"])]
+        self.assertEqual(start, [script("session-start-pane-record.py").command(),
+                                 script("session-start-pane-record.py", ("--restore-role",)).command(),
+                                 script("showrunner-compaction.py", ("--restore-role",)).command()])
         self.assertIn("Use read-only access.", (self.codex_home / "AGENTS.md").read_text(encoding="utf-8"))
-        for path in (checkout / "CLAUDE.md", checkout / "codex/AGENTS-messaging.md"):
-            self.assertNotIn("## Staff assignments", path.read_text(encoding="utf-8"))
         for family in ("claude", "codex"):
             command = self.private_registration("PreToolUse", f"role-tool {family}", family=family)
             unbound_env = {**self.environment, "PATH": os.environ["PATH"]}

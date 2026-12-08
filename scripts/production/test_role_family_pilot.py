@@ -130,9 +130,13 @@ status.accounts.age_limit_seconds=45
             models[folder, identity] = model
             names[folder, identity] = member.name
         rows = tuple(accounts_row(label, self.root / f".{label}") for label in ("claude1", "codex2"))
-        observed = accounts.LocalRoleSessions(counts, {}, (), (), (), False, frozenset(), models, names)
+        document_workers = tuple(member for member, role, _ in members if role == "workers"
+            and isinstance(member.role, staff.KnownWorkerRole) and member.role.value in ("astra-designer", "astra-reviewer"))
+        observed = accounts.LocalRoleSessions(counts, {}, (), (), (), False, frozenset(), models, names,
+                                             document_workers=document_workers)
         counted, _ = accounts._count_role_sessions(rows, observed)  # pyright: ignore[reportPrivateUsage]
-        reading = accounts.StatusReading(counted, (), (), timezone.utc, datetime.now(timezone.utc))
+        reading = accounts.StatusReading(counted, (), (), timezone.utc, datetime.now(timezone.utc),
+                                         local_sessions=observed)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(quota_state, "no_worker_mode", return_value=False),
               patch.object(accounts_page, "tokens_board", return_value=""),

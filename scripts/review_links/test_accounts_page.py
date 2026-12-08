@@ -26,20 +26,21 @@ import threading
 import unittest
 from types import SimpleNamespace
 from typing import cast, override
-from unittest.mock import ANY, Mock, call, patch
+from unittest.mock import ANY, Mock, PropertyMock, call, patch
 from urllib.parse import urlencode
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.review_links.browser_test_support import assert_status_states, firefox_probe_results, newer_script_reload_results
-from scripts.accounts import accounts, login_sittings, moves, next_moves, role_activity, role_map
+from scripts.accounts import accounts, login_sittings, moves, next_moves, role_activity, role_map, session_state
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents import remote, shutdown_record, stop_resume
 from scripts.agents.test_support import write_machine_config
+from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.lib import atomic_file, conf, conf_reads, live_settings, machines, main_publish, models_registry, tune, waiting_rows
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.message import session_records
-from scripts.production import staff
+from scripts.message import session_records, sessions
+from scripts.production import staff, worker_admission
 from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import assert_shared_switches, copy_console_config_fixture
@@ -5563,22 +5564,32 @@ window.accountsMoveAdapter={
         showrunner = staff.StaffRow(staff.StaffId(str(uuid4())), "showrunner", f"{prefix}-showrunner", staff.StaffRoot(),
                                     current_session=staff.StaffId(str(uuid4())))
         director = staff.StaffRow(staff.StaffId(str(uuid4())), "unit", f"{prefix}-director", staff.ReportsTo(showrunner.id),
-                                  current_session=staff.StaffId(str(uuid4())), unit_type=staff.UnitDetails("direct"))
+                                  current_session=staff.StaffId(str(uuid4())), unit_type=staff.UnitDetails("direct"),
+                                  worktree=staff.PresentWorktree("natedev", self.review_root.parent / "unit"))
 
         second_director = replace(director, id=staff.StaffId(str(uuid4())), name=f"{prefix}-other-director",
-                                  current_session=staff.StaffId(str(uuid4())))
+                                  current_session=staff.StaffId(str(uuid4())),
+                                  worktree=staff.PresentWorktree("natedev", self.review_root.parent / "other-unit"))
+        staff_file = Path(os.environ["STAFF_FILE"])
+        _ = staff_file.write_text(staff.StaffSnapshot((showrunner, director, second_director)).encode(), encoding="utf-8")
+        folder = self.review_root.parent / "codex1"
+        launch_records = self.review_root.parent / "launch-records"
 
         def worker(name: str, role: staff.WorkerRole, parent: staff.StaffRow = director) -> staff.StaffRow:
-            return staff.StaffRow(staff.StaffId(str(uuid4())), "worker", f"{prefix}-{name}",
-                                  staff.ReportsTo(parent.id), current_session=staff.StaffId(str(uuid4())),
-                                  role=staff.KnownWorkerRole(role))
+            start = worker_admission.WorkerStartAllowed(f"{prefix}-{name}", parent.id, self.review_root.parent,
+                                                       worker_admission.NewWorkerSlot())
+            with patch.object(pane_launch, "record_directory", return_value=launch_records):
+                admitted = worker_admission.publish_created(start, str(uuid4()),
+                    lambda _: worker_admission.NoDestinationToStop(), family="codex", launch_home=staff.SessionHome(folder))
+            self.assertIsInstance(admitted.row.ownership, staff.LegacyOwnership)
+            return staff.set_worker_role(admitted.row.id, staff.KnownWorkerRole(role))
 
         designer = worker("pass", "astra-designer")
-        reviewer = worker("review-job", "astra-reviewer")
+        reviewer = replace(worker("review-job", "astra-reviewer"), paused=staff.Paused(AT.isoformat(), "fixture", "test"))
         ordinary = worker("pass", "review", second_director)
         peer = worker("peer-design", "astra-designer")
         membership = staff.StaffSnapshot((showrunner, director, second_director, designer, reviewer, ordinary))
-        folder = self.review_root.parent / "codex1"
+        _ = staff_file.write_text(replace(membership, rows=(*membership.rows, peer)).encode(), encoding="utf-8")
 
         astra = accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh")
         sol = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
@@ -5633,16 +5644,6 @@ window.accountsMoveAdapter={
         available = render(with_peer, replace(membership, rows=(*membership.rows, peer)), capacity=True)
         unavailable = render(without_peer, membership, capacity=True)
         no_capacity = render(without_peer, membership, capacity=False)
-        reading = accounts.StatusReading(without_peer.rows, without_peer.problems, (), timezone.utc, AT)
-        with (patch.object(accounts, "read_status", return_value=reading),
-              patch.object(quota_state, "no_worker_mode", return_value=False),
-              patch.object(staff, "local_snapshot", return_value=membership)):
-            legacy = accounts_page.page().decode()
-
-        local_jobs = tuple(replace(member, ownership=staff.RecordedOwnership(1, "codex", "natedev"))
-                           for member in (designer, reviewer))
-        peer_job = replace(peer, ownership=staff.RecordedOwnership(1, "codex", "mac"))
-        verified = staff.StaffSnapshot((showrunner, director, second_director, ordinary, *local_jobs, peer_job))
         peer_row = replace(with_peer.rows[1], role_counts_by_machine={
             "mac": {"designer": {"busy": 1, "idle": 0, "paused": 0, "exited": 0, "total": 1}},
         })
@@ -5650,13 +5651,29 @@ window.accountsMoveAdapter={
         def render_page() -> accounts_page.AccountsRender:
             return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
 
-        def read_same_name_model(home: Path, identity: str, _family: str) -> accounts.ObservedSessionModel:
+        def read_model(home: Path, identity: str, _family: str, **_native: object) -> accounts.ObservedSessionModel:
             return observed.models[home, identity]
 
-        with (patch.object(accounts, "read_status", return_value=replace(reading, rows=(with_peer.rows[0], peer_row))) as read,
+        def read_status(**_options: object) -> accounts.StatusReading:
+            local = accounts._read_local_role_sessions(accounts.GroupAccounts(), include_models=True)  # pyright: ignore[reportPrivateUsage]
+            return accounts.StatusReading((with_peer.rows[0], peer_row), without_peer.problems, (), timezone.utc, AT,
+                                          local_sessions=local)
+
+        panes = {director.id: [worker_panes.OpenWorker(member, pane, "", herdr.AgentStatus.WORKING)
+                              for member, pane in ((designer, "w1:p1"), (reviewer, "w1:p2"))],
+                 second_director.id: [worker_panes.OpenWorker(ordinary, "w1:p3", "", herdr.AgentStatus.WORKING)]}
+        with (patch.object(accounts, "read_status", side_effect=read_status) as read,
               patch.object(quota_state, "no_worker_mode", return_value=False),
-              patch.object(staff, "local_snapshot", return_value=verified),
-              patch.object(accounts.SessionModelReader, "worker", side_effect=read_same_name_model) as same_name,
+              patch.object(pane_launch, "record_directory", return_value=launch_records),
+              patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
+              patch.object(sessions, "sessions_dir", return_value=self.review_root.parent / "sessions"),
+              patch.object(sessions, "read_registry", return_value=sessions.RegistryRead((), ())),
+              patch.object(sessions, "running_sessions", return_value=[]),
+              patch.object(staff.StaffSnapshot, "backends", new_callable=PropertyMock,
+                           return_value={member.id: staff.CodexBackend(folder) for member in (designer, reviewer, ordinary)}),
+              patch.object(worker_panes, "observe_parents", return_value=panes),
+              patch.object(accounts, "_session_counts_machine", return_value="natedev"),
+              patch.object(accounts.SessionModelReader, "worker", side_effect=read_model) as model_read,
               patch.object(serve, "loaded_module_stamps", return_value={}),
               patch.object(accounts_page, "render_with_facts", side_effect=render_page),
               started_review_server(("127.0.0.1", 0), self.review_root) as server):
@@ -5664,18 +5681,28 @@ window.accountsMoveAdapter={
             worker_thread.start()
             connection = HTTPConnection("127.0.0.1", server.server_port, timeout=TEST_HANG_GUARD_SECS)
             try:
-                connection.request("GET", accounts_page.PAGE_PATH)
-                response = connection.getresponse()
-                live = response.read().decode()
-                self.assertEqual(response.status, 200, live)
+                pages: list[str] = []
+                for query in ("", "?view=move-form"):
+                    with self.subTest(query=query):
+                        read.reset_mock()
+                        model_read.reset_mock()
+                        connection.request("GET", accounts_page.PAGE_PATH + query)
+                        response = connection.getresponse()
+                        page = response.read().decode()
+                        self.assertEqual(response.status, 200, page)
+                        read.assert_called_once()
+                        self.assertEqual(model_read.call_args_list, [
+                            call(folder, member.current_session, "codex", staff_pane=pane, pid=None)
+                            for member, pane in ((designer, "w1:p1"), (reviewer, "w1:p2"), (ordinary, "w1:p3"))
+                        ])
+                        pages.append(page)
             finally:
                 connection.close()
                 server.shutdown()
                 worker_thread.join(TEST_HANG_GUARD_SECS)
-        read.assert_called_once()
-        self.assertEqual(same_name.call_args_list,
-                         [call(folder, member.current_session, "codex") for member in (designer, ordinary)])
+        live, move_form = pages
         self.assertNotIn('<section class="card role-profiles"', live)
+        self.assertIn('<section class="card role-profiles"', move_form)
 
         for heading in ("Roles", "Models"):
             table = re.compile(rf'<table\b[^>]* aria-label="{heading}">.*?</table>', re.S)
@@ -5683,9 +5710,7 @@ window.accountsMoveAdapter={
             self.assertEqual([visible], cast(list[str], table.findall(unavailable)))
             self.assertNotIn(peer.name, visible)
             self.assertEqual([visible], cast(list[str], table.findall(live)))
-            legacy_table, = cast(list[str], table.findall(legacy))
-            self.assertNotIn(">designer<", legacy_table)
-            self.assertNotIn(">reviewer<", legacy_table)
+            self.assertEqual([visible], cast(list[str], table.findall(move_form)))
 
         incomplete_counts = (
             ("missing worker count", replace(fixture, role_counts=(accounts.NoRoleCount(),))),

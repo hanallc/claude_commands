@@ -19385,12 +19385,12 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 self.assertEqual((proved["state"], proved["operation_id"]), ("proved", pending["operation_id"]))
 
     def test_accounts_http_profile_actions_use_current_registry_after_reload(self) -> None:
-        from collections import Counter
         from scripts.accounts import accounts, next_moves, role_map
         from scripts.agents import member_launch, shutdown
         from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
         from scripts.lib.test_models_registry import write_registry
         from scripts.review_links.test_accounts_page import status_row
+        from scripts.whoami import run_out
 
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root),
             "CLAUDE_CONFIG_DIR": str(self.root / ".claude")}))
@@ -19408,7 +19408,6 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         job_key = f"reviewer.{job_name}"
         job_model_key = f"{job_key}.model"
         registry = self.root / "models.conf"
-        source_config = Path(__file__).resolve().parents[2] / "config"
         _ = write_registry(registry, {"roles": {worker_key: "codex:sol:medium", job_model_key: "claude:opus:medium"}},
                            base_text=MODEL_CONFIG_FIXTURE + APPROVED_MODEL_PROFILES)
         reading = accounts.StatusReading((status_row("claude1"), status_row("claude2"),
@@ -19485,19 +19484,35 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                              (job_model_key, {"family": "claude", "model": "fable", "effort": "high"}))
 
             reviewer = fixture_member("worker", name=job_name, parent=director.id)
-            _ = staff.set_worker_role(reviewer.id, staff.KnownWorkerRole("astra-reviewer"))
+            reviewer = staff.set_worker_role(reviewer.id, staff.KnownWorkerRole("astra-reviewer"))
             running_model = accounts.ObservedSessionModel("claude-fable-fixture", "high")
-            source_account = replace(reading.rows[0], folder=str(self.root / ".claude1"), roles=("workers",),
-                role_counts=(accounts.RoleSessionCounts(1, 0, 0, 0),),
-                sessions=(accounts.AccountSessionDocument(session=reviewer.current_session, state="busy"),),
-                model_names_by_role={"workers": {running_model: accounts.ModelSessionNames([reviewer.name])}},
-                models_by_role={"workers": Counter({running_model: 1})})
-            observed = replace(reading, rows=(source_account, *reading.rows[1:]))
+            home = self.root / ".claude1"
+            identity = reviewer.current_session
+            local = accounts.LocalRoleSessions({(home, "workers"): {identity: "busy"}}, {}, (), (), (), False, frozenset(),
+                models={(home, identity): running_model}, model_session_names={(home, identity): reviewer.name},
+                document_workers=(reviewer,))
+            source_account = replace(reading.rows[0], folder=str(home), roles=())
+            counted, _ = accounts._count_role_sessions((source_account,), local)  # pyright: ignore[reportPrivateUsage]
+            observed = replace(reading, rows=(*counted, *reading.rows[1:]), local_sessions=local)
             _ = write_registry(registry, {"roles": {job_model_key: "claude:sonnet:medium"}}, update=True)
             self.assertEqual(self.accounts_move_post(next_job), (200, saved_job))
-            config = copy_console_config_fixture(source_config, self.root / "page-config")
+            config = self.root / "page-config"
+            _ = shutil.copytree(conf.directory(), config)
+            _ = (config / "accounts.conf").write_text(
+                "# whole: 1..\ngithub_unlock_notice_days=3\n"
+                + "# whole: 1..\ngroup_stop_drain_seconds=10\n"
+                + "# whole: 1..\nrate.lookback_minutes=60\n"
+                + "# whole: 1..\nrate.last_rise_reach_minutes=120\n"
+                + "# whole: 1..\nusage_stale_minutes=10\n"
+                + "# range: 0..100\nnext_move_percent=0\n", encoding="utf-8")
+            _ = (config / "showrunners.conf").write_text("mac_token.account=\n", encoding="utf-8")
             with (patch.object(accounts, "read_status", return_value=observed),
-                  patch.dict(os.environ, {"CONF_DIR": str(config)})):
+                  patch.object(accounts, "roles_history_file", return_value=self.root / "roles.jsonl"),
+                  patch.object(run_out, "READINGS_LOG", self.root / "readings.jsonl"),
+                  patch.object(accounts_page, "active_faults", return_value=""),
+                  patch.object(login_sittings, "login_requests",
+                               return_value=login_sittings.LoginRequests((), login_sittings.NoLoginRequest(), False)),
+                  patch.dict(os.environ, {"CONF_DIR": str(config), "AGENT_NOTES_DIR": str(self.root / "agents")})):
                 running = self.request(f"{accounts_page.PAGE_PATH}?view=move-form")
             self.assertEqual(running.status, 200)
             running_cell = (f'id="model-count-{running_model.model}-{running_model.effort}-reviewer" tabindex="0"'

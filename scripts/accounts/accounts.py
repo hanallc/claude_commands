@@ -5995,6 +5995,7 @@ class StatusReading:
     live_claude_accounts: frozenset[tuple[str, str]] = frozenset()
     # The notes that ask nate for a step by hand, such as a login. Other notes are faults.
     hand_steps: tuple[str, ...] = ()
+    local_sessions: LocalRoleSessions | None = None
 
 
 @dataclass(frozen=True)
@@ -7625,7 +7626,8 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
             *_move_status_lines(moves.account_moves(journal), zone, account_config=account_config), *_routing_status_lines(journal, zone))
     return StatusReading(rows, tuple(notes), detail_lines, zone, now, tuple(represented_stderr), session_inputs,
                          claude_registry_unreadable=counts.claude_registry_unreadable,
-                         live_claude_accounts=local_sessions.live_claude_accounts, hand_steps=hand_steps)
+                         live_claude_accounts=local_sessions.live_claude_accounts, hand_steps=hand_steps,
+                         local_sessions=local_sessions)
 
 
 @dataclass
@@ -8148,6 +8150,7 @@ class LocalRoleSessions:
     running_claude_folders: frozenset[Path] = frozenset()
     live_claude_accounts: frozenset[tuple[str, str]] = frozenset()
     running_since: dict[Path, datetime] = field(default_factory=dict)
+    document_workers: tuple[staff.StaffRow, ...] = ()
 
 
 def _model_fields(value: object) -> dict[str, object]:
@@ -8822,9 +8825,13 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             record_name(directory, member.current_session, member.name)
             if include_models and isinstance(model := model_reader.codex(directory, member.current_session), ObservedSessionModel):
                 models[directory, member.current_session] = model
+    worker_ids = {identity for (_, role), states in counts.items() if role == "workers" for identity in states}
+    document_workers = tuple(row for identity, row in membership.rows_by_current_session.items()
+        if identity in worker_ids and row.kind == "worker" and isinstance(row.role, staff.KnownWorkerRole)
+        and row.role.value in ("astra-designer", "astra-reviewer"))
     return LocalRoleSessions(counts, members, tuple(str(path) for path in sorted(inputs)),
                              tuple(session_lines), (), bool(registry.unreadable), frozenset(live), models, names,
-                             frozenset(running_claude_folders), live_claude_accounts, running_since)
+                             frozenset(running_claude_folders), live_claude_accounts, running_since, document_workers)
 
 
 def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSessions) -> tuple[tuple[StatusRow, ...], tuple[str, ...]]:

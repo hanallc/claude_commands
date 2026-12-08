@@ -1923,12 +1923,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return None
             try:
                 if route.query == "view=move-form":
-                    with server.staff_read_scope():
-                        record = staff.initial_snapshot()
-                        jobs = accounts_page.DocumentJobSessions(record, console.accounts_document_observations(record))
-                        content = accounts_page.page(document_jobs=jobs,
-                                                     profile_revision=accounts_page.NextJobProfileRevision.UNVERSIONED,
-                                                     serve_move_form=True)
+                    content = accounts_page.page(serve_move_form=True)
                 else:
                     content = server.accounts_cache.get()
                 notes = console.accounts_move_notes()
