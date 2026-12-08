@@ -7373,18 +7373,17 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["requested", "confirmed"])
 
     def test_move_keeps_the_id_and_mode_with_an_unreadable_transcript(self) -> None:
-        cases = (("alpha", "true", False), ("alpha", "false", True),
-                 ("cargo-liner", "", False), ("cargo-liner", "true", False))
-        for name, configured, saved_code_mode in cases:
-            with self.subTest(name=name, configured=configured, saved_code_mode=saved_code_mode), ExitStack() as scope:
+        cases = (("true", False), ("false", True), ("", True))
+        for configured, saved_code_mode in cases:
+            with self.subTest(configured=configured, saved_code_mode=saved_code_mode), ExitStack() as scope:
                 case = set_up_fixture(scope.callback, StopResumeTests())
-                row = case._code_mode_move_director(name)
+                row = case._code_mode_move_director()
                 home = case.root / ".claude3"
                 transcript = home / "projects/fixture" / f"{row.current_session}.jsonl"
                 _ = transcript.write_text("{\n", encoding="utf-8")
                 if configured:
                     _ = write_registry(models_registry.registry_path(),
-                        {"roles": {f"showrunner.{name}.code_mode": configured}}, update=True)
+                        {"roles": {f"showrunner.{row.name}.code_mode": configured}}, update=True)
                 if saved_code_mode:
                     case.entry["environment"][code_mode.CODE_MODE_ENV] = "1"
                     pane_record.write("agents", case.entry)
@@ -7393,9 +7392,8 @@ class StopResumeTests(unittest.TestCase):
                 self.assertEqual(result, stop_resume.ClaudeUp(row.current_session, "w1:p2", "claude4"), repr(result))
                 command = case._typed(cast(tuple[str, ...], case.start.call_args.args))
                 self.assertEqual(command[command.index("--resume") + 1], row.current_session)
-                expected_code_mode = saved_code_mode or name == "cargo-liner"
-                self.assertEqual(f"{code_mode.CODE_MODE_ENV}=1" in command, expected_code_mode)
-                self.assertEqual("--remote-control" in command, not expected_code_mode)
+                self.assertEqual(f"{code_mode.CODE_MODE_ENV}=1" in command, saved_code_mode)
+                self.assertEqual("--remote-control" in command, not saved_code_mode)
 
     def test_paused_move_prompts(self) -> None:
         for backend, source, target, route in (

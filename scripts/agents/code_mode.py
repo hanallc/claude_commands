@@ -218,14 +218,14 @@ def switch_for(row: staff.StaffRow, home: staff.SessionHome | staff.HomeUnknown,
     """Convert a director in Code Mode with a proved ordinary transcript."""
     if not isinstance(mode, staff.CodeMode) or row.kind not in ("unit", "showrunner"):
         return ResumeConversation.CURRENT
-    return session_switch(row.current_session, home, row=row, saved=saved)
+    return session_switch(row.current_session, home, saved=saved)
 
 
 def session_switch(session: str, home: staff.SessionHome | staff.HomeUnknown, *,
-                   row: staff.StaffRow | None = None, saved: Mapping[str, str] | None = None
+                   saved: Mapping[str, str] | None = None
                    ) -> CodeModeSwitch | ResumeConversation | TranscriptUnavailable:
     """Check if a Code Mode launch must replace the source conversation."""
-    if isinstance(saved_mode(row, saved), staff.CodeMode):
+    if isinstance(saved_mode(saved), staff.CodeMode):
         return ResumeConversation.CURRENT
     try:
         path = _saved_transcript(session, (home.path,) if isinstance(home, staff.SessionHome) else ())
@@ -260,20 +260,17 @@ def fresh_arguments(arguments: Sequence[str]) -> list[str]:
     return kept
 
 
-def saved_mode(row: staff.StaffRow | None, saved: Mapping[str, str] | None
-               ) -> staff.CodeMode | staff.NoCodeMode | None:
-    """Read the launch record or preserve the existing cargo-liner mode."""
-    if saved is not None and CODE_MODE_ENV in saved:
-        return staff.CodeMode() if saved[CODE_MODE_ENV] == "1" else DEFAULT_MODE
-    if row is not None and row.kind == "showrunner" and row.name == "cargo-liner":
-        return staff.CodeMode()
-    return DEFAULT_MODE if saved is not None else None
+def saved_mode(saved: Mapping[str, str] | None) -> staff.CodeMode | staff.NoCodeMode | None:
+    """Read the Code Mode value from the saved environment."""
+    if saved is None:
+        return None
+    return staff.CodeMode() if saved.get(CODE_MODE_ENV) == "1" else DEFAULT_MODE
 
 
 def resume_mode(row: staff.StaffRow | None, session: str, saved: Mapping[str, str] | None, *homes: Path,
                 inspect_transcript: bool = True) -> staff.CodeMode | staff.NoCodeMode:
     """Read the transcript only when there is no saved launch."""
-    mode = saved_mode(row, saved)
+    mode = saved_mode(saved)
     if mode is not None:
         return mode
     if not inspect_transcript:

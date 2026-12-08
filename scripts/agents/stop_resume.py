@@ -258,7 +258,7 @@ def director_resume_opening(row: StaffRow | None, record: StaffSnapshot, folder:
     source_home = row.home if row is not None and isinstance(row.home, staff.SessionHome) else staff.SessionHome(home)
     publication = pane_record.publication_for_session(session, record=record)
     saved = publication.entry["environment"] if publication is not None else None
-    switch = code_mode.session_switch(session, source_home, row=row, saved=saved)
+    switch = code_mode.session_switch(session, source_home, saved=saved)
     if isinstance(switch, code_mode.TranscriptUnavailable):
         raise OSError(" ".join(switch.reason.splitlines()))
     if isinstance(switch, code_mode.ResumeConversation):

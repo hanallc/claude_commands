@@ -1176,7 +1176,7 @@ The record holds only rows that a restart starts:
 - Director starts and explicit restarts use the role setting.
   A resume reads the mode from the saved launch.
   If there is no saved launch, it can read the transcript.
-  The existing `cargo-liner` showrunner defaults to Code Mode when the saved launch has no mode value.
+  A saved launch with `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` keeps Code Mode during restart, resume, and account move.
   A Code Mode conversation keeps its session ID.
   When the setting is true, an ordinary conversation starts a new Code Mode session on the same staff row.
   The opening prompt names the old session, its transcript, and the run folder.

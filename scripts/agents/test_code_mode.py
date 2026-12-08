@@ -36,14 +36,16 @@ class CodeModeTests(unittest.TestCase):
     def test_role_mode_reads_the_registry_setting(self) -> None:
         path = self.home / "models.conf"
         _ = path.write_text(
-            "[roles]\nunit.code_mode=true\nunit.cargo-liner.code_mode=false\n",
+            "[roles]\nunit.code_mode=true\nunit.cargo-liner.code_mode=false\nshowrunner.cargo-liner.code_mode=true\n",
             encoding="utf-8",
         )
         configuration = models_registry.launch_snapshot({"MODELS_CONFIG_FILE": str(path), "HOME": str(self.home)})
         self.assertEqual(code_mode.role_mode("unit", ("other",), configuration), staff.CodeMode())
         self.assertEqual(code_mode.role_mode("unit", ("cargo-liner",), configuration), staff.NoCodeMode())
+        self.assertEqual(code_mode.role_mode("showrunner", ("cargo-liner",), configuration), staff.CodeMode())
         self.assertEqual(code_mode.role_mode("showrunner", ("demo",), configuration), staff.NoCodeMode())
         self.assertEqual(code_mode.role_mode("producer", ("demo",), configuration), staff.NoCodeMode())
+
     def test_installed_registry_without_roles_keeps_ordinary_starts(self) -> None:
         path = self.home / "models.conf"
         _ = path.write_text("[production.claude]\ndirector=opus:high\n", encoding="utf-8")

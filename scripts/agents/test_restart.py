@@ -6231,28 +6231,27 @@ class CodeModeTakeoverTests(RestartTestCase):
         started.assert_called_once()
         self.assertEqual(stop_resume.pending_director_opening(row), code_mode.DirectorOpeningDelivery.COMPLETE)
 
-    def test_restart_keeps_cargo_liner_in_code_mode_with_an_unreadable_transcript(self) -> None:
-        row = fixture_member("showrunner", name="cargo-liner", doc=staff.LiveDoc(remote.local_machine(), self.document))
+    def test_restart_uses_saved_code_mode_with_an_unreadable_transcript(self) -> None:
+        row = fixture_member("showrunner", name="fixture-showrunner",
+                             doc=staff.LiveDoc(remote.local_machine(), self.document))
         row = staff.set_home(row.id, staff.SessionHome(self.account))
         transcript = self.transcript(row.current_session)
         transcript.parent.mkdir(parents=True)
         write_text_atomic(transcript, "{\n")
         record = staff.initial_snapshot()
-        for configured in (False, True):
-            with self.subTest(configured=configured):
-                if configured:
-                    _ = write_registry(models_registry.registry_path(),
-                                       {"roles": {"showrunner.cargo-liner.code_mode": "true"}}, update=True)
-                with (patch.object(shutdown_record, "launch_folder", return_value=(remote.local_machine(), self.folder)),
-                      patch.object(code_mode, "transcript_mode", side_effect=AssertionError("parsed cargo-liner transcript")),
-                      patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
-                          "w1:p9", herdr.PromptSubmissionNotRequired())) as launched):
-                    self.assertEqual(restart.start_row(row, record, self.client), "w1:p9")
-                prepared = cast(herdr.PreparedAgentEnvironment, launched.call_args.args[2])
-                arguments = cast(list[str], launched.call_args.args[4])
-                self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
-                self.assertEqual(arguments[:4], ["--resume", row.current_session, "-n", row.name])
-                self.assertNotIn("--remote-control", arguments)
+        entry = pane_record.launch("w1:p0", row.current_session, str(self.folder),
+            {"CLAUDE_CONFIG_DIR": str(self.account), code_mode.CODE_MODE_ENV: "1"}, ["claude", "-n", row.name])
+        pane_record.save("agents", {entry["pane_id"]: entry}, record=record)
+        with (patch.object(shutdown_record, "launch_folder", return_value=(remote.local_machine(), self.folder)),
+              patch.object(code_mode, "transcript_mode", side_effect=AssertionError("parsed saved launch")),
+              patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
+                  "w1:p9", herdr.PromptSubmissionNotRequired())) as launched):
+            self.assertEqual(restart.start_row(row, record, self.client), "w1:p9")
+        prepared = cast(herdr.PreparedAgentEnvironment, launched.call_args.args[2])
+        arguments = cast(list[str], launched.call_args.args[4])
+        self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
+        self.assertEqual(arguments[:4], ["--resume", row.current_session, "-n", row.name])
+        self.assertNotIn("--remote-control", arguments)
 
     def test_restart_leaves_an_unreadable_role_takeover_pending(self) -> None:
         row = self.director("showrunner")

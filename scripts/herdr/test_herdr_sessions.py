@@ -833,8 +833,8 @@ class StandaloneLaunchTests(unittest.TestCase):
         _ = copy_config_file_fixture(templates / "script_prompts.conf", configuration / "script_prompts.conf")
         platform = "darwin" if sys.platform == "darwin" else "linux"
         write_text_atomic(configuration / "machines.conf",
-                          f"aliases=fixture-local\nfixture-local.platform={platform}\n"
-                          f"fixture-local.hosts={remote.local_machine()}\n")
+                          (f"aliases=fixture-local\nfixture-local.platform={platform}\n"
+                           + f"fixture-local.hosts={remote.local_machine()}\n"))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {"CLAUDE_CONFIG_DIR": ""}))
         self.responses = {"default": {"stdout": json.dumps({"result": {
             "workspaces": [], "workspace": {"workspace_id": "w1"}, "root_pane": {"pane_id": "w1:p1"}, "tab": {"tab_id": "w1:t1"}, "tabs": [], "panes": [],
@@ -1335,31 +1335,30 @@ class StandaloneLaunchTests(unittest.TestCase):
         started.assert_called_once()
         self.assertEqual(transcript.read_text(), original)
 
-    def test_resume_keeps_cargo_liner_in_code_mode_with_an_unreadable_transcript(self) -> None:
-        from scripts.agents import code_mode
+    def test_resume_uses_saved_code_mode_with_an_unreadable_transcript(self) -> None:
+        from scripts.agents import code_mode, pane_record
 
         account = self.numbered_account()
-        row = fixture_member("showrunner", name="cargo-liner")
+        row = fixture_member("showrunner", name="fixture-showrunner")
         row = staff.set_home(row.id, staff.SessionHome(account))
         transcript = account / "projects" / "fixture" / f"{row.current_session}.jsonl"
         transcript.parent.mkdir(parents=True)
         write_text_atomic(transcript, "{\n")
-        for configured in (False, True):
-            with self.subTest(configured=configured):
-                if configured:
-                    _ = write_registry(Path(os.environ["MODELS_CONFIG_FILE"]),
-                        {"roles": {"showrunner.cargo-liner.code_mode": "true"}}, update=True)
-                self.destination()
-                with (patch.object(code_mode, "transcript_mode", side_effect=AssertionError("parsed cargo-liner transcript")),
-                      patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
-                          "w1:p1", herdr.PromptSubmissionNotRequired())) as launched):
-                    self.assertEqual(self.call("resume", row.name, "--session-id", row.current_session,
-                                               "--cwd", str(self.root)), (0, ""))
-                prepared = cast(herdr.PreparedAgentEnvironment, launched.call_args.args[2])
-                arguments = cast(list[str], launched.call_args.kwargs["agent_arguments"])
-                self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
-                self.assertEqual(arguments[-4:], ["--resume", row.current_session, "-n", row.name])
-                self.assertNotIn("--remote-control", arguments)
+        entry = pane_record.launch("w1:p0", row.current_session, str(self.root),
+            {"CLAUDE_CONFIG_DIR": str(account), code_mode.CODE_MODE_ENV: "1"}, ["claude", "-n", row.name])
+        self.destination()
+        with (patch.object(pane_record, "RECORD_DIR", self.root / "pane-records"),
+              patch.object(code_mode, "transcript_mode", side_effect=AssertionError("parsed saved launch")),
+              patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
+                  "w1:p1", herdr.PromptSubmissionNotRequired())) as launched):
+            pane_record.save("agents", {entry["pane_id"]: entry}, record=staff.initial_snapshot())
+            self.assertEqual(self.call("resume", row.name, "--session-id", row.current_session,
+                                       "--cwd", str(self.root)), (0, ""))
+        prepared = cast(herdr.PreparedAgentEnvironment, launched.call_args.args[2])
+        arguments = cast(list[str], launched.call_args.kwargs["agent_arguments"])
+        self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
+        self.assertEqual(arguments[-4:], ["--resume", row.current_session, "-n", row.name])
+        self.assertNotIn("--remote-control", arguments)
 
     def test_start_in_the_installed_form_keeps_the_unit_environment(self) -> None:
         from scripts.agents import code_mode
