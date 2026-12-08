@@ -1891,6 +1891,61 @@ class OwnerTests(TmpSweepCase):
         self.assertEqual(sorted(result.kept[tmp_sweep.SMALL_IN_LIVE_SESSION]), [str(small), str(output)])
         self.assertIn(str(large), [entry["path"] for entry in result.deleted])
 
+    def session_parent_roots(self) -> tuple[Path, Path]:
+        """A /session parent with one named session root, and a /tmp root, both of this user."""
+        parent = self.tmp.parent / "session-parent"
+        session_root = parent / "natest" / f"claude-{os.getuid()}"
+        system_root = Path(tmp_sweep.SYSTEM_TEMP_ROOT) / f"claude-{os.getuid()}"
+        for folder in (session_root, system_root, parent / "natest" / "claude-other"):
+            folder.mkdir(parents=True)
+        _ = self.enterContext(mock.patch.object(tmp_sweep, "SESSION_ROOT", str(parent)))
+        return session_root, system_root
+
+    def test_session_scratch_roots_read_session_and_tmp_roots_of_this_user(self) -> None:
+        session_root, system_root = self.session_parent_roots()
+        self.assertEqual(sorted(tmp_sweep.session_scratch_roots()), sorted([str(system_root), str(session_root)]))
+        with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):
+            self.assertEqual(tmp_sweep.session_scratch_roots(), ())
+        with mock.patch.object(tmp_sweep, "SESSION_ROOT", str(self.tmp.parent / "no-session-parent")):
+            self.assertEqual(tmp_sweep.session_scratch_roots(), (str(system_root),))
+
+    def test_a_session_root_lists_an_ended_session_and_keeps_a_live_one(self) -> None:
+        session_root, _system_root = self.session_parent_roots()
+        project = session_root / PROJECT
+        ended = write(project / ENDED_SESSION / "scratchpad" / "a").parents[1]
+        live = write(project / LIVE_SESSION / "scratchpad" / "small").parents[1]
+        self.now = time.time() + 8 * DAY
+        roots = tmp_sweep.default_roots(str(self.tmp), (str(self.delegate), str(self.unit)), None, (),
+                                        (str(self.tmp / "scratch"),), (), (str(self.tmp / "session"),))
+        plan = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
+        result = tmp_sweep.sweep(False, roots, self.now, str(self.proc), plan=plan)
+        self.assertEqual(plan.rows[ended].fingerprint, "")
+        self.assertIn(f"kept {str(ended)!r}", self.approve(plan.publish()))
+        self.assertTrue(ended.is_dir())
+        self.assertEqual(result.kept[tmp_sweep.SESSION_RUNS], [str(live)])
+        reasons = {entry["path"]: entry["reason"] for entry in result.deleted}
+        self.assertEqual(reasons[str(ended)], f"idle and unused for 7 days; tier A; session {ENDED_SESSION}")
+
+    def test_session_rows_name_tier_b_and_clone_only_after_7_days(self) -> None:
+        live = self.project / LIVE_SESSION
+        large = live / "scratchpad" / "merge"
+        for name in ("a", "b", "c"):
+            _ = write(large / name)
+        clone = live / "scratchpad" / "clone"
+        for name in ("a", "b", "c"):
+            _ = write(clone / "data" / name)
+        _ = subprocess.run(["git", "init", "-q", str(clone / "repo")], check=True, capture_output=True)
+        for path in (clone, *clone.rglob("*")):
+            os.utime(path, (time.time(), time.time()), follow_symlinks=False)
+        with mock.patch.object(tmp_sweep, "SESSION_ENTRY_MIN_BYTES", 3 * 4096):
+            reasons = {entry["path"]: entry["reason"] for entry in self.sweep().deleted}
+            self.assertEqual(reasons[str(large)], "idle and unused")
+            self.now = time.time() + 8 * DAY
+            reasons = {entry["path"]: entry["reason"] for entry in self.sweep().deleted}
+        self.assertEqual(reasons[str(large)], f"idle and unused for 7 days; tier B; session {LIVE_SESSION}")
+        self.assertEqual(reasons[str(clone)], f"idle and unused for 7 days; tier clone; session {LIVE_SESSION}")
+        self.assert_reviewed(clone)
+
     def test_an_unreadable_session_record_keeps_session_and_run_folders(self) -> None:
         self.now = time.time() + 8 * DAY
         self.unreadable_sessions()

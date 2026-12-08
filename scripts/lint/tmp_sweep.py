@@ -22,8 +22,8 @@ The timed sweep checks the startup hook's dataclass code cache (scripts/lib/pyth
 It lists an entry for vetted manual removal after lint.conf `dataclass_code_days` days without a change.
 
 An entry is one top-level file, folder or link under a root: /tmp/claude,
-/tmp/claude/delegate, /tmp/claude/unit, or a /tmp/claude-<uid>/-<project>/
-folder of each /tmp/claude-<uid> this user owns, or a scratch root of scripts/lib/scratch.py
+/tmp/claude/delegate, /tmp/claude/unit, or a -<project>/ folder of each /tmp/claude-<uid>
+and /session/<name>/claude-<uid> folder this user owns, or a scratch root of scripts/lib/scratch.py
 (build_folders.conf roots.scratch, and /tmp/claude/scratch, which natedev used before /build),
 where each task's folder is an entry. The sweep checks each entry after its deadline or
 after `tmp_sweep.task_idle_seconds` seconds without a change.
@@ -69,6 +69,10 @@ The `unit_runs.director` reader resolves that owner through staff.
 A session folder stays when its name identifies a running session.
 The sweep uses `tmp_sweep.session_entry_min_mib` as the minimum entry size in its scratchpad/ and tasks/ folders.
 A live session keeps smaller entries there. Reads do not change mtime.
+A listed session folder entry idle for TASK_IDLE_SECONDS (7 days) names its List 748 tier and session id
+in its row: tier A is the folder of an ended session, tier B is an entry in a live session's scratchpad,
+and a clone row has Git inside (the git check already found all its work on a remote).
+Tier B rows need nate's separate yes. The rows stay review only.
 The sweep keeps entries when it cannot read the session record or the entry.
 A change review verdict ends the scratch task and keeps its folder for vetted manual removal.
 The sweep does not follow links.
@@ -142,6 +146,10 @@ SESSION_TEMP_ROOT = _session_temp.ROOT
 RUN_TEMP_NAME = unit_runs.RUN_TEMP_NAME
 # Older starts left scratch in /tmp/claude-<uid>/<project>/<session id>/.
 SESSION_SCRATCH_PREFIX = "claude-"
+# natedev also keeps session scratch in /session/<name>/claude-<uid>, with the same layout below it.
+SESSION_ROOT = "/session"
+SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+IDLE_AND_UNUSED = "idle and unused"
 PROC_DIR = "/proc"
 NO_IGNORED_FDS: frozenset[int] = frozenset()
 # Where no /proc exists (the Mac), one lsof scan lists what each process uses.
@@ -415,16 +423,18 @@ def default_roots(tmp_root: str = TMP_ROOT, run_roots: Sequence[str] | None = No
 
 
 def session_scratch_roots() -> tuple[str, ...]:
-    """Each /tmp/claude-<uid> folder this user owns."""
+    """Each /tmp/claude-<uid> and /session/<name>/claude-<uid> folder this user owns. A missing or
+    unreadable parent holds none."""
     owned: list[str] = []
-    for entry in listing(SYSTEM_TEMP_ROOT):
-        if not entry.name.startswith(SESSION_SCRATCH_PREFIX) or not entry.name[len(SESSION_SCRATCH_PREFIX):].isdigit():
-            continue
-        try:
-            if entry.is_dir(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_uid == os.getuid():
-                owned.append(entry.path)
-        except OSError:
-            continue
+    for parent in (SYSTEM_TEMP_ROOT, *(entry.path for entry in listing(SESSION_ROOT))):
+        for entry in listing(parent):
+            if not entry.name.startswith(SESSION_SCRATCH_PREFIX) or not entry.name[len(SESSION_SCRATCH_PREFIX):].isdigit():
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_uid == os.getuid():
+                    owned.append(entry.path)
+            except OSError:
+                continue
     return tuple(owned)
 
 
@@ -1511,7 +1521,7 @@ class RemovableEntry:
     root: str
     newest: float
     size: int
-    reason: str = "idle and unused"
+    reason: str = IDLE_AND_UNUSED
     maker: removal_guard.ManualReviewEvidence = removal_guard.UnknownMaker.NO_EVIDENCE
 
 
@@ -1650,7 +1660,43 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
             if root in phase_parents:
                 yield ClosedPhaseEntry(entry.path, root, newest, size, CleanupEndReason.CLOSED_PHASE.value)
                 continue
-            yield RemovableEntry(entry.path, root, newest, size)
+            yield RemovableEntry(entry.path, root, newest, size, scratchpad_reason(roots, inner, root, entry.path, newest, now))
+
+
+class ScratchpadTier(Enum):
+    """The List 748 tier of a session folder entry idle for TASK_IDLE_SECONDS."""
+    ENDED_SESSION = "A"
+    LIVE_SESSION = "B"
+    CLONE = "clone"
+
+
+def scratchpad_reason(roots: Roots, inner: tuple[str, ...], root: str, path: str, newest: float, now: float) -> str:
+    """The row reason. An ended session's folder or an entry of a live session's scratchpad, idle for
+    TASK_IDLE_SECONDS, names its tier and session id; Git inside makes it a clone row."""
+    if newest > now - TASK_IDLE_SECONDS:
+        return IDLE_AND_UNUSED
+    if root in roots.projects and SESSION_ID.fullmatch(name := os.path.basename(path)):
+        tier, session = ScratchpadTier.ENDED_SESSION, name
+    elif root in inner and os.path.basename(root) == "scratchpad":
+        tier, session = ScratchpadTier.LIVE_SESSION, os.path.basename(os.path.dirname(root))
+    else:
+        return IDLE_AND_UNUSED
+    if holds_git(Path(path)):
+        tier = ScratchpadTier.CLONE
+    return f"{IDLE_AND_UNUSED} for 7 days; tier {tier.value}; session {session}"
+
+
+def holds_git(path: Path, depth: int = GIT_DEPTH) -> bool:
+    """Whether a .git entry lies in path down to depth folder levels. Links are not followed, and an
+    unreadable folder counts as Git inside."""
+    try:
+        if path.is_symlink() or not path.is_dir():
+            return False
+        if os.path.lexists(path / ".git"):
+            return True
+        return depth > 0 and any(holds_git(entry, depth - 1) for entry in path.iterdir())
+    except OSError:
+        return True
 
 
 def remove_entry(entry: RemovableEntry, result: Sweep, dry_run: bool, *,
