@@ -25,11 +25,12 @@ from zoneinfo import ZoneInfo
 
 
 from scripts.buildlog import index
+from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.buildlog import mac_idle, mac_idle_alert, machine_watch
 from scripts.mac_test import eligibility, offload, mac_test
 from scripts.build_queue import admission_protocol as wire, admission_client
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission
-from scripts.buildlog.mac_idle_test_support import write_idle_alert
+from scripts.buildlog.mac_idle_test_support import UNRECORDED_WORDS, write_idle_alert
 from scripts.buildlog.mac_idle_test_support import NotificationGuardedTestCase, NotificationTransportBlocked, PrivateSenderAcceptance, private_sender_acceptance
 from scripts.build_targets import target_config
 from scripts.direct import step_record
@@ -39,6 +40,7 @@ from scripts.message import send
 from scripts.buildlog.test_index import use_test_log
 from scripts.direct.verify_mac_memory_retry_test_support import VerifyMacMemoryRetryFixture
 from scripts.lib.process_group import send_process_group
+from scripts.production import hold_words
 
 use_test_log()
 REAL_NOTIFY_OUTAGE = mac_idle.notify_outage
@@ -519,22 +521,37 @@ done
                                   mac_idle.NatedevJobOnMac)
             ci.assert_called_once()
 
-    def block(self, holder: str = "research", detail: str = "P15 F11 L0 run", *, terminal: bool = False) -> None:
+    def block(self, holder: str = "research", detail: str = "P15 F11 L0 run", *, terminal: bool = False,
+              words: hold_words.HoldWords | hold_words.WordsNotRecorded = UNRECORDED_WORDS) -> None:
         since = datetime.fromtimestamp(1000, timezone.utc)
         delivery = (mac_test.HolderQueue(holder) if terminal else
                     mac_test.RecordedSession(holder, holder))
         block = mac_test.ActiveMacBlock(holder, detail, since,
             since + timedelta(hours=4), delivery, mac_test.NO_SHOWRUNNER,
-            "off_before", mac_test.FREE_MESSAGE_NOT_NEEDED)
+            "off_before", mac_test.FREE_MESSAGE_NOT_NEEDED, words=words)
         mac_idle.write_record(self.paths.mac_state / "block.json", mac_test.block_record(block))
 
     def test_terminal_block_from_real_encoder_alerts_instead_of_becoming_unreadable(self) -> None:
-        self.block(terminal=True)
+        words = fixture_hold_words()
+        self.block(terminal=True, words=words)
         with mock.patch.object(mac_idle, "notify_outage", return_value=True) as notify:
             mac_idle.watch_once(self.paths, 1180)
         saved = mac_idle.read_record(self.paths.state / "alert.json")
         self.assertEqual((saved["state"], saved["cause"], saved["holder"]), ("idle", "blocked", "research"))
         notify.assert_called_once()
+        with mock.patch.dict(os.environ, {"USER_ZONE": "UTC"}):
+            line = mac_idle.view_alert_line(1180, ZoneInfo("UTC"))
+            self.assertIn(hold_words.words_line(words), line or "")
+
+        renewed_words = replace(words, quote="Keep the Mac on hold for the next render.")
+        self.block(terminal=True, words=renewed_words)
+        with mock.patch.dict(os.environ, {"USER_ZONE": "UTC"}):
+            zone = ZoneInfo("UTC")
+            self.assertIsNone(mac_idle.view_alert_line(1190, zone))
+            mac_idle.watch_once(self.paths, 1240)
+            renewed_line = mac_idle.view_alert_line(1240, zone) or ""
+            self.assertIn(hold_words.words_line(renewed_words), renewed_line)
+            self.assertNotIn(hold_words.words_line(words), renewed_line)
 
     def test_every_idle_pass_blocks_real_phone_and_showrunner_transports(self) -> None:
         for stage in ("notify_outage", "push_outage"):
