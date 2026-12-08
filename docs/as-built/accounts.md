@@ -82,8 +82,13 @@ The newest saved reading must be at most 15 minutes old.
 The weekly balance used for the forecast must come from the current weekly window.
 An in-use Claude account qualifies when its remaining weekly quota is at or below the threshold and the forecast falls before its weekly reset.
 The quota check sends at most one expiry push per account per weekly period.
-Both pushes use the same scheduled move coverage rule.
+Both pushes stay silent when each Claude group on the account has a queued move to a target with capacity.
+The check includes producers, showrunners, and units.
 Role history removes consumed entries from coverage.
+The check uses local sign-in evidence and saved quota for the group's models.
+A passed target reset counts as a full window.
+The check starts no live quota read and changes no move.
+When a target cannot accept the role, the push names the target and gives the reason.
 The phone push title names the account, its roles, and the estimated time, for example `claude1 (units) runs out Mon 18:59`.
 The roles use the Accounts page names and order.
 The title shows the time alone for today and the weekday and time for later days.

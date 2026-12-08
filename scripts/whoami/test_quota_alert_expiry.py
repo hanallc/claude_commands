@@ -22,7 +22,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import push_texts, pushover, review, silence
 from scripts.notify.user_action import ActionRequired
 from scripts.review_links import accounts_page
-from scripts.whoami import agent_accounts, note_file, quota_alert, quota_alert_test_support as support, run_out
+from scripts.whoami import agent_accounts, note_file, quota_alert, quota_alert_test_support as support, run_out, usage_store
 
 setUpModule = support.setUpModule
 
@@ -276,11 +276,68 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.assertEqual(self.expiry_accounts(), ["claude2"])
 
     def test_only_the_account_with_scheduled_coverage_stays_silent(self) -> None:
+        self.configure_reminder_models()
+        self.save_reminder_target("claude3", 80, self.now)
         _ = next_moves.add_next_move("units", 1, "claude3")
         self.save_rates(self.now, {"claude2": 2, "claude3": 2})
-        _ = self.alert([self.note("claude2.md", "active", "10"), self.note("claude3.md", "active", "10")])
+        _ = self.alert([self.note("claude2.md", "active", "10"),
+                        self.note("claude3.md", "active", "10", login="claude3@example.invalid")])
 
         self.assertEqual(self.expiry_accounts(), ["claude3"])
+
+    def producer_move_at_0603_pst(self) -> note_file.Note:
+        self.now = datetime.fromisoformat("2026-12-08T06:03:00-08:00")
+        self.resets = (self.now + timedelta(days=2)).isoformat()
+        self.configure_reminder_models(producer="fable")
+        _ = next_moves.add_next_move("producers", 1, "claude6")
+        note = self.note("claude3.md", "active", "1")
+        _ = note.path.write_text(note.path.read_text().replace("role: unit", "role: producer"))
+        producer = note_file.read_note(note.path)
+        assert isinstance(producer, note_file.Note)
+        self.save_rates(self.now, {"claude3": 2}, left=1)
+        return producer
+
+    def test_at_0603_pst_a_producer_move_with_fable_quota_silences_both_reminders(self) -> None:
+        producer = self.producer_move_at_0603_pst()
+        self.save_reminder_target("claude6", 80, self.now, fable=40)
+
+        _ = self.alert([producer])
+
+        self.assertEqual(self.noted, [])
+
+    def test_the_reminders_name_the_target_and_the_missing_fable_quota(self) -> None:
+        producer = self.producer_move_at_0603_pst()
+        self.save_reminder_target("claude6", 80, self.now, fable=0)
+
+        _ = self.alert([producer])
+
+        self.assertCountEqual([push.id for push in self.noted], ["quota.claude_expiry", "quota.claude_next_move"])
+        for push in self.noted:
+            self.assertIn("claude6: no Fable weekly quota left", push.title)
+
+    def test_the_expiry_reminder_names_the_target_login_fault(self) -> None:
+        producer = self.producer_move_at_0603_pst()
+        self.save_reminder_target("claude6", 80, self.now, fable=40)
+        (accounts.account_dir("claude6") / ".credentials.json").unlink()
+
+        _ = self.alert([producer])
+
+        expiry, = (push for push in self.noted if push.id == "quota.claude_expiry")
+        self.assertIn("claude6: has no sign-in on this machine", expiry.title)
+
+    def test_a_passed_target_reset_covers_the_move_without_a_live_quota_read(self) -> None:
+        producer = self.producer_move_at_0603_pst()
+        self.save_reminder_target("claude6", 0, self.now - timedelta(minutes=20), fable=0,
+                                  reset=self.now - timedelta(minutes=1))
+        queue = next_moves.read_next_moves()
+        saved = usage_store.store_file().read_bytes()
+
+        with mock.patch.object(agent_accounts, "claude_live", side_effect=AssertionError("Unexpected quota read.")):
+            _ = self.alert([producer])
+
+        self.assertEqual(self.noted, [])
+        self.assertEqual(next_moves.read_next_moves(), queue)
+        self.assertEqual(usage_store.store_file().read_bytes(), saved)
 
     def test_codex_never_sends_an_expiry_push(self) -> None:
         self.save_rates(self.now, {"claude2": 2, "codex1": 2})

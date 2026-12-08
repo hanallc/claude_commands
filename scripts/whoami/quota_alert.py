@@ -1078,8 +1078,8 @@ _ROLE_GROUPS = {"unit": "units", "unit directors": "units", "units": "units",
                 "producer": "producers", "producers": "producers", "worker": "workers", "workers": "workers"}
 
 
-def _claude_move_groups(roles: tuple[str, ...]) -> set[str]:
-    return {group for role in roles if (group := _ROLE_GROUPS.get(role)) in ("units", "showrunners")}
+def _claude_move_groups(roles: tuple[str, ...]) -> tuple[role_map.ClaudeGroup, ...]:
+    return tuple(group for group in role_map.CLAUDE_GROUPS if any(_ROLE_GROUPS.get(role) == group for role in roles))
 
 
 def push_roles(roles: tuple[str, ...]) -> str:
@@ -1091,40 +1091,135 @@ def push_roles(roles: tuple[str, ...]) -> str:
     return ", ".join(sorted(names, key=lambda name: order.index(name) if name in order else len(order)))
 
 
-def _claude_moves_cover(account: str, groups: set[str]) -> bool:
+def _reminder_window_left(window: refusals.ReadingWindow | refusals.NoWindow,
+                          now: datetime, stale_after: timedelta) -> float | None:
+    if isinstance(window, refusals.NoWindow) or not 0 <= window.left <= 100 or window.at > now:
+        return None
+    if isinstance(window.reset, refusals.KnownReset) and window.reset.at <= now:
+        return 100
+    return window.left if now - window.at <= stale_after else None
+
+
+def _claude_reminder_target_problem(
+    label: str, head: next_moves.ClaudeGroupMove, families: frozenset[refusals.ModelFamily | refusals.UnknownFamily],
+    now: datetime, stale_after: timedelta, saved: usage_store.UsageReadings,
+    held: Mapping[str, refusals.AccountRefusal],
+) -> str | None:
+    """Check a reminder target with saved quota and local sign-in evidence."""
+    from scripts.accounts import accounts
+
+    try:
+        destination = accounts.NamedAccount(label, accounts.claude_account_dir(label))
+    except accounts.AccountsError:
+        return "the account note is missing or has no readable login"
+    identity = accounts.move_target_sign_in(destination, now)
+    if isinstance(identity, accounts.MoveRefused):
+        if identity.reason.endswith("Login end date is unknown."):
+            return "the login end date is unknown"
+        return identity.reason.partition("; sign in first")[0].removeprefix("accounts: ").removeprefix(label + " ")
+    if not families or refusals.UNKNOWN_FAMILY in families:
+        return "the role model is unknown"
+    usage = saved.get(usage_store.key("Claude", identity.login), {})
+    outcome = usage.get("read_outcome")
+    if outcome is agent_accounts.UsageReadOutcome.STALE_TOKEN:
+        return "the last quota read found an expired login"
+    if outcome is agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN:
+        return "the last quota read found no login token"
+    reading = refusals.usage_reading_with_age("claude", usage, now, stale_after)
+    if isinstance(reading, refusals.NoReading):
+        return "weekly quota is unavailable"
+    weekly = _reminder_window_left(reading.weekly, now, stale_after)
+    if weekly is None:
+        return "weekly quota is unavailable"
+    needs_fable = refusals.FABLE_FAMILY in families
+    measures_fable = head.measure is next_moves.QuotaMeasure.FABLE
+    fable = _reminder_window_left(reading.weekly_fable, now, stale_after)
+    if (needs_fable or measures_fable) and fable is None:
+        return "Fable weekly quota is unavailable"
+    left = fable if measures_fable else weekly
+    assert left is not None
+    if left <= head.at_percent:
+        return f"{left:g}% left, needs more than {head.at_percent:g}%"
+    if weekly <= 0:
+        return "no weekly quota left"
+    if needs_fable and fable == 0:
+        return "no Fable weekly quota left"
+    if any(refusals.blocking(held, "claude", identity.login, family, reading, now) is not None for family in families):
+        return "an unresolved quota refusal"
+    five_hour = reading.five_hour
+    if isinstance(five_hour, refusals.ReadingWindow):
+        short_left = _reminder_window_left(five_hour, now, stale_after)
+        if short_left is None:
+            return "5-hour quota is unavailable"
+        if short_left == 0 and (needs_fable or not isinstance(reading, refusals.FreshReading)
+                                or isinstance(refusals.claude_move_usage_block(agent_accounts.claude_credits_setting(label),
+                                                                              reading, now), refusals.ClaudeMoveUsageBlock)):
+            return "no 5-hour quota left"
+    return None
+
+
+def _claude_reminder_roles(account: str, roles: tuple[str, ...], now: datetime) -> str | None:
+    """Return the roles and move problems for a push, or None if all roles have capacity."""
+    from scripts.accounts import accounts
+
+    groups = _claude_move_groups(roles)
+    roles_text = push_roles(roles)
     if not groups:
-        return False
+        return roles_text
     entries = next_moves.read_next_moves()
     history = role_map.recorded_auto_moves(role_map.groups_file().with_name("roles.jsonl"))
     if not isinstance(history, role_map.RecordedAutoMoves):
-        return False
-    heads: dict[str, next_moves.ClaudeGroupMove] = {}
+        return roles_text
+    heads: dict[role_map.ClaudeGroup, next_moves.ClaudeGroupMove] = {}
     for entry in entries:
-        if isinstance(entry, next_moves.ClaudeGroupMove) and entry.id not in history.entry_ids:
+        if isinstance(entry, next_moves.ClaudeGroupMove) and entry.group in groups and entry.id not in history.entry_ids:
             _ = heads.setdefault(entry.group, entry)
-    return groups <= {group for group, head in heads.items() if head.to != account}
+    if not heads:
+        return roles_text
+    saved = usage_store.load()
+    stale_after = timedelta(minutes=accounts.read_account_settings().whole("usage_stale_minutes"))
+    try:
+        held = refusals.load()
+    except refusals.RefusalsError:
+        return ", ".join(f"{group} → {head.to}: quota refusals are unavailable" for group, head in heads.items())
+    problems: dict[str, str] = {}
+    for group, head in heads.items():
+        families = accounts.group_model_families(group)
+        for label in (head.to, *head.fallback_targets):
+            if label == account:
+                problems[group] = f"{group} → {label}: already the current account"
+                break
+            problem = _claude_reminder_target_problem(label, head, families, now, stale_after, saved, held)
+            if problem is None:
+                _ = problems.pop(group, None)
+                break
+            _ = problems.setdefault(group, f"{group} → {label}: {problem}")
+    if len(heads) == len(groups) and not problems:
+        return None
+    return ", ".join(problems.get(role, role) for role in roles_text.split(", "))
 
 
 def _claude_quota_sender() -> bool:
     return socket.gethostname().split(".", 1)[0] == role_map.ROLE_MAP_HOST
 
 
-def claude_next_move_push(note: AgentNote, selection: ClaudeAccountsInUse) -> QuotaNotice:
+def claude_next_move_push(note: AgentNote, selection: ClaudeAccountsInUse, now: datetime) -> QuotaNotice:
     """A phone reminder only when an in-use account has an uncovered group."""
     from scripts.notify.push_texts import render
 
     if not _claude_quota_sender():
         return QuotaStatusNote(note.label, "only natedev sends Claude quota pushes")
-    groups = _claude_move_groups(claude_roles(note, selection))
-    if not groups:
+    roles = claude_roles(note, selection)
+    if not _claude_move_groups(roles):
         return QuotaStatusNote(note.label, "no Claude group uses this account")
     try:
-        if _claude_moves_cover(note.label, groups):
-            return QuotaStatusNote(note.label, "what happens next is set up")
+        description = _claude_reminder_roles(note.label, roles, now)
     except next_moves.NextMoveError as error:
         return QuotaStatusNote(note.label, str(error))
+    if description is None:
+        return QuotaStatusNote(note.label, "what happens next is set up")
     return UserPush(note.label, render("quota.claude_next_move", account=note.label,
-                                       roles=push_roles(claude_roles(note, selection)), remaining=percent(note, whole=True)))
+                                       roles=description, remaining=percent(note, whole=True)))
 
 
 def codex_next_move_push(note: AgentNote, now: datetime | None = None, *,
@@ -3095,11 +3190,10 @@ def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
     label = note.label
     roles = note.get_list("role")
     try:
-        if _claude_moves_cover(label, _claude_move_groups(roles)):
-            return []
+        description = _claude_reminder_roles(label, roles, now)
     except next_moves.NextMoveError:
         return []
-    if silence.active() or not alert_allowed("quota.claude_expiry"):
+    if description is None or silence.active() or not alert_allowed("quota.claude_expiry"):
         return []
     zone = user_zone()
     empty_at = forecast.empty_at.astimezone(zone)
@@ -3107,7 +3201,7 @@ def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
     # Use the preceding date for future forecasts to keep the weekday and time.
     reference = empty_at - timedelta(days=1) if empty_at.date() > local_now.date() else local_now
     display = accounts.compact_account_time(empty_at, zone, reference)
-    push = render("quota.claude_expiry", account=label, roles=push_roles(roles), empty_at=display)
+    push = render("quota.claude_expiry", account=label, roles=description, empty_at=display)
     lock_path = STATE.with_name(f".{STATE.name}.claude-expiry-{label}.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(lock_path, wait=False) as held:
@@ -3268,7 +3362,7 @@ def _alert_for_saved_readings(notes: list[AgentNote], now: datetime, selection: 
             if note.tool == "codex" and note_file.remaining(note) == 0:
                 episode["reached_zero"] = True
             if episode.get("push") == "due":
-                push = (claude_next_move_push(note, selection) if note.tool == "claude"
+                push = (claude_next_move_push(note, selection, now) if note.tool == "claude"
                         else codex_next_move_push(note, now, history=workers_history))
                 if isinstance(push, UserPush):
                     pushes.append(push)

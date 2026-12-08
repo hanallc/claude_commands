@@ -567,17 +567,19 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         _ = self.alert([self.note(f"{label}.md", "active", "0.9")], self.now)
         self.assertEqual([push.title for push in self.noted], [f"{label} (units) has <1% left with no move"])
 
-    def test_claude_account_used_only_by_producers_records_a_status_note(self) -> None:
+    def test_claude_account_used_only_by_producers_sends_a_reminder_without_a_move(self) -> None:
         note = self.note("claude2.md", "active", "1")
         _ = note.path.write_text(note.path.read_text().replace("role: unit", "role: producer"))
         loaded = note_file.read_note(note.path)
         assert isinstance(loaded, note_file.Note)
         self.assertEqual(loaded.get_list("role"), ("producer",))
 
-        log = self.alert([loaded], self.now)
+        _ = self.alert([loaded], self.now)
 
-        self.assertIn("quota status claude2: no Claude group uses this account", log)
-        self.assertEqual((self.noted, self.pushed, self.sent), ([], [], []))
+        push, = self.noted
+        self.assertEqual(push.id, "quota.claude_next_move")
+        self.assertEqual(push.title, "claude2 (producers) has 1% left with no move")
+        self.assertEqual((self.pushed, self.sent), ([], []))
 
     def test_self_targeting_entry_does_not_silence_the_two_percent_claude_reminder(self) -> None:
         _ = conf.path("showrunners").write_text(conf.path("showrunners").read_text().replace("threshold_percent=1", "threshold_percent=2"))
@@ -613,6 +615,9 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         self.assertEqual((self.sent, self.pushed), ([], []))
 
     def test_claude_reminder_is_suppressed_only_when_every_group_on_the_account_has_an_entry(self) -> None:
+        self.configure_reminder_models()
+        self.save_reminder_target("claude3", 80, self.now)
+        self.save_reminder_target("claude1", 80, self.now)
         note = self.note("claude2.md", "active", "1")
         _ = note.path.write_text(note.path.read_text().replace("role: unit", "role: [units, showrunners]"))
         note = note_file.read_note(note.path)
@@ -620,6 +625,8 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         unit = next_moves.add_next_move("units", 1, "claude3")
         _ = next_moves.add_next_move("showrunners", 1, "claude1")
         _ = self.alert([note], self.now)
+        self.save_reminder_target("claude3", 80, self.now + timedelta(minutes=30))
+        self.save_reminder_target("claude1", 80, self.now + timedelta(minutes=30))
         _ = self.alert([note], self.now + timedelta(minutes=30))
         self.assertEqual((self.noted, self.sent, self.pushed), ([], [], []))
         next_moves.remove_next_move("showrunners", next_moves.GroupPosition(1))
