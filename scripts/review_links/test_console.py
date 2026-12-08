@@ -600,8 +600,9 @@ addEventListener('load',async()=>{
                 closed_rows = list_page.render_closed_rows(root)
                 with (patch.object(change_browser, "browser_manifest", return_value=("test-token", "")),
                       patch.object(review_items, "read", return_value=list(review_records.values()))):
-                    review_card = review_page.build_snapshot(root).body(
-                        review_key, view=review_page.ReviewBodyView.STUDIO_QUESTION)
+                    review_card = review_page.build_snapshot(root).linked_card(
+                        root, review_key, view=review_page.ReviewBodyView.STUDIO_QUESTION,
+                        surface=review_page.CardSurface.STUDIO_LINKED)
             second_target = item_links.ItemLinkTarget(str(keeper), second.number, second.title, False)
             second_link = item_links.link_html(
                 "Then check item 2264.", {second.number: second_target}.get, item_links.ItemLinkLocation.STUDIO_PAGE)

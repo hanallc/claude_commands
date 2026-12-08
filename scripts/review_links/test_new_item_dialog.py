@@ -3248,15 +3248,28 @@ window.fetch = (path, options) => {
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_list_send_reports_when_only_the_review_item_is_saved(self) -> None:
+        self.check_list_send_without_row()
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_list_send_shows_the_studio_receipt_with_or_without_an_attachment_warning(self) -> None:
+        self.check_list_send_without_row(studio=True)
+
+    def check_list_send_without_row(self, *, studio: bool = False) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        fixture = DialogFixture(temporary, reject_first_send=False, list_row_saved=False)
-        configuration = temporary / "config"
-        configuration.mkdir()
-        _ = (configuration / "console.conf").write_text(f"page.list.owner={OWNER}\n")
         owner = staff.StaffRow(OWNER, "producer", "builds", staff.StaffRoot(), current_session=OWNER)
         probe = r"""
 (async () => {
  const failures = [];
+ const destination = __STUDIO__ ? '/console/studio.html?report=investigation%2Fowner%2FI1' : '';
+ const warning = __WARNING__ ? 'The saved screenshot is missing or damaged.' : '';
+ const fetchHTTP = window.fetch;
+ if (destination) window.fetch = async (path, options) => {
+  const response = await fetchHTTP(path, options);
+  if (response.status !== 201 || !String(path).startsWith('/console/review/new-item')) return response;
+  const receipt = {...await response.json(), studio_report:destination};
+  if (warning) receipt.attachment_warning = warning;
+  return Response.json(receipt, {status:201});
+ };
  try {
   const dialog = document.querySelector('#review-new-item');
   const words = dialog.querySelector('textarea');
@@ -3288,10 +3301,21 @@ window.fetch = (path, options) => {
   send.click();
   await waitFor(() => send.form.getAttribute('aria-busy') === 'false');
   if (!dialog.open) failures.push('The dialog closed without showing the missing List row.');
-  if (!dialog.textContent.includes('Saved I1 in Review. No List row was filed.')) {
+  const confirmation = dialog.querySelector('[data-saved-confirmation]');
+  const place = destination ? 'Studio' : 'Review';
+  if (!confirmation.textContent.includes('Saved I1 in '+place+'. No List row was filed.')) {
    failures.push('The result does not name the missing List row.');
   }
-  if (words.value || !send.disabled) failures.push('The dialog can send the saved words again.');
+  if (destination) {
+   const link = confirmation.querySelector('a');
+   const route = link && new URL(link.href);
+   if (route?.pathname !== '/console/' || route.searchParams.get('page') !== 'studio' ||
+       route.searchParams.get('at.studio') !== destination || link.textContent !== 'Open I1 on Studio' ||
+       link.target !== '_top') failures.push('The confirmation lacks the Studio link.');
+  }
+  if (warning && (!confirmation.textContent.includes(warning) || !dialog.querySelector('[data-close]').hidden))
+   failures.push('The dialog does not require acknowledgment of the attachment warning.');
+  if ((!warning && words.value) || !send.disabled) failures.push('The dialog can send the saved words again.');
  } catch (error) {
   failures.push(String(error));
  }
@@ -3299,12 +3323,23 @@ window.fetch = (path, options) => {
  parent.postMessage('finished', location.origin);
 })();
 """
-        page = fixture_page(1440, photo=False, script=probe).replace(
-            b'data-page-owner="builds"', b'data-page-owner="list"')
+        fixtures: dict[int, DialogFixture] = {}
+        pages: dict[int, bytes] = {}
+        for width, warning in ((1440, False), (1280, True)) if studio else ((1440, False),):
+            fixture = fixtures[width] = DialogFixture(temporary / str(width), reject_first_send=False,
+                                                       list_row_saved=False)
+            configuration = fixture.root / "config"
+            configuration.mkdir()
+            _ = (configuration / "console.conf").write_text(f"page.list.owner={OWNER}\n")
+            script = probe.replace("__STUDIO__", json.dumps(studio)).replace("__WARNING__", json.dumps(warning))
+            pages[width] = fixture_page(width, photo=False, script=script).replace(
+                b'data-page-owner="builds"', b'data-page-owner="list"')
         with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))):
-            capture_dialogs({1440: fixture}, pages={1440: page})
-        self.assertEqual(fixture.results, [])
-        self.assertEqual(len(fixture.posts), 1)
+            capture_dialogs(fixtures, pages=pages)
+        for width, fixture in fixtures.items():
+            with self.subTest(width=width):
+                self.assertEqual(fixture.results, [])
+                self.assertEqual(len(fixture.posts), 1)
 
     def test_a_submission_with_a_lost_proof_reads_and_matches_no_token(self) -> None:
         fields: dict[str, object] = {"request_id": "fixture", "request_digest": "b" * 64,

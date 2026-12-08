@@ -1409,14 +1409,27 @@ class NewItemServerTests(unittest.TestCase):
                     self.assertIs(item.state, the_list.ItemState.NEW)
                     snapshot = cache.get()
                     self.assertFalse(any(entry["key"] == key for entry in snapshot.entries))
-                    self.assertIn(b"Open List item", snapshot.body(key))
-                    self.assertNotIn(b"Mark as read", snapshot.body(key))
                     origin = review_items.submission_origin(snapshot.records[key])
                     assert isinstance(origin, new_item_dialog.ReviewSubmission)
                     image, = origin.images
+                    attachment = review_page.attachment_url(key, image)
+                    if kind == new_item_dialog.SubmissionKind.BUG:
+                        card = snapshot.body(key)
+                        self.assertIn(b"Open List item", card)
+                        self.assertNotIn(b"Mark as read", card)
+                    else:
+                        destination = investigation.ListDestination(keeper.id, item.number)
+                        studio_url = review_page.report_url(destination) + "&reveal=1"
+                        redirect = server.request(review_page.card_url(key))
+                        self.assertEqual((redirect.status, redirect.headers.get("location")), (303, studio_url))
+                        self.assertEqual(fields["studio_report"], studio_url)
+                        detail = server.studio_detail(keeper.id, item).body
+                        self.assertIn(words.encode(), detail)
+                        self.assertIn(attachment.encode(), detail)
+                        self.assertNotIn(b"data-review-form", detail)
                     connection = HTTPConnection("127.0.0.1", server.port, timeout=5)
                     self.addCleanup(connection.close)
-                    connection.request("GET", review_page.attachment_url(key, image).replace("&amp;", "&"))
+                    connection.request("GET", attachment.replace("&amp;", "&"))
                     image_reply = connection.getresponse()
                     self.assertEqual(image_reply.status, 200)
                     self.assertEqual(image_reply.read(), b64decode(test_review_submissions.PNG))
@@ -1429,11 +1442,16 @@ class NewItemServerTests(unittest.TestCase):
                     scoped = new_item_dialog.read_submission_key(source.record.submission_scope)
                     self.assertTrue(investigation.answer_submission(
                         source.path, scoped, "Check the menu again.", origin.reply_token, owner=keeper.id))
-                    answered = review_page.build_snapshot(case.root).body(key)
+                    if kind == new_item_dialog.SubmissionKind.BUG:
+                        answered = review_page.build_snapshot(case.root).body(key)
+                        self.assertNotIn(b">Mark read</button>", answered)
+                        self.assertNotIn(b"data-later-toggle", answered)
+                    else:
+                        answered = server.studio_detail(keeper.id, item).body
+                        self.assertNotIn(b'name="outcome" value="read"', answered)
+                        self.assertIn(b'data-later-toggle>Park ', answered)
                     self.assertIn(b"Check the menu again.", answered)
                     self.assertNotIn(b"data-review-form", answered)
-                    self.assertNotIn(b"data-later-toggle", answered)
-                    self.assertNotIn(b">Mark read</button>", answered)
 
     def test_report_recovery_waits_for_the_list_row_before_it_sends(self) -> None:
         server = test_serve.ReviewLinksServerTests()
