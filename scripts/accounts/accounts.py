@@ -2105,7 +2105,7 @@ class ProfileMoveController(Protocol):
                      request_id: str) -> moves.ModelPreview: ...
 
     def apply_move(self, preview_id: str, request_id: str, *, scope: moves.ProfileMoveScope,
-                   target: moves.ProfileMoveTarget) -> moves.ProfileMoveResult: ...
+                   target: moves.ProfileMoveTarget, form: bool = False, family: str = "") -> moves.ProfileMoveResult: ...
 
 
 def preview_move(scope: moves.ProfileMoveScope, target: moves.ProfileMoveTarget,
@@ -2116,10 +2116,10 @@ def preview_move(scope: moves.ProfileMoveScope, target: moves.ProfileMoveTarget,
 
 
 def apply_move(preview_id: str, request_id: str, *, scope: moves.ProfileMoveScope,
-               target: moves.ProfileMoveTarget) -> moves.ProfileMoveResult:
+               target: moves.ProfileMoveTarget, form: bool = False, family: str = "") -> moves.ProfileMoveResult:
     """Submit the same bound request as the operator interface."""
     controller = cast(ProfileMoveController, cast(object, import_module("scripts.agents.set_model")))
-    return controller.apply_move(preview_id, request_id, scope=scope, target=target)
+    return controller.apply_move(preview_id, request_id, scope=scope, target=target, form=form, family=family)
 
 
 def check_profile_switch_account(family: member_launch.Family, label: str) -> AccountSelection:
