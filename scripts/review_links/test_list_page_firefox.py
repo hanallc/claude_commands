@@ -24,6 +24,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import change_review, change_routing, delivery_state, investigation, repeat_rule, staff, the_list
+from scripts.review_links import list_question_delivery
 from scripts.review_links import console, list_page, page_frame, serve, studio_page
 from scripts.review_links import change_page, image_store, images, new_item_dialog, send_hold
 from scripts.review_links import review_items, review_page, search_fold
@@ -1130,7 +1131,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         waiting = replace(waiting, questions=tuple(replace(question, question_id="Q6", asked_at=NOW.isoformat())
                                                    for question in waiting.questions))
         with (patch.object(list_page, "records", return_value=[list_page.ListRecord(MORTY.id, waiting)]),
-              patch.object(the_list, "question_visibility", return_value=the_list.WaitingForAnswer())):
+              patch.object(list_question_delivery, "question_visibility", return_value=list_question_delivery.WaitingForAnswer())):
             markup = self.render_card_fixture(root, include_counts=False, status=status).decode()
         probe = r'''<script>
 (async()=>{
@@ -1168,7 +1169,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         entries = [list_page.ListRecord(MORTY.id, replace(waiting, number=number, producer=staff.StaffId("missing")))
                    for number in range(1, 321)]
         with (patch.object(list_page, "records", return_value=entries),
-              patch.object(the_list, "question_visibility", return_value=the_list.WaitingForAnswer())):
+              patch.object(list_question_delivery, "question_visibility", return_value=list_question_delivery.WaitingForAnswer())):
             markup = self.render_card_fixture(root, include_counts=False).decode()
         self.assertEqual(markup.count('data-waiting-for-answer="true"'), 320)
         self.assertEqual(markup.count('name="token"'), 320)

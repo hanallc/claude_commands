@@ -16,7 +16,7 @@ import unittest
 from typing import cast, override
 from unittest import mock
 
-from scripts.lib import build_folders, conf, limit_stops, session_folder, showrunner_state, testing_folders, unit_runs
+from scripts.lib import build_folders, conf, limit_stops, session_folder, showrunner_state, testing_marker, testing_folders, unit_runs
 from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, copy_test_runner,
                                               direct_test_fixture_environment, run_gate_test_fixture,
                                               without_user_test_manager)
@@ -362,7 +362,7 @@ class Child(unittest.TestCase):
         with (self.subTest(config="live build root"), mock.patch.dict(os.environ, {
                   **self.environment(), testing_folders.RUN_FOLDER_ENV: "",
                   build_folders.TEST_LIVE_BUILD_ROOT_ENV: str(live),
-              }), mock.patch.object(build_folders, "_test_run_folder", None),
+              }), mock.patch.object(testing_marker, "_test_run_folder", None),
               mock.patch.object(os, "open", wraps=os.open) as opened):
             with testing_folders.test_run_folder() as path:
                 (path / "build").mkdir()

@@ -22,6 +22,7 @@ from scripts.accounts import accounts, moves, role_map
 from scripts.accounts.moves import (
     ModelPreview as ModelPreview, PreviewProfile, ProfileMemberResult, ProfileMoveResult as ProfileMoveResult,
     ProfileMoveScope as ProfileMoveScope, ProfileMoveTarget as ProfileMoveTarget,
+    profile_submission_inputs as profile_submission_inputs,
 )
 from scripts.agents import remote, worker_lifecycle
 from scripts.agents.restart import (
@@ -759,19 +760,11 @@ def _publish_named_edit(edit: models_registry.ConditionalProfileEdit, profile_ro
         return (models_registry.resolve_profile_owner(profile_role, selector, staff.initial_snapshot())
                 if isinstance(owner, models_registry.EnrolledProfileOwner) else owner)
 
-    if submission is None:
-        saved = models_registry.apply_profile_edit(edit, current_owner)
-    else:
-        label = _profile_publication_label(edit.key, submission.request_id, submission.inputs, submission.preview_id)
-        inputs = cast(list[object], json.loads(submission.inputs))
-        record = dict(request_id=submission.request_id, preview_id=submission.preview_id,
-                      operation_id=submission.operation_id, scope=inputs[:2], target=inputs[2:],
-                      preview=cast(ModelPreview, json.loads(submission.preview)))
-        description = f"{label} {json.dumps(record, separators=(',', ':'))}"
-        saved = models_registry._apply_profile_rows(edit.rows, description,  # pyright: ignore[reportPrivateUsage]
-            lambda: models_registry._require_profile_owner(owner, current_owner))  # pyright: ignore[reportPrivateUsage]
+    saved = models_registry.apply_profile_edit(edit, current_owner)
     if saved.publication == models_registry.RegistryPublication.UNCONFIRMED:
         raise ValueError(f"{edit.key}: publication unconfirmed: {saved.detail}")
+    if submission is not None and saved.commit_id is not None:
+        moves.save_profile_publication(submission, saved.commit_id)
     return saved
 
 
@@ -928,9 +921,8 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
                                              _member_preview(enrolled, actual.settings, target, preview)))
     elif group_scope:
         for row in role_rows(record, role):
-            if (not is_test_role(row.name) or not isinstance(row.role, staff.KnownWorkerRole)
-                    or row.role.value not in ORDINARY_WORKER_ROLES or isinstance(row.design_claim, staff.DesignWorkerClaim)
-                    or _active_document_job(row)):
+            if (not moves.is_test_profile_member(row, "worker") or isinstance(row.design_claim, staff.DesignWorkerClaim)
+                    or isinstance(row.job_binding, staff.DocumentJobBinding)):
                 continue
             worker = models_registry.resolve_profile_owner("worker", row.id, record)
             current = models_registry.resolve_owned_profile(worker, configuration)
@@ -1295,16 +1287,6 @@ def _settings_from_profile(profile: PreviewProfile, service_tier: str = "") -> m
     return models_registry.LaunchSettings(family, profile["model"], profile["effort"], service_tier)
 
 
-def profile_submission_inputs(scope: ProfileMoveScope, target: ProfileMoveTarget) -> str:
-    """Encode the scope and target saved with a move submission."""
-    return json.dumps((scope.role, scope.member, target.model, target.effort, target.account, target.remove_override))
-
-
-def _profile_publication_label(key: str, request_id: str, inputs: str, preview_id: str) -> str:
-    binding = sha256(json.dumps((request_id, inputs, preview_id)).encode()).hexdigest()
-    return f"{key} for Accounts move {binding}"
-
-
 def _published_profile_member(prepared: PreparedProfileMove) -> PreparedProfileMember | None:
     if len(prepared.members) != 1:
         return None
@@ -1317,35 +1299,30 @@ def _published_profile_member(prepared: PreparedProfileMove) -> PreparedProfileM
 def _published_profile_preview(prepared: PreparedProfileMove, request_id: str, inputs: str,
                                preview_id: str) -> ModelPreview | None:
     member = _published_profile_member(prepared)
-    if member is None:
-        return None
     path = prepared.configuration.path.resolve()
-    repo = path.parent.parent
-    label = _profile_publication_label(member.edit.key, request_id, inputs, preview_id)
-    subject = f"{main_publish.REGISTRY_SUBJECT}update role profile {label} "
-    found = main_publish.git(repo, "log", "-1", "--format=%H%n%s", "--fixed-strings",
-                             f"--grep={subject}", "HEAD", "--", models_registry.REGISTRY_PATH)
-    commit, _, line = found.stdout.rstrip("\n").partition("\n")
-    if found.returncode or not line.startswith(subject):
+    if (member is None or path != models_registry.DEFAULT_PATH.resolve()
+            or os.environ.get("MODELS_CONFIG_PUBLISH") in ("0", "later")):
         return None
-    record = cast(dict[str, object], json.loads(line.removeprefix(subject)))
-    original = cast(list[object], json.loads(inputs))
-    operation = record.get("operation_id")
-    if (record.get("request_id") != request_id or record.get("preview_id") != preview_id
-            or record.get("scope") != original[:2] or record.get("target") != original[2:]
-            or not isinstance(operation, str) or not re.fullmatch(r"[a-f0-9]{32}", operation)):
+    repo = path.parent.parent
+    publication = moves.read_profile_publication(request_id, inputs, preview_id)
+    if publication is None:
+        return None
+    saved, commit = publication
+    if main_publish.git(repo, "merge-base", "--is-ancestor", commit, "HEAD").returncode:
         return None
     before = main_publish.git(repo, "show", f"{commit}^:{models_registry.REGISTRY_PATH}")
-    after = models_registry._configuration_at(repo, commit)  # pyright: ignore[reportPrivateUsage]
+    after = main_publish.git(repo, "show", f"{commit}:{models_registry.REGISTRY_PATH}")
+    cli = main_publish.git(repo, "show", f"{commit}:{models_registry.CLI_PATH}")
     address = ("roles", member.edit.key)
     desired = member.edit.result.triple.value()
-    if (before.returncode or registry_rows.role_values(before.stdout).get(address) == desired
-            or registry_rows.role_values(after.models).get(address) != desired):
+    if (before.returncode or after.returncode or cli.returncode
+            or registry_rows.role_values(before.stdout).get(address) == desired
+            or registry_rows.role_values(after.stdout).get(address) != desired):
         return None
-    preview = cast(ModelPreview, record["preview"])
-    revision = prepared.configuration._replace(text=after.models,
-        cli=models_registry.CliConfiguration(path.with_name("cli.conf"), after.cli)).revision
-    preview.update(operation_id=operation, revision=revision)
+    preview = cast(ModelPreview, json.loads(saved.preview))
+    revision = prepared.configuration._replace(text=after.stdout,
+        cli=models_registry.CliConfiguration(path.with_name("cli.conf"), cli.stdout)).revision
+    preview.update(operation_id=saved.operation_id, revision=revision)
     for expected in preview.get("members", ()):
         expected["revision"] = revision
     return preview
@@ -1692,14 +1669,15 @@ def _apply_profile_members(prepared: PreparedProfileMove, expected: dict[str, Pr
     return [outcomes[member.row.id] for member in prepared.members], submission
 
 
-def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, target: ProfileMoveTarget) -> ProfileMoveResult:
+def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, target: ProfileMoveTarget,
+               form: bool = False, family: str = "") -> ProfileMoveResult:
     """Apply the bound submission or return its saved terminal result."""
     if not preview_id or not request_id:
         raise ValueError("a preview ID and a request ID are required")
     if not target.model and target.account and not target.remove_override:
         return _apply_account_move(preview_id, request_id, scope, target)
     inputs = profile_submission_inputs(scope, target)
-    saved = moves.read_profile_submission(request_id, inputs, preview_id)
+    saved = moves.read_profile_submission(request_id, inputs, preview_id, form=form)
     if saved is not None and saved.result:
         result = cast(ModelPreview, json.loads(saved.result))
         _finish_group_profile_switch(scope, result, saved)
@@ -1709,10 +1687,16 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
         target = replace(target, effort=saved_preview["profile"]["effort"])
     target = _with_default_effort(target)
     _validate_profile_target(scope, target)
-    prepared = _prepare_profile_move(scope, target, request_id, preview_id)
+    removal_id = preview_id
+    if form and target.remove_override:
+        removal_id = cast(ModelPreview, json.loads(saved.preview))["preview_id"] if saved is not None else ""
+    prepared = _prepare_profile_move(scope, target, request_id, removal_id)
     preview = prepared.preview
+    if family and preview["profile"]["family"] != family:
+        raise ValueError("The selected model belongs to a different family.")
+    prepared_id = moves.profile_preview_digest(preview["preview_id"]) if form else preview["preview_id"]
     if saved is None:
-        if preview["preview_id"] != preview_id:
+        if prepared_id != preview_id:
             recovered = (_published_profile_preview(prepared, request_id, inputs, preview_id)
                          if target.model and not target.account else None)
             if recovered is None:
@@ -1724,7 +1708,7 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
             return ProfileMoveResult(preview, _apply_prepared_profile(scope, target, prepared, report=False))
     else:
         original = cast(ModelPreview, json.loads(saved.preview))
-        if (not original.get("members") and preview["preview_id"] != preview_id and
+        if (not original.get("members") and prepared_id != preview_id and
                 (preview["actual_profile"] != original["profile"] or preview["profile"] != original["profile"]
                  or preview["key"] != original["key"] or preview["account"] != original["account"])):
             raise ValueError("the profile move target has changed")
@@ -1763,14 +1747,8 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
                     and not stop_resume.profile_switch_is_fenced(item.row, operation.id, previous_operation=operation.previous)):
                 raise ValueError("the profile move target has changed")
     frozen = json.dumps(preview, sort_keys=True)
-    if published and saved is None:
-        with moves.claim_lock():
-            if moves.read_profile_submission(request_id, inputs, preview_id) is None:
-                path = moves._profile_submission_path(request_id)  # pyright: ignore[reportPrivateUsage]
-                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                restored = moves.ProfileSubmission(request_id, inputs, preview_id, published_operation, frozen)
-                moves._write_profile_submission(restored)  # pyright: ignore[reportPrivateUsage]
-    with moves.claim_profile_submission(request_id, inputs, preview_id, frozen) as submission:
+    with moves.claim_profile_submission(request_id, inputs, preview_id, frozen, operation_id=published_operation,
+                                        form=form) as submission:
         if submission.result:
             result = cast(ModelPreview, json.loads(submission.result))
             _finish_group_profile_switch(scope, result, submission)

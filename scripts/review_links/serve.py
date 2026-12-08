@@ -40,7 +40,7 @@ from urllib.parse import SplitResult, parse_qs, parse_qsl, unquote, urlencode, u
 # Detect file changes before the first stamp, including changes during imports.
 STARTED_NS = time.time_ns()
 
-from scripts.accounts import accounts, moves
+from scripts.accounts import moves
 from scripts.disks import disks_page, sessions
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
@@ -1924,15 +1924,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             try:
                 if route.query == "view=move-form":
                     content = accounts_page.page(serve_move_form=True)
+                    notes = console.accounts_move_notes()
+                    if notes:
+                        warning = '<section class="card" aria-label="Accounts warnings">' + "".join(
+                            f'<p class="warning">{html.escape(note)}</p>' for note in notes) + '</section>'
+                        marker = b'<div data-accounts data-accounts-move-endpoint>'
+                        content = content.replace(marker, marker + warning.encode(), 1)
                 else:
                     content = server.accounts_cache.get()
-                notes = console.accounts_move_notes()
-                if notes:
-                    warning = '<section class="card" aria-label="Accounts warnings">' + "".join(
-                        f'<p class="warning">{html.escape(note)}</p>' for note in notes) + '</section>'
-                    marker = (b'<div data-accounts data-accounts-move-endpoint>' if route.query == "view=move-form"
-                              else b'<div data-accounts>')
-                    content = content.replace(marker, marker + warning.encode(), 1)
             except (OSError, ValueError) as error:
                 print(f"review-links accounts: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The Accounts page is not available.</p>"))
@@ -4424,7 +4423,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def accounts_profile_post(self, query: str) -> None:
         if not self.same_origin(required=True):
-            self.accounts_post_failure(403, "Invalid Accounts form origin.", {"state": "refused"})
+            reason = "Open the Accounts move form on this console."
+            self.accounts_post_failure(403, reason, {"state": "refused", "reason": reason})
             return
 
         def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -4446,15 +4446,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         try:
             payload = console.accounts_move(request)
-        except (ValueError, OSError, accounts.AccountsError, staff.StaffRefused, subprocess.SubprocessError) as error:
-            reason = str(error)
+        except Exception as error:
+            reason = str(error) or "The Accounts move failed."
             try:
                 pending = console.pending_accounts_move(request, reason)
-            except OSError as read_error:
+            except Exception as read_error:
                 self.accounts_post_failure(503, str(read_error), {"state": "unknown", "reason": reason})
                 return
             if pending is None:
-                refusal = isinstance(error, (ValueError, staff.StaffRefused, accounts.AccountsError))
+                refusal = isinstance(error, (ValueError, staff.StaffRefused))
                 status = (409 if isinstance(request, console.AccountsMoveSubmission) else 400) if refusal else 503
                 self.accounts_post_failure(status, reason, {"state": "refused" if refusal else "unknown", "reason": reason})
                 return

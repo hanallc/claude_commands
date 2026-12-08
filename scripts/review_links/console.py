@@ -18,7 +18,6 @@ from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from scripts.accounts import accounts, moves
-from scripts.agents.set_model import profile_submission_inputs
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows
 from scripts.production import staff
 from scripts.production.development_roles import is_test_role
@@ -30,6 +29,7 @@ from scripts.review_links import (
 )
 from scripts.review_links.settings_page import PAGE_PATH as SETTINGS_PATH
 from scripts.for_you.action import FOR_YOU_QUERY
+from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
 
 PHONE_QUERY = "(max-width:680px)"
 
@@ -57,13 +57,6 @@ SEEN_LOCK = ".review-link-seen.lock"
 ITEM_ERRORS = (*review_link.SNAPSHOT_ERRORS, ChangeReviewError, Refusal)
 
 
-@dataclass(frozen=True)
-class PublishedProfileRevision:
-    """The revision identifies one snapshot by equality."""
-
-    value: str
-
-
 class AccountsMoveAction(StrEnum):
     PREVIEW = "preview"
     SUBMIT = "submit"
@@ -89,7 +82,7 @@ class AccountsMoveSubmission(AccountsMoveRequest):
 
     @property
     def inputs(self) -> str:
-        return profile_submission_inputs(self.scope, self.target)
+        return moves.profile_submission_inputs(self.scope, self.target)
 
 
 ACCOUNT_MOVE_GROUPS = {"producers": "producer", "showrunners": "showrunner", "units": "unit", "workers": "worker"}
@@ -103,9 +96,16 @@ def _move_object(value: object) -> dict[str, object]:
 
 
 def _move_text(value: object) -> str:
-    if not isinstance(value, str) or not value or value != value.strip() or any(ord(char) < 32 for char in value):
+    if not isinstance(value, str) or not value or value != value.strip() or not value.isprintable():
         raise ValueError("Supply all fields for the Accounts move.")
     return value
+
+
+def _move_id(value: object) -> str:
+    identifier = _move_text(value)
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", identifier):
+        raise ValueError("Use 1 to 64 letters, digits or hyphens for move IDs.")
+    return identifier
 
 
 def accounts_move_request(value: object) -> AccountsMoveRequest:
@@ -123,7 +123,7 @@ def accounts_move_request(value: object) -> AccountsMoveRequest:
         role, separator, component = profile_key.partition(".")
         if role not in DOCUMENT_PROFILE_ROLES or not separator:
             raise ValueError("Select an exact named designer or reviewer profile.")
-        member = registry_rows.decode_component(component)
+        member = _move_text(registry_rows.decode_component(component))
         if not is_test_role(member):
             raise ValueError("The named profile must belong to a test role.")
     elif scope.keys() == {"group", "member"}:
@@ -150,11 +150,11 @@ def accounts_move_request(value: object) -> AccountsMoveRequest:
             desired = moves.ProfileMoveTarget(profile.model, effort, account)
         else:
             desired = moves.ProfileMoveTarget(account=account)
-    request_id = _move_text(fields["request_id"])
+    request_id = _move_id(fields["request_id"])
     selection = moves.ProfileMoveScope(role, member)
     if action is AccountsMoveAction.SUBMIT:
         return AccountsMoveSubmission(selection, desired, request_id, profile_key, family,
-                                      _move_text(fields["preview_id"]))
+                                      _move_id(fields["preview_id"]))
     return AccountsMoveRequest(selection, desired, request_id, profile_key, family)
 
 
@@ -167,6 +167,7 @@ def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", ad
                         preview: moves.ModelPreview | None = None) -> dict[str, object]:
     """Give the form the requested values and the native evidence separately."""
     result_rows: list[dict[str, object]] = []
+    preview_id = moves.profile_preview_digest(report["preview_id"])
     entries = report.get("members")
     if entries is None:
         entries = [moves.ProfileMemberResult(member=profile_key or report.get("member", ""),
@@ -177,13 +178,13 @@ def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", ad
         desired, actual = _move_profile(item["profile"]), _move_profile(item["actual_profile"])
         account = item["account"]
         before_account = item.get("actual_account", "")
-        revision = PublishedProfileRevision(item["revision"])
+        revision = item["revision"]
         bound = (next((member for member in preview.get("members", ()) if member["owner"] == item["owner"]), None)
                  if preview is not None else item)
-        expected_revision = PublishedProfileRevision(bound["revision"]) if bound is not None else revision
+        expected_revision = bound["revision"] if bound is not None else revision
         row: dict[str, object] = dict(member_id=item["owner"], name=item["member"], actual_profile=actual,
             desired_profile=desired, actual_account=before_account, desired_account=account,
-            eligible=item["eligible"], reason=item["reason"], source=report["source"], revision=expected_revision.value)
+            eligible=item["eligible"], reason=item["reason"], source=report["source"], revision=expected_revision)
         if profile_key:
             row.update(profile_key=profile_key, next_job=True)
         if admitted:
@@ -196,13 +197,13 @@ def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", ad
             proved = (bound is not None and expected_revision == revision
                       and bound["profile"] == item["profile"] and bound["account"] == account
                       and status == "confirmed" and observed is not None and _move_profile(observed) == desired
-                      and bool(account) and observed_account == account and bool(revision.value))
+                      and bool(account) and observed_account == account and bool(revision))
             state = ("proved" if proved else "saved" if (profile_key and status == "confirmed") or status == "scheduled"
                      else "failed" if status == "rolled back" else "pending")
             row.update(state=state, operation_id=item["operation_id"] or report.get("operation_id", ""),
-                       request_id=request_id or report["request_id"], preview_id=report["preview_id"])
+                       request_id=request_id or report["request_id"], preview_id=preview_id)
             if proved:
-                row["proof"] = dict(profile=desired, account=observed_account, revision=revision.value)
+                row["proof"] = dict(profile=desired, account=observed_account, revision=revision)
             if target is not None:
                 group = next((group for group, role in ACCOUNT_MOVE_GROUPS.items()
                               if role == report["role"].removesuffix("s")), "")
@@ -215,9 +216,9 @@ def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", ad
         result_rows.append(row)
     pending = admitted and (report.get("status") == "pending" or any(row.get("state") == "pending" for row in result_rows))
     return dict(state="pending" if pending else "saved" if admitted else "preview", members=result_rows,
-                preview_id=report["preview_id"], request_id=request_id or report["request_id"],
+                preview_id=preview_id, request_id=request_id or report["request_id"],
                 operation_id=report.get("operation_id", ""), source=report["source"],
-                revision=PublishedProfileRevision(report["revision"]).value, reason=report["reason"])
+                revision=report["revision"], reason=report["reason"])
 
 
 def _read_move_report(text: str) -> moves.ModelPreview:
@@ -236,17 +237,7 @@ def _move_report(saved: moves.ProfileSubmission) -> moves.ModelPreview:
 
 
 def saved_accounts_move(request: AccountsMoveSubmission) -> moves.ProfileSubmission | None:
-    return moves.read_profile_submission(request.saved_request, request.inputs, request.preview_id)
-
-
-def _verify_accounts_member(request: AccountsMoveRequest, record: staff.StaffSnapshot) -> None:
-    if request.profile_key:
-        return
-    row = record.by_id(staff.StaffId(request.scope.member))
-    if (row is None or row.kind != request.scope.role or row.awaits_legacy_removal or not is_test_role(row.name)
-            or (row.kind == "worker" and (not isinstance(row.role, staff.KnownWorkerRole)
-                or row.role.value not in ("impl", "test", "fix", "review")))):
-        raise ValueError("Select a current test member by its ID.")
+    return moves.read_profile_submission(request.saved_request, request.inputs, request.preview_id, form=True)
 
 
 def _verify_move_family(request: AccountsMoveRequest, report: moves.ModelPreview) -> None:
@@ -274,13 +265,13 @@ def _already_saved_next_job(request: AccountsMoveRequest, report: moves.ModelPre
 def _save_next_job(request: AccountsMoveSubmission, report: moves.ModelPreview, *, retry: bool) -> moves.ModelPreview:
     """Keep a next-job receipt across browser retries."""
     with moves.claim_profile_submission(request.saved_request, request.inputs, request.preview_id,
-                                        json.dumps(report, sort_keys=True)) as saved:
+                                        json.dumps(report, sort_keys=True), form=True) as saved:
         if saved.result:
             return _move_report(saved)
         if retry and _already_saved_next_job(request, report):
             confirmed = True
         else:
-            result = accounts.apply_move(request.preview_id, request.request_id, scope=request.scope, target=request.target)
+            result = accounts.apply_move(report["preview_id"], request.request_id, scope=request.scope, target=request.target)
             report = result.report.copy()
             confirmed = result.exit_code == 0
         report.update(operation_id=saved.operation_id, status="confirmed" if confirmed else "pending")
@@ -298,22 +289,23 @@ def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
         _verify_move_family(request, report)
     else:
         if not request.profile_key:
-            _verify_accounts_member(request, staff.initial_snapshot())
-        if saved is not None:
-            report = _move_report(saved)
+            row = staff.initial_snapshot().by_id(staff.StaffId(request.scope.member))
+            if row is None or not moves.is_test_profile_member(row, request.scope.role):
+                raise ValueError("Select a current test member by its ID.")
+        if isinstance(request, AccountsMoveSubmission) and not request.profile_key:
+            result = accounts.apply_move(request.preview_id, request.request_id, scope=request.scope, target=request.target,
+                                         form=True, family=request.family)
+            report = result.report
         else:
-            report = accounts.preview_move(request.scope, request.target, request.request_id)
-        _verify_move_family(request, report)
-        if isinstance(request, AccountsMoveSubmission):
-            if request.profile_key and saved is None and report["preview_id"] != request.preview_id:
-                raise ValueError("The preview is stale or belongs to a different request.")
-            if saved is None and not report["eligible"]:
-                raise ValueError(report["reason"])
-            if request.profile_key:
+            report = _move_report(saved) if saved is not None else accounts.preview_move(
+                request.scope, request.target, request.request_id)
+            _verify_move_family(request, report)
+            if isinstance(request, AccountsMoveSubmission):
+                if moves.profile_preview_digest(report["preview_id"]) != request.preview_id:
+                    raise ValueError("The preview is stale or belongs to a different request.")
+                if not report["eligible"]:
+                    raise ValueError(report["reason"])
                 report = _save_next_job(request, report, retry=saved is not None)
-            else:
-                result = accounts.apply_move(request.preview_id, request.request_id, scope=request.scope, target=request.target)
-                report = result.report
     saved = saved_accounts_move(request) if isinstance(request, AccountsMoveSubmission) else None
     return accounts_move_reply(report, profile_key=request.profile_key, admitted=isinstance(request, AccountsMoveSubmission),
                                request_id=request.request_id, target=request.target,
@@ -338,22 +330,18 @@ def pending_accounts_move(request: AccountsMoveRequest, reason: str) -> dict[str
 
 def _move_receipts() -> list[dict[str, object]]:
     receipts: list[dict[str, object]] = []
-    paths = (moves.store_file().parent / "profile-move-requests").glob("*.json")
-    # Modification time orders saved results. Registry revisions identify snapshots only.
-    for path in sorted(paths, key=lambda entry: entry.stat().st_mtime_ns):
-        fields = _move_object(cast(object, json.loads(path.read_text(encoding="utf-8"))))
-        request_id, inputs = (_move_text(fields.get(key)) for key in ("request_id", "inputs"))
-        preview_id = _move_text(fields.get("preview_id"))
-        saved = moves.read_profile_submission(request_id, inputs, preview_id)
-        if saved is None:
-            continue
-        role, member, model, effort, account, remove = cast(tuple[str, str, str, str, str, bool], json.loads(inputs))
-        profile_key = f"{role}.{registry_rows.encode_component(member)}" if role in DOCUMENT_PROFILE_ROLES and member else ""
-        report = _move_report(saved)
-        target = moves.ProfileMoveTarget(model, effort, account, remove)
-        reply = accounts_move_reply(report, profile_key=profile_key, admitted=True, target=target,
-                                   preview=_read_move_report(saved.preview))
-        receipts.extend(cast(list[dict[str, object]], reply["members"]))
+    for saved in moves.profile_submissions():
+        try:
+            role, member, model, effort, account, remove = cast(
+                tuple[str, str, str, str, str, bool], json.loads(saved.inputs))
+            profile_key = f"{role}.{registry_rows.encode_component(member)}" if role in DOCUMENT_PROFILE_ROLES and member else ""
+            report = _move_report(saved)
+            target = moves.ProfileMoveTarget(model, effort, account, remove)
+            reply = accounts_move_reply(report, profile_key=profile_key, admitted=True, target=target,
+                                       preview=_read_move_report(saved.preview))
+            receipts.extend(cast(list[dict[str, object]], reply["members"]))
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
+            print(f"Accounts move receipt {saved.request_id}: {error}", file=sys.stderr)
     return receipts
 
 
@@ -372,23 +360,21 @@ def accounts_move_data() -> dict[str, object]:
     """Read one current Accounts snapshot and the saved move receipts."""
     record = staff.initial_snapshot()
     snapshot = models_registry.preview_snapshot()
-    revision = PublishedProfileRevision(snapshot.revision)
+    revision = snapshot.revision
     reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_upcoming_move_lines=False)
-    account_rows = [dict(label=row.label, family=row.tool) for row in reading.rows
-                    if re.fullmatch(r"(?:claude|codex)[1-9][0-9]*", row.label)]
+    account_rows = [dict(label=account.label, family=account.tool) for row in reading.rows
+                    if isinstance(account := parse_account_label(row.label), NumberedAccountLabel)]
     members: list[dict[str, object]] = []
     for group, role in ACCOUNT_MOVE_GROUPS.items():
         for row in record.rows:
-            if (row.kind != role or row.awaits_legacy_removal or not is_test_role(row.name)
-                    or (row.kind == "worker" and (not isinstance(row.role, staff.KnownWorkerRole)
-                        or row.role.value not in ("impl", "test", "fix", "review")))):
+            if not moves.is_test_profile_member(row, role):
                 continue
             owner = models_registry.resolve_profile_owner(role, row.id, record)
             profile = models_registry.resolve_owned_profile(owner, snapshot)
             home = row.home
             account = Path(home.path).name.lstrip(".") if isinstance(home, staff.SessionHome) else ""
             members.append(dict(id=row.id, name=row.name, group=group, account=account, profile=profile.triple.value(),
-                                source=profile.key, override=profile.key == owner.key, revision=revision.value))
+                                source=profile.key, override=profile.key == owner.key, revision=revision))
     model_keys = {key for row in snapshot.rows if row.section == "roles" and row.key
                   if (key := registry_rows.parse_role_key(row.key)).setting == "model"}
     receipts = _move_receipts()
@@ -402,10 +388,9 @@ def accounts_move_data() -> dict[str, object]:
             profile = models_registry.resolve_owned_profile(owner, snapshot)
             key = owner.key.removesuffix(".model")
             members.append(dict(id=key, name=key, group=role, profile_key=key, account="", profile=profile.triple.value(),
-                                source=profile.key, override=profile.key == owner.key, revision=revision.value,
+                                source=profile.key, override=profile.key == owner.key, revision=revision,
                                 editable=is_test_role(name)))
-    return dict(members=members, accounts=account_rows, profiles=_accounts_profile_choices(snapshot),
-                revision=revision.value, receipts=receipts, notes=(*reading.notes, *accounts_move_notes()))
+    return dict(members=members, accounts=account_rows, profiles=_accounts_profile_choices(snapshot), receipts=receipts)
 
 
 def accounts_move_notes() -> tuple[str, ...]:
