@@ -5,6 +5,7 @@ import fcntl
 import io
 import json
 import os
+import re
 import select
 import shutil
 import subprocess
@@ -1235,6 +1236,14 @@ BUSY = {
 }
 
 
+def set_removal_mode(settings: Path, mode: str) -> None:
+    """Set the removal mode in a sandbox copy of the settings, whatever the live value is."""
+    text, count = re.subn(r"(?m)^removal\.mode=.*$", f"removal.mode={mode}", settings.read_text())
+    if count != 1:
+        raise AssertionError(f"{settings} has {count} removal.mode lines, not one")
+    _ = settings.write_text(text)
+
+
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class FinishedFolderProofTests(unittest.TestCase):
     def run_sweep(self, mode: str) -> tuple[RemovalSandbox, dict[str, Path], str]:
@@ -1242,10 +1251,7 @@ class FinishedFolderProofTests(unittest.TestCase):
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-finished-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
-        settings = sandbox.host_path(sandbox.home / "config/build_folders.conf")
-        text = settings.read_text()
-        self.assertIn("\nremoval.mode=report\n", text)
-        _ = settings.write_text(text.replace("\nremoval.mode=report\n", f"\nremoval.mode={mode}\n"))
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), mode)
         outside = sandbox.outside.read_bytes()
         build = sandbox.host_path(Path("/build"))
         sandbox.host_path(sandbox.home / "worktrees/proof/unit/merged").mkdir(parents=True)
@@ -1349,10 +1355,7 @@ class FinishedWorktreeProofTests(unittest.TestCase):
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-worktree-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
-        settings = sandbox.host_path(sandbox.home / "config/build_folders.conf")
-        text = settings.read_text()
-        self.assertIn("\nremoval.mode=report\n", text)
-        _ = settings.write_text(text.replace("\nremoval.mode=report\n", "\nremoval.mode=remove\n"))
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
         keep = sandbox.host_path(sandbox.home / "keep.txt")
         _ = keep.write_text(CANARY)
         outside = sandbox.outside.read_bytes()
