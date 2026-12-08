@@ -150,9 +150,9 @@ Stopped by nate's order of 08:49 PST. Its `/quota_refresh` part is in Phase 6e.
 
 **As built:** on branch `pugsley-qk` (`6519a31b9a`) on top of `d754c44efd`, nate's order (List 2399, 08:49 PST Dec 8). Codex workers never move to Claude by themselves. The fallback state, `switch_back`, the restore and `codex_workers.move_to_claude` are gone. An empty Codex pool keeps the family, starts no-worker mode and sends nate's push. `move_workers_now(target, initiator)` in `scripts/whoami/quota_alert.py` is the one entry for direct and scheduled worker moves to a Codex or a Claude account; it records the move as nate's, sets no hold and makes no return at the weekly reset. Moves between Codex accounts and test-role isolation stay. `/quota_refresh` ends no-worker mode at once.
 
-### Phase 6f — Repair of Phase 6e: failed moves and the refusal handler  · status: todo
+### Phase 6f — Repair of Phase 6e: failed moves and the refusal handler  · status: done
 
-brain's repair round 1 of 3 on `6519a31b9a` (10:24 PST). A failed worker move rolls back fully or never stops the pass, and a new move of nate replaces a pending one. The refusal handler reads `readings.workers`. Fix the minors and remove the leftovers brain named. Keep the `move_workers_now` name and signature.
+**As built:** on branch `pugsley-qk` (`028a4057c9`), brain's repair round 1 on `6519a31b9a`. A failed Claude pane move is recorded, clears the pending move and never stops the quota pass. A new move of nate replaces an unfinished one. The refusal handler uses `readings.workers` and checks the role map under the lock. Queued Codex moves keep cause `auto`. A queued move from Claude may return to the selected Codex account. A test role runs queued Claude moves only with a private registry and a private queue. `append_routing` is gone; old journal rows stay readable. `move_workers_now(target, initiator)` is unchanged.
 
 ### Phase 6a — `/default_models` writes for the role tables  · status: done
 
