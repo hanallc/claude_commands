@@ -148,11 +148,11 @@ class ListPageTests(ListPageFixture):
         for corruption in ("invalid registration", "second copy"):
             with self.subTest(corruption=corruption):
                 record, item = self.refusal_question_fixture()
+                duplicate = record.path.parent / "archive" / record.path.name
                 if corruption == "invalid registration":
                     text = re.sub(r"(?m)^registration: .*", "registration: ?", record.path.read_text())
                     _ = record.path.write_text(text, encoding="utf-8")
                 else:
-                    duplicate = record.path.parent / "archive" / record.path.name
                     duplicate.parent.mkdir(exist_ok=True)
                     _ = shutil.copyfile(record.path, duplicate)
                 with self.assertRaisesRegex(the_list.ListError, "Cannot read the source question"):
@@ -162,8 +162,27 @@ class ListPageTests(ListPageFixture):
                 with self.assertRaisesRegex(the_list.ListError, "Cannot read the source question"):
                     _ = the_list.make_work_item(MORTY.id, item.id, the_list.WorkItemKind.BUG, source="fixture")
                 self.assertEqual(the_list.load(MORTY.id, item.id), item)
+                before = record.path.read_bytes()
+                status = change_page.DeliveryStatus(self.root / "reviews")
+                _, fields = self.cut_question_form(item, status)
+                body = urlencode({**fields, "action": "remove", "words": "Stopped in Studio.", "until": ""})
+                with (self.studio_review_server() as origin,
+                      closing(HTTPConnection(urlsplit(origin).netloc, timeout=TEST_HANG_GUARD_SECS)) as connection):
+                    headers = {"Origin": origin, "Accept": "application/json",
+                               "Content-Type": "application/x-www-form-urlencoded"}
+                    for _ in range(2):
+                        connection.request("POST", studio_page.PAGE_PATH, body, headers)
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, 200, response.read())
+                saved = the_list.load(MORTY.id, item.id)
+                self.assertIs(saved.state, the_list.ItemState.CLOSED)
+                self.assertEqual(saved.closing_words, "Stopped in Studio.")
+                self.assertNotIn(the_list.ItemMark.NEEDS_ME, saved.marks)
+                self.assertEqual(record.path.read_bytes(), before)
                 if corruption == "invalid registration":
                     record.path.unlink()
+                else:
+                    self.assertEqual(duplicate.read_bytes(), before)
 
     def test_studio_close_reports_the_refusal_save_error(self) -> None:
         record, item = self.refusal_question_fixture()

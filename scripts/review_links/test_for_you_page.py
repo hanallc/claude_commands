@@ -342,6 +342,37 @@ window.setInterval=(fn,delay)=>delay===1000 ? (tick=fn,0) : realInterval(fn,dela
 
 
 class ForYouStudioTests(ListPageFixture):
+    def test_clear_accepts_the_card_with_an_unknown_creation_time(self) -> None:
+        store = ActionStore(self.root / "actions")
+        action = store.add(title="Check the report", command="Go", machine="natedev", cwd="/fixture",
+                           requested_by=OWNER.id, reason="Only you can give the Go.",
+                           waits="Release", concerns="console", dedupe_key="report")
+        path = store.folder / f"{action.key.removeprefix('action/')}.json"
+        _ = path.write_text(json.dumps({**action.record_fields(), "created_at": None}), encoding="utf-8")
+        with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(store.folder),
+                                      "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              self.studio_review_server() as origin,
+              closing(HTTPConnection(urlsplit(origin).netloc, timeout=15)) as connection):
+            connection.request("GET", for_you_page.PAGE_PATH)
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            markup = response.read().decode()
+            self.assertIn("<dt>Requested</dt><dd>Not recorded</dd>", markup)
+            token = re.search(r'data-clear-token="([^"]+)"', markup)
+            card = re.search(r'data-clear-id="(action/[^"]+)"', markup)
+            assert token is not None and card is not None
+            fields = {"token": token[1], "card": card[1]}
+            headers = {"Origin": origin, "Content-Type": "application/x-www-form-urlencoded"}
+            for _ in range(2):
+                connection.request("POST", for_you_page.CLEAR_PATH, urlencode(fields), headers)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200, response.read())
+            connection.request("GET", for_you_page.PAGE_PATH)
+            self.assertNotIn("Check the report", connection.getresponse().read().decode())
+        saved = store.get(action.key)
+        self.assertEqual((saved.status, saved.created_at, saved.evidence), ("done", "", "Cleared in For you."))
+
     def refusal_card_fixture(self, *, filed: bool) -> update_registration.QuestionRecord:
         folder = record_store.default_question_folder(OWNER.id)
         record = update_registration.QuestionRecord(folder / f"question-{OWNER.id}-refusal-{uuid4().hex}.md",

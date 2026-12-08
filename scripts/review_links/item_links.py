@@ -48,9 +48,16 @@ _CSS_DECLARATION = re.compile(
     r"""
     (?<![\w#&-])(?:(?:-[a-z]+-)?(?:background(?:-image)?|color|border(?:-[\w-]+)?|outline|fill|stroke
         |column-rule|box-shadow|filter|text-(?:shadow|decoration|emphasis|stroke)|[\w-]+-color)|--[\w-]+)
-    [ \t]*:\s*
-    (?P<values>(?:(?!\b(?:and|or|see|read|item|list|issue)\b|\.(?:\s|$))
-        [\w#\s.,%()+/*~-]|""" + _INLINE_FORMAT + "|" + _CSS_QUOTED_VALUE + r""")*)
+    [ \t]*:
+    (?P<values>(?:
+        --[\w-]+
+        | [ \t,()+/*-]
+        | [0-9]*\.?[0-9]+(?:%|(?:px|em|rem|vh|vw|deg|turn|s|ms)\b)?
+        | \#[0-9a-f]{3,8}(?!\w)
+        | \b(?:none|inset|thin|medium|thick|solid|dashed|dotted|double|transparent|currentcolor)\b
+        | \b(?:url|linear-gradient|radial-gradient|drop-shadow|var|rgb|rgba|hsl|hsla)(?=\()
+        | """ + _INLINE_FORMAT + "|" + _CSS_QUOTED_VALUE + r"""
+    )++)[;}]
     """,
     re.IGNORECASE | re.VERBOSE,
 )
@@ -233,7 +240,8 @@ def _references(markup: str) -> Iterator[ItemReference]:
     if "#" in markup:
         excluded.update(match.start("hash") for match in _NON_ITEM_HASH.finditer(markup))
         for declaration in _CSS_DECLARATION.finditer(markup):
-            excluded.update(match.start() for match in _CSS_HASH.finditer(markup, *declaration.span("values")))
+            if "\n" not in declaration[0] and "\r" not in declaration[0]:
+                excluded.update(match.start() for match in _CSS_HASH.finditer(markup, *declaration.span("values")))
     segments = list(_text_segments(markup))
     spans = _code_spans([run for segment in segments
                          for run in _BACKTICK_RUN.finditer(markup, segment.start, segment.end)])

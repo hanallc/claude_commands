@@ -162,7 +162,7 @@ class UserAction:
         if self.status not in ("open", "done", "withdrawn") or self.completion not in ("manual", "automatic"):
             raise ActionStoreError("Unsupported action status or completion method.")
         try:
-            created = self._time(self.created_at)
+            created = None if self.status == "done" and self.created_at == "" else self._time(self.created_at)
         except ValueError:
             if not allow_invalid_created_at:
                 raise
@@ -312,12 +312,13 @@ class ActionStore:
                     return self._refile_open(existing, record)
             return self._write(record)
 
-    def get(self, key: str) -> UserAction:
+    def get(self, key: str, *, allow_invalid_created_at: bool = False) -> UserAction:
         """Read the action with this key."""
         identity = action_id(key)
         canonical = f"action/{identity}"
         try:
-            record = UserAction.decode((self.folder / f"{identity}.json").read_text(encoding="utf-8"))
+            record = UserAction.decode((self.folder / f"{identity}.json").read_text(encoding="utf-8"),
+                                       allow_invalid_created_at=allow_invalid_created_at)
         except FileNotFoundError:
             raise ActionNotFound(f"Unknown action: {canonical}") from None
         except (OSError, ValueError, TypeError, RecursionError) as error:
@@ -348,7 +349,7 @@ class ActionStore:
             raise ActionStoreError("Provide completion evidence.")
         self.folder.mkdir(parents=True, exist_ok=True)
         with file_lock.exclusive(self.folder / ".lock"):
-            record = self.get(key)
+            record = self.get(key, allow_invalid_created_at=isinstance(clear_revision, str))
             if record.status == "done":
                 return record
             if record.status != "open":

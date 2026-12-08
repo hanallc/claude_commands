@@ -4498,7 +4498,8 @@ def _read_list_question_source(owner: staff.StaffId, filename: str, members: sta
 
 
 @contextmanager
-def _studio_refusal(keeper: staff.StaffId, identity: str, enabled: bool, *, close_moved: bool = False
+def _studio_refusal(keeper: staff.StaffId, identity: str, enabled: bool, *,
+                    close_moved: bool = False, allow_unreadable: bool = False
                     ) -> Generator[update_registration.QuestionRecord | None]:
     prompt = _refusal_prompt(load(keeper, identity)) if enabled else None
     if prompt is None:
@@ -4509,7 +4510,14 @@ def _studio_refusal(keeper: staff.StaffId, identity: str, enabled: bool, *, clos
     owner = staff_id(owner_text, "question owner")
     with update_registration.wrap_question_locks(owner):
         members = staff.snapshot()
-        record = _read_list_question_source(owner, filename, members)
+        try:
+            record = _read_list_question_source(owner, filename, members)
+        except ListError as error:
+            if not allow_unreadable:
+                raise
+            print(f"Studio close {identity}: {error}", file=sys.stderr)
+            yield None
+            return
         if (not isinstance(record, update_registration.QuestionRecord)
                 or "permission_refusals" not in record.item or record.status != "open"
                 or update_registration.staff_question_exchange_id(record.item) != episode):
@@ -9278,19 +9286,25 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
             source = assigned_to.member.name
 
     def save_close(action: CloseWithoutRunSkip | SkipScheduledQuestionRun = CloseWithoutRunSkip.ORDINARY) -> ListItem:
-        studio_refusal = source == PAGE_SOURCE and is_refusal_question(load(keeper, identity))
+        refusal_prompt = _refusal_prompt(load(keeper, identity)) if source == PAGE_SOURCE else None
+        studio_refusal = refusal_prompt is not None
 
         def edit(item: ListItem, moment: datetime) -> ListItem:
             skips_run = isinstance(action, SkipScheduledQuestionRun)
+            if studio_refusal and _refusal_prompt(item) != refusal_prompt:
+                raise ListError("The refusal question changed. Open the item again.")
             if isinstance(action, SkipScheduledQuestionRun):
                 if (item.question_kind is not QuestionItemKind.TO_NATE
                         or item.native_question != NativeQuestionItem(QuestionItemKind.TO_NATE, action.source_key)):
                     raise ListError("The source question changed. Try the close again.")
             if isinstance(item.question_kind, QuestionItemKind):
-                if studio_refusal and is_refusal_question(item):
+                if studio_refusal:
                     _require_question_move(item, QuestionMove.CLOSE_WITHOUT_ANSWER, ItemState.CLOSED)
                     schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
-                    return _closed_item(item, moment, words, source, schedule)
+                    closed = _closed_item(item, moment, words, source, schedule)
+                    if studio_remove and refusal is None and closed.state is ItemState.CLOSED:
+                        closed = _with_marks(closed, closed.marks - {ItemMark.NEEDS_ME})
+                    return closed
                 if studio_remove:
                     raise ListError("You cannot close a question from the Studio.")
                 if item.question_kind is QuestionItemKind.FROM_NATE:
@@ -9330,7 +9344,8 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
             return FieldChange("Closed", fields)
 
         access = AllItems.INCLUDED if isinstance(assigned_to, ListCloseCaller) else assigned_to
-        with _studio_refusal(keeper, identity, studio_refusal, close_moved=True) as refusal:
+        with _studio_refusal(keeper, identity, studio_refusal, close_moved=True,
+                             allow_unreadable=studio_remove) as refusal:
             result = _change(keeper, identity, edit, close_event, source, unread=False, page_action=notice,
                              assigned_to=access, question_move=(QuestionMove.CLOSE_WITHOUT_ANSWER if studio_refusal
                                  else QuestionMove.CLOSE), refusal=refusal)
