@@ -29,7 +29,7 @@ import time
 from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import ExitStack, contextmanager, redirect_stdout, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
 from pathlib import Path, PurePath, PurePosixPath
@@ -175,6 +175,7 @@ class GateProduction(Production):
 
     showrunner: Production
     start_tip: str
+    checkout_notice_attempts: set[str] = field(default_factory=set, init=False, repr=False, compare=False)
 
 
 def showrunner_checkout(production: ProductionDocument) -> Path:
@@ -471,6 +472,7 @@ def start_gate_checkout(production: GateProduction, published_tip: str) -> None:
 
 def advance_showrunner_checkout(production: GateProduction, tip: str) -> None:
     checkout = production.showrunner.checkout
+    before = ""
     try:
         require_merge_branch(production.showrunner)
         branch = f"refs/heads/{production.merge_branch}"
@@ -491,7 +493,15 @@ def advance_showrunner_checkout(production: GateProduction, tip: str) -> None:
             return
     except (Refusal, OSError, ValueError, checkpoint_gate.Stop) as error:
         reason = str(error)
-    checkpoint_gate.report("showrunner checkout", "kept", " ".join(reason.splitlines()))
+    reason = " ".join(reason.splitlines())
+    checkpoint_gate.report("showrunner checkout", "kept", reason)
+    if reason in production.checkout_notice_attempts:
+        return
+    production.checkout_notice_attempts.add(reason)
+    previous = f" at {before[:7]}" if before else ""
+    message = (f"showrunner checkout {checkout} kept{previous} (main is {tip[:7]}): {reason.removesuffix('.')}. "
+               "Clear the cause; the next merge moves it.")
+    send_showrunner_message(production.showrunner.name, production.name, message, "showrunner checkout message")
 
 
 def fast_forward_showrunner_branch(checkout: Path, branch: str, before: str, tip: str) -> None:
@@ -3822,20 +3832,25 @@ def record_handoff_merge(request: ChildHandoffRequest, merge_head: str) -> None:
         print("hand-off ledger: " + str(error).replace("\n", "; "), flush=True)
 
 
-def acknowledge_handoff(request: ChildHandoffRequest, merge_head: str) -> None:
-    script = checkpoint_gate.tool("send.py", session_send.SEND_SCRIPT, "MERGE_CHECKPOINT_SEND")
+def send_showrunner_message(recipient: str, sender: str, message: str, failure_label: str) -> None:
     try:
-        address = child_runner("address", request.child.name)
+        script = checkpoint_gate.tool("send.py", session_send.SEND_SCRIPT, "MERGE_CHECKPOINT_SEND")
+        address = child_runner("address", recipient)
         if not address:
-            raise Refusal(f"no address for {request.child.name}")
-        result = subprocess.run(session_send.send_argv("--to", address, "--from", request.production.name,
-            "--text", f"hand-off {request.checkpoint[:7]} merged as {merge_head[:7]}.",
+            raise Refusal(f"no address for {recipient}")
+        result = subprocess.run(session_send.send_argv("--to", address, "--from", sender,
+            "--text", message,
             "--timeout", "10", send_script=Path(script), python_interpreter=PYTHON,
         ), capture_output=True, text=True, check=False, timeout=15)
         if result.returncode:
             raise Refusal(f"send.py: {failure_detail(result)}")
     except (Refusal, staff.StaffRefused, OSError, ValueError, subprocess.TimeoutExpired) as error:
-        print("hand-off acknowledgment: " + " ".join(str(error).splitlines()), flush=True)
+        print(f"{failure_label}: " + " ".join(str(error).splitlines()), flush=True)
+
+
+def acknowledge_handoff(request: ChildHandoffRequest, merge_head: str) -> None:
+    message = f"hand-off {request.checkpoint[:7]} merged as {merge_head[:7]}."
+    send_showrunner_message(request.child.name, request.production.name, message, "hand-off acknowledgment")
 
 
 def finish_handoff(request: ChildHandoffRequest, merge_head: str) -> None:
