@@ -22,6 +22,7 @@ from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import push_texts, pushover, review, silence
 from scripts.notify.user_action import ActionRequired
+from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import accounts_page
 from scripts.whoami import agent_accounts, note_file, quota_alert, quota_alert_test_support as support, run_out
 
@@ -310,7 +311,8 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.configure_move_models()
         name = support.manual_role_name("producer")
         unused = support.manual_role_name("producer")
-        member = accounts.LiveGroupMember("producer-session", name, "producers", self.root / ".claude2")
+        producer = fixture_member("producer", name=name)
+        member = accounts.LiveGroupMember(producer.current_session, "producer display name", "producers", self.root / ".claude2")
         _ = self.enterContext(mock.patch.object(accounts, "live_group_members", return_value={"producers": [member]}))
         registry = conf.path("models")
         _ = write_registry(registry, {"roles": {f"producer.{unused}.model": "claude:fable:high"}}, update=True)

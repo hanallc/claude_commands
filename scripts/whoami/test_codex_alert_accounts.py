@@ -39,7 +39,8 @@ from scripts.notify.push_texts import RenderedPush, catalog, render_entry
 from scripts.notify.user_action import ActionRequired, NoActionRequired
 from scripts.whoami.credit_accounts_test_support import hold_credit_accounts, set_credits
 from scripts.whoami.quota_alert_test_support import (
-    REGISTRY, complete_worker_moves, save_claude_move_target, worker_mode_broadcasts, write_quota_cli_fixture,
+    REGISTRY, complete_worker_moves, save_claude_move_target, save_default_claude_workers_target,
+    worker_mode_broadcasts, write_quota_cli_fixture,
 )
 
 CURRENT_READING_AGE = timedelta()
@@ -104,6 +105,7 @@ always=director
         registry = conf.path("models")
         _ = write_registry(registry, base_text=REGISTRY)
         write_quota_cli_fixture(registry.with_name("cli.conf"))
+        save_default_claude_workers_target(80, self.now)
         _ = self.enterContext(patch.object(quota_alert, "STATE", self.root / "alerts.json"))
         _ = self.enterContext(patch.object(quota_alert, "recipients", return_value=["director"]))
         _ = self.enterContext(patch.object(quota_alert, "relay", side_effect=self.relay))
@@ -564,6 +566,62 @@ always=director
             self.assertIsInstance(state["fallback"], quota_alert.NoCodexQuotaFallback)
             self.assertEqual(state["episodes"]["codex1"].get("push"), "due")
         self.assertIsInstance(role_map.read_role_map().workers_claude, role_map.DefaultWorkersClaudeAccount)
+
+    def test_due_default_claude_move_checks_the_showrunners_account(self) -> None:
+        save_default_claude_workers_target(0, self.now)
+        source = self.account(1)
+        readings = self.readings(source, self.report(source))
+        head = next_moves.add_next_move("workers", 1, "claude")
+        _ = quota_alert.alert([self.note(1, "active", 1)], self.now, codex_readings=readings)
+        self.assertEqual([push.id for push in self.pushes], ["quota.codex_next_move"])
+        self.assertIn("claude4 has 0% left", self.pushes[0].title)
+        self.assertEqual(next_moves.read_next_moves(), (head,))
+        self.assertIn("direct=codex", registry_view())
+        with quota_alert.state_file() as state:
+            self.assertIsInstance(state["fallback"], quota_alert.NoCodexQuotaFallback)
+
+    def test_claude_move_write_rejects_a_model_change_after_the_quota_check(self) -> None:
+        save_claude_move_target("claude4", 80, self.now, fable=0)
+        _ = write_registry(conf.path("models"), {
+            "claude.agents": {"fable": "high"},
+            "claude.families": {"fable": "fable"},
+        }, update=True)
+        source = self.account(1)
+        head = next_moves.add_next_move("workers", 1, "claude4")
+        write_route = role_map.write_role_map
+        editor_snapshot = models_registry.edit_base(os.environ).environment({})
+
+        def change_model(change: role_map.RoleMapChange | role_map.WorkersClaudeRouteChange) -> None:
+            write_route(change)
+            if isinstance(change, role_map.WorkersClaudeRouteChange) and isinstance(
+                    change.account, role_map.NamedWorkersClaudeAccount):
+                _ = write_registry(conf.path("models"), {"direct.claude": {"impl": "fable:high"}}, update=True)
+
+        with (patch.dict(os.environ, editor_snapshot), patch.object(role_map, "write_role_map", side_effect=change_model)):
+            _ = quota_alert.run_workers_next_moves(self.readings(source, self.report(source)), self.now)
+        self.assertIn("impl=fable:high", registry_view())
+        self.assertIn("direct=codex", registry_view())
+        self.assertEqual(next_moves.read_next_moves(), (head,))
+        self.assertIsInstance(role_map.read_role_map().workers_claude, role_map.DefaultWorkersClaudeAccount)
+        with quota_alert.state_file() as state:
+            self.assertNotIn("pending_switch", state)
+            self.assertIsInstance(state["fallback"], quota_alert.NoCodexQuotaFallback)
+
+    def test_unreadable_refusals_defer_codex_recovery_and_keep_the_alert_pass_running(self) -> None:
+        source = self.account(1)
+        readings = self.readings(source, self.report(source, 2))
+        with quota_alert.state_file() as state:
+            state["no_worker_mode"] = True
+        path = refusals.store_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text("[]")
+        errors = io.StringIO()
+        with (redirect_stderr(errors), patch.object(quota_alert, "token_alerts", return_value=["later timer work"])):
+            log = quota_alert.alert([self.note(1, "active", 1)], self.now, codex_readings=readings)
+        self.assertIn("cannot check Codex recovery refusals", errors.getvalue())
+        self.assertIn("later timer work", log)
+        with quota_alert.state_file() as state:
+            self.assertTrue(state.get("no_worker_mode"))
 
     def test_task_specific_workers_move_uses_the_claude_launch_resolver(self) -> None:
         _ = write_registry(conf.path("models"), {

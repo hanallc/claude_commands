@@ -91,6 +91,7 @@ class ReadCurrentCodexReadings:
 READ_CURRENT_CODEX_READINGS = ReadCurrentCodexReadings()
 UNKNOWN_REFUSAL_WINDOW = refusals.UnknownWindow()
 QUEUED_WORKERS_OUTCOME = "workers wait for their queued move"
+WORKERS_MODELS_CHANGED = "The workers model configuration changed after the quota check."
 QUOTA_TEST_ROLE = "QUOTA_TEST_ROLE"
 
 
@@ -248,10 +249,10 @@ def _credits_pay_after(refusal: refusals.AccountRefusal, readings: CodexAlertPas
     return False
 
 
-def _refusal_blocks_return(readings: CodexAlertPassReadings, selected: agent_accounts.KnownCodexAccount,
-                           now: datetime) -> bool:
+def _refusal_blocks_return(held: Mapping[str, refusals.AccountRefusal], readings: CodexAlertPassReadings,
+                           selected: agent_accounts.KnownCodexAccount, now: datetime) -> bool:
     """An unresolved refusal keeps work off the account until allowance returns or credits pay."""
-    refusal = refusals.load().get(refusals.key("codex", selected.login))
+    refusal = held.get(refusals.key("codex", selected.login))
     return (refusal is not None
             and not refusals.resolved(refusal, _reading_for_account(readings, selected, now), now)
             and not _credits_pay_after(refusal, readings, selected))
@@ -1243,18 +1244,52 @@ def codex_work(assignments: dict[str, str], *, switchable_only: bool = False, te
                  or (not switchable_only and key in profiles and key.startswith("worker.")))]
 
 
-def edit_registry(editor: str, *args: str) -> str | None:
+def _registry_row_digest(text: str) -> str:
+    sections = models_registry.parse_registry(text)
+    rows = sorted((section, key, value) for (section, key), value in registry_rows.values(text).items())
+    return hashlib.sha256(json.dumps((sorted(sections), rows)).encode()).hexdigest()
+
+
+def _store_checked_workers_registry(path: Path, before: str, after: str, description: str, digest: str) -> None:
+    def revalidate(latest: str) -> str:
+        if _registry_row_digest(latest) != digest:
+            raise ValueError(WORKERS_MODELS_CHANGED)
+        return registry_rows.replay(latest, changes, False)
+
+    if _registry_row_digest(before) != digest:
+        raise ValueError(WORKERS_MODELS_CHANGED)
+    changes = registry_rows.changes(before, after)
+    _ = models_registry.save_registry(path, before, after, description, edit_latest=revalidate)
+
+
+def edit_registry(editor: str, *args: str, checked_rows: str = "") -> str | None:
     """Run a validated registry editor and return its failure cause.
 
     The edit is live at once and never waits for main; publish_registry() pushes it later.
     A timeout stops the process group before the caller reads the result.
     """
-    command = ["bash", "-c", f'source "$0" && {editor} "$@"', str(AGENTS), *args]
+    load = 'source "$0" || exit'
+    if checked_rows:
+        # Use the same editor, with a conditional save under the registry lock.
+        load += """
+models_registry_store() {
+    local candidate="$1" status=0
+    "$QUOTA_EDITOR_PYTHON" "$QUOTA_EDITOR_SCRIPT" --store-checked-workers-registry \
+        "$MODELS_REGISTRY_PATH" "$candidate" "$2" "$QUOTA_CHECKED_ROWS" \
+        < <(printf '%s' "$MODELS_REGISTRY_BASE") || status=$?
+    rm -f "$candidate"
+    return "$status"
+}
+"""
+    command = ["bash", "-c", load + f'\n{editor} "$@"', str(AGENTS), *args]
     timeout = conf.read("accounts").whole("quota_edit_timeout_seconds")
     publish = "0" if os.environ.get("MODELS_CONFIG_PUBLISH") == "0" else "later"
     try:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                   env={**os.environ, "MODELS_CONFIG_PUBLISH": publish}, start_new_session=True)
+                                   env={**os.environ, "MODELS_CONFIG_PUBLISH": publish,
+                                        "QUOTA_EDITOR_PYTHON": sys.executable,
+                                        "QUOTA_EDITOR_SCRIPT": str(Path(__file__).resolve()),
+                                        "QUOTA_CHECKED_ROWS": checked_rows}, start_new_session=True)
     except OSError as error:
         return str(error)
     with process:
@@ -1332,7 +1367,8 @@ def _record_claude_switch(state: State, pending: PendingClaudeSwitch, moved: tup
 def switch_to_claude(state: State, note: AgentNote, stamp: str, owner: agent_accounts.KnownCodexAccount, *,
                      hold: CreditsOffHold | ScheduledMoveHold | NoFallbackHold = NO_FALLBACK_HOLD,
                      why: str = "Codex refused work for quota",
-                     claude_account: next_moves.ClaudeWorkersTarget | next_moves.DefaultClaudeAccount = DEFAULT_CLAUDE_ACCOUNT) -> CodexWorkSwitch:
+                     claude_account: next_moves.ClaudeWorkersTarget | next_moves.DefaultClaudeAccount = DEFAULT_CLAUDE_ACCOUNT,
+                     checked: CheckedClaudeWorkersTarget | None = None) -> CodexWorkSwitch:
     """Move Codex assignments to Claude and report what the registry confirms."""
     if "pending_switch" in state:
         return _complete_pending_claude_switch(state, state["pending_switch"])
@@ -1354,7 +1390,8 @@ def switch_to_claude(state: State, note: AgentNote, stamp: str, owner: agent_acc
             route = role_map.NamedWorkersClaudeAccount(claude_account.label, hold.until)
         else:
             route = role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT
-        on_codex = codex_work(registry_assignments(), switchable_only=True)
+        on_codex = (list(checked.assignments) if checked is not None
+                    else codex_work(registry_assignments(), switchable_only=True))
         if on_codex:
             previous_route = role_map.read_role_map().workers_claude
             role_map.write_role_map(role_map.WorkersClaudeRouteChange(route, reason, stamp))
@@ -1362,9 +1399,13 @@ def switch_to_claude(state: State, note: AgentNote, stamp: str, owner: agent_acc
             state["pending_switch"] = PendingClaudeSwitch(owner, stamp, tuple(on_codex), hold,
                 claude_account, cause, reason, f"{trigger} ({account})")
             _write_state(state)
-        error = edit_registry("agents_set_all_assignments", "claude") if on_codex else None
+        error = None
+        if on_codex:
+            error = (edit_registry("agents_set_all_assignments", "claude", checked_rows=checked.registry_digest)
+                     if checked is not None else edit_registry("agents_set_all_assignments", "claude"))
         # The registry, not the exit status, says what moved: one mv writes the whole switch.
-        moved = [key for key, family in registry_assignments().items() if key in on_codex and family == "claude"]
+        if error != WORKERS_MODELS_CHANGED:
+            moved = [key for key, family in registry_assignments().items() if key in on_codex and family == "claude"]
         confirmed = True
     except (OSError, ValueError) as failure:
         error = str(failure)
@@ -1428,10 +1469,15 @@ def _same_family_workers_recovery(readings: CodexAlertPassReadings, now: datetim
     """Check the selected account and move workers to another Codex account if needed."""
     if isinstance(readings.workers, NoWorkersHome):
         return WorkersRecoveryPending(readings)
+    try:
+        held_refusals = refusals.load()
+    except refusals.RefusalsError as error:
+        print(f"quota-alert: cannot check Codex recovery refusals: {error}", file=sys.stderr)
+        return WorkersRecoveryPending(readings)
     selected = readings.selected_account
     selected_can_work = isinstance(codex_can_work(selected_codex_report(readings, now), now, agent_accounts.codex_credits_setting(readings.workers.label)), CodexWorkAvailable)
     if isinstance(selected, agent_accounts.KnownCodexAccount):
-        selected_can_work = selected_can_work and not _refusal_blocks_return(readings, selected, now)
+        selected_can_work = selected_can_work and not _refusal_blocks_return(held_refusals, readings, selected, now)
     if not selected_can_work:
         if workers_entry_pending():
             return WorkersRecoveryPending(readings)
@@ -1460,7 +1506,7 @@ def _same_family_workers_recovery(readings: CodexAlertPassReadings, now: datetim
             readings = CodexAlertPassReadings(accounts.CodexWorkersAccount(chosen.label, chosen.dir),
                 agent_accounts.codex_account(chosen.dir), readings.checked_homes)
     selected = readings.selected_account
-    if isinstance(selected, agent_accounts.KnownCodexAccount) and _refusal_blocks_return(readings, selected, now):
+    if isinstance(selected, agent_accounts.KnownCodexAccount) and _refusal_blocks_return(held_refusals, readings, selected, now):
         return WorkersRecoveryPending(readings)
     if isinstance(readings.workers, NoWorkersHome):
         return WorkersRecoveryPending(readings)
@@ -1626,6 +1672,7 @@ class ClaudeMoveCoverage:
 def claude_move_model_families(group: accounts.ClaudeGroup) -> frozenset[refusals.ModelFamily | refusals.UnknownFamily]:
     """Use the restart model for each producer in the move."""
     from scripts.accounts import accounts
+    from scripts.production import staff
 
     if group != "producers":
         return accounts.group_model_families(group)
@@ -1633,9 +1680,16 @@ def claude_move_model_families(group: accounts.ClaudeGroup) -> frozenset[refusal
         members = accounts.live_group_members()[group]
         configuration = models_registry.launch_snapshot()
         known = refusals.registry_families(models_registry.parse_registry(configuration.text))
-        names = tuple(dict.fromkeys(member.name for member in members)) or ("",)
+        names: set[str] = set()
+        if members:
+            owners = staff.local_snapshot()
+            for member in members:
+                owner = owners.by_current_session(member.session_id)
+                if owner is None or owner.kind != "producer":
+                    raise ValueError(f"no staff owner for producer session {member.session_id}")
+                names.add(owner.name)
         settings = (models_registry.producer_launch_settings(name=name, configuration=configuration)
-                    for name in names)
+                    for name in sorted(names) or [""])
         return frozenset(refusals.model_family(profile.model, known) for profile in settings if profile.kind == "claude")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"quota-alert: cannot resolve producer move models: {error}", file=sys.stderr)
@@ -1894,6 +1948,9 @@ def check_claude_move_targets(label: str, fallbacks: tuple[str, ...], current: s
     """Check targets in queue order. Only the runner supplies a refresh after a reset."""
     from scripts.accounts import accounts
 
+    if refusals.UNKNOWN_FAMILY in families:
+        return tuple((candidate, TargetAccountUnavailable("the move model is unknown"))
+                     for candidate in (label, *fallbacks))
     try:
         held_refusals = refusals.load()
     except refusals.RefusalsError as error:
@@ -2025,13 +2082,31 @@ def _check_codex_move_target(label: str, threshold: float, readings: CodexAlertP
     return target_readings
 
 
-def _check_claude_workers_target(label: str, now: datetime) -> accounts.TargetCanWork | BlockedHeadReason:
+@dataclass(frozen=True)
+class CheckedClaudeWorkersTarget:
+    assignments: tuple[str, ...]
+    registry_digest: str
+
+
+def _claude_workers_target_label(target: next_moves.ClaudeWorkersTarget | next_moves.DefaultClaudeAccount
+                                 ) -> str | TargetAccountUnavailable:
+    from scripts.accounts import accounts
+
+    if isinstance(target, next_moves.ClaudeWorkersTarget):
+        return target.label
+    try:
+        return accounts.current_move_account("showrunners")
+    except (OSError, ValueError) as error:
+        return TargetAccountUnavailable(str(error))
+
+
+def _check_claude_workers_target(label: str, now: datetime) -> CheckedClaudeWorkersTarget | BlockedHeadReason:
     from scripts.accounts import accounts
 
     try:
-        configuration = models_registry.launch_snapshot()
+        configuration = models_registry.current_launch_snapshot()
         sections = models_registry.parse_registry(configuration.text)
-        assignments = registry_assignments(text=configuration.text)
+        assignments = sections.get("assignments", {})
         switched = codex_work(assignments, switchable_only=True, text=configuration.text)
         tasks: set[tuple[str, str]] = set()
         for assignment in switched:
@@ -2053,23 +2128,26 @@ def _check_claude_workers_target(label: str, now: datetime) -> accounts.TargetCa
     stale_after = timedelta(minutes=accounts.read_account_settings().whole("usage_stale_minutes"))
     checked = check_claude_move_targets(label, (), "", 0, next_moves.QuotaMeasure.ALL_MODELS,
                                        families, now, stale_after)
-    return accounts.TargetCanWork() if isinstance(checked, str) else checked[0][1]
+    if not isinstance(checked, str):
+        return checked[0][1]
+    return CheckedClaudeWorkersTarget(tuple(switched), _registry_row_digest(configuration.text))
 
 
 def _workers_reminder_problem(head: next_moves.WorkersMove, current: str,
                               readings: CodexAlertPassReadings | None, now: datetime) -> str | None:
-    from scripts.accounts import accounts
-
     target = next_moves.target_label(head)
     if target == current:
         return _reminder_target_problem(target, TargetIsCurrentAccount())
     if isinstance(head.to, next_moves.WorkersToClaude):
-        if isinstance(head.to.account, next_moves.DefaultClaudeAccount):
-            return "the Claude target account depends on the caller"
-        capacity = _check_claude_workers_target(target, now)
+        label = _claude_workers_target_label(head.to.account)
+        if isinstance(label, TargetAccountUnavailable):
+            return _reminder_target_problem(target, label)
+        capacity = _check_claude_workers_target(label, now)
+        if isinstance(capacity, CheckedClaudeWorkersTarget):
+            return None
         if isinstance(capacity, TargetAccountUnavailable) and capacity.reason == "the workers model is unknown":
-            return f"{target}: {capacity.reason}"
-        return None if isinstance(capacity, accounts.TargetCanWork) else _reminder_target_problem(target, capacity)
+            return f"{label}: {capacity.reason}"
+        return _reminder_target_problem(label, capacity)
     if readings is None:
         return _reminder_target_problem(target, TargetReadingUnavailable(NoTargetReading()))
     checked = _check_codex_move_target(target, head.at_percent, readings, now)
@@ -2318,11 +2396,11 @@ def _workers_next_move_pass(readings: CodexAlertPassReadings, now: datetime) -> 
                 stamp = now.isoformat(timespec="seconds")
                 why = f"auto: {entry.id}"
                 if isinstance(entry.to, next_moves.WorkersToClaude):
-                    if isinstance(entry.to.account, next_moves.ClaudeWorkersTarget):
-                        capacity = _check_claude_workers_target(entry.to.account.label, now)
-                        if not isinstance(capacity, accounts.TargetCanWork):
-                            _workers_head_blocked(entry, capacity, now)
-                            continue
+                    label = _claude_workers_target_label(entry.to.account)
+                    capacity = label if isinstance(label, TargetAccountUnavailable) else _check_claude_workers_target(label, now)
+                    if not isinstance(capacity, CheckedClaudeWorkersTarget):
+                        _workers_head_blocked(entry, capacity, now)
+                        continue
                     reset = report.weekly_reset
                     if reset is None or reset.tzinfo is None or reset <= now:
                         continue
@@ -2334,7 +2412,7 @@ def _workers_next_move_pass(readings: CodexAlertPassReadings, now: datetime) -> 
                                 and isinstance(fallback.hold, ScheduledMoveHold) and now < fallback.hold.until):
                             continue
                         result = switch_to_claude(state, note, stamp, owner, hold=ScheduledMoveHold(reset), why=why,
-                                                  claude_account=entry.to.account)
+                                                  claude_account=entry.to.account, checked=capacity)
                         journal_ready = "pending_routing" not in state
                     if not journal_ready:
                         return WorkersNextMovePass(readings, moves.UnreadableMoveJournal(), journal)
@@ -4463,6 +4541,13 @@ def notice(here: Callable[[], str | None] = current_session) -> str | None:
 
 
 def main() -> None:
+    if len(sys.argv) == 6 and sys.argv[1] == "--store-checked-workers-registry":
+        _, _, registry, candidate, description, digest = sys.argv
+        try:
+            _store_checked_workers_registry(Path(registry), sys.stdin.read(), Path(candidate).read_text(), description, digest)
+        except (OSError, ValueError) as error:
+            sys.exit(str(error))
+        return
     match sys.argv[1:2]:
         case ["notice"] if len(sys.argv) == 2:
             if text := notice():

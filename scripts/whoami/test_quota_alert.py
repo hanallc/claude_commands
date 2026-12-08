@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import fcntl
 import json
 import os
@@ -14,6 +15,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stdout
 from collections.abc import Generator
+from dataclasses import replace
 from threading import Event
 from datetime import datetime, timedelta
 from io import StringIO
@@ -32,7 +34,7 @@ from scripts.production import codex_hard_stop, showrunners, staff
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, write_process
 from scripts.production.staff_test_support import fixture_member, fixture_session, fixture_worker
 from scripts.whoami import agent_accounts
-from scripts.whoami.agent_accounts import Quota, Report
+from scripts.whoami.agent_accounts import CodexHomeSource, Quota, Report
 from scripts.whoami import usage_store
 from scripts.whoami.agent_notes import local_reset
 from scripts.whoami.quota_alert import registry_assignments
@@ -784,7 +786,7 @@ always=always-there
         self.assertEqual(len(self.noted), 2)
         self.assertEqual(self.sent, [])
 
-    def test_workers_self_target_keeps_the_low_reminder_due_without_pushing_a_fallback(self) -> None:
+    def test_workers_self_target_sends_one_reminder_and_keeps_the_move(self) -> None:
         config = quota_alert.load_config()
         config["threshold_percent"] = 2
         write_settings(config)
@@ -792,13 +794,12 @@ always=always-there
         note = self.note("codex1.md", "active", "2")
         for minute in (0, 2, 32):
             _ = self.alert([note], self.now + timedelta(minutes=minute))
-        self.assertEqual(quota_alert.codex_next_move_push(note, now=self.now),
-                         quota_alert.QuotaStatusNote("codex1", "the queued next entry targets the current account"))
-        self.assertEqual(self.noted, [])
+        self.assertEqual([push.id for push in self.noted], ["quota.codex_next_move"])
+        self.assertIn("codex1 is the current account", self.noted[0].title)
         self.assertEqual(self.sent, [])
         self.assertEqual(next_moves.read_next_moves(), (entry,))
         with quota_alert.state_file() as state:
-            self.assertEqual(state["episodes"]["codex1"].get("push"), "due")
+            self.assertEqual(state["episodes"]["codex1"].get("push"), self.now.isoformat(timespec="seconds"))
 
     def test_no_worker_mode_that_stays_on_repeats_the_worker_stop_after_the_wait(self) -> None:
         launched: list[list[str]] = []
@@ -829,14 +830,41 @@ always=always-there
         for arguments in stops:
             self.assertIn(f"--unit={quota_alert.WORKER_STOP_UNIT}", arguments)
 
-    def test_runnable_workers_entry_keeps_the_reminder_due_until_removed(self) -> None:
+    def test_unavailable_workers_target_sends_one_reminder_before_removal(self) -> None:
         config = quota_alert.load_config()
         config["threshold_percent"] = 2
         write_settings(config)
         _ = next_moves.add_next_move("workers", 1, "codex2")
         note = self.note("codex1.md", "active", "2")
         _ = self.alert([note], self.now)
+        self.assertEqual([push.id for push in self.noted], ["quota.codex_next_move"])
+        self.assertIn("codex2 is unavailable", self.noted[0].title)
+        next_moves.remove_next_move("workers", next_moves.GroupPosition(1))
+        _ = self.alert([note], self.now + timedelta(minutes=2))
+        self.assertEqual(len(self.noted), 1)
+        self.assertEqual(self.sent, [])
+
+    def test_runnable_workers_entry_keeps_the_reminder_due_until_removed(self) -> None:
+        config = quota_alert.load_config()
+        config["threshold_percent"] = 2
+        write_settings(config)
+        entry = next_moves.add_next_move("workers", 1, "codex2")
+        note = self.note("codex1.md", "active", "2")
+        login = "next@example.invalid"
+        home = self.root / ".codex2"
+        home.mkdir()
+        claims = base64.urlsafe_b64encode(json.dumps({"email": login}).encode()).decode().rstrip("=")
+        _ = (home / "auth.json").write_text(json.dumps({"tokens": {"id_token": f"header.{claims}.signature"}}))
+        _ = self.note("codex2.md", "inactive", "80", login=login)
+        reset = self.now + timedelta(days=1)
+        report = Report("Codex", email=login, source=CodexHomeSource(home), quotas=[Quota("Weekly", 20, reset)],
+                        five_hour=Quota("5-hour", 20, reset))
+        readings = self.alert_readings([note], self.now)
+        readings = replace(readings, checked_homes=(*readings.checked_homes,
+            quota_alert.CodexHomeReading(home, report, self.now)))
+        _ = quota_alert.alert([note], self.now, codex_readings=readings)
         self.assertEqual((self.noted, self.sent), ([], []))
+        self.assertEqual(next_moves.read_next_moves(), (entry,))
         with quota_alert.state_file() as state:
             self.assertEqual(state["episodes"]["codex1"].get("push"), "due")
         next_moves.remove_next_move("workers", next_moves.GroupPosition(1))
@@ -1145,9 +1173,9 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
         _ = next_moves.add_next_move("workers", 1, "claude")
         edited = False
 
-        def edit_then_stop_on_read(editor: str, *arguments: str) -> str | None:
+        def edit_then_stop_on_read(editor: str, *arguments: str, checked_rows: str = "") -> str | None:
             nonlocal edited
-            result = self.edit_assignments(editor, *arguments)
+            result = self.edit_assignments(editor, *arguments, checked_rows=checked_rows)
             edited = True
             return result
 

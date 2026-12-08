@@ -589,6 +589,8 @@ Only the head of each group can run.
 An unavailable target remains queued and blocks later entries.
 The watcher checks for current weekly or 5-hour zero again before it records the destination.
 An automatic target for a group that launches Fable also needs room in the saved Fable window.
+An unknown launch model blocks the queued move.
+Producer moves resolve the staff owner by session ID and use that owner's restart model.
 If a required weekly reset has passed, the watcher claims a usage read for the checked target account.
 Fable groups check both the all-model weekly reset and the Fable weekly reset.
 The reader checks the sign-in before it claims usage.
@@ -629,7 +631,10 @@ The Mac forwards edits instead of maintaining a second queue.
 Without a queued workers move, a quota refusal can select another Codex account when the workers account cannot work.
 Credit policy determines whether an exhausted account can continue.
 Worker assignment fallback to Claude remains separate from the selected Codex account.
+For a queued default Claude move, the quota pass checks the showrunners account before it starts the hold.
+The registry writer checks the saved model rows again while it holds the write lock.
 Routing returns only when the selected Codex account can work and its refusal has resolved.
+An unreadable refusal store defers Codex recovery and lets the alert pass continue.
 An owned workers refusal checks `codex_can_work` before it selects another account or routes work to Claude.
 Remaining allowance or a positive balance with credits on keeps the current account working.
 Login faults and refusals from other homes never route workers to Claude or start no-worker mode.

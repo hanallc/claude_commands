@@ -89,6 +89,11 @@ def save_claude_move_target(label: str, left: float | None, at: datetime, *, fab
     store_usage("Claude", login, quota)
 
 
+def save_default_claude_workers_target(left: float, at: datetime) -> None:
+    save_claude_move_target("claude4", left, at)
+    role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude4", "fixture", at.isoformat()))
+
+
 REAL_RECIPIENTS = quota_alert.recipients
 REAL_TELL_USER = quota_alert.tell_user
 REAL_RELAY = quota_alert.relay
@@ -812,6 +817,7 @@ class CodexRerunFixture(CodexZeroEpisodeFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
+        save_default_claude_workers_target(80, self.now)
         _ = (self.root / "rerun-assignments.json").write_text(json.dumps({
             "direct": "codex", "design_roles": "codex", "cli": "claude"}))
         _ = self.enterContext(mock.patch.object(quota_alert, "registry_assignments", side_effect=self.read_assignments))
@@ -843,7 +849,8 @@ class CodexRerunFixture(CodexZeroEpisodeFixture):
     def read_assignments(self) -> dict[str, str]:
         return cast(dict[str, str], json.loads((self.root / "rerun-assignments.json").read_text()))
 
-    def edit_assignments(self, editor: str, *arguments: str) -> str | None:
+    def edit_assignments(self, editor: str, *arguments: str, checked_rows: str = "") -> str | None:
+        del checked_rows
         assignments = self.read_assignments()
         if editor == "agents_set_all_assignments":
             assignments = {key: arguments[0] if family in ("codex", "claude") else family

@@ -2980,12 +2980,19 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(next_moves.read_next_moves(), ())
 
     def test_automatic_producer_move_uses_the_inherited_source_and_saves_its_own_selection(self) -> None:
+        self.write_models()
         path = self.groups(showrunners="claude1")
         owner = self.owner("producer")
         self.reading(SOURCE_LOGIN, 1)
         self.next_entries(self.low_rule("producers-low", group="producers"))
         member = accounts.LiveGroupMember(owner["session_id"], owner["name"], "producers", accounts.account_dir("claude1"))
-        with patch.object(accounts, "live_group_members", return_value={"units": [], "showrunners": [], "producers": [member]}):
+        row = staff.StaffRow(staff.StaffId("producer"), "producer", owner["name"], staff.StaffRoot(),
+                             current_session=staff.StaffId(owner["session_id"]))
+        record = replace(self.membership(), rows=(*self.membership().rows, row))
+        with (patch.object(staff, "local_snapshot", return_value=record),
+              patch.object(models_registry, "producer_launch_settings",
+                           return_value=models_registry.LaunchSettings("claude", "opus", "high", "")),
+              patch.object(accounts, "live_group_members", return_value={"units": [], "showrunners": [], "producers": [member]})):
             _ = self.cli()
         self.assertEqual(stored_group_labels(path),
                          {"units": "claude1", "showrunners": "claude1", "producers": "claude2"})
@@ -2993,6 +3000,21 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(next_moves.read_next_moves(), ())
         self.assertEqual(role_map.recorded_auto_moves(accounts.roles_history_file()),
                          role_map.RecordedAutoMoves(frozenset({"producers-low"})))
+
+    def test_automatic_producer_move_blocks_when_the_restart_model_is_unknown(self) -> None:
+        self.write_models()
+        path = self.groups(showrunners="claude1")
+        _ = self.owner("producer")
+        self.reading(SOURCE_LOGIN, 1)
+        head = self.low_rule("producers-low", group="producers")
+        self.next_entries(head)
+        with (patch.object(accounts, "live_group_members", return_value={"producers": []}),
+              patch.object(models_registry, "producer_launch_settings", side_effect=ValueError("unknown fixture model"))):
+            _ = self.cli()
+        self.assertEqual(stored_group_labels(path)["showrunners"], "claude1")
+        self.assertEqual(self.moves.calls, [])
+        self.assertEqual(next_moves.read_next_moves(), (head,))
+        self.assertIn("the move model is unknown", self.head_deliveries[-1][0].text)
 
     def family_transcript(self, identity: str, *entries: Mapping[str, object]) -> Path:
         path = self.home / ".claude/projects/fixture" / f"{identity}.jsonl"
@@ -3224,7 +3246,11 @@ class RefusalWatchTests(unittest.TestCase):
         members: dict[accounts.ClaudeGroup, list[accounts.LiveGroupMember]] = {"units": [],
             "showrunners": [accounts.LiveGroupMember(runner["session_id"], runner["name"], "showrunners", accounts.account_dir("claude1"))],
             "producers": [accounts.LiveGroupMember(producer["session_id"], producer["name"], "producers", accounts.account_dir("claude1"))]}
-        with patch.object(accounts, "live_group_members", return_value=members):
+        row = staff.StaffRow(staff.StaffId("producer"), "producer", producer["name"], staff.StaffRoot(),
+                             current_session=staff.StaffId(producer["session_id"]))
+        record = replace(self.membership(), rows=(*self.membership().rows, row))
+        with (patch.object(staff, "local_snapshot", return_value=record),
+              patch.object(accounts, "live_group_members", return_value=members)):
             _ = self.cli()
         self.assertEqual(stored_group_labels(path), {"units": "claude1", "showrunners": "claude2", "producers": "claude1"})
         self.assertEqual(self.moves.calls, [MoveCall("runner", "claude2", "claude1 at 1%")])
