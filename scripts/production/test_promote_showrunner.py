@@ -927,6 +927,47 @@ class PromoteShowrunnerTests(unittest.TestCase):
     def test_promotion_uses_the_destination_showrunner_code_mode(self) -> None:
         self.check_promotion_takeover()
 
+    def test_promotion_of_code_mode_unit_without_a_setting_starts_in_ordinary_mode(self) -> None:
+        from scripts.agents import code_mode, member_launch
+        from scripts.lib.test_models_registry import write_registry
+
+        self.native_unit()
+        selected = self.ready_showrunner_account()
+        self.unit_account = selected
+        row = staff.by_current_session(SESSION)
+        assert row is not None
+        self.staff.pane("fixture:parent/demo-unit", session_id=SESSION, environment={code_mode.CODE_MODE_ENV: "1"})
+        source = selected.dir / "projects" / "fixture" / f"{SESSION}.jsonl"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(source, '{"type":"repl-mode","replMode":true}\n')
+        registry = write_registry(self.root / "models.conf")
+        configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label(selected.label, "claude"),
+            member_launch.ModelId("opus"), member_launch.Effort("high"), selected.dir)
+
+        def start(_server: str, _target: herdr.NewTab, prepared: herdr.PreparedAgentEnvironment,
+                  _kind: str, arguments: list[str], opening: herdr.OpeningPrompt, _timeout: int,
+                  **_options: object) -> herdr.AgentLaunched:
+            self.assertNotIn(code_mode.CODE_MODE_ENV, prepared.env)
+            self.assertEqual(arguments[arguments.index("--resume") + 1], SESSION)
+            self.assertIn("--remote-control", arguments)
+            assert isinstance(opening.transcript, herdr.SessionTranscript)
+            _ = opening.before_prompt(opening.transcript)
+            return herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(UTC)))
+
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              mock.patch.object(add_showrunner, "main", START_SHOWRUNNER),
+              mock.patch.object(add_showrunner, "showrunner_appeared", return_value=True),
+              mock.patch.object(member_launch, "configured_launch", return_value=configured),
+              mock.patch.object(herdr, "start_server"),
+              mock.patch.object(herdr, "launch_prepared_agent", side_effect=start) as launched,
+              mock.patch.object(showrunners, "main", return_value=0)):
+            code, output, errors = self.run_main()
+        self.assertEqual(code, 0, output + errors)
+        launched.assert_called_once()
+        current = staff.by_id(row.id)
+        assert current is not None
+        self.assertEqual((current.kind, current.current_session), ("showrunner", SESSION))
+
     def test_promotion_retries_a_takeover_when_the_bind_fails(self) -> None:
         self.check_promotion_takeover(bind_fails=True)
 
