@@ -7048,7 +7048,7 @@ with (patch.object(conf, 'read', read_config),
             result = first_step.run_gate_with_placement(run, path, fixture.request, place)
         self.assertEqual(attempts, [('mac-linux', 79), ('natedev', 1)], result.stderr)
         self.assertEqual(result.returncode, 1)
-        self.assertIn('basedpyright: RED\ntype-check venv missing:', output.getvalue())
+        self.assertIn('basedpyright: RED\n  type-check venv missing:', output.getvalue())
         self.assertIn(str(missing), output.getvalue())
         refusal = wire.parse_request(fixture.report_file.read_bytes())
         assert isinstance(refusal, wire.ClaimFailure), refusal

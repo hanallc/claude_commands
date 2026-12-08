@@ -1853,12 +1853,12 @@ gate.run_gate_suites = fail_suites
         self.assertIn("alpha fixture failure output", run.time_limit_report)
         self.assertIn("beta fixture failure output", run.time_limit_report)
         lines = output.getvalue().splitlines()
-        failure = lines.index("alpha fixture failure output")
+        failure = lines.index("  alpha fixture failure output")
         self.assertLess(failure, lines.index("Starting module: beta/test_first.py"))
-        self.assertIn("beta fixture failure output", lines)
+        self.assertIn("  beta fixture failure output", lines)
         pending = lines.index("--- gamma/test_first.py exit=124 ---")
-        self.assertEqual(lines[pending + 1], "did not start before the time limit")
-        self.assertEqual(lines.count("did not start before the time limit"), 1, lines)
+        self.assertEqual(lines[pending + 1], "  did not start before the time limit")
+        self.assertEqual(lines.count("  did not start before the time limit"), 1, lines)
 
     @gate_suites("hooks")
     def test_gate_module_uses_private_temp_and_drops_the_caller_session(self) -> None:

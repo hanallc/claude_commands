@@ -333,12 +333,12 @@ def build_seconds(lines: list[str]) -> tuple[float | None, float | None, float |
     return (round(sum(cargo), 3) if cargo else None), mend_check, mend
 
 
-def diagnostics(lines: list[str]) -> tuple[int, int]:
+def diagnostics(lines: list[str], *, strip_gate_indent: bool = False) -> tuple[int, int]:
     """Distinct warnings and errors: a diagnostic cargo repeats for each target counts once."""
     seen: set[tuple[str, str, str]] = set()
     for index, line in enumerate(lines):
-        # The gate adds two spaces to each line of module output.
-        line = line.removeprefix("  ")
+        if strip_gate_indent:
+            line = line.removeprefix("  ")
         match = DIAGNOSTIC.match(line)
         if not match or NOT_DIAGNOSTIC.search(line):
             continue
@@ -489,7 +489,7 @@ def log_facts(step: str, *output: str, trust_nextest_status: bool = True) -> Log
     names = [match.group("crate") for line in lines if (match := CRATE.match(line))]
     facts["compiled_crate_names"] = names
     facts["crates_compiled"] = len(names)
-    facts["warnings"], facts["errors"] = diagnostics(lines)
+    facts["warnings"], facts["errors"] = diagnostics(lines, strip_gate_indent=step == "gate.py")
     results = test_results(lines)
     rows, summaries = results.timing_rows, results.summaries
     if step == "nextest":

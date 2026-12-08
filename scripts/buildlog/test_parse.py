@@ -186,6 +186,7 @@ class FixtureTests(unittest.TestCase):
             "--- fixture/test_module.py exit=1 ---\n"
             "  error[E0308]: mismatched types\n"
             "    --> src/lib.rs:4:8\n"
+            "    error: text already indented in the module\n"
             "  warning: unused variable\n"
             "    --> src/lib.rs:6:5\n"
             "--- end module failure ---\n"
@@ -196,6 +197,20 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(result["errors"], 1)
         self.assertEqual(result["warnings"], 1)
         self.assertIsNone(result["sweep_freed_bytes"])
+
+    def test_nextest_leaves_indented_test_output_out_of_diagnostics(self) -> None:
+        text = (
+            "warning: unused variable\n"
+            "        FAIL [   0.003s] (1/1) alpha tests::fails\n"
+            "  stderr ───\n"
+            "  error: text from the test\n"
+            "  warning: more text from the test\n"
+            "     Summary [   0.003s] 1 test run: 0 passed, 1 failed, 0 skipped\n"
+        )
+        result = parse.log_facts("nextest", text)
+        self.assertEqual(result["errors"], 0)
+        self.assertEqual(result["warnings"], 1)
+        self.assertEqual(result["tests_failed"], 1)
 
     def test_doc(self) -> None:
         result = facts("doc", "doc")
