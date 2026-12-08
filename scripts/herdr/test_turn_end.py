@@ -686,23 +686,90 @@ class TurnEndTests(unittest.TestCase):
                 def account_at(home: Path) -> agent_accounts.KnownCodexAccount | agent_accounts.UnknownCodexAccount:
                     return account if home == account_home else agent_accounts.UnknownCodexAccount(home, "fixture has no sign-in")
 
-                with (patch.object(quota_alert, "blocked", return_value=["workers moved"]) as blocked,
+                result = (quota_alert.RefusalNotHandled(["director relay failed"]) if shared_sessions
+                          else quota_alert.RefusalRecordedAndRouted(["workers moved"]))
+                with (patch.object(quota_alert, "blocked", return_value=result) as blocked,
                       patch.object(agent_accounts, "codex_account", side_effect=account_at),
-                      patch.dict(os.environ, {"CODEX_HOME": str(Path.home() / ".codex") if shared_sessions else str(account_home)}),
+                      patch.dict(os.environ, {"QUOTA_TEST_ROLE": "",
+                                             "CODEX_HOME": str(Path.home() / ".codex") if shared_sessions else str(account_home)}),
                       patch.object(note_file, "read_notes", return_value=iter(()))):
                     self.assertEqual(turn_end.report_quota_refusals(), [])
                     # A later refusal in the same pass sends no second notice.
-                    for timestamp, expected in ((refused_at, ["workers moved"]), ("2026-11-10T19:35:00+00:00", [])):
+                    for timestamp, expected in ((refused_at, result.lines), ("2026-11-10T19:35:00+00:00", [])):
                         with worker_admission.transcript_source(row, backend).open("a", encoding="utf-8") as stream:
                             _ = stream.write(json.dumps({"type": "event_msg", "timestamp": timestamp, "payload": {
                                 "type": "task_complete", "last_agent_message": None, "error": {
                                     "message": "You’ve hit your usage limit. Try again at Nov 15th, 2026 1:34 PM.",
                                     "codex_error_info": "usage_limit_exceeded"}}}) + "\n")
                         self.assertEqual(turn_end.report_quota_refusals(), expected)
+                        self.assertTrue(worker_panes.worker_pass(row, self.case.run_dir).get("quota_refusal"))
                         self.assertEqual(turn_end.report_quota_refusals(), [])
                 blocked.assert_called_once_with([], account, window=refusals.UnknownWindow(),
                     refused_at=quota_alert.RefusedAt(datetime.fromisoformat(refused_at)),
                     stopped=quota_alert.StoppedWorker(str(self.case.fixture.parent.current_session), row.name))
+
+    def test_manual_quota_refusal_retries_the_same_entry_until_relay_accepts(self) -> None:
+        root = self.case.fixture.root
+        name = f"i1716-{uuid4().hex[:8]}-1-impl"
+        _ = write_registry(root / "conf/models.conf", {"assignments": {"direct": "codex"}})
+        _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/accounts.conf",
+                                     root / "conf/accounts.conf")
+        self.case.agent.finish_after = 1
+        self.assertIs(self.case.dispatch(name), worker.DispatchSubmission.SUBMITTED)
+        row = self.case.agent.row(self.case.agent.submitted[-1][0])
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        account = agent_accounts.KnownCodexAccount(backend.codex_home, "worker@example.invalid", "codex1")
+        refused_at = datetime.fromisoformat("2026-11-10T19:30:00+00:00")
+        refusal = refusal_watch.TranscriptRefusal("fixture-manual-refusal", quota_alert.RefusedAt(refused_at),
+                                                  refusals.KnownWindow("weekly"), "Weekly limit")
+        no_workers = agent_accounts.NoWorkersHome("fixture has no workers home reading")
+        readings = quota_alert.CodexAlertPassReadings(no_workers, no_workers, ())
+        run = self.case.run_dir
+        recipient = f"session:{self.case.fixture.parent.current_session}"
+        relay_keys: list[str | None] = []
+
+        def queue_relay(command: list[str], *, input: str, **_options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(command[command.index("--to") + 1], recipient)
+            self.assertIn("--once-per-key", command)
+            key = command[command.index("--key") + 1] if "--key" in command else None
+            relay_keys.append(key)
+            send.enqueue(send.Message(recipient, "quota_alert", "", input, key), "fixture director offline", refused_at)
+            if len(relay_keys) == 1:
+                raise subprocess.TimeoutExpired(command, 1)
+            return subprocess.CompletedProcess(command, 1, "QUEUED: fixture director offline\n", "")
+
+        with (patch.dict(os.environ, {"QUOTA_TEST_ROLE": name}),
+              patch.object(refusal_watch, "transcript_refusal", return_value=refusal) as transcript,
+              patch.object(agent_accounts, "codex_account", return_value=account),
+              patch.object(note_file, "read_notes", return_value=[]),
+              patch.object(quota_alert, "resolve_codex_readings", return_value=readings),
+              patch.object(quota_alert, "_save_codex_readings"),
+              patch.object(quota_alert, "_finish_workers_transitions"),
+              patch.object(quota_alert, "workers_entry_pending", return_value=False),
+              patch.object(quota_alert, "STATE", root / "quota-alert.json"),
+              patch.object(send, "STATE", root / "message-state"),
+              patch("scripts.whoami.quota_alert.subprocess.run", side_effect=queue_relay),
+              patch.object(refusals, "stored_reading", return_value=refusals.NoWindow()),
+              patch.object(refusals, "store_file", return_value=root / "refusals.json")):
+            queue = send.queue_for(recipient)
+            first = turn_end.report_quota_refusals()
+            self.assertIn("timed out", first[0])
+            self.assertNotIn("quota_refusal", worker_panes.worker_pass(row, run))
+            saved = refusals.load()
+            self.assertEqual(len(saved), 1)
+            queued, = send.read_queue(queue)
+
+            second = turn_end.report_quota_refusals()
+            self.assertIn("QUEUED: fixture director offline", second[0])
+            self.assertEqual(worker_panes.worker_pass(row, run)["quota_refusal"], refusal.entry_id)
+            self.assertEqual(send.read_queue(queue), [queued])
+            expected_key = f"quota-refusal:{name}:{refused_at.isoformat()}"
+            self.assertEqual(queued["key"], expected_key)
+            self.assertEqual(relay_keys, [expected_key, expected_key])
+            self.assertEqual(turn_end.report_quota_refusals(), [])
+            self.assertEqual(refusals.load(), saved)
+            self.assertEqual(transcript.call_count, 2)
 
     def test_a_codex_worker_fable_weekly_refusal_keeps_its_window(self) -> None:
         root = self.case.fixture.root
