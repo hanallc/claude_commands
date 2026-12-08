@@ -400,8 +400,8 @@ class MergeGateTypesTests(GateSuitesFixture):
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.git(self.origin, "rev-parse", "integration"))
         self.assertEqual(self.git(self.checkout, "status", "--porcelain"), "")
 
-    def run_types_only(self) -> subprocess.CompletedProcess[str]:
-        arguments = ["--types-only", "--repo", str(self.checkout), "--merge-branch", "integration"]
+    def run_types_only(self, *extra: str) -> subprocess.CompletedProcess[str]:
+        arguments = ["--types-only", "--repo", str(self.checkout), *extra]
         with mock.patch.object(gate, "nightly_owner", return_value="fixture-showrunner"):
             return invoke_cli(gate, lambda: gate.main(arguments), arguments,
                               self.environment, self.root, environment_lock=self.admission.loop_access)
@@ -423,7 +423,7 @@ class MergeGateTypesTests(GateSuitesFixture):
         self.write(self.state / "types-red", "red")
         self.write(self.state / "runner/full-required", "older marker\n")
         with mock.patch.object(showrunners, "tell", return_value="sent to fixture-showrunner") as notice:
-            result = self.run_types_only()
+            result = self.run_types_only("--nightly-report", "--merge-branch", "integration")
 
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(failing_file, result.stdout)
@@ -1110,17 +1110,34 @@ class NightlyPushTests(unittest.TestCase):
 
     def type_check(self, target: Callable[[], gate.GateTarget] = lambda: "natedev", *,
                    branch: str = TYPE_CHECK_BRANCH) -> int:
-        args = gate.GateArguments(repo=str(self.root), merge_branch=branch, production="sdlc", types_only=True)
+        args = gate.GateArguments(repo=str(self.root), merge_branch=branch, production="sdlc",
+                                  types_only=True, nightly_report=True)
         return gate.type_check(args, self.root, target)
 
-    def test_only_main_type_check_saves_red_and_both_branches_notify_the_author(self) -> None:
+    def type_failure(self) -> tuple[gate.GateRun, str]:
         path = self.root / "fixture.py"
         _ = path.write_text("VALUE = 1\n")
         _ = commit_repository(self.root, "fast-track(fixes): change the value", path.name,
                               env=fixture_git_environment(self.root))
         diagnostic = f"{path.name}:1:1 - error: fixture diagnostic"
         types = gate.GateJobResult("types", "basedpyright", 1, 0, diagnostic, kind=gate.GateJobKind.TYPE_CHECK)
-        run = gate.GateRun((types,), 0, 0)
+        return gate.GateRun((types,), 0, 0), diagnostic
+
+    def test_hand_type_check_on_main_sends_no_notices_or_result(self) -> None:
+        run, _ = self.type_failure()
+        with (self.execution(run) as sent, mock.patch.object(showrunners, "send_to_address") as author,
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(gate.main(["--types-only", "--repo", str(self.root),
+                                        "--merge-branch", TYPE_CHECK_BRANCH, "--production", "sdlc"]), 1)
+            cast(mock.MagicMock, gate.run_gate_suites).assert_called_once()
+            cast(mock.MagicMock, gate.nightly_owner).assert_not_called()
+            cast(mock.MagicMock, showrunners.tell).assert_not_called()
+        author.assert_not_called()
+        sent.assert_not_called()
+        self.assertEqual(list((self.root / "state/nightly-red").glob("*.json")), [])
+
+    def test_only_main_scheduled_type_check_saves_red_and_both_branches_notify_the_author(self) -> None:
+        run, diagnostic = self.type_failure()
         directory = self.root / "state/nightly-red"
         for branch in ("unit-board-fixture", TYPE_CHECK_BRANCH):
             with (self.subTest(branch=branch), self.execution(run) as sent,
@@ -1190,7 +1207,8 @@ class NightlyPushTests(unittest.TestCase):
                                                f"The test nightly job gave no result on main. {reason}. Log: journalctl --user -u claude-nightly.service.")
 
     def test_types_only_run_of_another_branch_sends_no_push_and_tells_the_owner(self) -> None:
-        args = gate.GateArguments(repo=str(self.root), merge_branch="testcut-p17", production="sdlc", types_only=True)
+        args = gate.GateArguments(repo=str(self.root), merge_branch="testcut-p17", production="sdlc",
+                                  types_only=True, nightly_report=True)
         types = gate.GateJobResult("types", "basedpyright", 0, 0, "", kind=gate.GateJobKind.TYPE_CHECK)
         for run in (gate.GateRun((types,), 0, 0), RuntimeError("fixture failure")):
             with (self.subTest(run=type(run).__name__), self.execution(run) as sent,
@@ -1244,22 +1262,27 @@ class NightlyPushTests(unittest.TestCase):
         sent.assert_called_once()
         _ = self.assert_incomplete_push(cast(list[str], sent.call_args.args[0]), "did not run")
 
-    def test_types_only_refuses_test_options_and_needs_a_merge_branch(self) -> None:
-        for extra, error in (
-                (["--merge-branch", "main", "--nightly", "--unit", "fixture"], "--types-only cannot be combined"),
-                (["--merge-branch", "main", "--tests-only"], "--types-only cannot be combined"),
-                (["--merge-branch", "main", "--affected"], "--types-only cannot be combined"),
-                (["--merge-branch", "main", "--promote-only"], "--types-only cannot be combined"),
-                ([], "--types-only needs --merge-branch")):
-            with (self.subTest(extra=extra), redirect_stderr(io.StringIO()) as errors,
+    def test_types_only_refuses_test_options_and_nightly_reporting_needs_a_branch(self) -> None:
+        for arguments, error in (
+                (["--types-only", "--nightly", "--merge-branch", "main", "--unit", "fixture"],
+                 "--types-only cannot be combined"),
+                (["--types-only", "--tests-only"], "--types-only cannot be combined"),
+                (["--types-only", "--affected"], "--types-only cannot be combined"),
+                (["--types-only", "--promote-only", "--merge-branch", "main"],
+                 "--types-only cannot be combined"),
+                (["--types-only", "--nightly-report"], "--nightly-report needs --types-only and --merge-branch"),
+                (["--nightly-report", "--merge-branch", "main"], "--nightly-report needs --types-only and --merge-branch")):
+            with (self.subTest(arguments=arguments), redirect_stderr(io.StringIO()) as errors,
                   self.assertRaises(SystemExit) as stop):
-                _ = gate.parse_gate_arguments(["--types-only", *extra], argparse.ArgumentParser(allow_abbrev=False),
+                _ = gate.parse_gate_arguments(arguments, argparse.ArgumentParser(allow_abbrev=False),
                                               repo_default=str(self.root))
             self.assertEqual(stop.exception.code, 2)
             self.assertIn(error, errors.getvalue())
-        args = gate.parse_gate_arguments(["--types-only", "--merge-branch", "main", "--production", "sdlc"],
+        args = gate.parse_gate_arguments(["--types-only"],
                                          argparse.ArgumentParser(allow_abbrev=False), repo_default=str(self.root))
         self.assertTrue(args.types_only)
+        self.assertFalse(args.nightly_report)
+        self.assertEqual(args.merge_branch, "")
 
 
 MAIN_RED_TRACEBACK = """FAIL: test_send (scripts.message.test_send.SendTests.test_send)

@@ -3853,8 +3853,9 @@ process.stdout.write(JSON.stringify({
             (["gate.py", "--tests-only"], StepJob("test-all")),
             (["gate.py", "--tests-only", "--module=a", "--module", "b"], StepJob("test-modules", modules=2)),
             (["gate.py", "--nightly", "--merge-branch", "sdlc"], StepJob("test-nightly", branch="sdlc")),
-            # The daily type check keeps the nightly job name.
-            (["./scripts/lib/py", "scripts/production/gate.py", "--types-only", "--merge-branch", "main"],
+            (["gate.py", "--types-only"], StepJob("test-nightly")),
+            (["gate.py", "--types-only", "--merge-branch", "main"], StepJob("test-nightly", branch="main")),
+            (["gate.py", "--types-only", "--nightly-report", "--merge-branch", "main"],
              StepJob("test-nightly", branch="main")),
             (["gate.py", "--promote-only", "--merge-branch", "sdlc"], StepJob("promote", branch="sdlc")),
             (["python3", "-m", "scripts.production.gate", "--tests-only"], StepJob("test-all")),

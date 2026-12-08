@@ -204,6 +204,7 @@ class GateArguments(argparse.Namespace):
     nightly: bool = False
     nightly_copy_commit: str | None = None
     types_only: bool = False
+    nightly_report: bool = False
     modules: list[str] = field(default_factory=list)
     gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     enrolled: bool = False
@@ -4351,30 +4352,37 @@ def report_nightly_red(args: GateArguments, repo: Path, commit: str, tree: str, 
                 print("Nightly result push could not be sent: " + " ".join(str(error).split()), flush=True)
 
 
-def type_check(args: GateArguments, repo: Path, target: Callable[[], GateTarget]) -> int:
-    """Type check this checkout on its queue placement, and report a red as the nightly run does.
-
-    The placement check runs here, so a refused placement also tells the owner.
-    """
+def _run_types_only(args: GateArguments, repo: Path, target: Callable[[], GateTarget]) -> GateRun:
+    """Run the type check on the assigned target."""
     from scripts.build_queue import first_step
+
+    with gate_cleanup_scope() as cleanup:
+        assigned = cleanup.enter_context(gate_suite_target(args, repo, target()))
+        try:
+            return run_gate_suites(repo, NIGHTLY_TYPE_DIRS, module_time_limit_s=args.module_time_limit_s,
+                                   full=True, gate_job=args.gate_job, target=assigned, nightly_types=True,
+                                   types_only=True)
+        except GatePlacementIncomplete:
+            raise
+        except (GateRefused, first_step.FirstStepRefused, OSError, subprocess.SubprocessError) as error:
+            print(f"Type check runner failed: {error}", flush=True)
+            return GateRun((GateJobResult("runner", "suite-run", 1, 0, str(error),
+                                          kind=GateJobKind.RUNNER_FAILURE),), 0, 0)
+
+
+def type_check(args: GateArguments, repo: Path, target: Callable[[], GateTarget]) -> int:
+    """Run the type check and report the result when the caller requests nightly reporting."""
+    if not args.nightly_report:
+        return 0 if _run_types_only(args, repo, target).passed else 1
+
     from scripts.production import nightly_run
+
     has_result = False
     try:
         commit = checked_git(repo, "rev-parse", "HEAD")
         tree = checked_git(repo, "rev-parse", "HEAD^{tree}")
         owner = nightly_owner(args)
-        with gate_cleanup_scope() as cleanup:
-            assigned = cleanup.enter_context(gate_suite_target(args, repo, target()))
-            try:
-                run = run_gate_suites(repo, NIGHTLY_TYPE_DIRS, module_time_limit_s=args.module_time_limit_s,
-                                      full=True, gate_job=args.gate_job, target=assigned, nightly_types=True,
-                                      types_only=True)
-            except GatePlacementIncomplete:
-                raise
-            except (GateRefused, first_step.FirstStepRefused, OSError, subprocess.SubprocessError) as error:
-                print(f"Type check runner failed: {error}", flush=True)
-                run = GateRun((GateJobResult("runner", "suite-run", 1, 0, str(error),
-                                            kind=GateJobKind.RUNNER_FAILURE),), 0, 0)
+        run = _run_types_only(args, repo, target)
         has_result = True
         if run.passed:
             return 0
@@ -5215,7 +5223,9 @@ def parse_gate_arguments(arguments: Sequence[str], parser: argparse.ArgumentPars
     _ = parser.add_argument("--nightly", action="store_true", help="fetch and fully test origin/<merge-branch> in a shared clone")
     _ = parser.add_argument("--nightly-copy-commit", help=argparse.SUPPRESS)
     _ = parser.add_argument("--types-only", action="store_true",
-                            help="type check this checkout of <merge-branch> and run no test module")
+                            help="type check this checkout without running test modules")
+    _ = parser.add_argument("--nightly-report", action="store_true",
+                            help="report the scheduled type check to the production owner")
     _ = parser.add_argument("--promote-only", action="store_true",
                             help="promote origin/<merge-branch> to main and the Mac with a collected CI verdict")
     _ = parser.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="",
@@ -5240,8 +5250,8 @@ def parse_gate_arguments(arguments: Sequence[str], parser: argparse.ArgumentPars
     if args.types_only and (args.nightly or args.tests_only or args.affected or args.promote_only
                             or args.promote or args.modules):
         parser.error("--types-only cannot be combined with tests, --nightly or promotion")
-    if args.types_only and not args.merge_branch:
-        parser.error("--types-only needs --merge-branch")
+    if args.nightly_report and not (args.types_only and args.merge_branch):
+        parser.error("--nightly-report needs --types-only and --merge-branch")
     if error := first_step.gate_module_mode_error(
             has_modules=bool(args.modules), tests_only=args.tests_only, affected=args.affected):
         parser.error(error)
