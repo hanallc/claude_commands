@@ -1603,10 +1603,11 @@ function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,pre
   if(revealInView && !options.mount){
    const session=openSession;
    // The Console shows Studio after it sends the destination.
+   // A refresh before this frame can replace the open row, so find it again by its key.
    requestAnimationFrame(()=>{
-    if(openSession!==session || openItem!==mountedTarget) return;
+    if(openSession!==session || openItem?.dataset.key!==key || openItem.hidden) return;
     const inset=typeof stuckPageActionsBottom==='function' ? stuckPageActionsBottom() : 0;
-    const box=row.getBoundingClientRect();
+    const box=openItem.querySelector('.list-row').getBoundingClientRect();
     if(box.height>0 && (box.top<inset || box.bottom>innerHeight))
      scrollTo({top:scrollY+box.top-inset-16,behavior:'instant'});
    });

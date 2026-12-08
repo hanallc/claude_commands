@@ -339,7 +339,7 @@ class RefusalOwnershipTests(support.CodexZeroEpisodeFixture):
         future = self.now + timedelta(hours=2)
         reading = refusals.FreshReading(refusals.ReadingWindow(0, refusals.KnownReset(past), past),
                                         refusals.NoWindow(), "")
-        with (support.manual_quota_role(support.manual_role_name("unit")),
+        with (mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": support.manual_role_name("unit")}),
               mock.patch.object(refusals, "stored_reading", return_value=reading),
               mock.patch.object(accounts, "pick", return_value=accounts.NoAccountWithRoom(accounts.EarliestReset(future), ()))):
             result = quota_alert.blocked([note], source, self.now, selection=selection, window=refusals.KnownWindow("weekly"))

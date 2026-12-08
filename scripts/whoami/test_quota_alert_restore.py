@@ -64,7 +64,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
     def test_marker_on_default_quota_state_path_preserves_live_refresh(self) -> None:
         live_layout = self.root / ".local/state/quota_alert.json"
         login = SimpleNamespace(pw_dir=str(self.root))
-        with (mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": support.manual_role_name("unit")}),
+        with (support.manual_quota_role(support.manual_role_name("unit")),
               mock.patch.dict(os.environ, {"XDG_STATE_HOME": ""}),
               mock.patch.object(pwd, "getpwuid", return_value=login),
               mock.patch.object(quota_alert, "STATE", live_layout)):
@@ -86,7 +86,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         state_dir = self.root / "private-state"
         state_path = state_dir / "quota_alert.json"
         login = SimpleNamespace(pw_dir=str(self.root))
-        with (mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": support.manual_role_name("unit")}),
+        with (support.manual_quota_role(support.manual_role_name("unit")),
               mock.patch.dict(os.environ, {"HOME": str(self.root), "XDG_STATE_HOME": str(state_dir)}),
               mock.patch.object(pwd, "getpwuid", return_value=login),
               mock.patch.object(quota_alert, "STATE", state_path)):
@@ -109,7 +109,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         expected = support.seed_legacy_family_change(owner, self.now - timedelta(minutes=1), "restoration")
         registry = conf.path("models")
         before = (registry.read_bytes(), registry.stat().st_mtime_ns)
-        with support.manual_quota_role(support.manual_role_name("unit")):
+        with mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": support.manual_role_name("unit")}):
             lines = self.refresh([note], "fixture", self.now)
         self.assertIn(f"codex1: 80% left, resets {note.get('resets')}", lines)
         self.assertIn("notes refreshed; nobody was told", lines)

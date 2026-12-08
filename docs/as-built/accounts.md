@@ -609,10 +609,6 @@ The Mac forwards edits instead of maintaining a second queue.
 Without a queued workers move, a quota refusal can select another Codex account when the workers account cannot work.
 Credit policy determines whether an exhausted account can continue.
 Worker assignment fallback to Claude remains separate from the selected Codex account.
-`codex_workers.move_to_claude` in `config/accounts.conf` controls that fallback.
-The shipped value and the absent default are `off`.
-Set the key to `on` to restore the previous automatic fallback for live roles.
-With `off`, the quota pass keeps the saved family and follows the no-worker mode rules below.
 Routing returns only when the selected Codex account can work and its refusal has resolved.
 An owned workers refusal checks `codex_can_work` before it selects another account or routes work to Claude.
 Remaining allowance or a positive balance with credits on keeps the current account working.

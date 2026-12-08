@@ -45,7 +45,7 @@ from scripts.production import staff
 ROOT = Path(__file__).resolve().parents[2]
 Role = Literal['designer', 'reviewer']
 DESIGNER_SANDBOX = 'danger-full-access'
-PRIVATE_DESIGN_ROOT_ENV = 'HELD_DESIGN_FIXTURE_STATE_ROOT'
+PRIVATE_DESIGN_ROOT_ENV = 'HELD_DESIGN_TEST_ROOT'
 PRIVATE_START_CLAIM = 'private-pane-start'
 DESIGN_GENERATION_ENV = 'DESIGN_BINDING_GENERATION'
 

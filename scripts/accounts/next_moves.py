@@ -319,14 +319,6 @@ NextMove = ClaudeGroupMove | WorkersMove
 NextMoveGroup = role_map.Role
 
 
-def has_same_family_move(entries: tuple[NextMove, ...], group: NextMoveGroup,
-                         family: Literal["claude", "codex"]) -> bool:
-    """Check the first scheduled move without treating a family change as recovery."""
-    head = next((entry for entry in entries if entry.group == group), None)
-    return (isinstance(head, ClaudeGroupMove) if family == "claude"
-            else isinstance(head, WorkersMove) and isinstance(head.to, CodexWorkersTarget))
-
-
 def target_label(entry: NextMove) -> str:
     if isinstance(entry, ClaudeGroupMove):
         return entry.to

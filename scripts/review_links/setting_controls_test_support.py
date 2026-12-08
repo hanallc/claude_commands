@@ -10,41 +10,19 @@ from scripts.lint.memory_test_support import copy_config_file_fixture
 from scripts.review_links import setting_controls
 
 
-MODEL_CONFIG_FIXTURE = """[roles]
-producer.model=claude:fable:medium
-showrunner.model=claude:opus:high
-unit.model=claude:opus:medium
-unit.compact_window=283800
-designer.model=codex:astra:xhigh
-reviewer.model=codex:astra:xhigh
-
-[claude.agents]
-fable=medium,high
-opus=medium,high,xhigh
-sonnet=medium,high
-
-[claude.families]
-fable=fable
-opus=opus
-sonnet=sonnet
-
-[codex.agents]
-gpt-6.2-astra=medium,xhigh
-gpt-6.2-sol=medium,high
-
-[codex.families]
-astra=gpt-6.2-astra
-sol=gpt-6.2-sol
-"""
-
-
 def write_model_config_fixture(folder: Path) -> None:
     """Supply the model catalog and CLI family for console tests."""
-    _ = (folder / "models.conf").write_text(MODEL_CONFIG_FIXTURE, encoding="utf-8")
+    _ = (folder / "models.conf").write_text(
+        "[roles]\nproducer.model=claude:fable:medium\nshowrunner.model=claude:opus:high\n"
+        + "unit.model=claude:opus:medium\nunit.compact_window=283800\n"
+        + "[claude.agents]\nfable=medium\nopus=medium,high\n"
+        + "[claude.families]\nfable=fable\nopus=opus\n"
+        + "[codex.agents]\ngpt-6.2-astra=medium,xhigh\ngpt-6.2-sol=medium,high\n"
+        + "[codex.families]\nastra=gpt-6.2-astra\nsol=gpt-6.2-sol\n", encoding="utf-8")
     _ = (folder / "cli.conf").write_text("family=codex\n", encoding="utf-8")
 
 
-def copy_console_config_fixture(source: Path, folder: Path) -> Path:
+def copy_console_config_fixture(source: Path, folder: Path) -> None:
     """Copy the other settings and supply private model and CLI settings."""
     def copy_file(original: str, target: str) -> str:
         path = Path(original)
@@ -55,7 +33,6 @@ def copy_console_config_fixture(source: Path, folder: Path) -> Path:
     _ = shutil.copytree(source, folder, copy_function=copy_file,
                         ignore=shutil.ignore_patterns("models.conf", "cli.conf"))
     write_model_config_fixture(folder)
-    return folder
 
 
 class SwitchMarkup(HTMLParser):

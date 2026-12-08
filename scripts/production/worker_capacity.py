@@ -39,7 +39,6 @@ from scripts.herdr import herdr, herdr_types, turn_end, worker_panes
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.message import send_result, session_send
 from scripts.production import broadcast, codex_hard_stop, session_staff, showrunners, staff, worker
-from scripts.production.development_roles import is_test_role
 from scripts.whoami import quota_state
 
 SENDER = "worker-capacity"
@@ -267,8 +266,6 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
             return WorkerNotStopped(row.name, state.reason)
         if isinstance(state, worker_panes.OpenWorker):
             return WorkerNotStopped(row.name, "the stop did not prove that the worker stopped")
-        if isinstance(scope, ExhaustedAccountCleanup) and is_test_role(row.name) and not quota_state.no_worker_mode():
-            return WorkerStopped(row.name, process, 0, pane=PaneOpen("kept", "unfinished work stays available for an account move"))
         canceled: int | PassesNotCanceled
         detached_directories = [run / detached_runs.DETACHED_RUNS_DIR]
         try:
