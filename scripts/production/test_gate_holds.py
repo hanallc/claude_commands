@@ -52,8 +52,9 @@ class MergeGateHoldTests(TemporaryHoldTest):
         self.gate.setUp()
         self.gate.restore_fixture(suites_for_case(self))
         # Keep the hold helper's roots and owner, and the gate helper's tools and repos.
-        _ = (Path(self.gate.environment["CONF_DIR"]) / "build_targets.conf").write_bytes(
-            (self.root / "build_targets.conf").read_bytes())
+        targets = Path(self.gate.environment["CONF_DIR"]) / "build_targets.conf"
+        _ = targets.write_bytes((self.root / "build_targets.conf").read_bytes())
+        _ = write_config_fixture(targets, "lanes.natedev.origin=99\nlanes.natedev.other=99\n")
         # The fake process root also identifies the real process that owns this gate.
         process = Path(os.environ["VERIFY_PROC_ROOT"]) / str(os.getpid())
         process.mkdir(parents=True, exist_ok=True)

@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from scripts.agents.remote import local_machine
+from scripts.lib import build_folders_test_support
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 
@@ -27,12 +29,16 @@ class MakeWorktreeTests(unittest.TestCase):
     def test_only_finished_worktrees_for_the_unit_prevent_creation(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="finished-worktrees-"))).resolve()
         home = root / "fixture home"
-        source = home / "rust/origin"
-        origin = root / "origin.git"
+        source = home / ".claude"
+        origin = root / "claude.git"
         workspace = root / "work trees"
         config = root / "config"
         config.mkdir()
-        _ = write_config_fixture(config / "build_folders.conf", f"roots.workspace={workspace}\n")
+        settings = config / "build_folders.conf"
+        _ = write_config_fixture(settings, f"roots.workspace={workspace}\n"
+                                 + build_folders_test_support.worktree_build_root_settings(root / "build"))
+        _ = settings.write_text("\n".join(line for line in settings.read_text().splitlines()
+                                          if not line.startswith("repo_word.claude_commands=")) + "\n")
         _ = (config / "copies.conf").write_text("# range: 0.001..\ngit_timeout_seconds=5\n")
         staff_path = root / "staff.json"
         environment = {
@@ -64,7 +70,7 @@ class MakeWorktreeTests(unittest.TestCase):
         def add_tree(path: Path) -> None:
             _ = git(source, "worktree", "add", "--detach", str(path), base)
 
-        home_checkout = workspace / "origin/home/held"
+        home_checkout = workspace / "claude/home/held"
         runner_id, unit_id = str(uuid4()), str(uuid4())
         _ = staff_path.write_text(json.dumps({"schema": 2, "rows": [
             {"id": runner_id, "current_session": runner_id, "kind": "showrunner", "name": "fixture",
@@ -78,12 +84,13 @@ class MakeWorktreeTests(unittest.TestCase):
             snapshot = worktrees.staff_record()
             for unit in ("finished", "unlanded", "changed", "untracked", "occupied", "unreadable",
                          "linux-thread", "linux-foreign-process", "linux-permission-denied", "mac-omitted-pid",
-                         "other-unit", "other-record", "other-unreadable-record", "home", "retry"):
+                         "other-unit", "other-record", "other-unreadable-record", "home", "retry", "merge-gate",
+                         "lock-held"):
                 with self.subTest(unit=unit):
-                    unit_folder = workspace / "origin" / unit
+                    unit_folder = workspace / "claude" / unit
                     held = unit_folder / "held"
                     if unit in ("other-unit", "other-unreadable-record"):
-                        held = workspace / "origin/another" / unit
+                        held = workspace / "claude/another" / unit
                     add_tree(held)
                     recorded = root / "legacy checkout"
                     directories = finished_worktrees.ProcessDirectoriesRead((root,))
@@ -169,6 +176,12 @@ class MakeWorktreeTests(unittest.TestCase):
                             worktrees.write_record(replace(record, layout=layout))
                         case "retry":
                             destination = held
+                        case "merge-gate":
+                            git_dir = Path(git(held, "rev-parse", "--absolute-git-dir"))
+                            _ = (git_dir / worktrees.CHECKPOINT_GATE_OWNER).write_text(f"{source}\nmerge\n")
+                        case "lock-held":
+                            lock = self.enterContext(held.with_name(held.name + ".lock").open("w"))
+                            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
                         case "home" | "other-unit":
                             pass
                     self.assertCountEqual(finished_worktrees.finished_worktrees(
@@ -195,7 +208,7 @@ class MakeWorktreeTests(unittest.TestCase):
 
     def check_refusal(self, source: Path, unit: str, environment: dict[str, str],
                       paths: tuple[Path, ...]) -> None:
-        command = ["bash", str(MAKE_WORKTREE), "origin", unit, "new"]
+        command = ["bash", str(MAKE_WORKTREE), "claude", unit, "new"]
         if platform.system() == "Linux":
             # Use a process table that the fixture user can read.
             bubblewrap = shutil.which("bwrap")
@@ -209,17 +222,11 @@ class MakeWorktreeTests(unittest.TestCase):
                                 capture_output=True, check=False, timeout=15)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "")
-        heading, *lines = result.stderr.splitlines()
-        path_lines = lines[:len(paths)]
-        steps = lines[len(paths):len(paths) + 3]
-        commands = lines[len(paths) + 3:]
-        self.assertEqual(heading, f"{unit} has finished worktrees.")
-        self.assertCountEqual(path_lines, [str(path) for path in paths])
-        self.assertEqual(steps, ["1. Get the showrunner's yes for each exact path.",
-                                 "2. Write each record in ~/.local/state/removal-lists/by-hand.log as " +
-                                 "~/.claude/docs/as-built/removal-by-hand.md specifies.",
-                                 "3. Run one removal command per path."])
-        self.assertCountEqual(commands, [f"git -C '{source}' worktree remove '{path}'" for path in paths])
+        heading, *commands = result.stderr.splitlines()
+        self.assertEqual(heading, f"{unit} has an idle worktree. Finish it before you make a new one:")
+        self.assertCountEqual(commands, [
+            f"~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish {shlex.quote(str(path))}"
+            for path in paths])
 
 
 class ExitingThreadScanTests(unittest.TestCase):

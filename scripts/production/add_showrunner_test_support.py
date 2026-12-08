@@ -27,11 +27,10 @@ from scripts.production.cli_fixture import invoke_cli
 from scripts.production.add_unit_test_support import fixture_claude_name_lookup, fixture_claude_pane_launch
 from scripts.accounts import accounts
 from scripts.whoami.account_test_support import create_claude_account, write_claude_account
-from scripts.production import add_showrunner, production_doc
+from scripts.production import add_showrunner
 from scripts.production import showrunners, showrunner_tree, staff
-from scripts.production.production_names import GUARD_READY_FILE, LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
+from scripts.production.production_names import LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
 from scripts.herdr import herdr, pane_launch
-from scripts.hooks.codex_hooks import SHOWRUNNER_GUARD, SHOWRUNNER_GUARD_POST
 from scripts.message import sessions
 from scripts.herdr.fake_herdr import CommandResponse
 from scripts.production.fake_unit_host import private_process_registry, confirm_tab_close, native_claude, process as write_process
@@ -80,34 +79,6 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 def tool_code(path: str, source: str) -> CodeType:
     """Compile a fixture tool once for each source; one test runs the same tool many times."""
     return compile(source, path, "exec")
-
-
-def write_guard_proof(root: Path, state: Path, repository: Path) -> None:
-    settings = root / "guard-settings.json"
-    codex_home = root / "guard-codex"
-    codex_home.mkdir(exist_ok=True)
-    events = ("PreToolUse", "PostToolUse")
-    claude = [{"settings": str(settings), "event": event, "matcher": "Bash", "command": f"claude-{event}"}
-              for event in events]
-    codex = [{"event": hook.event, "matcher": hook.matcher, "command": hook.command}
-             for hook in (SHOWRUNNER_GUARD, SHOWRUNNER_GUARD_POST)]
-
-    def registrations(entries: list[dict[str, str]]) -> str:
-        return json.dumps({"hooks": {event: [
-            {"matcher": entry["matcher"], "hooks": [{"type": "command", "command": entry["command"]}]}
-            for entry in entries if entry["event"] == event] for event in events}})
-
-    revision = subprocess.run(["git", "-C", str(repository), "rev-parse", "refs/heads/main"],
-                              check=True, capture_output=True, text=True).stdout.strip()
-    _ = settings.write_text(registrations(claude), encoding="utf-8")
-    _ = (codex_home / "hooks.json").write_text(registrations(codex), encoding="utf-8")
-    state.mkdir(parents=True, exist_ok=True)
-    _ = (state / GUARD_READY_FILE).write_text(json.dumps({
-        "version": 1, "revision": revision, "recorded_at": "2026-11-20T00:00:00Z",
-        "claude": claude,
-        "codex": [{**entry, "codex_home": str(codex_home), "tool": tool}
-                  for entry in codex for tool in ("Bash", "apply_patch")],
-    }), encoding="utf-8")
 
 
 def run_forked_tool(tool: Callable[[], subprocess.CompletedProcess[str]]) -> int:
@@ -202,7 +173,6 @@ class AddShowrunnerFixture(unittest.TestCase):
         self.state = self.root / "stub"
         self.env = self.fixture_env.copy()
         self.env["STAFF_FILE"] = str(self.staff.staff_file)
-        _ = self.enterContext(patch.object(production_doc, "GUARD_REPOSITORY", self.root / "kid-checkout"))
         _ = self.enterContext(patch.object(showrunners, "SHOWRUNNER_STATE_DIR",
                                            Path(self.env["SHOWRUNNER_STATE_DIR"])))
         self.env["HERDR_PANE_RECORD_DIR"] = str(self.staff.source_root / "panes")
@@ -340,7 +310,6 @@ class AddShowrunnerFixture(unittest.TestCase):
             write_claude_account("claude2", "main@example.invalid", 1, datetime.now(timezone.utc) + timedelta(days=2))
         _ = self.configure_groups()
         _ = self.doc("kid")
-        write_guard_proof(self.root, Path(self.env["SHOWRUNNER_STATE_DIR"]), self.root / "kid-checkout")
 
     def configure_groups(self, *, units: str = "claude2", showrunners: str = "claude2") -> Path:
         path = Path(self.env["HOME"]) / ".local/state/accounts/groups.json"
@@ -461,13 +430,8 @@ class AddShowrunnerFixture(unittest.TestCase):
     def invoke(self, arguments: list[str], *, cwd: Path | None = None,
                subprocess_cli: bool = False) -> subprocess.CompletedProcess[str]:
         if subprocess_cli:
-            bootstrap = (
-                "import sys; from pathlib import Path; "
-                "from scripts.production import add_showrunner, production_doc; "
-                "production_doc.GUARD_REPOSITORY = Path(sys.argv[1]); "
-                "raise SystemExit(add_showrunner.main(sys.argv[2:]))"
-            )
-            return subprocess.run([sys.executable, "-c", bootstrap, str(self.root / "kid-checkout"), *arguments],
+            bootstrap = "import sys; from scripts.production import add_showrunner; raise SystemExit(add_showrunner.main(sys.argv[1:]))"
+            return subprocess.run([sys.executable, "-c", bootstrap, *arguments],
                                   env={**self.env, "PYTHONPATH": str(SCRIPT.parents[2])},
                                   capture_output=True, text=True, check=False, cwd=cwd,
                                   timeout=TEST_HANG_GUARD_SECS)

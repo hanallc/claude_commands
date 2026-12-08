@@ -108,6 +108,15 @@ class ShellConfTests(unittest.TestCase):
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "done", ""))
                 self.assertEqual(log.read_text().splitlines(), before + (["raw_reader"] if destination else []))
 
+    def test_builtin_reads_mark_unverified_bytes_for_module_keys(self) -> None:
+        self.write("count=4\n")
+        log = self.root / "reads"
+        self.env.update(CONF_READ_LOG=str(log), CONF_INPUT_SCOPE="enabled")
+        result = self.run_reader("count", trace=True)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "4\n", ""))
+        self.assertEqual(log.read_text().splitlines(), ["example", "@unknown"])
+        self.assertFalse((self.root / "python.log").exists())
+
     def test_comments_preserve_hex_values_and_fragments_without_python(self) -> None:
         self.write("# color=red\n  # color=blue\n"
                    + "color=#a0522d # comment\nname=brown\t# comment\nfragment=path#part\n")

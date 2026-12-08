@@ -444,6 +444,48 @@ fi
                 else:
                     self.assertEqual((result.returncode, result.stdout), (128 + int(signal.Signals["SIG" + mode]), ""))
 
+    def test_restart_closes_the_killed_helpers_terminal_status(self) -> None:
+        script = shell_functions(DIRECT / "verify.sh", "restart_verify_helper") + r'''
+set -eu
+verify_helper() { [[ "$1" == --start ]]; }
+unset VERIFY_EXIT_STDERR_FD
+coproc STATUS_HELPER {
+    if [[ -t 2 ]]; then
+        printf 'waiting for mac: busy' >&2
+    else
+        printf 'waiting for mac: busy\n' >&2
+    fi
+    printf 'ready\n'
+    read -r unused
+}
+VERIFY_HELPER_PID=$STATUS_HELPER_PID
+read -r ready <&"${STATUS_HELPER[0]}"
+[[ "$ready" == ready ]]
+if [[ "$1" == replay ]]; then
+    exec 74>&2 2>"$2"
+    VERIFY_EXIT_STDERR_FD=74
+fi
+restart_verify_helper
+printf 'next diagnostic\n' >&2
+if [[ "$1" == replay ]]; then cat -- "$2" >&74; fi
+'''
+        for mode in ("pipe", "terminal", "replay"):
+            with self.subTest(mode=mode):
+                command = ["bash", "-c", script, "helper-test", mode, str(self.root / "diagnostics")]
+                if mode == "pipe":
+                    result = subprocess.run(command, env=verify_test_environment(), stderr=subprocess.PIPE,
+                                            check=False, timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"waiting for mac: busy\nnext diagnostic\n")
+                    continue
+                master, slave = os.openpty()
+                with os.fdopen(master, "rb") as terminal, os.fdopen(slave, "wb") as stderr:
+                    result = subprocess.run(command, env=verify_test_environment(), stderr=stderr,
+                                            check=False, timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(result.returncode, 0)
+                    self.assertEqual(terminal.readline(), b"waiting for mac: busy\r\n")
+                    self.assertEqual(terminal.readline(), b"next diagnostic\r\n")
+
     def test_a_group_signal_leaves_the_helper_running(self) -> None:
         script = shell_functions(DIRECT / "verify.sh", "verify_helper") + '''
 VERIFY_START_DIR=$1; PY=$2

@@ -81,6 +81,25 @@ def verify_command(argv: Sequence[str]) -> VerifyCommand | OtherCommand:
     return VerifyCommand(tuple(program[1]))
 
 
+def shell_function(source: str, name: str) -> str:
+    """Read one function from shell source."""
+    match = re.search(
+        rf"(?ms)^{re.escape(name)}\(\) (?:(?P<brace>\{{)|\()\n.*?^(?(brace)\}}|\))",
+        source,
+    )
+    if match is None:
+        raise AssertionError(f"missing shell function: {name}")
+    return match.group(0)
+
+
+def shell_functions(path: Path, *names: str) -> str:
+    """Return shell functions in the requested dependency order."""
+    if not names:
+        raise ValueError("At least one shell function name is required")
+    source = path.read_text(encoding="utf-8")
+    return "".join(shell_function(source, name) + "\n" for name in names)
+
+
 def command_program(argv: Sequence[str]) -> str:
     """Name the script after interpreter arguments."""
     program = parse_command_program(argv)
@@ -97,6 +116,8 @@ RECORDED_VERBS = VERIFY_VERBS | CARGO_BUILD_VERBS | {"cargo", "fmt", "sweep", "t
 QUEUE_STEP_DISPLAY = {"run": "cargo run", "test-modules": "test named", HAND_MADE.step: "hand made"}
 GATE_SCRIPTS = frozenset({"gate.py"})
 GATE_STEPS = frozenset({"gate", "test-affected"})
+# A known AWS fault prevented a verdict. Request placement after settlement.
+GATE_MACHINE_FAILURE_STATUS = 75
 # The assigned target started no tests. A claim failure can allow the queue to place the gate again.
 GATE_PRELAUNCH_REFUSED_STATUS = 79
 # The assigned target could have started tests and supplied no verdict.

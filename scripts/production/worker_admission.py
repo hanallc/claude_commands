@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager, ExitStack, redirect_stderr, redirect_stdout
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import StrEnum
 import io
 import hashlib
@@ -13,13 +14,14 @@ import re
 import sys
 from enum import Enum
 from pathlib import Path
-from typing import cast
+from typing import BinaryIO, cast
 
-from scripts.agents import worker_lifecycle
+from scripts.agents import remote, worker_lifecycle
 from scripts.herdr import pane_launch
 from scripts.lib import unit_runs
 from scripts.lib.transcripts import open_transcript, transcript_paths, uncompressed_path
 from scripts.production import staff, session_staff
+from scripts.production.development_roles import is_test_role
 from scripts.agents.stop_results import ReleaseSource, SourceReleased
 
 
@@ -65,7 +67,15 @@ class TranscriptUnavailable:
     reason: str
 
 
-FamilyHandoff = NoFamilyHandoff | TranscriptHandoff | TranscriptUnavailable
+@dataclass(frozen=True)
+class CatchUpHandoff:
+    context: Path
+
+    def opening(self) -> str:
+        return f"Read the catch-up context in {json.dumps(str(self.context))}."
+
+
+FamilyHandoff = NoFamilyHandoff | TranscriptHandoff | TranscriptUnavailable | CatchUpHandoff
 
 
 @dataclass(frozen=True)
@@ -185,6 +195,17 @@ def find_worker(record: staff.StaffSnapshot, owner: staff.StaffId, name: str) ->
     return next((row for row in record.find(kind="worker", parent=owner) if name in (row.name, row.id)), None)
 
 
+def document_job_caller(record: staff.StaffSnapshot, native: str) -> staff.StaffRow:
+    """Admit an active test producer, showrunner or unit director."""
+    from scripts.production.development_roles import is_test_role
+
+    owner = staff.resolve_native_owner(record, native)
+    if (isinstance(owner, (staff.StaffOwner, staff.LegacyOwner)) and is_test_role(owner.row.name)
+            and owner.row.kind in ("producer", "showrunner", "unit")):
+        return owner.row
+    raise AdmissionRefused("The caller has no active test producer, showrunner or unit record.")
+
+
 def admit(name: str, run: Path, *, reference: str = "") -> WorkerStartAllowed:
     """Refuse before starting a backend or taking lifecycle, inbox or roster locks."""
     try:
@@ -204,6 +225,48 @@ def admit(name: str, run: Path, *, reference: str = "") -> WorkerStartAllowed:
         raise
     except (staff.StaffRefused, staff.StaffUnreadable, staff.StaffNotFound, OSError, ValueError) as error:
         raise AdmissionRefused(f"staff: {name}: not opened: {error}".replace("\n", " ")) from error
+
+
+def admit_switch_worker(expected: staff.StaffRow, run: Path) -> WorkerStartAllowed:
+    """Check the continuing worker and its run before stopping its source."""
+    if expected.kind != "worker" or not is_test_role(expected.name):
+        raise AdmissionRefused(f"{expected.id}: the member is outside the test worker switch")
+    try:
+        record = staff.authority_snapshot()
+        row = record.by_id(expected.id)
+        if (row is None or row.kind != "worker"
+                or (row.name, row.current_session, row.ownership, row.role, row.parent, row.design_claim, row.paused, row.exited)
+                != (expected.name, expected.current_session, expected.ownership, expected.role, expected.parent,
+                    expected.design_claim, expected.paused, expected.exited)):
+            raise AdmissionRefused(f"{expected.id}: worker owner changed")
+        if (isinstance(row.job_binding, staff.DocumentJobBinding) or isinstance(row.design_claim, staff.DesignWorkerClaim)
+                or isinstance(row.role, staff.KnownWorkerRole) and row.role.value in ("astra-designer", "astra-reviewer")):
+            raise AdmissionRefused(f"{row.name}: document jobs keep their family\n" +
+                                   "The saved launch and document access rules use that family.")
+        if not isinstance(row.role, staff.KnownWorkerRole):
+            raise AdmissionRefused(f"{row.name}: dispatch role is unavailable")
+        if not isinstance(row.parent, staff.ReportsTo) or record.by_id(row.parent.id) is None:
+            raise AdmissionRefused(f"{row.name}: worker parent is unavailable")
+        run_owner = unit_runs.run_owner(unit_runs.read_run_fields(run, strict=True), record)
+        if isinstance(run_owner, staff.StaffRow) and run_owner.id != row.parent.id:
+            raise AdmissionRefused(f"{row.name}: the worker run belongs to another member")
+        return WorkerStartAllowed(row.name, row.parent.id, run, ExistingWorkerSlot(row))
+    except AdmissionRefused:
+        raise
+    except (OSError, ValueError) as error:
+        raise AdmissionRefused(f"{expected.name}: cannot check worker admission: {error}") from error
+
+
+def publish_switch_worker(allowed: WorkerStartAllowed, fenced: staff.StaffRow, destination: str,
+                          proof: staff.NativeOwnerStart, *, launch_home: staff.SessionHome) -> PublishedWorker:
+    """Publish the verified worker before its controller releases work."""
+    if (not isinstance(allowed.slot, ExistingWorkerSlot)
+            or (fenced.id, fenced.kind, fenced.name, fenced.parent, fenced.role, fenced.current_session)
+            != (allowed.slot.row.id, "worker", allowed.name, staff.ReportsTo(allowed.parent),
+                allowed.slot.row.role, allowed.slot.row.current_session)):
+        raise AdmissionRefused(f"{allowed.name}: the fenced worker does not match admission")
+    row = staff.publish_switch_owner(fenced, staff.native_id(destination), proof, home=launch_home)
+    return PublishedWorker(row)
 
 
 def member(run: Path, name: str, record: staff.StaffSnapshot | None = None) -> staff.StaffRow | None:
@@ -238,8 +301,8 @@ def reply_ends_dispatch(reply: str, dispatch_id: str) -> bool:
     return bool(lines and lines[-1] in (marker, marker + "."))
 
 
-def transcript_entry(fields: dict[str, object], changed: set[str]) -> str:
-    if fields.get("isMeta") is True:
+def transcript_entry(fields: dict[str, object], changed: set[str], *, include_meta_user: bool = False) -> str:
+    if fields.get("isMeta") is True and not (include_meta_user and fields.get("type") == "user"):
         return ""
     if isinstance(fields.get("message"), dict) and fields.get("type") not in ("user", "assistant"):
         return ""
@@ -288,23 +351,31 @@ class TranscriptRecordBoundary(Enum):
 
 
 def transcript_records(source: Path, *, offset: int = 0,
+                       decode_timeout: float | None = None,
                        boundary: TranscriptRecordBoundary = TranscriptRecordBoundary.ALL_RECORDS
                        ) -> Generator[dict[str, object] | TornTranscriptRecord]:
     """Read transcript records from the supplied byte boundary."""
-    with open_transcript(source) as stream:
-        _ = stream.seek(offset)
-        for line in stream:
-            if boundary is not TranscriptRecordBoundary.ALL_RECORDS and not line.endswith(b"\n"):
-                if boundary is TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL:
-                    yield IncompleteTranscriptTail()
-                break
-            try:
-                fields = cast(object, json.loads(line))
-            except json.JSONDecodeError:
-                yield TornTranscriptRecord()
-                continue
-            if isinstance(fields, dict):
-                yield cast(dict[str, object], fields)
+    with open_transcript(source, decode_timeout=decode_timeout) as stream:
+        yield from transcript_stream_records(stream, offset=offset, boundary=boundary)
+
+
+def transcript_stream_records(stream: BinaryIO, *, offset: int = 0,
+                              boundary: TranscriptRecordBoundary = TranscriptRecordBoundary.ALL_RECORDS
+                              ) -> Generator[dict[str, object] | TornTranscriptRecord]:
+    """Read records from the supplied byte boundary in an open transcript."""
+    _ = stream.seek(offset)
+    for line in stream:
+        if boundary is not TranscriptRecordBoundary.ALL_RECORDS and not line.endswith(b"\n"):
+            if boundary is TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL:
+                yield IncompleteTranscriptTail()
+            break
+        try:
+            fields = cast(object, json.loads(line))
+        except (ValueError, RecursionError):
+            yield TornTranscriptRecord()
+            continue
+        if isinstance(fields, dict):
+            yield cast(dict[str, object], fields)
 
 
 def transcript_entries(source: Path, changed: set[str]) -> Generator[str | TornTranscriptRecord]:
@@ -326,6 +397,58 @@ def conversation_entries(row: staff.StaffRow, backend: staff.ClaudeBackend | sta
 
 def handoff_path(run: Path, row: staff.StaffRow) -> Path:
     return run / f"{row.id}.handoff.md"
+
+
+class NoRestoredAssignment(Enum):
+    NONE = "no restored assignment"
+
+
+def _restored_handoff(run: Path, worker: staff.StaffId) -> CatchUpHandoff | NoFamilyHandoff | NoRestoredAssignment:
+    from scripts.direct import pass_record, recorder_state
+
+    try:
+        state = recorder_state.read_state(pass_record.state_path(run))
+    except FileNotFoundError:
+        return NoRestoredAssignment.NONE
+    handoff: CatchUpHandoff | NoFamilyHandoff | NoRestoredAssignment = NoRestoredAssignment.NONE
+    for passed in pass_record.open_passes(state).values():
+        recovery = pass_record.object_dict(passed.get("assignment_recovery")) or {}
+        if passed.get("worker_id") != worker or not recovery:
+            continue
+        handoff = NoFamilyHandoff()
+        completion = pass_record.string(recovery.get("completion_id"))
+        if (path := pass_record.string(recovery.get("catch_up_file"))) and completion and (
+                pass_record.assignment_delivery_state(passed, completion) is pass_record.AssignmentDeliveryState.ACCEPTED):
+            context = Path(path)
+            hashes = pass_record.object_dict(recovery.get("artifact_hashes")) or {}
+            try:
+                if (context.is_absolute() and not context.is_symlink() and context.resolve().is_relative_to(run.resolve())
+                        and hashlib.sha256(context.read_bytes()).hexdigest() == hashes.get(path)):
+                    return CatchUpHandoff(context)
+            except OSError:
+                pass
+    return handoff
+
+
+def catch_up_context(row: staff.StaffRow) -> bytes:
+    """Read the compacted context without adding earlier turns."""
+    from scripts.agents import catch_up
+    from scripts.lib import conf
+    from scripts.lib.user_zone import user_zone
+
+    if not is_test_role(row.name) or not isinstance(row.ownership, staff.RecordedOwnership):
+        return b""
+    prefix = "codex" if row.ownership.family == "codex" else "session"
+    try:
+        source = catch_up.find_transcript(f"{prefix}:{row.current_session}")
+    except catch_up.NoSavedTranscript:
+        return b""
+    settings = conf.read("catch_up")
+    # A zero minimum disables the reader's earlier-turn fill.
+    blocks = catch_up.blocks_since_compaction(source, 0, settings.whole("window_bytes"))
+    chars, tool_chars = settings.whole("message_chars"), settings.whole("tool_chars")
+    zone = user_zone()
+    return "\n".join(catch_up.render(block, chars, tool_chars, zone) for block in blocks).encode()
 
 
 def extract_transcript(row: staff.StaffRow, run: Path, backend: staff.ClaudeBackend | staff.CodexBackend | staff.BackendUnavailable) -> FamilyHandoff:
@@ -442,9 +565,14 @@ def record_dispatch(allowed: WorkerStartAllowed, request: str, state: SwitchStat
 
 
 def publish_created(allowed: WorkerStartAllowed, identity: str,
-                    cleanup: Callable[[str], CleanupOutcome], *,
-                    launch_home: staff.SessionHome | staff.HomeUnknown = UNKNOWN_LAUNCH_HOME) -> PublishedWorker:
+                    cleanup: Callable[[str], CleanupOutcome], *, family: staff.NativeFamily,
+                    launch_home: staff.SessionHome | staff.HomeUnknown = UNKNOWN_LAUNCH_HOME
+                    ) -> PublishedWorker:
     with _cleanup_on_failure(cleanup, identity):
+        if isinstance(allowed.slot, ExistingWorkerSlot) and isinstance(allowed.slot.row.ownership, staff.RecordedOwnership):
+            # The start callback returns the native ID proved by the registry or pane.
+            owner_start = staff.NativeOwnerStart(family, remote.local_machine(), datetime.now(timezone.utc))
+            return publish(allowed, identity, launch_home=launch_home, owner_start=owner_start)
         return publish(allowed, identity, launch_home=launch_home)
 
 
@@ -478,7 +606,7 @@ def worker_operation(allowed: WorkerStartAllowed) -> Generator[None]:
         raise AdmissionRefused(str(error)) from error
 
 
-def switch_worker(allowed: WorkerStartAllowed, family: str, *,
+def switch_worker(allowed: WorkerStartAllowed, family: staff.NativeFamily, *,
                   start: Callable[[FamilyHandoff], str],
                   dispatch: Callable[[PublishedWorker], SwitchState] | DispatchOwner,
                   cleanup: Callable[[str], CleanupOutcome], request: str = "",
@@ -498,23 +626,29 @@ def switch_worker(allowed: WorkerStartAllowed, family: str, *,
         prior = dispatch_record(allowed.run, allowed.name)
         request = request or (hashlib.sha256(f"{allowed.slot.row.id}:{family}".encode()).hexdigest()
                               if isinstance(allowed.slot, ExistingWorkerSlot) else "")
+        restored = (_restored_handoff(allowed.run, row.id) if row is not None and is_test_role(row.name)
+                    else NoRestoredAssignment.NONE)
+        if isinstance(restored, CatchUpHandoff):
+            handoff = restored
         retry = bool(request and prior.assignment_id == request)
         if same and retry:
             assert row is not None
             if prior.state is SwitchState.ASSIGNMENT_ACCEPTED:
                 print("unchanged")
                 return PublishedWorker(row)
-            extract = handoff_path(allowed.run, row)
-            try:
-                with extract.open(encoding="utf-8") as saved:
-                    source = uncompressed_path(Path(saved.readline().removeprefix(HANDOFF_SOURCE_PREFIX).strip()))
-                handoff = TranscriptHandoff(extract, source)
-            except OSError as error:
-                print(f"anomaly: {row.name}: transcript extract: {error}".replace("\n", " "), file=sys.stderr)
-                handoff = TranscriptUnavailable(str(error))
+            if restored is NoRestoredAssignment.NONE:
+                extract = handoff_path(allowed.run, row)
+                try:
+                    with extract.open(encoding="utf-8") as saved:
+                        source = uncompressed_path(Path(saved.readline().removeprefix(HANDOFF_SOURCE_PREFIX).strip()))
+                    handoff = TranscriptHandoff(extract, source)
+                except OSError as error:
+                    print(f"anomaly: {row.name}: transcript extract: {error}".replace("\n", " "), file=sys.stderr)
+                    handoff = TranscriptUnavailable(str(error))
         else:
             if row is not None and not same:
-                handoff = extract_transcript(row, allowed.run, backend)
+                if restored is NoRestoredAssignment.NONE:
+                    handoff = extract_transcript(row, allowed.run, backend)
                 release_source = cast(ReleaseSource, import_module("scripts.agents.stop_resume").release_source)
                 released = release_source(row, backend)
                 if not isinstance(released, SourceReleased):
@@ -524,7 +658,7 @@ def switch_worker(allowed: WorkerStartAllowed, family: str, *,
                 record_dispatch(allowed, request, SwitchState.CREATION_INTENT_RECORDED)
             with _cleanup_on_failure(cleanup):
                 identity = start(handoff)
-            row = publish_created(allowed, identity, cleanup, launch_home=launch_home).row
+            row = publish_created(allowed, identity, cleanup, family=family, launch_home=launch_home).row
         published = PublishedWorker(row, handoff)
         if not isinstance(dispatch, DispatchOwner):
             state = dispatch(published)
@@ -534,13 +668,26 @@ def switch_worker(allowed: WorkerStartAllowed, family: str, *,
 
 
 def publish(allowed: WorkerStartAllowed, runtime_id: str, *,
-            launch_home: staff.SessionHome | staff.HomeUnknown = UNKNOWN_LAUNCH_HOME) -> PublishedWorker:
+            launch_home: staff.SessionHome | staff.HomeUnknown = UNKNOWN_LAUNCH_HOME,
+            owner_start: staff.NativeOwnerStart | staff.UnprovedNativeStart = staff.UNPROVED_NATIVE_START
+            ) -> PublishedWorker:
     """Publish the session and its supplied launch home before dispatch."""
     try:
         identity = staff.native_id(runtime_id)
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             if isinstance(allowed.slot, ExistingWorkerSlot):
-                row = staff.update_current_session(allowed.slot.row.current_session, identity)
+                source = allowed.slot.row
+                if isinstance(source.ownership, staff.RecordedOwnership):
+                    if source.current_session != identity and isinstance(owner_start, staff.UnprovedNativeStart):
+                        from scripts.herdr import herdr
+
+                        live = herdr.read_conversation(identity)
+                        if isinstance(live, herdr.LiveConversation):
+                            owner_start = staff.NativeOwnerStart(live.kind, remote.local_machine(), datetime.now(timezone.utc))
+                    row = staff.update_current_session(source.current_session, identity,
+                                                       expected_owner=source, owner_start=owner_start)
+                else:
+                    row = staff.update_current_session(source.current_session, identity)
             elif isinstance(allowed.design_claim, staff.DesignWorkerClaim):
                 row = staff.ensure_worker(identity, allowed.name, allowed.parent, design_claim=allowed.design_claim)
             else:

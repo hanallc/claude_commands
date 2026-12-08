@@ -882,21 +882,16 @@ The build log index uses WAL mode, so a spilled update takes no exclusive lock a
 #### As-built
 
 - The hourly vault sync fetches `refs/heads/main:refs/remotes/mac/main`. With the global `fetch.prune true`, the full source name keeps the ref on each run.
-- A vault stop question passes `--production` with the name from `config/build_targets.conf` key `vault.question_production` (`natedev`), read at use.
 - Replies, printed text, stored state and the question text are unchanged.
-- List 1035: the stop question and the stop message go to the root showrunner whose production document is in the repository of this code. The sync reads it from staff at each use, so a rename does not stop the question. No root, or more than one, stops the job with exit 1 and names the count. The key `vault.question_production` stays in config, unread, until a later change deletes it.
+- List 1035: the stop question and the stop message go to the root showrunner whose production document is in the repository of this code. The sync reads it from staff at each use, so a rename does not stop the question. No root, or more than one, stops the job with exit 1 and names the count.
 
 **Files:**
 - `scripts/buildlog/vault_pull.py` — the fetch refspec; the receiver from staff (List 1035).
 - `scripts/buildlog/test_vault_pull.py` — two syncs in a row with `fetch.prune true`, with and without a new Mac commit; the registration reads the owner at use; the root showrunner rule.
-- `config/build_targets.conf` — `vault.question_production=natedev`, unread since List 1035.
 
 **Gotchas:**
 - A URL fetch into a fixed remote-tracking ref with a short source name (`main:refs/remotes/mac/main`) lets prune delete that ref on each second fetch. When the source moved, that fetch fails with `cannot lock ref`.
 - `update_registration.py --production` takes the production name. A production doc path fails with "no showrunner staff row" when the staff row names another copy of the doc.
-
-**Ruled out:**
-- A catch or default for a deleted `vault.question_production` key: the key ships in the same commit as the code that reads it.
 
 ### Phase 42 — Build log tests compare file times with a file-system clock · status: done
 
@@ -1675,6 +1670,8 @@ From the user (via builds), 2026-11-15: "this said that the mac was busy with a 
 
 ### Phases 95–99 — The Disks page · status: done
 
+List 357 (2026-12-07) removed the slots model. The Slots card (Phase 98), its slot bands and its slot tooltips are gone, with `scripts/disks/slots.py` and `scripts/lib/build_slots.py`.
+
 From builds (item 11), 2026-11-15: build the Disks page from the approved mockup 2. Builds' conditions:
 1. Show real folders as they are, before and after the cutover. Read the slot and session roots from config. Hard-code no path and no threshold.
 2. The cache time, the default slider value and the measure limits are config values.
@@ -1691,7 +1688,7 @@ Files: a new `scripts/disks/` folder (report owns it) and `config/disks.conf`. T
 | 95 | Measure and data file | 2 | None |
 | 96 | Drive cards: slider and walk | 3 | 95 |
 | 97 | Measure on open; console entry | 1 | 96; owner review of `serve.py` and `console.conf` |
-| 98 | Slots card | 2 | 96; shows nothing until the slot roots exist |
+| 98 | Slots card; removed by List 357 | 2 | 96; shows nothing until the slot roots exist |
 | 99 | Sessions card | 1.5 | 96; shows nothing until the session root and hold records exist |
 | **Total** | | **9.5** | |
 
@@ -1765,6 +1762,8 @@ Files: a new `scripts/disks/` folder (report owns it) and `config/disks.conf`. T
 - Tests: `start_measure` (missing, current, running, old), the status line, the serve route, the console page list. Chrome check: one POST on open, "Measuring…", then the new time after the data changes.
 
 #### Phase 98 — Slots card
+
+Removed by List 357 (2026-12-07). The text below records what was built.
 
 1. The card reads `roots.slots.<machine>` and `roots.slot_cargo.<machine>` from `build_folders.conf`. With no such key, the card does not show.
 2. Each `<repository>-slotN` row shows one Size (checkout plus compiled output), Last used, and Used by.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity, first_step, placement, queue_place
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_targets.gate_targets import caller_gate_targets
@@ -29,9 +30,11 @@ import sys
 import tempfile
 from textwrap import dedent
 import time
-from collections.abc import Generator, Sequence
-from typing import cast, final, override
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+import traceback
+from collections.abc import Callable, Generator, Sequence
+from typing import IO, cast, final, override
+from contextlib import AbstractContextManager, ExitStack, chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import UTC, datetime, tzinfo
 from unittest import mock
@@ -40,8 +43,10 @@ from scripts.buildlog import treekey
 from scripts.buildlog.store import host_name
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
-from scripts.lib import build_folders, conf, process_group, scratch, testing_folders
+from scripts.lib import (build_folders, conf, conf_fixture, finished_output, process_group, removal_guard, scratch,
+                         session_folder, testing_folders, waiting_rows)
 from scripts.lib.build_copies import CopyQueuePosition
+from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.build_steps import (
     GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS,
@@ -57,9 +62,33 @@ from scripts.production.staff_test_support import (
     build_fixture_sessions, fixture_member, fixture_unit_location, isolated_source_readers, isolated_staff_file, source_environment,
 )
 from scripts.production.gate_handoff_test_support import GATE_EVENTS, record_gate_event
-from scripts.production.gate_test_support import FIXTURE_FOLDERS, MergeGateFixture, SUITE_MODULE, gate_suites
+from scripts.production.gate_test_support import (
+    FIXTURE_FOLDERS, MergeGateFixture, SUITE_MODULE, gate_suites, write_nightly_child_program,
+)
 from scripts.production.test_gate_default_placement import placed
 from scripts.test_times.gate_record import GateTimeLimit
+
+
+def literal_config_key(node: ast.expr) -> str:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = literal_config_key(node.left), literal_config_key(node.right)
+        if left and right:
+            return left + right
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for part in node.values:
+            if isinstance(part, ast.FormattedValue):
+                if part.conversion != -1 or part.format_spec is not None:
+                    return ""
+                part = part.value
+            text = literal_config_key(part)
+            if not text:
+                return ""
+            parts.append(text)
+        return "".join(parts)
+    return ""
 
 
 class GateFolderGuardTests(unittest.TestCase):
@@ -162,7 +191,25 @@ class GateFolderGuardTests(unittest.TestCase):
             _ = gate.gate_suite_parent(unmodeled, gate.GateBoxParent(unmodeled))
 
     def test_direct_cleanup_preserves_an_inherited_gate_folder_and_record(self) -> None:
-        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        from scripts.lint.memory_test_support import config_environment, write_config_fixture
+
+        private = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = private / "case"
+        home = private / "home"
+        home.mkdir()
+        config = private / "config"
+        environment = config_environment(config)
+        _ = write_config_fixture(config / "build_folders.conf", "".join(
+            f"roots.{key}={home / key}\n"
+            for key in ("system", "scratch", "copies", "workspace", "session", "session.natedev")
+        ))
+        environment.update({"HOME": str(home), session_folder.ROOT_ENV: str(home / "session"),
+                            session_folder.FORMER_ROOT_ENV: str(home / "former-session")})
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
+        _ = os.environ.pop("GUEST_REMOVAL_ROOT", None)
+        _ = os.environ.pop("GUEST_REMOVAL_IDENTITY", None)
+        guest_root = ContextVar("guest_removal_root", default=build_folders.NoGuestRemovalRoot.UNSET)
+        _ = self.enterContext(mock.patch.object(build_folders, "_guest_removal_root", guest_root))
         build = root / "build"
         cases = (
             (root / "unmodeled", root / "gate-test-runs", root / "test-runs"),
@@ -189,6 +236,8 @@ class GateFolderGuardTests(unittest.TestCase):
                 with testing_folders.test_run_folder(parent) as outer:
                     self.assertEqual(os.environ["TMPDIR"], str(outer))
                     self.assertEqual(os.environ[testing_folders.RUN_FOLDER_ENV], str(outer))
+                    if not checkout.is_relative_to(build):
+                        self.assertFalse(build_folders.remove_build_folder(stale, wait=False))
                     direct = testing_folders.prepare_test_runs_parent(checkout)
                     self.assertTrue(retained.is_dir())
                     self.assertEqual(recovery.path.read_bytes(), record)
@@ -224,17 +273,30 @@ class GateFolderGuardTests(unittest.TestCase):
         memory = "/dev/" + "shm"
         gate_key = "roots." + "gate"
         root_reader = "configured_" + "gate_root"
+        root_prefix, gate_name = gate_key.split(".")
+        computed_gate_key = re.compile(
+            rf'([\'\"]){root_prefix}\.\{{(\w+)\}}\1[^\n]*\n\s*for \2 in \([^\n]*([\'\"]){gate_name}\3')
+        checkout = Path(__file__).resolve().parents[2]
         # List 542 tip B removes these lines.
         move_worker = {
             ("config/build_folders.conf", f"{gate_key}={memory}"),
             ("scripts/lib/build_folders.py", f"def {root_reader}() -> Path:"),
             ("scripts/lib/build_folders.py", f'return Path(_settings().text("{gate_key}"))'),
-            ("scripts/disks/cleanup_old_folders.py", f"gate = build_folders.{root_reader}()"),
+            ("scripts/disks/cleanup_old_folders.py",
+             f"gate = build_folders.{root_reader}() if mode is CleanupMode.MOVE_GATE_GIT else gate_protection_root()"),
+            ("scripts/disks/cleanup_old_folders.py",
+             f'text = conf.read_or_repository("build_folders").value("{gate_key}", str, default="")'),
         }
+        guest_key = f"{gate_key}.mac-linux"
+        folder_settings = conf.settings((checkout / "config/build_folders.conf").read_text(encoding="utf-8"))
         guest_parent = {
-            ("config/build_folders.conf", f"{gate_key}.mac-linux=/build"),
+            ("config/build_folders.conf", f"{guest_key}={folder_settings[guest_key].value}"),
             ("scripts/lib/build_folders.py",
-             'return _settings().value(f"' + gate_key + '.{target}", Path, recover_invalid=False,'),
+             'f"' + gate_key + '.{target}", Path, recover_invalid=False, host_override=conf.HostOverride.IGNORED)'),
+            ("scripts/lib/build_folders.py",
+             'if "' + gate_key + '.mac-linux" not in settings.keys():'),
+            ("scripts/lib/test_build_folders.py",
+             '_ = write_config_fixture(config, f"' + gate_key + '.mac-linux={gate}\\n")'),
         }
         # Keep these mounts for sandbox isolation.
         guest_isolation = {
@@ -296,8 +358,17 @@ class GateFolderGuardTests(unittest.TestCase):
         # List 806: the test reads the shared memory files of test Chrome; it names no gate root.
         chrome_mentions = {("scripts/review_links/test_browser_test_support.py", 'DEV_SHM = "' + memory + '/"')}
         # The List 527 migration reads the configured root to find retained gate fixtures.
-        word_migration = {("scripts/production/migrate_gate_words.py",
-                           f'temporary = {{build_folders.{root_reader}().resolve(), Path("/tmp").resolve()}}')}
+        word_migration = {
+            ("scripts/production/migrate_gate_words.py", f"gate_root = build_folders.{root_reader}().resolve()"),
+            ("scripts/production/test_migrate_gate_words.py",
+             f'mock.patch.object(build_folders, "{root_reader}", return_value=gate)):'),
+        }
+        # Standalone gate operations use the configured root for publication locks.
+        gate_publication = {
+            ("scripts/lib/build_folders.py", f'if "{gate_key}" in _settings().keys():'),
+            ("scripts/lib/build_folders.py", f"root = {root_reader}().resolve()"),
+            ("scripts/lib/test_build_folders.py", '_ = write_config_fixture(config, f"' + gate_key + r'={gate}\n")'),
+        }
         # L365: the fixed build folder fixtures and the scratch root list name the gate root.
         fixed_folders = {
             ("scripts/build_queue/test_mac_run.py",
@@ -319,14 +390,14 @@ class GateFolderGuardTests(unittest.TestCase):
         }
         allowed = (move_worker | guest_parent | guest_isolation | removal_isolation | move_fixtures
                    | main_fixtures | memory_mentions | aws_box | chrome_mentions | fixed_folders
-                   | word_migration)
-        checkout = Path(__file__).resolve().parents[2]
+                   | word_migration | gate_publication)
         excluded = {".git", "__pycache__", "docs", "node_modules", "target", "test-runs", "typecheck-venv"}
         # The /tune order record names each tuned key with its order number. It reads no root.
         order_record = Path("config/settings-orders.json")
         source_suffixes = {".bash", ".conf", ".js", ".json", ".mjs", ".nix", ".py", ".rs", ".sh", ".toml",
                            ".ts", ".yaml", ".yml", ".zsh"}
         found: list[tuple[str, str]] = []
+        readers = {"value", "text", "number", "whole", "whole_upper_bound", "words", "origin", "values"}
         for directory, names, files in os.walk(checkout):
             names[:] = [name for name in names if name not in excluded]
             for name in files:
@@ -336,10 +407,301 @@ class GateFolderGuardTests(unittest.TestCase):
                              or not path.suffix and os.access(path, os.X_OK))
                 if path.is_symlink() or not is_source or relative == order_record:
                     continue
-                for line in path.read_text(errors="replace").splitlines():
+                source = path.read_text(errors="replace")
+                for line in source.splitlines():
                     if memory in line or gate_key in line or root_reader in line:
                         found.append((relative.as_posix(), line.strip()))
+                for match in computed_gate_key.finditer(source):
+                    found.append((relative.as_posix(), " ".join(match.group().split())))
+                if path.suffix == ".py" and root_prefix in source and gate_name in source:
+                    lines = source.splitlines()
+                    for call in ast.walk(ast.parse(source, filename=str(path))):
+                        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute) or call.func.attr not in readers:
+                            continue
+                        keys = (call.args if call.func.attr == "values" else call.args[:1])
+                        keys = [*keys, *(argument.value for argument in call.keywords if argument.arg == "key")]
+                        for key in keys:
+                            value = literal_config_key(key)
+                            if (value == gate_key or value.startswith(gate_key + ".")) and gate_key not in lines[key.lineno - 1]:
+                                found.append((relative.as_posix(), ast.unparse(key)))
         self.assertCountEqual(found, allowed)
+
+    def _remove_finished_build_output(self) -> None:
+        from scripts.lib import finished_output
+        from scripts.lint import sweep
+        from scripts.lint.memory_test_support import config_environment, write_config_fixture
+
+        with tempfile.TemporaryDirectory(prefix="gate-key-probe-") as folder:
+            root = Path(folder).resolve()
+            build = root / "build"
+            worktrees = root / "worktrees"
+            (worktrees / "sample").mkdir(parents=True)
+            output = build / "sample" / "worker" / "done"
+            output.mkdir(parents=True)
+            (output / "artifact").touch()
+            environment = config_environment(root / "settings")
+            key = removal_guard.PATH_TEMPLATES_KEY
+            template = f"{build}/<repo>/<unit>/<short>"
+            _ = write_config_fixture(Path(environment["CONF_DIR"]) / "build_folders.conf",
+                                     f"roots.workspace={worktrees}\n{key}.{conf.local_host_key_name()}={template}\n")
+            staff_file = root / "staff.json"
+            _ = staff_file.write_text(staff.StaffSnapshot(()).encode())
+            names = removal_guard.KnownNames(frozenset(("sample",)), frozenset(("worker",)))
+            with (mock.patch.dict(os.environ, {**environment, "HOME": str(root), "WORKTREES_STATE_DIR": str(root / "state")}),
+                  isolated_staff_file(staff_file, environment),
+                  build_folders.use_build_root(build),
+                  mock.patch.object(sweep, "form_folder_use", return_value=""),
+                  mock.patch.object(sweep, "record_target_deletes"),
+                  mock.patch.object(finished_output, "record_sweep_removal", return_value=True)):
+                guard = removal_guard.read(build_top=build, names=names)
+                with guard.check(output) as checked:
+                    row = removal_guard.ListedEntry(
+                        removal_guard.Tool.BUILD, output, output, 0, removal_guard.UnknownMaker.NO_EVIDENCE,
+                        finished_output.FINISHED_REASON, removal_guard.fingerprint(output, checked), time.time_ns(),
+                    )
+                self.assertIsInstance(sweep.remove_listed_output(row, guard), removal_guard.Removed)
+                self.assertFalse(output.exists())
+
+    def _remove_mirror_fetch_output(self) -> None:
+        from scripts.lint.memory_test_support import config_environment
+        from scripts.mac_test import floor_claims
+
+        with tempfile.TemporaryDirectory(prefix="gate-key-probe-") as folder:
+            root = Path(folder).resolve()
+            tree = root / "mirrors" / "sample"
+            tree.mkdir(parents=True)
+            output = tree / "target"
+            output.mkdir()
+            environment = config_environment(root / "settings")
+            with (floor_claims.mirror_lock_path(tree).open("a+b") as lease,
+                  mock.patch.dict(os.environ, {**environment, "HOME": str(root),
+                                               floor_claims.MIRROR_LEASE_FDS: str(lease.fileno())}),
+                  chdir(tree)):
+                copies.clear_mirror_fetch_folder(output.name)
+            self.assertFalse(output.exists())
+
+    def _remove_verify_temporary_folder(self) -> None:
+        from scripts.direct import verify_temp
+        from scripts.lib.fork_test_support import forked_main
+        from scripts.lint.memory_test_support import config_environment
+
+        with tempfile.TemporaryDirectory(prefix="gate-key-probe-") as folder:
+            root = Path(folder).resolve()
+            target = root / "verify"
+            target.mkdir()
+            environment = {**os.environ, **config_environment(root / "settings"), "HOME": str(root), "TMPDIR": str(root)}
+
+            def remove() -> int:
+                with target.with_suffix(".lock").open("a+b") as lock:
+                    _ = os.dup2(lock.fileno(), 0)
+                    verify_temp.remove(target)
+                return 0
+
+            result = forked_main(remove, ["verify-temp"], environment, root, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(target.exists())
+
+    def _remove_guest_gate_folder(self) -> None:
+        from scripts.lint.memory_test_support import config_environment
+
+        with tempfile.TemporaryDirectory(prefix="gate-key-probe-") as folder:
+            root = Path(folder).resolve()
+            guest = root / "guest"
+            target = guest / "gate"
+            target.mkdir(parents=True)
+            status = guest.stat()
+            environment = config_environment(root / "settings")
+            with (mock.patch.dict(os.environ, {**environment, "HOME": str(root)}),
+                  build_folders.verified_guest_removal_root(guest, (status.st_dev, status.st_ino))):
+                self.assertTrue(build_folders.remove_build_folder(target))
+            self.assertFalse(target.exists())
+
+    def test_removal_entry_points_do_not_read_the_legacy_gate_key(self) -> None:
+        from scripts.worktree import worktrees
+
+        review_cases = {
+            "fixed folder protection": "lib.test_build_folders.FolderFormTests.test_rows_198_199_temporary_sweep_keeps_former_fixed_folders",
+            "Linux floor review": "lint.test_sweep.FloorTests.test_floor_keeps_output_changed_after_the_unlocked_scan",
+            "unit lock refusal": "copies.test_copies.GoneUnitLockTests.test_remove_copy_keeps_all_locks_when_a_new_entry_appears",
+            "Mac smoke mount refusal": "mac_test.test_mac_queue_run.QueueRunTests.test_clear_smoke_bundle_keeps_a_directory_with_a_nested_mount",
+            "scratch parent replacement": "lib.test_scratch.ScratchTests.test_removal_keeps_the_sidecars_and_record_in_a_replacement_parent",
+        }
+        cases: dict[str, str | Callable[[], None]] = {
+            "build folder removal": "lib.test_build_folders.BuildFolderTests.test_removal_accepts_a_configured_root_alias",
+            "build folder cleanup": "lib.test_build_folders.BuildFolderTests.test_context_removes_nonempty_read_only_subfolders",
+            "saved build folder removal": "lib.test_build_folders.BuildFolderTests.test_a_sweep_recovers_a_staged_tree_with_a_mode_zero_child",
+            "build folder pairs": "lib.test_build_folders.BuildFolderTests.test_release_removed_folder_only_releases_a_free_pair_for_an_absent_path",
+            "numbered copies": "lib.test_build_copies.BuildCopiesTests.test_remove_numbered_copy_removes_a_free_copy_and_its_worktree_entry",
+            "saved numbered copies": "lib.test_build_copies.BuildCopiesTests.test_saved_copy_removal_finishes_after_the_registration_is_unlinked",
+            "test run and unit parents": "lib.test_build_copies.BuildCopiesTests.test_copies_remove_copy_clears_named_pairs_and_ended_test_runs",
+            "unit locks": "copies.test_copies.GoneUnitLockTests.test_remove_copy_removes_the_gone_units_three_lock_forms",
+            "standing copies and workspaces": "copies.test_copies.StandingTests.test_owner_removal_covers_repositories_and_editable_copies",
+            "scratch checkouts and Git registration": "lib.test_scratch.ScratchTests.test_worktree_registration_cleanup_holds_the_transient_lease",
+            "absent scratch checkout recovery": "lib.test_scratch.ScratchTests.test_absent_sources_finish_cargo_recovery_before_task_evidence",
+            "run scratch cleanup": "direct.test_remove_run_scratch.RemoveRunScratchTests.test_a_worktree_the_source_cannot_remove_is_deleted_and_the_source_pruned",
+            "mirror removal": "copies.test_review_remote_copies.RemoteEntryTests.test_legacy_mirror_removal_respects_the_shared_floor_lease",
+            "mirror receive recovery": "copies.test_review_remote_copies.RemoteEntryTests.test_direct_mac_receive_recovers_a_pending_removal_under_its_own_hold",
+            "saved mirror stage recovery": "copies.test_review_remote_copies.RemoteEntryTests.test_receive_recovers_the_mirror_left_by_sigkill_after_staging",
+            "mirror fetch cleanup": self._remove_mirror_fetch_output,
+            "finished build output": self._remove_finished_build_output,
+            "finished numbered copies": "lint.test_sweep_finished.FinishedNumberedCopyTests.test_remove_mode_finishes_a_saved_removal_with_a_recent_use_stamp",
+            "finished worktrees": "lint.test_sweep_finished.FinishedWorktreeTests.test_remove_mode_removes_only_the_finished_worktree_and_records_it",
+            "Mac floor removal": "lint.test_sweep.MacCullTests.test_floor_removes_the_oldest_idle_output_and_stops_at_the_floor",
+            "Mac post-run trim": "lint.test_sweep.MacCullTests.test_post_run_trim_orders_loose_cargo_files_and_reports_remaining_bytes",
+            "Linux approved removal": "lint.test_sweep.ReclamationTests.test_an_approved_linux_list_removes_an_eligible_output",
+            "style checkout cleanup": "style.test_style_sync.StyleSyncTests.test_lint_cleanup_resumes_after_the_registration_was_removed",
+            "worktree move cleanup": "worktree.test_worktrees.WorktreeLifecycleTests.test_managed_move_clears_the_ended_worktree_pair_and_empty_output",
+            "Mac smoke cleanup": "mac_test.test_mac_queue_run.QueueRunTests.test_clear_smoke_bundle_recovers_an_upload_after_sigkill",
+            "Verify temporary folder cleanup": self._remove_verify_temporary_folder,
+            "guest gate folder cleanup": self._remove_guest_gate_folder,
+            "gate module cleanup": "test_times.test_module_run.ModuleRunnerFolderTests.test_gate_runner_uses_one_directory_after_a_symlink_and_parent_step",
+            "disk cleanup review and apply": "disks.test_cleanup_old_folders.CleanupTests.test_missing_gate_root_keeps_git_storage_and_cleans_an_unrelated_folder",
+        }
+        deletions = {
+            "build folder removal": ("lib/build_folders.py", "_remove_build_folder"),
+            "build folder cleanup": ("lib/build_folders.py", "temporary_build_folder"),
+            "saved build folder removal": ("lib/build_folders.py", "sweep_temporary_build_folders"),
+            "build folder pairs": ("lib/build_folders.py", "release_removed_folder"),
+            "numbered copies": ("lib/build_copies.py", "remove_numbered_copy"),
+            "saved numbered copies": ("lib/build_copies.py", "_finish_saved_removal"),
+            "test run and unit parents": ("lib/build_copies.py", "remove_leftover"),
+            "unit locks": ("lib/build_folders.py", "remove_gone_unit_locks"),
+            "standing copies and workspaces": ("copies/copies.py", "remove_trees"),
+            "scratch checkouts and Git registration": ("lib/scratch.py", "_remove_checked"),
+            "absent scratch checkout recovery": ("lib/scratch.py", "finish_removal"),
+            "run scratch cleanup": ("lib/scratch.py", "remove_marked"),
+            "mirror removal": ("copies/copies.py", "remove_leased_mirror"),
+            "mirror receive recovery": ("copies/copies.py", "_remove_mirror_tree"),
+            "saved mirror stage recovery": ("copies/copies.py", "recover_mirror_stage"),
+            "mirror fetch cleanup": ("copies/copies.py", "clear_mirror_fetch_folder"),
+            "finished build output": ("lint/sweep.py", "remove_listed_output"),
+            "finished numbered copies": ("lint/sweep.py", "sweep_unused_folders"),
+            "finished worktrees": ("lint/sweep.py", "remove_finished_worktree"),
+            "Mac floor removal": ("lint/sweep.py", "cull_mac_floor"),
+            "Mac post-run trim": ("lint/sweep.py", "remove_mac_trim_group"),
+            "Linux approved removal": ("lint/sweep.py", "remove_listed_output"),
+            "style checkout cleanup": ("style/style_sync.py", "remove_lint_dir"),
+            "worktree move cleanup": ("worktree/worktrees.py", "_move_old_output"),
+            "Mac smoke cleanup": ("mac_test/mac_queue_worker.py", "_remove_smoke_upload"),
+            "Verify temporary folder cleanup": ("direct/verify_temp.py", "remove"),
+            "guest gate folder cleanup": ("lib/build_folders.py", "remove_build_folder"),
+            "gate module cleanup": ("test_times/module_run.py", "runner_folder"),
+            "disk cleanup review and apply": ("disks/cleanup_old_folders.py", "remove_configured_folder"),
+        }
+        legacy = "roots." + "gate"
+        protection = Path(__file__).resolve().parents[1] / "disks/cleanup_old_folders.py"
+        target_root = Path(__file__).resolve().parents[1] / "lib/build_folders.py"
+        setting = cast(Callable[[dict[str, conf.Setting], str, conf.HostOverride], conf.Setting], getattr(conf, "_setting"))
+        evidence = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="gate-key-probe-"))) / "reads"
+        readers: set[int] = set()
+        scope = ""
+        directory = Path(__file__).resolve().parents[1]
+        removal_source = ""
+        removal_function = ""
+        removes_files = False
+        rmdir, unlink = os.rmdir, os.unlink
+        git = worktrees.git
+        self.assertEqual(cases.keys(), deletions.keys())
+
+        def record_deletion() -> None:
+            if not removal_source:
+                return
+            for frame in reversed(traceback.extract_stack()[:-1]):
+                if (frame.filename, frame.name) != (removal_source, removal_function):
+                    continue
+                with evidence.open("a", encoding="utf-8") as report:
+                    _ = report.write(f"deleted {frame.lineno}\n")
+                return
+
+        def record_rmdir(name: str | bytes | os.PathLike[str] | os.PathLike[bytes], *, dir_fd: int | None = None) -> None:
+            rmdir(name, dir_fd=dir_fd)
+            if dir_fd is not None and not removes_files:
+                record_deletion()
+
+        def record_unlink(name: str | bytes | os.PathLike[str] | os.PathLike[bytes], *, dir_fd: int | None = None) -> None:
+            unlink(name, dir_fd=dir_fd)
+            if dir_fd is not None and removes_files:
+                record_deletion()
+
+        def record_git(repo: Path, *arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+            result = git(repo, *arguments, check=check)
+            if len(arguments) == 3 and arguments[:2] == ("worktree", "remove") and result.returncode == 0:
+                self.assertFalse(os.path.lexists(arguments[2]))
+                record_deletion()
+            return result
+
+        def observe(settings: dict[str, conf.Setting], key: str,
+                    host_override: conf.HostOverride = conf.HostOverride.APPLIES) -> conf.Setting:
+            pid = os.getpid()
+            legacy_read = key == legacy or key.startswith(legacy + ".")
+            if legacy_read or pid not in readers:
+                stack = traceback.extract_stack()[:-1]
+                if not scope or any(frame.name == scope for frame in stack):
+                    if legacy_read:
+                        caller = next(frame for frame in reversed(stack) if frame.filename != conf.__file__)
+                        # A read of an exact build target key is not a legacy read.
+                        if (caller.filename, caller.name) not in {(str(protection), "gate_protection_root"),
+                                                                  (str(target_root), "configured_target_gate_root")}:
+                            with evidence.open("a", encoding="utf-8") as report:
+                                _ = report.write(f"{key} at {caller.filename}:{caller.lineno}\n")
+                    if pid not in readers:
+                        with evidence.open("a", encoding="utf-8") as report:
+                            _ = report.write("read\n")
+                        readers.add(pid)
+            return setting(settings, key, host_override)
+
+        for entry, case in (*cases.items(), *review_cases.items()):
+            with self.subTest(entry=entry):
+                readers.clear()
+                _ = evidence.write_text("")
+                # The fixed folder fixture first allocates output. Probe its subsequent sweep.
+                scope = "sweep_temporary_build_folders" if entry == "fixed folder protection" else ""
+                target = deletions.get(entry)
+                removal_source = str(directory / target[0]) if target else ""
+                removal_function = target[1] if target else ""
+                removes_files = entry in (
+                    "build folder pairs", "saved numbered copies", "absent scratch checkout recovery", "Mac post-run trim",
+                )
+                result = unittest.TestResult()
+                output = io.StringIO()
+                with (build_folders.independent_publications(),
+                      redirect_stdout(output), redirect_stderr(output),
+                      mock.patch.object(conf, "_setting", new=observe),
+                      mock.patch.object(os, "rmdir", new=record_rmdir),
+                      mock.patch.object(os, "unlink", new=record_unlink),
+                      mock.patch.object(worktrees, "git", new=record_git)):
+                    if isinstance(case, str):
+                        suite = unittest.defaultTestLoader.loadTestsFromName("scripts." + case)
+                    else:
+                        suite = unittest.FunctionTestCase(case)
+                    _ = suite.run(result)
+                self.assertTrue(result.wasSuccessful(), (result.errors, result.failures, output.getvalue()[-2000:]))
+                self.assertEqual(result.testsRun, 1)
+                self.assertEqual(result.skipped, [])
+                reads = evidence.read_text().splitlines()
+                self.assertIn("read", reads)
+                completed = [line for line in reads if line.startswith("deleted ")]
+                if target:
+                    self.assertTrue(completed, f"no completed deletion in {target}")
+                self.assertEqual([line for line in reads if line != "read" and line not in completed], [])
+
+        scope = ""
+        values = conf.settings(f"# range: 0..2\n{legacy}=1\n")
+        settings = conf.ConfigRead(evidence, evidence, values, repository_allowed=False)
+        checks: dict[str, Callable[[], object]] = {
+            "value": lambda: settings.value(legacy, str),
+            "text": lambda: settings.text(legacy),
+            "number": lambda: settings.number(legacy),
+            "origin": lambda: settings.origin(legacy, str),
+            "values": lambda: settings.values(legacy),
+            "bulk": settings.values,
+        }
+        with mock.patch.object(conf, "_setting", new=observe):
+            for reader, check in checks.items():
+                with self.subTest(reader=reader):
+                    _ = evidence.write_text("")
+                    _ = check()
+                    self.assertIn(legacy + " at ", evidence.read_text())
 
 
 class GateModuleOwnerTests(unittest.TestCase):
@@ -360,6 +722,59 @@ class GateModuleOwnerTests(unittest.TestCase):
             self.assertEqual(environment["SHOWRUNNER_STATE_DIR"], str(root / "showrunner-state"))
             self.assertEqual(environment["SESSION_TEMP_ROOT"], str(root / "session"))
             self.assertFalse((root / "showrunner-state").exists())
+
+    def test_a_module_uses_its_own_run_folder_and_state(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary).resolve()
+            for index, outer in enumerate(({}, {testing_folders.RUN_FOLDER_ENV: str(parent / "outer")})):
+                with self.subTest(outer=outer):
+                    module = parent / f"module-{index}"
+                    module.mkdir()
+                    environment = gate.test_module_environment(
+                        module, {"XDG_STATE_HOME": str(parent / "caller-state"), **outer})
+                    # The runner consumes the module lease before loading tests.
+                    del environment[build_folders.GATE_MODULE_FOLDER_ENV]
+                    self.assertEqual(environment[build_folders.GATE_MODULE_TEMP_DIR], str(module))
+                    self.assertEqual(environment.get(testing_folders.RUN_FOLDER_ENV), str(module))
+                    self.assertEqual(environment["XDG_STATE_HOME"], str(module / "state"))
+
+            with self.subTest(module="replaced with a link"):
+                live = parent / "live"
+                module = live / "module"
+                peer = live / "peer"
+                module.mkdir(parents=True)
+                peer.mkdir()
+                alias = parent / "alias"
+                alias.symlink_to(live, target_is_directory=True)
+                configuration = parent / "config"
+                write_private_build_roots(configuration / "build_folders.conf", parent / "fixture-build", host_name())
+                with mock.patch.dict(os.environ, {build_folders.TEST_LIVE_BUILD_ROOT_ENV: str(live)}):
+                    environment = gate.test_module_environment(alias / module.name,
+                                                               {**os.environ, "CONF_DIR": str(configuration)})
+                del environment[build_folders.GATE_MODULE_FOLDER_ENV]
+                markers = (build_folders.GATE_MODULE_TEMP_DIR, testing_folders.RUN_FOLDER_ENV)
+                probe = """from pathlib import Path
+import sys
+from scripts.lib import build_folders
+with build_folders.build_folder_use(Path(sys.argv[1])):
+    print("module access")
+"""
+                command = [sys.executable, "-S", "-c", probe, str(alias / module.name)]
+                for marker in markers:
+                    self.assertEqual(environment[marker], str(module))
+                result = subprocess.run(command, env=environment, capture_output=True, text=True,
+                                        timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "module access\n")
+                _ = module.rename(live / "former")
+                module.symlink_to(peer, target_is_directory=True)
+                for marker in markers:
+                    with self.subTest(marker=marker):
+                        child = {name: value for name, value in environment.items() if name not in markers or name == marker}
+                        refused = subprocess.run(command, env=child, capture_output=True, text=True,
+                                                 timeout=TEST_HANG_GUARD_SECS)
+                        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+                        self.assertIn("LiveBuildRootInTest", refused.stderr)
 
     def test_gate_child_does_not_inherit_placement_sidecar(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -594,6 +1009,7 @@ class DirectGatePlacementTests(unittest.TestCase):
                         self.assertEqual(checkout, source)
                         self.assertEqual(targets.names, ("mac-linux",))
                         self.assertTrue(place_unnamed_gate)
+                        self.assertEqual(admission_client.caller_step_plan(), admission_records.StepPlan(1, 1))
                         record_gate_event(source, "admit")
                         try:
                             yield admitted
@@ -952,6 +1368,24 @@ Path({str(marker)!r}).write_text(merge)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(observed, ["fixture"])
 
+    def test_only_a_main_checkpoint_push_submits_the_sweep(self) -> None:
+        def publish_legacy(args: gate.GateArguments) -> Path:
+            args.legacy_direct_main = args.merge_branch == "main"
+            return self.quiet_production
+
+        for branch, checkout in (("integration", self.checkout), ("main", self.main)):
+            with (self.subTest(branch=branch),
+                  mock.patch.object(gate, "gate_production", side_effect=publish_legacy),
+                  mock.patch.object(gate, "run_gate_suites", return_value=gate.GateRun((), 0, 0, tests_reused=True)),
+                  mock.patch.object(finished_output, "submit_unused_folder_sweep") as submit):
+                result = self.run_gate("--repo", str(checkout), "--merge-branch", branch)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.git(self.origin, "rev-parse", branch), self.git(checkout, "rev-parse", "HEAD"))
+                if branch == "main":
+                    submit.assert_called_once_with(checkout)
+                else:
+                    submit.assert_not_called()
+
     def test_the_gate_and_a_tests_only_run_name_an_owner_with_no_session(self) -> None:
         # A gate under systemd, or with no session, still names who started its queue requests.
         observed: list[dict[str, str]] = []
@@ -1042,6 +1476,54 @@ Path({str(marker)!r}).write_text(merge)
                         result = self.run_gate()
                     self.assertEqual(result.returncode == 0, outcome == "pass", result.stdout + result.stderr)
                     self.assertEqual(restored, [previous])
+
+    def test_legacy_checkout_merge_and_rollback_wait_for_review_publication(self) -> None:
+        flock = fcntl.flock
+        for operation in ("merge", "rollback"):
+            state = self.state / operation
+            with self.subTest(operation=operation), mock.patch.dict(self.environment, XDG_STATE_HOME=str(state)):
+                checkout = self.root / f"legacy-{operation}"
+                _ = self.git(self.root, "clone", "-q", "--branch", "integration", str(self.origin), str(checkout))
+                with mock.patch.dict(os.environ, self.environment, clear=True):
+                    lock_path = waiting_rows.journal_path().with_suffix(".lock")
+                lock_path.parent.mkdir(parents=True)
+                with lock_path.open("a") as publisher:
+                    inode = os.fstat(publisher.fileno())
+                    blocked_at: list[str] = []
+                    expected = self.base
+                    if operation == "merge":
+                        flock(publisher, fcntl.LOCK_SH)
+
+                    def fail_suites(repo: Path, **options: object) -> gate.GateRun:
+                        nonlocal expected
+                        self.assertEqual(options["source"], "checkpoint")
+                        if operation == "rollback":
+                            expected = self.git(repo, "rev-parse", "HEAD")
+                            self.assertNotEqual(expected, self.base)
+                            flock(publisher, fcntl.LOCK_SH)
+                        raise GateRefused("fixture suite failure")
+
+                    def observe_lock(lock: int | IO[str], mode: int) -> None:
+                        descriptor = lock if isinstance(lock, int) else lock.fileno()
+                        if mode == fcntl.LOCK_EX and os.path.samestat(os.fstat(descriptor), inode):
+                            try:
+                                flock(descriptor, mode | fcntl.LOCK_NB)
+                            except BlockingIOError:
+                                blocked_at.append(self.git(checkout, "rev-parse", "HEAD"))
+                                flock(publisher, fcntl.LOCK_UN)
+                            else:
+                                return
+                        flock(descriptor, mode)
+
+                    with (mock.patch.object(gate, "run_gate_suites", side_effect=fail_suites),
+                          mock.patch.object(fcntl, "flock", observe_lock)):
+                        result = self.run_gate("--repo", str(checkout))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("fixture suite failure; merge undone, not pushed", result.stderr)
+                self.assertEqual(blocked_at, [expected])
+                self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), self.base)
+                self.assertEqual(self.git(checkout, "status", "--porcelain"), "")
+                self.assert_not_pushed()
 
     def test_rollback_and_recovery_keep_a_commit_made_during_the_suites(self) -> None:
         for change in ("commit", "amend"):
@@ -1378,6 +1860,43 @@ gate.run_gate_suites = fail_suites
         self.assertEqual(lines[pending + 1], "did not start before the time limit")
         self.assertEqual(lines.count("did not start before the time limit"), 1, lines)
 
+    @gate_suites("hooks")
+    def test_gate_module_uses_private_temp_and_drops_the_caller_session(self) -> None:
+        caller = {
+            "BASH_ENV": "/session/caller/shell-env",
+            "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1",
+            "CLAUDE_CODE_SESSION_ID": "caller",
+            "CLAUDE_SESSION_FOLDER": "/session/caller",
+            "HERDR_PANE_ID": "caller-pane",
+            "SESSION_TEMP_ROOT": "/session",
+            "SESSION_FORMER_ROOT": "/session/former",
+            "TMP": "/session/caller",
+            "TEMP": "/session/caller",
+        }
+        self.write(self.checkout / "scripts/hooks/test_first.py", dedent("""\
+            import os
+            from pathlib import Path
+            import tempfile
+            import unittest
+
+            class ModuleEnvironmentTest(unittest.TestCase):
+                def test_private_environment(self):
+                    for name in ("BASH_ENV", "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", "CLAUDE_CODE_SESSION_ID",
+                                 "CLAUDE_SESSION_FOLDER", "HERDR_PANE_ID", "TMP", "TEMP"):
+                        self.assertNotIn(name, os.environ)
+                    root = Path(os.environ["TMPDIR"]).resolve()
+                    self.assertEqual(root, Path(os.environ["GATE_MODULE_TEMP_DIR"]))
+                    self.assertEqual(root, Path(tempfile.gettempdir()).resolve())
+                    self.assertTrue(root.is_relative_to(Path(os.environ["GATE_FIXTURE_TMP"]).resolve()))
+                    self.assertEqual(Path(os.environ["SESSION_TEMP_ROOT"]).resolve(), root / "session")
+                    self.assertEqual(Path(os.environ["SESSION_FORMER_ROOT"]).resolve(), root / "former-session")
+                    (Path(os.environ["GATE_TEST_STATE"]) / "environment-checked").touch()
+            """))
+        with mock.patch.dict(self.environment, caller):
+            result = self.run_gate("--tests-only", "--module", "hooks/test_first.py")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((self.state / "environment-checked").is_file())
+
     def test_module_folders_are_removed_after_success_and_preparation_error(self) -> None:
         prepare = gate.test_module_environment
         for fails in (False, True):
@@ -1453,7 +1972,7 @@ gate.run_gate_suites = fail_suites
         existing.mkdir(parents=True)
         for inherited in (temporary / "missing-module", existing, self.root):
             with (self.subTest(inherited=inherited),
-                  mock.patch.dict(self.environment, {gate.GATE_MODULE_TEMP_DIR: str(inherited)}),
+                  mock.patch.dict(self.environment, {build_folders.GATE_MODULE_TEMP_DIR: str(inherited)}),
                   mock.patch.object(gate, "gate_temporary", wraps=gate.gate_temporary) as allocate):
                 self.clear_gate_events()
                 result = self.run_gate("--tests-only", "--module", "hooks/test_first.py")
@@ -1474,6 +1993,7 @@ gate.run_gate_suites = fail_suites
         inherited_run.mkdir(parents=True)
         deep_tmpdir = gate_root / "gate-invocation-abcdefghijklmnopqrstuvwxyz"
         deep_tmpdir.mkdir()
+        caller_state = str(self.root / "caller-state")
         for flag in ("--tests-only", "--affected"):
             for inherited in (gate_root, inherited_run, deep_tmpdir):
                 with self.subTest(mode=flag, inherited=inherited):
@@ -1481,10 +2001,12 @@ gate.run_gate_suites = fail_suites
                     job_folders: list[Path] = []
 
                     def prepare_module(root: Path, environment: dict[str, str]) -> dict[str, str]:
+                        self.assertEqual(environment["XDG_STATE_HOME"], caller_state)
                         job_folders.append(root)
                         return prepare(root, environment)
 
-                    environment = {"TMPDIR": str(inherited), "BUILDLOG_PREPARED_COPY": str(self.checkout)}
+                    environment = {"TMPDIR": str(inherited), "XDG_STATE_HOME": caller_state,
+                                   "BUILDLOG_PREPARED_COPY": str(self.checkout)}
                     with (mock.patch.dict(self.environment, environment),
                           mock.patch.object(copies, "take_prepared_gate_handoff", return_value=flag == "--affected"),
                           mock.patch.object(gate, "test_module_environment", side_effect=prepare_module)):
@@ -1496,6 +2018,52 @@ gate.run_gate_suites = fail_suites
                         self.assertEqual(root.parent.parent, expected)
                         self.assertRegex(root.parent.name, r"^[gt]-[a-z0-9_]{8}$")
                         self.assertFalse(root.exists())
+
+    @gate_suites("hooks")
+    def test_box_gate_suite_and_module_use_the_selected_root(self) -> None:
+        root = self.root / "box-gate"
+        root.mkdir()
+        made: list[Path] = []
+        cleaned: set[Path] = set()
+        mkdir = os.mkdir
+        removal_hold = build_folders.hold_removal_names
+
+        def check_hold(path: Path) -> None:
+            name = build_folders.PublicationName(root, path)
+            with (build_folders.host_publications(),
+                  self.assertRaises(build_folders.PublicationNameHeld),
+                  build_folders.hold_publication_names((name,), borrow=False)):
+                self.fail(f"{path} can move during gate allocation or removal")
+
+        def check_creation(path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+                           mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+            name = os.fsdecode(path)
+            if dir_fd is not None and (re.fullmatch(r"g-[a-z0-9_]{8}", name) or name == "m0001"):
+                folder = root / name if name.startswith("g-") else made[0] / name
+                check_hold(folder)
+                made.append(folder)
+            mkdir(path, mode, dir_fd=dir_fd)
+
+        @contextmanager
+        def check_cleanup(path: Path, parent: build_folders.AuthorizedRemovalParent, *stages: Path,
+                          gate: Path | None = None, wait: bool = False) -> Generator[None]:
+            with removal_hold(path, parent, *stages, gate=gate, wait=wait):
+                if path in made:
+                    self.assertEqual(parent.root, root)
+                    check_hold(path)
+                    cleaned.add(path)
+                yield
+
+        with (mock.patch.dict(os.environ, self.environment),
+              conf_fixture.host_account_home(self.root / "home"),
+              mock.patch.object(os, "mkdir", check_creation),
+              mock.patch.object(build_folders, "hold_removal_names", check_cleanup)):
+            run = gate.run_suites(self.checkout, machine=gate.WholeMachine(),
+                                  suite_location=gate.GateBoxParent(root))
+        self.assertTrue(run.passed, run.jobs)
+        self.assertEqual(len(made), 2)
+        self.assertEqual(cleaned, set(made))
+        self.assertTrue(all(not path.exists() for path in made))
 
     def test_folders_without_test_modules_and_cached_files_are_not_suites(self) -> None:
         scripts = self.checkout / "scripts"
@@ -1658,8 +2226,17 @@ gate.run_gate_suites = fail_suites
         checkpoint = self.checkpoint_commit("checkpoint(fixture): grid fades")
         result = self.run_gate(checkpoint=checkpoint)
         self.assert_refused_before_gate(result)
+        self.assertIn("commits without a Change-Review line:", result.stderr)
         self.assertIn("checkpoint(fixture): grid fades: no Change-Review line", result.stderr)
         self.assertIn(change_review.HELD_NEXT_STEP, result.stderr)
+
+    def test_a_test_only_tip_passes_without_a_change_review_line(self) -> None:
+        self.write(self.unit / "scripts" / "hooks" / "test_added.py", SUITE_MODULE)
+        checkpoint = self.commit(self.unit, "Add a test", fixture_trailer=False)
+        _ = self.git(self.unit, "push", "origin", "unit-phase")
+        result = self.run_gate(checkpoint=checkpoint)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(checkpoint, self.git(self.origin, "rev-list", "integration"))
 
     def test_a_visible_checkpoint_without_an_image_is_refused_before_the_merge(self) -> None:
         line = "Change-Review: The grid fades | Open Hana | The grid appears"
@@ -1847,6 +2424,130 @@ gate.run_gate_suites = fail_suites
         self.assertEqual(code, 0, output.getvalue())
         self.assertIn("style sync: invalid production", output.getvalue())
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.git(self.origin, "rev-parse", "integration"))
+
+
+@final
+class NightlyCheckoutTests(MergeGateFixture):
+    def test_nightly_runs_the_fetched_copy_or_reports_a_start_failure(self) -> None:
+        module = self.checkout / "scripts/production/nightly_fixture.py"
+        self.write(module, 'RESULT = "result from the fetched commit"\n')
+        script = self.checkout / "scripts/production/gate.py"
+        fetched = dedent("""\
+            import os
+            from scripts.production.nightly_fixture import RESULT
+
+            with os.fdopen(int(os.environ["CLAUDE_NIGHTLY_START_FD"]), "wb", buffering=0) as confirm:
+                confirm.write(b"1")
+            print(RESULT)
+            raise SystemExit(7)
+            """)
+        old_parser = dedent("""\
+            import argparse
+
+            parser = argparse.ArgumentParser()
+            parser.add_argument("--nightly", action="store_true")
+            for name in ("repo", "merge-branch", "unit-branch", "checkpoint", "previous-checkpoint",
+                         "unit", "phase", "body", "main-repo", "ssh", "production"):
+                parser.add_argument(f"--{name}")
+            parser.parse_args()
+            """)
+        shim = self.checkout / "scripts/lib/py"
+        normal_shim = shim.read_text()
+        preamble = dedent(f"""\
+            from contextlib import contextmanager
+            from scripts.copies import copies
+            from scripts.production import nightly_run, showrunners
+
+            showrunners.NOTIFIER_STATE_DIR = Path(os.environ["NOTIFIER_STATE_DIR"])
+            showrunners.SHOWRUNNER_STATE_DIR = Path(os.environ["SHOWRUNNER_STATE_DIR"])
+            standing = copies.standing
+            tell = nightly_run.tell_not_run
+
+            def observe_notice(branch, production, reason):
+                print("Fixture notice reason:", reason)
+                tell(branch, production, reason)
+
+            @contextmanager
+            def change_source_after_copy(*args, **kwargs):
+                with standing(*args, **kwargs) as clone:
+                    Path({str(module)!r}).write_text('RESULT = "result from the promoted source"\\n')
+                    yield clone
+
+            copies.standing = change_source_after_copy
+            nightly_run.tell_not_run = observe_notice
+            gate._sweep_nightly_build_folders = lambda: print("Fixture build folder sweep")
+            """)
+        cases = (
+            ("started", 7, "result from the fetched commit"),
+            ("permission", 1, "Permission denied"),
+            ("shim", 127, "status 127 before it confirmed startup"),
+            ("parser", 2, "status 2 before it confirmed startup"),
+        )
+        for stage, status, detail in cases:
+            with self.subTest(stage=stage):
+                self.write(script, old_parser if stage == "parser" else fetched)
+                self.write(shim, "#!/bin/sh\nexit 127\n" if stage == "shim" else normal_shim)
+                shim.chmod(0o644 if stage == "permission" else 0o755)
+                _ = self.commit(self.checkout, "Set up the nightly child")
+                _ = self.git(self.checkout, "push", "origin", "integration")
+                result = self.run_gate("--nightly", own_process=True, preamble=preamble)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, status, output)
+                self.assertIn(detail, output)
+                if stage == "started":
+                    self.assertNotIn("result from the promoted source", output)
+                    self.assertNotIn("Nightly notice:", output)
+                    self.assertNotIn("Fixture build folder sweep", output)
+                else:
+                    self.assertEqual(output.count("Nightly notice:"), 1, output)
+                    self.assertEqual(output.count("Fixture build folder sweep"), 1, output)
+                if stage == "parser":
+                    self.assertIn("unrecognized arguments: --nightly-copy-commit", output)
+
+    def test_nightly_child_refuses_a_different_head(self) -> None:
+        write_nightly_child_program(self.checkout, dedent("""\
+            from scripts.production import nightly_run
+
+            gate._sweep_nightly_build_folders = lambda: print("Fixture build folder sweep")
+            nightly_run.tell_not_run = lambda *args: print("Fixture child notice")
+            raise SystemExit(gate.main())
+            """))
+        base = self.commit(self.checkout, "Add the nightly child fixture")
+        self.write(self.checkout / "subject.txt", "fetched\n")
+        checkpoint = self.commit(self.checkout, "Set the nightly checkpoint")
+        _ = self.git(self.checkout, "push", "origin", "integration")
+        preamble = dedent(f"""\
+            from contextlib import contextmanager
+            from scripts.production import nightly_run, showrunners
+
+            showrunners.NOTIFIER_STATE_DIR = Path(os.environ["NOTIFIER_STATE_DIR"])
+            showrunners.SHOWRUNNER_STATE_DIR = Path(os.environ["SHOWRUNNER_STATE_DIR"])
+            standing = gate.copies.standing
+            tell = nightly_run.tell_not_run
+
+            def observe_notice(branch, production, reason):
+                print("Fixture notice reason:", reason)
+                tell(branch, production, reason)
+
+            @contextmanager
+            def change_head_after_copy(*args, **kwargs):
+                with standing(*args, **kwargs) as clone:
+                    gate.checked_git(clone, "reset", "--hard", {base!r})
+                    yield clone
+
+            gate.copies.standing = change_head_after_copy
+            nightly_run.tell_not_run = observe_notice
+            gate._sweep_nightly_build_folders = lambda: print("Fixture build folder sweep")
+            """)
+        result = self.run_gate("--nightly", "--checkout", str(self.unit), own_process=True, preamble=preamble)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, output)
+        self.assertIn(f"Nightly checkout HEAD is {base}, expected {checkpoint}", output)
+        self.assertEqual(output.count("Nightly notice:"), 1, output)
+        self.assertIn("status 1 before it confirmed startup", output)
+        self.assertNotIn("Fixture child notice", output)
+        self.assertEqual(output.count("Fixture build folder sweep"), 1, output)
+        self.assertEqual(self.module_events(), [])
 
 
 @final

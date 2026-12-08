@@ -421,6 +421,7 @@ def main(argv: list[str]) -> int:
             return 1
         return 0
     if command == "sample":
+        from scripts.buildlog import ci
         from scripts.buildlog import sample
         from scripts.buildlog import machine_watch
 
@@ -451,6 +452,10 @@ def main(argv: list[str]) -> int:
                 memory_stop.watch_once(taken.host, taken.at)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 print(f"buildlog sample: memory stop check failed: {error}", file=sys.stderr)
+            try:
+                ci.check_runner_losses()
+            except (OSError, ValueError) as error:
+                print(f"buildlog sample: CI rerun check failed: {error}", file=sys.stderr)
         return 0
     if command == "snapshot":
         from scripts.buildlog import memory

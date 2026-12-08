@@ -329,9 +329,21 @@ class EligibilityTests(IsolatedTargetTest):
         config = self.write_config(
             "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
             + "kind.natedev=local\nplatform.natedev=linux\n"
+            + "enabled.mac=on\nlanes.mac.hana=1\nenabled.natedev=on\nlanes.natedev.hana=99\n"
         )
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(Path(config).parent)})))
         _ = self.enterContext(mock.patch.object(eligibility, "repository_identity", return_value=eligibility.KnownRepository("hana")))
+
+    def test_status_uses_the_command_local_eligibility_rule(self) -> None:
+        local = targets.LocalTarget("natedev", "linux")
+        mac = targets.SshTarget("mac", "macos", self.settings)
+        excluded = targets.ExcludedTarget(local, "off")
+        for configured in ((local,), (mac, local)):
+            with (self.subTest(configured=configured), mock.patch.object(targets, "read_targets", return_value=configured),
+                  mock.patch.object(build_targets, "local_command_eligibility", return_value=excluded) as decide):
+                result = targets.target_eligibility(self.root, "hana", targets.LocalRequired("fixture local route"))
+                self.assertEqual(result[-1], excluded)
+                decide.assert_called_once_with(local, self.root)
 
     def test_eligibility_table_keeps_linux_and_excludes_each_mac_constraint(self) -> None:
         mac = targets.SshTarget("mac", "macos", self.settings)
@@ -345,9 +357,8 @@ class EligibilityTests(IsolatedTargetTest):
         ):
             with self.subTest(settings=settings, routing=routing):
                 _ = write_config_fixture(self.settings, settings, template="mac_test")
-                if "linux_only.other=" in settings:
-                    _ = self.settings.write_text("\n".join(line for line in self.settings.read_text().splitlines()
-                        if not line.startswith("linux_only.hana=")) + "\n")
+                _ = write_config_fixture(self.root / "build_targets.conf",
+                                         f"lanes.mac.hana={0 if 'linux_only.other=' in settings else 1}\n")
                 self.assertEqual(targets.target_eligibility(self.root, "hana", routing),
                                  (expected, targets.EligibleTarget(local)))
 
@@ -374,12 +385,48 @@ class EligibilityTests(IsolatedTargetTest):
         self.assertEqual(results[0], targets.ExcludedTarget(targets.SshTarget("mac", "macos", self.settings), "repo"))
         self.assertEqual(results[1], targets.EligibleTarget(targets.LocalTarget("natedev", "linux")))
 
+    def test_constraints_report_a_closed_mac_lane_before_linux_only(self) -> None:
+        _ = write_config_fixture(self.settings, "linux_only.hana=hana\n", template="mac_test")
+        _ = write_config_fixture(self.root / "build_targets.conf", "lanes.mac.hana=0\n")
+        self.assertEqual(self.constraint_rows(), [
+            "any_target", f"mac\texcluded\trepo\t{self.settings}\tmacos", "natedev\teligible\t-\t-\t-",
+        ])
+
+    def test_constraints_name_the_missing_mac_lane_key(self) -> None:
+        registry = self.root / "build_targets.conf"
+        _ = registry.write_text(registry.read_text().replace("lanes.mac.hana=1\n", ""))
+        reason = "The lane is missing. Set lanes.mac.hana in build_targets.conf."
+        self.assertEqual(self.constraint_rows(), [
+            "any_target", f"mac\texcluded\t{reason}\t{self.settings}\tmacos", "natedev\teligible\t-\t-\t-",
+        ])
+
+    def test_constraints_exclude_a_second_mac_with_its_switch_off(self) -> None:
+        settings = self.root / "mac2.conf"
+        _ = write_config_fixture(settings, "host=test-mac2\n", template="mac_test")
+        _ = write_config_fixture(self.root / "build_targets.conf",
+                                 "targets=mac,natedev,mac2\nkind.mac2=ssh\nplatform.mac2=macos\n"
+                                 + "settings.mac2=mac2.conf\nenabled.mac2=off\nlanes.mac2.hana=1\n")
+        self.assertEqual(self.constraint_rows(), [
+            "any_target", f"mac\teligible\t-\t{self.settings}\tmacos", "natedev\teligible\t-\t-\t-",
+            f"mac2\texcluded\toff\t{settings}\tmacos",
+        ])
+
+    def constraint_rows(self) -> list[str]:
+        mirror = fixture_mac_mirror(self.root, "hana", "https://fixture.invalid/hana")
+        args = build_targets.CliArguments()
+        args.repo_root, args.kind, args.package = str(self.root), "test", "hana"
+        with (mock.patch.object(claim_state, "mac_repository_identity", return_value=mirror),
+              target_config.command_configuration(), redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(build_targets.command_constraints(args), 0)
+        return output.getvalue().splitlines()
+
     def test_reversed_order_and_alternate_settings_decide_eligibility(self) -> None:
         alternate = self.root / "alternate.conf"
         _ = write_config_fixture(alternate, "linux_only.hana=hana\n", template="mac_test")
         config = self.write_config(
             "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
             + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=alternate.conf\n"
+            + "enabled.mac=on\nlanes.mac.hana=1\nenabled.natedev=on\nlanes.natedev.hana=99\n"
         )
         with mock.patch.dict(os.environ, {"CONF_DIR": str(Path(config).parent)}):
             results = targets.target_eligibility(self.root, "hana", targets.AnyEligibleTarget())
@@ -740,8 +787,9 @@ class TargetStateTests(IsolatedTargetTest):
 class ReservationTests(IsolatedTargetTest):
     def test_takeover_retry_publishes_its_session_after_an_interrupted_publication(self) -> None:
         _ = self.write_config(
-            "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
-        _ = write_config_fixture(self.settings, "offload=on\nhost=test-mac\nlinux_only.hana=\n", template="mac_test")
+            "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+            + "enabled.mac=on\nlanes.mac.hana=1\n" + UNREACHABLE_WAIT_FIXTURE)
+        _ = write_config_fixture(self.settings, "host=test-mac\nlinux_only.hana=\n", template="mac_test")
         args = build_targets.CliArguments()
         args.target, args.kind, args.package = "mac", "test", "sample"
         args.repo_root, args.pid = str(self.root), os.getpid()
@@ -777,7 +825,7 @@ class ReservationTests(IsolatedTargetTest):
                         mock.patch.object(process_identity, "process_start", side_effect=process_start), \
                         mock.patch.object(mac_test, "target_claim_scope", return_value=mac_test.WHOLE_MAC), \
                         mock.patch.object(claim_state, "mac_repository_identity", return_value=claim_state.ResolvedMacMirror(
-                            "fixture-hana", "hana", "hana.json", "hana", str(self.root))), \
+                            "fixture.invalid/hana", "hana", "hana.json", "hana", str(self.root))), \
                         mock.patch.object(repository, "repository_key", return_value="https://fixture.invalid/hana"), \
                         mock.patch.object(offload.ProcessController, "capture", return_value=offload.CommandOutput(0, "", "")):
                     with mock.patch.object(atomic_file, "write_text_atomic", side_effect=interrupted_write):

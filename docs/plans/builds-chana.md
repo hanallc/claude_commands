@@ -94,17 +94,8 @@ The timing round runs one box at a time, so it fits.
 
 #### As-built
 
-- The hourly AWS read (`aws_target.py hourly`) runs the step `Hana disk check`: `hana_disk_check(settings_path, directory, *, execute, clock)`.
-- The check reads AWS only while a ledger Hana storage row is open, no Hana compute row is open, and `hana/setup.json` names `data_volume` and `region`.
-- `describe-volumes` with `InvalidVolume.NotFound`, an empty reply or state `deleted` closes the row at the read time through `HanaSpending.confirm_storage_deleted`. Any other reply keeps the row open.
-- A failed read keeps the row open and counts as a failed hourly step.
-
-**Files:**
-- `scripts/aws_target/aws_target.py` — `hana_disk_check` and its hourly step.
-- `scripts/aws_target/test_aws_target.py` — `HanaDiskCheckTests`.
-- `docs/as-built/builds-aws-target.md` — the storage row close rule.
-
-**Gotchas:** the 5 s controller tick makes no AWS call for a box at rest while Hana is off, so only the hourly read sees a disk that AWS removed.
+- List 357 removed the hourly disk check with the old Hana deployment.
+- The cost ledger still reads saved Hana storage rows for cost reports.
 
 ### Phase l1051: default and testing gate types (List 1051)
 

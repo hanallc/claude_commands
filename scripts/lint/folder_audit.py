@@ -61,6 +61,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -71,6 +72,7 @@ from scripts.alerts import switch
 from scripts.lint import sweep, tmp_sweep
 from scripts.message import session_send
 from scripts.lint.tmp_sweep import SYSTEM_TEMP_NAMES, SYSTEM_TEMP_PREFIXES, TEMPFILE_NAME
+from scripts.lib import git_files
 from scripts.lib import build_folders, cargo_output, conf, copy_record, scratch, unit_runs
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lint.tmp_sweep import ProcessUsesUnavailable as ProcessUsesUnavailable
@@ -390,6 +392,19 @@ class PendingWorktreePrune:
     sources: list[Path]
 
 
+@dataclass(frozen=True)
+class WorktreePruneReview:
+    sources: list[Path]
+
+
+@dataclass(frozen=True)
+class SelectWorktreePruneReview:
+    """Select the Git stores before removal."""
+
+
+SELECT_WORKTREE_PRUNE_REVIEW = SelectWorktreePruneReview()
+
+
 def read_pending_prune(record: Path) -> PendingWorktreePrune:
     value = cast(object, json.loads(record.read_text()))
     if isinstance(value, dict):
@@ -403,36 +418,53 @@ def read_pending_prune(record: Path) -> PendingWorktreePrune:
 
 
 def finish_pending_prune(record: Path, pending: PendingWorktreePrune) -> None:
-    for source in pending.sources:
-        try:
-            _ = source.stat()
-        except FileNotFoundError:
-            continue
-        _ = subprocess.run(["git", "--git-dir", str(source), "worktree", "prune"],
-                           capture_output=True, check=True)
-    record.unlink()
+    """Prune Git registrations while the store names are held."""
+    with build_folders.child_publication_descriptors(pending.sources) as descriptors:
+        for source in pending.sources:
+            try:
+                before = source.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(before.st_mode):
+                raise ValueError(f"{source}: expected a Git store directory")
+            with build_folders.authorized_removal_parent(source, root=source.parent) as parent:
+                with parent.open_child(source.name, before) as store:
+                    location = git_files.child_directory_path(store.directory)
+                    with git_files.check_child_directory(location, store.directory):
+                        _ = subprocess.run(
+                            ["git", "--git-dir", str(location), "worktree", "prune"],
+                            capture_output=True, check=True, pass_fds=(*descriptors, store.directory))
+        record.unlink()
 
 
 def resume_pending_prunes(*, lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> None:
     directory = state_dir(lint_settings=lint_settings)
     if not directory.exists():
         return
-    with (directory / "prune.lock").open("a+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        for record in directory.glob("*.prune"):
-            try:
-                pending = read_pending_prune(record)
-                if not os.path.lexists(pending.removed_path):
+    for record in directory.glob("*.prune"):
+        try:
+            pending = read_pending_prune(record)
+            if os.path.lexists(pending.removed_path):
+                continue
+            with (build_folders.hold_path_changes((pending.removed_path, *pending.sources)),
+                  scratch.removal_lock(pending.removed_path) as idle):
+                if not idle:
+                    continue
+                with (directory / "prune.lock").open("a+") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    if read_pending_prune(record) != pending:
+                        continue
                     # The remover checks Cargo output before it deletes the source.
                     scratch.finish_removal(pending.removed_path, cargo_cleaned=True)
                     finish_pending_prune(record, pending)
-            except (OSError, ValueError, scratch.ScratchError, subprocess.SubprocessError) as error:
-                print(f"folder audit: pending prune {record}: {error}", file=sys.stderr)
+        except (OSError, ValueError, scratch.ScratchError, subprocess.SubprocessError) as error:
+            print(f"folder audit: pending prune {record}: {error}", file=sys.stderr)
 
 
 def remove(path: Path, changed: float, now: float, *,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
+    review: WorktreePruneReview | SelectWorktreePruneReview = SELECT_WORKTREE_PRUNE_REVIEW,
 ) -> str:
     """Remove path and prune its worktrees; REMOVED, or why it stays."""
     if isinstance(scratch_settings, UseConfiguredValue):
@@ -441,37 +473,58 @@ def remove(path: Path, changed: float, now: float, *,
         lint_settings = conf.read("lint")
     directory = state_dir(lint_settings=lint_settings)
     directory.mkdir(parents=True, exist_ok=True)
-    record = directory / (hashlib.sha256(os.fsencode(path)).hexdigest() + ".prune")
-    with (directory / "prune.lock").open("a+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            sources = worktree_sources(path, scratch_settings=scratch_settings)
-            if record.exists():
-                previous = read_pending_prune(record)
-                if previous.removed_path != path:
-                    raise ValueError(f"pending prune path differs: {record}")
-                sources = list(dict.fromkeys(previous.sources + sources))
-            if sources:
-                temporary = record.with_suffix(".tmp")
-                try:
-                    _ = temporary.write_text(json.dumps({"path": str(path), "sources": [str(source) for source in sources]}))
-                    os.replace(temporary, record)
-                finally:
-                    temporary.unlink(missing_ok=True)
-            scratch.remove_marked(path, source_deletion=scratch.SourceDeletion.SWEEP, scratch_settings=scratch_settings)
-            if sources:
-                finish_pending_prune(record, PendingWorktreePrune(path, sources))
-        except (OSError, ValueError, scratch.ScratchError, subprocess.SubprocessError) as error:
-            return f"removal failed: {error}"
-
-    log = state_dir(lint_settings=lint_settings) / REMOVED_LOG
+    record = pending_prune_record(directory, path)
     try:
-        log.parent.mkdir(parents=True, exist_ok=True)
-        with log.open("a", encoding="utf-8") as handle:
-            _ = handle.write(json.dumps({"at": now, "path": str(path), "changed": changed}) + "\n")
-    except OSError:
-        pass
+        if isinstance(review, SelectWorktreePruneReview):
+            review = review_worktree_prune(path, scratch_settings, record)
+        sources = review.sources
+        with build_folders.hold_path_changes((path, *sources)), scratch.removal_lock(path) as idle:
+            if not idle:
+                return f"removal failed: {path}: {scratch.BUSY_REASON}"
+            with (directory / "prune.lock").open("a+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if review_worktree_prune(path, scratch_settings, record) != review:
+                    raise ValueError(f"{path}: the Git stores changed before removal")
+                if sources:
+                    temporary = record.with_suffix(".tmp")
+                    try:
+                        _ = temporary.write_text(json.dumps({"path": str(path), "sources": [str(source) for source in sources]}))
+                        os.replace(temporary, record)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+                scratch.remove_marked(path, source_deletion=scratch.SourceDeletion.SWEEP, scratch_settings=scratch_settings)
+                if sources:
+                    finish_pending_prune(record, PendingWorktreePrune(path, sources))
+
+            log = directory / REMOVED_LOG
+            try:
+                with log.open("a", encoding="utf-8") as handle:
+                    _ = handle.write(json.dumps({"at": now, "path": str(path), "changed": changed}) + "\n")
+            except OSError:
+                pass
+    except (OSError, ValueError, scratch.ScratchError, subprocess.SubprocessError) as error:
+        return f"removal failed: {error}"
     return REMOVED
+
+
+def pending_prune_record(directory: Path, path: Path) -> Path:
+    return directory / (hashlib.sha256(os.fsencode(path)).hexdigest() + ".prune")
+
+
+def review_worktree_prune(path: Path, scratch_settings: conf.ConfigRead, record: Path) -> WorktreePruneReview:
+    saved: list[Path] = []
+    try:
+        pending = read_pending_prune(record)
+    except FileNotFoundError:
+        pass
+    else:
+        if pending.removed_path != path:
+            raise ValueError(f"pending prune path differs: {record}")
+        saved = pending.sources
+    discovered = worktree_sources(path, scratch_settings=scratch_settings)
+    root = path.resolve()
+    sources = dict.fromkeys(source for source in (*saved, *discovered) if not source.resolve().is_relative_to(root))
+    return WorktreePruneReview(list(sources))
 
 
 def judge(found: list[tuple[Path, float]], now: float, removing: bool, proc: str = tmp_sweep.PROC_DIR,
@@ -525,7 +578,19 @@ def judge(found: list[tuple[Path, float]], now: float, removing: bool, proc: str
         if _live_socket(path, bound, limits):
             outcomes[path] = LIVE_SOCKET
             continue
-        with scratch.removal_lock(path) if removing else scratch.judgment_lock(path) as idle:
+        with ExitStack() as locks:
+            review = SELECT_WORKTREE_PRUNE_REVIEW
+            try:
+                if removing:
+                    record = pending_prune_record(state_dir(lint_settings=lint_settings), path)
+                    review = review_worktree_prune(path, scratch_settings, record)
+                    _ = locks.enter_context(build_folders.hold_path_changes((path, *review.sources)))
+                    if review_worktree_prune(path, scratch_settings, record) != review:
+                        raise ValueError(f"{path}: the Git stores changed before removal")
+            except (OSError, ValueError) as error:
+                outcomes[path] = f"removal failed: {error}"
+                continue
+            idle = locks.enter_context(scratch.removal_lock(path) if removing else scratch.judgment_lock(path))
             if not idle:
                 outcomes[path] = scratch.BUSY_REASON
                 continue
@@ -537,7 +602,8 @@ def judge(found: list[tuple[Path, float]], now: float, removing: bool, proc: str
                 outcomes[path] = (remove_clone_targets(path, removing, scratch_settings=scratch_settings)
                                   if below_floor and git is tmp_sweep.GitWork.UNSAVED else git.value)
             else:
-                outcomes[path] = remove(path, changed[path], now, lint_settings=lint_settings, scratch_settings=scratch_settings) if removing else WOULD_REMOVE
+                outcomes[path] = (remove(path, changed[path], now, lint_settings=lint_settings,
+                                         scratch_settings=scratch_settings, review=review) if removing else WOULD_REMOVE)
 
     return outcomes
 
