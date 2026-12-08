@@ -13,12 +13,15 @@ Treat `$ARGUMENTS` as the user's message. Send it without changes. Show the comm
 
 The command selects running sessions with roster delivery addresses on both machines, including producers.
 The announcement passes through pause, batch and review holds.
-The report counts workers without a delivery address and held design roles on one gray line.
 Each machine reads its roster again after the first send pass.
-The report marks delivery to a new worker as `sent (started during the send)`.
-The `Sessions not reached` line gives the reason for each failed delivery or unreachable machine.
+The second pass sends to running workers whose names have no confirmed delivery from the first pass.
+The report groups local sessions by role and gives one sent count for the other machine.
+It marks a worker reached on the second pass as `sent (started during the send)`.
+It counts workers without a delivery address and held design roles on one gray line.
+The `Sessions not reached` line gives the reasons for missed sessions, unreachable machines and failed roster refreshes.
+The last line gives the total number of sessions reached.
 The command exits 0 when all selected running sessions receive the announcement.
-The footer names the recipient groups and asks them to keep the message within those groups.
+The message footer names the recipient groups and asks them to keep the message within those groups.
 
 Put a role flag after `--all` to give a group its own version. Omit only the part that does not concern that group.
 Use `--showrunners "<text>"`, `--units "<text>"`, or `--agents "<text>"`.

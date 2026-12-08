@@ -609,8 +609,8 @@ The roster keeps these rows for direct sends and other readers.
   An ordinary broadcast prints the refusal from `send.py` for each selected non-worker with `CannotReceiveMessages`.
   These refusals do not affect the sent count or the exit status.
 - For an announcement, each machine reads its roster once more after its first send pass.
-  It sends to each newly available worker selected by the original flags.
-  It uses the native session identity to avoid duplicate delivery when the address changes.
+  It sends to each selected running worker whose name has no confirmed delivery from the first pass.
+  A Mac worker can miss the announcement if it starts after the Mac refresh while the first local pass is still sending.
   Recorded test recipients keep their staff identity for delivery and retry.
 - Broadcast reports the `KEPT` reason when the sender saves a message for a producer batch or a pause continuation.
   A kept message leaves the sent count and exit status unchanged.
@@ -626,18 +626,22 @@ The roster keeps these rows for direct sends and other readers.
 - Remote replay carries the resolved address and production through the internal `--resolved-production` spelling.
   The replay also requires a roster without problems before delivery.
   The internal `--all-units` spelling keeps an unscoped group independent of an earlier production scope.
-- The output uses `<shown name> [<address>] - <outcome>[: <detail>]`.
+- An ordinary broadcast uses `<shown name> [<address>] - <outcome>[: <detail>]`.
   The outcomes are `sent`, `sent (started during the send)`, `kept`, `held`, `skipped`, `no live session`, `NOT sent` and `not reached`.
   The address appears in brackets when it differs from the shown name.
   A producer's `held` line uses the staff name. Other lines use the roster name, which can include the job.
   An ordinary broadcast reports a skipped or replaced send as `skipped` with its reason. This outcome leaves the sent count and exit status unchanged.
+  An announcement groups local sessions under Producers, Showrunners, Unit directors, Workers, and Sessions for other roles.
+  The report shows one sent count for the other machine and lists each failed delivery.
+  The terminal displays the headings in blue and the successful second-pass deliveries in green.
   An announcement reports each failed delivery to a running session as `not reached`.
-  The `Sessions not reached - ` line lists those sessions and any unreachable machine with their reasons.
+  The `Sessions not reached - ` line lists those sessions, unreachable machines, and machines whose roster refresh failed.
   The line `Not running, not sent: N workers (no error)` counts omitted workers and held design roles on both machines.
   The terminal displays the count in gray when it supports color.
   An empty group prints `<group> - none on this machine` on each machine.
   If the staff read fails, `--producers` reports `producers - NOT sent` with the reason.
-  The report ends with `<N> sent in <S> s` and the closing line.
+  An ordinary report ends with `<N> sent in <S> s` and the message footer.
+  An announcement report ends with `Sent to N sessions.`.
   The command exits 1 on `NOT sent` or `not reached`. It exits 2 on a usage error and 0 on success.
   Roster problems print as `broadcast: roster: <problem>`.
   Without a production scope, delivery to the other rows continues.
