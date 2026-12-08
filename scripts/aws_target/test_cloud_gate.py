@@ -43,6 +43,7 @@ from scripts.aws_target.aws_target import USAGE_ONLY, AwsCli, AwsUnavailable, fe
 from scripts.aws_target.cloud_gate_test_support import FakeGateAws
 from scripts.aws_target.config import SpotPolicy, read_settings
 from scripts.aws_target import machines
+from scripts.aws_target.test_gate_box import unpack_boot_script
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT, OutsideDailyLimit
@@ -2161,9 +2162,11 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                          ['m7a.8xlarge'] * 2 + ['m7a.4xlarge'] * 2 + ['m7a.8xlarge'])
         self.assertEqual([row['ImageId'] for row in self.fake.launches], ['ami-cpu-home'] * 4 + ['ami-west'])
         for row in self.fake.launches[:-1]:
-            self.assertIn('/etc/gate-tools/profile/bin', ledger.text(row, 'UserData'))
-            self.assertNotIn('nix-command flakes', ledger.text(row, 'UserData'))
-        self.assertIn('#git', ledger.text(self.fake.launches[-1], 'UserData'))
+            _, boot = unpack_boot_script(ledger.text(row, 'UserData'))
+            self.assertIn('/etc/gate-tools/profile/bin', boot)
+            self.assertNotIn('nix-command flakes', boot)
+        _, boot = unpack_boot_script(ledger.text(self.fake.launches[-1], 'UserData'))
+        self.assertIn('#git', boot)
         later = [command for command in self.fake.commands if 'terminate-instances' in command or 'describe-instances' in command]
         self.assertTrue(all(command[command.index('--region') + 1] == 'us-west-2' for command in later))
         transfers = [command for command in self.fake.commands if 's3api' in command]
@@ -2236,8 +2239,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             datetime.fromtimestamp(started, UTC), ledger.instant(self.request, 'expires') - started)
         for launch in self.fake.launches:
             data = ledger.text(launch, 'UserData')
-            self.assertIn(expected, data)
-            self.assertIn(sha256(contents).hexdigest(), data)
+            _, boot = unpack_boot_script(data)
+            self.assertIn(expected, boot)
+            self.assertIn(sha256(contents).hexdigest(), boot)
             self.assertLess(len(data.encode()), 16 * 1024)
         saved = (self.folder / 'launch.json').read_text()
         self.assertNotIn('X-Amz-Signature=', saved)
@@ -2262,7 +2266,10 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
         def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
             if 'run-instances' in arguments:
-                self.assertIn('X-Amz-Signature=', arguments[arguments.index('--cli-input-json') + 1])
+                payload = arguments[arguments.index('--cli-input-json') + 1]
+                row = ledger.mapping(cast(object, json.loads(payload)))
+                _, boot = unpack_boot_script(ledger.text(row, 'UserData'))
+                self.assertIn('X-Amz-Signature=', boot)
                 raise subprocess.TimeoutExpired(arguments, 1.5)
             return self.fake(arguments, **options)
 
@@ -2284,7 +2291,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             if 'run-instances' in arguments:
                 payload = arguments[arguments.index('--cli-input-json') + 1]
                 row = ledger.mapping(cast(object, json.loads(payload)))
-                url = next(word.strip('"') for word in ledger.text(row, 'UserData').split()
+                _, boot = unpack_boot_script(ledger.text(row, 'UserData'))
+                url = next(word.strip('"') for word in boot.split()
                            if word.startswith('"https://') and '/source/attempt.pack?' in word)
                 self.assertIn('X-Amz-Signature=', url)
                 return subprocess.CompletedProcess(arguments, 1, '', 'Launch reply: ' + url + ' ' + url.partition('?')[2])
@@ -2357,7 +2365,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'fallback')
         journal = cloud_gate.read(path)
         arguments, = self.fake.launches
-        self.assertIn('X-Amz-Signature=', ledger.text(arguments, 'UserData'))
+        _, boot = unpack_boot_script(ledger.text(arguments, 'UserData'))
+        self.assertIn('X-Amz-Signature=', boot)
         self.assertEqual(journal['arguments'], {'ClientToken': 'attempt-0', 'InstanceType': 'm7a.8xlarge'})
         self.assertNotIn('X-Amz-Signature=', path.read_text())
 
@@ -4005,7 +4014,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
              'gate_job': {'kind': 'GateJobNotRecorded'}}))
         data = ledger.text(self.fake.launches[0], 'UserData')
         self.assertTrue(data.startswith('#!/bin/sh\n'))
-        link_rows = data.split("<<'GATE_LINKS'\n", 1)[1].split('\nGATE_LINKS', 1)[0]
+        _, boot = unpack_boot_script(data)
+        link_rows = boot.split("<<'GATE_LINKS'\n", 1)[1].split('\nGATE_LINKS', 1)[0]
         links: dict[str, object] = {}
         for line in link_rows.splitlines():
             name, _, _, value = line.split('\t', 3)
@@ -4018,12 +4028,12 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertEqual(query['X-Amz-Security-Token'], ['fixture-token'])
             self.assertTrue(query['X-Amz-Credential'][0].startswith('fixture-access/'))
         self.assertEqual(urlsplit(ledger.text(links, 'log')).path, '/artifacts/attempt/gate.log')
-        self.assertNotIn('fixture-secret', data)
-        self.assertNotIn('s3://', data)
+        self.assertNotIn('fixture-secret', boot)
+        self.assertNotIn('s3://', boot)
         self.assertLess(len(base64.b64encode(data.encode())), 25600)
-        self.assertNotIn('test_module_0000.py', data)
-        self.assertIn('requests/attempt.guest.py', data)
-        self.assertIn('requests/attempt.json', data)
+        self.assertNotIn('test_module_0000.py', boot)
+        self.assertIn('requests/attempt.guest.py', boot)
+        self.assertIn('requests/attempt.json', boot)
         self.assertEqual((self.folder / 'guest.py').read_text(), gate_box.GUEST)
 
     def test_box_receives_module_seconds_and_starts_the_slowest_module_first(self) -> None:
@@ -4053,7 +4063,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertIn('requests/attempt.module_seconds.json', uploads, outcome)
         timings = cast(dict[str, float], json.loads(uploads['requests/attempt.module_seconds.json']))
         self.assertEqual(timings, {'fixture/test_fast.py': 10.0, 'fixture/test_slow.py': 300.0})
-        self.assertIn('/requests/attempt.module_seconds.json?', ledger.text(self.fake.launches[0], 'UserData'))
+        _, boot = unpack_boot_script(ledger.text(self.fake.launches[0], 'UserData'))
+        self.assertIn('/requests/attempt.module_seconds.json?', boot)
         repo = self.root / 'repo'
         modules = [('fixture', repo / 'scripts/fixture' / name) for name in ('test_fast.py', 'test_new.py', 'test_slow.py')]
         self.assertEqual([path.name for _, path in gate.module_order(modules, timings, repo)],
