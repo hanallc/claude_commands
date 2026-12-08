@@ -53,7 +53,7 @@ from scripts.production.development_roles import is_test_role
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import for_you_page, org_chart
+from scripts.review_links import for_you_page, org_chart, staff_names
 from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
@@ -1987,6 +1987,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     try:
                         content, version = server.review_cache.studio_inline_body(
                             snapshot, fields['body'][0], fields.get('item', [''])[0])
+                    except review_page.OpenStudioReport as target:
+                        self.redirect(target.url)
                     except LookupError as error:
                         self.review_response(html.escape(str(error)).encode(), 'text/html; charset=utf-8',
                                              version=snapshot.version, status=404)
@@ -2025,6 +2027,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         legacy = fields.get('legacy', [''])[0]
                         content = (snapshot.linked_card(root, key, view=view, legacy=legacy)
                                    if include_done else snapshot.body(key))
+                    except review_page.OpenStudioReport as target:
+                        self.redirect(target.url)
                     except LookupError as error:
                         message = str(error)
                         content = (change_page.document(page_frame.action_failure("review-card-failure", message), 'Review card')
@@ -3231,6 +3235,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 details = saved.details
                 edited = isinstance(saved, review_submissions.EditedSubmission)
                 response: dict[str, object] = {"id": saved.id, "key": created.key, "version": created.version}
+                if not review_page.shows_on_review(created.item):
+                    response["studio_report"] = review_page.studio_report_url(created.item)
                 if isinstance(saved.attachments, review_submissions.UnavailableAttachments):
                     if not valid_token:
                         self.json_response(403, {"code": "stale_token", "error": STALE_NEW_ITEM_TOKEN})
@@ -3488,7 +3494,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 body, version = server.review_cache.studio_inline_body(snapshot, key, fields["item"][0])
             else:
                 body = snapshot.linked_card(server.review_cache.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION,
-                                            allow_shown_id="item-kind" in fields)
+                                            allow_shown_id="item-kind" in fields,
+                                            surface=review_page.CardSurface.STUDIO_LINKED)
+        except review_page.OpenStudioReport as target:
+            self.redirect(target.url)
         except LookupError as error:
             self.html_response(404, change_page.document(page_frame.action_failure("review-card-failure", str(error)),
                                                         "Review card"))
@@ -3535,6 +3544,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         delivery = server.item_delivery_pending(fields.get('delivery', [''])[0])
         try:
             with server.list_store_access(), server.staff_read_scope():
+                if "report" in fields:
+                    view = (review_page.StudioReportView.LINKED_CARD
+                            if fields.get("view") == [review_page.StudioReportView.LINKED_CARD.value]
+                            else review_page.StudioReportView.PAGE)
+                    try:
+                        report = server.review_cache.get().studio_report(server.root, fields["report"][0], view=view)
+                    except review_page.OpenStudioReport as target:
+                        self.redirect(target.url)
+                    except LookupError:
+                        self.send_error(404)
+                    else:
+                        self.html_response(200, owned_document(report, "studio")
+                                           if view is review_page.StudioReportView.PAGE else report)
+                    return
                 if fields.get("detail") == ["1"]:
                     self.studio_item_detail(fields.get("item", [""])[0], delivery)
                     return
@@ -5895,6 +5918,11 @@ class ReviewLinksServer(ThreadingHTTPServer):
                                    review_records=(list_page.LinkedReviewRead.AFTER_RENDER
                                                    if live and reviews is list_page.LinkedReviewRead.FROM_DISK
                                                    else reviews))
+        if isinstance(reviews, Mapping):
+            reports = review_page.studio_unfiled_reports(reviews, staff_names.StaffNames(staff.snapshot()))
+            if reports:
+                table = b'<div class="list-table">' + studio_page.LIST_TABLE_START.encode()
+                content = content.replace(table, reports + table, 1)
         return owned_document(content, "studio")
 
     def studio_build(self, query: str) -> bytes:
