@@ -3534,7 +3534,9 @@ An **Answered** question item shows **Make it a work item ▾** after **Mark rea
 The open question item shows the words of the question one time (List 1029, nate 2026-12-01).
 The question card shows the question, so the body omits a description with the same words.
 A latest status that is empty or repeats the question shows `Answered by <name>.` or nothing.
-When the lead question card shows an answer, the item omits any other written Latest status (List 1678).
+When the lead question card shows an answer, the item omits a written Latest status that only repeats it (List 1678).
+A status repeats the answer when each word it adds, except words such as "answer" or "specifies", is in the question or the answer.
+A status with new facts stays.
 The log omits each field whose value is the question or its start.
 The open item uses the row for the State box (List 1030).
 The menu lists Bug, Enhancement, Investigation, Proposal and Efficiency.
