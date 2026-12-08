@@ -655,6 +655,73 @@ hand_made.claude.role.west=producers
               self.assertRaisesRegex(ValueError, "effective migration settings changed: the pacer's worker default tier")):
             _ = models_registry.preview_role_migration(self.repo)
 
+    def _single_host_migration_fixture(self) -> list[str]:
+        config = self.repo / "config"
+        _ = write_registry(config / "models.conf", {"producer_defaults": {"model": "claude:opus:high"}})
+        _ = self.write(config / "machines.conf", """\
+aliases=natedev mac
+natedev.platform=linux
+natedev.hosts=natedev
+mac.platform=darwin
+mac.hosts=mac-fixture.local
+""")
+        self.seed()
+        self.environment.update(CONF_DIR=str(config), XDG_STATE_HOME=str(self.home / "state"))
+        _ = self.enterContext(patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())))
+        _ = self.enterContext(patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account"))
+        with patch.dict(os.environ, self.environment, clear=True):
+            preview = models_registry.preview_role_migration(self.repo)
+        models_hash, cli_hash = preview.after.hashes
+        proof = self.write(self.root / "proof.json", json.dumps([{
+            "host": "natedev", "reader_revision": preview.parent, "models_hash": models_hash, "cli_hash": cli_hash,
+            "checks": sorted(models_registry.MIGRATION_HOST_CHECKS),
+        }]))
+        return ["migration-publish", "--migration-id", "fixture-migration", "--migration-proof", str(proof)]
+
+    def test_migration_publishes_with_a_natedev_proof_and_records_the_mac_as_pending(self) -> None:
+        publish = self._single_host_migration_fixture()
+        git_dir = self.repo / ".git"
+        for hosts in ([], ["--hosts", ""], ["--hosts", "natedev,mac"]):
+            with self.subTest(hosts=hosts):
+                rejected = invoke_cli(models_registry, models_registry.main, [*publish, *hosts], self.environment, self.repo)
+                self.assertEqual(rejected.returncode, 1, rejected.stderr)
+                self.assertEqual(list(git_dir.glob("role-migration-*.json")), [])
+        result = invoke_cli(models_registry, models_registry.main, [*publish, "--hosts", "natedev"], self.environment, self.repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (journal,) = git_dir.glob("role-migration-*.json")
+        entry = models_registry.MigrationJournalEntry.read(journal)
+        assert entry is not None
+        self.assertEqual(entry.pending_hosts, ("mac",))
+        self.assertEqual(entry.target_commit, self.git("rev-parse", "origin/main").stdout.strip())
+        self.assertEqual(entry.target_commit, result.stdout.strip())
+
+    def test_migration_reconcile_receipt_clears_the_pending_mac(self) -> None:
+        publish = self._single_host_migration_fixture()
+        mac = self.root / "mac"
+        _ = self.git("clone", "--quiet", "--branch", "main", str(self.remote), str(mac))
+        publish += ["--hosts", "natedev"]
+        result = invoke_cli(models_registry, models_registry.main, publish, self.environment, self.repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        revision = result.stdout.strip()
+        (journal,) = (self.repo / ".git").glob("role-migration-*.json")
+        mac_environment = {**self.environment, "CONF_DIR": str(mac / "config"), "XDG_STATE_HOME": str(self.root / "mac-state")}
+        delivered = invoke_cli(models_registry, models_registry.main,
+                               ["migration-reconcile", "--migration-target", revision, "--host", "mac-fixture.local"],
+                               mac_environment, mac)
+        self.assertEqual(delivered.returncode, 0, delivered.stderr)
+        pending = models_registry.MigrationJournalEntry.read(journal)
+        assert pending is not None
+        self.assertEqual(pending.pending_hosts, ("mac",))
+        receipt = self.write(self.root / "mac-receipt.json", delivered.stdout)
+        imported = invoke_cli(models_registry, models_registry.main, ["migration-reconcile", "--migration-proof", str(receipt)],
+                              self.environment, self.repo)
+        self.assertEqual(imported.returncode, 0, imported.stderr)
+        retry = invoke_cli(models_registry, models_registry.main, publish, self.environment, self.repo)
+        self.assertEqual((retry.returncode, retry.stdout.strip()), (0, revision), retry.stderr)
+        recorded = models_registry.MigrationJournalEntry.read(journal)
+        assert recorded is not None
+        self.assertEqual(recorded, pending._replace(pending_hosts=()))
+
     def test_migration_receipt_uses_the_same_local_catalog_as_preview(self) -> None:
         registry = write_registry(self.repo / "config/models.conf", {
             "producer_defaults": {"model": "claude:opus:high"},

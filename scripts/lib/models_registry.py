@@ -25,7 +25,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, Protocol, TypedDict, cast, final
 
-from scripts.lib import conf, conf_reads, registry_rows
+from scripts.lib import conf, conf_reads, machines, registry_rows
 from scripts.production.development_roles import is_test_role
 from scripts.lib.registry_rows import COMPACT_ROLES as COMPACT_ROLES, CompactRole as CompactRole
 from scripts.lib.registry_rows import parse_registry as parse_registry
@@ -2213,6 +2213,7 @@ class MigrationJournalEntry(NamedTuple):
     candidate_blobs: tuple[str, str]
     target_commit: str
     preview_parent: str
+    pending_hosts: tuple[str, ...] = ()
 
     @classmethod
     def read(cls, path: Path) -> MigrationJournalEntry | None:
@@ -2220,12 +2221,17 @@ class MigrationJournalEntry(NamedTuple):
             fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
         except FileNotFoundError:
             return None
+        if "target_commit" not in fields:
+            return None
         before_models, before_cli = cast(list[str], fields["before_hashes"])
         models_blob, cli_blob = cast(list[str], fields["candidate_blobs"])
         parent = cast(str, fields["parent"])
         return cls(cast(str, fields["migration_id"]), cast(str, fields["branch"]), parent,
                    (before_models, before_cli), (models_blob, cli_blob), cast(str, fields["target_commit"]),
-                   cast(str, fields.get("preview_parent", parent)))
+                   cast(str, fields.get("preview_parent", parent)), tuple(cast(list[str], fields.get("pending_hosts", []))))
+
+    def write(self, path: Path) -> None:
+        write_text_atomic(path, json.dumps(self._asdict()) + "\n", new_file_mode=0o600)
 
 
 class MigrationHostReceipt(NamedTuple):
@@ -2235,6 +2241,14 @@ class MigrationHostReceipt(NamedTuple):
     models_hash: str
     cli_hash: str
     cli_selections: dict[str, MigrationSelection]
+
+
+class MigrationReceiptRecord(TypedDict):
+    host: str
+    reader_revision: str
+    configuration_revision: str
+    models_hash: str
+    cli_hash: str
 
 
 def deployed_reader_revision() -> str:
@@ -2256,7 +2270,7 @@ def _migration_blobs(repo: Path, commit: str) -> tuple[str, str]:
 
 def _verify_migration_commit(repo: Path, entry: MigrationJournalEntry) -> None:
     saved = _migration_blobs(repo, entry.target_commit)
-    parent = _git(repo, "rev-parse", f"{entry.target_commit}^")
+    parent = _git(repo, "show", "-s", "--format=%P", entry.target_commit).partition(" ")[0]
     if saved != entry.candidate_blobs or parent != entry.parent:
         raise ValueError("the migration commit differs from its journal")
 
@@ -2265,11 +2279,26 @@ def _contains_commit(repo: Path, tip: str, commit: str) -> bool:
     return _git(repo, "merge-base", tip, commit) == commit
 
 
-def _require_migration_proofs(candidate: ConfigurationPair, proofs: Sequence[MigrationHostProof]) -> None:
-    if (len({proof.host for proof in proofs if proof.host}) < 2
-            or any(not proof.reader_revision or (proof.models_hash, proof.cli_hash) != candidate.hashes
-                   or not MIGRATION_HOST_CHECKS <= proof.checks for proof in proofs)):
-        raise ValueError("the candidate pair needs complete proofs from both hosts")
+def _migration_host_aliases() -> dict[str, str]:
+    return {name.casefold(): workstation.alias for workstation in machines.workstations()
+            for name in (workstation.alias, *workstation.host_names)}
+
+
+def _require_migration_proofs(candidate: ConfigurationPair, proofs: Sequence[MigrationHostProof],
+                              hosts: Sequence[str] | None = None) -> tuple[str, ...]:
+    hashes = candidate.hashes
+    complete = [proof for proof in proofs if proof.reader_revision and (proof.models_hash, proof.cli_hash) == hashes
+                and MIGRATION_HOST_CHECKS <= proof.checks]
+    if hosts is None:
+        if len({proof.host for proof in complete if proof.host}) < 2 or len(complete) != len(proofs):
+            raise ValueError("the candidate pair needs complete proofs from both hosts")
+        return ()
+    aliases = _migration_host_aliases()
+    proven = {aliases.get(proof.host.casefold(), proof.host.casefold()) for proof in complete if proof.host}
+    required = {aliases.get(host.casefold(), host.casefold()) for host in hosts if host}
+    if not required or not required <= proven:
+        raise ValueError("the candidate pair needs a complete proof for each requested host and at least one host")
+    return tuple(sorted(set(aliases.values()) - proven))
 
 
 def _migration_move(repo: Path, target: str, pending: waiting_rows.LockedJournal) -> None:
@@ -2314,7 +2343,7 @@ def _migration_publication_pair(repo: Path, preview: RoleMigrationPreview | Migr
 
 
 def publish_role_migration(repo: Path, migration_id: str, preview: RoleMigrationPreview | MigrationPublicationBase,
-                           proofs: Sequence[MigrationHostProof]) -> str:
+                           proofs: Sequence[MigrationHostProof], *, hosts: Sequence[str] | None = None) -> str:
     """Publish the verified pair with one conditional branch update."""
     from scripts.lib import land_main, main_push_lock, waiting_rows
 
@@ -2328,7 +2357,7 @@ def publish_role_migration(repo: Path, migration_id: str, preview: RoleMigration
         branch = _git(repo, "symbolic-ref", "--short", "HEAD")
         entry = MigrationJournalEntry.read(journal_path)
         parent, before, after = _migration_publication_pair(repo, preview, entry)
-        _require_migration_proofs(after, proofs)
+        pending_hosts = _require_migration_proofs(after, proofs, hosts)
         before_blobs = _migration_blobs(repo, parent)
         blobs = (_git(repo, "hash-object", "-w", "--stdin", input_text=after.models),
                  _git(repo, "hash-object", "-w", "--stdin", input_text=after.cli))
@@ -2359,6 +2388,10 @@ def publish_role_migration(repo: Path, migration_id: str, preview: RoleMigration
             if not _migration_base_matches(_migration_blobs(repo, move.head), before_blobs, blobs):
                 raise ValueError("the local configuration revision differs from the migration preview")
             if remote_blobs == blobs:
+                if hosts is not None:
+                    tip_parent = _git(repo, "show", "-s", "--format=%P", tip).partition(" ")[0]
+                    MigrationJournalEntry(migration_id, branch, tip_parent, before.hashes, blobs, tip, parent,
+                                          pending_hosts).write(journal_path)
                 _migration_move(repo, tip, pending)
                 return tip
             if not attempts_left:
@@ -2366,8 +2399,9 @@ def publish_role_migration(repo: Path, migration_id: str, preview: RoleMigration
             if entry is None or entry.parent != tip:
                 target = _configuration_commit(repo, tip, dict(zip((REGISTRY_PATH, CLI_PATH), blobs, strict=True)),
                                                f"migrate role configuration {migration_id}")
-                entry = MigrationJournalEntry(migration_id, branch, tip, before.hashes, blobs, target, parent)
-                write_text_atomic(journal_path, json.dumps(entry._asdict()) + "\n", new_file_mode=0o600)
+                entry = MigrationJournalEntry(migration_id, branch, tip, before.hashes, blobs, target, parent,
+                                              pending_hosts)
+                entry.write(journal_path)
             trial = waiting_rows.move_target(repo, entry.target_commit, pending, fast_forward=True)
             _ = waiting_rows.check_move(repo, trial, pending, configuration_pair=True)
             _verify_migration_commit(repo, entry)
@@ -2381,6 +2415,25 @@ def publish_role_migration(repo: Path, migration_id: str, preview: RoleMigration
             _migration_move(repo, entry.target_commit, pending)
             return entry.target_commit
         raise OSError(f"migration publication unconfirmed: {failure}")
+
+
+def _record_migration_receipt(repo: Path, text: str) -> None:
+    record = cast(MigrationReceiptRecord, json.loads(text))
+    host, revision = record["host"], record["configuration_revision"]
+    path = _migration_path(repo, f"host:{revision}:{host}")
+    write_text_atomic(path, text + "\n", new_file_mode=0o600)
+    for journal in path.parent.glob("role-migration-*.json"):
+        entry = MigrationJournalEntry.read(journal)
+        if entry is None or entry.target_commit != revision or not entry.pending_hosts:
+            continue
+        alias = _migration_host_aliases().get(host.casefold(), host.casefold())
+        if (alias not in entry.pending_hosts or not record["reader_revision"]
+                or (record["models_hash"], record["cli_hash"]) != _configuration_at(repo, revision).hashes):
+            continue
+        with _registry_publication_lock(journal.with_suffix(".lock")):
+            current = MigrationJournalEntry.read(journal)
+            if current is not None and current.target_commit == revision and alias in current.pending_hosts:
+                current._replace(pending_hosts=tuple(name for name in current.pending_hosts if name != alias)).write(journal)
 
 
 def reconcile_role_migration(repo: Path, commit: str, host: str) -> MigrationHostReceipt:
@@ -2403,9 +2456,8 @@ def reconcile_role_migration(repo: Path, commit: str, host: str) -> MigrationHos
             raise ValueError("the installed configuration pair differs from the migration commit")
         selections = _migration_cli_selections(_migration_configuration(repo, pair), pair.cli)
         receipt = MigrationHostReceipt(host, deployed_reader_revision(), revision, *pair.hashes, selections)
-        write_text_atomic(_migration_path(repo, f"host:{revision}:{host}"),
-                          json.dumps(receipt._asdict()) + "\n", new_file_mode=0o600)
-        return receipt
+    _record_migration_receipt(repo, json.dumps(receipt._asdict()))
+    return receipt
 
 
 def _catalog_replay(before: str, written: str, catalog: list[registry_rows.RowChange]) -> waiting_rows.RegistryReplay:
@@ -2880,6 +2932,7 @@ class Arguments(argparse.Namespace):
     migration_proof: Path | None = None
     migration_target: str = ""
     host: str = ""
+    hosts: str | None = None
 
     def __init__(self) -> None:
         super().__init__()
@@ -2911,9 +2964,10 @@ def main() -> int:
     _ = parser.add_argument("--repo", type=Path, default=Path.cwd())
     _ = parser.add_argument("--migration-base", default="")
     _ = parser.add_argument("--migration-id", default="")
-    _ = parser.add_argument("--migration-proof", type=Path)
+    _ = parser.add_argument("--migration-proof", type=Path, help="publication proofs or a reconciliation receipt to import")
     _ = parser.add_argument("--migration-target", default="")
     _ = parser.add_argument("--host", default="")
+    _ = parser.add_argument("--hosts", help="comma-separated host names to prove before publication")
     arguments = parser.parse_args(namespace=Arguments())
     try:
         if arguments.command == "migration-reader-revision":
@@ -2934,9 +2988,15 @@ def main() -> int:
             proofs = tuple(MigrationHostProof(proof["host"], proof["reader_revision"], proof["models_hash"],
                                              proof["cli_hash"], frozenset(proof["checks"])) for proof in records)
             base = MigrationPublicationBase(arguments.migration_base)
-            print(publish_role_migration(arguments.repo, arguments.migration_id, base, proofs))
+            hosts = None if arguments.hosts is None else tuple(host.strip() for host in arguments.hosts.split(","))
+            print(publish_role_migration(arguments.repo, arguments.migration_id, base, proofs, hosts=hosts))
             return 0
         if arguments.command == "migration-reconcile":
+            if arguments.migration_proof is not None:
+                text = arguments.migration_proof.read_text(encoding="utf-8").rstrip("\n")
+                _record_migration_receipt(arguments.repo, text)
+                print(text)
+                return 0
             if not arguments.migration_target or not arguments.host:
                 raise ValueError("migration reconciliation needs a target commit and host")
             receipt = reconcile_role_migration(arguments.repo, arguments.migration_target, arguments.host)
