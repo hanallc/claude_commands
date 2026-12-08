@@ -1516,7 +1516,7 @@ def _restore_workers(row: staff.StaffRow, record: staff.StaffSnapshot, *,
             if pane := started_panes.get(member.id):
                 try:
                     kind = pane_launch.native_kind(member)
-                    if kind in ("claude", "codex"):
+                    if kind == "claude" or kind == "codex":
                         stop_resume.observe_restart_stay(member.current_session, pane, kind)
                 except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
                     _anomaly(member, f"could not confirm the restart stay: {error}")
