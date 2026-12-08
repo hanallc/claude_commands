@@ -171,7 +171,7 @@ gomez's switch review found three blockers in `restore_for_switch`. Fix them in 
 
 ### Phase 3d — Short export locks and inbox import  · status: todo
 
-**Depends on:** Phase 3c (`8f9b2de6aa`). Branch `pugsley-w3d`. brain requires it before the live pilot.
+**Depends on:** Phase 3c (`8f9b2de6aa`). Branch `pugsley-w3dx`. brain requires it before the live pilot.
 
 1. Managed export holds member row locks only for the fence write.
 2. Inbox import takes the inbox writers' lock around each read-merge-write.
