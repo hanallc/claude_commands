@@ -30,7 +30,12 @@ from uuid import UUID
 from unittest.mock import call, patch
 from zoneinfo import ZoneInfo
 
+from scripts.accounts import accounts
+from scripts.agents import code_mode, member_launch, remote, restart
+from scripts.agents.test_support import registry_confirmation
 from scripts.production import add_unit
+from scripts.production.cli_fixture import invoke_cli
+from scripts.production.test_add_unit_accounts import PILOT_PROFILE, pilot_cli, prepare_pilot_launch
 from scripts.production import unit_lookup
 from scripts.direct import phase_reservation, recorder_state
 from scripts.message import sessions
@@ -89,6 +94,36 @@ class NativeClaudeUnitTests(StaffTestCase):
         write_text_atomic(pending, json.dumps({"session_id": native, "prompt": text,
             "config_dir": str(self.root), "launched_at": LAUNCHED_AT.isoformat()}))
         return request, marked, pending, native, text
+
+    def test_resume_starts_a_code_mode_takeover_on_the_same_unit_row(self) -> None:
+        request, _, pending, source, prompt = self.pending_opening_fixture()
+        row = fixture_member("unit", name="alpha", parent=request.production.owner.id, runtime_id=source,
+                             worktree=staff.PresentWorktree(remote.local_machine(), self.root))
+        request = add_unit.UnitLaunch(production=request.production, branch=request.branch, worktree=self.root,
+            plan=request.plan, port=request.port, session=add_unit.ResumedSession(source, self.root),
+            timeout=5, identity=request.identity)
+        home = self.root / "unit-account"
+        transcript = home / "projects" / "fixture" / f"{source}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        write_text_atomic(transcript, '{"type":"repl-mode","replMode":false}\n')
+        write_text_atomic(home / ".claude.json", "{}\n")
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf",
+                           {"roles": {"unit.demo/alpha.code_mode": "true"}}, update=True)
+        fresh = fixture_runtime_id("unit-takeover")
+        backend = ClaudeBackendFixture(fresh, home)
+        with (patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
+              patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", side_effect=backend.launch)):
+            outcome = add_unit.launch_session(request, add_unit.director_agent(request), prompt,
+                                             accounts.NamedAccount("claude2", home))
+        self.assertIsInstance(outcome, herdr.PromptSubmitted)
+        self.assertEqual(backend.environment[code_mode.CODE_MODE_ENV], "1")
+        self.assertNotIn("--resume", backend.arguments)
+        self.assertNotIn("--remote-control", backend.arguments)
+        admitted = backend.before_opening.by_id(row.id)
+        assert admitted is not None
+        self.assertEqual(admitted.current_session, fresh)
+        self.assertEqual(admitted.code_mode, staff.NoCodeMode())
+        self.assertFalse(pending.exists())
 
     def test_pending_unit_with_empty_composer_reports_manual_recovery(self) -> None:
         request, marked, pending, _native, _text = self.pending_opening_fixture()
@@ -288,6 +323,44 @@ class NativeClaudeUnitTests(StaffTestCase):
 
 @final
 class AddUnitLaunchTests(AddUnitTestCase):
+    def test_pilot_profile_refuses_conflicts_and_leaves_ordinary_launch_available(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        occupied = pilot.name + "-occupied"
+        member = fixture_member("unit", name=occupied, parent=pilot.parent.id)
+        override = pilot.name + "-override"
+        _ = write_registry(pilot.registry, {"roles": {f"unit.{override}": "claude:opus:high"}}, update=True)
+        _ = self.git("commit", "-qam", "Set a private unit override", cwd=pilot.registry.parent.parent)
+        _ = self.git("push", "origin", "main", cwd=pilot.registry.parent.parent)
+        before = self.repository_state(), self.staff.staff_file.read_bytes(), pilot.registry.read_bytes()
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+        for name, profile, flags, problem in (
+            ("fixture-control", PILOT_PROFILE, (), "requires a test unit"),
+            (pilot.name, "codex:astra", (), "<family>:<model>:<effort>"),
+            (pilot.name, PILOT_PROFILE, ("--model", "opus"), "--model requires --resume"),
+            (occupied, PILOT_PROFILE, (), "requires a new unit"),
+            (override, PILOT_PROFILE, (), "override"),
+        ):
+            with self.subTest(name=name, profile=profile, flags=flags):
+                refused = pilot_cli(self, name, "--standby", *flags, profile=profile)
+                self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                self.assertIn(problem.casefold(), refused.stderr.casefold())
+                self.assertEqual((self.repository_state(), self.staff.staff_file.read_bytes(), pilot.registry.read_bytes()), before)
+                self.assertFalse(add_unit.unit_intent_path(production, name).exists())
+                self.assertFalse(self.unit_tree(name).exists())
+        self.assertEqual(staff.by_id(member.id), member)
+        self.assertEqual(self.herdr_calls(), [])
+        for name in ("fixture-control", "pilot-assignment"):
+            with self.subTest(name=name):
+                self.prepare_herdr_launch(name, "--standby")
+                arguments = [name, "--production", self.production_name, "--standby"]
+                launched = invoke_cli(add_unit, lambda: add_unit.main(arguments), arguments, self.env, self.checkout,
+                                      production_state=True)
+                self.assertEqual(launched.returncode, 0, (launched.stdout, launched.stderr))
+                self.assert_staff_folder(name, self.unit_tree(name))
+                self.assertFalse(add_unit.unit_intent_path(production, name).exists())
+                self.assertEqual(pilot.registry.read_bytes(), before[2])
+
     @override
     def setUp(self) -> None:
         super().setUp()
@@ -1126,13 +1199,110 @@ class AddUnitLaunchTests(AddUnitTestCase):
             row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
         self.assertEqual(row.code_mode, staff.CodeMode())
 
-    def test_a_default_launch_keeps_remote_control_and_no_code_mode(self) -> None:
+    def test_attach_confirms_the_code_mode_replacement(self) -> None:
+        prior, trace = self.prepare_attach()
+        source = "62ccbd64-f22e-5647-b20e-7899aa39d766"
+        replacement = fixture_runtime_id("attach-code-mode-replacement")
+        home = Path(self.env["HOME"]) / ".claude2"
+        transcript = home / "projects" / "fixture" / f"{source}.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(transcript, '{"type":"repl-mode","replMode":false}\n')
+        _ = write_registry(self.agent_config, {"roles": {"unit.alpha.code_mode": "true"}}, update=True)
+        backend = ClaudeBackendFixture(replacement, home)
+        with (patch.object(herdr, "start_server"),
+              patch.object(herdr, "launch_agent", side_effect=backend.launch),
+              patch.object(restart, "wait_for_confirmation",
+                           return_value=registry_confirmation(frozenset({replacement}))) as confirmed,
+              patch.object(sessions, "session_processes", wraps=sessions.session_processes) as processes):
+            result = self.successful("alpha", "--permanent", "--attach", source, "--cwd", str(prior))
+        self.assertEqual(trace, ["stop", "launch"])
+        self.assertNotIn("--resume", backend.arguments)
+        self.assertEqual(backend.environment[code_mode.CODE_MODE_ENV], "1")
+        confirmed.assert_called_once_with(frozenset({replacement}), 90.0)
+        processes.assert_called_with(replacement)
+        self.assertIn(f"attached {replacement} as alpha: one process, pid 202", result.stdout)
+
+    def test_resume_original_id_finishes_the_bound_takeover_opening(self) -> None:
+        from scripts.agents import stop_resume
+
         _ = self.successful("alpha", "--plan", "docs/plans/given.md")
-        self.assertIn("--remote-control", self.agent_arguments())
-        self.assertNotIn("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", self.pane_environment())
+        home = Path(self.env["HOME"]) / ".claude2"
         with patch.dict(os.environ, self.env):
-            row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
-        self.assertEqual(row.code_mode, staff.NoCodeMode())
+            row = unit_membership(self.production_name, "alpha")
+            row = staff.set_home(row.id, staff.SessionHome(home))
+            production = read_production(self.production_name)
+        assert isinstance(row.worktree, staff.PresentWorktree)
+        source = row.current_session
+        replacement = fixture_runtime_id("resume-takeover-replacement")
+        transcript = home / "projects" / "fixture" / f"{source}.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(transcript, '{"type":"repl-mode","replMode":false}\n')
+        key = "unit.alpha.code_mode"
+        _ = write_registry(self.agent_config, {"roles": {key: "true"}}, update=True)
+        self.env["SHUTDOWN_STATE_DIR"] = str(self.root / "shutdown")
+        pending = add_unit.opening_record(production, "alpha")
+        prompts: list[str] = []
+
+        def start(_host: str, _space: str, _title: str, _cwd: str, _environment: dict[str, str], *,
+                  opening: object, **_options: object) -> herdr.AgentLaunched:
+            assert isinstance(opening, herdr.OpeningPrompt)
+            prompts.append(opening.text)
+            _ = opening.before_prompt(herdr.SessionTranscript(home, replacement))
+            return herdr.AgentLaunched("w1:p1", herdr.PromptNotSubmitted("fixture opening interrupted"))
+
+        def liveness(identity: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
+            return sessions.LiveSessionProcess(202) if identity == replacement else sessions.SessionNotLive()
+
+        arguments = ("alpha", "--resume", source, "--cwd", str(row.worktree.path))
+        with (patch.object(sessions, "session_liveness", side_effect=liveness),
+              patch.object(unit_lookup, "labeled_session", return_value=None),
+              patch.object(herdr, "process_placement", return_value=HerdrPlace("agents", "w1:p1")),
+              patch.object(herdr.Herdr, "native_session", return_value=replacement),
+              patch.object(herdr, "launch_agent", side_effect=start) as launch,
+              patch.object(add_unit, "wait_for_remote_control") as wait):
+            first = self.cli(*arguments)
+            self.assertIn("fixture opening interrupted", first.stderr)
+            fields = add_unit.read_opening(pending)
+            self.assertEqual((fields.pop("resume"), fields["session_id"]), (source, replacement))
+            write_text_atomic(pending, json.dumps(fields) + "\n")
+            _ = write_registry(self.agent_config, {"roles": {key: "false"}}, update=True)
+            with patch.object(herdr.Herdr, "submit_opening_prompt",
+                              return_value=herdr.PromptSubmitted(LAUNCHED_AT)) as submit:
+                recovered = self.successful(*arguments)
+        self.assertIn("alpha started", recovered.stdout)
+        launch.assert_called_once()
+        wait.assert_not_called()
+        submit.assert_called_once()
+        opening = cast(herdr.OpeningPrompt, submit.call_args.args[1])
+        self.assertEqual((opening.transcript, opening.text), (herdr.SessionTranscript(home, replacement), prompts[0]))
+        self.assertFalse(opening.may_type)
+        self.assertFalse(pending.exists())
+        with patch.dict(os.environ, self.env):
+            admitted = unit_membership(self.production_name, "alpha")
+            self.assertEqual((admitted.id, admitted.current_session), (row.id, replacement))
+            self.assertIs(stop_resume.pending_director_opening(admitted), code_mode.DirectorOpeningDelivery.COMPLETE)
+
+    def test_a_default_launch_keeps_remote_control_and_no_code_mode(self) -> None:
+        for name, named in (("alpha", False), ("i1716-00e4a339-5-ordinary", True)):
+            with self.subTest(named_sibling=named):
+                if named:
+                    _ = write_registry(self.agent_config, {
+                        "production.claude": {"director": "opus:xhigh"},
+                        "roles": {
+                            "unit.i1716-00e4a339-5-sibling": "codex:gpt-test:high",
+                            "unit.code_mode": "true",
+                            f"unit.{name}.code_mode": "false",
+                        },
+                    })
+                    (self.state / "claude-arguments.jsonl").unlink()
+                _ = self.successful(name, "--plan", "docs/plans/given.md")
+                self.assertIn("--remote-control", self.agent_arguments())
+                self.assertNotIn("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", self.pane_environment())
+                self.assertNotIn(member_launch.UNIT_LAUNCH_INTENT_ENV, self.pane_environment())
+                with patch.dict(os.environ, self.env):
+                    row = next(row for row in staff.find(kind="unit") if row.name == name)
+                self.assertEqual(row.code_mode, staff.NoCodeMode())
+                self.assertIsInstance(row.ownership, staff.LegacyOwnership)
 
     def test_a_review_named_unit_opens_unit_direct(self) -> None:
         _ = self.successful("review", "--plan", "docs/plans/given.md")
@@ -1264,6 +1434,19 @@ class AddUnitLaunchTests(AddUnitTestCase):
         # Adding a unit registers nothing: the showrunner's update timer already names the doc.
         self.assertFalse(self.config.exists())
         self.assertEqual(len(self.log.read_text().splitlines()), 1)
+
+    def test_a_bound_claude_unit_requires_the_bridge_before_staff_admission(self) -> None:
+        name = "i1716-00e4a339-5-bridge"
+        _ = write_registry(self.agent_config, {"roles": {f"unit.{name}": "claude:opus:high"}})
+        (self.state / "ready").unlink()
+        before = self.staff.staff_file.read_bytes()
+        with patch.object(add_unit, "time", RemoteControlDeadlineClock()):
+            result = self.cli(name, "--standby", "--timeout", "10")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("/remote-control did not become active", result.stderr)
+        self.assertEqual(self.staff.staff_file.read_bytes(), before)
+        self.assertEqual([entry for entry in self.herdr_calls()
+                          if entry[2:4] in (["pane", "send-text"], ["agent", "prompt"])], [])
 
     def test_refusals_change_no_repository_or_registry_state(self) -> None:
         cases: tuple[tuple[str, tuple[str, ...]], ...] = (

@@ -9,14 +9,71 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from scripts.herdr.pane_launch import CODE_MODE_ENV as CODE_MODE_ENV
-from scripts.lib import atomic_file, file_lock
+from scripts.lib import atomic_file, file_lock, registry_rows
 from scripts.lib.transcripts import config_dirs, transcript_lines, transcript_paths
-from scripts.production import staff
+from scripts.production import development_roles, staff
+
+if TYPE_CHECKING:
+    from scripts.lib.models_registry import LaunchModelConfiguration
 
 START_SCREEN_KEYS = ("codeModeCaveatsAcceptedV1", "codeModeAutoModeCaveatAcceptedV1")
+DEFAULT_MODE = staff.NoCodeMode()
+
+
+def role_mode(role: str, instance: tuple[str, ...], configuration: LaunchModelConfiguration) -> staff.CodeMode | staff.NoCodeMode:
+    """Read the Code Mode setting for a Claude director."""
+    if role not in ("unit", "showrunner"):
+        return DEFAULT_MODE
+    return _address_mode(role, (instance,), configuration)
+
+
+def _address_mode(role: registry_rows.RoleKind, addresses: Sequence[tuple[str, ...]],
+                  configuration: LaunchModelConfiguration) -> staff.CodeMode | staff.NoCodeMode:
+    settings = {row.key: row.value for row in configuration.rows if row.section == "roles" and row.key}
+    for address in (*addresses, ()):
+        key = registry_rows.RoleKey(role, address, "code_mode").encoded()
+        if key in settings:
+            value = settings[key]
+            if value == "true":
+                return staff.CodeMode()
+            if value != "false":
+                print(f"anomaly: {key}: expected true or false, got {value!r}. Code Mode is off.", file=sys.stderr)
+            break
+    return DEFAULT_MODE
+
+
+def member_mode(row: staff.StaffRow, record: staff.StaffSnapshot, configuration: LaunchModelConfiguration
+                ) -> staff.CodeMode | staff.NoCodeMode:
+    """Read the setting for a staff row at its role address."""
+    if row.kind == "unit":
+        from scripts.lib import models_registry
+
+        parent = record.parent_of(row)
+        if parent is None or parent.kind != "showrunner":
+            return role_mode("unit", (), configuration)
+        if not development_roles.is_test_role(row.name):
+            record = staff.StaffSnapshot((parent, *staff.active(record, "unit")))
+        keys = models_registry.member_profile_keys(record, row)
+        addresses = tuple(registry_rows.parse_role_key(key).components for key in keys)
+        return _address_mode("unit", addresses, configuration)
+    return role_mode(row.kind, (row.name,), configuration)
+
+
+def unit_mode(name: str, parent: staff.StaffRow, record: staff.StaffSnapshot,
+              configuration: LaunchModelConfiguration) -> staff.CodeMode | staff.NoCodeMode:
+    """Use the model addresses for an enrolled or prospective unit."""
+    reports_to = staff.ReportsTo(parent.id)
+    units = staff.active(record, "unit")
+    for row in units:
+        if row.name == name and row.parent == reports_to:
+            return member_mode(row, record, configuration)
+    # Include the proposed unit in the address lookup before it has a native ID.
+    unassigned = staff.StaffId("")
+    proposed = staff.StaffRow(unassigned, "unit", name, reports_to, current_session=unassigned)
+    return member_mode(proposed, staff.StaffSnapshot((parent, *units, proposed)), configuration)
 
 
 @dataclass(frozen=True)
@@ -113,21 +170,28 @@ def _saved_transcript(session: str, homes: Sequence[Path]) -> Path | None:
     return None
 
 
-def switch_for(row: staff.StaffRow, home: staff.SessionHome | staff.HomeUnknown
+def switch_for(row: staff.StaffRow, home: staff.SessionHome | staff.HomeUnknown,
+               mode: staff.CodeMode | staff.NoCodeMode
                ) -> CodeModeSwitch | ResumeConversation | TranscriptUnavailable:
-    """Convert only a marked director with a proved ordinary transcript."""
-    if not isinstance(row.code_mode, staff.CodeMode) or row.kind not in ("unit", "showrunner"):
+    """Convert a director in Code Mode with a proved ordinary transcript."""
+    if not isinstance(mode, staff.CodeMode) or row.kind not in ("unit", "showrunner"):
         return ResumeConversation.CURRENT
+    return session_switch(row.current_session, home)
+
+
+def session_switch(session: str, home: staff.SessionHome | staff.HomeUnknown
+                   ) -> CodeModeSwitch | ResumeConversation | TranscriptUnavailable:
+    """Check if a Code Mode launch must replace the source conversation."""
     try:
-        path = _saved_transcript(row.current_session, (home.path,) if isinstance(home, staff.SessionHome) else ())
+        path = _saved_transcript(session, (home.path,) if isinstance(home, staff.SessionHome) else ())
     except OSError as error:
         return TranscriptUnavailable(str(error))
     if path is None:
-        return TranscriptUnavailable(f"no transcript for {row.current_session}")
-    mode = transcript_mode(path)
-    if isinstance(mode, TranscriptUnavailable):
-        return TranscriptUnavailable(f"{path}: {mode.reason}")
-    return CodeModeSwitch(path) if isinstance(mode, staff.NoCodeMode) else ResumeConversation.CURRENT
+        return TranscriptUnavailable(f"no transcript for {session}")
+    saved = transcript_mode(path)
+    if isinstance(saved, TranscriptUnavailable):
+        return TranscriptUnavailable(f"{path}: {saved.reason}")
+    return CodeModeSwitch(path) if isinstance(saved, staff.NoCodeMode) else ResumeConversation.CURRENT
 
 
 def fresh_arguments(arguments: Sequence[str]) -> list[str]:
@@ -151,9 +215,7 @@ def fresh_arguments(arguments: Sequence[str]) -> list[str]:
 
 def resume_mode(row: staff.StaffRow | None, session: str, saved: Mapping[str, str], *homes: Path
                 ) -> staff.CodeMode | staff.NoCodeMode:
-    """Use the staff setting, the saved environment, or the transcript."""
-    if row is not None and isinstance(row.code_mode, staff.CodeMode):
-        return row.code_mode
+    """Read the mode of the saved conversation."""
     if CODE_MODE_ENV in saved:
         return staff.CodeMode() if saved[CODE_MODE_ENV] == "1" else staff.NoCodeMode()
     staff_home = (row.home.path,) if row is not None and isinstance(row.home, staff.SessionHome) else ()

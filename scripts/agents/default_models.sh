@@ -5,9 +5,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/models_config.sh"
 
-# Unique skill names (the functions in [assignments]), sorted.
+# List the functions configured by assignments or role profiles.
 list_skills() {
-    local assignment key seen=""
+    local assignment key task seen=""
     while IFS= read -r assignment; do
         key="${assignment%%=*}"
         key="${key%%.*}"
@@ -16,7 +16,12 @@ list_skills() {
         esac
         seen="$seen $key"
         echo "$key"
-    done < <(_models_config_section_values assignments) | sort
+    done < <(
+        _models_config_section_values assignments
+        for task in $(_agents_shadowed_tasks); do
+            printf '%s\n' "$task"
+        done
+    ) | sort
 }
 
 # usage [function] — with a function, the examples use that function's real
@@ -136,23 +141,48 @@ tier_liveness() {
 
 # Set a tier and print the `#` line that reports it.
 set_tier() {
-    local tier="$1" scope="${2:-}" fn subtask="" dormant="" role_key family role_tiers
-    role_tiers="$(_agents_role_tier_edits "$scope" "")" || return 1
+    local tier="$1" scope="${2:-}" fn subtask="" dormant="" role_key family saved_tier receipt
+    local edit planned_tier tier_differs=0 role_section role_suffix=""
     agents_set_service_tier "$tier" "$scope"
-    if [[ -n "$role_tiers" ]]; then
-        role_key="$(agents_role_key "${scope%%.*}" "${scope#*.}")"
-        if [[ -z "$role_key" ]]; then
+    if [[ -n "$AGENT_TIER_ROLE_EDITS" ]]; then
+        role_section="$AGENT_TIER_ROLE_SECTION"
+        [[ "$role_section" != role_service_tiers ]] || role_suffix=".service_tier"
+        if [[ "$scope" != *.* ]]; then
+            while IFS= read -r edit; do
+                role_key="${edit%%=*}"
+                planned_tier=""
+                [[ "$edit" != *=* ]] || planned_tier="${edit#*=}"
+                saved_tier="$(_models_registry_get roles "$role_key$role_suffix")"
+                [[ "$saved_tier" != "$planned_tier" ]] || continue
+                tier_differs=1
+                if [[ -n "$saved_tier" ]]; then
+                    printf '# kept [%s] %s=%s\n' "$role_section" "$role_key" "$saved_tier"
+                else
+                    printf '# no saved tier for [%s] %s\n' "$role_section" "$role_key"
+                fi
+            done <<< "$AGENT_TIER_ROLE_EDITS"
+            [[ "$tier_differs" == 0 ]] || return 0
             if [[ "$tier" == inherit ]]; then
                 echo "# cleared Codex tiers for ${scope:-all functions}"
             else
                 echo "# set codex_service_tier=$tier for ${scope:-all functions}"
             fi
-        elif [[ "$tier" == inherit ]]; then
-            echo "# cleared [role_service_tiers] $role_key"
         else
-            family="$(_agents_active_family "${scope%%.*}" "${scope#*.}")"
-            [[ "$family" == codex ]] || dormant=" — dormant: $scope runs on $family"
-            printf '# set [role_service_tiers] %s=%s%s\n' "$role_key" "$tier" "$dormant"
+            role_key="${AGENT_TIER_ROLE_EDITS%%=*}"
+            saved_tier="$(_models_registry_get roles "$role_key$role_suffix")"
+            if [[ -z "$saved_tier" ]]; then
+                if [[ "$tier" == inherit ]]; then
+                    echo "# cleared [$role_section] $role_key"
+                else
+                    echo "# no saved tier for [$role_section] $role_key"
+                fi
+            else
+                family="$(_agents_active_family "${scope%%.*}" "${scope#*.}")"
+                [[ "$family" == codex ]] || dormant=" — dormant: $scope runs on $family"
+                receipt=kept
+                [[ "$saved_tier" != "$tier" ]] || receipt="set"
+                printf '# %s [%s] %s=%s%s\n' "$receipt" "$role_section" "$role_key" "$saved_tier" "$dormant"
+            fi
         fi
         return 0
     fi
@@ -199,7 +229,7 @@ print_kept_functions() {
 }
 
 default_models_main() {
-local fn row role_key profile pair family
+local fn row role_key pair family
 if [[ "$#" -eq 0 ]]; then
     agents_list_assignments
     echo ""
@@ -225,6 +255,7 @@ elif [[ "$#" -eq 1 ]]; then
         agents_set_all_assignments "$1" --include-roles
         echo "# switched every function to $1"
         print_kept_functions
+        printf '%s' "$AGENT_KEPT_ROLE_NOTICES"
         agents_list_assignments
         echo ""
         usage "" "$1"
@@ -250,15 +281,15 @@ elif [[ "$#" -eq 2 ]]; then
     elif [[ "$1" == *.* ]]; then
         fn="${1%%.*}"
         role_key="$(agents_role_key "$fn" "${1#*.}")" || role_key=""
-        profile=""
-        [[ -z "$role_key" ]] || profile="$(_models_registry_get roles "$role_key")"
-        if [[ -n "$profile" ]]; then
+        if [[ -n "$role_key" ]] && _models_config_roles_configured; then
             pair="$2"
             family="$(_agents_agent_families_inline "${pair%%:*}")"
             [[ "$pair" == *:* ]] || pair="$pair:"
             if [[ "$family" != claude && "$family" != codex ]]; then
                 printf 'ERROR: unknown or ambiguous model %s.\n' "${pair%%:*}" >&2
-            elif agents_set_role_profile "$role_key" "$family:$pair"; then
+                return 1
+            fi
+            if agents_set_role_profile "$role_key" "$family:$pair"; then
                 printf '# updated roles.%s\n' "$role_key"
                 agents_list_function "$fn"
                 echo ""
@@ -285,6 +316,7 @@ elif [[ "$#" -eq 2 ]]; then
         echo "# switched $fn to $2 ($AGENT_SWEEP_FAMILY), efforts kept"
     else
         agents_set_assignment "$1" "$2" --include-roles
+        printf '%s' "$AGENT_KEPT_ROLE_NOTICES"
         fn="$1"
     fi
     agents_list_function "$fn"

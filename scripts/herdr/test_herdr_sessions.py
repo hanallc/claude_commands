@@ -1140,7 +1140,13 @@ class StandaloneLaunchTests(unittest.TestCase):
         self.assertEqual(self.agent_starts(), [])
 
     def test_resume_starts_a_code_mode_takeover_and_binds_the_new_session_before_the_prompt(self) -> None:
-        from scripts.agents import code_mode
+        self.check_code_mode_takeover()
+
+    def test_resume_keeps_the_prompt_file_in_the_code_mode_takeover(self) -> None:
+        self.check_code_mode_takeover("Review the staging log.\nThen report the outcome.\n")
+
+    def check_code_mode_takeover(self, extra_prompt: str = "") -> None:
+        from scripts.agents import code_mode, stop_resume
 
         account = self.numbered_account()
         document = self.root / "production.md"
@@ -1148,14 +1154,20 @@ class StandaloneLaunchTests(unittest.TestCase):
         row = fixture_member("showrunner", name="runner", doc=staff.LiveDoc("natedev", document))
         _ = staff.set_home(row.id, staff.SessionHome(account))
         run = self.root / "director-run"
-        _ = staff.set_run(row.id, staff.OpenRun(run))
-        marked = staff.set_code_mode(row.id)
-        old = marked.current_session
+        row = staff.set_run(row.id, staff.OpenRun(run))
+        _ = write_registry(Path(os.environ["MODELS_CONFIG_FILE"]),
+                           {"roles": {"showrunner.runner.code_mode": "true"}}, update=True)
+        old = row.current_session
         fresh = staff.native_id(fixture_runtime_id("code-mode-takeover-session"))
         transcript = account / "projects" / "fixture" / f"{old}.jsonl"
         original = '{"type":"user","message":{"role":"user","content":"Previous work"}}\n'
         transcript.parent.mkdir(parents=True)
         write_text_atomic(transcript, original)
+        options: list[str] = []
+        if extra_prompt:
+            prompt_file = self.root / "prompt"
+            write_text_atomic(prompt_file, extra_prompt)
+            options.extend(("--prompt-file", str(prompt_file)))
         self.destination()
 
         def launch(session: str, destination: herdr.NewTab, prepared: herdr.PreparedAgentEnvironment,
@@ -1166,28 +1178,50 @@ class StandaloneLaunchTests(unittest.TestCase):
             del timeout_ms
             self.assertIsInstance(configured, member_launch.ConfiguredLaunch)
             self.assertEqual((session, destination.title, kind, agent, agent_name),
-                             ("agents", marked.name, "claude", old, marked.name))
+                             ("agents", row.name, "claude", old, row.name))
             self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
             self.assertNotIn("--resume", agent_arguments)
             self.assertNotIn("--remote-control", agent_arguments)
-            self.assertEqual(agent_arguments[agent_arguments.index("-n") + 1], marked.name)
+            self.assertEqual(agent_arguments[agent_arguments.index("-n") + 1], row.name)
             self.assertIn(f"/showrunner:produce {document} resume", opening.text)
             self.assertIn(f"Take over session {old}.", opening.text)
             self.assertIn(str(transcript), opening.text)
             self.assertIn(str(run), opening.text)
-            self.assertEqual(staff.by_id(marked.id), marked)
+            if extra_prompt:
+                self.assertTrue(opening.text.endswith("\n\n" + extra_prompt))
+            self.assertEqual(staff.by_id(row.id), row)
             _ = opening.before_prompt(herdr.SessionTranscript(account, fresh))
-            self.assertEqual(staff.authority_snapshot().by_id(row.id), replace(marked, current_session=fresh))
+            self.assertEqual(staff.authority_snapshot().by_id(row.id), replace(row, current_session=fresh))
+            pending = stop_resume.pending_director_opening(row)
+            assert isinstance(pending, code_mode.PendingDirectorOpening)
+            self.assertEqual(pending.text, opening.text)
             return herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(timezone.utc)))
 
         with (patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
               patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
               patch.object(herdr, "launch_prepared_agent", side_effect=launch) as started):
-            result = self.call("resume", marked.name, "--session-id", old, "--cwd", str(self.root),
-                               "--config-dir", str(account), "--", "--remote-control", "old name")
+            result = self.call("resume", row.name, "--session-id", old, "--cwd", str(self.root),
+                               "--config-dir", str(account), *options, "--", "--remote-control", "old name")
             self.assertEqual(result, (0, ""))
         started.assert_called_once()
         self.assertEqual(transcript.read_text(), original)
+
+    def test_start_uses_the_qualified_unit_code_mode_setting(self) -> None:
+        from scripts.agents import code_mode, remote
+
+        unit = unit_membership("scenic", "rails")
+        _ = staff.set_worktree(unit.id, staff.PresentWorktree(remote.local_machine(), self.root), expected=unit.worktree)
+        _ = write_registry(Path(os.environ["MODELS_CONFIG_FILE"]),
+                           {"roles": {"unit.scenic/rails.code_mode": "true"}}, update=True)
+        self.destination()
+        with patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
+                "w1:p1", herdr.PromptSubmissionNotRequired())) as launched:
+            self.assertEqual(self.call("start", "--name", "rails", "--cwd", str(self.root),
+                                      "--", "--remote-control", "rails"), (0, ""))
+        prepared = cast(herdr.PreparedAgentEnvironment, launched.call_args.args[2])
+        self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
+        arguments = cast(list[str], launched.call_args.kwargs["agent_arguments"])
+        self.assertNotIn("--remote-control", arguments)
 
     def test_resume_uses_the_configured_model_and_the_loaded_window(self) -> None:
         unit = unit_membership("sdlc", "resume-window")

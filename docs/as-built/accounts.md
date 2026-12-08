@@ -260,8 +260,8 @@ Claude groups can share an account.
 Codex producers use the workers account.
 Claude producers use the producers account when it has a selection.
 They use the showrunners account until the first producers selection.
-`producer_defaults.model` in `config/models.conf` selects the family, model, and effort of all producers.
-`[compact_windows]` sets the Claude auto-compact window by role when an account move starts a session.
+`producer.model` in `[roles]` selects the default family, model, and effort of producers.
+The role's `.compact_window` setting applies when an account move starts a Claude session.
 The Roles table shows each role's compaction point in whole thousands of tokens.
 The tooltip shows the exact window and compaction point.
 The pencil opens the max context editor.
@@ -325,8 +325,8 @@ Recorded provider refusals block a destination until the refusal resolves.
 A refusal for one model family blocks only work of that family.
 When the family is not known, any unresolved family refusal blocks the destination.
 `group_family()` reads a group's family from the staff model setting in `config/models.conf`.
-The producers use `producer_defaults.model`.
-Unit directors and showrunners use `director` and `showrunner` in `[production.claude]`.
+Read `producer.model`, `unit.model`, and `showrunner.model` in `[roles]`.
+A named model row uses `role.instance.model`.
 An unreadable setting gives an unknown family.
 Fable work needs room in the all-model weekly window and the Fable weekly window.
 This rule also applies to a group that launches Fable and other models.
@@ -1132,6 +1132,9 @@ The Claude Stop dispatcher repeats the check if startup ran before staff bound t
 `staff.record_start()` checks the process generation and clears an older exit for the current session under the row lock.
 A resume in the current pane clears the exit before exec and restores it if exec fails.
 A confirmed producer resume or bulk restart also clears the producer's exit.
+An active producer records a dated start from a native hook only when its staff name starts with `i1716-`.
+The Claude takeover checks the saved owner generation only for a test director.
+For a live director, confirmation updates the staff row only when the current session changes.
 
 A live member has one flat account pin in `groups.json` under `member_pins`.
 The pin uses the staff ID and the current group selection.

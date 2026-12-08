@@ -3639,6 +3639,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 role.assert_not_called()
 
     def test_a_claude_producer_starts_and_resumes_with_remote_control(self) -> None:
+        _ = write_registry(models_registry.registry_path(), {"roles": {"unit.code_mode": "true"}}, update=True)
         row = replace(self.rows[0], kind="producer", unit_type=staff.NotUnit())
         _kind, first = restart.producer_first_arguments(row.name)
         self.assertEqual(first[first.index("--remote-control") + 1], row.name)
@@ -5508,13 +5509,14 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertEqual(shutdown_record.read(), [str(self.rows[0].id)])
 
     def test_restart_resumes_a_code_mode_unit_in_code_mode(self) -> None:
-        self.rows = (replace(self.rows[0], code_mode=staff.CodeMode()), *self.rows[1:])
+        _ = write_registry(models_registry.registry_path(), {"roles": {"unit.code_mode": "true"}}, update=True)
         record = staff.StaffSnapshot(self.rows)
         marked = self.rows[0]
         home = self.root / ".claude2"
-        transcript = home / "projects" / worktree_links.project_folder(self.root) / f"{marked.current_session}.jsonl"
-        transcript.parent.mkdir(parents=True, exist_ok=True)
-        write_text_atomic(transcript, '{"type":"repl-mode","replMode":true}\n')
+        projects = home / "projects" / worktree_links.project_folder(self.root)
+        projects.mkdir(parents=True, exist_ok=True)
+        for row in self.rows:
+            write_text_atomic(projects / f"{row.current_session}.jsonl", '{"type":"repl-mode","replMode":true}\n')
         entry = pane_record.launch("w1:p0", str(marked.current_session), str(self.root),
             {"CLAUDE_CONFIG_DIR": str(home)}, ["claude", "-n", marked.name, "--remote-control", marked.name])
         publication = pane_launch.LaunchPublication(pane_record.record_path("agents"), entry)
@@ -5531,6 +5533,9 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
             member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
             del configured
             if agent != marked.name:
+                self.assertEqual(arguments[2], "-n")
+                self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
+                arguments = [*arguments[:2], "--name", *arguments[3:]]
                 return self.launch(name, destination, prepared, kind, arguments, opening, timeout,
                                    agent=agent, reported_unknown=reported_unknown, codex=codex, client=client)
             self.assertEqual(kind, "claude")
@@ -6105,14 +6110,63 @@ class CodeModeTakeoverTests(RestartTestCase):
             parent = fixture_member("showrunner", name="takeover-parent", doc=document)
             row = fixture_member(kind, name="takeover", parent=parent.id,
                                  worktree=staff.PresentWorktree(remote.local_machine(), self.folder))
+            instance = f"{parent.name}/{row.name}"
         else:
             row = fixture_member(kind, name="takeover", doc=document)
+            instance = row.name
         _ = staff.set_home(row.id, staff.SessionHome(self.account))
         _ = staff.set_run(row.id, staff.OpenRun(self.run_dir))
         transcript = self.transcript(row.current_session)
         transcript.parent.mkdir(parents=True)
         write_text_atomic(transcript, '{"type":"repl-mode","replMode":false}\n')
-        return staff.set_code_mode(row.id)
+        _ = write_registry(models_registry.registry_path(), {"roles": {f"{kind}.{instance}.code_mode": "true"}},
+                           update=True)
+        current = staff.by_id(row.id)
+        assert current is not None
+        return current
+
+    def test_profile_switch_uses_the_role_setting_for_claude(self) -> None:
+        name = "i1716-00e4a339-5-profile-switch"
+        row = fixture_member("showrunner", name=name, doc=staff.LiveDoc(remote.local_machine(), self.document))
+        account = accounts.NamedAccount("claude2", self.account)
+        claude = models_registry.LaunchSettings("claude", "opus", "high", "")
+        codex = models_registry.LaunchSettings("codex", "gpt-test", "high", "")
+        key = f"showrunner.{name}.code_mode"
+        _ = write_registry(models_registry.registry_path(), {"roles": {key: "true"}}, update=True)
+        with (patch.object(shutdown_record, "launch_folder", return_value=(remote.local_machine(), self.folder)),
+              patch.object(accounts, "check_profile_switch_account", return_value=account)):
+            with self.assertRaisesRegex(ValueError, "Code Mode role requires Claude"):
+                _ = restart.prepare_profile_switch(row, staff.initial_snapshot(), codex, "codex2", "fixture")
+            launch = restart.prepare_profile_switch(row, staff.initial_snapshot(), claude, "claude2", "fixture")
+            self.assertEqual(launch.environment[code_mode.CODE_MODE_ENV], "1")
+            self.assertNotIn("--remote-control", launch.arguments)
+            _ = write_registry(models_registry.registry_path(), {"roles": {key: "false"}}, update=True)
+            row = staff.set_code_mode(row.id)
+            normal = restart.prepare_profile_switch(row, staff.initial_snapshot(), claude, "claude2", "fixture")
+            self.assertNotIn(code_mode.CODE_MODE_ENV, normal.environment)
+            self.assertIn("--remote-control", normal.arguments)
+
+    def test_claude_profile_rollback_uses_the_source_conversation_mode(self) -> None:
+        name = "i1716-00e4a339-5-source-profile"
+        row = fixture_member("showrunner", name=name, doc=staff.LiveDoc(remote.local_machine(), self.document))
+        row = staff.set_home(row.id, staff.SessionHome(self.account))
+        source = row.current_session
+        row = staff.update_current_session(source, self.takeover_session)
+        original = models_registry.LaunchSettings("claude", "opus", "high", "")
+        transcript = self.transcript(source)
+        transcript.parent.mkdir(parents=True)
+        with patch.object(shutdown_record, "launch_folder", return_value=(remote.local_machine(), self.folder)):
+            for saved_mode in (False, True):
+                with self.subTest(saved_mode=saved_mode):
+                    role_mode = "false" if saved_mode else "true"
+                    _ = write_registry(models_registry.registry_path(),
+                                       {"roles": {f"showrunner.{name}.code_mode": role_mode}}, update=True)
+                    write_text_atomic(transcript, json.dumps({"type": "repl-mode", "replMode": saved_mode}) + "\n")
+                    launch = restart.prepare_profile_switch(row, staff.initial_snapshot(), original, "claude2", "fixture",
+                                                            source_session=source)
+                    self.assertEqual(launch.arguments[:2], ("--resume", source))
+                    self.assertEqual(code_mode.CODE_MODE_ENV in launch.environment, saved_mode)
+                    self.assertEqual("--remote-control" in launch.arguments, not saved_mode)
 
     def transcript(self, identity: str) -> Path:
         return self.account / "projects" / worktree_links.project_folder(self.folder) / f"{identity}.jsonl"
@@ -6175,6 +6229,17 @@ class CodeModeTakeoverTests(RestartTestCase):
             self.assertEqual(result, stop_resume.ClaudeUp(self.takeover_session, "w1:p9", "claude2"), repr(result))
         started.assert_called_once()
         self.assertEqual(stop_resume.pending_director_opening(row), code_mode.DirectorOpeningDelivery.COMPLETE)
+
+    def test_restart_leaves_an_unreadable_role_takeover_pending(self) -> None:
+        row = self.director("showrunner")
+        write_text_atomic(self.transcript(row.current_session), "{\n")
+        record = staff.initial_snapshot()
+        with (patch.object(shutdown_record, "launch_folder", return_value=(remote.local_machine(), self.folder)),
+              patch.object(herdr, "launch_prepared_agent") as launch):
+            with self.assertRaisesRegex(OSError, "invalid JSON on line 1"):
+                _ = restart.start_row(row, record, self.client)
+        launch.assert_not_called()
+        self.assertEqual(staff.by_id(row.id), row)
 
     def interrupt_opening(self, row: staff.StaffRow, *, before_bind: bool,
                           source_pane: code_mode.TakeoverSourcePane | code_mode.NoTakeoverSourcePane =
