@@ -721,6 +721,16 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.assertIn(f"kept {str(landed)!r}: {finished_worktrees.WorktreeKeepReason.LOCK_HELD.value}\n", output)
         self.assertTrue(landed.is_dir())
 
+    def test_the_removal_lock_exists_for_a_checkout_that_had_no_lock_file(self) -> None:
+        checkout = self.workspace / "proof/unit/unlocked"
+        checkout.mkdir(parents=True)
+        lock_path = checkout.with_name("unlocked.lock")
+        self.assertFalse(lock_path.exists())
+        with finished_worktrees.hold_checkout_lock(checkout), lock_path.open("a") as late:
+            # A process that opens the lock after the sweep took it cannot take it.
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(late, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_report_mode_lists_only_a_landed_worktree(self) -> None:
         printed = self.sweep("report")
         units = self.workspace / "proof/unit"
