@@ -211,7 +211,7 @@ class PushTextTests(unittest.TestCase):
     def test_manual_quota_examples_report_the_observed_work_state(self) -> None:
         entries = {entry.id: entry for entry in push_texts.catalog()}
         forecast = entries["quota.codex_credits_forecast"]
-        example = next(row for row in forecast.examples if row.name == "manual_wait")
+        example = next(row for row in forecast.examples if row.name == "waiting")
         push = push_texts.render_entry(forecast, example.values)
         self.assertEqual(push.title, "codex2 is running on paid credits")
         self.assertEqual(push.body, "2,114 credits left; the run-out time is unknown.")
@@ -219,7 +219,7 @@ class PushTextTests(unittest.TestCase):
         self.assertEqual(push.values["destination"], "When credits run out, workers wait for Codex capacity.")
 
         refusal = entries["quota.codex_refused"]
-        for case, account, outcome in (("manual_wait", "codex1", "The affected work is waiting."),
+        for case, account, outcome in (("waiting", "codex1", "The affected work is waiting."),
                                        ("manual_no_workers", "codex2", "Codex workers are paused.")):
             with self.subTest(case=case):
                 values = next(row.values for row in refusal.examples if row.name == case)
@@ -231,7 +231,7 @@ class PushTextTests(unittest.TestCase):
                     f"Codex hit its usage limit on account {account} and stopped accepting coding jobs. "
                     + f"{outcome} Adding credits lets Codex accept jobs again.")
         stay = entries["quota.codex_workers_stay"]
-        for case, outcome in (("manual_wait", "workers wait for Codex capacity"),
+        for case, outcome in (("waiting", "workers wait for Codex capacity"),
                               ("manual_no_workers", "Codex workers are paused.")):
             with self.subTest(case=case):
                 values = next(row.values for row in stay.examples if row.name == case)

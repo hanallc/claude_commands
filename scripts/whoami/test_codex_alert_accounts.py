@@ -239,14 +239,30 @@ always=director
         self.assertEqual(next_moves.read_next_moves(), ())
         requests = [row for row in moves.read_moves() if row["kind"] == "requested"]
         self.assertEqual([(row.get("cause"), row["why"], row["to"]) for row in requests],
-                         [("by hand", f"nate: queued workers move {entry.id}", "codex2")])
+                         [("auto", f"nate: queued workers move {entry.id}", "codex2")])
         roles = [cast(dict[str, object], json.loads(line))
                  for line in accounts.roles_history_file().read_text().splitlines()]
-        self.assertEqual((roles[-1]["cause"], roles[-1]["why"]), ("by hand", f"nate: queued workers move {entry.id}"))
+        self.assertEqual((roles[-1]["cause"], roles[-1]["why"]), ("auto", f"nate: queued workers move {entry.id}"))
         returned = self.readings(source, self.report(source), self.report(target, 80))
         _ = quota_alert.alert([self.note(1, "active", 1)], self.now, codex_readings=returned)
         self.assertEqual(agent_accounts.workers_home(), source.home)
         self.assertEqual(len([row for row in moves.read_moves() if row["kind"] == "requested"]), 1)
+
+    def test_queued_move_returns_from_claude_to_the_mapped_codex_account(self) -> None:
+        source = self.account(1)
+        readings = self.readings(source, self.report(source, 1))
+        _ = write_registry(conf.path("models"), {"assignments": {"direct": "claude"}}, base_text=REGISTRY)
+        entry = next_moves.add_next_move("workers", 1, source.label)
+
+        _ = quota_alert.run_workers_next_moves(readings, self.now)
+        _ = complete_worker_moves(readings, self.now)
+
+        self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+        self.assertEqual(agent_accounts.workers_home(), source.home)
+        self.assertEqual(next_moves.read_next_moves(), ())
+        request, = (row for row in moves.read_moves() if row["kind"] == "requested")
+        self.assertEqual((request.get("request_id"), request.get("cause"), request["to"]),
+                         (entry.id, "auto", source.label))
 
     def test_refused_scheduled_swap_keeps_entry_and_records_failure_then_can_retry(self) -> None:
         source, target = self.account(1), self.account(2)
@@ -553,7 +569,7 @@ always=director
         readings = self.readings(source, self.report(source), self.report(target, 80))
         with patch.object(accounts, "swap", wraps=accounts.swap) as swap:
             returned = quota_alert.run_workers_next_moves(readings, self.now)
-        swap.assert_called_once_with("workers", "codex2", why=f"nate: queued workers move {head.id}", cause="by hand", worker_moves="detach",
+        swap.assert_called_once_with("workers", "codex2", why=f"nate: queued workers move {head.id}", cause="auto", worker_moves="detach",
             worker_move_journal=moves.read_moves())
         self.assertEqual(returned.workers, accounts.CodexWorkersAccount(target.label, target.home))
         _ = complete_worker_moves(readings, self.now)
@@ -603,7 +619,7 @@ always=director
         head = next_moves.add_next_move("workers", 1, "codex2")
         with patch.object(accounts, "swap", wraps=accounts.swap) as swap:
             returned = quota_alert.run_workers_next_moves(readings, self.now)
-        swap.assert_called_once_with("workers", "codex2", why=f"nate: queued workers move {head.id}", cause="by hand", worker_moves="detach",
+        swap.assert_called_once_with("workers", "codex2", why=f"nate: queued workers move {head.id}", cause="auto", worker_moves="detach",
             worker_move_journal=moves.read_moves())
         self.assertEqual(returned.workers, accounts.CodexWorkersAccount(target.label, target.home))
         _ = complete_worker_moves(readings, self.now)

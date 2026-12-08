@@ -21,8 +21,10 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("a", encoding="utf-8") as output:
                 _ = output.write(json.dumps({**entry, "subject": "seats"}) + "\n")
-        moves.append_routing(moves.RoutedToClaude(kind="routed to claude", at=self.now.isoformat(), tool="codex",
-            fallback_at=self.now.isoformat(), owner="codex1", cause="refusal", why="Codex refused work for quota", moved=["direct"]))
+        with moves.store_file().open("a", encoding="utf-8") as output:
+            _ = output.write(json.dumps(dict(kind="routed to claude", at=self.now.isoformat(), tool="codex",
+                fallback_at=self.now.isoformat(), owner="codex1", cause="refusal",
+                why="Codex refused work for quota", moved=["direct"])) + "\n")
         _ = self.note("codex1.md", "active", "100")
         for _ in range(2):
             quota_alert._finish_workers_transitions(self.now)  # pyright: ignore[reportPrivateUsage]

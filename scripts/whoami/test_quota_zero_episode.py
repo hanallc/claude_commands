@@ -403,6 +403,16 @@ class ManualQuotaRecoveryTests(support.CodexZeroEpisodeFixture):
 class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
     now: datetime
 
+    def test_test_role_skips_a_queued_claude_move_with_a_shared_registry(self) -> None:
+        entry = next_moves.add_next_move("workers", 1, "claude")
+        role = support.manual_role_name("unit")
+        with (support.manual_quota_role(role),
+              mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(self.root.parent / "shared-models.conf")}),
+              mock.patch.object(quota_alert, "edit_registry", side_effect=AssertionError("Edited a shared registry."))):
+            self.assertFalse(quota_alert.workers_entry_pending())
+            _ = quota_alert.run_workers_next_moves(self.readings(self.now, left=1), self.now)
+        self.assertEqual(next_moves.read_next_moves(), (entry,))
+
     def test_queued_claude_account_routes_workers_and_overrides_only_worker_launches(self) -> None:
         _ = (self.root / ".claude.json").write_text("{}")
         _ = (self.root / "claude4.md").write_text("---\nlogin: workers@example.invalid\n---\n")
@@ -461,6 +471,50 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         self.assertEqual(len(next_moves.read_next_moves()), 1)
         with quota_alert.state_file() as state:
             self.assertNotIn("pending_claude_workers_move", state)
+
+    def test_refused_claude_pane_move_allows_the_next_workers_entry(self) -> None:
+        _ = (self.root / ".claude.json").write_text("{}")
+        _ = (self.root / "claude4.md").write_text("---\nlogin: workers@example.invalid\n---\n")
+        self.assertEqual(accounts.setup("claude4"), [])
+        _ = (accounts.account_dir("claude4") / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": "workers@example.invalid"}}))
+        first = next_moves.add_next_move("workers", 1, "claude4")
+        second = next_moves.add_next_move("workers", 1, "codex2")
+        readings = self.readings(self.now, left=1, spare_left=80)
+
+        with mock.patch.object(accounts, "move_workers", side_effect=accounts.AccountsError("fixture pane refused")) as move:
+            _ = quota_alert.run_workers_next_moves(readings, self.now)
+            with quota_alert.state_file() as state:
+                self.assertNotIn("pending_claude_workers_move", state)
+            failed, = (row for row in moves.read_moves() if row["kind"] == "failed")
+            self.assertEqual((failed.get("request_id"), failed["reason"]), (first.id, "fixture pane refused"))
+            self.assertTrue(any("fixture pane refused" in text for text in self.relayed_texts()))
+            self.assertEqual(quota_alert.registry_assignments()["direct"], "claude")
+            _ = quota_alert.run_workers_next_moves(readings, self.now)
+            self.assertEqual(next_moves.read_next_moves(), (second,))
+            _ = quota_alert.run_workers_next_moves(readings, self.now)
+        move.assert_called_once()
+        self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+        self.swap.assert_called_once()
+        self.assertEqual(self.swap.call_args.args, ("workers", "codex2"))
+
+    def test_operator_codex_move_replaces_a_pending_claude_pane_move(self) -> None:
+        request = moves.RequestedMove(kind="requested", scope="group", at=self.now.isoformat(), tool="claude",
+            subject="workers", move_id="fixture-pending-move", cause="by hand", why="previous move", window="unknown",
+            **{"from": "codex1", "to": "claude4"})
+        with quota_alert.state_file() as state:
+            state["pending_claude_workers_move"] = {"phase": "routing", "request": request}
+
+        with mock.patch.object(accounts, "move_workers", side_effect=AssertionError("Ran the replaced move.")):
+            quota_alert.move_workers_now("codex2", "nate")
+
+        with quota_alert.state_file() as state:
+            self.assertNotIn("pending_claude_workers_move", state)
+        old_request, failed, new_request = moves.read_moves()
+        self.assertEqual(old_request, request)
+        self.assertEqual(failed.get("reason"), "superseded by nate")
+        self.assertEqual(new_request.get("to"), "codex2")
+        self.swap.assert_called_once()
 
     def test_queued_named_claude_route_survives_weekly_reset_until_another_queued_move(self) -> None:
         _ = (self.root / ".claude.json").write_text("{}")
@@ -587,7 +641,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
             spare_accounts=((3, 50, "0"), (2, 90, "0")))
         with mock.patch.object(accounts, "check_codex_target", wraps=accounts.check_codex_target) as check:
             returned = quota_alert.run_workers_next_moves(readings, self.now)
-            self.swap.assert_called_once_with("workers", "codex3", why=f"nate: queued workers move {head.id}", cause="by hand", worker_moves="detach",
+            self.swap.assert_called_once_with("workers", "codex3", why=f"nate: queued workers move {head.id}", cause="auto", worker_moves="detach",
                 worker_move_journal=moves.read_moves())
             self.assertEqual(next_moves.read_next_moves(), (head, later))
             role_map.write_role_map(role_map.RoleMapChange("workers", "codex3", "fixture move", self.now.isoformat()))
@@ -601,7 +655,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
             readings = self.readings(now, selected=3, left=50,
                 spare_accounts=((2, 90, "0"),))
             returned = quota_alert.run_workers_next_moves(readings, now)
-        self.swap.assert_called_once_with("workers", "codex2", why=f"nate: queued workers move {later.id}", cause="by hand", worker_moves="detach",
+        self.swap.assert_called_once_with("workers", "codex2", why=f"nate: queued workers move {later.id}", cause="auto", worker_moves="detach",
             worker_move_journal=moves.read_moves())
         self.assertEqual([call.args[0] for call in check.call_args_list], ["codex2"])
         self.assertEqual(next_moves.read_next_moves(), (later,))
@@ -1270,8 +1324,12 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
                         if example.name == "unlimited":
                             balance = "unlimited"
                         unknown_balance = example.name in ("unknown", "unknown_balance")
+                        waiting_for_capacity = entry.id == "quota.codex_workers_stay" and example.name == "waiting"
                         target_left = 0 if source == 2 else 97
                         target_credits = "6370" if source == 2 else "2114"
+                        if waiting_for_capacity:
+                            target_left = 0
+                            target_credits = "0"
                         used = 120 if source == 1 else 40
                         if example.name == "zero_use":
                             used = 0
@@ -1298,7 +1356,12 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
                         with mock.patch.object(self, "readings", side_effect=scenario_readings):
                             if entry.id == "quota.codex_credits_forecast":
                                 _ = self.alert(self.now - timedelta(hours=1))
+                            if waiting_for_capacity:
+                                self.phone.side_effect = [quota_alert.PushFailed("fixture offline"), quota_alert.PushSent()]
                             _ = self.alert(self.now)
+                            if waiting_for_capacity:
+                                _ = self.alert(spare_reset + timedelta(minutes=1))
+                                self.swap.assert_not_called()
                             self.phone.side_effect = None
                         if (entry.id == "quota.codex_credits_forecast"
                                 and example.name != "queued" and target_left > 0):
@@ -1319,6 +1382,8 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
                             self.assertEqual(notice["values"], {**example.values, "destination": ""})
                         elif example.name == "queued":
                             self.assertNotIn("account move you queued", " ".join(notice["values"].values()))
+                        elif waiting_for_capacity:
+                            self.assertEqual(notice["values"], {"account": "codex1", "wait_until": spare_reset.isoformat()})
                         else:
                             self.assertEqual(notice["values"], example.values)
                         expected_values = dict(example.values)

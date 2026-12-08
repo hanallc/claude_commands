@@ -599,7 +599,7 @@
         }
       ],
       "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "2d66e59d753095614a937067257d04f8c28daf1dea57969200b9329c1720040b",
+      "sha256": "008269c667956fb31897b96fdaef62c1d6968d6fb58c67a057fe494342275fa9",
       "time": "2026-11-24T14:20:22.121474-05:00"
     },
     "codex_two": {
@@ -622,10 +622,10 @@
         }
       ],
       "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "2d66e59d753095614a937067257d04f8c28daf1dea57969200b9329c1720040b",
+      "sha256": "008269c667956fb31897b96fdaef62c1d6968d6fb58c67a057fe494342275fa9",
       "time": "2026-11-24T14:20:29.093981-05:00"
     },
-    "manual_wait": {
+    "waiting": {
       "objections": [
         {
           "quote": "codex2 is running on paid credits",
@@ -641,7 +641,7 @@
         }
       ],
       "reviewer": "user-spec: item1716 wednesday plan Phase 6 spec 12; reviewer: claude-opus-5-5",
-      "sha256": "2d66e59d753095614a937067257d04f8c28daf1dea57969200b9329c1720040b",
+      "sha256": "008269c667956fb31897b96fdaef62c1d6968d6fb58c67a057fe494342275fa9",
       "time": "2026-12-07T12:54:47.979291-05:00"
     },
     "queued": {
@@ -664,7 +664,7 @@
         }
       ],
       "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "2d66e59d753095614a937067257d04f8c28daf1dea57969200b9329c1720040b",
+      "sha256": "008269c667956fb31897b96fdaef62c1d6968d6fb58c67a057fe494342275fa9",
       "time": "2026-11-24T14:21:13.386840-05:00"
     },
     "unknown_balance": {
@@ -683,7 +683,7 @@
         }
       ],
       "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "2d66e59d753095614a937067257d04f8c28daf1dea57969200b9329c1720040b",
+      "sha256": "008269c667956fb31897b96fdaef62c1d6968d6fb58c67a057fe494342275fa9",
       "time": "2026-11-24T14:20:55.642136-05:00"
     },
     "unlimited": {
@@ -702,7 +702,7 @@
         }
       ],
       "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "2d66e59d753095614a937067257d04f8c28daf1dea57969200b9329c1720040b",
+      "sha256": "008269c667956fb31897b96fdaef62c1d6968d6fb58c67a057fe494342275fa9",
       "time": "2026-11-24T14:20:45.212171-05:00"
     },
     "zero_use": {
@@ -717,7 +717,7 @@
         }
       ],
       "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "2d66e59d753095614a937067257d04f8c28daf1dea57969200b9329c1720040b",
+      "sha256": "008269c667956fb31897b96fdaef62c1d6968d6fb58c67a057fe494342275fa9",
       "time": "2026-11-24T14:20:35.680432-05:00"
     }
   },
@@ -779,12 +779,12 @@
   "quota.codex_refused": {
     "manual_no_workers": {
       "reviewer": "claude-opus-5-5",
-      "sha256": "72672103baa93b504921b6b2da7a15038259a1b771a8e4f9406ba9b7c7a7ca96",
+      "sha256": "d54db9e15a7fe17cea10e9974603ba60ac50d29523c013329f4ab52fbf2f49d1",
       "time": "2026-12-07T12:54:07.607599-05:00"
     },
-    "manual_wait": {
+    "waiting": {
       "reviewer": "claude-opus-5-5",
-      "sha256": "72672103baa93b504921b6b2da7a15038259a1b771a8e4f9406ba9b7c7a7ca96",
+      "sha256": "d54db9e15a7fe17cea10e9974603ba60ac50d29523c013329f4ab52fbf2f49d1",
       "time": "2026-12-07T12:54:02.359412-05:00"
     }
   },
@@ -841,10 +841,10 @@
         }
       ],
       "reviewer": "user-spec: item1716 wednesday plan Phase 6 spec 15; reviewer: claude-opus-5-5",
-      "sha256": "19caaeb7326b1018a2712dc96f2a4ae3ecafbb5e4e9c6f678afdefd05e479fdb",
+      "sha256": "7d8790903834a85ff42dcc135e1b4034c956267efe9894bd6439a5eb404c2167",
       "time": "2026-12-07T13:18:47.208956-05:00"
     },
-    "manual_wait": {
+    "waiting": {
       "objections": [
         {
           "quote": "codex1 is empty; workers wait for Codex capacity",
@@ -860,7 +860,7 @@
         }
       ],
       "reviewer": "user-spec: item1716 wednesday plan Phase 6 spec 15; reviewer: claude-opus-5-5",
-      "sha256": "19caaeb7326b1018a2712dc96f2a4ae3ecafbb5e4e9c6f678afdefd05e479fdb",
+      "sha256": "7d8790903834a85ff42dcc135e1b4034c956267efe9894bd6439a5eb404c2167",
       "time": "2026-12-07T13:18:40.268862-05:00"
     },
     "queued": {
@@ -875,7 +875,7 @@
         }
       ],
       "reviewer": "user-spec: nate typed in the accounts pane on 2026-11-22: approve push texts quota.codex_next_move, quota.codex_workers_stay and quota.claude_next_move; reviewer: claude-opus-5-5",
-      "sha256": "19caaeb7326b1018a2712dc96f2a4ae3ecafbb5e4e9c6f678afdefd05e479fdb",
+      "sha256": "7d8790903834a85ff42dcc135e1b4034c956267efe9894bd6439a5eb404c2167",
       "time": "2026-11-22T21:28:41.382725-05:00"
     }
   },
