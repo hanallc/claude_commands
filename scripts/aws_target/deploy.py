@@ -925,6 +925,10 @@ class Deployment:
         return self._write_preparation(settings, parameters, template, decision, resources)
 
     def _stack(self, settings: DeploymentSettings, *, require_outputs: bool = False) -> dict[str, str]:
+        stack = self._stack_record(settings)
+        return self._stack_outputs(stack, require_outputs=require_outputs) if stack else {}
+
+    def _stack_record(self, settings: DeploymentSettings) -> dict[str, object]:
         try:
             row = self._api(settings).call('describe-stacks', '--stack-name', settings.stack_name, service='cloudformation')
         except AwsUnavailable as error:
@@ -939,7 +943,7 @@ class Deployment:
         if (saved.get('stack_id') and saved.get('stack') == settings.stack_name
                 and stack.get('StackId') != saved['stack_id']):
             raise DeploymentRefused('the live StackId differs from the deployment record')
-        return self._stack_outputs(stack, require_outputs=require_outputs)
+        return stack
 
     @staticmethod
     def _stack_outputs(stack: dict[str, object], *, require_outputs: bool) -> dict[str, str]:
@@ -1006,12 +1010,13 @@ class Deployment:
 
         api = self._api(settings)
         stack_id = ledger.text(deployment_record(self.directory), 'stack_id')
-        _ = self._stack(settings)
+        stack = self._stack_record(settings)
+        if not stack:
+            raise DeploymentRefused('The stack to update does not exist.')
+        _ = self._stack_outputs(stack, require_outputs=False)
         notification = parameters.get('NotificationEmail') or '<notification address>'
         if (self.directory / 'gate-deployment.json').exists():
             template = ledger.mapping(cast(object, json.loads(TEMPLATE.read_text())))
-            stack = ledger.rows(api.call('describe-stacks', '--stack-name', stack_id,
-                                         service='cloudformation'), 'Stacks')[0]
             definitions = ledger.mapping(template['Parameters'])
             overrides = {
                 **parameters,

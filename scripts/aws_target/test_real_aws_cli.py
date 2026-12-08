@@ -74,6 +74,7 @@ SCENARIOS = {
         'test_create_reservation_failures_report_events_reason_status_and_redact',
         'test_foundation_preparation_refusal_discards_the_reservation',
         'test_empty_update_is_success_without_execution_or_compute_request',
+        'test_account_update_supplies_new_parameters_for_deployed_gates_once',
         'test_lost_update_creation_response_discards_the_recovered_change_set',
         'test_quota_status_reads_with_plan_key_and_prints_newest_request_without_ids',
         'test_prices_lists_all_region_type_zone_combinations_without_ids',

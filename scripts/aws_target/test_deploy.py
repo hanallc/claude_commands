@@ -4825,6 +4825,7 @@ sys.exit(7)
                     self.assertFalse((self.root / 'update-change-set.json').exists())
 
     def test_account_update_supplies_new_parameters_for_deployed_gates_once(self) -> None:
+        self.configure_gate('launch_stop_machine_limit=17\nexpiry_schedule_minutes=1')
         subject = self.update_fixture()
         _ = (self.state / 'gate-deployment.json').write_text('{}')
         path = self.root / 'fake-stack.json'
