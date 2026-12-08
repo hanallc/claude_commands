@@ -5,7 +5,7 @@ import json
 import re
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
 from importlib import import_module
@@ -18,6 +18,7 @@ from scripts.lib.transcripts import config_dirs, transcript_lines, transcript_pa
 from scripts.production import development_roles, staff
 
 if TYPE_CHECKING:
+    from scripts.herdr import herdr
     from scripts.lib.models_registry import LaunchModelConfiguration
 
 START_SCREEN_KEYS = ("codeModeCaveatsAcceptedV1", "codeModeAutoModeCaveatAcceptedV1")
@@ -142,6 +143,13 @@ class NoTakeoverSourcePane(Enum):
 
 
 @dataclass(frozen=True)
+class TakeoverLaunch:
+    options: list[str]
+    directory: Path | None
+    unit_opening: Path | None
+
+
+@dataclass(frozen=True)
 class PendingDirectorOpening:
     """The new session and its opening prompt until delivery is proved."""
 
@@ -153,8 +161,8 @@ class PendingDirectorOpening:
     source: staff.StaffId
     source_pane: TakeoverSourcePane | NoTakeoverSourcePane = NoTakeoverSourcePane.CURRENT
 
-    def launch_options(self) -> list[str] | None:
-        """Read the options saved for this replacement."""
+    def saved_launch(self) -> TakeoverLaunch | None:
+        """Read the launch details saved for this replacement."""
         path = self.path.with_suffix(".options")
         try:
             fields = _object(cast(object, json.loads(path.read_text(encoding="utf-8"))))
@@ -163,25 +171,37 @@ class PendingDirectorOpening:
         if fields.get("session") != self.session:
             return None
         options = fields.get("options")
-        if not isinstance(options, list) or not all(isinstance(item, str) for item in cast(list[object], options)):
-            raise ValueError(f"{path}: invalid takeover launch options")
-        return cast(list[str], options)
+        directory = fields.get("directory")
+        unit_opening = fields.get("unit_opening")
+        if (not isinstance(options, list) or not all(isinstance(item, str) for item in cast(list[object], options))
+                or (directory is not None and (not isinstance(directory, str) or not Path(directory).is_absolute()))
+                or (unit_opening is not None and (not isinstance(unit_opening, str) or not Path(unit_opening).is_absolute()))):
+            raise ValueError(f"{path}: invalid takeover launch details")
+        return TakeoverLaunch(cast(list[str], options), Path(directory) if directory else None,
+                              Path(unit_opening) if unit_opening else None)
 
     def confirm(self) -> None:
         self.path.unlink(missing_ok=True)
         self.path.with_suffix(".options").unlink(missing_ok=True)
 
 
-def save_takeover_options(row: staff.StaffRow, session: str, options: Sequence[str]) -> None:
-    """Save the launch options before the opening receipt can bind the replacement."""
+def record_takeover_launch(opening: herdr.OpeningPrompt, row: staff.StaffRow, directory: Path,
+                           options: Sequence[str], *, unit_opening: Path | None = None) -> herdr.OpeningPrompt:
+    """Save launch details before the opening receipt can bind the replacement."""
     from scripts.agents.stop_results import shutdown_state_root
 
-    identity = staff.native_id(session)
-    if identity == row.current_session:
-        raise ValueError("Claude returned the old conversation ID")
     path = shutdown_state_root() / "code-mode-openings" / f"{row.id}.options"
-    fields = {"session": identity, "options": list(options)}
-    atomic_file.write_text_atomic(path, json.dumps(fields) + "\n", new_file_mode=0o600)
+
+    def publish(transcript: herdr.SessionTranscript) -> None:
+        identity = staff.native_id(transcript.session_id)
+        if identity == row.current_session:
+            raise ValueError("Claude returned the old conversation ID")
+        fields = {"session": identity, "options": list(options), "directory": str(directory.absolute()),
+                  "unit_opening": str(unit_opening.resolve()) if unit_opening is not None else None}
+        atomic_file.write_text_atomic(path, json.dumps(fields) + "\n", new_file_mode=0o600)
+        _ = opening.before_prompt(transcript)
+
+    return replace(opening, before_prompt=publish)
 
 
 class DirectorOpeningDelivery(Enum):
@@ -284,14 +304,10 @@ def print_command(arguments: Sequence[str]) -> bool:
     return any(argument in ("--print", "-p") for argument in arguments[:end])
 
 
-def current_resume_command(arguments: Sequence[str]) -> bool:
-    """Check whether Claude selects a conversation without an explicit ID."""
-    from scripts.lib import claude_flags
-
-    parsed = claude_flags.parse_claude_flags(arguments)
+def continue_command(arguments: Sequence[str]) -> bool:
+    """Check whether Claude must continue the current conversation."""
     end = arguments.index("--") if "--" in arguments else len(arguments)
-    return (any(argument in ("--continue", "-c") for argument in arguments[:end])
-            or any(parsed.values.get(flag) == "" for flag in claude_flags.RESUME_FLAGS))
+    return any(argument in ("--continue", "-c") for argument in arguments[:end])
 
 
 def director_arguments(arguments: Sequence[str], name: str, *, resume: str = "") -> list[str]:

@@ -60,8 +60,22 @@ class UnitResumeCommandTests(StaffTestCase):
     def test_terminal_continue_uses_the_directors_current_conversation(self) -> None:
         self.check_terminal_director_relaunch(current_selection="-c")
 
-    def test_terminal_bare_resume_uses_the_directors_current_conversation(self) -> None:
-        self.check_terminal_director_relaunch(current_selection="-r")
+    def test_terminal_bare_resume_keeps_the_native_picker(self) -> None:
+        from scripts.agents import code_mode
+
+        row = fixture_member("showrunner", name="runner")
+        with (patch.dict(os.environ, {"STAFF_ID": row.id, "RELAUNCH_AGENT_TOOL": "claude",
+                                      "RELAUNCH_PROMPT_DELIVERY": ""}),
+              patch.object(relaunch, "resolve_program", return_value="/fixture/claude"),
+              patch.object(code_mode, "director_commands") as commands,
+              patch.object(subprocess, "Popen", return_value=FinishedChild()) as child):
+            for flag in ("--resume", "-r"):
+                with self.subTest(flag=flag):
+                    self.assertEqual(relaunch.main(["run", "--", "claude", flag]), 23)
+                    arguments = cast(list[str], child.call_args.args[0])
+                    self.assertEqual(arguments[-1], flag)
+                    self.assertNotIn(row.current_session, arguments)
+        commands.assert_not_called()
 
     def check_terminal_director_relaunch(self, *, current_selection: str = "") -> None:
         from datetime import datetime, timezone

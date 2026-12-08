@@ -1177,7 +1177,8 @@ The record holds only rows that a restart starts:
 - Accounts exec and terminal relaunch use the configured Claude account for a director.
   They resume a Code Mode conversation under its current ID.
   When Code Mode is on, they pass an ordinary conversation to the takeover in Herdr.
-  Managed `--continue`, `-c`, and bare `--resume` or `-r` check the director's transcript before launch.
+  Managed `--continue` and `-c` check the director's current transcript.
+  With `--resume` or `-r`, a session ID selects the transcript and an omitted ID opens Claude's picker.
   Headless `accounts exec --print` uses its usual launch.
 - Promotion and demotion use the destination role setting.
   The Code Mode override stays at its role address after a conversion.
@@ -1185,8 +1186,9 @@ The record holds only rows that a restart starts:
   A clone of a director uses the standalone destination.
 - Herdr resume and add-unit resume accept the original ID while a takeover opening is pending.
   A stopped replacement keeps its saved prompt and the link to its source session.
-  A stopped replacement uses the launch options saved by a direct takeover.
-  Promotion and add-unit recover the saved opening when the replacement did not bind.
+  A stopped replacement uses the saved launch directory and options when available.
+  Promotion and add-unit recover their saved openings when the replacement did not bind.
+  Add-unit requires its own opening to confirm a launch.
   Herdr uses the saved opening when it cannot read the prompt file.
   A direct takeover checks whether it can retire the source pane before it clears the opening.
 - The report names the removed entry and gives the reason.

@@ -1231,6 +1231,36 @@ class AddUnitLaunchTests(AddUnitTestCase):
     def test_resume_original_id_retries_a_takeover_when_the_bind_fails(self) -> None:
         self.check_resume_original_id(stopped=True, bind_fails=True)
 
+    def test_resume_refuses_a_takeover_from_another_command(self) -> None:
+        from scripts.agents import stop_resume
+
+        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
+        home = Path(self.env["HOME"]) / ".claude2"
+        self.env["SHUTDOWN_STATE_DIR"] = str(self.root / "shutdown")
+        replacement = fixture_runtime_id("other-command-replacement")
+        with patch.dict(os.environ, self.env):
+            row = unit_membership(self.production_name, "alpha")
+            assert isinstance(row.worktree, staff.PresentWorktree)
+            folder = row.worktree.path
+            source = row.current_session
+            transcript = home / "projects" / "fixture" / f"{source}.jsonl"
+            write_text_atomic(transcript, '{"type":"repl-mode","replMode":false}\n')
+            opening = stop_resume.code_mode_opening(row, staff.initial_snapshot(), folder, home,
+                code_mode.CodeModeSwitch(transcript), extra_prompt="Read the fixture log.")
+            opening = code_mode.record_takeover_launch(opening, row, folder, [])
+            _ = opening.before_prompt(herdr.SessionTranscript(home, replacement))
+            pending = stop_resume.pending_director_opening(row)
+            assert isinstance(pending, code_mode.PendingDirectorOpening)
+
+        with (patch.object(add_unit, "publish_unit") as publication,
+              patch.object(stop_resume, "resume") as resumed):
+            result = self.cli("alpha", "--resume", source, "--cwd", str(folder))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("a takeover from another command is pending", result.stderr)
+        publication.assert_not_called()
+        resumed.assert_not_called()
+        self.assertTrue(pending.path.exists())
+
     def check_resume_original_id(self, *, stopped: bool = False, bind_fails: bool = False) -> None:
         from scripts.agents import stop_resume
 

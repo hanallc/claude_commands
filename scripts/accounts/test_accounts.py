@@ -3533,8 +3533,30 @@ class AccountsTests(unittest.TestCase):
     def test_exec_continue_checks_the_directors_transcript(self) -> None:
         self.check_exec_code_mode_takeover(current_selection="--continue")
 
-    def test_exec_bare_resume_checks_the_directors_transcript(self) -> None:
-        self.check_exec_code_mode_takeover(current_selection="--resume")
+    def test_exec_bare_resume_keeps_the_native_picker(self) -> None:
+        from scripts.agents import code_mode, member_launch
+
+        self.login_directory("claude3", "director@example.invalid")
+        home = accounts.account_dir("claude3")
+        row = fixture_member("showrunner", name="runner")
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf",
+                           {"roles": {"showrunner.runner.code_mode": "true"}}, update=True)
+        configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label("claude3", "claude"),
+            member_launch.ModelId("opus"), member_launch.Effort("high"), home)
+        with (patch.dict(os.environ, {"STAFF_ID": row.id}),
+              patch.object(member_launch, "configured_launch", return_value=configured),
+              patch.object(sys.stdin, "isatty", return_value=False),
+              patch.object(code_mode, "session_switch") as checked,
+              patch.object(herdr, "restore_server") as takeover,
+              patch.object(os, "execvpe") as executed):
+            for flag in ("--resume", "-r"):
+                with self.subTest(flag=flag):
+                    self.assertEqual(self.run_cli("exec", "claude3", flag), (0, "", ""))
+                    _program, argv, _environment = cast(tuple[str, list[str], dict[str, str]], executed.call_args.args)
+                    self.assertEqual(argv[-1], flag)
+                    self.assertNotIn(row.current_session, argv)
+        checked.assert_not_called()
+        takeover.assert_not_called()
 
     def check_exec_code_mode_takeover(self, *, current_selection: str = "",
                                       launch_options: tuple[str, ...] = (), prompt: str = "") -> None:

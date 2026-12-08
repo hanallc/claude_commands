@@ -1588,7 +1588,11 @@ def launch_session(
         opening = stop_resume.director_resume_opening(director_owner, record, request.session_cwd, selected.dir,
                                                       session_id, opening)
         if opening is not source_opening:
-            arguments = [*code_mode.fresh_arguments(arguments), "-n", session_name]
+            arguments = code_mode.fresh_arguments(arguments)
+            if director_owner is not None:
+                opening = code_mode.record_takeover_launch(opening, director_owner, request.session_cwd,
+                                                           arguments, unit_opening=pending)
+            arguments = [*arguments, "-n", session_name]
     if isinstance(mode, staff.CodeMode):
         code_mode.ensure_launch(environment)
     host = herdr.shared_session()
@@ -1652,7 +1656,15 @@ def pending_unit_takeover(production: Production, unit: str, reference: str, rec
         return None
     pending = stop_resume.pending_director_opening(row)
     if isinstance(pending, code_mode.PendingDirectorOpening) and reference in (pending.source, pending.session):
-        return row, pending
+        path = opening_record(production, unit)
+        launch = pending.saved_launch()
+        if launch is not None and launch.unit_opening == path.resolve():
+            return row, pending
+        fields = read_opening(path)
+        if (fields.get("takeover") == "true" and fields.get("session_id") == pending.session
+                and fields.get("resume", pending.source) == pending.source and fields.get("prompt") == pending.text):
+            return row, pending
+        raise Refusal(f"{unit}: a takeover from another command is pending. Run agents resume {row.id}.")
     return None
 
 

@@ -24,7 +24,7 @@ import tempfile
 import time
 import unittest
 import warnings
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, RLock, Thread
@@ -6332,21 +6332,33 @@ class CodeModeTakeoverTests(RestartTestCase):
         self.assertFalse(pending.path.exists())
 
     def test_resume_command_replays_the_saved_opening_for_a_stopped_unbound_takeover(self) -> None:
+        caller_folder = self.folder / "caller"
+        caller_folder.mkdir()
+        self.check_stopped_unbound_takeover(caller_folder)
+
+    def test_resume_command_passes_the_unbound_units_staff_identity_to_herdr(self) -> None:
+        self.check_stopped_unbound_takeover(self.folder)
+
+    def check_stopped_unbound_takeover(self, caller_folder: Path) -> None:
         from scripts.lib import relaunch
 
         row = self.director("unit")
         extra_prompt = "Review the fixture log.\n\nReport the result."
-        restrictions = ["--permission-mode", "plan", "--disallowedTools", "Edit,Write"]
+        restrictions = ["--permission-mode", "plan", "--disallowedTools", "Edit,Write",
+                        "--mcp-config", "./settings.json"]
+        write_text_atomic(caller_folder / "settings.json", "{}\n")
 
-        def interrupt(_server: str, _pane: herdr.NewTab, _prepared: herdr.PreparedAgentEnvironment,
+        def interrupt(_server: str, _pane: herdr.NewTab, prepared: herdr.PreparedAgentEnvironment,
                       _kind: str, arguments: list[str], opening: herdr.OpeningPrompt,
                       _timeout: int, **_options: object) -> herdr.AgentLaunched:
+            self.assertEqual(prepared.directory, caller_folder)
             self.assertEqual(arguments[:len(restrictions)], restrictions)
             with patch.object(staff, "update_current_session", side_effect=InterruptedError("launcher stopped")):
                 _ = opening.before_prompt(herdr.SessionTranscript(self.account, self.takeover_session))
             raise AssertionError("the fixture bind must fail")
 
-        with (patch.object(herdr, "restore_server"),
+        with (chdir(caller_folder),
+              patch.object(herdr, "restore_server"),
               patch.object(code_mode, "ensure_launch"),
               patch.dict(os.environ, {"RELAUNCH_AGENT_TOOL": "claude", "RELAUNCH_PROMPT_DELIVERY": ""}),
               patch.object(relaunch, "child_launch", side_effect=AssertionError("takeover bypassed")),
@@ -6371,9 +6383,14 @@ class CodeModeTakeoverTests(RestartTestCase):
 
         def launch(_server: str, _pane: herdr.NewTab, prepared: herdr.PreparedAgentEnvironment,
                    kind: str, arguments: list[str], opening: herdr.NoOpeningPrompt,
-                   _timeout: int, **_options: object) -> herdr.AgentLaunched:
+                   _timeout: int, *, agent: str, agent_name: str, **_options: object) -> herdr.AgentLaunched:
             nonlocal launched
             self.assertEqual(kind, "claude")
+            self.assertEqual(prepared.directory, caller_folder)
+            self.assertEqual(agent_name, row.name)
+            record = staff.initial_snapshot()
+            self.assertIsNone(record.by_member_reference(pending.session))
+            self.assertEqual(record.by_path(agent), row)
             self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
             self.assertNotIn("--resume", arguments)
             self.assertEqual(arguments[arguments.index("--session-id") + 1], pending.session)

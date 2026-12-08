@@ -1705,6 +1705,9 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         from scripts.agents import remote
         if machine != remote.local_machine():
             raise ValueError(f"{row.name}: session is on {machine}")
+        saved_takeover = pending.saved_launch() if isinstance(pending, code_mode.PendingDirectorOpening) else None
+        if saved_takeover is not None and saved_takeover.directory is not None:
+            folder = saved_takeover.directory
         from scripts.agents.launch_names import LaunchNames
 
         names = LaunchNames(record)
@@ -1811,8 +1814,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         if isinstance(pending, code_mode.PendingDirectorOpening):
             saved_transcript = transcript_paths(pending.home / "projects", f"*/{pending.session}.jsonl")
             selector = "--resume" if saved_transcript else "--session-id"
-            saved_options = pending.launch_options()
-            options = code_mode.fresh_arguments(arguments) if saved_options is None else saved_options
+            options = code_mode.fresh_arguments(arguments) if saved_takeover is None else saved_takeover.options
             arguments = [selector, pending.session, *options,
                          *code_mode.launch_form(mode, row.name, remote_control=False)]
             opening = NO_RESTART_MESSAGE
@@ -1842,6 +1844,9 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         prepared = herdr.prepare_session_environment(str(row.current_session), str(folder), environment, remove)
         if isinstance(prepared, nix_env.Refused):
             raise OSError(str(prepared))
+        if isinstance(switch, code_mode.CodeModeSwitch) and isinstance(opening, herdr.OpeningPrompt):
+            opening = code_mode.record_takeover_launch(opening, row, prepared.directory,
+                                                       code_mode.fresh_arguments(arguments))
         if isinstance(implicit, pane_launch.ImplicitClaudeHome):
             prepared = replace(prepared, env=implicit.environment(prepared.env), claude_home=implicit,
                                unset_environment=(prepared.unset_environment | remove) - {"HOME"})
@@ -1960,6 +1965,12 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             lookup: AgentLookupArguments = {"agent": row.name}
             if isinstance(switch, code_mode.CodeModeSwitch):
                 lookup = {"agent": row.current_session, "agent_name": row.name}
+            elif (isinstance(pending, code_mode.PendingDirectorOpening)
+                  and pending.session != row.current_session and row.kind == "unit"):
+                parent = record.parent_of(row)
+                if parent is None:
+                    raise OSError(f"{row.name}: the unit's showrunner is unavailable")
+                lookup = {"agent": f"{parent.name}/{row.name}", "agent_name": row.name}
             try:
                 if kind == "codex":
                     arguments = member_launch.codex_command(arguments, trust_folder=folder).arguments

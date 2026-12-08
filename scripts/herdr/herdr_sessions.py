@@ -200,8 +200,11 @@ def director_command(row: staff.StaffRow, record: staff.StaffSnapshot, arguments
     options = arguments[:end]
     if row.kind not in ("unit", "showrunner") or "--fork-session" in options or code_mode.print_command(arguments):
         return arguments, environment
-    if not reference and code_mode.current_resume_command(arguments):
-        reference = row.current_session
+    if not reference:
+        if parsed.values.keys() & claude_flags.RESUME_FLAGS:
+            return arguments, environment
+        if code_mode.continue_command(arguments):
+            reference = row.current_session
     if reference and reference != row.current_session and resume_owner(reference, record) != row:
         return arguments, environment
     configuration = models_registry.optional_launch_snapshot(environment)
@@ -297,13 +300,10 @@ def _start_takeover(row: staff.StaffRow, record: staff.StaffSnapshot, prepared: 
     opening = stop_resume.code_mode_opening(row, record, prepared.directory, home, switch,
         source_pane=stop_resume.takeover_source_pane(publication), extra_prompt=extra_prompt)
 
-    def publish(transcript: herdr.SessionTranscript) -> None:
-        code_mode.save_takeover_options(row, transcript.session_id, arguments)
-        _ = opening.before_prompt(transcript)
-
+    opening = code_mode.record_takeover_launch(opening, row, prepared.directory, arguments)
     destination = herdr.NewTab(herdr.row_workspace(row, record, row.name), row.name)
     launched = herdr.launch_prepared_agent(shared, destination, prepared, "claude",
-        [*arguments, "-n", row.name], replace(opening, before_prompt=publish), 90_000, agent=row.current_session,
+        [*arguments, "-n", row.name], opening, 90_000, agent=row.current_session,
         agent_name=row.name, configured=configured)
     outcome = launched.outcome
     if not isinstance(outcome, herdr.PromptSubmitted) or outcome.publication_error is not None:
