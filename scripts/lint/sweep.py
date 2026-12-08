@@ -6115,19 +6115,6 @@ class UnusedFolderArguments(argparse.Namespace):
     repo: Path | None = None
 
 
-def end_landed_tips(repository: Path) -> int:
-    """After a push to main, delete the round branches whose commit is on main."""
-    from scripts.worktree import tips
-
-    try:
-        origin = tips.read_origin(repository)
-        tips.end_landed(repository, tips.TipLedger.for_origin(origin), origin)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f"lint sweep: round branches stay: {removal_guard.single_line(error)}", file=sys.stderr)
-        return 1
-    return 0
-
-
 def unused_folders_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="sweep.py --unused-folders", allow_abbrev=False)
     _ = parser.add_argument("--all-machines", action="store_true", help="sweep unused folders on natedev and the Mac")
@@ -6142,10 +6129,7 @@ def unused_folders_main(argv: list[str]) -> int:
         scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS
         if args.repo is not None:
             scope = finished_output.RepositorySweep(args.repo.expanduser().resolve())
-        status = sweep_unused_folders(args.dry_run, now=time.time(), lint_settings=conf.read("lint"), scope=scope)
-        if isinstance(scope, finished_output.RepositorySweep) and not args.dry_run:
-            status |= end_landed_tips(scope.checkout)
-        return status
+        return sweep_unused_folders(args.dry_run, now=time.time(), lint_settings=conf.read("lint"), scope=scope)
     except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused, staff.StaffRefused) as error:
         print(f"lint sweep: {removal_guard.single_line(error)}", file=sys.stderr)
         return 1
