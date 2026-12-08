@@ -97,6 +97,7 @@ PROFILE_SWITCH_TESTS = frozenset({
     "test_profile_switch_rollback_checks_terminal_and_foreground_before_each_signal",
     "test_profile_switch_rollback_leaves_a_replacement_in_the_saved_pane",
     "test_profile_switch_rollback_requires_the_legacy_successor_receipt",
+    "test_profile_switch_checks_the_destination_before_fencing_its_successor",
     "test_profile_switch_source_stop_has_no_fallback_when_staff_lookup_misses",
     "test_retry_exports_a_proved_switch_without_a_revision",
     "test_retry_exports_a_reserved_switch_without_a_revision",
@@ -406,9 +407,10 @@ def resume_dwight() -> stop_resume.ResumeResult:
 
 
 @contextmanager
-def producer_first_fixture(kind: Literal["claude", "codex"]) -> Generator[ProducerAdmissionWorld]:
+def producer_first_fixture(kind: Literal["claude", "codex"], *,
+                           configuration: FixtureConfiguration | None = None) -> Generator[ProducerAdmissionWorld]:
     """Exercise first admission through fixture staff and a fake herdr."""
-    case = StopResumeTests("runTest")
+    case = StopResumeTests("runTest", configuration=configuration)
     try:
         case.setUp()
         world = ProducerAdmissionWorld(case, kind)
@@ -416,8 +418,8 @@ def producer_first_fixture(kind: Literal["claude", "codex"]) -> Generator[Produc
             write_codex_account(world.home, case.root / "notes", "codex1")
         staff_configuration = case.root / "configuration/staff.conf"
         _ = write_config_fixture(staff_configuration, f"producer_folder_root={world.folder.parent}\n")
-        configuration = case.root / "configuration/models.conf"
-        _ = write_registry(configuration, {"producer_defaults": {"model": kind + (":opus:high" if kind == "claude" else ":gpt-test:high")}}, update=True)
+        registry = case.root / "configuration/models.conf"
+        _ = write_registry(registry, {"producer_defaults": {"model": kind + (":opus:high" if kind == "claude" else ":gpt-test:high")}}, update=True)
         result = case.client.result
         command = case.client.run
         program = herdr.run_program
@@ -524,6 +526,13 @@ def write_profile_switch_configuration(configuration: Path) -> None:
         _ = (configuration / name).write_text(settings)
     copies = TEST_CONFIG_DEFAULTS["copies.conf"].replace("git_timeout_seconds=30", "# range: 5e-324..\ngit_timeout_seconds=30")
     _ = (configuration / "copies.conf").write_text(copies)
+    _ = (configuration / "codex_daemon.conf").write_text("""\
+# range: 0.001..
+timeout_seconds=5.0
+# range: 0.001..
+queue_timeout_seconds=30
+agents_slice=app-agents.slice
+""")
     _ = (configuration / "script_prompts.conf").write_text("# whole: 1..\nmax_records=4096\n")
     _ = (configuration / "shutdown.conf").write_text("""\
 # whole: 1..300
@@ -5135,6 +5144,43 @@ class StopResumeTests(unittest.TestCase):
         for action in (fence, read, start):
             action.assert_not_called()
 
+    def test_profile_switch_checks_the_destination_before_fencing_its_successor(self) -> None:
+        machine = remote.local_machine()
+        member = fixture_member("producer", name="i1716-gomez-8-rollback-proof",
+                                worktree=staff.PresentWorktree(machine, self.root))
+        member = staff.set_home(member.id, staff.SessionHome(self.root / ".claude3"))
+        at = datetime.now(timezone.utc)
+        source = staff.fence_switch_owner(staff.publish_owner(member, member.current_session, "claude", machine, started_at=at))
+        original = models_registry.LaunchSettings("claude", "opus", "high", "")
+        target = models_registry.LaunchSettings("codex", "gpt-test", "high", "")
+        destination = staff.native_id(fixture_runtime_id(member.name + "-destination"))
+        unrelated = staff.native_id(fixture_runtime_id(member.name + "-unrelated"))
+        current = staff.publish_switch_owner(source, destination, staff.NativeOwnerStart("codex", machine, at),
+                                             home=staff.SessionHome(self.root / ".codex1"))
+        operation = sha256(member.name.encode()).hexdigest()[:32]
+        path = shutdown_state_root() / "profile-switches" / moves.native_row_key(operation) / moves.native_row_key(member.id)
+        journal = stop_resume.ProfileSwitchJournal(source, at, stop_resume.ProfileSwitchStep.ROLLBACK_RESERVED,
+            pane="w1:p6", destination=destination, rollback_owner=current, herdr_session=self.client.session,
+            terminal_id="fixture-terminal")
+        journal.save(path)
+        native = herdr.NativeAgentProcess(herdr.PaneSessionReport(unrelated), "fixture", {})
+        foreground = herdr.ForegroundLaunch(native, 124, str(self.root), ["codex"])
+
+        with (patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (123,))),
+              patch.object(self.client, "command_terminal", return_value="fixture-terminal"),
+              patch.object(self.client, "foreground_launch", return_value=foreground) as observe,
+              patch.object(staff, "fence_switch_owner") as fence,
+              patch.object(stop_resume, "stop") as stop):
+            result = stop_resume.switch_profile(current, staff.authority_snapshot(), target, "codex1", operation,
+                "fixture revision", original, publish_profile=lambda: self.fail("Rollback published a profile."),
+                verify_profile=lambda: self.fail("Rollback checked the source profile."),
+                restore_profile=lambda: self.fail("Rollback restored the source profile."))
+        self.assertEqual(result, stop_resume.ProfileSwitchPending(stop_resume.ROLLBACK_PANE_MISMATCH))
+        self.assertEqual(staff.authority_snapshot().by_id(member.id), current)
+        observe.assert_called_once_with(journal.pane, "codex")
+        fence.assert_not_called()
+        stop.assert_not_called()
+
     def test_profile_switch_rollback_checks_terminal_and_foreground_before_each_signal(self) -> None:
         identity = staff.native_id(fixture_runtime_id("destination"))
         native = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture", {})
@@ -5284,8 +5330,7 @@ class StopResumeTests(unittest.TestCase):
                           patch.object(pane_record, "verify_native_profile", side_effect=verify_binding)):
                         return real_start(launch, pane, client, started_at=started_at)
                 if closes_pane:
-                    if pane_closed:
-                        raise herdr_types.HerdrFailure("Fixture destination pane closed.", "pane_not_found")
+                    self.assertFalse(pane_closed, "Retry attempted to start in the closed pane.")
                     events.append("start")
                     destination = restart.ProvedSwitchDestination(failed_destination, pane,
                         staff.NativeOwnerStart("codex", remote.local_machine(), started_at))
@@ -5357,6 +5402,7 @@ class StopResumeTests(unittest.TestCase):
             if launch.settings.kind == "codex":
                 self.assertEqual((published.current_session, pane), (failed_destination, "w1:p6"))
                 pane_closed = True
+                self.client.rows = [row for row in self.client.rows if row["pane_id"] != pane]
                 return herdr.PromptNotSubmitted("Fixture destination pane closed.")
             self.assertEqual(pane, "w1:p2")
             self.assertEqual(staff.by_current_session(member.current_session), published)
@@ -5365,10 +5411,12 @@ class StopResumeTests(unittest.TestCase):
             events.append("accept")
             return herdr.PromptSubmitted(since)
 
-        def pane_activity(pane: str) -> herdr.PaneAtShell:
-            if pane == "w1:p6" and pane_closed:
-                raise herdr_types.HerdrFailure("Fixture destination pane closed.", "pane_not_found")
-            return herdr.PaneAtShell()
+        def reserve(launch: restart.ProfileSwitchLaunch, _client: herdr.Herdr) -> str:
+            if launch.settings.kind == "claude":
+                return "w1:p2"
+            self.client.rows.append({"pane_id": "w1:p6", "label": "switch",
+                                     "terminal_id": "fixture-terminal", "workspace_id": "w1"})
+            return "w1:p6"
 
         def conversation(native: str, kind: str) -> herdr.LiveConversation | herdr.StoppedConversation:
             if native == failed_destination and destination_running:
@@ -5394,14 +5442,13 @@ class StopResumeTests(unittest.TestCase):
         with (peer.connected(), patch.object(accounts, "check_profile_switch_account", side_effect=account_for_switch),
               patch.object(stop_resume, "stop", side_effect=stop_source),
               patch.object(herdr, "read_conversation", side_effect=conversation),
-              patch.object(restart, "profile_switch_pane", side_effect=["w1:p6", "w1:p2"]),
+              patch.object(restart, "profile_switch_pane", side_effect=reserve),
               patch.object(restart, "start_profile_destination", side_effect=start),
               patch.object(restart, "resume_profile_work", side_effect=accept_work),
               patch.object(staff, "fence_switch_owner", side_effect=fence),
               patch.object(stop_resume.ProfileSwitchJournal, "save", new=save_journal),
               patch.object(self.client, "foreground_launch", side_effect=foreground),
-              patch.object(self.client, "command_terminal", return_value="fixture-terminal"),
-              patch.object(self.client, "pane_activity", side_effect=pane_activity)):
+              patch.object(self.client, "rows", [dict(row) for row in self.client.rows])):
             if checkpoint or failure == "registry-rollback":
                 self.check_rejected_profile_restores_registry(member, APPROVED_MODEL_PROFILES, failure)
                 interruption = ["interrupt"] if checkpoint else []

@@ -30,9 +30,8 @@ from zoneinfo import ZoneInfo
 from scripts.direct import phase_reservation, plan_history  # noqa: E402
 from scripts.agents import worker_lifecycle
 from scripts.copies.copies_test_support import copy_fixture_snapshot
-from scripts.lib import atomic_file, build_folders, conf_fixture
+from scripts.lib import atomic_file, build_folders, conf, conf_fixture
 from scripts.lib.git_test_support import fixture_git_environment
-from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, fixture_unit_location, isolated_staff_file
@@ -45,7 +44,14 @@ ACTIVE: dict[str, object] = {"kind": "active", "active_phase_reservation": {
 
 def record_unit(test: unittest.TestCase, run: Path, home: Path, phase: str, *, name: str = "reservation") -> None:
     """Record a private unit and its durable run owner."""
-    _ = test.enterContext(isolated_staff_file(run / "staff.json", {}))
+    from scripts.agents.test_stop_resume import profile_switch_configuration
+
+    config = os.environ.get("CONF_DIR")
+    if config is None:
+        private = run / "config"
+        profile_switch_configuration().copy_to(private)
+        config = str(private)
+    _ = test.enterContext(isolated_staff_file(run / "staff.json", {"CONF_DIR": config}))
     _ = (run / "staff.json").write_text(json.dumps({"schema": 2, "rows": []}))
     owner = fixture_member("showrunner", name="reservation")
     row = fixture_unit_location(owner, name, home)
@@ -68,13 +74,33 @@ def isolate_fixture_git(test: unittest.TestCase, root: Path) -> None:
 def model_worktree_environment(root: Path, configuration: Path) -> dict[str, str]:
     """Give worktree creation private roots and records."""
     configuration.mkdir(parents=True, exist_ok=True)
-    source = Path(__file__).resolve().parents[2] / "config" / "build_folders.conf"
-    keys = {line.partition("=")[0].strip() for line in source.read_text(encoding="utf-8").splitlines()}
-    roots = "".join(f"{key}={root / ('worktrees' if key == 'roots.workspace' else key.split('.')[1])}\n"
-                    for key in sorted(keys) if key.startswith("roots."))
-    _ = write_config_fixture(configuration / source.name, roots
-                             + "# range: 0..\nlocks.probe_wait_seconds=1\n"
-                             + "# range: 0.001..\nlocks.probe_retry_seconds=0.01\n")
+    fields = ("system", "temporary", "build", "build.natedev", "gate", "gate.mac-linux", "scratch",
+              "copies", "workspace", "session", "session.natedev")
+    roots = "".join(f"roots.{key}={root / ('worktrees' if key == 'workspace' else key.split('.')[0])}\n"
+                    for key in fields)
+    limits = """\
+# whole: 1..
+names.suffix_length=8
+# whole: 1..64
+names.repository_key_length=8
+# range: 0..
+locks.probe_wait_seconds=1
+# range: 0.001..
+locks.probe_retry_seconds=0.01
+"""
+    build = conf_fixture.config_lines("build_folders.conf", "", overrides=roots + limits, settings=conf.settings,
+                                      decimal=conf.decimal)
+    _ = (configuration / "build_folders.conf").write_text("\n".join(build) + "\n")
+    staff_settings = configuration / "staff.conf"
+    if not staff_settings.exists():
+        _ = staff_settings.write_text(conf_fixture.TEST_CONFIG_DEFAULTS["staff.conf"] + """\
+# range: 0.001..
+operation_lock_seconds=30
+# range: 0.001..
+remote_seconds=20
+# range: 1..
+delivery_receipt_days=7
+""")
     copies = configuration / "copies.conf"
     _ = copies.write_text("# range: 0.001..\ngit_timeout_seconds=30\n")
     (root / "git-templates").mkdir()
@@ -93,7 +119,8 @@ def make_fixture_worktree(source: Path, unit: str, short_name: str) -> Path:
     _ = subprocess.run(["git", "-C", str(main), "config", "remote.origin.url", str(main.with_suffix(".git"))],
                        check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
     config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
-    _ = write_config_fixture(config, conf_fixture.main_checkout_setting(main.name, main))
+    with config.open("a") as settings:
+        _ = settings.write(conf_fixture.main_checkout_setting(main.name, main))
     return worktrees.make(main.name, unit, short_name,
                           worktrees.FrozenWorktreeSource(source, phase_reservation.commit_id(source, "HEAD")))
 

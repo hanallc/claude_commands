@@ -136,15 +136,18 @@ class ProfileSwitchPaneTests(unittest.TestCase):
             launch = restart.ProfileSwitchLaunch(member, models_registry.LaunchSettings("codex", "gpt-test", "high", ""),
                 accounts.CodexWorkersAccount("codex1", root / ".codex1"), root, "fixture", "switch", {}, ("resume", native),
                 restart.DirectorSwitchAdmission())
-            with (patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((member, conflict))),
+            with (patch.object(staff, "authority_snapshot") as authority,
                   patch.object(client, "command_terminal", return_value=pane.terminal),
                   patch.object(client, "pane_activity", return_value=herdr.PaneAtShell()),
                   patch.object(herdr, "prepare_session_environment", return_value=herdr.PreparedAgentEnvironment(root, {})),
                   patch.object(herdr, "launch_prepared_agent") as start):
-                for saved in (restart.SavedProfileDestination(pane, native), restart.ProfileSourceRecovery(pane, native)):
-                    with self.subTest(saved=saved), self.assertRaisesRegex(ValueError, "belongs to another member"):
-                        _ = restart.start_profile_destination(replace(launch, start=saved), pane.pane, client,
-                                                              started_at=datetime.now(timezone.utc))
+                for owner in (conflict, replace(conflict, retirement=staff.RetiredProducer("fixture"))):
+                    authority.return_value = staff.StaffSnapshot((member, owner))
+                    for saved in (restart.SavedProfileDestination(pane, native), restart.ProfileSourceRecovery(pane, native)):
+                        with self.subTest(saved=saved, retirement=owner.retirement):
+                            with self.assertRaisesRegex(ValueError, "belongs to another member"):
+                                _ = restart.start_profile_destination(replace(launch, start=saved), pane.pane, client,
+                                                                      started_at=datetime.now(timezone.utc))
                 start.assert_not_called()
 
     def test_codex_switch_checks_the_saved_terminal_before_each_start_attempt(self) -> None:

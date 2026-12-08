@@ -1853,6 +1853,7 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
                 journal = replace(journal, version=1, herdr_session=saved_pane.session, terminal_id=saved_pane.terminal)
                 journal.save(path)
             if journal.destination:
+                saved_pane.verify(client)
                 start = restart.SavedProfileDestination(saved_pane, journal.destination)
             else:
                 if not journal.launch_marker:
@@ -1938,9 +1939,7 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
         journal.save(path)
     client = herdr.Herdr(herdr.shared_session())
     expected = journal.rollback_owner if isinstance(journal.rollback_owner, staff.StaffRow) else source
-    if expected.current_session != source.current_session and current.current_session == expected.current_session:
-        expected = staff.fence_switch_owner(expected)
-        current = expected
+    rollback_target: ProfileRollbackTarget | None = None
     if journal.destination:
         destination = herdr.read_conversation(journal.destination, failed_family)
         if isinstance(destination, herdr.LiveConversation):
@@ -1954,16 +1953,22 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
                     return ProfileSwitchPending(ROLLBACK_PANE_MISMATCH)
             except (OSError, ValueError, herdr_types.HerdrFailure) as error:
                 return ProfileSwitchPending(f"{ROLLBACK_PANE_MISMATCH}: {error}")
-            token = _profile_rollback_target.set(ProfileRollbackTarget(client, saved_pane, foreground))
-            try:
-                stopped = stop(journal.destination, failed_family, exact_native=True)
-            finally:
-                _profile_rollback_target.reset(token)
-            if isinstance(stopped, (Stopped, NotRunning)):
-                destination = herdr.read_conversation(journal.destination, failed_family)
-            elif isinstance(stopped, StopFailed):
-                return ProfileSwitchPending(stopped.reason)
-        if not isinstance(destination, herdr.StoppedConversation):
+            rollback_target = ProfileRollbackTarget(client, saved_pane, foreground)
+        elif not isinstance(destination, herdr.StoppedConversation):
+            return ProfileSwitchPending("the failed destination has no stop proof")
+    if expected.current_session != source.current_session and current.current_session == expected.current_session:
+        expected = staff.fence_switch_owner(expected)
+        current = expected
+    if rollback_target is not None:
+        token = _profile_rollback_target.set(rollback_target)
+        try:
+            stopped = stop(journal.destination, failed_family, exact_native=True)
+        finally:
+            _profile_rollback_target.reset(token)
+        if isinstance(stopped, StopFailed):
+            return ProfileSwitchPending(stopped.reason)
+        if not isinstance(stopped, (Stopped, NotRunning)) or not isinstance(
+                herdr.read_conversation(journal.destination, failed_family), herdr.StoppedConversation):
             return ProfileSwitchPending("the failed destination has no stop proof")
     launch = restart.prepare_profile_switch(replace(current, home=source.home), record, original, label, operation,
                                             resume_source=True)

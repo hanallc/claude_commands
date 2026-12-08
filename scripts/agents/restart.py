@@ -422,8 +422,7 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
         start.pane.verify(client)
         if isinstance(start, (SavedProfileDestination, ProfileSourceRecovery)):
             current = staff.authority_snapshot()
-            if any(row.id != launch.member.id and start.native in (row.id, row.current_session)
-                   for row in current.rows if not row.awaits_legacy_removal):
+            if staff.switch_native_conflicts(current.all_rows, launch.member.id, start.native):
                 raise ValueError(f"{start.native}: the native conversation belongs to another member")
         started = herdr.launch_prepared_agent(client.session, herdr.ProfileSwitchPaneLaunch(pane, start.pane.terminal), environment,
             launch.settings.kind, list(arguments), herdr.NoOpeningPrompt(),

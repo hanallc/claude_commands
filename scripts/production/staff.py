@@ -4018,6 +4018,11 @@ def fence_switch_owner(expected: StaffRow) -> StaffRow:
     return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
 
 
+def switch_native_conflicts(rows: Iterable[StaffRow], member: StaffId, native_session: str) -> bool:
+    """Check if another staff row reserves a native ID for a family switch."""
+    return any(native_session in (row.id, row.current_session) for row in rows if row.id != member)
+
+
 def publish_switch_owner(expected: StaffRow, native_session: StaffId, proof: NativeOwnerStart, *,
                          home: SessionHome) -> StaffRow:
     """Publish a verified successor and its account as one conditional staff write."""
@@ -4041,7 +4046,7 @@ def publish_switch_owner(expected: StaffRow, native_session: StaffId, proof: Nat
             _check_switch_version(row, successor)
             return row
         _check_switch_version(row, expected)
-        if any(native_session in (other.id, other.current_session) for other in rows if other.id != row.id):
+        if switch_native_conflicts(rows, row.id, native_session):
             raise StaffRefused(f"{native_session}: runtime identity already belongs to another member")
         changed = replace(row, current_session=native_session, home=home, exited=Active(),
                           ownership=successor.ownership)
