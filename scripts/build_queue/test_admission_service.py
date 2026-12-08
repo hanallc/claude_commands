@@ -667,32 +667,6 @@ class PlacementStatusTests(unittest.TestCase):
                 self.assertEqual(repeated.eligibility[0].eligibility,
                                  placement.EvidenceNeeded("provider evidence expired"))
 
-    def test_placement_waits_for_the_preferred_mac_linux_reading(self) -> None:
-        from scripts.build_queue.placement_test_support import (
-            PlacementFixture, local_candidate, mac_linux_candidate, mac_linux_fixture, placement_request, publish_candidate,
-        )
-
-        with PlacementFixture() as fixture:
-            _ = mac_linux_fixture(fixture)
-            guest = mac_linux_candidate()
-            local = local_candidate(fixture)
-            request = placement_request(fixture)
-            request = replace(request, constraints=replace(request.constraints, candidates=(guest, local)))
-
-            waiting, = fixture.connect(request).replies()
-            assert isinstance(waiting, wire.PlacementWait), waiting
-            self.assertEqual(waiting.eligibility, (
-                placement.CandidateEligibility(guest.destination, placement.EvidenceNeeded("not read")),
-                placement.CandidateEligibility(local.destination, placement.AllowedHost()),
-            ))
-            self.assertNotIn(request.episode, fixture.server.reservations)
-
-            _ = publish_candidate(fixture, request)
-            self.run_placement_timer(fixture)
-            granted, = fixture.connect(request).replies()
-            assert isinstance(granted, wire.Assignment), granted
-            self.assertEqual(granted.assignment.destination, guest.destination)
-
     def test_placement_uses_natedev_for_a_busy_or_unreachable_mac_linux_reading(self) -> None:
         from scripts.build_queue.placement_test_support import (
             PlacementFixture, local_candidate, mac_linux_candidate, mac_linux_fixture, placement_request, publish_candidate,
@@ -713,35 +687,6 @@ class PlacementStatusTests(unittest.TestCase):
                 self.assertEqual(granted.assignment.destination, local.destination)
                 self.assertEqual(fixture.server.placement_eligibility[request.episode][0],
                                  placement.CandidateEligibility(guest.destination, exclusion))
-
-    def test_placement_uses_natedev_at_the_mac_linux_reading_deadline(self) -> None:
-        from scripts.build_queue.placement_test_support import (
-            PlacementFixture, local_candidate, mac_linux_candidate, mac_linux_fixture, placement_request,
-        )
-        from scripts.build_targets.mac_linux import GUEST_REF_TIMEOUT_SECONDS
-
-        with PlacementFixture() as fixture:
-            _ = mac_linux_fixture(fixture)
-            guest = mac_linux_candidate()
-            local = local_candidate(fixture)
-            request = placement_request(fixture)
-            request = replace(request, constraints=replace(request.constraints, candidates=(guest, local)))
-
-            waiting, = fixture.connect(request).replies()
-            assert isinstance(waiting, wire.PlacementWait), waiting
-            fixture.clock.advance(GUEST_REF_TIMEOUT_SECONDS - 1)
-            _ = fixture.run_pass()
-            still_waiting, = fixture.connect(request).replies()
-            self.assertIsInstance(still_waiting, wire.PlacementWait)
-
-            fixture.clock.advance(1)
-            _ = fixture.run_pass()
-            granted, = fixture.connect(request).replies()
-            assert isinstance(granted, wire.LocalPlacementGranted), granted
-            self.assertEqual(granted.assignment.destination, local.destination)
-            self.assertEqual(fixture.server.placement_eligibility[request.episode][0],
-                             placement.CandidateEligibility(
-                                 guest.destination, placement.TemporaryExclusion(placement.MAC_LINUX_NO_ANSWER)))
 
     def test_placement_uses_natedev_before_reading_an_assigned_guest(self) -> None:
         from scripts.build_queue.placement_test_support import (
@@ -772,7 +717,8 @@ class PlacementStatusTests(unittest.TestCase):
                              placement.CandidateEligibility(guest.destination, placement.TemporaryExclusion("busy")))
             self.assertNotIn(key, fixture.server.host_readers)
 
-    def test_placement_waits_after_a_cached_guest_backoff_expires(self) -> None:
+    def test_placement_uses_natedev_after_a_cached_guest_backoff_expires(self) -> None:
+        """nate, 2026-12-08 (List 563): a guest with no new reading has no room, so natedev takes the run."""
         from scripts.build_queue.placement_test_support import (
             PlacementFixture, local_candidate, mac_linux_candidate, mac_linux_fixture, placement_request, publish_candidate,
         )
@@ -795,17 +741,13 @@ class PlacementStatusTests(unittest.TestCase):
             fixture.server.publish_host_evidence(reading)
 
             fixture.clock.advance(2)
-            waiting, = fixture.connect(request).replies()
-            assert isinstance(waiting, wire.PlacementWait), waiting
-            self.assertEqual(waiting.eligibility, (
+            granted, = fixture.connect(request).replies()
+            assert isinstance(granted, wire.LocalPlacementGranted), granted
+            self.assertEqual(granted.assignment.destination, local.destination)
+            self.assertEqual(fixture.server.placement_eligibility[request.episode], (
                 placement.CandidateEligibility(guest.destination, placement.EvidenceNeeded("mac_linux_reading_required")),
                 placement.CandidateEligibility(local.destination, placement.AllowedHost()),
             ))
-            _ = publish_candidate(fixture, request)
-            self.run_placement_timer(fixture)
-            granted, = fixture.connect(request).replies()
-            assert isinstance(granted, wire.Assignment), granted
-            self.assertEqual(granted.assignment.destination, guest.destination)
 
     def test_placement_uses_natedev_before_reading_a_blocked_guest(self) -> None:
         from scripts.build_queue.placement_test_support import (
@@ -938,38 +880,6 @@ class PlacementStatusTests(unittest.TestCase):
             self.assertEqual(granted.assignment.destination, local.destination)
             self.assertNotIn(prior.reservation, fixture.server.slots)
             self.assertNotIn(younger.episode, fixture.server.reservations)
-
-    def test_two_guest_waits_keep_the_continuation_for_local_fallback(self) -> None:
-        from scripts.build_queue.placement_test_support import (
-            ManualEvidenceWorker, PlacementFixture, local_candidate, mac_linux_candidate, mac_linux_fixture,
-            placement_request, publish_candidate,
-        )
-
-        with PlacementFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker):
-            _ = mac_linux_fixture(fixture)
-            older_since = fixture.clock.now() - 1
-            run = fixture.run_owner()
-            prior = fixture.finish_step(fixture.request(run=run))
-            fixture.hold_starts()
-            guest, local = mac_linux_candidate(), local_candidate(fixture)
-            older = placement_request(fixture, since=older_since)
-            older = replace(older, constraints=replace(older.constraints, candidates=(guest, local)))
-            younger = placement_request(fixture, session=OwningSession("younger-session"))
-            younger = replace(younger, run=run, constraints=replace(younger.constraints, candidates=(guest, local)))
-
-            for request in (older, younger):
-                waiting, = fixture.connect(request).replies()
-                assert isinstance(waiting, wire.PlacementWait), waiting
-                self.assertIsInstance(waiting.eligibility[0].eligibility, placement.EvidenceNeeded)
-            continuation = fixture.server.slots.get(prior.reservation)
-
-            _ = publish_candidate(fixture, younger, placement.TemporaryExclusion(placement.MAC_LINUX_NO_ANSWER))
-            _ = fixture.run_pass()
-            granted, = fixture.connect(younger).replies()
-            assert isinstance(granted, wire.LocalPlacementGranted), granted
-            self.assertEqual(granted.assignment.destination, local.destination)
-            self.assertIsInstance(continuation, records.ContinuationSlot)
-            self.assertNotIn(older.episode, fixture.server.reservations)
 
     def test_mac_linux_placement_probe_shares_one_deadline_across_connect_retries(self) -> None:
         from scripts.build_queue.placement_test_support import (

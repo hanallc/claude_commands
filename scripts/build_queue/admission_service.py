@@ -8446,11 +8446,12 @@ done
         return shared
 
     def _placement_choices(self, request: wire.PlacementRequest) -> tuple[placement.CandidateEligibility, ...]:
-        """Stop the list of choices at a guest that needs a reading, or at AWS while its answer is due."""
+        """Stop the list of choices at AWS while its answer is due (List 691).
+
+        A guest with no reading has no room, so no candidate waits for it (List 563).
+        """
         candidates = self.placement_eligibility.get(request.episode, ())
         for index, candidate in enumerate(candidates):
-            if is_mac_linux_guest(candidate.destination) and isinstance(candidate.eligibility, placement.EvidenceNeeded):
-                return candidates[:index + 1]
             if (candidate.destination.provider == "scaler" and index + 1 < len(candidates)
                     and self._aws_answer_due(request, candidate)):
                 return candidates[:index + 1]

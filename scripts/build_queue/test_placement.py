@@ -2298,7 +2298,9 @@ class PlacementTests(unittest.TestCase):
             _ = fixture.run_pass()
             key = fixture.server.current_assignments[first.episode]
             self.assertEqual(fixture.server.assignments[key].assignment.destination.provider, "scaler")
-            self.assertNotIn(second.episode, fixture.server.current_assignments)
+            # nate, 2026-12-08 (List 563): the guest has no reading, so natedev takes the second step.
+            second_key = fixture.server.current_assignments[second.episode]
+            self.assertEqual(fixture.server.assignments[second_key].assignment.destination.provider, "local")
             aws = fixture.server.placement_eligibility[second.episode][0]
             self.assertEqual(aws.destination.provider, "scaler")
             self.assertEqual(aws.eligibility, placement.TemporaryExclusion("cloud slots full"))
@@ -2484,13 +2486,11 @@ class PlacementTests(unittest.TestCase):
                     self.assertEqual(reply.assignment.destination, guest.destination)
                     continue
                 if case == "stale":
-                    assert isinstance(reply, wire.PlacementWait), reply
-                    self.assertEqual(reply.wait, wire.PlacementEvidenceWait())
-                    self.assertEqual(reply.eligibility, (
-                        placement.CandidateEligibility(guest.destination, placement.EvidenceNeeded(reason)),
-                        placement.CandidateEligibility(local_candidate(fixture).destination, ALLOWED_HOST),
-                    ))
-                    self.assertNotIn(request.episode, fixture.server.reservations)
+                    # nate, 2026-12-08 (List 563): a guest with no reading has no room; natedev takes the run.
+                    assert isinstance(reply, wire.LocalPlacementGranted), reply
+                    self.assertEqual(reply.assignment.destination, local_candidate(fixture).destination)
+                    self.assertEqual(fixture.server.placement_eligibility[request.episode][0],
+                                     placement.CandidateEligibility(guest.destination, placement.EvidenceNeeded(reason)))
                     continue
                 assert isinstance(reply, wire.LocalPlacementGranted), reply
                 self.assertEqual(reply.assignment.destination, local_candidate(fixture).destination)
