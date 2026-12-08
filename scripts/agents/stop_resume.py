@@ -1500,6 +1500,7 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
                    ) -> ProfileSwitchConfirmed | ProfileSwitchPending | ProfileSwitchRolledBack:
     """Fence one admitted test owner and reconcile its destination and work receipt."""
     from scripts.agents import restart
+    from scripts.direct import phase_reservation
     from scripts.production import worker_admission
 
     path = _profile_switch_path(operation, row.id)
@@ -1534,7 +1535,13 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
             journal.save(path)
         claim = _admit_profile_switch(source, request)
         if journal.step is ProfileSwitchStep.ADMITTED:
-            write_text_atomic(work_path, json.dumps(restart.export_profile_work(launch)), new_file_mode=0o600)
+            try:
+                work = cast(restart.ProfileWorkState, json.loads(work_path.read_text(encoding="utf-8")))
+            except FileNotFoundError:
+                work = restart.export_profile_work(launch)
+            if "berth" not in work:
+                work["berth"] = phase_reservation.capture_phase_handoff(source) or "no phase reservations"
+                write_text_atomic(work_path, json.dumps(work), new_file_mode=0o600)
             _ = publish_profile()
             verify_profile()
             if accounts.check_profile_switch_account(settings.kind, account) != launch.account:
@@ -1548,10 +1555,18 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
                 journal.save(path)
             if moves.read_member_move_claims(row.id).admitted != claim:
                 raise ValueError("the profile move claim changed before the stop")
+            handoff = work.get("berth")
+            if isinstance(handoff, dict):
+                phase_reservation.verify_phase_handoff(source, handoff)
             fenced = staff.fence_switch_owner(source)
             journal = replace(journal, source=fenced, step=ProfileSwitchStep.FENCED)
             journal.save(path)
+        work = cast(restart.ProfileWorkState, json.loads(work_path.read_text(encoding="utf-8")))
         fenced = journal.source
+        handoff = work.get("berth")
+        if isinstance(handoff, dict):
+            phase_reservation.verify_phase_handoff(fenced, handoff)
+            launch = restart.retain_profile_berth(launch, handoff)
         if journal.step is ProfileSwitchStep.FENCED:
             active = staff.authority_snapshot().by_id(fenced.id)
             if (active is None or active.ownership != fenced.ownership
@@ -1606,13 +1621,16 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
             raise ValueError("the destination does not match the saved switch")
         journal = replace(journal, destination=destination.identity, step=ProfileSwitchStep.DESTINATION_PROVED)
         journal.save(path)
+        if isinstance(handoff, dict):
+            if moves.read_member_move_claims(row.id).admitted != claim:
+                return ProfileSwitchPending("the profile move claim changed before the Berth binding")
+            phase_reservation.bind_phase_handoff(fenced, destination.identity, operation, handoff)
         if isinstance(launch.admission, worker_admission.WorkerStartAllowed) and row.current_session == fenced.current_session:
             published = worker_admission.publish_switch_worker(launch.admission, fenced, destination.identity,
                                                                 destination.proof, launch_home=launch.home).row
         else:
             published = staff.publish_switch_owner(fenced, destination.identity, destination.proof, home=launch.home)
         _ = pane_launch.staff_admitted(published)
-        work = cast(restart.ProfileWorkState, json.loads(work_path.read_text(encoding="utf-8")))
         restart.restore_profile_work(launch, fenced, published, work)
         moves.transfer_profile_move_request(fenced.current_session, published.current_session)
         outcome = restart.resume_profile_work(launch, published, journal.pane, source, before, operation,
@@ -1635,6 +1653,7 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
                             ) -> ProfileSwitchRolledBack | ProfileSwitchPending:
     """Recover the original native session after a definite destination failure."""
     from scripts.agents import restart
+    from scripts.direct import phase_reservation
 
     source = journal.source
     if not isinstance(source.home, staff.SessionHome):
@@ -1665,6 +1684,11 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
             return ProfileSwitchPending("the failed destination has no stop proof")
     launch = restart.prepare_profile_switch(replace(current, home=source.home), record, original, label, operation,
                                             resume_source=True)
+    work = cast(restart.ProfileWorkState, json.loads(path.with_suffix(".work.json").read_text(encoding="utf-8")))
+    handoff = work.get("berth")
+    if isinstance(handoff, dict):
+        phase_reservation.verify_phase_handoff(source, handoff)
+        launch = restart.retain_profile_berth(launch, handoff)
     if current.current_session != source.current_session:
         launch = restart.resume_proved_profile_destination(launch, source.current_session)
     client = herdr.Herdr(herdr.shared_session())
@@ -1675,10 +1699,13 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
     recovered = restart.start_profile_destination(launch, journal.pane, client, started_at=journal.started)
     if recovered.identity != source.current_session:
         return ProfileSwitchPending("the rollback did not resume the original native ID")
+    if isinstance(handoff, dict):
+        if moves.read_member_move_claims(source.id).admitted != claim:
+            return ProfileSwitchPending("the profile move claim changed before the Berth binding")
+        phase_reservation.bind_phase_handoff(expected, recovered.identity, operation, handoff)
     published = staff.publish_switch_owner(expected, recovered.identity, recovered.proof, home=launch.home)
     _ = pane_launch.staff_admitted(published)
     restore_profile()
-    work = cast(restart.ProfileWorkState, json.loads(path.with_suffix(".work.json").read_text(encoding="utf-8")))
     restart.restore_profile_work(launch, source, published, work)
     if journal.destination:
         moves.transfer_profile_move_request(journal.destination, published.current_session)
@@ -2955,9 +2982,10 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         configuration = None
         if row is not None and row.kind == "producer":
             configuration = models_registry.launch_snapshot()
-            settings = (models_registry.producer_launch_settings(name=row.name, configuration=configuration)
-                        if is_test_role(row.name) else models_registry.producer_launch_settings(configuration=configuration))
-            kind = settings.kind
+            if is_test_role(row.name):
+                kind = models_registry.producer_launch_settings(name=row.name, configuration=configuration).kind
+            else:
+                kind = models_registry.producer_launch_settings(configuration=configuration).kind
             current_kind = _producer_current_kind(row, entry)
             if isinstance(current_kind, str) and current_kind != kind:
                 request = _producer_start_request(row)
@@ -3065,14 +3093,13 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             entry["environment"] = {**entry["environment"], **account_environment}
         expectation = None
         if row is not None and row.kind == "producer":
-            assert configuration is not None
-            folder = Path(entry["cwd"])
-            if models_registry.producer_profile_is_bound(row.name, configuration):
+            if (is_test_role(row.name) and configuration is not None
+                    and models_registry.producer_profile_is_bound(row.name, configuration)):
                 profile = models_registry.producer_launch_settings(name=row.name, configuration=configuration)
                 expectation = pane_record.producer_launch_request(
-                    row, row.current_session, folder, target_dir, profile, configuration)
+                    row, row.current_session, Path(entry["cwd"]), target_dir, profile, configuration)
             else:
-                expectation = pane_launch.ProducerLaunchRequest(row.id, row.current_session, kind, folder, target_dir)
+                expectation = pane_launch.ProducerLaunchRequest(row.id, row.current_session, kind, Path(entry["cwd"]), target_dir)
             entry["environment"] = expectation.environment(entry["environment"])
         if row is None:
             entry["config_dir"] = str(target_dir)
@@ -4484,12 +4511,15 @@ def _read_move_source(member: ResolvedMoveMember, identity: str, record: StaffSn
     try:
         publication = pane_record.publication_for_session(identity, record=record)
         if owner is not None and owner.kind == "producer":
-            configuration = models_registry.launch_snapshot()
-            kind = models_registry.producer_launch_settings(name=owner.name, configuration=configuration).kind
-            if models_registry.producer_profile_is_bound(owner.name, configuration):
-                observed = _producer_current_kind(owner, publication.entry if publication is not None else None)
-                if isinstance(observed, str):
-                    kind = observed
+            if is_test_role(owner.name):
+                configuration = models_registry.launch_snapshot()
+                kind = models_registry.producer_launch_settings(name=owner.name, configuration=configuration).kind
+                if models_registry.producer_profile_is_bound(owner.name, configuration):
+                    observed = _producer_current_kind(owner, publication.entry if publication is not None else None)
+                    if isinstance(observed, str):
+                        kind = observed
+            else:
+                kind = models_registry.producer_launch_settings().kind
         elif publication is not None:
             kind = pane_launch.agent_kind(publication.entry, record=record)
         else:

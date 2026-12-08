@@ -12501,7 +12501,6 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertTrue(snapshot.records[key].unread_answer)
         self.assertIn(words.encode(), snapshot.body(key))
         self.assertEqual(snapshot.filed_item_url(case.root, key), "")
-        target = review_page.report_url(destination)
         page = list_page.render(case.root, include_counts=False, query="show=needs-me")
         self.assertRegex(page, rb'<tbody data-list-item[^>]*data-unread-answer="true"[^>]*><tr')
         self.assertIn(b'<small data-new-answer>New answer</small>', page)
@@ -12519,7 +12518,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(the_list.confirmed_exchanges(exchange.source_key, destination, (exchange,)), {exchange})
         snapshot, _ = cache.publish_record(cache.get(), key)
         self.assertNotIn(key, {row["key"] for row in snapshot.entries})
-        self.assertEqual(snapshot.filed_item_url(case.root, key), target)
+        self.assertEqual(snapshot.filed_item_url(case.root, key), review_page.report_url(destination) + "&reveal=1")
 
         read = the_list.mark_read(keeper.id, item.id, source=the_list.PAGE_SOURCE)
         self.assertFalse(change_page.answer_item(reply, words, origin.reply_token, case.status))
@@ -19136,6 +19135,33 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             self.assertEqual(json.loads(body), {"amounts": document["amounts"]})
             self.assertEqual(quota_amounts.read(folder), document["amounts"])
             publish.assert_called_once_with()
+
+    def test_aws_image_read_requires_the_origin_and_one_read_action(self) -> None:
+        path = serve.AWS_IMAGE_READ_PATH
+        origin = f"http://127.0.0.1:{self.port}"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(aws_page, "publish_configured", return_value=0) as publish):
+            self.assertEqual(self.request(path).status, 404)
+            for sent_origin in ("", "http://wrong.invalid"):
+                with self.subTest(origin=sent_origin):
+                    status, _ = self.post(path, "read_images=now", origin=sent_origin)
+                    self.assertEqual(status, 403)
+            for request, body, headers in (
+                (path + "?read_images=now", "read_images=now", {}),
+                (path, "read_images=now", {"Content-Type": "text/plain"}),
+                (path, "read_images=later", {}),
+                (path, "read_images=now&read_images=now", {}),
+            ):
+                with self.subTest(request=request, body=body, headers=headers):
+                    status, _ = self.post(request, body, origin=origin, headers=headers)
+                    self.assertEqual(status, 400)
+            publish.assert_not_called()
+            status, response = self.post(path, "read_images=now", origin=origin)
+            self.assertEqual((status, json.loads(response)), (200, {"state": "read"}))
+            publish.assert_called_once_with(force_image_read=True)
+            publish.side_effect = OSError("Private diagnostic")
+            status, response = self.post(path, "read_images=now", origin=origin)
+            self.assertEqual((status, json.loads(response)), (503, {"reason": "Image storage could not be read. Try again."}))
 
     def test_builds_tune_saves_only_existing_lane_settings_and_returns_the_live_value(self) -> None:
         document = "build_targets"
