@@ -185,6 +185,10 @@ gomez's switch review found three blockers in `restore_for_switch`. Fix them in 
 
 **As built:** on branch `pugsley-w3g` (`d9d709ffe8`) from Phase 3f (`c415cc214f`). A switch on one host stages the revision and restores from the local staged revision, checked by its SHA-256 and predecessor link. The peer copy is a later backup and never fails the switch. A cross-host switch keeps the peer route. If the launch host is unknown at export, the export stages locally and restore uses the proved destination host. `preflight_for_switch(*, members)` checks the permanent export refusals before the first stop, takes no claim and writes nothing; only a cross-host switch checks the peer.
 
+### Phase 3h — In-place restore keeps the director's run files  · status: todo
+
+On branch `pugsley-w3h` from Phase 3g (`d9d709ffe8`). An in-place restore (same run, same host) skips the run artifact write and compare, so a director write between export and Retry does not refuse each Retry. A relocated restore keeps the compare. Only `state_backup_peer.py` and `test_state_backup.py` change.
+
 ### Phase 4 — Resolve console owners and attribute usage  · status: done
 
 **As built:** on branch `pugsley-w4` (`b52d1ef39c`) from `32f2ce4370`. All new owner paths are for test roles; live console routes and the live usage report behave as on main.
