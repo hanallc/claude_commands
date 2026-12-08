@@ -86,7 +86,10 @@ The recipient is an active Claude showrunner or unit director.
 `send.py` checks the owner of the live socket before it stores each message.
 The first message starts the delay in `session_batch_minutes`, which defaults to 15 minutes.
 The release sends one message with the text, sender, and time of each entry.
-If the formatted group would exceed `director_batch_bytes` in `config/send.conf`, `send.py` releases the current group before it stores the next message.
+The size check counts the full notice in UTF-8 bytes, with the sender, Sent, and receipt lines that the delivery adds.
+If the notice would exceed `director_batch_bytes` in `config/send.conf`, `send.py` releases the current group before it stores the next message.
+The save repeats the check under the group lock. A message that two senders race past the limit uses direct delivery.
+A reservation saved before a lower limit is released whole.
 A message larger than the group limit uses direct delivery.
 Urgent messages and messages with `--key` bypass the group.
 The prefixes `URGENT:`, `FAULT:`, `OUTAGE:`, and `BLOCKED:` bypass the group.
@@ -202,7 +205,8 @@ A producer release files the saved messages in `~/.local/state/adhoc_review/.hol
 The delivery notice names the file and the release section.
 Each section lists the messages in sent order with the sender, sent time, and native ID.
 The urgent text appears in the delivery.
-A delivery retry uses the same release section and receipt.
+Each entry has its own marker in the file. A retry or a changed reservation files only the entries that are not in the file.
+The delivery notice names each section that holds an entry of the group.
 A normal send with a key already in the batch reports `SKIPPED`.
 The repeat window starts when the group reaches the producer.
 
