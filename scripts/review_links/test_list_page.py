@@ -19,6 +19,7 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import product
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import Mock, ThreadingMock, patch
@@ -64,6 +65,110 @@ def sequence_numbers(section: ElementTree.Element) -> list[list[int]]:
 
 
 class ListPageTests(ListPageFixture):
+    def refusal_question_fixture(self) -> tuple[update_registration.QuestionRecord, the_list.ListItem]:
+        folder = record_store.default_question_folder(MORTY.id)
+        record = update_registration.QuestionRecord(folder / f"question-{DWIGHT.id}-refusal-{uuid4().hex}.md",
+            MORTY.id, DWIGHT.id, update_registration.OutstandingItem(
+                since=NOW.strftime("%Y-%m-%dT%H:%M"), text="The unit needs approval.", asked_by=DWIGHT.id,
+                question="May the unit continue?", permission_refusals=["fixture"]), "open")
+        update_registration.write_question_record(record)
+        answer_sources.file_saved_question(record, staff.snapshot(), required=True)
+        route = the_list.exchange_reservation(update_registration.staff_question_source_key(record))
+        assert isinstance(route, the_list.ExchangeDestination)
+        self.assertEqual(route.destination.keeper, MORTY.id)
+        return record, the_list.load(MORTY.id, f"L{route.destination.number}")
+
+    def test_studio_still_closes_a_refusal_after_mark_read(self) -> None:
+        record, item = self.refusal_question_fixture()
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        _ = the_list.mark_read_edit(MORTY.id, item.id, source=the_list.PAGE_SOURCE,
+            update=the_list.ReadCurrentUpdate.CURRENT, page_request=the_list.NoPageRequest.ABSENT,
+            prepare_reply_read=lambda _: the_list.PreparedReplyRead(NOW, True, False, lambda: None))
+        self.assertEqual(update_registration.read_question_record(record.path, record.owner).status, "open")
+        fresh = the_list.load(MORTY.id, item.id)
+        self.assertTrue(the_list.has_open_question_to_nate(fresh))
+        form, fields = self.cut_question_form(fresh, status)
+        self.assertIn('value="remove">Close item</button>', form)
+        _, saved = list_page.save_action(status.root, urlencode({**fields, "action": "remove", "words": "", "until": ""}),
+                                         status, include_detail=True)
+        assert saved is not None
+        self.assertEqual(saved["item_state"], "Closed")
+        self.assertEqual(update_registration.read_question_record(record.path, record.owner).status, "closed")
+
+    def test_studio_can_end_a_refusal_when_its_source_is_missing_or_moved(self) -> None:
+        for action, missing in product(("close", "turn into"), (True, False)):
+            with self.subTest(action=action, missing=missing):
+                record, item = self.refusal_question_fixture()
+                if missing:
+                    record.path.unlink()
+                moved = the_list.ExchangeDestination(investigation.ListDestination(DWIGHT.id, item.number), True)
+                with patch.object(the_list, "exchange_reservation", return_value=moved):
+                    if action == "close":
+                        saved = the_list.close(MORTY.id, item.id, "Stopped in Studio.", source=the_list.PAGE_SOURCE)
+                        self.assertIs(saved.state, the_list.ItemState.CLOSED)
+                    else:
+                        saved = the_list.make_work_item(MORTY.id, item.id, the_list.WorkItemKind.BUG,
+                                                        source=the_list.PAGE_SOURCE)
+                        self.assertIs(the_list.item_type(saved), the_list.ItemType.BUG)
+                self.assertNotIn(the_list.ItemMark.NEEDS_ME, saved.marks)
+                if not missing:
+                    self.assertEqual(update_registration.read_question_record(record.path, record.owner), record)
+
+    def test_studio_close_reports_the_refusal_save_error(self) -> None:
+        record, item = self.refusal_question_fixture()
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        fields = list_page.signed_form_fields(list_page.ListRecord(MORTY.id, item), list_page.form_secret(status.root))
+        signed = {match[1]: html.unescape(match[2]) for match in
+                  re.finditer(r'name="(keeper|id|request|token)" value="([^"]*)"', fields)}
+        body = urlencode({**signed, "action": "remove", "words": "", "until": ""})
+        reason = "The source question changed."
+        with (self.studio_review_server() as origin, patch.object(update_registration, "save_studio_refusal_end",
+                side_effect=update_registration.RegistrationFailure("withdraw", reason)),
+                closing(HTTPConnection(urlsplit(origin).netloc, timeout=TEST_HANG_GUARD_SECS)) as connection):
+            connection.request("POST", studio_page.PAGE_PATH, body, {
+                "Origin": origin, "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"})
+            response = connection.getresponse()
+            self.assertEqual(response.status, 400)
+            self.assertIn(reason.encode(), response.read())
+        self.assertEqual(the_list.load(MORTY.id, item.id), item)
+        self.assertEqual(update_registration.read_question_record(record.path, record.owner), record)
+
+    def test_a_reply_after_a_studio_refusal_close_gets_the_new_answer_mark(self) -> None:
+        for action in ("close", "turn into"):
+            with self.subTest(action=action):
+                record, item = self.refusal_question_fixture()
+                if action == "close":
+                    saved = the_list.close(MORTY.id, item.id, "Stopped in Studio.", source=the_list.PAGE_SOURCE)
+                else:
+                    _ = the_list.make_work_item(MORTY.id, item.id, the_list.WorkItemKind.BUG, source=the_list.PAGE_SOURCE)
+                    saved = the_list.update(MORTY.id, item.id, {
+                        "marks": frozenset({the_list.ItemMark.NEEDS_ME}),
+                        "needs_me_sentence": "Check the new result."}, source=DWIGHT.name)
+                key = update_registration.staff_question_source_key(record)
+                self.assertEqual(update_registration.read_question_record(record.path, record.owner).item.get("closed_by"),
+                                 the_list.PAGE_SOURCE)
+                reply = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "followup:1",
+                    list_exchange.Direction.ANSWER_TO_NATE, "Did the check finish?", NOW,
+                    list_exchange.Nate.USER, DWIGHT.id, list_exchange.ExchangeAnswer(
+                        "The check passed.", NOW + timedelta(minutes=1), list_exchange.AnswerRead.UNREAD))
+                prompt, = the_list.load(MORTY.id, item.id).filed_exchanges
+                self.assertIs(prompt.answer, list_exchange.QuestionWithoutAnswer.CLOSED)
+                with the_list.lock_exchange_source(key) as source:
+                    _ = the_list.file_exchanges(source, (prompt, reply), item.title,
+                        linked=investigation.ListDestination(MORTY.id, item.number), owner=record.owner,
+                        members=staff.snapshot())
+                refreshed = the_list.load(MORTY.id, item.id)
+                self.assertIs(refreshed.state, saved.state)
+                self.assertIn(the_list.ReturnedAnswerId(key, reply.exchange_id), the_list.unread_answer_ids(refreshed))
+                if action == "close":
+                    self.assertIsInstance(refreshed.unread_at, datetime)
+                    with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=2)):
+                        read = the_list.mark_read(MORTY.id, item.id, source=the_list.PAGE_SOURCE)
+                    self.assertFalse(the_list.unread_answer_ids(read))
+                else:
+                    self.assertIn(the_list.ItemMark.NEW_ANSWER, refreshed.marks)
+                    self.assertIn(the_list.ItemMark.NEEDS_ME, refreshed.marks)
+
     def register_picture_links(self, *titles: str) -> tuple[str, ...]:
         from scripts.review_links.test_review_submissions import PNG
 
@@ -4548,7 +4653,8 @@ window.fetch=()=>new Promise(resolve=>{
         read = the_list.load(MORTY.id, item.id)
         self.assertFalse(the_list.unread_reply_times(read))
         receipt, = (entry for entry in read.log if isinstance(entry.what, the_list.MarkedRead))
-        self.assertEqual(receipt.time, stamp)
+        # The read logs its own time and keeps the last reply time that the page showed.
+        self.assertEqual((receipt.time, receipt.what), (NOW, the_list.MarkedRead(stamp)))
 
     def test_mark_read_refuses_an_unseen_reply_from_a_new_link(self) -> None:
         item = self.add('Check the layout')
@@ -11651,7 +11757,8 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertIn(question_row + '<p>What changed in &lt;List&gt;?</p></div></li>', log)
         self.assertIn(answer_row + '<p>The &lt;filter&gt; changed.</p></div></li>', log)
         self.assertEqual(log.count(answer_row), 1)
-        self.assertIn(logged_time + '<div>Marked read <small>', log)
+        read_time = f'<time datetime="{NOW.isoformat()}">Nov 16 13:00 EST</time>'
+        self.assertIn(read_time + '<div>Marked read <small>', log)
         self.assertNotIn('12:35 EST', log)
         self.assertLess(log.index(answer_row), log.index(question_row))
 

@@ -8,6 +8,19 @@ from scripts.review_links import item_links, list_page
 
 
 class ItemLinkTests(unittest.TestCase):
+    def test_hash_numbers_link_items_and_keep_css_issues_and_code_as_text(self) -> None:
+        markup = ("<p>See: #2461. Use background: #222 and border-color: #333. "
+                  "Read issue #123 and pull request #456. <code>#2461</code></p>")
+        targets = {number: item_links.ItemLinkTarget("keeper", number, f"Item {number}", False)
+                   for number in (2461, 222, 333, 123, 456)}
+
+        self.assertEqual(tuple(item_links.reference_numbers(markup)), (2461,))
+        for location in item_links.ItemLinkLocation:
+            with self.subTest(location=location):
+                linked = item_links.link_html(markup, targets.get, location)
+                self.assertEqual(re.findall(r'<a [^>]+>([^<]+)</a>', linked), ["#2461"])
+                self.assertEqual(re.sub(r'<a [^>]+>([^<]+)</a>', r'\1', linked), markup)
+
     def test_backtick_runs_match_only_delimiters_of_equal_length(self) -> None:
         target = item_links.ItemLinkTarget("keeper", 2262, "Compare the result", False)
         code = "``item 2262 `\n#2262``"
