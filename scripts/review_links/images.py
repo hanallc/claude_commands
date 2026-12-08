@@ -31,6 +31,7 @@ from scripts.lib.user_zone import shown_time
 from scripts.message import review_hold, send_result
 from scripts.message.address import STAFF_PREFIX
 from scripts.production.delivery_state import QuestionSendState
+from scripts.production.development_roles import is_test_role
 from scripts.production import new_item_answer, record_store, staff, the_list, unrouted_alert
 from scripts.review_links import pasted_image, picture_links, staff_names
 from scripts.review_links import question_record
@@ -1062,14 +1063,18 @@ def _recipient_name(members: staff.StaffSnapshot, identity: str) -> str:
     return members.page_name(identity)
 
 
-def _local_pause_handoff_recorded(recipient: staff.StaffId, key: str) -> bool:
-    """Match the repeat timestamp to the sender's record of the pause handoff."""
+def _pause_handoff(detail: str, recipient: staff.StaffId) -> bool:
+    _, marker, path = detail.partition(" is paused; held in ")
+    return bool(marker) and Path(path).name == review_hold.PauseFiles(recipient, "").path.name
+
+
+def _local_answer_delivery_recorded(recipient: staff.StaffId, key: str) -> bool:
+    """Match the recipient's repeat timestamp to a send or pause handoff."""
     from scripts.message import send
 
     entry = send.read_key_states().get(key)
     if entry is None or (stamp := entry["last"].get(recipient)) is None:
         return False
-    suffix = f" is paused; held in {review_hold.PauseFiles(recipient, '').path}"
     key_bytes, stamp_bytes = key.encode(), stamp.encode()
     try:
         with (send.STATE / "log.jsonl").open("rb") as log:
@@ -1094,7 +1099,7 @@ def _local_pause_handoff_recorded(recipient: staff.StaffId, key: str) -> bool:
                     match record:
                         case {"time": str(at), "key": str(saved_key), "outcome": str(outcome), "detail": str(detail)}:
                             if at == stamp and saved_key == key:
-                                return outcome == "kept" and detail.endswith(suffix)
+                                return outcome == "sent" or (outcome == "kept" and _pause_handoff(detail, recipient))
                         case _:
                             pass
     except OSError:
@@ -1110,42 +1115,55 @@ class ImageAnswerDelivery(change_page.OutboundReviewMessage):
     def send(self, recipient: staff.StaffId, sender: str, key: str) -> change_page.DeliveryOutcome:
         members = staff.snapshot()
         row = members.by_id(recipient)
+        if row is None:
+            raise RuntimeError(f"no staff record for {recipient}")
+        if is_test_role(row.name):
+            members = staff.authority_snapshot()
         owner = page_frame.console_owner(members, recipient)
-        if row is None or not (isinstance(row.paused, staff.Paused)
-                               or isinstance(row.resume_pending, staff.ResumePending)):
-            result = super().send(recipient, sender, key)
-            if (isinstance(result, change_page.DeliveryUnconfirmed) and isinstance(owner, staff.LegacyOwner)
-                    and _local_pause_handoff_recorded(recipient, key)):
-                return change_page.DeliveryConfirmed(already_accepted=True)
-            return result
         if isinstance(owner, staff.LegacyOwner):
             address = f"session:{owner.row.current_session}"
+            if not isinstance(owner.row.paused, staff.Paused) and not isinstance(owner.row.resume_pending, staff.ResumePending):
+                result = change_page.send_message(address, sender, self.text, key=key, recipient_key=recipient)
+                if result != "pending":
+                    return change_page.DeliveryConfirmed(already_accepted=result == "skipped")
+                return self._check_sender_record(recipient, key)
             options: tuple[str, ...] = ()
         elif isinstance(owner, staff.StaffOwner):
             address = f"{STAFF_PREFIX}{recipient}"
             options = ("--delivery-id", key)
         else:
-            return super().send(recipient, sender, key)
+            result = self._check_sender_record(recipient, key)
+            if isinstance(result, change_page.DeliveryConfirmed):
+                return result
+            if isinstance(owner, (staff.OwnerFenced, staff.OwnerStopped)) and staff.delivery_recorded(recipient, key):
+                return result
+            raise change_page.FinalSendFailure(owner.reason)
         outcome, error = unrouted_alert.message_outcome(
             address, sender, self.text, *change_page.review_send_options(key, recipient, urgent=True), *options)
         if isinstance(outcome, send_result.ConfirmedSendOutcome):
             header = outcome.header
             detail = header.detail.partition(": ")[2] if header.detail.startswith("on ") else header.detail
-            if header.outcome == "kept" and " is paused; held in " in detail:
+            if header.outcome == "kept" and _pause_handoff(detail, recipient):
                 self.paused_recipients.add(recipient)
                 return change_page.DeliveryConfirmed()
             if header.outcome == "sent":
                 return change_page.DeliveryConfirmed()
             if header.outcome == "skipped":
-                from scripts.message import send
-
-                if (detail.startswith("postmaster confirmed delivery of entry ")
-                        or isinstance(owner, staff.LegacyOwner) and _local_pause_handoff_recorded(recipient, key)
-                        or isinstance(owner, staff.StaffOwner) and send.is_once_accepted_skip(detail)
-                        and staff.delivery_recorded(recipient, key)):
+                if detail.startswith("postmaster confirmed delivery of entry "):
                     return change_page.DeliveryConfirmed(already_accepted=True)
+                return self._check_sender_record(recipient, key)
             if header.outcome in ("failed", "refused", "replaced", "closed", "absent"):
+                if isinstance(owner, staff.StaffOwner):
+                    recorded = self._check_sender_record(recipient, key)
+                    if isinstance(recorded, change_page.DeliveryConfirmed):
+                        return recorded
                 raise change_page.FinalSendFailure(error)
+            return change_page.DeliveryUnconfirmed()
+        return self._check_sender_record(recipient, key)
+
+    def _check_sender_record(self, recipient: staff.StaffId, key: str) -> change_page.DeliveryOutcome:
+        if _local_answer_delivery_recorded(recipient, key):
+            return change_page.DeliveryConfirmed(already_accepted=True)
         return change_page.DeliveryUnconfirmed()
 
 

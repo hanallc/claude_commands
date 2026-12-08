@@ -3829,8 +3829,9 @@ The message includes the List id for a linked picture.
 A private answer record outside the picture folder saves the words, delivery key and recipients whose messages the transport accepted.
 A retry uses the saved delivery key. It sends only to recipients whose messages the transport has yet to accept.
 An accepted pause hold completes the handoff for that recipient.
-A retry can confirm a prior local pause handoff from the sender's record for the same answer and recipient.
-An ordinary queue entry keeps delivery unconfirmed, even if the sender skips a repeat request.
+A retry checks the local sender log for the same answer key and the recipient's send timestamp.
+A matching `sent` entry or a matching pause handoff confirms delivery for Mockups.
+An ordinary queue entry keeps delivery unconfirmed, even when the sender saves a staff receipt or skips a repeat request.
 Mockups says the message system delivers the answer after resume.
 The message system releases the original words with the resume continuation.
 The live picture gets `feedback_at` after the transport accepts the answer for every recipient.

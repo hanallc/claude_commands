@@ -4564,6 +4564,74 @@ function refreshImages() {
                 self.assertEqual(self.http("POST", images.PAGE_PATH, retry)[0], 200)
         self.assertNotIn(b'value="retry"', self.http("GET", images.PAGE_PATH)[2])
 
+    def test_staff_queue_receipt_does_not_confirm_a_mockups_answer(self) -> None:
+        from scripts.message import send
+
+        for name in ("staff", "send", "machines"):
+            _ = write_config_fixture(conf.path(name))
+        member = fixture_member("producer", name="i1716-7dc8cd8f-4-producer")
+        owner = staff.publish_owner(member, member.current_session, "claude", "natedev", started_at=datetime.now(UTC))
+        state = review_hold.message_state_directory()
+
+        def queue(options: send.Options, *_args: object, owner: staff.StaffOwner) -> send.Result:
+            acceptance = options.acceptance
+            assert isinstance(acceptance, send.StaffTransportAcceptance)
+            acceptance.start()
+            queued = send.Result("queued", "The session is offline.")
+            logged = send.Message(owner.staff_id, images.SENDER, "", "", options.key, sent_header="")
+            stamp = datetime.now(UTC)
+            send.record_acceptance(logged, stamp)
+            send.log(replace(logged, to=owner.native_address), queued, stamp)
+            acceptance.save_proof("accepted")
+            return queued
+
+        def wire(recipient: str, sender: str, message: str, *options: str) -> tuple[send_result.ConfirmedSendOutcome, str]:
+            parsed = send.parse(["--to", recipient, "--from", sender, "--text", message, *options])
+            result = send.send_with_membership(parsed)
+            return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader(result.outcome, result.detail, "")), ""
+
+        with (patch.object(unrouted_alert, "message_outcome", side_effect=wire),
+              patch.object(send, "machine", return_value="natedev"), patch.object(send, "STATE", state),
+              patch.object(send, "_send_with_review", side_effect=queue) as transport):
+            for paused in (False, True):
+                key = f"mockups-staff-queue-{paused}"
+                delivery = images.ImageAnswerDelivery("Use a darker border.")
+                with self.subTest(paused=paused):
+                    if paused:
+                        _ = staff.pause(owner.id, "Test pause")
+                    self.assertIsInstance(delivery.send(owner.id, images.SENDER, key), change_page.DeliveryUnconfirmed)
+                    self.assertTrue(staff.delivery_recorded(owner.id, key))
+                    self.assertIsInstance(delivery.send(owner.id, images.SENDER, key), change_page.DeliveryUnconfirmed)
+        self.assertEqual(transport.call_count, 2)
+
+    def test_retry_recovers_a_sent_relay_without_sending_again(self) -> None:
+        from scripts.message import send
+
+        record = self.register()
+        identity = record["id"]
+        token = images.request_token(images.console_token(self.root), identity)
+        body = urlencode({"image": identity, "token": token, "feedback": "Too dark.", "action": "feedback"})
+        state = review_hold.message_state_directory()
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE), patch.object(send, "STATE", state),
+              patch.object(unrouted_alert, "message_outcome", return_value=(send_result.UnconfirmedSendOutcome(), "")) as wire):
+            self.assertEqual(self.http("POST", images.PAGE_PATH, body)[0], 503)
+            images.delete(self.root, identity)
+            saved = image_store.read_answers(images.images_root(self.root), identity)
+            retry_key = next(iter(saved["attempts"]))
+            retry = urlencode({"image": identity, "token": token, "action": "retry", "retry_key": retry_key})
+            key = retry_key.partition("/")[0]
+            stamp = datetime.now(UTC)
+            logged = send.Message(self.owner_id(), images.SENDER, "", "", key, sent_header="")
+            send.record_acceptance(logged, stamp)
+            assert self.owner is not None
+            send.log(replace(logged, to=f"session:{self.owner.current_session}"), send.Result("sent", "relay socket"), stamp)
+            skip = send.key_window_skip_reason(key, self.owner_id(), stamp.isoformat(), 52560000)
+            wire.return_value = (send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("skipped", skip, "")), "")
+            wire.reset_mock()
+            self.assertEqual(self.http("POST", images.PAGE_PATH, retry)[0], 200)
+            wire.assert_called_once()
+        self.assertNotIn(b'value="retry"', self.http("GET", images.PAGE_PATH)[2])
+
     def test_image_answer_reports_the_failed_producer_or_list_save(self) -> None:
         _, producer, item = self.list_item()
         record = images.register(self.shot, "Check", self.owner_id(), "Phase check", list_item=item.id)
