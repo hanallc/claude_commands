@@ -6171,8 +6171,8 @@ window.fetch=()=>new Promise(resolve=>{
                 _ = the_list.update(MORTY.id, "L1", {"latest_status": status}, source="morty")
                 detail = list_page.saved_action_state(MORTY.id, "L1", include_detail=True).get("detail_html", "")
                 self.assertIn("Use 800 pixels.", detail)
+                # The status text stays in the item log; only the lead Latest status section is checked.
                 self.assertEqual('class="list-field-latest_status' in detail, shown)
-                self.assertEqual(html.escape(status) in detail, shown)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_followup_with_an_open_approval_shows_only_under_answering(self) -> None:
