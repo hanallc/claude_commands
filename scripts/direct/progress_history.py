@@ -1427,10 +1427,11 @@ def _start_phase(args: argparse.Namespace) -> None:
         "started_at": started_at,
         "status": "active",
     }
-    owner = unit_runs.run_owner(state, record)
     work_order = pass_recorder.arg_string(args, "work_order_file")
-    if work_order and isinstance(owner, staff.StaffRow) and is_test_role(owner.name):
-        phase["work_order_file"] = str(Path(work_order).expanduser().resolve())
+    if work_order and isinstance(reference := state.get(unit_runs.OWNER_FIELD), str) and reference:
+        owner = record.by_id(staff.StaffId(reference))
+        if owner is not None and is_test_role(owner.name) and owner.kind in ("unit", "showrunner"):
+            phase["work_order_file"] = str(Path(work_order).expanduser().resolve())
     state[OPEN_PHASES_KEY] = [*phases, phase]
     event = pass_recorder.record_event(state, "phase_started", started_at, phase_record=phase)
     production, unit = _phase_plan_names(state)

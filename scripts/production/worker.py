@@ -2067,6 +2067,8 @@ def dispatch_turn(parent: StaffId, started: worker_panes.OpenWorker, client: her
             print(error, file=sys.stderr)
             return ExitCode.REFUSED
     passed = progress_history.dispatch_submission_record(run, instance_id)
+    if dispatch_id in pass_recorder.string_list(passed.get("confirmed_delivery_ids")):
+        return DispatchSubmission.SUBMITTED
     recovery = pass_recorder.object_dict(passed.get("assignment_recovery")) or {}
     test_role = is_test_role(started.row.name)
     if recovery.get("completion_id") == dispatch_id:
@@ -2074,8 +2076,6 @@ def dispatch_turn(parent: StaffId, started: worker_panes.OpenWorker, client: her
         if row is None or not is_test_role(row.name):
             print("The restored assignment has no current test worker", file=sys.stderr)
             return ExitCode.REFUSED
-    if dispatch_id in pass_recorder.string_list(passed.get("confirmed_delivery_ids")):
-        return DispatchSubmission.SUBMITTED
     evidence = (staff.assignment_delivery_evidence(started.row.id, dispatch_id) if test_role
                 else staff.DeliveryEvidenceUnavailable.MISSING)
     if isinstance(evidence, staff.DeliveryReceiptEvidence):
@@ -2136,10 +2136,15 @@ def dispatch_turn(parent: StaffId, started: worker_panes.OpenWorker, client: her
             return DispatchSubmission.SUBMITTED
         print(f"{current.row.name}: the recorder cannot prove that the assignment is unsent", file=sys.stderr)
         return ExitCode.UNCERTAIN
-    except (staff.StaffRefused, staff.StaffUnreadable) as error:
+    except staff.StaffRefused as error:
+        if not test_role:
+            raise
         print(error, file=sys.stderr)
         return ExitCode.UNCERTAIN
     except OSError as error:
+        if test_role and isinstance(error, staff.StaffUnreadable):
+            print(error, file=sys.stderr)
+            return ExitCode.UNCERTAIN
         reason = " ".join(str(error).splitlines())
         raise OSError(f"{reason}; prompt delivered to pane {current.pane}") from error
     except (herdr_types.HerdrFailure, subprocess.TimeoutExpired) as error:
