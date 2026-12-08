@@ -400,4 +400,5 @@ Build specs 10–15 of the Phase 5a Work Order and the acceptance rows that need
 Also before the cutover (brain, 5a review):
 1. An account move moves at once and restarts the last work. `pane_moves.py` must restart an open document job on the new account, not end it.
 2. `behavior_review.prepare_review_evidence` reads all transcripts with no limit. Bound it.
+3. A pending pointer whose caller row is gone repeats recovery at each tick (`document_job.py:582-642`). Give it an end.
 
