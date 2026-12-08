@@ -107,6 +107,7 @@
     },
     "GateExpiryTimeout": {
       "Type": "Number",
+      "MinValue": 15,
       "Default": 30
     },
     "GateExpiryMemory": {

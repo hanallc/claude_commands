@@ -135,7 +135,7 @@ class LaunchStopLambdaTests(unittest.TestCase):
                 function = ledger.mapping(ledger.mapping(template['Resources'])['GateExpiryFunction'])
                 body = ledger.text(ledger.mapping(ledger.mapping(function['Properties'])['Code']), 'ZipFile')
                 scope: dict[str, object] = {}
-                remaining = {'deadline': (30_000, 7_000), 'short': (6_000,)}.get(failure, (30_000, 30_000))
+                remaining = {'deadline': (15_000, 7_000), 'short': (6_000,)}.get(failure, (15_000, 15_000))
                 context = SimpleNamespace(get_remaining_time_in_millis=mock.Mock(side_effect=remaining))
                 submit = mock.Mock(side_effect=[Future[int](), Future[int]()])
                 shutdown = mock.Mock()
@@ -1574,8 +1574,11 @@ sys.exit(7)
                     regional_stack['StackStatus'] = 'CREATE_COMPLETE'
                 _ = regional_stack.setdefault('StackId', 'fixture-stack-' + region)
             elif operation == 'describe-stacks':
-                reply = {'Stacks': [{'Parameters': [{'ParameterKey': key} for key in
-                    ('VpcId', 'NotificationEmail')]}]}
+                reply = {'Stacks': [{'Parameters': [
+                    {'ParameterKey': 'VpcId'},
+                    {'ParameterKey': 'NotificationEmail'},
+                    {'ParameterKey': 'GateLaunchStopRegions', 'ParameterValue': ''},
+                ]}]}
             elif operation == 'describe-route-tables':
                 reply = {'RouteTables': [{'Associations': [{'Main': True}], 'Routes': [
                     {'DestinationCidrBlock': '0.0.0.0/0', 'State': 'active', 'GatewayId': 'igw-fixture'}]}]}
@@ -4296,6 +4299,32 @@ sys.exit(7)
         after = ledger.CostLedger(self.state).read_snapshot().inventories[-1].resources
         self.assertEqual(after, before + (ledger.PricedResource('gate-shared', Decimal(1)),))
         self.assertTrue(any('execute-change-set' in args for args in commands))
+
+    def test_first_gate_deploy_replaces_the_empty_fleet_region_list(self) -> None:
+        subject, commands = self.gate_fixture()
+        self.assertFalse((self.state / 'gate-deployment.json').exists())
+        self.assertFalse(subject.gate_up(approve_resources=True))
+        args = next(args for args in commands if 'create-change-set' in args)
+        changes = cast(object, json.loads(args[args.index('--parameters') + 1]))
+        self.assertIn({'ParameterKey': 'GateLaunchStopRegions', 'ParameterValue': 'us-east-2'},
+                      ledger.rows({'parameters': changes}, 'parameters'))
+        self.assertTrue(any('execute-change-set' in args for args in commands))
+
+    def test_gate_expiry_timeout_allows_time_for_the_scan_and_iam(self) -> None:
+        settings = aws_config.read_deployment_settings(self.settings)
+        path = self.root / 'cloud_gate.conf'
+        template = ledger.mapping(remote.read_record(deploy.TEMPLATE)['Parameters'])
+        self.assertEqual(ledger.mapping(template['GateExpiryTimeout'])['MinValue'], 15)
+        for timeout in (7, 14, 15):
+            with self.subTest(timeout=timeout):
+                self.configure_gate(f'# whole: 1..60\nexpiry_timeout_s={timeout}')
+                gates = conf.read(path)
+                if timeout < 15:
+                    with self.assertRaisesRegex(deploy.DeploymentRefused, 'at least 15 seconds'):
+                        _ = deploy.gate_parameters(settings, gates, 'aws', 'fixture-account', 'fixture', [], [])
+                else:
+                    parameters = deploy.gate_parameters(settings, gates, 'aws', 'fixture-account', 'fixture', [], [])
+                    self.assertEqual(parameters['GateExpiryTimeout'], '15')
 
     def test_only_protected_gate_deploy_clears_the_launch_stop_below_the_limit(self) -> None:
         count: dict[str, object] = {'regions': ['us-east-2'], 'limit': 17}
