@@ -22,7 +22,8 @@ import sys
 import tempfile
 import unittest
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
+from io import StringIO
 from unittest import mock
 from pathlib import Path, PurePosixPath
 from typing import cast, final, override
@@ -38,7 +39,7 @@ from scripts.production import showrunners
 from scripts.production import production_doc
 
 from scripts.lib import build_folders, conf_fixture, finished_output, main_publish, scratch
-from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 
 from scripts.production.merge_checkpoint_test_support import (
@@ -96,6 +97,164 @@ class ServiceStartTests(unittest.TestCase):
         self.assertEqual(stopped.exception.step, "service start")
         self.assertEqual(stopped.exception.state, "failed")
         self.assertRegex(stopped.exception.detail, r"refresh_interval_s=.*expected a # range: limit")
+
+
+class DeploymentRevertTests(unittest.TestCase):
+    def test_revert_selects_the_first_parent_only_for_merges(self) -> None:
+        checkout = Path('fixture')
+        for parents, options in (('bad base', ()), ('bad base branch', ('--mainline', '1'))):
+            with self.subTest(parents=parents):
+                results = [subprocess.CompletedProcess([], 0, value, '') for value in (parents, '', 'reverted')]
+                with mock.patch.object(merge_checkpoint, 'git', side_effect=results) as git:
+                    self.assertEqual(merge_checkpoint.revert_head(checkout, 'bad'), 'reverted')
+                git.assert_any_call(checkout, 'revert', '--no-edit', *options, 'bad')
+
+    def test_admission_starts_once_and_blocks_if_still_unavailable(self) -> None:
+        for initial, after in (('', ''), ('no socket', ''), ('no socket', 'startup failed')):
+            with (self.subTest(initial=initial, after=after),
+                  mock.patch.object(merge_checkpoint, 'admission_start_error', side_effect=[initial, after]),
+                  mock.patch.object(merge_checkpoint, 'revert_service_command') as service):
+                if after:
+                    with self.assertRaisesRegex(checkpoint_gate.Stop, 'startup failed') as failure:
+                        merge_checkpoint.require_revert_admission()
+                    self.assertEqual(failure.exception.state, 'blocked')
+                else:
+                    merge_checkpoint.require_revert_admission()
+                commands = [mock.call(action, *merge_checkpoint.ADMISSION_UNITS) for action in ('reset-failed', 'start')]
+                self.assertEqual(service.call_args_list, commands if initial else [])
+
+    def test_revert_only_publishes_a_green_tip_on_the_tested_main(self) -> None:
+        from scripts.lib import land_main, main_push_lock, main_sync
+        from scripts.production import promotion
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"])))
+        main, candidate, publication = root / 'main', root / 'candidate', root / 'publication'
+        main.mkdir()
+        _ = merge_checkpoint.good(merge_checkpoint.local_git(main, 'init', '-q'), 'test')
+        base = commit_repository(main, 'Base commit', allow_empty=True)
+        tip = commit_repository(main, 'Revert commit', allow_empty=True)
+        _ = merge_checkpoint.good(merge_checkpoint.local_git(main, 'checkout', '-q', '--detach', base), 'test')
+        paths = ('config/aws_target.conf',)
+        for stage, reason in (
+            ('conflict', 'conflict'),
+            ('blocked', 'admission'),
+            ('red', 'red gate'),
+            ('main moved', 'Main moved during the revert gate'),
+            ('install failed', 'Could not install'),
+            ('recovery failed', 'no fresh tick'),
+            ('ok', ''),
+        ):
+            head_error = checkpoint_gate.Stop('revert', 'failed', 'conflict', '') if stage == 'conflict' else None
+            block = checkpoint_gate.Stop('revert gate', 'blocked', 'admission', '') if stage == 'blocked' else None
+            gate_error = production_doc.Refusal('red gate') if stage == 'red' else None
+            recovery_error = production_doc.Refusal('no fresh tick') if stage == 'recovery failed' else None
+            results = [subprocess.CompletedProcess([], 0, value, '') for value in ('', base, 'bad', '', tip)]
+            with (self.subTest(stage=stage), redirect_stdout(StringIO()),
+                  mock.patch.object(merge_checkpoint, 'git', side_effect=results),
+                  mock.patch.object(land_main, 'exact_hook_checkout',
+                                    side_effect=[nullcontext(candidate), nullcontext(publication)]) as exact,
+                  mock.patch.object(merge_checkpoint, 'revert_head', return_value=tip, side_effect=head_error),
+                  mock.patch.object(merge_checkpoint, 'merge_paths', return_value=paths),
+                  mock.patch.object(merge_checkpoint, 'require_revert_admission', side_effect=block),
+                  mock.patch.object(merge_checkpoint, 'require_service_starts') as starts,
+                  mock.patch.object(merge_checkpoint, 'revert_gate', side_effect=gate_error) as gate,
+                  mock.patch.object(main_push_lock, 'main_push_lock', return_value=nullcontext()) as lock,
+                  mock.patch.object(promotion, 'publish_legacy_main', wraps=promotion.publish_legacy_main) as promote,
+                  mock.patch.object(promotion, 'publish_waiting_rows') as waiting,
+                  mock.patch.object(land_main, 'remote_branch_commit',
+                                    return_value='new' if stage == 'main moved' else base) as remote_branch,
+                  mock.patch.object(merge_checkpoint, 'require_live_files_clear'),
+                  mock.patch.object(land_main, 'land', return_value=land_main.Landed(
+                      tip, 'main', land_main.Pushed(), land_main.HookAbsent())) as land,
+                  mock.patch.object(main_sync, 'sync', return_value=main_sync.Outcome(
+                      'diverged' if stage == 'install failed' else main_sync.ADVANCED, 'test outcome')),
+                  mock.patch.object(merge_checkpoint, 'recover_reverted_services', side_effect=recovery_error) as recover):
+                if reason:
+                    with self.assertRaisesRegex((production_doc.Refusal, checkpoint_gate.Stop), reason):
+                        merge_checkpoint.revert_on_main(main, 'bad', 'actor')
+                else:
+                    merge_checkpoint.revert_on_main(main, 'bad', 'actor')
+                if stage in ('ok', 'recovery failed'):
+                    recover.assert_called_once_with(tip, paths, 'actor')
+                else:
+                    recover.assert_not_called()
+                if stage in ('conflict', 'blocked', 'red'):
+                    promote.assert_not_called()
+                    lock.assert_not_called()
+                    remote_branch.assert_not_called()
+                else:
+                    promote.assert_called_once_with(main, tip, mock.ANY)
+                    lock.assert_called_once_with(main)
+                    remote_branch.assert_called_once_with(candidate, 'origin', 'main')
+                checkouts = [mock.call(main, base)]
+                if stage in ('conflict', 'blocked', 'red', 'main moved'):
+                    land.assert_not_called()
+                else:
+                    checkouts.append(mock.call(main, tip))
+                    land.assert_called_once_with(publication, tip, retry_source=main, install_checkout=None)
+                self.assertEqual(exact.call_args_list, checkouts)
+                self.assertEqual(waiting.call_args_list, [mock.call(main)] if stage == 'ok' else [])
+                if stage in ('conflict', 'blocked'):
+                    starts.assert_not_called()
+                    gate.assert_not_called()
+                else:
+                    starts.assert_called_once_with(candidate, tip)
+                    gate.assert_called_once_with(candidate)
+
+    def test_recovery_restarts_or_reloads_the_services_changed_by_the_revert(self) -> None:
+        from scripts.build_queue import admission_client, admission_protocol
+
+        for path, aws, admission in (('config/aws_target.conf', True, False),
+                                     ('config/build_admission.conf', False, True),
+                                     ('config/build_targets.conf', True, True)):
+            with (self.subTest(path=path),
+                  mock.patch.object(merge_checkpoint, 'revert_service_command') as service,
+                  mock.patch.object(admission_client, 'reload_service', return_value=admission_protocol.Ok()) as reload,
+                  mock.patch.object(merge_checkpoint, 'wait_for_revert_health') as health):
+                merge_checkpoint.recover_reverted_services('reverted', (path,), 'actor')
+                actions = [mock.call('--user', action, merge_checkpoint.AWS_SERVICE)
+                           for action in ('reset-failed', 'restart') if aws]
+                if admission:
+                    actions.append(mock.call('reset-failed', *merge_checkpoint.ADMISSION_UNITS))
+                self.assertEqual(service.call_args_list, actions)
+                self.assertEqual(reload.call_count, int(admission))
+                health.assert_called_once_with('reverted', mock.ANY, restarted_aws=aws)
+                if admission and not aws:
+                    health.reset_mock()
+                    reload.return_value = admission_protocol.Refused('reload refused')
+                    with self.assertRaisesRegex(production_doc.Refusal, 'reload refused'):
+                        merge_checkpoint.recover_reverted_services('reverted', (path,), 'actor')
+                    health.assert_not_called()
+
+    def test_recovery_requires_a_fresh_tick_and_a_completed_admission_pass(self) -> None:
+        from scripts.build_queue import queue_snapshot
+        from scripts.aws_target import aws_target
+        from scripts.lib import conf, inotify
+
+        settings = Path(__file__).resolve().parents[2] / 'config/aws_target.conf'
+        for stamp, revision, tick_error, written, reason in (
+            (24.0, 'reverted', '', 24.0, ''),
+            (24.0, 'reverted', 'tick failed', 24.0, 'tick failed'),
+            (24.0, 'previous', '', 24.0, 'No fresh'),
+            (22.0, 'reverted', '', 24.0, 'No fresh'),
+            (24.0, 'reverted', '', 22.0, 'No fresh'),
+        ):
+            descriptor = os.open(os.devnull, os.O_RDONLY)
+            with (self.subTest(stamp=stamp, revision=revision, tick_error=tick_error, written=written),
+                  mock.patch.object(conf, 'read_or_repository', return_value=conf.read(settings)),
+                  mock.patch.object(inotify, 'open_watch', return_value=descriptor),
+                  mock.patch.object(inotify, 'add_watch'),
+                  mock.patch('select.select', return_value=([], [], [])),
+                  mock.patch.object(aws_target, 'read_tick_health', return_value={
+                      'finished_at': stamp, 'commit': revision, 'failure': tick_error}),
+                  mock.patch.object(queue_snapshot, 'read_queue_snapshot',
+                                    return_value=mock.Mock(spec=queue_snapshot.QueueSnapshot, written_at=written)),
+                  mock.patch.object(merge_checkpoint, 'admission_start_error', return_value='')):
+                if reason:
+                    with self.assertRaisesRegex(production_doc.Refusal, reason):
+                        merge_checkpoint.wait_for_revert_health('reverted', 23.0, restarted_aws=True)
+                else:
+                    merge_checkpoint.wait_for_revert_health('reverted', 23.0, restarted_aws=True)
 
 
 class CheckpointTestFolderTests(unittest.TestCase):
