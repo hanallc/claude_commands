@@ -262,24 +262,27 @@ class SharedUsageReadTests(unittest.TestCase):
                 outbound = cast(urllib.request.Request, request.call_args.args[0])
                 self.assertEqual(outbound.get_header("User-agent"), f"claude-cli/{version} (external, cli)")
 
-    def test_claude_usage_reads_the_fable_reset_count(self) -> None:
-        cases: tuple[tuple[dict[str, object], int | None], ...] = (
+    def test_claude_usage_reads_normal_and_fable_reset_counts(self) -> None:
+        cases: tuple[tuple[dict[str, object], tuple[int | None, int | None]], ...] = (
             ({"cedar_ember": {"grants": [
-                {"gives_back_weekly": True, "resets_left": 2},
-                {"gives_back_weekly": False, "resets_left": 8},
-                {"gives_back_weekly": True, "resets_left": "4"},
-                {"gives_back_weekly": True, "resets_left": True},
-                {"gives_back_weekly": True, "resets_left": 1},
-            ]}}, 3),
-            ({"cedar_ember": {"grants": []}}, 0),
-            ({"cedar_ember": {"grants": [], "ineligible_reason": "cli_version"}}, 0),
+                {"type": "full", "gives_back_weekly": True, "resets_left": 2},
+                {"type": "weekly", "gives_back_weekly": False, "resets_left": 8},
+                {"type": "full", "gives_back_weekly": False, "resets_left": 7},
+                {"type": "weekly", "gives_back_weekly": False, "resets_left": "4"},
+                {"type": "weekly", "gives_back_weekly": False, "resets_left": True},
+                {"type": "weekly", "gives_back_weekly": False, "resets_left": -1},
+                {"type": "other", "gives_back_weekly": True, "resets_left": 6},
+                {"type": "full", "gives_back_weekly": True, "resets_left": 1},
+            ]}}, (8, 3)),
+            ({"cedar_ember": {"grants": []}}, (0, 0)),
+            ({"cedar_ember": {"grants": [], "ineligible_reason": "cli_version"}}, (0, 0)),
             ({"cedar_ember": {"ineligible_reason": "cli_version", "grants": [
-                {"gives_back_weekly": True, "resets_left": 2},
-                {"gives_back_weekly": True, "resets_left": 3},
-            ]}}, 5),
-            ({"cedar_ember": {"grants": {}}}, None),
-            ({"cedar_ember": False}, None),
-            ({}, None),
+                {"type": "weekly", "gives_back_weekly": False, "resets_left": 2},
+                {"type": "weekly", "gives_back_weekly": False, "resets_left": 3},
+            ]}}, (5, 0)),
+            ({"cedar_ember": {"grants": {}}}, (None, None)),
+            ({"cedar_ember": False}, (None, None)),
+            ({}, (None, None)),
         )
         for fields, expected in cases:
             with self.subTest(fields=fields):
@@ -288,7 +291,7 @@ class SharedUsageReadTests(unittest.TestCase):
                 with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(payload).encode())) as request:
                     report = self.read()
                 request.assert_called_once()
-                self.assertEqual(report.limit_reset_count, expected)
+                self.assertEqual((report.limit_reset_count, report.fable_reset_count), expected)
                 self.assertEqual(report.weekly_remaining, 75)
 
     def test_claude_credit_usage_comes_from_the_same_response_as_weekly_usage(self) -> None:

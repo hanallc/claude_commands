@@ -60,7 +60,8 @@ class StoredUsage(TypedDict, total=False):
     weekly: StoredWindow
     # Claude only: the scoped weekly window for Fable.
     weekly_fable: StoredWindow
-    # Claude only. Absent when the reset count is unknown.
+    # Claude only. Each count is absent when it is unknown.
+    weekly_reset_count: int
     fable_reset_count: int
     # Codex only: the credits that carry work once an allowance is used up.
     credits: StoredCredits
@@ -233,9 +234,12 @@ def recent_timer_usage(signature: str, now: datetime) -> RecentTimerUsage | Time
             if report.tool == "Claude":
                 if (claude_credits := _claude_credits(entry["usage"].get("claude_credits"))) is not None:
                     report.claude_credits = stored_claude_credit_usage(claude_credits)
-                count = entry["usage"].get("fable_reset_count")
-                if type(count) is int:
-                    report.limit_reset_count = count
+                weekly_count = entry["usage"].get("weekly_reset_count")
+                if type(weekly_count) is int:
+                    report.limit_reset_count = weekly_count
+                fable_count = entry["usage"].get("fable_reset_count")
+                if type(fable_count) is int:
+                    report.fable_reset_count = fable_count
             reports.append(report)
         return RecentTimerUsage(reports, at)
     except (OSError, ValueError, TypeError, KeyError, OverflowError):
@@ -382,9 +386,13 @@ def _merge_claude_usage_details(usage: StoredUsage, report: Report, at: datetime
     if not _merge_claude_credits(usage, report, at):
         return False
     if report.limit_reset_count is None:
+        _ = usage.pop("weekly_reset_count", None)
+    else:
+        usage["weekly_reset_count"] = report.limit_reset_count
+    if report.fable_reset_count is None:
         _ = usage.pop("fable_reset_count", None)
     else:
-        usage["fable_reset_count"] = report.limit_reset_count
+        usage["fable_reset_count"] = report.fable_reset_count
     return True
 
 
@@ -415,8 +423,10 @@ def load() -> UsageReadings:
         if not login.startswith("codex:"):
             if (fable := _window(held.get("weekly_fable"))) is not None:
                 usage["weekly_fable"] = fable
-            if type(count := held.get("fable_reset_count")) is int:
-                usage["fable_reset_count"] = count
+            if type(weekly_count := held.get("weekly_reset_count")) is int:
+                usage["weekly_reset_count"] = weekly_count
+            if type(fable_count := held.get("fable_reset_count")) is int:
+                usage["fable_reset_count"] = fable_count
         if (credits := _credits(held.get("credits"))) is not None:
             usage["credits"] = credits
         if not login.startswith("codex:") and (claude_credits := _claude_credits(held.get("claude_credits"))) is not None:

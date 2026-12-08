@@ -74,20 +74,25 @@ class UsageStoreTests(unittest.TestCase):
         self.assertEqual(usage_store.stored_claude_credit_usage(stored["claude_credits"]), credits)
         self.assertNotIn("credits", stored)
 
-    def test_claude_fable_reset_count_survives_timer_reuse_and_a_failed_read(self) -> None:
+    def test_claude_reset_counts_survive_timer_reuse_and_a_failed_read(self) -> None:
         login = "fixture@example.invalid"
         credits = agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.UNKNOWN)
-        for minutes, count in enumerate((3, 0, None)):
-            with self.subTest(count=count):
+        for minutes, counts in enumerate(((2, 3), (0, 1), (1, 0), (None, None))):
+            with self.subTest(counts=counts):
+                weekly, fable = counts
                 at = READ + timedelta(minutes=2 * minutes)
-                report = Report("Claude", email=login, claude_credits=credits, limit_reset_count=count)
+                report = Report("Claude", email=login, claude_credits=credits,
+                                limit_reset_count=weekly, fable_reset_count=fable)
                 usage_store.save([report], at)
                 usage_store.save_timer_usage("selection", [report], at)
                 recent = usage_store.recent_timer_usage("selection", at + timedelta(minutes=1))
                 assert isinstance(recent, usage_store.RecentTimerUsage)
-                self.assertEqual(recent.reports[0].limit_reset_count, count)
+                self.assertEqual(recent.reports[0].limit_reset_count, weekly)
+                self.assertEqual(recent.reports[0].fable_reset_count, fable)
                 usage_store.save([Report("Claude", email=login)], at + timedelta(minutes=1))
-                self.assertEqual(usage_store.load()[login].get("fable_reset_count"), count)
+                stored = usage_store.load()[login]
+                self.assertEqual(stored.get("weekly_reset_count"), weekly)
+                self.assertEqual(stored.get("fable_reset_count"), fable)
 
     def test_old_claude_credit_readings_have_unknown_payment_state(self) -> None:
         login = "fixture@example.invalid"

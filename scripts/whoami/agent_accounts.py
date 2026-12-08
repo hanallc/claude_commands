@@ -490,6 +490,7 @@ class Report:
     problem: str | None = None
     quota_problem: str | None = None
     limit_reset_count: int | None = None
+    fable_reset_count: int | None = field(default=None, kw_only=True)
     limit_reset_expirations: list[datetime] = field(default_factory=list)
     # The 5-hour window, kept out of `quotas`, which hold the weekly ones.
     five_hour: Quota | None = None
@@ -1021,18 +1022,24 @@ def claude_credit_usage(usage: Mapping[str, object]) -> ClaudeCreditUsage:
                              credits_can_pay=ClaudeCreditsCanPay.decode(extra.get("credits_can_pay")))
 
 
-def _claude_fable_reset_count(usage: Mapping[str, object]) -> int | None:
+def _claude_reset_counts(usage: Mapping[str, object]) -> tuple[int | None, int | None]:
+    """Read the normal and Fable reset counts from the grant types."""
     program = _claude_fields(usage.get("cedar_ember"))
     grants = program.get("grants")
     if not isinstance(grants, list):
-        return None
-    total = 0
+        return None, None
+    weekly = fable = 0
     for grant in cast(list[object], grants):
         fields = _claude_fields(grant)
         count = fields.get("resets_left")
-        if fields.get("gives_back_weekly") is True and type(count) is int:
-            total += count
-    return total
+        if type(count) is not int or count < 0:
+            continue
+        kind = fields.get("type")
+        if kind == "weekly":
+            weekly += count
+        elif kind == "full" and fields.get("gives_back_weekly") is True:
+            fable += count
+    return weekly, fable
 
 
 def _checked_claude_usage_reset(value: object) -> datetime | None:
@@ -1196,7 +1203,7 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
         report.five_hour = five_hour
         report.weekly_fable = weekly_fable
         report.claude_credits = claude_credit_usage(usage)
-        report.limit_reset_count = _claude_fable_reset_count(usage)
+        report.limit_reset_count, report.fable_reset_count = _claude_reset_counts(usage)
         if any(quota.label == "Weekly" and quota.remaining_percent is not None for quota in report.quotas):
             report.usage_read_outcome = UsageReadOutcome.OK
         if not any(quota.label == "Weekly" for quota in report.quotas):
