@@ -75,11 +75,24 @@ class CopyGitFailure(RuntimeError):
 def _git(source: Path, *arguments: str, pass_fds: Sequence[int] = (), accepted: tuple[int, ...] = (0,),
          env: Mapping[str, str] | None = None) -> str:
     timeout = build_folders.repository_git_timeout()
+    inherited = (*pass_fds, *build_folders.held_build_folder_descriptors())
+    read_only = build_folders.git_read_only(arguments)
+    git_changes: tuple[Path, ...] | None = () if read_only else None
+    if arguments[0] in {"clean", "read-tree", "update-index"} or arguments[:3] == ("checkout", "--force", "--detach"):
+        try:
+            git_changes = (git_files.locate(source).git_dir,)
+        except git_files.NotACheckout:
+            pass
     try:
-        result = subprocess.run(["git", "-C", str(source), *arguments],
-                                capture_output=True, text=True,
-                                pass_fds=tuple(dict.fromkeys((*pass_fds, *build_folders.held_build_folder_descriptors()))),
-                                timeout=timeout, env=env)
+        with build_folders.checked_git_child(
+            source, () if read_only else (source,), inherited, git_changes=git_changes,
+            read_git=arguments[0] == "ls-tree",
+        ) as (child, descriptors):
+            can_pin = child is not None and not build_folders.git_read_only(arguments) and arguments[0] not in {"worktree", "--git-dir"}
+            if can_pin and child is not None:
+                env = {**(os.environ if env is None else env), **child.environment(), "GIT_WORK_TREE": str(child.work_tree)}
+            result = subprocess.run(["git", "-C", str(source), *arguments], capture_output=True, text=True,
+                                    pass_fds=descriptors, timeout=timeout, env=env)
     except subprocess.TimeoutExpired as error:
         raise CopyGitFailure(f"git {' '.join(arguments)} in {source}: timed out after {timeout:g} seconds") from error
     if result.returncode not in accepted:
@@ -122,10 +135,22 @@ def _persistent_source(source: Path, hold: Callable[[Path], None]) -> Path:
         source = source_checkout(original_path)
 
 
+def _copy_sources(source: Path) -> tuple[Path, tuple[Path, ...], tuple[tuple[Path, int, int], ...]]:
+    paths = [source]
+    repository = _persistent_source(source_checkout(source), paths.append)
+    checkouts = tuple(dict.fromkeys((*paths, repository)))
+    stores: dict[Path, os.stat_result] = {}
+    for path in checkouts:
+        git = git_files.locate(path)
+        stores.update(((git.git_dir, git.git_dir_status), (git.common_dir, git.common_dir_status)))
+    return repository, checkouts, tuple((path, info.st_dev, info.st_ino) for path, info in stores.items())
+
+
 @contextmanager
 def _copy_commit(repository: Path, source: Path, commit: str) -> Generator[None]:
     """Retain one imported commit in the owner repository until the take ends."""
-    if git_files.at(repository).common_dir == git_files.at(source).common_dir:
+    owner = git_files.at(repository)
+    if owner.common_dir == git_files.at(source).common_dir:
         yield
         return
     reference = f"refs/build-copies/take-{uuid4().hex}"
@@ -137,7 +162,12 @@ def _copy_commit(repository: Path, source: Path, commit: str) -> Generator[None]
             raise CopyRepositoryMismatch(repository, source)
         yield
     finally:
-        _ = _git(repository, "update-ref", "-d", reference)
+        names = build_folders.path_change_names((repository, owner.git_dir, owner.common_dir))
+        with build_folders.hold_publication_names(names, wait=True, extend=True):
+            current = git_files.at(repository)
+            if current != owner or not os.path.samestat(current.common_dir_status, owner.common_dir_status):
+                raise CopyGitFailure(f"{repository}: the Git store changed before private ref removal")
+            _ = _git(repository, "update-ref", "-d", reference)
 
 
 _COPY_OUTPUT = ("target", build_folders.COPY_USE_STAMP)
@@ -149,8 +179,8 @@ def _rescue(path: Path, output: Sequence[str] = (), *, reserved: Sequence[str] =
     name = f"{path.name}-{stamp}"
     generated = [path / name for name in (*reserved, *output)]
     try:
-        _ = git_rescue.rescue(path, name, generated=generated,
-                             pass_fds=build_folders.held_build_folder_descriptors())
+        with build_folders.child_publication_descriptors((), build_folders.held_build_folder_descriptors()) as descriptors:
+            _ = git_rescue.rescue(path, name, generated=generated, pass_fds=descriptors)
     except git_rescue.RescueError as error:
         if "status" not in error.command or "index" not in error.stderr:
             raise
@@ -161,8 +191,8 @@ def _rescue(path: Path, output: Sequence[str] = (), *, reserved: Sequence[str] =
         try:
             descriptor = build_folders.build_folder_lock_fd(path)
             _ = _git(path, "read-tree", "HEAD", pass_fds=(descriptor,))
-            _ = git_rescue.rescue(path, name, generated=generated,
-                                 pass_fds=build_folders.held_build_folder_descriptors())
+            with build_folders.child_publication_descriptors((), build_folders.held_build_folder_descriptors()) as descriptors:
+                _ = git_rescue.rescue(path, name, generated=generated, pass_fds=descriptors)
         except BaseException:
             _ = saved_index.replace(index)
             raise
@@ -285,43 +315,64 @@ def _copy_order(parent: Path) -> Generator[int]:
 
 @contextmanager
 def take_copy(source: Path, commit: str, *, showrunner: str, unit: str, work: str,
-              purpose: str, selection: CopySelection = LOWEST_FREE_COPY) -> Generator[LeasedCopy]:
+              purpose: str, selection: CopySelection = LOWEST_FREE_COPY,
+              hold_command: bool = False) -> Generator[LeasedCopy]:
     """Take the assigned number or the first free copy."""
-    with ExitStack() as sources, ExitStack() as unit_claim:
-        def hold_source(path: Path) -> None:
-            for descriptor in sources.enter_context(build_folders.git_source_claims(path)):
-                _ = sources.enter_context(build_folders.inherit_build_lock(descriptor))
-
-        try:
-            hold_source(source)
-            repository = _persistent_source(source_checkout(source), hold_source)
-            if repository != source:
-                hold_source(repository)
-        except build_folders.BuildFolderClaimHeld as error:
-            raise build_folders.CopySourceBusy(str(error)) from error
+    with ExitStack() as mac_group:
+        selection_before = _copy_sources(source)
+        repository, paths, stores = selection_before
         name = build_folders.repo_word(repository)
-        floor = sources.enter_context(build_folders.mac_numbered_copy_lease(name))
+        floor = mac_group.enter_context(build_folders.mac_numbered_copy_lease(name))
         revision = _git(source, "rev-parse", "--verify", "--end-of-options", f"{commit}^{{commit}}")
-        if _git(source, "ls-tree", revision, "--", "target", build_folders.COPY_USE_STAMP):
-            raise CopyGitFailure(f"{revision}: the commit tracks a reserved copy path")
         parent = build_folders.unit_folder(name, unit)
         checkout = build_folders.CopyCheckout(repository, revision)
         numbers = (selection.number,) if isinstance(selection, ExactCopyRequest) else _copy_order(parent)
-        _ = sources.enter_context(_copy_commit(repository, source, revision))
-        _ = unit_claim.enter_context(build_folders.unit_allocation_lock(parent, exclusive=False))
+
         for number in numbers:
             spec = build_folders.BuildFolderSpec(kind="copy", parent=build_folders.build_root(),
                 suffix_length=0, repository=name, number=number, showrunner=showrunner, unit=unit,
                 work=work, purpose=purpose, copy_checkout=checkout, machine=host_name())
             candidate = build_folders.build_folder_path(spec)
-            with ExitStack() as held:
+            with (ExitStack() as imported, ExitStack() as publication, ExitStack() as source_publication,
+                  ExitStack() as held, ExitStack() as unit_claim):
                 try:
+                    checkout_names = build_folders.checkout_publication_names(candidate)
+                    _ = publication.enter_context(build_folders.hold_publication_names(checkout_names, extend=True))
+                    if build_folders.checkout_publication_names(candidate) != checkout_names:
+                        continue
+                    try:
+                        _ = source_publication.enter_context(build_folders.hold_path_changes(
+                            (*paths, *(path for path, _, _ in stores))))
+                    except build_folders.PublicationNameHeld as error:
+                        raise build_folders.CopySourceBusy(str(error)) from error
+                    if _copy_sources(source) != selection_before:
+                        raise build_folders.CopySourceBusy(f"{source}: the copy source changed")
+                    try:
+                        for path in paths:
+                            for descriptor in held.enter_context(build_folders.git_source_claims(path)):
+                                _ = held.enter_context(build_folders.inherit_build_lock(descriptor))
+                    except build_folders.BuildFolderClaimHeld as error:
+                        raise build_folders.CopySourceBusy(str(error)) from error
+                    if _copy_sources(source) != selection_before:
+                        raise build_folders.CopySourceBusy(f"{source}: the copy source changed")
+                    if _git(source, "ls-tree", revision, "--", "target", build_folders.COPY_USE_STAMP):
+                        raise CopyGitFailure(f"{revision}: the commit tracks a reserved copy path")
+                    _ = imported.enter_context(_copy_commit(repository, source, revision))
+                    try:
+                        _ = unit_claim.enter_context(build_folders.unit_allocation_lock(parent, exclusive=False))
+                    except BlockingIOError as error:
+                        raise build_folders.CopySourceBusy(str(error)) from error
                     claims = held.enter_context(build_folders.build_folder_creation(candidate))
                     for claim in claims:
                         _ = held.enter_context(build_folders.inherit_build_lock(claim))
                     path = held.enter_context(build_folders.copy_build_folder(spec))
                 except build_folders.CopySourceBusy:
                     raise
+                except build_folders.PublicationNameHeld as error:
+                    candidate_keys = build_folders.publication_keys(build_folders.publication_names((candidate,)))
+                    if not any(key.contains(error.key) for key in candidate_keys):
+                        raise build_folders.CopySourceBusy(f"{error}. Rerun when idle") from error
+                    continue
                 except build_folders.BuildFolderClaimHeld as error:
                     if error.path != candidate and error.path != candidate.resolve():
                         raise
@@ -351,6 +402,9 @@ def take_copy(source: Path, commit: str, *, showrunner: str, unit: str, work: st
                          f"--exclude=/{build_folders.COPY_USE_STAMP}")
                 target.mkdir(exist_ok=True)
                 build_folders.record_numbered_copy_source(path, repository, revision)
+                source_publication.close()
+                if not hold_command:
+                    publication.close()
                 yield LeasedCopy(path, name, number, MappingProxyType({
                     "CARGO_TARGET_DIR": str(target), "CARGO_BUILD_BUILD_DIR": str(target),
                     build_folders.NUMBERED_COPY_LOCK_ENV: str(descriptor),
@@ -365,9 +419,8 @@ def limit_copy_size(copy: LeasedCopy, limit: int) -> None:
     """Discard Cargo output when a held copy exceeds its size limit."""
     size = _size(copy.path)
     if size > limit:
-        if not build_folders.reset_numbered_copy_cargo(copy.path):
+        if not build_folders.reset_numbered_copy_cargo(copy.path, recreate=True):
             raise BlockingIOError(f"{copy.cargo_dir}: the build output or a child lease is held")
-        copy.cargo_dir.mkdir()
         print(f"copies: {copy.path} was {size / 2**30:g} GiB, over its {limit / 2**30:g} GiB limit. "
               + "The maker deleted its Cargo output.")
 
@@ -581,6 +634,16 @@ class ClaimedBuildFolder:
     missing_alternates: frozenset[Path]
 
 
+def _copy_publication_names(path: Path, root: Path, parent: build_folders.AuthorizedRemovalParent | None,
+                            ) -> tuple[build_folders.PublicationName, ...]:
+    location = path.resolve() if parent is None else parent.canonical(path)
+    original = build_folders.PublicationName(root.resolve(), location)
+    record = build_folders.numbered_copy_record(path, parent=parent)
+    if isinstance(record, build_folders.NumberedCopyRemovalPending) and record.checkout_stage is not None:
+        return original, build_folders.PublicationName(original.root, location.with_name(record.checkout_stage.name))
+    return (original,)
+
+
 @contextmanager
 def _claim_unused_folder(path: Path, root: Path, *, snapshot: BorrowerIndex | None = None,
                          parent: build_folders.AuthorizedRemovalParent | None = None) -> Generator[ClaimedBuildFolder]:
@@ -593,6 +656,11 @@ def _claim_unused_folder(path: Path, root: Path, *, snapshot: BorrowerIndex | No
                 numbered = isinstance(parent.form(path), build_folders.BuildCopy)
                 if not numbered or not stat.S_ISDIR(parent.check_entry(path.name).st_mode):
                     raise BuildFolderInUse(f"{path}: the numbered copy cannot be verified")
+            if numbered:
+                _ = claim.enter_context(build_folders.hold_publication_names(
+                    _copy_publication_names(path, root, parent)))
+                if parent is not None:
+                    parent.recheck(path)
             _ = claim.enter_context(build_folders.build_folder_claim_lock(
                 path, root, exclusive=True, create=snapshot is None))
             keep = build_folders.copy_keep_file(path)
@@ -762,7 +830,9 @@ def _finish_saved_removal(path: Path, *, parent: build_folders.AuthorizedRemoval
     if not isinstance(record, build_folders.NumberedCopyRemovalPending):
         return KeptCopy(path, f"{path}: the copy records remain without a saved removal")
     try:
-        with build_folders.build_folder_claim_lock(path, parent.build_root, exclusive=True):
+        names = _copy_publication_names(path, parent.build_root, parent)
+        with (build_folders.hold_publication_names(names),
+              build_folders.build_folder_claim_lock(path, parent.build_root, exclusive=True)):
             completed = build_folders.NumberedRegistrationRemoval.REMOVED
             if record.registration is not completed or record.checkout_stage is not None:
                 with (build_folders.folder_removal_lease(path, wait=False, create=True, transient_lock=True,
@@ -821,8 +891,10 @@ def _remove_worktree_entry(copy: build_folders.NumberedCopySource, parent: build
         raise BuildFolderInUse(f"{copy.path}: the original copy path is not free")
     info = os.fstat(registration.directory)
     source = parent.canonical(copy.path)
+    stage = build_folders.removal_stage_path(entry)
 
     with (registration.enclosing_parent() as enclosing,
+          build_folders.hold_removal_names(entry, enclosing, stage),
           build_folders.git_directory_lock(entry, exclusive=True, checked=registration)):
         if not build_folders.may_remove_folder_tree(entry):
             raise BuildFolderGuardRefusal(f"{entry}: the Git worktree entry changed or is protected")
@@ -848,7 +920,7 @@ def _remove_worktree_entry(copy: build_folders.NumberedCopySource, parent: build
             tree.remove()
 
         if not build_folders.remove_build_folder(entry, parent=enclosing, expected=info, wait=False, transient_lock=True,
-                                                 before_stage=prepare, delete=delete):
+                                                 before_stage=prepare, delete=delete, reserved_stage=stage):
             raise BuildFolderInUse(f"{entry}: the Git worktree entry could not be removed")
         enclosing.check_current(entry)
         status = os.fstat(registration.directory)
@@ -860,7 +932,11 @@ def _remove_worktree_entry(copy: build_folders.NumberedCopySource, parent: build
 def _recover_worktree_entry(copy: build_folders.NumberedCopySource, parent: build_folders.AuthorizedRemovalParent,
                             saved: build_folders.SavedRegistrationRemoval) -> None:
     entry = copy.git_directory
-    with build_folders.hold_numbered_copy_worktrees(copy) as worktrees:
+    stage = saved.stage.path_for(entry)
+    if stage is None:
+        raise build_folders.RemovalTreeChanged(f"{entry}: invalid Git registration stage")
+    with (build_folders.hold_numbered_copy_worktrees(copy) as worktrees,
+          build_folders.hold_removal_names(entry, worktrees, stage)):
         if build_folders.CopyDirectoryIdentity.from_stat(os.fstat(worktrees.directory)) != saved.worktrees:
             raise build_folders.RemovalTreeChanged(f"{entry.parent}: the saved worktrees directory changed")
         parent.check_current(copy.path)
@@ -979,12 +1055,19 @@ def remove_numbered_copy(path: Path, *, unused_before: float | Literal["any age"
     with ExitStack() as opened:
         if parent is None:
             parent = opened.enter_context(build_folders.authorized_removal_parent(path))
+        try:
+            _ = opened.enter_context(build_folders.hold_publication_names(
+                _copy_publication_names(path, parent.build_root, parent)))
+            parent.recheck(path)
+        except (OSError, ValueError) as error:
+            raise BuildFolderInUse(f"{path}: {error}") from error
         def verify_owner() -> None:
             if require_owner is not None:
                 require_owner(build_folders.folder_lease_fields(path, parent=parent))
 
         def log_pair(path: Path) -> None:
             verify_owner()
+            _require_no_staff_home(parent.canonical(path), parent.build_root)
             if not sweeping:
                 _record_copy_removal(path)
 
@@ -1174,7 +1257,8 @@ def main(argv: Sequence[str]) -> int:
         command = command[1:]
     try:
         with take_copy(cast(Path, args.source), cast(str, args.commit), showrunner=cast(str, args.showrunner),
-                       unit=cast(str, args.unit), work=cast(str, args.work), purpose=cast(str, args.purpose)) as copy:
+                       unit=cast(str, args.unit), work=cast(str, args.work), purpose=cast(str, args.purpose),
+                       hold_command=bool(command)) as copy:
             if not command:
                 print(copy.path, flush=True)
                 _ = sys.stdin.read(1)
@@ -1183,7 +1267,8 @@ def main(argv: Sequence[str]) -> int:
             environment = {**os.environ, **copy.env, "BUILD_FOLDER": str(copy.path),
                            "BUILD_FOLDER_LOCK_FD": str(descriptor)}
             return build_folders.run_build_command(command, path=copy.path, environment=environment,
-                                                   pass_fds=build_folders.held_build_folder_descriptors())
+                pass_fds=build_folders.held_build_folder_descriptors(),
+                publication=build_folders.command_publication_hold((copy.path,)))
     except (OSError, ValueError, CopyGitFailure, subprocess.SubprocessError) as error:
         print(f"copies: {error}", file=sys.stderr)
         return 1

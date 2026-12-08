@@ -5,6 +5,7 @@ import fcntl
 import io
 import json
 import os
+import re
 import select
 import shutil
 import subprocess
@@ -13,15 +14,18 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import cast, override
+from typing import ClassVar, cast, override
 from unittest import mock
+from uuid import uuid4
 
 from scripts.agents.remote import local_machine
-from scripts.lib import build_copies, build_folders, conf, finished_output, machines, removal_guard
+from scripts.build_hold import cargo_folder
+from scripts.lib import build_copies, build_folder_lock, build_folders, conf, finished_output, git_files, machines, removal_guard
 from scripts.lib.build_copies_test_support import interrupt_copy_after_staging, private_copy_config, record_legacy_worktree
-from scripts.lib.git_test_support import commit_repository
+from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
 from scripts.lint import sweep, tmp_sweep
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -29,7 +33,7 @@ from scripts.lint.test_removal_bwrap import CANARY
 from scripts.mac_test import floor_claims
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
-from scripts.worktree import finished_worktrees
+from scripts.worktree import finished_worktrees, worktrees
 
 # This exceeds the highest assignable PID on Linux and macOS.
 FIRST_FIXTURE_PID = 2**22
@@ -125,6 +129,58 @@ class FinishedFolderTests(unittest.TestCase):
         with build_folders.folder_removal_lease(path, create=True):
             pass
         return source, path
+
+    def test_nested_sessions_and_producers_protect_verified_main_output_without_a_link(self) -> None:
+        checkout = self.base / "proof-main"
+        checkout.mkdir()
+        _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, timeout=30)
+        _ = subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin",
+                            "git@example.invalid:group/proof.git"], check=True, timeout=30)
+        config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
+        _ = write_config_fixture(config, f"roots.workspace={self.worktrees}\nmain_checkout.proof={checkout}\n")
+        main = self.build / "proof/main"
+        main.mkdir(parents=True)
+        (main / build_folders.COPY_USE_STAMP).touch()
+        os.utime(main / build_folders.COPY_USE_STAMP, (0, 0))
+        launch = checkout / "subdir"
+        launch.mkdir()
+        self.assertEqual(cargo_folder.assigned_output(launch), cargo_folder.LinkedOutput(main))
+        home = staff.SessionHome(self.base)
+        for kind in ("session", "producer"):
+            with self.subTest(kind=kind):
+                identity = str(uuid4())
+                if kind == "session":
+                    _ = staff.create_session("root-fixture", identity,
+                                            staff.SessionLaunchFolder(local_machine(), launch), home)
+                else:
+                    _ = staff.ensure("producer", name="producer-fixture", runtime_id=identity,
+                                     worktree=staff.PresentWorktree(local_machine(), launch))
+                self.assertIn(build_folders.PublicationName(self.build, main),
+                              build_folders.checkout_publication_names(launch))
+                self.assertEqual(finished_output.staff_home_output_use(main, self.build),
+                                 finished_output.STAFF_HOME_OUTPUT)
+                self.assertNotIn(f"{main} (sweep, expired build folder)", self.sweep())
+                self.assertFalse((checkout / "target").exists())
+                _ = Path(os.environ["STAFF_FILE"]).write_text(staff.StaffSnapshot(()).encode())
+
+    def test_nested_session_holds_and_protects_both_target_links(self) -> None:
+        checkout = self.base / "unregistered-checkout"
+        checkout.mkdir()
+        _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, timeout=30)
+        launch = checkout / "subdir"
+        launch.mkdir()
+        for directory, name in ((checkout, "checkout-target"), (launch, "launch-target")):
+            path = output(self.build, name)
+            (directory / "target").symlink_to(path, target_is_directory=True)
+        names = build_folders.checkout_publication_names(launch)
+        _ = staff.create_session("nested-fixture", str(uuid4()),
+                                 staff.SessionLaunchFolder(local_machine(), launch), staff.SessionHome(self.base))
+        for name in ("checkout-target", "launch-target"):
+            with self.subTest(link=name):
+                path = self.build / "proof/unit" / name
+                self.assertIn(build_folders.PublicationName(self.build, path), names)
+                self.assertEqual(finished_output.staff_home_output_use(path, self.build),
+                                 finished_output.STAFF_HOME_OUTPUT)
 
     def test_expired_output_with_a_live_child_cwd_stays(self) -> None:
         _source, path = self.old_output()
@@ -251,9 +307,9 @@ class FinishedFolderTests(unittest.TestCase):
         source, path = self.old_output()
         mac = next(machine for machine in machines.workstations() if machine.platform == "darwin")
         hostname = next(name for name in mac.host_names if name.casefold() != mac.alias.casefold())
-        self.register_home(source, mac.alias)
         with (mock.patch("scripts.agents.remote.local_machine", return_value=hostname),
               mock.patch.object(tmp_sweep, "removal_process_paths", return_value=tmp_sweep.ProcessUsesKnown([]))):
+            self.register_home(source, mac.alias)
             self.assertNotIn(f"{path} (sweep, expired build folder)", self.sweep())
 
     def register_home(self, source: Path, machine: str) -> None:
@@ -286,6 +342,26 @@ class FinishedFolderTests(unittest.TestCase):
         self.assertNotIn(str(path), self.sweep())
         self.assertEqual(self.assessed, [])
 
+    def test_missing_git_directory_refuses_removal_for_a_nested_staff_home(self) -> None:
+        source, recorded = self.old_output("recorded")
+        (source / "target").unlink()
+        checkout = self.base / "legacy-home"
+        _ = record_legacy_worktree(self.base, checkout, recorded)
+        launch = checkout / "nested"
+        launch.mkdir()
+        self.register_home(launch, local_machine())
+        self.move_git_directory(checkout)
+        _, unrelated = self.old_output("unrelated")
+        for path in (recorded, unrelated):
+            self.assertIn("is missing", finished_output.staff_home_output_use(path, self.build))
+        with redirect_stderr(errors := io.StringIO()):
+            self.assertNotIn("expired build folder", self.sweep())
+        self.assertIn(f"{checkout / '.git'}:", errors.getvalue())
+
+    def move_git_directory(self, checkout: Path) -> None:
+        directory = git_files.at(checkout).git_dir
+        _ = directory.rename(self.base / "saved-git-directory")
+
     def test_stale_assignment_keeps_output(self) -> None:
         source, path = self.old_output()
         (source / "target").unlink()
@@ -311,6 +387,110 @@ class FinishedFolderTests(unittest.TestCase):
         for path in paths:
             self.assertNotIn(str(path), report)
         self.assertEqual(self.assessed, [])
+
+    def checkout_with_different_origin(self) -> tuple[Path, Path, Path]:
+        recorded_source, recorded = self.old_output()
+        expected_source, expected = self.old_output(repo="other")
+        for source in (expected_source, recorded_source):
+            (source / "target").unlink()
+            source.rmdir()
+        checkout = self.base / "legacy-home"
+        record = record_legacy_worktree(self.base, checkout, recorded)
+        sibling = self.base / "sibling"
+        _ = (self.base / "legacy-origin.gitconfig").write_text(
+            '[url "https://example.invalid/other.git"]\n\tinsteadOf = https://example.invalid/proof.git\n',
+            encoding="utf-8",
+        )
+        environment = fixture_git_environment(self.base)
+        for arguments in (
+            ("worktree", "add", "-b", "sibling", str(sibling), record.base),
+            ("config", "includeIf.onbranch:legacy.path", str(self.base / "legacy-origin.gitconfig")),
+        ):
+            _ = subprocess.run(["git", "-C", record.repo, *arguments], check=True,
+                               capture_output=True, timeout=30, env=environment)
+        self.assertEqual(git_files.at(checkout).common_dir, git_files.at(sibling).common_dir)
+        self.assertEqual(build_folders.repo_word(sibling), "proof")
+        self.assertEqual(build_folders.repo_word(checkout), "other")
+        return checkout, recorded, expected
+
+    def test_missing_git_directory_refuses_removal_with_different_checkout_origins(self) -> None:
+        checkout, recorded, expected = self.checkout_with_different_origin()
+        self.register_home(checkout, local_machine())
+        for path in (expected, recorded):
+            self.assertEqual(finished_output.staff_home_output_use(path, self.build),
+                             finished_output.STAFF_HOME_OUTPUT)
+
+        self.move_git_directory(checkout)
+        for path in (expected, recorded):
+            reason = finished_output.staff_home_output_use(path, self.build)
+            self.assertIn(f"{checkout / '.git'}:", reason)
+            self.assertIn("is missing", reason)
+        self.assertEqual(finished_output.recorded_output_names(checkout), (recorded,))
+        with redirect_stderr(errors := io.StringIO()):
+            self.assertNotIn("expired build folder", self.sweep())
+        self.assertIn(f"{checkout / '.git'}:", errors.getvalue())
+
+    def test_missing_git_directory_refuses_adoption_after_final_output_check(self) -> None:
+        checkout, recorded, expected = self.checkout_with_different_origin()
+
+        def lose_git_directory() -> None:
+            self.move_git_directory(checkout)
+            self.assertEqual(finished_output.recorded_output_names(checkout), (recorded,))
+
+        self.assert_adoption_refused_after_final_output_check(checkout, expected, lose_git_directory)
+
+    def test_missing_git_directory_refuses_main_checkout_adoption_after_final_output_check(self) -> None:
+        checkout = self.base / "proof-main"
+        _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, timeout=30)
+        _ = subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin",
+                            "https://example.invalid/proof.git"], check=True, timeout=30)
+        host = conf.local_host_key_name()
+        _ = write_config_fixture(conf.path("build_folders"), f"main_checkout.proof.{host}={checkout}\n")
+        expected = self.build / "proof/main"
+        (expected / "debug").mkdir(parents=True)
+        _ = (expected / "debug/output").write_text(CANARY)
+        with build_folders.folder_removal_lease(expected, create=True):
+            pass
+        launch = checkout / "nested"
+        launch.mkdir()
+        self.assertEqual(finished_output.recorded_output_names(launch), (expected,))
+
+        def lose_git_directory() -> None:
+            self.move_git_directory(checkout)
+            _ = (checkout / ".git").write_text("gitdir: ../missing-main-git\n")
+            self.assertEqual(finished_output.recorded_output_names(launch), ())
+
+        self.assert_adoption_refused_after_final_output_check(launch, expected, lose_git_directory)
+
+    def assert_adoption_refused_after_final_output_check(self, checkout: Path, expected: Path,
+                                                        lose_git_directory: Callable[[], None]) -> None:
+        row = fixture_member("producer", name="adopter")
+        location = staff.PresentWorktree(local_machine(), checkout)
+        host = conf.local_host_key_name()
+        templates = f"{self.build}/<repo>/<unit>/<short> {self.build}/<repo>/main"
+        _ = write_config_fixture(conf.path("build_folders"), f"removal.path_templates.{host}={templates}\n")
+        names = removal_guard.KnownNames(frozenset({"other", "proof"}), frozenset({"unit"}))
+        guard = removal_guard.read(build_top=self.build, names=names,
+                                   mount_reader=lambda: (Path("/"), self.build))
+        plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+        _ = finished_output.check_whole_folder(guard, expected, plan, "idle build folder",
+                                               check_use=lambda path, guard: "")
+
+        def adopt() -> staff.StaffRow:
+            return staff.set_worktree(row.id, location, expected=row.worktree)
+
+        with (ThreadPoolExecutor(1) as tasks,
+              mock.patch.object(build_folders, "_probe_timing", return_value=build_folder_lock.NO_WAIT)):
+            def after_staff_check(_path: Path, _guard: removal_guard.RemovalGuard) -> str:
+                lose_git_directory()
+                with self.assertRaisesRegex(staff.StaffRefused, "is missing"):
+                    _ = tasks.submit(adopt).result(timeout=5)
+                return "keep the output for inspection"
+
+            result = finished_output.remove_listed_output(plan.rows[expected], guard, check_use=after_staff_check)
+        self.assertEqual(result, removal_guard.Kept("keep the output for inspection"))
+        self.assertEqual(staff.by_id(row.id), row)
+        self.assertEqual((expected / "debug/output").read_text(), CANARY)
 
     def test_output_adopted_after_listing_stays(self) -> None:
         (self.worktrees / "proof").mkdir(parents=True)
@@ -543,6 +723,34 @@ class FinishedWorktreeTests(unittest.TestCase):
         records = "".join(path.read_text() for path in (self.base / "buildlog").rglob("*.jsonl"))
         self.assertIn('"finished worktree"', records)
 
+    def ignore(self, *patterns: str) -> Path:
+        exclude = self.source / ".git/info/exclude"
+        exclude.parent.mkdir(exist_ok=True)
+        with exclude.open("a", encoding="utf-8") as output:
+            _ = output.write("".join(f"{pattern}\n" for pattern in patterns))
+        return self.workspace / "proof/unit/landed"
+
+    def test_remove_mode_keeps_a_worktree_with_an_ignored_file_that_no_tool_makes_again(self) -> None:
+        landed = self.ignore("handoff.md")
+        _ = (landed / "handoff.md").write_text(CANARY)
+        printed = self.sweep("remove")
+        self.assertNotIn(f"removed worktree {str(landed)!r}", printed)
+        self.assertNotIn(f"{landed} (sweep, finished worktree)", printed)
+        self.assertEqual((landed / "handoff.md").read_text(), CANARY)
+        self.assertEqual(worktrees.ignored_files_check(landed),
+                         worktrees.Kept(landed, "ignored files that only the worktree holds: handoff.md"))
+
+    def test_remove_mode_removes_a_worktree_with_only_regenerated_ignored_files(self) -> None:
+        landed = self.ignore("__pycache__/", ".pytest_cache/", ".direnv/", "/target")
+        for folder in ("scripts/__pycache__", ".pytest_cache", ".direnv"):
+            (landed / folder).mkdir(parents=True)
+            _ = (landed / folder / "cache").write_text("cache")
+        (landed / "target").symlink_to(self.base / "output")
+        self.assertIsInstance(worktrees.ignored_files_check(landed), worktrees.Clean)
+        printed = self.sweep("remove")
+        self.assertIn(f"removed worktree {str(landed)!r}", printed)
+        self.assertFalse(landed.exists())
+
     def test_remove_mode_keeps_a_worktree_that_became_a_unit_home_after_the_list(self) -> None:
         units = self.workspace / "proof/unit"
         listed = sweep.finished_worktree_rows
@@ -559,6 +767,32 @@ class FinishedWorktreeTests(unittest.TestCase):
             printed = self.sweep("remove")
         self.assertIn(f"kept {str(units / 'landed')!r}: it is no longer a finished worktree", printed)
         self.assertTrue((units / "landed/.git").exists())
+
+    def test_checkout_adoption_after_the_final_read_conflicts_with_removal(self) -> None:
+        from scripts.worktree import worktrees
+
+        path = self.workspace / "proof/unit/landed"
+        row = next(row for row in staff.snapshot().rows if row.kind == "unit")
+        git = worktrees.git
+        observed = False
+
+        def adopt() -> None:
+            _ = staff.set_worktree(row.id, staff.PresentWorktree(local_machine(), path), expected=row.worktree)
+
+        with (ThreadPoolExecutor(1) as tasks,
+              mock.patch.object(build_folders, "_probe_timing", return_value=build_folder_lock.NO_WAIT)):
+            def call_git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+                nonlocal observed
+                if args == ("worktree", "remove", str(path)):
+                    with self.assertRaises(build_folders.PublicationNameHeld):
+                        tasks.submit(adopt).result(timeout=5)
+                    observed = True
+                return git(repo, *args, check=check)
+
+            with mock.patch.object(worktrees, "git", side_effect=call_git):
+                printed = self.sweep("remove")
+        self.assertTrue(observed, printed)
+        self.assertFalse(path.exists())
 
 
     def test_repository_sweep_keeps_a_home_recorded_through_a_symlink_in_remove_mode(self) -> None:
@@ -582,6 +816,8 @@ class FinishedWorktreeTests(unittest.TestCase):
 
 
 class FinishedNumberedCopyTests(unittest.TestCase):
+    # The bubblewrap test clears this flag, so its inner run uses the real process check.
+    fixed_process_check: ClassVar[bool] = True
     root: Path = Path()
     source: Path = Path()
     settings: Path = Path()
@@ -601,8 +837,9 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         staff_file = self.root / "staff.json"
         _ = staff_file.write_text(staff.StaffSnapshot(()).encode())
         _ = self.enterContext(isolated_staff_file(staff_file, {}))
-        _ = self.enterContext(mock.patch.object(
-            tmp_sweep, "removal_process_paths", return_value=tmp_sweep.ProcessUsesKnown([])))
+        if self.fixed_process_check:
+            _ = self.enterContext(mock.patch.object(
+                tmp_sweep, "removal_process_paths", return_value=tmp_sweep.ProcessUsesKnown([])))
         _ = self.enterContext(private_mac_process_reads())
         self.source = self.root / "proof"
         self.source.mkdir()
@@ -630,6 +867,72 @@ class FinishedNumberedCopyTests(unittest.TestCase):
 
     def records(self) -> str:
         return "".join(path.read_text() for path in (self.root / "buildlog").rglob("*.jsonl"))
+
+    def test_adoption_during_child_lease_scan_keeps_copy(self) -> None:
+        path = self.idle_copy(1)
+        scan = build_folders.hold_child_leases
+        location = staff.PresentWorktree(local_machine(), path)
+        row = fixture_member("producer", name="adopter")
+
+        def adopt() -> staff.StaffRow:
+            return staff.set_worktree(row.id, location, expected=row.worktree)
+
+        _ = write_config_fixture(self.settings, "removal.mode=remove\n")
+        with (ThreadPoolExecutor(1) as tasks,
+              mock.patch.object(build_folders, "_probe_timing", return_value=build_folder_lock.NO_WAIT)):
+            def adopt_after_scan(*args: object, **kwargs: object) -> build_folders.RemovalLockHeld:
+                _ = cast(Callable[..., object], scan)(*args, **kwargs)
+                with self.assertRaises(build_folders.PublicationNameHeld):
+                    _ = tasks.submit(adopt).result(timeout=5)
+                return build_folders.RemovalLockHeld(path / "fixture.lock")
+
+            with (mock.patch.object(build_folders, "hold_child_leases", side_effect=adopt_after_scan),
+                  self.assertRaisesRegex(build_copies.BuildFolderInUse, "a lease lock or owner is active")):
+                _ = build_copies.remove_numbered_copy(path)
+        self.assertEqual(staff.by_id(row.id), row)
+        self.assertEqual(adopt().worktree, location)
+        with self.assertRaisesRegex(build_copies.BuildFolderInUse, finished_output.STAFF_HOME_OUTPUT):
+            _ = build_copies.remove_numbered_copy(path)
+        self.assertTrue(path.is_dir())
+
+    def test_adoption_after_final_read_waits_for_removal_lease(self) -> None:
+        path = self.idle_copy(1)
+        row = fixture_member("producer", name="adopter")
+        snapshot = staff.authority_snapshot
+
+        def try_to_adopt() -> None:
+            _ = staff.set_worktree(row.id, staff.PresentWorktree(local_machine(), path), expected=row.worktree)
+
+        with (ThreadPoolExecutor(1) as tasks,
+              mock.patch.object(build_folders, "_probe_timing", return_value=build_folder_lock.NO_WAIT)):
+            def read_staff() -> staff.StaffSnapshot:
+                current = snapshot()
+                with self.assertRaises(build_folders.PublicationNameHeld):
+                    tasks.submit(try_to_adopt).result(timeout=5)
+                return current
+
+            _ = write_config_fixture(self.settings, "removal.mode=remove\n")
+            with mock.patch.object(staff, "authority_snapshot", side_effect=read_staff) as final_read:
+                _ = build_copies.remove_numbered_copy(path)
+            final_read.assert_called()
+        self.assertEqual(staff.by_id(row.id), row)
+        self.assertFalse(path.exists())
+
+    def test_incomplete_authority_keeps_the_saved_copy_and_stage(self) -> None:
+        original = self.idle_copy(1)
+        path = self.idle_copy(2)
+        stage = interrupt_copy_after_staging(path)
+        fields = {"schema": 2, "rows": [{"id": str(uuid4()), "kind": "future"}]}
+        _ = Path(os.environ["STAFF_FILE"]).write_text(json.dumps(fields))
+        self.assertIs(staff.authority_snapshot().completeness, staff.StaffCompleteness.INCOMPLETE)
+        _ = write_config_fixture(self.settings, "removal.mode=remove\n")
+        for candidate in (original, path):
+            with self.subTest(path=candidate):
+                with self.assertRaisesRegex(build_copies.BuildFolderInUse, "staff authority snapshot is incomplete"):
+                    _ = build_copies.remove_numbered_copy(candidate)
+        self.assertTrue(original.is_dir())
+        self.assertTrue(stage.is_dir())
+        self.assertIsInstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending)
 
     def test_report_lists_an_idle_numbered_copy_without_removing_it(self) -> None:
         path = self.idle_copy(1)
@@ -684,6 +987,33 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertEqual((path / "source.txt").read_bytes(), before[0])
         self.assertEqual(build_folders.lease_path(path).read_bytes(), before[1])
         self.assertNotIn('"copy release"', self.records())
+
+    def test_remove_mode_gives_a_removed_copy_no_kept_verdict_and_no_manual_row(self) -> None:
+        path = self.idle_copy(1)
+        status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertIn(f"listed for removal: {path} (sweep, expired build folder)\n", printed)
+        self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
+        self.assertNotIn(f"kept for a manual removal list: {path}", printed)
+        self.assertNotIn(f"kept {str(path)!r}", printed)
+        lists = list((self.root / removal_guard.LIST_DIRECTORY).glob("*.jsonl"))
+        self.assertEqual(len(lists), 1)
+        self.assertNotIn(str(path), lists[0].read_text())
+
+    def test_a_second_sweep_stops_while_one_runs(self) -> None:
+        path = self.idle_copy(1)
+        lock_path = tmp_sweep.state_dir() / "unused-folders.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a") as running:
+            fcntl.flock(running, fcntl.LOCK_EX)
+            status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertEqual(printed, "lint sweep: another unused-folder sweep runs; this sweep stops\n")
+        self.assertTrue(path.is_dir())
+        self.assertNotIn('"copy release"', self.records())
+        status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertFalse(path.exists())
 
     def test_remove_mode_removes_an_idle_numbered_copy_and_records_it(self) -> None:
         path = self.idle_copy(1)
@@ -889,6 +1219,9 @@ import unittest
 
 sys.path.insert(0, sys.argv.pop(1))
 os.environ["PATH"] = sys.argv.pop(1) + os.pathsep + os.environ["PATH"]
+from scripts.lint.test_sweep_finished import FinishedNumberedCopyTests
+
+FinishedNumberedCopyTests.fixed_process_check = False
 unittest.main(module=None)
 """,
             str(LINUX_CHECKOUT), str(Path(git).resolve().parent),
@@ -930,6 +1263,14 @@ BUSY = {
 }
 
 
+def set_removal_mode(settings: Path, mode: str) -> None:
+    """Set the removal mode in a sandbox copy of the settings, whatever the live value is."""
+    text, count = re.subn(r"(?m)^removal\.mode=.*$", f"removal.mode={mode}", settings.read_text())
+    if count != 1:
+        raise AssertionError(f"{settings} has {count} removal.mode lines, not one")
+    _ = settings.write_text(text)
+
+
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class FinishedFolderProofTests(unittest.TestCase):
     def run_sweep(self, mode: str) -> tuple[RemovalSandbox, dict[str, Path], str]:
@@ -937,10 +1278,7 @@ class FinishedFolderProofTests(unittest.TestCase):
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-finished-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
-        settings = sandbox.host_path(sandbox.home / "config/build_folders.conf")
-        text = settings.read_text()
-        self.assertIn("\nremoval.mode=report\n", text)
-        _ = settings.write_text(text.replace("\nremoval.mode=report\n", f"\nremoval.mode={mode}\n"))
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), mode)
         outside = sandbox.outside.read_bytes()
         build = sandbox.host_path(Path("/build"))
         sandbox.host_path(sandbox.home / "worktrees/proof/unit/merged").mkdir(parents=True)
@@ -999,6 +1337,7 @@ class FinishedFolderProofTests(unittest.TestCase):
 
 
 WORKTREE_PROOF = """
+import fcntl
 import os
 from pathlib import Path
 import subprocess
@@ -1030,8 +1369,16 @@ for name in ("landed", "changed", "fresh"):
 git(units / "landed", "commit", "-q", "--allow-empty", "-m", "Land the work")
 git(units / "landed", "push", "-q", "origin", "HEAD:main")
 (units / "changed/new.txt").write_text("keep")
-result = subprocess.run([str(Path(checkout) / "scripts/lib/py"), str(Path(checkout) / "scripts/lint/sweep.py"),
-                         "--unused-folders"], capture_output=True, text=True)
+# A merge gate checkout and a checkout whose lock a gate holds are landed and clean, but in use.
+for name in ("gate", "held"):
+    git(source, "worktree", "add", "-q", "--detach", str(units / name), git(home / "proof.git", "rev-parse", "main"))
+    git(units / name, "commit", "-q", "--allow-empty", "-m", f"Land the {name} work")
+    git(units / name, "push", "-q", "origin", "HEAD:main")
+(Path(git(units / "gate", "rev-parse", "--absolute-git-dir")) / "checkpoint-gate-owner").write_text("merge\\n")
+with open(units / "held.lock", "w") as held:
+    fcntl.flock(held, fcntl.LOCK_EX)
+    result = subprocess.run([str(Path(checkout) / "scripts/lib/py"), str(Path(checkout) / "scripts/lint/sweep.py"),
+                             "--unused-folders"], capture_output=True, text=True)
 print(result.stdout, end="")
 print(result.stderr, end="", file=sys.stderr)
 raise SystemExit(result.returncode)
@@ -1040,14 +1387,11 @@ raise SystemExit(result.returncode)
 
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class FinishedWorktreeProofTests(unittest.TestCase):
-    def test_remove_mode_removes_only_the_finished_worktree(self) -> None:
+    def test_remove_mode_removes_only_the_finished_worktree_and_keeps_gate_checkouts(self) -> None:
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-worktree-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
-        settings = sandbox.host_path(sandbox.home / "config/build_folders.conf")
-        text = settings.read_text()
-        self.assertIn("\nremoval.mode=report\n", text)
-        _ = settings.write_text(text.replace("\nremoval.mode=report\n", "\nremoval.mode=remove\n"))
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
         keep = sandbox.host_path(sandbox.home / "keep.txt")
         _ = keep.write_text(CANARY)
         outside = sandbox.outside.read_bytes()
@@ -1061,6 +1405,9 @@ class FinishedWorktreeProofTests(unittest.TestCase):
         local = sandbox.host_path(units)
         self.assertFalse((local / "landed").exists())
         self.assertTrue((local / "fresh" / ".git").exists())
+        for name in ("gate", "held"):
+            self.assertTrue((local / name / ".git").exists(), printed)
+            self.assertNotIn(f"removed worktree {str(units / name)!r}", printed)
         self.assertEqual((local / "changed" / "new.txt").read_text(), "keep")
         self.assertEqual(keep.read_text(), CANARY)
         self.assertEqual(sandbox.outside.read_bytes(), outside)

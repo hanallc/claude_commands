@@ -116,16 +116,23 @@ RUST_ITEM_TARGET = re.compile(rf"(?:::)?(?:{REFERENCE_NAME}::)*(?:r#)?{REFERENCE
 FILE_INSTRUCTION_VERB = re.compile(r"(?:rename|move|relocate)\s+", re.IGNORECASE)
 REFERENCE_TARGET = (
     rf"(?:the\s+|all\s+)?(?:"
-    + r"module declarations?|mod(?: lines?)?|pub use(?: lines?)?|imports?|path attributes?|documentation references?|"
+    + r"module declarations?|mod(?: declarations?| lines?)?|use/pub use paths?|pub use(?: lines?)?|"
+    + r"imports?|path attributes?|tests?|documentation references?|"
     + rf"`{RUST_FILE}`|{RUST_FILE}|(?:{REFERENCE_NAME}::)+{REFERENCE_NAME}\s+paths?)(?=$|[\s;,]|\.(?:\s|$))"
 )
 REFERENCE_UPDATE = re.compile(
-    rf"(?:{SENTENCE_SEPARATOR}|{PAIR_SEPARATOR})update\s+{REFERENCE_TARGET}"
-    + rf"(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+){REFERENCE_TARGET})*",
+    rf"(?:{SENTENCE_SEPARATOR}|{PAIR_SEPARATOR})(?:keep the\s+{REFERENCE_NAME}\s+cluster together and\s+)?"
+    + rf"update\s+{REFERENCE_TARGET}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+){REFERENCE_TARGET})*"
+    + r"(?:\s+crate-wide)?",
     re.IGNORECASE,
 )
-RENAME_DESCRIPTION = re.compile(r"\s+\(the type it holds\)", re.IGNORECASE)
-END_OF_RENAME = re.compile(r"\s*\.?")
+RENAME_DESCRIPTION = re.compile(
+    r"\s+(?:\(the type it holds\)|in the same directory(?: \(the parent already carries any dropped domain prefix\))?)",
+    re.IGNORECASE,
+)
+END_OF_RENAME = re.compile(
+    r"(?:\.\s+Preserve any separately proposed extraction before selecting final imports)?\s*\.?", re.IGNORECASE,
+)
 MOVE_DESTINATION = re.compile(
     rf"(?:^|[.;]\s+)(?:(?:Create|Add) (?:a new file |the file |file )?"
     + rf"|(?:Move|Split|Extract|Place) (?:[^\n.;]|\.(?!\s|$))+? (?:into|to|in) (?:a new file |the file |file )?)"

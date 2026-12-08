@@ -260,13 +260,18 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
  const pageOptions=__PAGE_OPTIONS__;
  window.fetch=async (input, options)=>{
   const route=new URL(input, location.href);
-  if(route.pathname==='/console/review/new-item' && route.search) {
+  const newItem = ['/console/review/new-item', '/console/studio/new-item'].includes(route.pathname);
+  if(newItem && route.search) {
+   const page=route.searchParams.get('page');
+   check(route.pathname===(page==='studio' ? '/console/studio/new-item' : '/console/review/new-item'),
+         'Options use the route for '+page+'.');
    check(options?.headers?.['X-New-Item-Route']==='producer', 'The dialog requests producer routing.');
    requests.push(route.search);
    return Response.json(pageOptions[route.searchParams.get('page')]);
   }
-  if(route.pathname==='/console/review/new-item' && options?.method==='POST') {
-   captures.push(options.body);
+  if(newItem && options?.method==='POST') {
+   captures.push(route.pathname);
+   return Response.json({id:'I1',key:'fixture/I1'});
   }
   return Response.json({}, {status:400});
  };
@@ -317,6 +322,13 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
   check(dialog.querySelector('[data-route-assignee]').textContent==='morty assigns it',
         'The Studio dialog lets the producer assign the item.');
   check(choices()==='dwight,morty', 'The Studio dialog offers both producers.');
+  const words=dialog.querySelector('textarea');
+  words.value='Save from unavailable Studio.';
+  words.dispatchEvent(new Event('input',{bubbles:true}));
+  const posted=new Promise(resolve=>document.addEventListener('review-item-created',resolve,{once:true}));
+  dialog.querySelector('[type=submit]').click();
+  await posted;
+  check(captures.join()==='/console/studio/new-item','The Studio Send uses the Studio route.');
  } catch(error) {failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>""".replace(b"__PAGE_OPTIONS__", json.dumps(options).encode())
@@ -462,9 +474,11 @@ if(frame?.getAttribute('src')!==expected)
  failures.push('The Studio frame opens at the expected place.');
 void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 </script>"""
+        card_place = "/console/studio/card?body=page-owner%2FC1"
         cases = (
             ("/console/list.html" + list_suffix, studio_place, studio_home + list_suffix),
             ("", studio_place, studio_place),
+            ("", card_place, card_place),
             ("/console/review.html#item=C1", studio_place, studio_place),
             ("/console/review.html", "https://elsewhere.invalid/console/studio.html", studio_home),
         )
@@ -475,6 +489,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 page = source.replace(b"</body>", script + b"</body>")
                 self.assertEqual(window_probe_results({
                     "/console/": page, studio_home: b"<title>Studio fixture</title>",
+                    "/console/studio/card": b"<title>Studio card fixture</title>",
                 }, "/console/?" + query, "firefox"), [[]])
 
         with self.subTest(open_studio=True):
@@ -715,7 +730,8 @@ addEventListener('load',async()=>{
    const form=await openDialogEditor();
    await openReviewTargets();
    const frame=await openLinkedReview();
-   check(frame.contentWindow.location.search.includes('view=card'),'Studio must load a Review card.');
+   check(frame.contentWindow.location.pathname==='/console/studio/card'
+    && new URLSearchParams(frame.contentWindow.location.search).has('body'),'Studio must load a Review card.');
    check(dialog.open && !frame.hidden && !dialogItem(2263) && !dialogItem(2264),
     action+': the dialog must show only the Review card.');
    if(action==='Close') close();
@@ -792,7 +808,7 @@ addEventListener('load',async()=>{
                 b"</body>", warm_probe + b"</body>")
             self.assertEqual(window_probe_results({
                 "/console/": warm_shell, page_frame.STUDIO_PAGE_PATH: studio_page,
-                "/console/review": warm_question.encode(), review_page.PAGE_PATH: review_card,
+                "/console/review": warm_question.encode(), list_page.STUDIO_CARD_PATH: review_card,
             }, "/console/?page=studio", "firefox"), [[]])
 
         with self.subTest(studio="open without an editor"):
@@ -823,10 +839,12 @@ addEventListener('load',async()=>{
   const place=()=>new URLSearchParams(view.location.hash.slice(1));
   const reviewTab=document.querySelector('[data-page="review"]');
   check(place().get('show')==='new' && place().get('q')==='Draft source','Studio starts with both filters.');
+  reviewTab.click();
+  const review=document.querySelector('[data-console-page="review"]');
+  // Console connects this fixture when the Review frame loads.
+  await new Promise(resolve=>review.addEventListener('load',resolve,{once:true}));
   for(const [index,number] of [[0,2264],[1,2265]]){
-   reviewTab.click();
-   const review=document.querySelector('[data-console-page="review"]');
-   await until(()=>review.contentDocument.querySelector('details a'),'Review did not load.');
+   if(index) reviewTab.click();
    const historyLength=view.history.length;
    if(number===2265) check(!row(number),'The closed row must wait for its link.');
    review.contentDocument.querySelectorAll('details a')[index].click();
@@ -843,6 +861,8 @@ addEventListener('load',async()=>{
     check(place().get('q')==='','The conflicting search filter must clear.');
    }
   }
+  if(view.fixtureClosedRowReads!==undefined)
+   check(view.fixtureClosedRowReads===1,'The refresh must use the pending closed-row response.');
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 },{once:true});
@@ -850,10 +870,33 @@ addEventListener('load',async()=>{
             reveal_shell = console.render((studio, warm_review), console.UnavailablePage()).replace(
                 b"</body>", reveal_probe + b"</body>")
             start = urlencode({"page": "studio", "at.studio": page_frame.STUDIO_PAGE_PATH + "#show=new&q=Draft+source"})
-            self.assertEqual(window_probe_results({
+            documents = {
                 "/console/": reveal_shell, page_frame.STUDIO_PAGE_PATH: reveal_page,
                 "/console/review": reveal_question.encode(), "/fixture-closed-rows": closed_rows,
-            }, "/console/?" + start, "firefox"), [[]])
+            }
+            self.assertEqual(window_probe_results(documents, "/console/?" + start, "firefox"), [[]])
+
+            with self.subTest(closed_rows="refresh replaces the list during the read"):
+                hold_closed_rows = br"""<script>
+const fetchBeforeHold=window.fetch;
+window.fixtureClosedRowReads=0;
+window.fetch=(path,options)=>{
+ const response=fetchBeforeHold(path,options);
+ if(path!=='/fixture-closed-rows' || ++window.fixtureClosedRowReads!==1) return response;
+ // Hold the response until the refresh on return to Studio replaces the list.
+ const list=document.querySelector('[data-list]');
+ const replaced=new Promise(resolve=>{
+  const observer=new MutationObserver(()=>{
+   if(list.isConnected) return;
+   observer.disconnect();resolve();
+  });
+  observer.observe(list.parentNode,{childList:true});
+ });
+ return Promise.all([response,replaced]).then(([result])=>result);
+};
+</script>"""
+                documents[page_frame.STUDIO_PAGE_PATH] = reveal_page.replace(b"</head>", hold_closed_rows + b"</head>", 1)
+                self.assertEqual(window_probe_results(documents, "/console/?" + start, "firefox"), [[]])
 
     def test_builds_url_resolves_from_its_public_function(self) -> None:
         folder = self.root / "snapshots/builds"

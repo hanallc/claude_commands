@@ -669,25 +669,30 @@ VERIFY_OWNED_PIN=""
 finish_verify_script_pin() {
     [[ -n "$VERIFY_OWNED_PIN" ]] || return 0
     local saved_traps cleanup_signal="" cleanup_status=0 cleanup_pid cause=""
+    local start="${VERIFY_START_DIR:-}" identity="${VERIFY_SCRIPT_PIN_IDENTITY:-}" owner=$$
+    if [[ -z "$start" ]]; then
+        start="$(git rev-parse --show-toplevel)" || return 0
+        start="$start/scripts/direct"
+        read -r owner < "$VERIFY_OWNED_PIN/.verify-owner" || return 0
+        identity="${identity:-$(stat -c '%d:%i' -- "$VERIFY_OWNED_PIN")}"
+    fi
     saved_traps="$(trap -p INT TERM HUP)"
     trap 'cleanup_signal=SIGINT' INT
     trap 'cleanup_signal=SIGTERM' TERM
     trap 'cleanup_signal=SIGHUP' HUP
-    if mv -- "$VERIFY_OWNED_PIN/.verify-owner" "$VERIFY_OWNED_PIN/.removing" 2>/dev/null; then
-        # Status 75 gives removal to the sweep that holds the copy.
-        flock -x -n -E 75 -F "$VERIFY_OWNED_PIN/.sweep-lock" rm -rf -- "$VERIFY_OWNED_PIN" 2>/dev/null &
-        cleanup_pid=$!
-        if [[ -z "$cleanup_signal" ]]; then wait "$cleanup_pid" || cleanup_status=$?; fi
-        if [[ -n "$cleanup_signal" ]]; then
-            kill -KILL "$cleanup_pid" 2>/dev/null || true
-            wait "$cleanup_pid" 2>/dev/null || true
-            cause="cleanup interrupted by $cleanup_signal"
-        elif (( cleanup_status != 0 && cleanup_status != 75 )); then
-            cause="cleanup lock or removal failed"
-        fi
-        if [[ -n "$cause" && -d "$VERIFY_OWNED_PIN" ]]; then
-            printf 'kept for a manual removal list: %s (verify, %s)\n' "$VERIFY_OWNED_PIN" "$cause" >&2
-        fi
+    "$start/../lib/py" -IB "$start/../lib/build_folders.py" \
+        remove-verify-pin "$VERIFY_OWNED_PIN" "$owner" "$identity" --phase "${1:-attached}" >/dev/null 2>&1 &
+    cleanup_pid=$!
+    if [[ -z "$cleanup_signal" ]]; then wait "$cleanup_pid" || cleanup_status=$?; fi
+    if [[ -n "$cleanup_signal" ]]; then
+        kill -KILL "$cleanup_pid" 2>/dev/null || true
+        wait "$cleanup_pid" 2>/dev/null || true
+        cause="cleanup interrupted by $cleanup_signal"
+    elif (( cleanup_status != 0 )); then
+        cause="cleanup lock or removal failed"
+    fi
+    if [[ -n "$cause" && -d "$VERIFY_OWNED_PIN" ]]; then
+        printf 'kept for a manual removal list: %s (verify, %s)\n' "$VERIFY_OWNED_PIN" "$cause" >&2
     fi
     VERIFY_OWNED_PIN=""
     trap - INT TERM HUP
@@ -701,7 +706,7 @@ verify_scripts_git() (
 )
 
 pin_verify_scripts() {
-    local repo commit status parent run
+    local repo commit status parent run created name
     [[ "$OSTYPE" == linux* ]] || return 0
     repo="$(verify_scripts_git -C "$VERIFY_START_DIR" rev-parse --show-toplevel 2>/dev/null)" || return 0
     [[ "$VERIFY_START_DIR/verify.sh" -ef "$repo/scripts/direct/verify.sh" ]] || return 0
@@ -721,31 +726,34 @@ pin_verify_scripts() {
     if [[ ! -d "$parent" ]]; then
         TMPDIR="$parent" source "$VERIFY_START_DIR/../lint/invoke.sh" --prepare-temp || return 2
     fi
-    # Own the private directory before publishing it for handoff.
-    trap '[[ -z "$VERIFY_OWNED_PIN" ]] || rm -rf -- "$VERIFY_OWNED_PIN"' EXIT
-    if ! parent="$(cd -- "$parent" 2>/dev/null && pwd -P)" || [[ "$parent" == / ]] ||
-            ! VERIFY_OWNED_PIN="$(mktemp -d "$parent/verify-scripts.XXXXXXXX" 2>/dev/null)"; then
+    if ! parent="$(cd -- "$parent" 2>/dev/null && pwd -P)" || [[ "$parent" == / ]]; then
         printf '%s\n' 'verify.sh: cannot create the private script copy' >&2
         return 2
     fi
-    if ! printf '%s\n' "$$" > "$VERIFY_OWNED_PIN/.verify-owner"; then
-        rm -rf -- "$VERIFY_OWNED_PIN"
-        VERIFY_OWNED_PIN=""
-        printf '%s\n' 'verify.sh: scripts are not pinned: could not record the copy owner' >&2
-        return 0
+    if created="$(
+        unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+        GIT_OPTIONAL_LOCKS=0 "$VERIFY_START_DIR/../lib/py" -IB "$VERIFY_START_DIR/../lib/build_folders.py" \
+            create-verify-pin "$parent" "$$" "$repo" "$commit"
+    )"; then
+        read -r name VERIFY_SCRIPT_PIN_IDENTITY <<< "$created"
+    else
+        status=$?
+        if (( status == 3 )); then
+            printf '%s\n' 'verify.sh: scripts are not pinned: could not copy the script tree' >&2
+            return 0
+        fi
+        if (( status == 1 )); then return 1; fi
+        printf '%s\n' 'verify.sh: cannot create the private script copy' >&2
+        return 2
     fi
+    VERIFY_OWNED_PIN="$parent/$name"
+    export VERIFY_SCRIPT_PIN_IDENTITY
     trap 'finish_verify_script_pin' EXIT
-    # Use local timestamps so a future commit date does not trigger a helper reload.
-    if (verify_scripts_git -C "$repo" archive "$commit" scripts | tar -mxf - -C "$VERIFY_OWNED_PIN") 2>/dev/null &&
-            [[ -x "$VERIFY_OWNED_PIN/scripts/direct/verify.sh" && -x "$VERIFY_OWNED_PIN/scripts/lib/py" ]] &&
-            : > "$VERIFY_OWNED_PIN/.sweep-lock" &&
-            printf '%s\0%s\0' "$repo" "$commit" > "$VERIFY_OWNED_PIN/.verify-source"; then
-        export VERIFY_SCRIPT_PIN="$VERIFY_OWNED_PIN" VERIFY_SCRIPT_REPO="$repo" VERIFY_SCRIPT_COMMIT="$commit"
-        shopt -s execfail
-        exec "$BASH" "$VERIFY_SCRIPT_PIN/scripts/direct/verify.sh" "$@" || true
-        shopt -u execfail
-        unset VERIFY_SCRIPT_PIN VERIFY_SCRIPT_REPO VERIFY_SCRIPT_COMMIT
-    fi
+    export VERIFY_SCRIPT_PIN="$VERIFY_OWNED_PIN" VERIFY_SCRIPT_REPO="$repo" VERIFY_SCRIPT_COMMIT="$commit"
+    shopt -s execfail
+    exec "$BASH" "$VERIFY_SCRIPT_PIN/scripts/direct/verify.sh" "$@" || true
+    shopt -u execfail
+    unset VERIFY_SCRIPT_PIN VERIFY_SCRIPT_REPO VERIFY_SCRIPT_COMMIT
     finish_verify_script_pin
     trap - EXIT
     printf '%s\n' 'verify.sh: scripts are not pinned: could not copy the script tree' >&2
@@ -765,7 +773,7 @@ if [[ -n "${VERIFY_SCRIPT_PIN:-}" && "${VERIFY_SCRIPT_PIN##*/}" == verify-script
         trap 'finish_verify_script_pin' EXIT
     fi
 else
-    unset VERIFY_SCRIPT_PIN VERIFY_SCRIPT_REPO VERIFY_SCRIPT_COMMIT
+    unset VERIFY_SCRIPT_PIN VERIFY_SCRIPT_REPO VERIFY_SCRIPT_COMMIT VERIFY_SCRIPT_PIN_IDENTITY
     case "${VERIFY_QUERY_ARGS[0]:-}" in
         check|test|lint|doc|build|example|*,*) pin_verify_scripts "$@" ;;
         final)
@@ -1156,7 +1164,7 @@ if [[ -n "${VERIFY_SCRIPT_PIN:-}" ]]; then
 fi
 
 exec_verify_live_python() {
-    unset VERIFY_SCRIPT_PIN VERIFY_SCRIPT_REPO VERIFY_SCRIPT_COMMIT
+    unset VERIFY_SCRIPT_PIN VERIFY_SCRIPT_REPO VERIFY_SCRIPT_COMMIT VERIFY_SCRIPT_PIN_IDENTITY
     if [[ "${1:-}" == -c ]]; then
         export VERIFY_PY_ENTRY="${3:--c}"
     fi

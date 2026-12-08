@@ -25,11 +25,11 @@
    - Use one value for all machines that need the same setting.
      Add a machine part only when the machines need different values.
      Put a comment above the row to explain the difference.
-   - Use the lowercase machine or host name, as in `enabled.mac-linux` and `slots.nates-macbook-pro-2023.hana.max`.
+   - Use the lowercase machine or host name, as in `enabled.mac-linux` and `cleanup.dead.natedev`.
      Keep the host override form `<key>.<short-host>`.
    - Use the name that the code looks up for a repository, program, build step, path, model, or ID.
      Write it in lowercase.
-   - Approved examples include `machines.window_days`, `enabled.mac`, and `slots.<host>.<repo>.max`.
+   - Approved examples include `machines.window_days`, `enabled.mac`, and `cleanup.dead.<machine>`.
 
 5. **Groups.** Use dots in keys and a plain comment to name a group of keys.
    Omit `[section]` lines.
@@ -130,6 +130,10 @@ It refuses a branch that removes a key that the same source on main still reads.
 
 ## accounts.conf
 
+`codex_workers.move_to_claude` controls automatic fallback to Claude when the Codex worker pool is empty.
+The shipped value and the absent default are `off`. This keeps the saved family.
+Set it to `on` to restore the previous automatic fallback for live roles.
+
 `trust.folders` lists the folders to trust in Claude homes.
 `accounts.py` reads the list before a trust or setup operation.
 Separate paths with a colon. Use absolute paths or paths that start with `~`.
@@ -221,7 +225,12 @@ five minutes, and when a source is newer than the last successful sync. The
 Claude catalog is hand-maintained; the sync warns when the Claude CLI
 advertises a model alias that `[claude.agents]` does not yet list.
 
-`[compact_windows]` sets the Claude auto-compact window for producer, showrunner, unit, or worker at launch.
+`[roles]` stores settings as `role[.instance].setting`.
+Use `.model` for `family:model:effort`, `.service_tier` for the Codex tier, and `.compact_window` for the Claude role window.
+For example, use `unit.east/duplicate.model`, `worker.test.service_tier`, or `unit.compact_window`.
+Encode each instance component with the registry encoder. Use one literal slash between a namesake unit's parent and name.
+An instance inherits the role setting when its row is absent.
+Installed files keep their current format until the configuration migration publishes.
 
 `[claude.context]` sets the windows for the auto-compaction trigger.
 It contains `default=<window>` and one `<family>=<first version>:<window>` row per Claude family.
@@ -464,14 +473,6 @@ The value must meet `free_floor_gib`. A missing or lower floor refuses the pass.
 Only marked build output and mirrors inside these roots are eligible.
 The on-demand command and the future timer use `sweep.py --floor-only --host mac`.
 
-The Hana guest reads its execution settings from these sources:
-
-| Execution setting | Source |
-| --- | --- |
-| Compiler version | The shared NixOS AWS toolchain installs `/etc/hana-aws/compiler-version`. A missing version causes `HanaCompilerVersionUnavailable`. |
-| Shell deadline | `loopback.shell_timeout_s` in `build_targets.conf`; the renderer includes this file in the guest runtime. |
-| Command deadline | `loopback.command_timeout_s` in `build_targets.conf`; the receiver uses this value for `RuntimeMaxSec`. |
-
 ## aws_target.conf
 
 This file defines the AWS SSH builder target.
@@ -524,7 +525,7 @@ List order breaks an exact price tie.
 Test machine trials use `test_machines` and `cap.trial=1.00`.
 They also include `log_push_s`, `result_poll_s`, `result_margin_s`, `launch_reply_tries`, `api_timeout_s`, `termination_timeout_s`, and `credential_file`.
 `spot_quota_request_vcpus=136` requests capacity through `deploy.py quota-request`.
-This covers four 32-vCPU gates and one 8-vCPU Hana box.
+This covers four 32-vCPU gates and 8 more vCPUs.
 The gate records its own bid and allowance in each reservation.
 `attempt_allowance_usd` reserves non-compute costs before launch.
 Admission includes every open reservation's allowance when bills exist.
@@ -659,7 +660,7 @@ A second stack update then removes the old image permission.
 Then the command deletes the saved gate image, its snapshot, and its cost row.
 Last, it deletes the former builder image, its snapshot, and `image.json`.
 A repeat after a partial removal continues from the live state. A repeat after a full removal changes nothing.
-`aws_target.py serve` reads `tick_interval_s` between ticks. `controller_tick_timeout_s` bounds each tick process.
+`aws_target.py serve` reads `refresh_interval_s` between account refresh ticks. `refresh_timeout_s` bounds each tick process.
 `remote.py serve` reads `interruption_poll_s` between remote checks.
 The [runbook](../docs/plans/builds-aws-runbook.md) gives the deployment and activation steps.
 
@@ -684,7 +685,7 @@ A corrupt or unreadable ledger refuses spending and remains unchanged.
 `notification_recipient` selects the showrunner through the existing message interface.
 `notification_timeout_s` bounds each delivery attempt.
 Each limit event stores a pending or delivered state.
-The guard, a refused gate booking and a refused Hana start send pending events after releasing the ledger lock.
+The guard and a refused gate booking send pending events after releasing the ledger lock.
 Each pending event stores its retry deadline and delivery owner.
 `notification_retry_s=300` sets the minimum interval between delivery attempts.
 A separate delivery lock prevents concurrent sends.
@@ -694,7 +695,7 @@ Confirmed delivery prevents further attempts.
 `aws_target.py tick`, `start`, and `stop` serialize lifecycle actions under `controller.lock`.
 `controller.json` retains instance evidence, action intent, capacity retry time, and the drain deadline.
 `instance_type=m7a.4xlarge` selects the Spot price history.
-`tick_interval_s` sets the interval between controller ticks. The service remains disabled before activation.
+`refresh_interval_s` sets the interval between account refresh ticks.
 `aws_timeout_s=30` bounds each AWS command. `snapshot_max_age_s=60` bounds queue evidence.
 The controller reads only the saved admission snapshot and excludes rows that left for a local execution slot.
 `permission_ttl_s=90` bounds remote spending permission.
@@ -734,11 +735,14 @@ The configured platform selects the mirror layout.
 
 ## build_targets.conf
 
+`repositories` lists the repositories we build or test ourselves. Separate the repository names with spaces.
+The Build limits table shows one row for each repository in this list.
+
 `enabled.<target>` controls new work on one target.
 `lanes.<target>.<repository>` sets the concurrent run limit.
 A missing lane or zero disables new work for that repository.
-The value `unlimited` permits any count.
-The native Mac, Mac Linux, and Hana AWS lanes accept zero or one.
+Each lane is 0 or a positive whole number.
+The native Mac and Mac Linux lanes accept zero or one.
 The Mac Linux lane and native Mac lane use separate claims.
 `lanes.natedev.hana.gpu_tests` limits the local Hana test steps.
 `lanes.exempt_unit` permits one unit to exceed a positive local run limit.
@@ -753,8 +757,7 @@ The Hana gpu-gate wrapper uses the same rule.
 `gpu_test_targets` lists the targets that Verify can use with `--gpu-tests only`.
 Verify keeps the routing order from `targets`. Separate entries with spaces.
 
-`notices.<machine>` controls the phone push when that machine does not answer.
-Set `notices.mac=off` to disable the Mac push.
+`enabled.<machine>` is the one switch for a machine. Off: the queue sends it no work, and no watch sends a message about it. On: a machine that does not answer is an error, and the machine watch reports it.
 The allowed values are `on` and `off`.
 The default is `on`.
 `off` stops a new push only. A push that was already sent can repeat until its alert clears.
@@ -812,7 +815,7 @@ Rsync replaces complete files and preserves this host's append files.
 | `remote_memory_light` / `remote_memory_dark` | `#626a78` / `#a0a8b6` | Color memory bars that do not count against natedev. |
 | `machine_natedev_light` / `machine_natedev_dark` | `#6243a6` / `#bba0ef` | Color the natedev name. |
 | `machine_mac_light` / `machine_mac_dark` | `#526b13` / `#b5ca72` | Color the mac and mac-linux names. |
-| `machine_aws_light` / `machine_aws_dark` | `#855126` / `#dbaa7d` | Color the aws and hana-aws names. |
+| `machine_aws_light` / `machine_aws_dark` | `#855126` / `#dbaa7d` | Color the aws and hana-gpu names. |
 
 Configuration values use six hexadecimal digits without `#`.
 The text colors exceed 4.5:1 contrast against both backgrounds in their theme.

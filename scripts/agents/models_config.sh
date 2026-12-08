@@ -69,7 +69,13 @@ _models_registry_scope() {
     local mode="$1"
     shift
     local _models_table_file MODELS_LAUNCH_CONFIGURATION MODELS_REGISTRY_BASE MODELS_REGISTRY_PATH
+    local _models_frozen_catalog=0
     local -a _models_table_sections=() _models_table_keys=() _models_table_values=()
+    local -a _models_legacy_tasks=() _models_role_keys=()
+    if [[ "$mode" == --profile-launch ]]; then
+        _agents_resolve_task_from_table --launch "$@"
+        return $?
+    fi
     _models_registry_parse "$mode" || return 1
     "$@"
 }
@@ -90,13 +96,19 @@ models_registry_store() {
 }
 
 _models_cli_edit() {
-    local command="$1" action="$2" reason="$3" catalog=""
+    local command="$1" action="$2" reason="$3" catalog="" assignments
     shift 3
     if [[ "$command" == cli-check ]]; then
         catalog="${MODELS_LAUNCH_CONFIGURATION:-}"
     fi
     MODELS_CONFIG_FILE="$MODELS_REGISTRY_PATH" MODELS_LAUNCH_CONFIGURATION="$catalog" \
-        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/live_settings.py" "$command" "$action" "$reason" "$@"
+        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/live_settings.py" "$command" "$action" "$reason" "$@" \
+        || return $?
+    if [[ "$command" == cli-save ]]; then
+        assignments="$(MODELS_LAUNCH_CONFIGURATION="$MODELS_LAUNCH_CONFIGURATION" \
+            "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" cli-refresh)" || return 1
+        eval "$assignments"
+    fi
 }
 
 _models_registry_store_with_cli() {
@@ -151,7 +163,13 @@ _models_registry_read() {
 }
 
 _models_registry_parse() {
-    local assignments argument
+    _models_registry_command shell "$@"
+}
+
+_models_registry_command() {
+    local command="$1"
+    shift
+    local assignments argument profile_input=""
     local -a registry=()
     if [[ -n "${MODELS_CONFIG_FILE:-}" ]]; then
         registry=(--registry "$MODELS_CONFIG_FILE")
@@ -159,7 +177,14 @@ _models_registry_parse() {
             case "$argument" in --registry|--registry=*) registry=(); break ;; esac
         done
     fi
-    assignments="$("$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" shell ${registry[@]+"${registry[@]}"} "$@")" || return 1
+    assignments="$(
+        if [[ "$command" == role-profile ]]; then
+            profile_input="${MODELS_LAUNCH_CONFIGURATION:-}"
+            unset MODELS_LAUNCH_CONFIGURATION
+            [[ -z "$profile_input" ]] || set -- "$@" --launch-configuration-stdin
+        fi
+        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" \
+        "$command" ${registry[@]+"${registry[@]}"} "$@" <<< "$profile_input")" || return 1
     _models_table_load "$assignments"
 }
 
@@ -175,12 +200,193 @@ _models_cli_rows() {
 }
 
 _models_cli_value() {
-    source "$MODELS_CONFIG_DIR/../lib/conf.sh" || return
-    MODELS_LAUNCH_CONFIGURATION="${MODELS_LAUNCH_CONFIGURATION:-}" conf_value cli "$1"
+    MODELS_LAUNCH_CONFIGURATION="${MODELS_LAUNCH_CONFIGURATION:-}" \
+        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" cli-value --task "$1"
+}
+
+_models_cli_family() {
+    MODELS_LAUNCH_CONFIGURATION="${MODELS_LAUNCH_CONFIGURATION:-}" \
+        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" cli-family --task "$1"
+}
+
+_agents_cli_function_family() {
+    _models_cli_family "" || _models_cli_family interactive || _models_cli_family merge_branch
+} 2>/dev/null
+
+agents_role_key() {
+    _models_registry_read _agents_role_key_from_table "$1.$2"
+}
+
+_agents_role_key_from_table() {
+    local index
+    for index in "${!_models_legacy_tasks[@]}"; do
+        if [[ "${_models_legacy_tasks[index]}" == "$1" ]]; then
+            printf '%s' "${_models_role_keys[index]}"
+            return 0
+        fi
+    done
+}
+
+agents_resolve_profile() {
+    _agents_resolve_task "" "" "$1" "${2:-}" "${3:-0}"
+}
+
+agents_set_role_profile() {
+    local assignments
+    assignments="$(MODELS_LAUNCH_CONFIGURATION="${MODELS_LAUNCH_CONFIGURATION:-}" \
+        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" \
+        role-store --task "$1" --value "$2")" || return 1
+    _models_table_load "$assignments"
+}
+
+# Rewrite the candidate before the existing registry writer saves it.
+_models_apply_role_edits() {
+    local candidate="$1" edits="$2" section="${3:-roles}"
+    [[ -n "$edits" ]] || return 0
+    if ! "$MODELS_CONFIG_DIR/../lib/py" - "$MODELS_CONFIG_DIR/../lib/package_root.py" "$candidate" "$edits" "$section" <<'PYTHON'
+import sys
+from pathlib import Path
+
+with open(sys.argv[1]) as package_root:
+    exec(package_root.read(), {"__file__": package_root.name})
+from scripts.lib.registry_rows import RowChange, replay, replay_role_edits
+
+path = Path(sys.argv[2])
+section = sys.argv[4]
+changes = [RowChange(section, line.partition("=")[0], line if "=" in line else "")
+           for line in sys.argv[3].splitlines()]
+before = path.read_text(encoding="utf-8")
+after = replay_role_edits(before, changes) if section == "roles" else replay(before, changes, False)
+path.write_text(after, encoding="utf-8")
+PYTHON
+    then
+        rm -f "$candidate"
+        return 1
+    fi
+}
+
+_agents_migrated_production() {
+    [[ "$1" == production ]] && _models_config_roles_configured && ! _models_config_has_section production.claude
+}
+
+# Keep the active pair for its family. Family switches keep roles without a target pair.
+_agents_role_profile_edits() {
+    local family="$1" only="$2" agent="$3" output="$4" index task fn key pair target_pair
+    local _role_profile_family _role_profile_pair _role_profile_active_family
+    local edits=""
+    AGENT_KEPT_ROLE_NOTICES=""
+    _models_config_roles_configured || return 0
+    for index in "${!_models_role_keys[@]}"; do
+        task="${_models_legacy_tasks[index]}"
+        fn="${task%%.*}"
+        # Producer defaults have their own command and are outside a sweep.
+        [[ -n "$only" || "$fn" != producer_defaults ]] || continue
+        [[ -z "$only" || "$fn" == "$only" ]] || continue
+        key="${_models_role_keys[index]}"
+        _models_registry_command role-profile --task "$task" --registry "$MODELS_REGISTRY_PATH" || return 1
+        if _agents_migrated_production "$fn"; then
+            if [[ -n "$only" && -n "$agent" && "$family" == codex ]]; then
+                _agents_pinned_error "$fn" claude
+                return 1
+            fi
+            if [[ -z "$only" || "$family" == codex ]]; then
+                if [[ -z "$agent" && -n "$_role_profile_family" && "$family" != "$_role_profile_family" ]]; then
+                    AGENT_KEPT_ROLE_NOTICES+="# kept [roles] $key on $_role_profile_family: production starts on claude"$'\n'
+                fi
+                continue
+            fi
+        fi
+        if [[ -z "$only" && -n "$agent" && "$fn" == design_roles ]] \
+            && ! _models_config_has_section "$fn.claude" && ! _models_config_has_section "$fn.codex"; then
+            continue
+        fi
+        if [[ -z "$_role_profile_family" ]] && ! _models_registry_has_key "$fn.$family" "${task#*.}"; then
+            continue
+        fi
+        if [[ -z "$agent" && -z "$_role_profile_family" && "$family" == "$_role_profile_active_family" ]]; then
+            continue
+        fi
+        pair="$_role_profile_pair"
+        if [[ "$family" != "$_role_profile_family" ]]; then
+            target_pair="$(_models_registry_get "$fn.$family" "${task#*.}")"
+            if [[ -z "$target_pair" && -z "$agent" ]]; then
+                AGENT_KEPT_ROLE_NOTICES+="# kept [roles] $key on $_role_profile_family: no $family pair for $task"$'\n'
+                continue
+            fi
+            pair="${target_pair:-$pair}"
+        fi
+        if [[ -n "$agent" ]]; then
+            pair="$agent${pair#"${pair%%:*}"}"
+        fi
+        if ! _agents_validate_pair "$task" "$family" "${pair%:}"; then
+            printf 'ERROR: [roles] %s decides this profile. Use default_models.sh %s AGENT[:EFFORT].\n' "$key" "$task" >&2
+            return 1
+        fi
+        [[ "$pair" == *:* ]] || pair="$pair:"
+        edits+="$key=$family:$pair"$'\n'
+    done
+    printf -v "$output" '%s' "$edits"
+}
+
+_agents_shadowed_tasks() {
+    local planned=$'\n'"${1:-}"$'\n' index key
+    for index in "${!_models_role_keys[@]}"; do
+        key="${_models_role_keys[index]}"
+        if [[ "$planned" == *$'\n'"$key="* ]] || _models_registry_has_key roles "$key"; then
+            printf ' %s' "${_models_legacy_tasks[index]}"
+        fi
+    done
+    return 0
+}
+
+# Find functions whose legacy tasks all have role rows or planned role tier edits.
+_agents_role_only_functions() {
+    local only="${1:-}" index task fn key line seen=" " legacy_tasks
+    local covered_rows="$2" tier_section="${3:-}" covered_roles=" "
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        key="${line%%=*}"
+        if [[ "$tier_section" == roles ]]; then
+            key="${key%.service_tier}.model"
+        elif [[ "$tier_section" == role_service_tiers ]]; then
+            key="$key.model"
+        fi
+        covered_roles+="$key "
+    done <<< "$covered_rows"
+    for index in "${!_models_role_keys[@]}"; do
+        task="${_models_legacy_tasks[index]}"
+        fn="${task%%.*}"
+        [[ -n "$only" || "$fn" != producer_defaults ]] || continue
+        [[ -z "$only" || "$fn" == "$only" ]] || continue
+        key="${_models_role_keys[index]}"
+        [[ "$covered_roles" == *" $key "* ]] || continue
+        [[ "$seen" != *" $fn "* ]] || continue
+        seen+="$fn "
+        legacy_tasks="$(
+            _models_config_section_values "$fn.codex"
+            _models_config_section_values "$fn.claude"
+            while IFS= read -r line; do
+                [[ "$line" == "$fn".* ]] || continue
+                printf '%s\n' "${line#*.}"
+            done < <(_models_config_section_values assignments)
+        )"
+        while IFS= read -r line; do
+            [[ -n "$line" ]] || continue
+            key="$(_agents_role_key_from_table "$fn.${line%%=*}")"
+            if [[ -z "$key" || "$covered_roles" != *" $key "* ]]; then
+                continue 2
+            fi
+        done <<< "$legacy_tasks"
+        printf ' %s' "$fn"
+    done
 }
 
 _models_config_has_section() {
     _models_registry_read _models_table_has_section "$@"
+}
+
+_models_config_roles_configured() {
+    _models_config_has_section roles
 }
 
 _models_table_has_section() {
@@ -304,7 +510,11 @@ _agents_pinned_family_from_table() {
 
 _agents_pinned_error() {
     local function="$1" family="$2"
-    echo "ERROR: '$function' runs only on $family: [$function.$family] is its only set." >&2
+    if _agents_migrated_production "$function"; then
+        echo "ERROR: units and showrunners start only on Claude until the pilot ends" >&2
+    else
+        echo "ERROR: '$function' runs only on $family: [$function.$family] is its only set." >&2
+    fi
 }
 
 # Every family whose catalog lists <agent>, inline for error text. Agent names
@@ -355,7 +565,21 @@ _agents_active_family() {
 }
 
 _agents_active_family_from_table() {
-    local function="$1" subtask="$2" family
+    local function="$1" subtask="$2" family key _role_profile_active_family
+    if [[ "$function" == cli ]]; then
+        if [[ -z "$subtask" ]] && _models_config_roles_configured; then
+            _agents_cli_function_family
+        else
+            _models_cli_family "$subtask"
+        fi
+        return $?
+    fi
+    key="$(_agents_role_key_from_table "$function.$subtask")"
+    if [[ -n "$key" ]] && _models_config_roles_configured; then
+        _models_registry_command role-profile --task "$function.$subtask" --registry "$MODELS_REGISTRY_PATH" || return 1
+        printf '%s' "$_role_profile_active_family"
+        return 0
+    fi
     family="$(_models_registry_get assignments "$function.$subtask")"
     if [[ -z "$family" ]]; then
         family="$(_models_registry_get assignments "$function")"
@@ -387,6 +611,10 @@ _agents_model_slug_from_table() {
     local family="$1" word="$2" model cache_text catalog minimum version program
     if ! _models_registry_has_key "$family.families" "$word"; then
         printf '%s' "$word"
+        return 0
+    fi
+    if [[ "${_models_frozen_catalog:-0}" == 1 ]]; then
+        _models_registry_get "$family.families" "$word"
         return 0
     fi
     if [[ "$family" == "claude" ]]; then
@@ -490,7 +718,7 @@ _agents_validate_pair_from_table() {
 }
 
 agents_resolve() {
-    _models_registry_read _agents_resolve_from_table "$@"
+    _agents_resolve_task "$1"
 }
 
 agents_resolve_claude_launcher() {
@@ -498,6 +726,53 @@ agents_resolve_claude_launcher() {
     if [[ "$AGENT_FAMILY" != claude ]]; then
         printf '%s: Codex workers must use assign.sh.\n' "$2" >&2
         return 2
+    fi
+}
+
+_agents_resolve_task() {
+    if [[ -n "${_models_table_file:-}" && "$_models_table_file" == "${MODELS_REGISTRY_PATH:-}" ]]; then
+        _agents_resolve_task_from_table --reuse "$@"
+    else
+        _models_registry_scope --profile-launch "$@"
+    fi
+}
+
+_agents_resolve_task_from_table() {
+    local mode="$1" task="$2" family="${3:-}" key="${4:-}" default_key="${5:-}" unique_name="${6:-0}" index
+    local _role_profile_task="" _role_profile_family="" _role_profile_pair="" _role_profile_key="" _role_profile_tier=""
+    local -a arguments=(--task "$task")
+    [[ -z "$family" ]] || arguments+=(--family "$family")
+    [[ -z "$key" ]] || arguments+=(--role-key "$key" --role-default-key "$default_key")
+    [[ "$unique_name" != 1 ]] || arguments+=(--unique-name)
+    if [[ "$mode" == --launch ]]; then
+        _models_registry_parse --launch "${arguments[@]}" || return 1
+    elif [[ "${local_role_profile_checked:-0}" != 1 ]] && _models_config_roles_configured &&
+        [[ -n "$key" || -n "$(_agents_role_key_from_table "$task")" ]]; then
+        _models_registry_command role-profile --registry "$MODELS_REGISTRY_PATH" "${arguments[@]}" || return 1
+    fi
+    if [[ -n "$_role_profile_task" ]]; then
+        task="$_role_profile_task"
+        local local_role_service_tier="$_role_profile_tier"
+        if [[ -n "$_role_profile_family" ]]; then
+            _agents_resolve_pair "$task" "$_role_profile_family" "$_role_profile_pair" "$_role_profile_key"
+            return $?
+        fi
+    elif [[ -n "$key" ]]; then
+        default_key="${default_key:-${key%%.*}}"
+        default_key="${default_key%.model}.model"
+        key="${key%.model}.model"
+        for index in "${!_models_role_keys[@]}"; do
+            if [[ "${_models_role_keys[index]}" == "$key" || "${_models_role_keys[index]}" == "$default_key" ]]; then
+                task="${_models_legacy_tasks[index]}"
+                break
+            fi
+        done
+        [[ -n "$task" ]] || return 1
+    fi
+    if [[ -n "$family" ]]; then
+        _agents_resolve_in_family_from_table "$task" "$family"
+    else
+        _agents_resolve_from_table "$task"
     fi
 }
 
@@ -511,6 +786,11 @@ _agents_resolve_from_table() {
         return 1
     fi
 
+    if [[ "$function" == cli ]]; then
+        family="$(_models_cli_family "$subtask")" || return 1
+        _agents_resolve_in_family_from_table "$task" "$family"
+        return $?
+    fi
     family="$(_models_registry_get assignments "$task")"
     if [[ -z "$family" ]]; then
         family="$(_models_registry_get assignments "$function")"
@@ -521,12 +801,12 @@ _agents_resolve_from_table() {
         echo "       Configured assignments in $MODELS_REGISTRY_PATH: $configured" >&2
         return 1
     fi
-    _agents_resolve_in_family "$task" "$family"
+    _agents_resolve_in_family_from_table "$task" "$family"
 }
 
 # The part of resolution that follows family selection: section, row, pair.
 _agents_resolve_in_family() {
-    _models_registry_read _agents_resolve_in_family_from_table "$@"
+    _agents_resolve_task "$@"
 }
 
 _agents_resolve_in_family_from_table() {
@@ -539,6 +819,10 @@ _agents_resolve_in_family_from_table() {
         pair="$(_models_cli_value "$subtask.$family.model")" || return 1
         _agents_resolve_pair "$task" "$family" "$pair"
         return $?
+    fi
+    if [[ "$family" == codex ]] && _agents_migrated_production "$function"; then
+        _agents_pinned_error "$function" claude
+        return 1
     fi
     if ! _models_config_has_section "$section"; then
         allowed_families="$(_agents_function_families_inline "$function")"
@@ -561,7 +845,7 @@ _agents_resolve_pair() {
     local task="$1" family="$2" pair="$3"
     AGENT_FAMILY="$family"
     _agents_validate_pair "$task" "$family" "$pair" || return 1
-    _agents_resolve_service_tier "$task" "$family" || return 1
+    _agents_resolve_service_tier "$task" "$family" "${4:-}" || return 1
     _agents_resolve_claude_account "$task" "$family"
 }
 
@@ -608,10 +892,38 @@ _agents_stored_service_tier() {
 }
 
 _agents_stored_service_tier_from_table() {
-    local function="$1" subtask="$2" tier
+    local function="$1" subtask="$2" key="${3:-}" tier default_key _role_profile_tier
+    local -a role_args=()
     if [[ "$function" == cli ]]; then
+        if [[ "${local_cli_service_tier+x}" == x ]]; then
+            printf '%s' "$local_cli_service_tier"
+            return 0
+        fi
+        MODELS_LAUNCH_CONFIGURATION="${MODELS_LAUNCH_CONFIGURATION:-}" \
         "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" cli-tier --task "$subtask"
         return $?
+    fi
+    if [[ "${local_role_service_tier+x}" == x ]]; then
+        printf '%s' "$local_role_service_tier"
+        return 0
+    fi
+    default_key="$(_agents_role_key_from_table "$function.$subtask")"
+    if _models_config_roles_configured && [[ -n "$key" || -n "$default_key" ]]; then
+        [[ -z "$key" ]] || role_args=(--role-key "$key")
+        _models_registry_command role-profile --task "$function.$subtask" --registry "$MODELS_REGISTRY_PATH" \
+            ${role_args[@]+"${role_args[@]}"} || return 1
+        printf '%s' "$_role_profile_tier"
+        return 0
+    fi
+    if [[ -n "$default_key" ]]; then
+        tier="$(_models_registry_get roles "${default_key%.model}.service_tier")"
+        if [[ -z "$tier" && "$default_key" == worker.* ]]; then
+            tier="$(_models_registry_get roles worker.service_tier)"
+        fi
+        if [[ -n "$tier" ]]; then
+            printf '%s' "$tier"
+            return 0
+        fi
     fi
     tier="$(_models_registry_get "$function.options" "codex_service_tier.$subtask")"
     [[ -n "$tier" ]] || tier="$(_models_registry_get "$function.options" codex_service_tier)"
@@ -629,7 +941,7 @@ _agents_resolve_service_tier_from_table() {
     AGENT_SERVICE_TIER_PACED=""
     [[ "$family" == "codex" ]] || return 0
     function="${task%%.*}"
-    tier="$(_agents_stored_service_tier "$function" "${task#*.}")" || return 1
+    tier="$(_agents_stored_service_tier "$function" "${task#*.}" "${3:-}")" || return 1
     case "$tier" in
         ''|fast|flex|default) AGENT_SERVICE_TIER="$tier" ;;
         pace)
@@ -706,13 +1018,13 @@ _agents_print_resolved() {
 }
 
 _agents_print_resolved_from_table() {
-    local tier="$AGENT_SERVICE_TIER" word_field=""
+    local tier="$AGENT_SERVICE_TIER" word_field="" active="${2:-}"
     if _models_registry_has_key "$AGENT_FAMILY.families" "$AGENT_WORD"; then
         word_field=" word=$AGENT_WORD"
     fi
     [[ -n "${AGENT_SERVICE_TIER_PACED:-}" ]] && tier="pace"
-    printf 'task=%s family=%s agent=%s effort=%s tier=%s%s\n' \
-        "$1" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT" \
+    printf 'task=%s family=%s agent=%s effort=%s%s tier=%s%s\n' \
+        "$1" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT" "${active:+ active=$active}" \
         "$(_agents_tier_display "$AGENT_FAMILY" "$tier")" "$word_field"
 }
 
@@ -744,9 +1056,12 @@ _agents_list_function_rows() {
 }
 
 _agents_list_function_rows_from_table() {
-    local function="$1" family="$2" line subtask
+    local function="$1" family="$2" role_tasks="${3:-}" line subtask
     while IFS= read -r line; do
         subtask="${line%%=*}"
+        if [[ "$role_tasks" == *" $function.$subtask "* ]]; then
+            continue
+        fi
         if [[ -n "$(_models_registry_get assignments "$function.$subtask")" ]]; then
             continue
         fi
@@ -759,7 +1074,9 @@ agents_list_assignments() {
 }
 
 _agents_list_assignments_from_table() {
-    local filter="${1:-}" assignment key family matched=0
+    local filter="${1:-}" assignment key family matched=0 role_tasks
+    _agents_list_role_rows "$filter" "" role_tasks || return 1
+    [[ "$role_tasks" == " " ]] || matched=1
     while IFS= read -r assignment; do
         key="${assignment%%=*}"
         models_config_trim "${assignment#*=}" family
@@ -768,16 +1085,47 @@ _agents_list_assignments_from_table() {
         fi
         matched=1
         if [[ "$key" == *.* ]]; then
+            if [[ "$role_tasks" == *" $key "* ]]; then
+                continue
+            fi
             agents_resolve_print "$key" || return 1
             continue
         fi
-        _agents_list_function_rows "$key" "$family" || return 1
+        _agents_list_function_rows "$key" "$family" "$role_tasks" || return 1
     done < <(_models_config_section_values assignments)
+    if [[ -z "$filter" || "$filter" == cli ]] && ! _models_registry_has_key assignments cli; then
+        for task in interactive merge_branch; do
+            _models_cli_family "$task" >/dev/null 2>&1 || continue
+            matched=1
+            agents_resolve_print "cli.$task" || return 1
+        done
+    fi
     if [[ -n "$filter" && "$matched" -eq 0 ]]; then
         echo "ERROR: no [assignments] entry for '$filter'." >&2
         echo "       Configured assignments in $MODELS_REGISTRY_PATH: $(_agents_section_keys_inline assignments)" >&2
         return 1
     fi
+}
+
+_agents_list_role_rows() {
+    local filter="$1" active="$2" tasks_output="$3" families_output="${4:-}"
+    local task tasks=" " families=""
+    local _role_profile_task _role_profile_family _role_profile_active_family _role_profile_pair
+    local _role_profile_key _role_profile_tier local_role_service_tier
+    if _models_config_roles_configured; then
+        for task in "${_models_legacy_tasks[@]}"; do
+            [[ -z "$filter" || "$filter" == "${task%%.*}" || "$filter" == "$task" ]] || continue
+            _models_registry_command role-profile --task "$task" --registry "$MODELS_REGISTRY_PATH" || return 1
+            [[ -n "$_role_profile_family" ]] || continue
+            local_role_service_tier="$_role_profile_tier"
+            _agents_resolve_pair "$task" "$_role_profile_family" "$_role_profile_pair" "$_role_profile_key" || return 1
+            _agents_print_resolved "$task" "$active"
+            tasks+="$task "
+            families+=" $AGENT_FAMILY"
+        done
+    fi
+    printf -v "$tasks_output" '%s' "$tasks"
+    [[ -z "$families_output" ]] || printf -v "$families_output" '%s' "$families"
 }
 
 # Print every family's rows for one function, then a comment naming the
@@ -788,10 +1136,14 @@ agents_list_function() {
 
 _agents_list_function_from_table() {
     local function="$1" active family line key subtask pair model effort overrides=""
-    local row_active tier word_field resolved_model
+    local row_family row_active tier word_field resolved_model role_tasks live_families
 
     active="$(_models_registry_get assignments "$function")"
-    if [[ -z "$active" ]]; then
+    _agents_list_role_rows "$function" yes role_tasks live_families || return 1
+    if [[ -z "$active" && "$function" == cli ]]; then
+        active="$(_models_cli_family interactive 2>/dev/null)" || active="$(_models_cli_family merge_branch 2>/dev/null)"
+    fi
+    if [[ -z "$active" && "$role_tasks" == " " ]]; then
         echo "ERROR: no [assignments] entry for '$function'." >&2
         echo "       Configured assignments in $MODELS_REGISTRY_PATH: $(_agents_section_keys_inline assignments)" >&2
         return 1
@@ -800,6 +1152,11 @@ _agents_list_function_from_table() {
         _models_config_has_section "$function.$family" || continue
         while IFS= read -r line; do
             subtask="${line%%=*}"
+            if [[ "$role_tasks" == *" $function.$subtask "* ]]; then
+                continue
+            fi
+            row_family="$(_agents_active_family "$function" "$subtask")" || row_family=""
+            [[ -n "$active" || -n "$row_family" ]] || continue
             models_config_trim "${line#*=}" pair
             model="${pair%%:*}"
             word_field=""
@@ -813,8 +1170,9 @@ _agents_list_function_from_table() {
             fi
             effort=""
             [[ "$pair" == *:* ]] && effort="${pair#*:}"
-            if [[ "$(_agents_active_family "$function" "$subtask")" == "$family" ]]; then
+            if [[ "$row_family" == "$family" ]]; then
                 row_active="yes"
+                live_families="$live_families $family"
             else
                 row_active="no"
             fi
@@ -828,9 +1186,16 @@ _agents_list_function_from_table() {
     while IFS= read -r line; do
         key="${line%%=*}"
         [[ "$key" == "$function".* ]] || continue
+        [[ "$role_tasks" != *" $key "* ]] || continue
         models_config_trim "${line#*=}" pair
         overrides="$overrides, ${key#"$function".}=$pair"
     done < <(_models_config_section_values assignments)
+    if [[ "$role_tasks" != " " ]]; then
+        case "${live_families# }" in
+            *codex*claude*|*claude*codex*) active="mixed" ;;
+            *) active="${live_families# }"; active="${active%% *}" ;;
+        esac
+    fi
     if [[ -n "$overrides" ]]; then
         echo "# current family: $active (overrides:${overrides#,})"
     else
@@ -842,12 +1207,29 @@ agents_set_assignment() { models_registry_edit _agents_set_assignment "$@"; }
 
 _agents_set_assignment() {
     local function="$1" family="$2" section line subtask pair tmp_file allowed_families pinned
+    local role_edits="" role_only shadowed=" "
+    AGENT_KEPT_ROLE_NOTICES=""
 
     if [[ -z "$function" || "$function" == *.* ]]; then
         echo "ERROR: assignment function must be one segment; got '$function'." >&2
         return 1
     fi
     pinned="$(_agents_pinned_family "$function")"
+    if [[ "${3:-}" == --include-roles ]] && _models_config_has_section "$family.agents"; then
+        _agents_role_profile_edits "$family" "$function" "" role_edits || return 1
+        role_only="$(_agents_role_only_functions "$function" "$(_models_config_section_values roles)"$'\n'"$role_edits")" || return 1
+        shadowed="$(_agents_shadowed_tasks "$role_edits") " || return 1
+        if [[ -n "$role_edits" || -n "$AGENT_KEPT_ROLE_NOTICES" ]] && {
+            [[ -n "$role_only" || ( -n "$pinned" && "$family" != "$pinned" ) ]] \
+                || ! _models_registry_has_key assignments "$function";
+        }; then
+            tmp_file="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")"
+            models_registry_text > "$tmp_file"
+            _models_apply_role_edits "$tmp_file" "$role_edits" || return $?
+            models_registry_store "$tmp_file" "set $function assignment to $family"
+            return $?
+        fi
+    fi
     if [[ -n "$pinned" && "$family" != "$pinned" ]]; then
         _agents_pinned_error "$function" "$pinned"
         return 1
@@ -861,12 +1243,19 @@ _agents_set_assignment() {
     fi
     while IFS= read -r line; do
         subtask="${line%%=*}"
+        [[ "$shadowed" != *" $function.$subtask "* ]] || continue
         pair="${line#*=}"
         if ! _agents_validate_pair "$function.$subtask" "$family" "$pair"; then
             echo "ERROR: assignment rejected because [$section] row '$subtask' is invalid." >&2
             return 1
         fi
     done < <(_models_config_section_values "$section")
+
+    if [[ "$function" == cli && "${3:-}" == --include-roles ]] && _models_config_roles_configured; then
+        _models_cli_edit cli-check set "/default_models cli $family" family "$family" || return $?
+        _models_cli_edit cli-save set "/default_models cli $family" family "$family"
+        return $?
+    fi
 
     tmp_file="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")"
     if ! awk -v fn="$function" -v fam="$family" '
@@ -884,7 +1273,18 @@ _agents_set_assignment() {
         echo "ERROR: no [assignments] entry for '$function'; $MODELS_REGISTRY_PATH was not changed." >&2
         return 1
     fi
+    _models_apply_role_edits "$tmp_file" "$role_edits" || return $?
     models_registry_store "$tmp_file" "set $function assignment to $family" || return $?
+}
+
+_agents_operator_assignment_rows() {
+    local family
+    _models_config_section_values assignments
+    if [[ "$1" == --include-roles ]] && _models_config_roles_configured \
+        && ! _models_registry_has_key assignments cli \
+        && family="$(_agents_cli_function_family)"; then
+        printf 'cli=%s\n' "$family"
+    fi
 }
 
 # Switch every [assignments] entry — functions and any exact-task overrides —
@@ -894,16 +1294,27 @@ agents_set_all_assignments() { models_registry_edit _agents_set_all_assignments 
 
 _agents_set_all_assignments() {
     local family="$1" line key fn subtask section row pinned seen="" tmp_file
+    local role_edits="" role_only=" " shadowed=" "
+    local -a cli_changes=()
     AGENT_KEPT_FUNCTIONS=""
+    AGENT_KEPT_ROLE_NOTICES=""
 
     if [[ -z "$family" ]] || ! _models_config_has_section "$family.agents"; then
         echo "ERROR: unknown family '$family'." >&2
         echo "       Configured families in $MODELS_REGISTRY_PATH: $(_agents_families_inline)" >&2
         return 1
     fi
+    # Quota fallback passes just a family. It records only [assignments] changes.
+    if [[ "${2:-}" == --include-roles ]]; then
+        _agents_role_profile_edits "$family" "" "" role_edits || return 1
+        role_only="$(_agents_role_only_functions "" "$(_models_config_section_values roles)"$'\n'"$role_edits") " || return 1
+        shadowed="$(_agents_shadowed_tasks "$role_edits") " || return 1
+    fi
     while IFS= read -r line; do
         key="${line%%=*}"
         fn="${key%%.*}"
+        [[ "$role_only" != *" $fn "* ]] || continue
+        [[ "$shadowed" != *" $key "* ]] || continue
         pinned="$(_agents_pinned_family "$fn")"
         if [[ -n "$pinned" ]]; then
             case " $AGENT_KEPT_FUNCTIONS " in
@@ -931,15 +1342,20 @@ _agents_set_all_assignments() {
         esac
         seen="$seen $section"
         while IFS= read -r row; do
+            [[ "$shadowed" != *" $fn.${row%%=*} "* ]] || continue
             if ! _agents_validate_pair "$fn.${row%%=*}" "$family" "${row#*=}"; then
                 echo "ERROR: switch rejected because [$section] row '${row%%=*}' is invalid." >&2
                 return 1
             fi
         done < <(_models_config_section_values "$section")
-    done < <(_models_config_section_values assignments)
+        if [[ "$fn" == cli && "${2:-}" == --include-roles ]] && _models_config_roles_configured; then
+            cli_changes=(family-sweep "$family")
+        fi
+    done < <(_agents_operator_assignment_rows "${2:-}")
 
     tmp_file="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")"
-    if ! awk -v fam="$family" \
+    if ! awk -v fam="$family" -v role_only="$role_only" -v shadowed="$shadowed" \
+        -v roles="${role_edits:+yes}${AGENT_KEPT_ROLE_NOTICES:+yes}" -v cli="${cli_changes[0]:-}" \
         -v kept=" $AGENT_KEPT_FUNCTIONS " '
         /^\[/ {
             in_section = ($0 == "[assignments]")
@@ -955,8 +1371,10 @@ _agents_set_all_assignments() {
                 found = 1
                 key = substr(before_comment, 1, equals - 1)
                 gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+                if (index(shadowed, " " key " ") > 0) { print; next }
                 sub(/\..*/, "", key)
-                if (index(kept, " " key " ") > 0) { print; next }
+                if ((cli && key == "cli") || index(kept, " " key " ") > 0 ||
+                    index(role_only, " " key " ") > 0) { print; next }
                 match(before_comment, /[[:space:]]*$/)
                 spacing = substr(before_comment, RSTART)
                 comment = hash ? substr(content, hash) : ""
@@ -965,13 +1383,15 @@ _agents_set_all_assignments() {
             }
         }
         { print }
-        END { if (!found) exit 2 }
+        END { if (!found && roles == "" && !cli) exit 2 }
     ' <(models_registry_text) > "$tmp_file"; then
         rm -f "$tmp_file"
         echo "ERROR: [assignments] has no entries; $MODELS_REGISTRY_PATH was not changed." >&2
         return 1
     fi
-    models_registry_store "$tmp_file" "set all assignments to $family" || return $?
+    _models_apply_role_edits "$tmp_file" "$role_edits" || return $?
+    _models_registry_store_with_cli "$tmp_file" "set all assignments to $family" set \
+        "${cli_changes[@]}" || return $?
 }
 
 # Select one agent for every function or one function.
@@ -981,7 +1401,7 @@ agents_set_model() { models_registry_edit _agents_set_model "$@"; }
 
 _agents_set_model() {
     local agent="$1" only="${2:-}" family line key fn section row pair pinned rows candidate
-    local sections="" matched=0 tmp_file
+    local sections="" matched=0 tmp_file role_edits="" role_only shadowed cli_family=""
     local -a cli_changes=()
     AGENT_KEPT_FUNCTIONS=""
 
@@ -1002,10 +1422,16 @@ _agents_set_model() {
         return 1
     fi
 
+    _agents_role_profile_edits "$family" "$only" "$agent" role_edits || return 1
+    role_only="$(_agents_role_only_functions "$only" "$(_models_config_section_values roles)"$'\n'"$role_edits") " || return 1
+    shadowed="$(_agents_shadowed_tasks "$role_edits") " || return 1
+    [[ -z "$role_edits" ]] || matched=1
     while IFS= read -r line; do
         key="${line%%=*}"
         fn="${key%%.*}"
         [[ -n "$only" && "$fn" != "$only" ]] && continue
+        [[ "$role_only" != *" $fn "* ]] || continue
+        [[ "$shadowed" != *" $key "* ]] || continue
         matched=1
         pinned="$(_agents_pinned_family "$fn")"
         if [[ -n "$pinned" ]]; then
@@ -1037,8 +1463,13 @@ _agents_set_model() {
         esac
         sections="$sections $section"
         rows="$(_models_config_section_values "$section")" || return 1
+        if [[ "$fn" == cli ]] && _models_config_roles_configured; then
+            cli_family="$family"
+            cli_changes+=(family-sweep "$family")
+        fi
         while IFS= read -r row; do
             [[ -n "$row" ]] || continue
+            [[ "$shadowed" != *" $fn.${row%%=*} "* ]] || continue
             models_config_trim "${row#*=}" pair
             candidate="$agent${pair#"${pair%%:*}"}"
             if ! _agents_validate_pair "$fn.${row%%=*}" "$family" "$candidate"; then
@@ -1049,7 +1480,7 @@ _agents_set_model() {
                 cli_changes+=("${row%%=*}.$family.model" "$candidate")
             fi
         done <<< "$rows"
-    done < <(_models_config_section_values assignments)
+    done < <(_agents_operator_assignment_rows --include-roles)
     if [[ -n "$only" && "$matched" -eq 0 ]]; then
         echo "ERROR: no [assignments] entry for '$only'." >&2
         echo "       Configured assignments in $MODELS_REGISTRY_PATH: $(_agents_section_keys_inline assignments)" >&2
@@ -1057,13 +1488,14 @@ _agents_set_model() {
     fi
 
     tmp_file="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")"
-    if ! NEW_AGENT="$agent" awk -v fam="$family" -v only="$only" \
-        -v secs="$sections " \
+    if ! NEW_AGENT="$agent" awk -v fam="$family" -v only="$only" -v role_only="$role_only" -v cli="$cli_family" \
+        -v secs="$sections " -v shadowed="$shadowed" \
         -v kept=" $AGENT_KEPT_FUNCTIONS " '
         /^\[/ {
             name = substr($0, 2, length($0) - 2)
             in_assign = ($0 == "[assignments]")
             in_rows = !in_assign && index(secs, " " name " ") > 0
+            row_fn = substr(name, 1, index(name, ".") - 1)
             print
             next
         }
@@ -1073,6 +1505,10 @@ _agents_set_model() {
             before_comment = hash ? substr(content, 1, hash - 1) : content
             equals = index(before_comment, "=")
             if (equals) {
+                key = substr(before_comment, 1, equals - 1)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+                task = in_rows ? row_fn "." key : key
+                if (index(shadowed, " " task " ") > 0) { print; next }
                 value = substr(before_comment, equals + 1)
                 gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
                 match(before_comment, /[[:space:]]*$/)
@@ -1086,7 +1522,8 @@ _agents_set_model() {
                 }
                 fn = substr(before_comment, 1, equals - 1)
                 sub(/\..*/, "", fn)
-                if (index(kept, " " fn " ") > 0) { print; next }
+                if ((cli && fn == "cli") || index(kept, " " fn " ") > 0 ||
+                    index(role_only, " " fn " ") > 0) { print; next }
                 if (only == "" || fn == only) {
                     print substr(before_comment, 1, equals) fam spacing comment
                     next
@@ -1099,6 +1536,7 @@ _agents_set_model() {
         echo "ERROR: rewrite failed; $MODELS_REGISTRY_PATH was not changed." >&2
         return 1
     fi
+    _models_apply_role_edits "$tmp_file" "$role_edits" || return $?
     _models_registry_store_with_cli "$tmp_file" "/default_models ${only:+$only }$agent" set \
         "${cli_changes[@]}" || return $?
     AGENT_SWEEP_FAMILY="$family"
@@ -1216,9 +1654,39 @@ _agents_set_row() {
 # functions in scope.
 agents_set_service_tier() { models_registry_edit _agents_set_service_tier "$@"; }
 
+_agents_role_tier_edits() {
+    local scope="$1" value="$2" section="$3" index model_key key task workers=0
+    local suffix=".service_tier"
+    if [[ "$section" == role_service_tiers ]]; then
+        suffix=""
+    fi
+    for index in "${!_models_role_keys[@]}"; do
+        model_key="${_models_role_keys[index]}"
+        key="${model_key%.model}"
+        task="${_models_legacy_tasks[index]}"
+        [[ -n "$scope" || "$task" != producer_defaults.model ]] || continue
+        [[ -z "$scope" || "$scope" == "$task" || "$scope" == "${task%%.*}" ]] || continue
+        if [[ "$section" == role_service_tiers ]] && ! _models_registry_has_key roles "$key.service_tier" \
+            && ! { [[ "$key" == worker.* ]] && _models_registry_has_key roles worker.service_tier; }; then
+            continue
+        fi
+        if [[ "$key" == worker.* && "$scope" != *.* ]]; then
+            workers=1
+        else
+            printf '%s%s\n' "$key$suffix" "${value:+=$value}"
+        fi
+    done
+    if [[ "$workers" == 1 ]]; then
+        printf 'worker%s%s\n' "$suffix" "${value:+=$value}"
+        for model_key in "${_models_role_keys[@]}"; do
+            [[ "$model_key" != worker.* ]] || printf '%s%s\n' "${model_key%.model}" "$suffix"
+        done
+    fi
+}
+
 _agents_set_service_tier() {
     local tier="$1" scope="${2:-}" function subtask="" line fn fns="" value="" tmp_file
-    local registry_fns="" tasks task action=set
+    local registry_fns="" tasks task action=set role_edits role_only tier_section=role_service_tiers
     local -a cli_changes=()
 
     case "$tier" in
@@ -1230,16 +1698,25 @@ _agents_set_service_tier() {
             return 1
             ;;
     esac
+    if _models_config_roles_configured; then
+        tier_section=roles
+    fi
+    role_edits="$(_agents_role_tier_edits "$scope" "$value" "$tier_section")" || return 1
+    role_only=" "
+    if [[ -n "$role_edits" && "$tier" != inherit && "$scope" != *.* ]]; then
+        role_only="$(_agents_role_only_functions "$scope" "$role_edits" "$tier_section") " || return 1
+    fi
     if [[ -z "$scope" ]]; then
         while IFS= read -r line; do
             fn="${line%%=*}"
             fn="${fn%%.*}"
+            [[ "$role_only" != *" $fn "* ]] || continue
             case " $fns " in
                 *" $fn "*) continue ;;
             esac
             _models_config_has_section "$fn.codex" && fns="$fns $fn"
-        done < <(_models_config_section_values assignments)
-        if [[ -z "$fns" ]]; then
+        done < <(_agents_operator_assignment_rows --include-roles)
+        if [[ -z "$fns" && -z "$role_edits" ]]; then
             echo "ERROR: no function in [assignments] has a codex set; nothing takes a codex tier." >&2
             return 1
         fi
@@ -1250,21 +1727,26 @@ _agents_set_service_tier() {
             echo "ERROR: '$scope' must be <function> or <function>.<subtask>." >&2
             return 1
         fi
-        if [[ -z "$(_models_registry_get assignments "$function")" ]]; then
+        if [[ -n "$role_edits" ]]; then
+            if [[ "$tier" == inherit ]] || { [[ -z "$subtask" && "$role_only" != *" $function "* ]] \
+                && _models_config_has_section "$function.codex"; }; then
+                fns=" $function"
+            fi
+        elif [[ -z "$(_models_registry_get assignments "$function")" ]] &&
+            [[ "$function" != cli || "$tier_section" != roles ]]; then
             echo "ERROR: no [assignments] entry for '$function'." >&2
             echo "       Configured assignments in $MODELS_REGISTRY_PATH: $(_agents_section_keys_inline assignments)" >&2
             return 1
-        fi
-        if ! _models_config_has_section "$function.codex"; then
+        elif ! _models_config_has_section "$function.codex"; then
             echo "ERROR: '$function' has no [$function.codex], and the tier is a codex setting." >&2
             return 1
-        fi
-        if [[ -n "$subtask" ]] && ! _models_registry_has_key "$function.codex" "$subtask"; then
+        elif [[ -n "$subtask" ]] && ! _models_registry_has_key "$function.codex" "$subtask"; then
             echo "ERROR: [$scope] missing sub-task '$subtask' in [$function.codex]." >&2
             echo "       Allowed sub-tasks: $(_agents_section_keys_inline "$function.codex")" >&2
             return 1
+        else
+            fns=" $function"
         fi
-        fns=" $function"
     fi
 
     for fn in $fns; do
@@ -1366,9 +1848,15 @@ _agents_set_service_tier() {
         echo "ERROR: rewrite failed; $MODELS_REGISTRY_PATH was not changed." >&2
         return 1
     fi
+    _models_apply_role_edits "$tmp_file" "$role_edits" "$tier_section" || return $?
     _models_registry_store_with_cli "$tmp_file" "/default_models ${scope:+$scope }$tier" "$action" \
         "${cli_changes[@]}" || return $?
     AGENT_TIER_FUNCTIONS="${fns# }"
+    # default_models.sh uses the applied role edits in its receipt.
+    # shellcheck disable=SC2034
+    AGENT_TIER_ROLE_EDITS="$role_edits"
+    # shellcheck disable=SC2034
+    AGENT_TIER_ROLE_SECTION="$tier_section"
 }
 
 agents_codex_args() {
