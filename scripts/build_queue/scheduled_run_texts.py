@@ -3,7 +3,7 @@
 TIMER_TEXT = {
     "claude-nightly.timer": ("Nightly check", "Checks Python types and runs the full test suite on origin/main."),
     "claude-sync.timer": ("Claude sync", "Fast-forwards ~/.claude to origin/main when it can keep all local work."),
-    "usage-collect.timer": ("Usage collect", "Records model usage from the Mac and natedev."),
+    "usage-collect.timer": ("Usage collect", "Records model usage from the {mac_host} and {linux_host}."),
     "codex-update.timer": ("Codex update", "Updates Codex when a newer release is available."),
     "hanadocs-prioritize.timer": ("Hanadocs prioritize", "Updates the Hanadocs backlog ranking."),
     "mac-nixos.timer": ("Mac nixos", "Delivers origin/main to the Mac and clears completed rebuild requests."),
@@ -11,7 +11,7 @@ TIMER_TEXT = {
     "setup-check.timer": ("Setup check", "Checks setup steps that Nix cannot declare."),
     "agent-notes.timer": ("Agent notes", "Refreshes account notes, quota routing, and crash recovery."),
     "buildlog.timer": ("Build report", "Shares build records with the Mac, records CI runs, and checks for Rust updates."),
-    "buildlog-disk.timer": ("Build disk sample", "Records disk usage on natedev for the build report."),
+    "buildlog-disk.timer": ("Build disk sample", "Records disk usage on {linux_host} for the build report."),
     "buildlog-sample.timer": ("Build memory sample", "Records build memory usage and stalls."),
     "codex-catalog-sync.timer": ("Codex catalog sync", "Copies the Codex model list into models.conf."),
     "context-economy.timer": ("Context economy", "Saves context measurements for the last complete week."),

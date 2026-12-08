@@ -119,6 +119,7 @@ class ScheduledRunsTests(unittest.TestCase):
         self.state = root / "gate"
         config = root / "config"
         _ = write_config_fixture(config / "the_list.conf")
+        _ = write_config_fixture(config / "machines.conf")
         _ = self.enterContext(isolated_staff_file(root / "staff.json", {"CONF_DIR": str(config)}))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "GATE_STATE_DIR": str(self.state), "USER_ZONE": "America/New_York",
@@ -157,7 +158,11 @@ class ScheduledRunsTests(unittest.TestCase):
         self.assertEqual(sum("show" in command for command in timers.commands), 1)
 
     def test_schedule_includes_path_units_that_start_the_same_service(self) -> None:
-        timers = TimerFixture((SYNC, NIGHTLY))
+        _ = write_config_fixture(self.state.parent / "config/machines.conf",
+                                 "aliases=fixture-linux laptop\n"
+                                 + "fixture-linux.platform=linux\nfixture-linux.hosts=linux-host\n"
+                                 + "laptop.platform=darwin\nlaptop.hosts=laptop-host\n")
+        timers = TimerFixture((SYNC, NIGHTLY, "usage-collect", "buildlog-disk"))
         for path in ("/fixture/settings", "/fixture/catalog"):
             timers.paths.append({"path": path, "condition": "PathChanged", "unit": "catalog-watch.path",
                                  "activates": f"{SYNC}.service"})
@@ -170,8 +175,10 @@ class ScheduledRunsTests(unittest.TestCase):
 
         jobs = {job["timer"]: job for job in report["jobs"]}
         sync = jobs[f"{SYNC}.timer"]
-        self.assertEqual(sync["schedule"],
-                         "Every 15min from the end of the last run on natedev, and when its watched files change")
+        self.assertEqual(sync["schedule"], "Every 15min from the end of the last run on fixture-linux,"
+                         + " and when its watched files change")
+        self.assertEqual(jobs["usage-collect.timer"]["description"], "Records model usage from the Laptop and fixture-linux.")
+        self.assertEqual(jobs["buildlog-disk.timer"]["description"], "Records disk usage on fixture-linux for the build report.")
         self.assertEqual(sync["week"]["count"], 2)
         self.assertNotIn("watched", jobs[f"{NIGHTLY}.timer"]["schedule"])
         self.assertEqual(sum("list-paths" in command for command in timers.commands), 1)

@@ -19,6 +19,7 @@ from urllib.parse import parse_qs
 from zoneinfo import ZoneInfo
 
 from scripts.build_queue.scheduled_run_texts import TIMER_TEXT
+from scripts.lib import machines
 from scripts.lib.showrunner_state import state_root
 from scripts.lib.user_zone import user_zone
 from scripts.production import land_runs, staff, the_list
@@ -96,6 +97,8 @@ class Timer:
     service: str
     schedule: str
     next_run: float | None
+    label: str
+    description: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,7 +164,7 @@ def timer_properties(output: str) -> dict[str, list[str]]:
     return result
 
 
-def schedule_text(rules: Collection[str], path_conditions: Collection[str]) -> str:
+def schedule_text(rules: Collection[str], path_conditions: Collection[str], linux_host: str) -> str:
     descriptions: list[str] = []
     for rule in rules:
         key, _, value = rule.partition("=")
@@ -175,7 +178,7 @@ def schedule_text(rules: Collection[str], path_conditions: Collection[str]) -> s
         elif key in ("OnStartupUSec", "OnBootUSec", "OnActiveUSec"):
             event = {"OnStartupUSec": "login", "OnBootUSec": "boot", "OnActiveUSec": "timer activation"}[key]
             descriptions.append(f"{value} after {event}")
-    schedule = (", ".join(descriptions) if descriptions else "Schedule unavailable") + " on natedev"
+    schedule = (", ".join(descriptions) if descriptions else "Schedule unavailable") + f" on {linux_host}"
     if path_conditions:
         if all(condition in ("PathChanged", "PathModified") for condition in path_conditions):
             schedule += ", and when its watched files change"
@@ -218,10 +221,15 @@ def read_timers(*, require_text: bool = True) -> Timers:
     properties = timer_properties(command("systemctl", "--user", "show", "--no-pager",
                                           "--property=Id,TimersCalendar,TimersMonotonic", "--", *known))
     paths = path_conditions_by_service()
+    hosts = {workstation.platform: workstation.alias for workstation in machines.workstations()}
+    linux_host = hosts.get("linux", "Linux")
+    mac_host = hosts.get("darwin", "Mac").capitalize()
     for name in known:
         service = text(timers[name], "activates")
-        schedule = schedule_text(properties.get(name, ()), paths.get(service, ()))
-        result.known.append(Timer(name, service, schedule, unix_seconds(timers[name].get("next"))))
+        label, description = TIMER_TEXT[name]
+        schedule = schedule_text(properties.get(name, ()), paths.get(service, ()), linux_host)
+        result.known.append(Timer(name, service, schedule, unix_seconds(timers[name].get("next")), label,
+                                  description.format(linux_host=linux_host, mac_host=mac_host)))
     return result
 
 
@@ -359,9 +367,8 @@ class ScheduledRuns:
 
         jobs: list[JobRow] = []
         for timer in timers.known:
-            name, description = TIMER_TEXT[timer.name]
             day, week = windows[timer.service]
-            jobs.append({"timer": timer.name, "name": name, "description": description,
+            jobs.append({"timer": timer.name, "name": timer.label, "description": timer.description,
                          "schedule": timer.schedule, "next_run": timer.next_run,
                          "day": day.marks(), "week": week.marks()})
         timeline: Timeline = {"read_at": at, "zone": str(user_zone()), "jobs": jobs}
