@@ -4529,8 +4529,10 @@ def resolve_recipient(
             for workstation in machines.workstations():
                 if workstation.alias != here and _peer_has_live_session(workstation.alias, to):
                     return RemoteDelivery(workstation.alias, to, selected_conversation=True)
-        if isinstance(result, LocalRosterIncomplete) and not (ordinary_staff and isinstance(member, staff.StaffRow)):
-            usage_error(f"absence of {to} here is not proven; use an address or --machine")
+        if isinstance(result, LocalRosterIncomplete):
+            if not (ordinary_staff and isinstance(member, staff.StaffRow)
+                    and any(problem.startswith("Claude session records:") for problem in observed.problems)):
+                usage_error(f"absence of {to} here is not proven; use an address or --machine")
         if isinstance(result, RecipientSearchFailed):
             related = _recipient_roster_problems(to, problems, observed, membership)
             reason = (f"recipient lookup failed for {to!r}"

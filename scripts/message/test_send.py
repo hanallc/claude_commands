@@ -7809,17 +7809,27 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def test_staff_send_queues_when_the_registry_is_unreadable(self) -> None:
         self.staff_member("offline", "Offline")
-        registry = sessions.RegistryRead((), (self.root / "sessions" / "unreadable.json",))
-        observed = roster.Roster([], [roster.UnreadableSessionRecordProblem("Claude session records: cannot read fixture")])
-        with (mock.patch.object(sessions, "read_registry", return_value=registry),
-              mock.patch.object(roster, "roster", return_value=observed),
-              mock.patch.object(unit_lookup, "checked_conversation",
-                                return_value=unit_lookup.ProvedAbsentUnit())):
-            result = send.send(send.parse(["--to", "staff:offline", "--from", "fixture", "--text", "Keep this message."]))
-        self.assertEqual(result.outcome, "queued", result.detail)
-        self.assertEqual(self.relayed, [])
-        self.session("offline", "Offline")
-        self.assertEqual(send.pending("session:offline").count("Keep this message."), 1)
+        directory = self.root / "sessions"
+        for path, problem in (
+            (directory, f"Claude session records: cannot list {directory}"),
+            (directory / "unreadable.json",
+             roster.UnreadableSessionRecordProblem("Claude session records: cannot read fixture")),
+        ):
+            with self.subTest(path=path):
+                registry = sessions.RegistryRead((), (path,))
+                observed = roster.Roster([], [problem])
+                body = f"Keep the message for {path.name}."
+                options = send.parse(["--to", "staff:offline", "--from", "fixture", "--text", body])
+                with (mock.patch.object(sessions, "read_registry", return_value=registry),
+                      mock.patch.object(roster, "roster", return_value=observed),
+                      mock.patch.object(unit_lookup, "checked_conversation",
+                                        return_value=unit_lookup.ProvedAbsentUnit())):
+                    result = send.send(options)
+                self.assertEqual(result.outcome, "queued", result.detail)
+                self.assertEqual(self.relayed, [])
+                self.session("offline", "Offline")
+                self.assertEqual(send.pending("session:offline").count(body), 1)
+                self.assertEqual(send.pending("session:offline"), "")
 
     def test_staff_send_queues_when_the_new_process_has_no_socket(self) -> None:
         entry = self.claude_row("recipient", "Recipient")
@@ -13968,10 +13978,14 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
                     row = roster.RosterEntry("mac" if remote else "natedev", kind, cast(roster.Role, role), "recipient", "waiting",
                         roster.CannotReceiveMessages(reason), "/fixture", roster.NoShowrunner(), relationship,
                         roster.WorkerAssignment("review", "/run") if role == "worker" else roster.NotAWorker())
+                    target = "recipient"
+                    if kind == "claude":
+                        row = replace(row, session=roster.ClaudeSession("socketless"))
+                        target = "session:socketless"
                     self.local = self.recipient_roster([] if remote else [row], [])
                     self.peer([row] if remote else [])
                     before = len(self.forwarded())
-                    status, output, errors = self.run_main("recipient")
+                    status, output, errors = self.run_main(target)
                     self.assertEqual(status, 2, output + errors)
                     self.assertIn(f"recipient cannot take messages ({reason}){expected_tail}\n", errors)
                     self.assertEqual(len(self.forwarded()), before)
