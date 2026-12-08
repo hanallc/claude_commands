@@ -35,13 +35,14 @@ from scripts.lint import style_review
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_START
 from scripts.lib.test_models_registry import write_registry
-from scripts.production import staff, test_worker as worker_fixture, worker, worker_admission
+from scripts.production import hold_registry, staff, test_worker as worker_fixture, worker, worker_admission
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import fixture_session, fixture_runtime_id, fixture_unit_saved_name, fixture_worker, transcript_fixture
 from scripts.message import send, sessions
 from scripts.agents import stop_resume
 from scripts.usage import agents_log
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.whoami import quota_state
 
 def setUpModule() -> None:
     codex_fixture.setUpModule()
@@ -821,6 +822,40 @@ with ExitStack() as cleanup:
     def test_restored_review_resumes_the_verified_final_diff_once(self) -> None:
         self.assert_restored_review_resumes_once("codex")
 
+    def test_restored_review_assign_applies_no_worker_mode_and_start_hold(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-3"
+        director = fixture_unit_saved_name(self.fixture.fixture.parent, f"{prefix}-director")
+        row = fixture_worker(f"{prefix}-review", director.id)
+        run = self.fixture.run_dir
+        instance = str(uuid4())
+        completion = f"{instance}-2"
+        key = pass_record.AssignmentRecoveryKey(prefix, str(uuid4()), row.id, row.name, instance, completion)
+        record: dict[str, object] = {"kind": "review", "phase": {"id": "8"}, "dispatch_kind": "review"}
+        restored = progress_history.RestoredAssignment(key, record, self.fixture.prompt,
+            pass_record.ContinueDispatchStage(row.name, instance), pass_record.AssignmentDeliveryState.PREPARED)
+        arguments = ["--role", "review", "--session-dir", str(run), "--resume-pass", instance,
+                     "--dispatch-id", completion]
+        now = datetime.now(timezone.utc)
+        hold = hold_registry.Hold("fixture", "workers", "Pause the fixture workers.", self.fixture.prompt,
+                                  now.date(), now, now + timedelta(hours=1))
+        launches = len(self.fixture.fixture.world.launches)
+        commands = len(self.router.worker_commands)
+        for no_workers, reason in ((True, quota_state.NO_WORKER_START), (False, hold.refusal())):
+            with (self.subTest(no_workers=no_workers),
+                  patch.object(progress_history, "restored_assignment", return_value=restored),
+                  patch.object(quota_state, "no_worker_mode", return_value=no_workers),
+                  patch.object(hold_registry, "in_force", return_value=(hold,))):
+                result = invoke_cli(assign, assign.main, arguments, os.environ.copy(), ROOT)
+                self.assertEqual(result.returncode, worker.ExitCode.REFUSED)
+                self.assertEqual(result.stderr, f"worker.py: {reason}\n")
+        sent = self.router.worker_commands[commands:]
+        self.assertEqual(len(sent), 2)
+        for command in sent:
+            self.assertEqual(command[0], "assign")
+            self.assertEqual(command[command.index("--dispatch-id") + 1], completion)
+        self.assertEqual(len(self.fixture.fixture.world.launches), launches)
+        self.assertEqual(self.fixture.agent.submitted, [])
+
     def test_restored_claude_review_resumes_the_verified_final_diff_once(self) -> None:
         self.assert_restored_review_resumes_once("claude")
 
@@ -1048,10 +1083,10 @@ with ExitStack() as cleanup:
         pane = worker_panes.observe_worker(director.id, live, live_record)
         assert isinstance(pane, worker_panes.OpenWorker), pane
         with patch.object(herdr, "check_target", wraps=herdr.check_target) as check:
-            held = worker.dispatch_turn(director.id, pane, herdr.Herdr(herdr.shared_session()),
+            replayed = worker.dispatch_turn(director.id, pane, herdr.Herdr(herdr.shared_session()),
                 stage_line, key.completion_id, run=destination, instance_id=key.instance_id,
                 before_input=lambda _: worker_panes.CloseAllowed())
-        self.assertEqual(held, worker.ExitCode.REFUSED)
+        self.assertIs(replayed, worker.DispatchSubmission.SUBMITTED)
         check.assert_not_called()
         self.assertEqual(len(self.fixture.agent.submitted), 2)
 

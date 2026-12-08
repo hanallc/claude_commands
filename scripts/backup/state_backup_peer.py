@@ -30,7 +30,7 @@ from scripts.agents.staff_record import valid_staff_id
 from scripts.backup.state_backup import (SHA256, BackupRefused, archive_checksum, checksum_path, extract_archive,
                                          private_file, settings, stage_file, verified_archive)
 from scripts.direct import pass_record, phase_reservation, progress_history, recorder_state
-from scripts.lib import conf, file_lock, machines, unit_runs
+from scripts.lib import file_lock, machines, unit_runs
 from scripts.lib.atomic_file import sync_folder
 from scripts.mac_test import eligibility
 from scripts.production import session_staff, staff
@@ -162,23 +162,22 @@ class NoVerifiedPeerCopy(Enum):
 
 def peer_folder() -> str:
     """Use the source workstation alias on either host."""
-    source = next(workstation.alias for workstation in machines.workstations() if workstation.platform == "linux")
-    return f"~/backups/{source}/test-role-state"
+    for workstation in machines.workstations():
+        if workstation.platform == "linux":
+            return f"~/backups/{workstation.alias}/test-role-state"
+    raise BackupRefused("no Linux workstation is configured for the peer backup")
 
 
 def peer_destination() -> PeerDestination:
     aws = settings()
-    folder = conf.read("state_backup").text("peer.folder", recover_invalid=False)
+    folder = peer_folder()
     peer_path = PurePosixPath(folder)
     aws_folder = aws.mac_folder
     if aws_folder.startswith("/"):
         aws_folder = "/" + aws_folder.lstrip("/")
     aws_path = PurePosixPath(aws_folder)
-    expected = peer_folder()
-    if folder != expected:
-        raise BackupRefused(f"peer.folder must be {expected}")
     if peer_path.is_relative_to(aws_path) or aws_path.is_relative_to(peer_path):
-        raise BackupRefused("peer.folder must be separate from mac.folder")
+        raise BackupRefused("the peer backup folder must be separate from mac.folder")
     return PeerDestination(aws.mac_connection, folder, str(aws_path))
 
 
@@ -311,7 +310,7 @@ def receive_archive(destination: PeerDestination, archive: Path, digest: str, pr
     if result.returncode == 5:
         raise BackupRefused("the peer revision or its predecessor has different bytes")
     if result.returncode == 6:
-        raise BackupRefused("peer.folder must be separate from mac.folder")
+        raise BackupRefused("the peer backup folder must be separate from mac.folder")
     if result.returncode:
         raise BackupRefused(f"SSH to {connection.host} failed with status {result.returncode}")
 
