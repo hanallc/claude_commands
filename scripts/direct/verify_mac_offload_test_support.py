@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 
@@ -1314,7 +1315,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         config = self.root / "build_targets.conf"
         _ = write_config_fixture(config, "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\n"
             + f"settings.mac={settings.name}\nkind.natedev=local\nplatform.natedev=linux\n"
-            + f"lanes.mac.{self.root.name.lower()}=1\nlanes.natedev.{self.root.name.lower()}=unlimited\n"
+            + f"lanes.mac.{self.root.name.lower()}=1\nlanes.natedev.{self.root.name.lower()}=99\n"
             + UNREACHABLE_WAIT_FIXTURE)
         metadata: CargoMetadata = {
             "workspace_root": str(self.root),
@@ -1652,7 +1653,7 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
                                  "TEST_REAL_TARGETS": str(VERIFY.parent.parent / "build_targets" / "build_targets.py")})
         with self.hold_environment():
             holders = Path(self.environment["BUILD_HOLD_DIR"])
-            _ = build_hold.start_hold(holders, build_hold.HolderIdentity("hana", "hana"), "render checks", build_hold.NoReleaseEta(), datetime.now().astimezone())
+            _ = build_hold.start_hold(holders, build_hold.HolderIdentity("hana", "hana"), "render checks", build_hold.NoReleaseEta(), datetime.now().astimezone(), words=fixture_hold_words())
             cycle = build_hold.read_cycle()
             assert not isinstance(cycle, build_hold.NoCycle)
             return self.root / "release" / cycle["id"] / "cycle.json"
@@ -1961,7 +1962,7 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
             with self.hold_environment():
                 _ = build_hold.start_hold(Path(self.environment["BUILD_HOLD_DIR"]),
                     build_hold.HolderIdentity("hana", "hana"), "render checks",
-                    build_hold.NoReleaseEta(), datetime.now().astimezone())
+                    build_hold.NoReleaseEta(), datetime.now().astimezone(), words=fixture_hold_words())
             _ = meminfo.write_text("MemAvailable: 67108864 kB\n")
         episode = self.runner_episode()
         if wait_kind in ("hold", "first_hold"):

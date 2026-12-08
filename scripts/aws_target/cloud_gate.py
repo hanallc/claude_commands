@@ -413,6 +413,56 @@ def launch_epoch(launch_time: object) -> float | None:
     return None
 
 
+def gate_instance(reply: dict[str, object], instance: str) -> tuple[dict[str, object], ledger.InstanceState]:
+    """Read the EC2 state of the selected instance."""
+    try:
+        rows = [row for group in ledger.rows(reply, 'Reservations') for row in ledger.rows(group, 'Instances')]
+        if len(rows) != 1 or rows[0].get('InstanceId') != instance:
+            raise AwsUnavailable('instance identity does not match')
+        row = rows[0]
+        state = ledger.mapping(row.get('State')).get('Name')
+    except ValueError as error:
+        raise AwsUnavailable('instance lifecycle reply is malformed') from error
+    if state == 'unknown' or state not in get_args(ledger.InstanceState):
+        raise AwsUnavailable('instance lifecycle evidence is incomplete')
+    return row, cast(ledger.InstanceState, state)
+
+
+def instance_state_reason(instance: dict[str, object]) -> str:
+    reason = instance.get('StateReason')
+    code = ledger.mapping(cast(object, reason)).get('Code') if isinstance(reason, dict) else None
+    return code if isinstance(code, str) else ''
+
+
+def runtime_observation(row: dict[str, object], at: int, *,
+                        state_field: str = 'State') -> ledger.GateRuntimeObservation | None:
+    fields = row.get(state_field)
+    state = ledger.mapping(cast(object, fields)).get('Name') if isinstance(fields, dict) else None
+    if state == 'unknown' or state not in get_args(ledger.InstanceState):
+        return None
+    reason = instance_state_reason(row) if state in ('stopping', 'stopped', 'shutting-down', 'terminated') else ''
+    return ledger.GateRuntimeObservation(at, cast(ledger.InstanceState, state), reason)
+
+
+def termination_observations(reply: dict[str, object], at: int) -> dict[str, ledger.GateRuntimeObservation]:
+    """Read the terminated instances in the termination reply."""
+    observations: dict[str, ledger.GateRuntimeObservation] = {}
+    with suppress(ledger.LedgerUnavailable):
+        for row in ledger.rows({'TerminatingInstances': reply.get('TerminatingInstances', [])}, 'TerminatingInstances'):
+            observed = runtime_observation(row, at, state_field='CurrentState')
+            if observed is not None and observed.state == 'terminated':
+                observations[ledger.text(row, 'InstanceId')] = observed
+    return observations
+
+
+def record_gate_runtime(book: ledger.CostLedger, attempt: str, instance: str,
+                        observation: ledger.GateRuntimeObservation | ledger.GateGuestRuntime) -> None:
+    try:
+        book.record_gate_runtime(attempt, instance, observation)
+    except (OSError, ValueError) as error:
+        print(f'Cloud gate could not record runtime for {attempt}: {error}', file=sys.stderr, flush=True)
+
+
 def save_launched_instance(path: Path, launch: dict[str, object], instance: str, launch_time: object) -> None:
     record = {**launch, 'instance': instance}
     if (launched_at := launch_epoch(launch_time)) is not None:
@@ -648,6 +698,7 @@ class GateTermination:
     attempt: str
     targets: ledger.GateCleanupTargets
     owner: ledger.GateWorkerOwner | ledger.GateOwnerUnknown
+    observation: ledger.GateRuntimeObservation | None = None
 
 
 @dataclass(frozen=True)
@@ -788,8 +839,9 @@ def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker)
                 instances = [row for group in ledger.rows(reply, 'Reservations') for row in ledger.rows(group, 'Instances')]
                 if instances:
                     targets = tuple(sorted({ledger.text(row, 'InstanceId') for row in instances}))
+                    observation = runtime_observation(instances[0], int(worker.clock())) if len(instances) == 1 else None
                     discovered = GateTermination(reservation.attempt, ledger.GateCleanupTargets(region, targets),
-                                                 reservation.owner)
+                                                 reservation.owner, observation)
                     progress = worker.request_terminations((discovered,), deadline)
                     boxes.extend(progress.pending)
                     complete = complete and not progress.skipped
@@ -1002,6 +1054,8 @@ class GateWorker:
         requested = False
         confirmed = False
         state: ledger.InstanceState = 'unknown'
+        termination: ledger.GateRuntimeObservation | None = None
+        not_found = False
         operation = 'terminate-instances'
         failure: AwsUnavailable | OSError | subprocess.SubprocessError | None = None
 
@@ -1020,20 +1074,32 @@ class GateWorker:
                             timeout = self.cleanup_timeout('terminate-instances', deadline)
                             if timeout == 'deadline reached':
                                 break
-                            _ = self.regional_api(self.box_region).call('terminate-instances', '--instance-ids',
-                                                                      instance, timeout_s=timeout)
+                            reply = self.regional_api(self.box_region).call('terminate-instances', '--instance-ids',
+                                                                          instance, timeout_s=timeout)
+                            termination = termination_observations(reply, int(self.clock())).get(instance)
+                            if termination is not None:
+                                record_gate_runtime(self.book, attempt, instance, termination)
                             requested = True
                         operation = 'describe-instances'
                         api = self.regional_api(self.box_region)
                         timeout = self.cleanup_timeout('describe-instances', deadline)
                         if timeout == 'deadline reached':
                             break
-                        state = api.observe(instance, int(self.clock()), timeout_s=timeout).state
+                        observed, state = gate_instance(api.call('describe-instances', '--instance-ids', instance,
+                                                                timeout_s=timeout), instance)
+                        observation = runtime_observation(observed, int(self.clock()))
+                        assert observation is not None
                         if state == 'terminated':
+                            if termination is not None:
+                                observation = replace(observation, at=min(termination.at, observation.at),
+                                                      reason_code=observation.reason_code or termination.reason_code)
+                            termination = observation
                             confirmed = True
                             break
+                        record_gate_runtime(self.book, attempt, instance, observation)
                     except AwsUnavailable as error:
                         if instance_not_found(error):
+                            not_found = True
                             confirmed = True
                             break
                         if not aws_down(str(error)):
@@ -1047,7 +1113,15 @@ class GateWorker:
                         print(cleanup_error_message(operation, error), file=sys.stderr, flush=True)
                         if operation == 'terminate-instances':
                             # A timed-out call may have reached AWS. Check before the next request.
-                            if instance in self.confirmed_ends(self.box_region, 'describe-instances', (instance,), deadline):
+                            observations: dict[str, ledger.GateRuntimeObservation] = {}
+                            ended = self.confirmed_ends(self.box_region, 'describe-instances', (instance,), deadline,
+                                                        observations)
+                            observation = observations.get(instance)
+                            if observation is not None:
+                                record_gate_runtime(self.book, attempt, instance, observation)
+                            if instance in ended:
+                                termination = observation
+                                not_found = observation is None
                                 confirmed = True
                                 break
                     if deadline - self.clock() < poll_seconds:
@@ -1065,7 +1139,8 @@ class GateWorker:
         finally:
             if not confirmed:
                 self.report_unconfirmed_termination(self.box_region, {state})
-        self.book.resolve_gate(attempt, ledger.GateTerminated(int(self.clock()), instance), cleanup=targets)
+        self.book.resolve_gate(attempt, ledger.GateTerminated(int(self.clock()), instance), cleanup=targets,
+                               observation=termination, instance_not_found=not_found)
 
     def cleanup_timeout(self, operation: Literal['terminate-instances', 'describe-instances'],
                         deadline: float) -> float | Literal['deadline reached']:
@@ -1089,21 +1164,25 @@ class GateWorker:
               + f'last state: {", ".join(sorted(states))}', file=sys.stderr)
 
     def confirmed_ends(self, region: str, operation: Literal['terminate-instances', 'describe-instances'],
-                       instances: Sequence[str], deadline: float, *,
-                       last_states: dict[str, ledger.InstanceState] | None = None) -> set[str]:
+                       instances: Sequence[str], deadline: float,
+                       observations: dict[str, ledger.GateRuntimeObservation]) -> set[str]:
         try:
             reply = self.cleanup_call(region, operation, '--instance-ids', *instances, deadline=deadline)
-            if reply == 'deadline reached' or operation == 'terminate-instances':
+            if reply == 'deadline reached':
+                return set()
+            at = int(self.clock())
+            if operation == 'terminate-instances':
+                observations.update(termination_observations(reply, at))
                 return set()
             ended: set[str] = set()
             for group in ledger.rows(reply, 'Reservations'):
                 for row in ledger.rows(group, 'Instances'):
                     instance = ledger.text(row, 'InstanceId')
-                    state = ledger.text(ledger.mapping(row['State']), 'Name')
-                    if last_states is not None and state in get_args(ledger.InstanceState) and state != 'unknown':
-                        last_states[instance] = cast(ledger.InstanceState, state)
-                    if state == 'terminated':
-                        ended.add(instance)
+                    observed = runtime_observation(row, at)
+                    if instance in instances and observed is not None:
+                        observations[instance] = observed
+                        if observed.state == 'terminated':
+                            ended.add(instance)
             return ended
         except (AwsUnavailable, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             if isinstance(error, AwsUnavailable) and instance_not_found(error):
@@ -1111,18 +1190,23 @@ class GateWorker:
                     return set(instances)
                 # A batch refusal does not identify the absent instances.
                 return {ended for instance in instances for ended in self.confirmed_ends(
-                    region, operation, (instance,), deadline, last_states=last_states)}
+                    region, operation, (instance,), deadline, observations)}
             print(cleanup_error_message(operation, error), file=sys.stderr)
         return set()
 
-    def record_ends(self, boxes: Sequence[GateTermination], region: str, ended: set[str]) -> GateTerminationProgress:
+    def record_ends(self, boxes: Sequence[GateTermination], region: str, ended: set[str],
+                    observations: dict[str, ledger.GateRuntimeObservation]) -> GateTerminationProgress:
         pending: list[GateTermination] = []
         skipped = False
         for box in boxes:
             if box.targets.region == region and ended.issuperset(box.targets.instances):
                 try:
+                    primary = box.targets.instances[0]
+                    observation = observations.get(primary) if len(box.targets.instances) == 1 else None
                     self.book.resolve_gate(box.attempt,
-                        ledger.GateTerminated(int(self.clock()), box.targets.instances[0]), cleanup=box.targets)
+                        ledger.GateTerminated(int(self.clock()), primary), cleanup=box.targets, observation=observation,
+                        instance_not_found=len(box.targets.instances) == 1 and
+                        (observation is None or observation.state != 'terminated'))
                     continue
                 except ledger.GateCleanupSuperseded as error:
                     print('gate cleanup: ' + str(error), file=sys.stderr)
@@ -1132,6 +1216,14 @@ class GateWorker:
                     print('paired cleanup: ' + str(error), file=sys.stderr)
             pending.append(box)
         return GateTerminationProgress(pending, skipped)
+
+    def record_cleanup_observations(self, boxes: Sequence[GateTermination], region: str,
+                                    observations: dict[str, ledger.GateRuntimeObservation]) -> None:
+        for box in boxes:
+            if box.targets.region == region and len(box.targets.instances) == 1:
+                instance, = box.targets.instances
+                if observed := observations.get(instance):
+                    record_gate_runtime(self.book, box.attempt, instance, observed)
 
     def request_terminations(self, boxes: Sequence[GateTermination], deadline: float) -> GateTerminationProgress:
         """Save the cleanup state before requesting termination."""
@@ -1146,7 +1238,8 @@ class GateWorker:
                         if box.targets.region != region:
                             continue
                         try:
-                            cleanup = transaction.mark(box.attempt, box.owner, box.targets)
+                            cleanup = transaction.mark(box.attempt, box.owner, box.targets,
+                                                       observation=box.observation)
                         except ledger.GateCleanupSuperseded as error:
                             superseded.append(str(error))
                         else:
@@ -1162,8 +1255,10 @@ class GateWorker:
             if not current:
                 continue
             instances = tuple(dict.fromkeys(instance for box in current for instance in box.targets.instances))
-            ended = self.confirmed_ends(region, 'terminate-instances', instances, deadline)
-            progress = self.record_ends(current, region, ended)
+            observations: dict[str, ledger.GateRuntimeObservation] = {}
+            ended = self.confirmed_ends(region, 'terminate-instances', instances, deadline, observations)
+            self.record_cleanup_observations(current, region, observations)
+            progress = self.record_ends(current, region, ended, observations)
             pending.extend(progress.pending)
             skipped = skipped or progress.skipped
         return GateTerminationProgress(pending, skipped)
@@ -1173,7 +1268,7 @@ class GateWorker:
         values = settings()
         poll_seconds = values.number('result_poll_s')
         confirmed: dict[str, set[str]] = {box.targets.region: set() for box in boxes}
-        states: dict[str, dict[str, ledger.InstanceState]] = {region: {} for region in confirmed}
+        observations: dict[str, dict[str, ledger.GateRuntimeObservation]] = {region: {} for region in confirmed}
         pending = list(boxes)
         skipped = False
         while pending and deadline - self.clock() >= poll_seconds:
@@ -1181,10 +1276,10 @@ class GateWorker:
                 instances = tuple(dict.fromkeys(instance for box in pending if box.targets.region == region
                                                 for instance in box.targets.instances if instance not in known))
                 if instances:
-                    known.update(self.confirmed_ends(region, 'describe-instances', instances, deadline,
-                                                    last_states=states[region]))
-                progress = self.record_ends(pending, region, known)
+                    known.update(self.confirmed_ends(region, 'describe-instances', instances, deadline, observations[region]))
+                progress = self.record_ends(pending, region, known, observations[region])
                 pending = progress.pending
+                self.record_cleanup_observations(pending, region, observations[region])
                 skipped = skipped or progress.skipped
             if pending:
                 remaining = deadline - self.clock()
@@ -1193,8 +1288,8 @@ class GateWorker:
                 self.pause(poll_seconds)
         for region in dict.fromkeys(box.targets.region for box in pending):
             last_states: set[ledger.InstanceState] = {
-                states[region].get(instance, 'unknown') for box in pending if box.targets.region == region
-                for instance in box.targets.instances}
+                observations[region][instance].state if instance in observations[region] else 'unknown'
+                for box in pending if box.targets.region == region for instance in box.targets.instances}
             self.report_unconfirmed_termination(region, last_states)
         return not pending and not skipped
 
@@ -1413,8 +1508,11 @@ class GateWorker:
         self.size_vcpus = ledger.gate_vcpus(size)
         self.price_read_evidence = ledger.rows(launch, 'spot_price_reads') if 'spot_price_reads' in launch else ()
         self.record_launch(request, size, self.box_zone, 'launched')
-        save_launched_instance(path, launch, instance, instances[0].get('LaunchTime'))
+        launch_time = instances[0].get('LaunchTime')
+        save_launched_instance(path, launch, instance, launch_time)
         self.book.resolve_gate(attempt, ledger.GateRunning(instance), instance_type=size)
+        if observation := runtime_observation(instances[0], int(self.clock())):
+            record_gate_runtime(self.book, attempt, instance, observation)
         return instance
 
     def launch(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> str | CloudDeclined:
@@ -1667,11 +1765,14 @@ class GateWorker:
                             if len(instances) != 1:
                                 raise AwsUnavailable('The launch reply has no unique instance')
                             instance = ledger.text(instances[0], 'InstanceId')
-                            save_launched_instance(path, launch, instance, instances[0].get('LaunchTime'))
+                            launch_time = instances[0].get('LaunchTime')
+                            save_launched_instance(path, launch, instance, launch_time)
                             # A retry of an uncertain call can return the earlier launch.
                             self.book.resolve_gate(attempt, ledger.GateRunning(instance), instance_type=size,
                                 launch_sent_at=ledger.NO_GATE_LAUNCH_SEND
                                 if earlier_call_may_have_launched or self.cpu_trial_type else sent_at)
+                            if observation := runtime_observation(instances[0], int(self.clock())):
+                                record_gate_runtime(self.book, attempt, instance, observation)
                             self.box_zone = zone
                             return instance
                     except AwsUnavailable as error:
@@ -1900,12 +2001,18 @@ class GateWorker:
                         next_instance_check = now + instance_check_s
                         try:
                             regional_api = self.regional_api(self.box_region)
-                            evidence = regional_api.observe(instance, int(self.clock()))
-                            fill_launch_time(launch_path, launch, evidence.generation.removeprefix(instance + ':'))
-                            state = evidence.state
+                            reply = regional_api.call('describe-instances', '--instance-ids', instance)
+                            observed, state = gate_instance(reply, instance)
+                            launch_time = observed.get('LaunchTime')
+                            if isinstance(launch_time, str):
+                                fill_launch_time(launch_path, launch, launch_time)
+                            if observation := runtime_observation(observed, int(self.clock())):
+                                record_gate_runtime(self.book, attempt, instance, observation)
                             if state not in ('pending', 'running'):
                                 reply = regional_api.call('describe-instances', '--instance-ids', instance)
-                                stopped = ledger.rows(ledger.rows(reply, 'Reservations')[0], 'Instances')[0]
+                                stopped, _ = gate_instance(reply, instance)
+                                if observation := runtime_observation(stopped, int(self.clock())):
+                                    record_gate_runtime(self.book, attempt, instance, observation)
                                 reason = ledger.mapping(stopped.get('StateReason', {}))
                                 stop_code = str(reason.get('Code', ''))
                                 detail = ': '.join(ledger.text(reason, key) for key in ('Code', 'Message') if reason.get(key))

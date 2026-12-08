@@ -110,7 +110,9 @@ class AlertsPageTests(unittest.TestCase):
             self.assertIsInstance(alerts_page.save_switch("4", "off"), console_tune.Saved)
             self.assertEqual(publish.call_args.args, (switch.FILE, switch.KEY, "4"))
             self.assertIsInstance(alerts_page.save_switch("1", "off"), console_tune.Saved)
-            self.assertEqual(publish.call_args.args, (*alerts_page.OWN_SETTINGS[1], "off"))
+            self.assertEqual(publish.call_args.args, (switch.FILE, switch.KEY, "1"))
+            self.assertIsInstance(alerts_page.save_switch("18", "off"), console_tune.Saved)
+            self.assertEqual(publish.call_args.args, (*alerts_page.OWN_SETTINGS[18], "off"))
 
         def publish_to_fixture(file: str, key: str, value: str, *, why: str, user_words: str) -> console_tune.Saved:
             del why, user_words

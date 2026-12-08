@@ -47,7 +47,7 @@ def _current_record() -> prompt_ledger.Index:
     return prompt_ledger.Index.current()
 
 
-def _transcript_turns(path: Path) -> Iterator[tuple[NateWords, bool]]:
+def _transcript_turns(path: Path, *, refresh_queued: bool) -> Iterator[tuple[NateWords, bool]]:
     """Yield each prompt Nate typed with whether it counts: a typed turn counts only with a prompt record line."""
     source = transcripts.transcript_source(path).resolve()
     if not transcripts.in_account_projects(source):
@@ -69,29 +69,29 @@ def _transcript_turns(path: Path) -> Iterator[tuple[NateWords, bool]]:
                 yield words, record.has(session_id, words.text, words.time)
             for words in queued_turn(row):
                 record = record or _current_record()
-                if not refreshed and not record.has(session_id, words.text, words.time):
+                if refresh_queued and not refreshed and not record.has(session_id, words.text, words.time):
                     # The Stop hook adds queued lines at the end of a turn; a quote from this turn needs them now.
                     prompt_record.record_queued(source)
                     record, refreshed = prompt_ledger.Index.current(), True
                 yield words, record.has(session_id, words.text, words.time)
 
 
-def transcript_words(path: Path) -> Iterator[NateWords]:
-    yield from (words for words, counts in _transcript_turns(path) if counts)
+def transcript_words(path: Path, *, refresh_queued: bool = True) -> Iterator[NateWords]:
+    yield from (words for words, counts in _transcript_turns(path, refresh_queued=refresh_queued) if counts)
 
 
 UNRECORDED_QUOTE = ("The session record has Nate's quote, but the prompt record has no line for it. "
               "The quote is older than the prompt record. Ask Nate to type the words again.")
 
 
-def unrecorded_quotes(path: Path, quotes: set[str]) -> set[str]:
-    """Return the quotes in a typed turn that has no prompt record line; call it after verified_dates refuses."""
+def unrecorded_quotes(path: Path, quotes: set[str], *, refresh_queued: bool = True) -> set[str]:
+    """Select the refusal text after verified_times finds no match."""
     if transcripts.uncompressed_path(path).suffix != ".jsonl":
         return set()
     normalized = {quote: " ".join(quote.split()) for quote in quotes}
     found: set[str] = set()
     try:
-        for words, counts in _transcript_turns(path):
+        for words, counts in _transcript_turns(path, refresh_queued=refresh_queued):
             if not counts:
                 found.update(complete_quotes(words.text, normalized))
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.CalledProcessError):
@@ -132,9 +132,9 @@ def question_answers(path: Path, legacy_owner: str) -> Iterator[NateWords]:
             yield NateWords(words, event.time)
 
 
-def source_words(path: Path) -> Iterator[NateWords]:
+def source_words(path: Path, *, refresh_queued: bool = True) -> Iterator[NateWords]:
     if transcripts.uncompressed_path(path).suffix == ".jsonl":
-        yield from transcript_words(path)
+        yield from transcript_words(path, refresh_queued=refresh_queued)
         return
     if path.suffix != ".md" or path.is_symlink() or not path.is_file():
         return
@@ -150,12 +150,12 @@ def source_words(path: Path) -> Iterator[NateWords]:
         yield from question_answers(source, owner)
 
 
-def verified_dates(path: Path, quotes: set[str]) -> dict[str, date]:
-    """Return the source date of the latest match for each complete quote."""
+def verified_times(path: Path, quotes: set[str], *, refresh_queued: bool = True) -> dict[str, datetime]:
+    """Return the time of the latest match for each complete quote."""
     normalized = {quote: " ".join(quote.split()) for quote in quotes}
     found: dict[str, datetime] = {}
     try:
-        for words in source_words(path):
+        for words in source_words(path, refresh_queued=refresh_queued):
             if words.time.utcoffset() is None:
                 continue
             for quote in complete_quotes(words.text, normalized):
@@ -164,4 +164,9 @@ def verified_dates(path: Path, quotes: set[str]) -> dict[str, date]:
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.CalledProcessError,
             update_registration.InputError, update_registration.RegistrationFailure):
         return {}
-    return {quote: moment.date() for quote, moment in found.items()}
+    return found
+
+
+def verified_dates(path: Path, quotes: set[str]) -> dict[str, date]:
+    """Return the source date of the latest match for each complete quote."""
+    return {quote: moment.date() for quote, moment in verified_times(path, quotes).items()}
