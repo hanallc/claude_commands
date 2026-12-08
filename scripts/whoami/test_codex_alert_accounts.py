@@ -587,6 +587,7 @@ always=director
             "claude.families": {"fable": "fable"},
         }, update=True)
         source = self.account(1)
+        readings = self.readings(source, self.report(source))
         head = next_moves.add_next_move("workers", 1, "claude4")
         write_route = role_map.write_role_map
         editor_snapshot = models_registry.edit_base(os.environ).environment({})
@@ -597,8 +598,11 @@ always=director
                     change.account, role_map.NamedWorkersClaudeAccount):
                 _ = write_registry(conf.path("models"), {"direct.claude": {"impl": "fable:high"}}, update=True)
 
-        with (patch.dict(os.environ, editor_snapshot), patch.object(role_map, "write_role_map", side_effect=change_model)):
-            _ = quota_alert.run_workers_next_moves(self.readings(source, self.report(source)), self.now)
+        output = io.StringIO()
+        with (patch.dict(os.environ, editor_snapshot), patch.object(role_map, "write_role_map", side_effect=change_model),
+              redirect_stdout(output)):
+            _ = quota_alert.run_workers_next_moves(readings, self.now)
+        self.assertIn(quota_alert.WORKERS_MODELS_CHANGED, output.getvalue())
         self.assertIn("impl=fable:high", registry_view())
         self.assertIn("direct=codex", registry_view())
         self.assertEqual(next_moves.read_next_moves(), (head,))

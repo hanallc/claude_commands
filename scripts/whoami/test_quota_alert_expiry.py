@@ -288,7 +288,8 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
 
     def test_producer_expiry_sends_when_the_same_head_loses_capacity(self) -> None:
         self.configure_move_models()
-        member = accounts.LiveGroupMember("producer-session", "producer", "producers", self.root / ".claude2")
+        producer = fixture_member("producer", name="producer")
+        member = accounts.LiveGroupMember(producer.current_session, producer.name, "producers", self.root / ".claude2")
         _ = self.enterContext(mock.patch.object(accounts, "live_group_members", return_value={"producers": [member]}))
         head = next_moves.add_next_move("producers", 1, "claude3")
         self.save_move_target("claude3", 80, self.now)

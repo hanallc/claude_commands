@@ -3010,11 +3010,12 @@ class RefusalWatchTests(unittest.TestCase):
         self.next_entries(head)
         with (patch.object(accounts, "live_group_members", return_value={"producers": []}),
               patch.object(models_registry, "producer_launch_settings", side_effect=ValueError("unknown fixture model"))):
-            _ = self.cli()
+            _, output, errors = self.cli()
         self.assertEqual(stored_group_labels(path)["showrunners"], "claude1")
         self.assertEqual(self.moves.calls, [])
         self.assertEqual(next_moves.read_next_moves(), (head,))
-        self.assertIn("the move model is unknown", self.head_deliveries[-1][0].text)
+        self.assertIn("the move model is unknown", output)
+        self.assertIn("unknown fixture model", errors)
 
     def family_transcript(self, identity: str, *entries: Mapping[str, object]) -> Path:
         path = self.home / ".claude/projects/fixture" / f"{identity}.jsonl"

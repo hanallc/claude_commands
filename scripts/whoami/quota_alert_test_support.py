@@ -91,7 +91,8 @@ def save_claude_move_target(label: str, left: float | None, at: datetime, *, fab
 
 def save_default_claude_workers_target(left: float, at: datetime) -> None:
     save_claude_move_target("claude4", left, at)
-    role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude4", "fixture", at.isoformat()))
+    role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude4", "fixture", at.isoformat(),
+                                                  move_id="fixture-showrunners"))
 
 
 REAL_RECIPIENTS = quota_alert.recipients
