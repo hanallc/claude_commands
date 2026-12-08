@@ -420,6 +420,7 @@ merge_branch.codex.service_tier=fast
                       mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(()))):
                     preview = models_registry.preview_role_migration(checkout)
                 self.assertIn("+[roles]", preview.diffs[models_registry.REGISTRY_PATH])
+                self.assertIn("+worker.implement.service_tier=fast", preview.diffs[models_registry.REGISTRY_PATH])
                 self.assertIn("+interactive.family=claude", preview.diffs[models_registry.CLI_PATH])
                 self.assertEqual(preview.selections["worker.implement"].tier, "fast")
                 self.assertEqual(preview.selections["worker.test"].tier, "flex")

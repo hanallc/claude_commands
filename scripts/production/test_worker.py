@@ -9217,7 +9217,7 @@ class WorkerCommandTests(unittest.TestCase):
         _ = staff.set_worker_role(claude.id, staff.KnownWorkerRole("impl"))
         _ = staff.set_worker_role(codex.id, staff.KnownWorkerRole("test"))
         registry = self.fixture.root / "conf/models.conf"
-        roles = {f"worker.{claude.id}": "claude:opus:high", f"worker.{codex.id}": "codex:gpt-fixture:high"}
+        roles = {f"worker.{claude.id}.model": "claude:opus:high", f"worker.{codex.id}.model": "codex:gpt-fixture:high"}
         catalog = {"codex.agents": {"gpt-fixture": "high"}, "claude.agents": {"opus": "high"}}
         until = datetime.now(timezone.utc) + timedelta(hours=1)
         hold = test_holds.add_fixture_hold("codex", self.prompt, until)
@@ -9231,12 +9231,12 @@ class WorkerCommandTests(unittest.TestCase):
                 self.assertEqual(code, worker.ExitCode.REFUSED, errors)
                 self.assertIn(test_holds.WORKER_HOLD_QUOTE, errors)
         self.assertEqual(len(self.fixture.world.launches), before)
-        _ = write_registry(registry, {"roles": roles | {"worker.implement": "codex:gpt-fixture:high"}}, update=True)
+        _ = write_registry(registry, {"roles": roles | {"worker.implement.model": "codex:gpt-fixture:high"}}, update=True)
         code, _, errors = self.command("add", "impl", "--name", claude.name)
         self.assertEqual(code, worker.ExitCode.OK, errors)
         self.assertEqual(len(self.fixture.world.launches), before + 1)
         self.assertEqual(self.fixture.world.requests[-1][0], "claude")
-        _ = write_registry(registry, {"roles": roles | {"worker.implement": "claude:opus:high"}}, update=True)
+        _ = write_registry(registry, {"roles": roles | {"worker.implement.model": "claude:opus:high"}}, update=True)
         state = self.run_dir / "progress_history_state.json"
         command = ("assign", "impl", str(self.prompt), "--session-dir", str(self.run_dir), "--slot", codex.name,
                    "--phase", "8", "--kind", "impl", "--launcher-command", '["assign.sh"]', "--to", codex.id)
@@ -9269,7 +9269,7 @@ class WorkerCommandTests(unittest.TestCase):
         current = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
         self.fixture.world.add(current, "w1:p1", family="codex", live=False)
         _ = write_registry(self.fixture.root / "conf/models.conf", {
-            "roles": {"worker.implement": "claude:opus:high", f"worker.{current.id}": "codex:gpt-fixture:high"},
+            "roles": {"worker.implement.model": "claude:opus:high", f"worker.{current.id}.model": "codex:gpt-fixture:high"},
             "codex.agents": {"gpt-fixture": "high", "gpt-explicit": "medium"},
         }, update=True)
         with patch.object(pane_record, "RECORD_DIR", pane_launch.record_directory()):

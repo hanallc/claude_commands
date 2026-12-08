@@ -145,7 +145,7 @@ class CreateProducerTests(unittest.TestCase):
                 registry = world.case.root / "configuration/models.conf"
                 other = "codex:gpt-test:high" if kind == "claude" else "claude:opus:high"
                 _ = write_registry(registry, {
-                    "producer_defaults": {"model": profile}, "roles": {"producer.dwight": other},
+                    "producer_defaults": {"model": profile}, "roles": {"producer.dwight.model": other},
                 }, update=True)
                 template = world.case.root / "template.md"
                 _ = template.write_text("# {name}\n\n{job}\n")
@@ -201,7 +201,7 @@ class CreateProducerTests(unittest.TestCase):
                 world.folder = world.folder.rename(world.folder.with_name(name))
                 registry = world.case.root / "configuration/models.conf"
                 _ = write_registry(registry, {"producer_defaults": {"model": "claude:opus:high"},
-                    "roles": {f"producer.{name}": "codex:gpt-test:"}}, update=True)
+                    "roles": {f"producer.{name}.model": "codex:gpt-test:"}}, update=True)
 
                 def native_arguments(pid: int) -> list[str]:
                     self.assertEqual(pid, 456)

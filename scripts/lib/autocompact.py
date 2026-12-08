@@ -2,8 +2,8 @@
 
 `add_unit.py --resume <id> --autocompact <tokens>` records the window of a unit session.
 For a unit that already has a staff row, it only records and launches nothing.
-Every later Claude launch of that session passes the record as `--autocompact <tokens>`,
-and the record wins over the `unit` key in `[compact_windows]` of `config/models.conf`.
+Every later Claude launch of that session passes the record as `--autocompact <tokens>`.
+The record takes precedence over `unit.compact_window` in `[roles]` of `config/models.conf`.
 `--autocompact auto` removes the record, so the session uses the role window or settings.json.
 """
 from __future__ import annotations

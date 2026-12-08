@@ -1014,7 +1014,7 @@ always=always-there
         self.assertTrue(registry.resolve().is_relative_to(self.root.resolve()))
         for configuration, expected in (
             ("[assignments]\ndirect=codex\n[direct.claude]\nimpl=opus:high\n", ["direct"]),
-            ("[roles]\nworker.implement=codex:sol:high\nworker.test=claude:opus:high\n", ["worker.implement"]),
+            ("[roles]\nworker.implement.model=codex:sol:high\nworker.test.model=claude:opus:high\nworker.service_tier=flex\n", ["worker.implement"]),
         ):
             with self.subTest(configuration=configuration):
                 _ = registry.write_text(configuration)
@@ -1241,7 +1241,7 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
               tempfile.TemporaryDirectory(dir=self.root) as directory):
             registry = Path(directory) / "models.conf"
             self.assertTrue(registry.resolve().is_relative_to(self.root.resolve()))
-            canonical = "[roles]\nworker.implement=codex:sol:high\n"
+            canonical = "[roles]\nworker.implement.model=codex:sol:high\n"
             _ = registry.write_text(canonical)
             with (mock.patch.dict(os.environ, {"CONF_DIR": directory, "MODELS_CONFIG_FILE": str(registry)}),
                   mock.patch.object(quota_alert, "registry_assignments", new=registry_assignments),

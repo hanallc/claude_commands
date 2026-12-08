@@ -85,7 +85,7 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
         model_path = case.root / "models.conf"
         text = (Path(__file__).resolve().parents[2] / "config/models.conf").read_text()
         write_text_atomic(model_path, text + conf_fixture.APPROVED_MODEL_PROFILES
-                          + f"unit.{case.parent.name}/{name}={profile}\nunit.{other.name}/{name}={other_profile}\n")
+                          + f"unit.{case.parent.name}/{name}.model={profile}\nunit.{other.name}/{name}.model={other_profile}\n")
         models_cache = case.root / "models_cache.json"
         write_text_atomic(models_cache, json.dumps({"models": [{"slug": "gpt-6.2-sol", "visibility": "list",
                                                                "supported_reasoning_levels": [{"effort": "high"}]}]}))
@@ -108,7 +108,7 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
                                      phase_reservation.phase_session_id(source.current_session, phase))
                 configuration = models_registry.launch_snapshot()
                 for kind, identity, expected in ((role, current.id, (key, profile)),
-                                                 ("unit", namesake.id, (f"unit.{other.name}/{name}", other_profile))):
+                                                 ("unit", namesake.id, (f"unit.{other.name}/{name}.model", other_profile))):
                     selected = models_registry.resolve_profile_owner(kind, identity, record)
                     chosen = models_registry.resolve_owned_profile(selected, configuration)
                     self.assertEqual((chosen.key, chosen.triple.value()), expected)
@@ -148,7 +148,7 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
             if family == "codex":
                 self.assertEqual(promotion_args[promotion_args.index("--account") + 1], "codex1")
                 self.assertNotIn("--config-dir", promotion_args)
-            promoted = assert_state("showrunner", f"showrunner.{name}")
+            promoted = assert_state("showrunner", f"showrunner.{name}.model")
             self.assertEqual(phase_reservation.retained_phase_home(promoted), case.child_tree)
             assert isinstance(owner.home, staff.SessionHome)
             selected = (accounts.CodexWorkersAccount("codex1", owner.home.path) if family == "codex"
@@ -186,7 +186,7 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
             if family == "codex":
                 self.assertEqual(demotion_args[demotion_args.index("--account") + 1], "codex1")
                 self.assertNotIn("--config-dir", demotion_args)
-            demoted = assert_state("unit", f"unit.{case.parent.name}/{name}")
+            demoted = assert_state("unit", f"unit.{case.parent.name}/{name}.model")
             self.assertEqual(demoted.parent, staff.ReportsTo(case.parent.id))
             with mock.patch.object(demote_showrunner, "live_session", return_value=unit_lookup.ProvedAbsentUnit()):
                 status, _, errors = case.run_command()
@@ -220,7 +220,7 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
             self.assertNotIn("CODEX_THREAD_ID", environment)
             if family == "codex":
                 self.assertEqual(environment["CODEX_HOME"], str(owner.home.path))
-            restored = assert_state("showrunner", f"showrunner.{name}")
+            restored = assert_state("showrunner", f"showrunner.{name}.model")
             self.assertEqual(restored.parent, staff.ReportsTo(case.parent.id))
 
             case.start.return_value = 0
@@ -238,7 +238,7 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
                 _ = transfer_unit.apply(case.parent.name, name, production.name)
                 _ = transfer_unit.apply(case.parent.name, name, production.name)
             send_notice.assert_called_once()
-            transferred = assert_state("unit", f"unit.{production.name}/{name}")
+            transferred = assert_state("unit", f"unit.{production.name}/{name}.model")
             self.assertEqual(transferred.parent, staff.ReportsTo(receiving.id))
             if isinstance(selected, accounts.NamedAccount):
                 request = add_unit.UnitLaunch(production=production, branch=case.child_branch, worktree=case.child_tree,
@@ -272,16 +272,16 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
             with (mock.patch.object(stop_resume, "stop_unit_workers", return_value=[]),
                   mock.patch.object(shutdown, "_message"), redirect_stdout(io.StringIO())):
                 self.assertEqual(shutdown.main(["pause", transferred.id, "--why", "Fixture hold"]), 0)
-            self.assertIsInstance(assert_state("unit", f"unit.{production.name}/{name}").paused, staff.Paused)
+            self.assertIsInstance(assert_state("unit", f"unit.{production.name}/{name}.model").paused, staff.Paused)
             renamed = f"{prefix}-renamed"
             with (mock.patch.object(shutdown, "rename_send_notice"),
                   mock.patch.object(shutdown, "rename_repair_displays", return_value=False),
                   redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO())):
                 self.assertEqual(shutdown.main(["rename", transferred.id, renamed]), 0, errors.getvalue())
-            renamed_row = assert_state("unit", f"unit.{production.name}/{renamed}")
+            renamed_row = assert_state("unit", f"unit.{production.name}/{renamed}.model")
             self.assertEqual((renamed_row.name, renamed_row.parent), (renamed, staff.ReportsTo(receiving.id)))
             self.check_reboot_restart(case.root, renamed_row, family, source.current_session)
-            _ = assert_state("unit", f"unit.{production.name}/{renamed}")
+            _ = assert_state("unit", f"unit.{production.name}/{renamed}.model")
 
     def check_reboot_restart(self, root: Path, owner: staff.StaffRow, family: Literal["claude", "codex"],
                              berth_key: str) -> None:

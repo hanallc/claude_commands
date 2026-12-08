@@ -2456,7 +2456,7 @@ class StopResumeTests(unittest.TestCase):
         for name, default, named, bound in cases:
             with self.subTest(producer=name):
                 _ = write_registry(registry, {"producer_defaults": {"model": default},
-                    "roles": {f"producer.{name}": named}}, update=True)
+                    "roles": {f"producer.{name}.model": named}}, update=True)
                 row = staff.StaffRow(staff.StaffId(f"{name}-owner"), "producer", name, staff.STAFF_ROOT,
                                      current_session=staff.StaffId(identity))
                 self.tab_titles["w1:t9"] = name
@@ -4718,9 +4718,9 @@ class StopResumeTests(unittest.TestCase):
         from scripts.agents import set_model
 
         registry = models_registry.registry_path()
-        key = "producer." + member.name
-        profiles = {"producer.other": "claude:sonnet:medium"}
-        profiles["producer" if failure == "checkpoint-inherited" else key] = "claude:opus:high"
+        key = f"producer.{member.name}.model"
+        profiles = {"producer.other.model": "claude:sonnet:medium"}
+        profiles["producer.model" if failure == "checkpoint-inherited" else key] = "claude:opus:high"
         _ = write_registry(registry, {"roles": profiles},
                            base_text=registry.read_text() + approved_profiles)
         before = models_registry.parse_registry(registry.read_text())["roles"]
@@ -8145,7 +8145,7 @@ class StopResumeTests(unittest.TestCase):
                 if family == "codex":
                     set_producer_profile("codex:gpt-test:high")
                     registry = self.root / "configuration/models.conf"
-                    _ = write_registry(registry, {"roles": {"producer.own-codex": "claude:opus:high"}}, update=True)
+                    _ = write_registry(registry, {"roles": {"producer.own-codex.model": "claude:opus:high"}}, update=True)
                     _ = fixture_member("producer", name="own-codex", runtime_id=identity,
                                        backend=staff.CodexBackend(self.root / f".{source}"))
                     entry = self.entry.copy()
@@ -8204,8 +8204,8 @@ class StopResumeTests(unittest.TestCase):
     def test_producer_move_source_uses_the_default_for_live_roles(self) -> None:
         registry = self.root / "configuration/models.conf"
         _ = write_registry(registry, {"producer_defaults": {"model": "claude:opus:high"}, "roles": {
-            "producer.fixture-move-producer": "codex:gpt-test:high",
-            "producer.i1716-move-5-producer": "codex:gpt-test:high",
+            "producer.fixture-move-producer.model": "codex:gpt-test:high",
+            "producer.i1716-move-5-producer.model": "codex:gpt-test:high",
         }}, update=True)
         for name, kind, probes in (("fixture-move-producer", "claude", 0), ("i1716-move-5-producer", "codex", 1)):
             with self.subTest(producer=name):
