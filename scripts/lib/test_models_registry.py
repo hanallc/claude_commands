@@ -233,15 +233,14 @@ merge_branch.claude.model=opus:high
         self.seed()
         environment = {**self.environment, "CODEX_MODELS_CACHE_FILE": str(cache)}
 
-        def listed_worker_pairs() -> dict[str, tuple[str, str, str]]:
+        def listed_worker_pairs() -> list[tuple[str, str, str, str, str]]:
             rows = subprocess.check_output(
                 ["bash", "-c", 'source "$1"; agents_list_function direct', "list-worker-pairs",
                  str(checkout / "scripts/agents/models_config.sh")], text=True, timeout=TEST_HANG_GUARD_SECS,
                 env={**environment, "CONF_DIR": str(registry.parent), "MODELS_CONFIG_TIER_ONLY": "1"})
             fields = (dict(token.split("=", 1) for token in row.split())
                       for row in rows.splitlines() if row.startswith("task="))
-            return {row["task"]: (row["family"], row["agent"], row["effort"])
-                    for row in fields if row["active"] == "yes"}
+            return sorted((row["task"], row["family"], row["agent"], row["effort"], row["active"]) for row in fields)
 
         with (patch.dict(os.environ, environment, clear=True),
               patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
@@ -286,7 +285,7 @@ merge_branch.claude.model=opus:high
             before_pairs = listed_worker_pairs()
             _ = registry.write_text(preview.after.models)
             _ = cli.write_text(preview.after.cli)
-            self.assertEqual(len(before_pairs), 4)
+            self.assertEqual(len(before_pairs), 8)
             self.assertEqual(listed_worker_pairs(), before_pairs)
             _ = self.git("commit", "--quiet", "-am", "Migrate the fixture registry")
             second = models_registry.preview_role_migration(self.repo)

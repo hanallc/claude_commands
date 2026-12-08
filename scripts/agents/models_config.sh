@@ -1152,10 +1152,11 @@ _agents_list_function_from_table() {
         _models_config_has_section "$function.$family" || continue
         while IFS= read -r line; do
             subtask="${line%%=*}"
-            if [[ "$role_tasks" == *" $function.$subtask "* ]]; then
+            [[ "$role_tasks" != *" $function.$subtask "* || "$function" == direct ]] || continue
+            row_family="$(_agents_active_family "$function" "$subtask")" || row_family=""
+            if [[ "$role_tasks" == *" $function.$subtask "* && "$row_family" == "$family" ]]; then
                 continue
             fi
-            row_family="$(_agents_active_family "$function" "$subtask")" || row_family=""
             [[ -n "$active" || -n "$row_family" ]] || continue
             models_config_trim "${line#*=}" pair
             model="${pair%%:*}"

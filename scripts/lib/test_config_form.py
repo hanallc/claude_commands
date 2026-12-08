@@ -6,7 +6,6 @@ from decimal import Decimal, InvalidOperation
 from itertools import pairwise
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 from typing import NamedTuple, cast
@@ -920,26 +919,30 @@ class ConfigFormTests(unittest.TestCase):
     def test_repository_form(self) -> None:
         root = Path(__file__).resolve().parents[2]
         files, code_files = _tracked_form_files(root)
-        path = Path("config/models.conf")
+        self.assert_config_form(root, files)
+        self.assertEqual(list(_code_problems(root, code_files)), [])
 
-        def config_at(revision: str, relative: Path) -> str:
-            return subprocess.check_output(["git", "show", f"{revision}:{relative.as_posix()}"], cwd=root,
+    def test_migration_candidate_form(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        files = [Path(models_registry.REGISTRY_PATH), Path(models_registry.CLI_PATH)]
+
+        def legacy_config(path: Path) -> str:
+            return subprocess.check_output(["git", "show", f"93d06844f6^:{path.as_posix()}"], cwd=root,
                                            text=True, timeout=TEST_HANG_GUARD_SECS)
 
-        before = models_registry.ConfigurationPair(config_at("93d06844f6^", path),
-                                                   config_at("93d06844f6^", Path("config/cli.conf")))
+        registry, cli = files
+        before = models_registry.ConfigurationPair(legacy_config(registry), legacy_config(cli))
         after = models_registry._role_migration_candidate(before)  # pyright: ignore[reportPrivateUsage]
         with tempfile.TemporaryDirectory() as folder:
             fixture = Path(folder)
-            _ = shutil.copytree(root / "config", fixture / "config", symlinks=True,
-                                ignore=shutil.ignore_patterns(path.name))
-            for form, models in (("legacy", before.models), ("migrated", after.models)):
+            (fixture / "config").mkdir()
+            for form, pair in (("legacy", before), ("migrated", after)):
                 with self.subTest(form=form):
-                    _ = (fixture / path).write_text(models, encoding="utf-8")
-                    self.assert_config_form(fixture, files)
-        self.assertEqual(list(_code_problems(root, code_files)), [])
+                    for path, text in ((registry, pair.models), (cli, pair.cli)):
+                        _ = (fixture / path).write_text(text, encoding="utf-8")
+                    self.assert_config_form(fixture, files, check_inventory=False)
 
-    def assert_config_form(self, root: Path, files: Sequence[Path]) -> None:
+    def assert_config_form(self, root: Path, files: Sequence[Path], *, check_inventory: bool = True) -> None:
         # Collect violations before applying exceptions. This also finds stale exceptions.
         format_violations = check_format(root, files)
         suffix_violations = [violation for violation in format_violations
@@ -963,14 +966,14 @@ class ConfigFormTests(unittest.TestCase):
                 matches = [violation for violation in violations if violation.path == path]
                 if matches:
                     covered.update(matches)
-                else:
+                elif check_inventory:
                     problems.append(f"{path}: {rule}: stale file exception")
 
         for suffix in exceptions.DATA_SUFFIXES:
             matches = [violation for violation in suffix_violations if violation.path.suffix == suffix]
             if matches:
                 covered.update(matches)
-            else:
+            elif check_inventory:
                 problems.append(f"{suffix}: format: stale data suffix exception")
 
         for entry in exceptions.KEY_FORM_KEYS:
@@ -980,7 +983,7 @@ class ConfigFormTests(unittest.TestCase):
                        and row.key == entry.key]
             if matches:
                 covered.update(matches)
-            else:
+            elif check_inventory:
                 problems.append(f"{entry.path}: key form: stale key exception for {entry.key}")
 
         for pattern in exceptions.KEY_FORM_PATTERNS:
@@ -990,7 +993,7 @@ class ConfigFormTests(unittest.TestCase):
                        and re.fullmatch(pattern.pattern, row.key)]
             if matches:
                 covered.update(matches)
-            else:
+            elif check_inventory:
                 problems.append(f"{pattern.path}: key form: stale key pattern exception")
 
         problems.extend(violation.diagnostic() for _, violations, _ in all_violations

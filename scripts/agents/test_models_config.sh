@@ -1550,8 +1550,12 @@ PYTHON
     write_test_registry "$fixture_dir/models.conf" --update --replace-section assignments \
         roles/worker.test.model=codex:gpt-old:medium
     output="$(admin direct)" || fail "could not display the role-only function"
-    [[ "$output" == $'task=direct.test family=codex agent=gpt-old effort=medium active=yes tier=flex\n# current family: codex\n'* ]] \
+    [[ "$output" == *'task=direct.test family=codex agent=gpt-old effort=medium active=yes tier=flex'* \
+        && "$output" == *'task=direct.test family=claude '* \
+        && "$output" == *'# current family: codex'* ]] \
         || fail "the role-only function omitted its active row or current family: $output"
+    grep -Eq '^task=direct\.test family=claude .* active=no tier=-' <<< "$output" \
+        || fail "the role-only function omitted its dormant Claude row: $output"
     [[ "$(admin skills)" == direct ]] || fail "the skills list omitted the role-only function"
 
     write_test_registry "$fixture_dir/models.conf" --update \

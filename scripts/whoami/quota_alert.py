@@ -1229,15 +1229,21 @@ def registry_assignments() -> dict[str, str]:
     return assignments
 
 
+_WORKER_ASSIGNMENT_KEYS = {
+    task: profile.removesuffix(".model") for profile, task in models_registry.ROLE_LAUNCH_TASKS.items()
+    if task.startswith("direct.")
+}
+
+
 def codex_work(assignments: dict[str, str], *, switchable_only: bool = False) -> list[str]:
     """Find Codex work that can use Claude."""
     text = models_registry.registry_text()
     sections = models_registry.parse_registry(text)
-    if switchable_only and models_registry.roles_configured(text):
+    if (switchable_only and models_registry.roles_configured(text)
+            and ("worker" in assignments or any(key in assignments for key in _WORKER_ASSIGNMENT_KEYS.values()))):
         claude = sections.get("direct.claude", {})
-        return [key for profile, task in models_registry.ROLE_LAUNCH_TASKS.items()
-                if task.startswith("direct.") and claude.get(task.removeprefix("direct."))
-                and assignments.get(key := profile.removesuffix(".model")) == "codex"]
+        return [key for task, key in _WORKER_ASSIGNMENT_KEYS.items()
+                if claude.get(task.removeprefix("direct.")) and assignments.get(key) == "codex"]
     profiles = {row.key.removesuffix(".model") for row in registry_rows.configuration_rows(text)
                 if row.section == "roles" and row.key.endswith(".model")}
     installed = sections.get("assignments", {})
@@ -1351,6 +1357,7 @@ def switch_to_claude(state: State, note: AgentNote, stamp: str, owner: agent_acc
     previous_route: role_map.WorkersClaudeAccount = role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT
     route_written = False
     confirmed = False
+    worker_switch = False
     try:
         if isinstance(claude_account, next_moves.ClaudeWorkersTarget):
             if not isinstance(hold, ScheduledMoveHold):
@@ -1368,9 +1375,10 @@ def switch_to_claude(state: State, note: AgentNote, stamp: str, owner: agent_acc
             _write_state(state)
         error = None
         if on_codex:
+            worker_switch = on_codex[0].startswith("worker.")
             error = (edit_registry("agents_set_worker_assignments", "claude", *on_codex)
-                     if on_codex[0].startswith("worker.") else edit_registry("agents_set_all_assignments", "claude"))
-        # The registry, not the exit status, says what moved: one mv writes the whole switch.
+                     if worker_switch else edit_registry("agents_set_all_assignments", "claude"))
+        # Record the worker rows even when the CLI save fails.
         moved = [key for key, family in registry_assignments().items() if key in on_codex and family == "claude"]
         confirmed = True
     except (OSError, ValueError) as failure:
@@ -1381,7 +1389,9 @@ def switch_to_claude(state: State, note: AgentNote, stamp: str, owner: agent_acc
         except (OSError, ValueError) as failure:
             rollback_error = f"route rollback failed: {failure}"
             error = f"{error}; {rollback_error}" if error else rollback_error
-    if not moved and error:
+    if moved and "pending_switch" in state:
+        _ = _record_claude_switch(state, state["pending_switch"], tuple(moved))
+    if error and (not moved or worker_switch):
         if confirmed:
             _ = state.pop("pending_switch", None)
             _write_state(state)
@@ -1397,8 +1407,6 @@ def switch_to_claude(state: State, note: AgentNote, stamp: str, owner: agent_acc
     if not moved:
         _ = state.pop("pending_switch", None)
         return NoWorkOnCodex(note.label)
-    if "pending_switch" in state:
-        _ = _record_claude_switch(state, state["pending_switch"], tuple(moved))
     return CodexWorkMovedToClaude(note.label, tuple(moved))
 
 
@@ -1428,6 +1436,22 @@ class WorkersRecoveryReady:
 @dataclass(frozen=True)
 class WorkersRecoveryPending:
     readings: CodexAlertPassReadings
+
+
+def _restoration_keys(saved: tuple[str, ...], current: dict[str, str]) -> tuple[str, ...]:
+    """Use worker role keys for legacy assignments that migration removed."""
+    keys: dict[str, None] = {}
+    for key in saved:
+        if key in current:
+            keys[key] = None
+            continue
+        if key == "direct":
+            workers = tuple(worker for worker in _WORKER_ASSIGNMENT_KEYS.values() if worker in current)
+            keys.update(dict.fromkeys(workers or (key,)))
+        else:
+            worker = _WORKER_ASSIGNMENT_KEYS.get(key)
+            keys[worker if worker is not None and worker in current else key] = None
+    return tuple(keys)
 
 
 def _same_family_workers_recovery(readings: CodexAlertPassReadings, now: datetime, entries: Sequence[moves.MoveEntry], *,
@@ -1529,7 +1553,7 @@ def switch_back(
         back = SwitchBack([], [], [f"{key} ({error})" for key in fallback.moved], restored_account)
     else:
         back = SwitchBack([], [], [], restored_account)
-        for key in fallback.moved:
+        for key in _restoration_keys(fallback.moved, current):
             editor, arguments = (("agents_set_worker_assignments", ("codex", key)) if key.startswith("worker.")
                                  else ("agents_set_assignment", (key, "codex")))
             if current.get(key) != "claude":
