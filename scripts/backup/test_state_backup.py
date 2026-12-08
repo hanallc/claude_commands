@@ -22,9 +22,9 @@ from uuid import uuid4
 import unittest
 from unittest.mock import patch
 
-from scripts.accounts import moves, role_map, unit_watchdog
+from scripts.accounts import accounts, moves, pane_moves, role_map, unit_watchdog
 from scripts.agents import catch_up, stop_resume
-from scripts.agents.stop_results import shutdown_state_root
+from scripts.agents.stop_results import ClaudeUp, shutdown_state_root
 from scripts.backup import state_backup, state_backup_peer
 from scripts.backup.state_backup import ALERT_KEY, READ_BLOCK_SIZE, LastBackup, checksum_path
 from scripts.direct import pass_record, phase_reservation, progress_history
@@ -997,18 +997,17 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
                     pass
 
             def during_import(run: Path, selected: pass_record.AssignmentRecoveryKey, saved: progress_history.SavedAssignment,
-                              paths: Mapping[Path, Path]) -> (progress_history.RestoredAssignment
-                                                             | progress_history.NoVerifiedRevision
-                                                             | progress_history.UncertainDispatch):
+                              paths: Mapping[Path, Path], *, allow_in_place: bool = False) -> (
+                    progress_history.RestoredAssignment | progress_history.NoVerifiedRevision | progress_history.UncertainDispatch):
                 if "import" not in checkpoints:
                     claim_worker.submit(take_claim_lock).result(timeout=2)
-                    check_watchdogs("account move in progress")
+                    check_watchdogs("owner transfer is fenced")
                     checkpoints.append("import")
-                return real_import(run, selected, saved, paths)
+                return real_import(run, selected, saved, paths, allow_in_place=allow_in_place)
 
             def before_release(row: staff.StaffRow, native: staff.StaffId, proof: staff.NativeOwnerStart, *,
                                home: staff.SessionHome) -> staff.StaffRow:
-                if "publish" not in checkpoints:
+                if row.id == unit.id and "publish" not in checkpoints:
                     self.assertTrue(progress_history.has_peer_revision(target, revision.digest, (key,)))
                     self.assertEqual((target / "phases/3/work-order.md").read_bytes(), b"Review the fixture work.")
                     self.assertEqual((target / "phases/3" / phase_reservation.STATE_FILE).read_bytes(),
@@ -1097,6 +1096,158 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
 
         self.assertEqual(record.read_bytes(), before)
         self.assertFalse(self.ssh_log.exists())
+
+    def export_switch_fixture(self, source: Path, operation: str, members: tuple[staff.StaffRow, ...]) -> None:
+        request = moves.MemberMoveRequest(operation, "fixture revision", "codex1", moves.ProfileFamilyMove.SWITCH)
+        for row in members:
+            _ = moves.queue_member_move(row.id, request)
+            self.assertIsInstance(moves.admit_member_move(row.id, request, request.revision), moves.MemberMoveClaim)
+        exported = self.command("peer-export", "--run", str(source), "--work-order", "phases/3/work-order.md",
+                                "--operation", operation, *(item for row in members for item in ("--member", row.id)))
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+
+    def prove_switch_fixture(self, member: staff.StaffId, operation: str, started: datetime,
+                             destination: staff.StaffId) -> Path:
+        row = staff.authority_snapshot().by_id(member)
+        assert row is not None
+        path = shutdown_state_root() / "profile-switches" / moves.native_row_key(operation) / moves.native_row_key(member)
+        stop_resume.ProfileSwitchJournal(row, started, stop_resume.ProfileSwitchStep.DESTINATION_PROVED,
+                                        pane=member, destination=destination).save(path)
+        return path
+
+    def test_worker_only_switch_group_restores_each_worker_without_a_director_claim(self) -> None:
+        self.use_private_recovery_config()
+        producer, showrunner, unit, first = self.staff_for_recovery("claude", phase="3c")
+        second_id, unrelated_id = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
+        second = replace(first, id=second_id, name=first.name + "-second", current_session=second_id)
+        unrelated = replace(first, id=unrelated_id, name=first.name + "-unrelated", current_session=unrelated_id)
+        source, target = self.root / "worker-source", self.root / "worker-restore"
+        unit = replace(unit, run=staff.OpenRun(target))
+        _ = self.save_recovery_staff((producer, showrunner, unit, first, second, unrelated))
+        instance, next_instance, operation = str(uuid4()), str(uuid4()), str(uuid4())
+        first_key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), first.id, first.name, instance, instance)
+        second_key = replace(first_key, staff_id=second.id, slot=second.name, instance_id=next_instance,
+                             completion_id=next_instance)
+        prepared = pass_record.AssignmentDeliveryState.PREPARED
+        self.recorder_fixture(source, unit, first, first_key, True, prepared)
+        self.recorder_fixture(target, unit, first, first_key, False, prepared)
+        fields = pass_record.read_state(source, resolve_staff=False)
+        passed = pass_record.pass_slots(fields)[first_key.slot]
+        delivery = pass_record.dispatch_delivery(passed)
+        new_delivery = replace(delivery, line=delivery.line.replace(instance, next_instance), completion_id=next_instance,
+                               reply_file=str(source / "second-reply"), early_ready="")
+        second_pass = {**passed, "instance_id": next_instance, "team_slot": second_key.slot,
+                       "worker_id": second.id, "worker_name": second.name, "delivery": asdict(new_delivery)}
+        pass_record.set_assignment_delivery_state(second_pass, next_instance, prepared)
+        fields["pass"] = {first_key.slot: passed, second_key.slot: second_pass}
+        pass_record.write_state(source, fields)
+        first_destination, second_destination = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
+        proof = staff.NativeOwnerStart("codex", "natedev", datetime.now(UTC))
+        home = self.root / "worker-destination-account"
+        real_import = progress_history.restore_assignment
+
+        def move_unrelated_worker() -> accounts.SessionMoveOutcome:
+            return accounts.move_profile_account(unrelated, staff.authority_snapshot(), "claude2", str(uuid4()), "claude1")
+
+        def during_import(run: Path, key: pass_record.AssignmentRecoveryKey, saved: progress_history.SavedAssignment,
+                          paths: Mapping[Path, Path], *, allow_in_place: bool = False) -> (
+                progress_history.RestoredAssignment | progress_history.NoVerifiedRevision | progress_history.UncertainDispatch):
+            if key == first_key:
+                self.assertIsInstance(staff.row_activity(first.id), staff.RowAvailable)
+                self.assertIsInstance(staff.row_activity(second.id), staff.RowAvailable)
+                self.assertEqual(move_worker.submit(move_unrelated_worker).result(timeout=2), started_move)
+            return real_import(run, key, saved, paths, allow_in_place=allow_in_place)
+
+        started_move = ClaudeUp(unrelated.current_session, "private-move-pane", "claude2")
+
+        def start_private_move(move: pane_moves.WorkerMove, hold: worker_panes.WorkerLockHold, *, test_move: bool) -> ClaudeUp:
+            self.assertTrue(test_move)
+            self.assertEqual(move.row.id, unrelated.id)
+            self.assertTrue(hold.owns(unrelated))
+            return started_move
+
+        with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
+              patch("scripts.production.worker_admission.catch_up_context", return_value=b"worker fixture context"),
+              patch.object(state_backup_peer, "_foreground_account", return_value=str(home))):
+            self.export_switch_fixture(source, operation, (first, second))
+            self.assertIs(moves.read_member_move_claims(unit.id).admitted, moves.NoAdmittedMemberMove.NONE)
+            revision = state_backup_peer.read_revision(self.peer_archive(1))
+            self.assertNotIn(f"members/{unit.id}.json", revision.files)
+            shutil.rmtree(source)
+            journal = self.prove_switch_fixture(first.id, operation, proof.started_at, first_destination)
+            with (ThreadPoolExecutor(max_workers=1) as move_worker,
+                  patch.object(progress_history, "restore_assignment", side_effect=during_import),
+                  patch.object(herdr, "shared_session", return_value="fixture"),
+                  patch.object(herdr, "herdr_binary", return_value=str(self.root / "bin/herdr")),
+                  patch.object(pane_moves, "run_for_worker", return_value=target),
+                  patch.object(pane_moves, "_move_locked", side_effect=start_private_move) as move_started,
+                  patch.object(pane_moves, "finish_worker_authority_claim", return_value=True),
+                  patch.object(stop_resume, "_await_row_operation", side_effect=AssertionError("the move waited for a row"))):
+                state_backup_peer.restore_for_switch(member=first.id, destination=first_destination,
+                                                     native_start=proof.encode(), account_home=home)
+                move_started.assert_called_once()
+            membership = staff.authority_snapshot()
+            owner = staff.resolve_owner(membership, first.id)
+            assert isinstance(owner, staff.StaffOwner)
+            self.assertEqual(owner.native_session, first_destination)
+            self.assertIsInstance(staff.resolve_owner(membership, second.id), staff.OwnerFenced)
+            self.assertEqual(membership.by_id(unit.id), unit)
+            self.assertTrue(progress_history.has_peer_revision(target, revision.digest, (first_key, second_key)))
+            fenced_first = stop_resume.ProfileSwitchJournal.read(journal, first)
+            replace(fenced_first, step=stop_resume.ProfileSwitchStep.WORK_CONFIRMED).save(journal)
+            claim = moves.read_member_move_claims(first.id).admitted
+            assert isinstance(claim, moves.MemberMoveClaim)
+            self.assertTrue(moves.finish_member_move(first.id, claim))
+            _ = self.prove_switch_fixture(second.id, operation, proof.started_at, second_destination)
+            state_backup_peer.restore_for_switch(member=second.id, destination=second_destination,
+                                                 native_start=proof.encode(), account_home=home)
+            owner = staff.resolve_owner(staff.authority_snapshot(), second.id)
+            assert isinstance(owner, staff.StaffOwner)
+            self.assertEqual(owner.native_session, second_destination)
+        self.assertFalse(self.send_log.exists())
+
+    def test_local_unit_switch_restores_its_open_run_in_place_and_replays(self) -> None:
+        self.use_private_recovery_config()
+        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3c")
+        run = self.root / "unit-open-run"
+        unit = replace(unit, run=staff.OpenRun(run), ownership=reviewer.ownership)
+        _ = self.save_recovery_staff((producer, showrunner, unit, reviewer))
+        instance, operation = str(uuid4()), str(uuid4())
+        key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", instance, instance)
+        self.recorder_fixture(run, unit, reviewer, key, True, pass_record.AssignmentDeliveryState.PREPARED)
+        prompt = run / "phases/3/prompt"
+        original = prompt.read_bytes()
+        proof = staff.NativeOwnerStart("codex", "natedev", datetime.now(UTC))
+        dest, review_dest = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
+        home = self.root / "unit-destination-account"
+
+        with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
+              patch("scripts.production.worker_admission.catch_up_context", return_value=b"local fixture context"),
+              patch.object(state_backup_peer, "_foreground_account", return_value=str(home))):
+            self.export_switch_fixture(run, operation, (unit, reviewer))
+            _ = self.prove_switch_fixture(unit.id, operation, proof.started_at, dest)
+            _ = self.prove_switch_fixture(reviewer.id, operation, proof.started_at, review_dest)
+            revision = state_backup_peer.read_revision(self.peer_archive(1))
+            saved = state_backup_peer.decode_assignment(revision, "assignments/1", run)
+            prompt.unlink()
+            refused = progress_history.restore_assignment(run, key, saved, {run: run})
+            self.assertEqual(refused, progress_history.NoVerifiedRevision("An assignment artifact has an invalid destination or digest"))
+            remote_proof = replace(proof, host="mac")
+            with self.assertRaisesRegex(state_backup.BackupRefused, "overlaps the source run"):
+                state_backup_peer.restore_for_switch(member=unit.id, destination=dest, native_start=remote_proof.encode(),
+                                                     account_home=home)
+            self.assertFalse(prompt.exists())
+            for _attempt in range(2):
+                state_backup_peer.restore_for_switch(member=unit.id, destination=dest, native_start=proof.encode(),
+                                                     account_home=home)
+                self.assertEqual(prompt.read_bytes(), original)
+                self.assertTrue(progress_history.has_peer_revision(run, revision.digest, (key,)))
+                published = staff.authority_snapshot().by_id(unit.id)
+                assert published is not None
+                self.assertEqual(published.current_session, dest)
+                self.assertEqual(published.run, staff.OpenRun(run))
+                self.assertEqual(published.ownership, staff.RecordedOwnership(2, proof.family, proof.host))
+        self.assertFalse(self.send_log.exists())
 
     def test_switch_restore_checks_claim_generation_before_publishing_a_proved_destination(self) -> None:
         self.use_private_recovery_config()
