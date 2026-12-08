@@ -1,0 +1,6 @@
+placement-disk.html
+Copy of poc/placement-disk/placement-disk.html from Hanadocs revision 5ddbcca74a06731576ca1c26efd7884386d2c433.
+
+aws-machines.html
+Output of scripts/aws_target/machines_page.py at revision 52bbbd0d043694527fe124018dc83402847eb148.
+The publisher uses NOW and fixture_two_jobs() from scripts/aws_target/test_machines_page.py at that revision.

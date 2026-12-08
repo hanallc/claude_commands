@@ -27,8 +27,11 @@ def place_rules(fixture: AdmissionFixture, *, max_times: int = 1, minutes: int =
     path = fixture.root / "build_admission.conf"
     lines = [f"# whole: 0..\nreplace_after_fail.max_times={max_times}",
              f"# whole: 1..\nreplace_after_fail.time_limit_minutes={minutes}"]
+    registry = fixture.root / "build_targets.conf"
+    lanes = "\nlanes.natedev.other=99\n"
     if exempt:
-        lines += ["# whole: 1..\nmax_runs.natedev.fixture=9", f"max_runs.exempt_unit={exempt}"]
+        lanes += f"lanes.natedev.fixture=9\nlanes.exempt_unit={exempt}\n"
+    _ = registry.write_text(registry.read_text() + lanes)
     _ = path.write_text(path.read_text() + "\n".join(lines) + "\n")
     fixture.restart()
 

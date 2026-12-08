@@ -1,0 +1,400 @@
+"""Render the open actions that need the user."""
+from __future__ import annotations
+
+import hashlib
+import html
+import re
+import time
+from collections.abc import Mapping
+from dataclasses import replace
+from datetime import tzinfo
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from scripts.for_you.action import SERVICE_REQUESTER_KEYS, ActionListItem
+from scripts.lib import conf
+from scripts.lib.user_zone import shown_time, user_zone
+from scripts.production import producer_map, refused_actions, staff, the_list
+from scripts.review_links import change_browser, change_page, for_you, item_links, page_frame, page_version, staff_names
+
+PAGE_PATH = "/console/for-you.html"
+CLEAR_PATH = "/console/for-you-clear"
+READ_ERROR = "Some actions could not be read."
+PARTIAL_READ = "At least one record could not be read."
+REFUSAL_HEADING = re.compile(r"(?m)^(Why the unit ran the command|Answers)$")
+
+
+def requester_fields(row: for_you.ForYouRow, names: staff_names.StaffNames,
+                     targets: Mapping[int, item_links.ItemLinkTarget]) -> list[tuple[str, str]]:
+    """Render the requester roles and the link to the action's List item."""
+    fields = [(member.kind.capitalize(), names.html(member.id, member.name)) for member in row.requester_chain]
+    if not fields:
+        fields.append(('Requester', html.escape(row.requested_by or 'Not recorded')))
+    if isinstance(row.item, ActionListItem):
+        label = f'#{row.item.number}'
+        target = targets.get(row.item.number)
+        if target is not None:
+            href = page_frame.STUDIO_PAGE_PATH + target.fragment(only_item=True)
+            label = item_links.studio_dialog_link(href, label, style=' class="list-number-reference"', review_overlay=True)
+        fields.append(('Item', label))
+    return fields
+
+
+def _item_targets(rows: tuple[for_you.ForYouRow, ...],
+                  members: staff.StaffSnapshot) -> Mapping[int, item_links.ItemLinkTarget]:
+    """Read only the List items that the open actions name."""
+    numbers = {row.item.number for row in rows if isinstance(row.item, ActionListItem)}
+    numbers.update(number for row in rows if row.key.startswith("question/")
+                   for number in item_links.reference_numbers(_refusal_body(row.reason)))
+    identities = frozenset(f"L{number}" for number in numbers)
+    if not identities:
+        return item_links.NO_ITEM_TARGETS
+    aliases: dict[Path, list[staff.StaffId]] = {}
+    items = the_list.display_list_records(include_closed=True, only_items=identities, aliases=aliases)
+    return item_links.item_link_targets(items, members, folder_aliases=aliases)
+
+
+def question_link(row: for_you.ForYouRow) -> str:
+    if not row.question_href and row.key.startswith("question/"):
+        minutes = refused_actions.retry_minutes()
+        off = "The retry is off." if minutes is refused_actions.RetryState.OFF else ""
+        if row.filing_failures >= refused_actions.filing_failure_limit():
+            state = " " + off if off else ""
+            return ('<p role="status">This question cannot be filed in Studio. '
+                    f'Ask the showrunner to check the refusal scan, or close this item.{state}</p>')
+        retry = off or ("It is tried again each minute." if minutes == 1 else
+                 f"It is tried again every {minutes} minutes." if isinstance(minutes, int) else
+                 "Ask the showrunner to check the refusal scan.")
+        return f'<p role="status">This question is not ready to answer yet. {retry}</p>'
+    address = urlsplit(row.question_href)
+    if not (address.netloc or address.scheme) and address.path in ("/console/list.html", page_frame.STUDIO_PAGE_PATH):
+        item = parse_qs(address.fragment).get("item", [""])[0]
+        keeper, separator, number = item.partition("/")
+        if not separator:
+            parts = row.key.split("/", 3)
+            if len(parts) == 4 and parts[0] == "list-go" and parts[2] == item:
+                keeper, number = parts[1:3]
+            else:
+                keeper = ""
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", keeper) and re.fullmatch(r"L[1-9][0-9]*", number):
+            target = item_links.ItemLinkTarget(keeper, int(number[1:]), row.title, closed=False)
+            href = page_frame.STUDIO_PAGE_PATH + target.fragment(only_item=True)
+            label = "Open Go ask" if row.key.startswith("list-go/") else "Open question"
+            return item_links.studio_dialog_link(href, label, review_overlay=True)
+    return '<p role="status">The Studio item is unavailable.</p>'
+
+
+def _refusal_body(text: str) -> str:
+    """Render the stored command with the shared question renderer and code block."""
+    def prose(part: str) -> str:
+        return change_browser.paragraph_text_html(REFUSAL_HEADING.sub(r"### \1", part))
+
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lead, _, following = text.partition("\n\n")
+    command, _, context = following.partition("\n\n")
+    lines = command.splitlines()
+    content: list[str] = []
+    if lines and all(line.startswith("    ") for line in lines):
+        content.append(change_browser.question_paragraphs(lead))
+        content.append(page_frame.copy_code_block("\n".join(line[4:] for line in lines)))
+        text = context
+    content.append(page_frame.render_code_blocks(text, prose))
+    return '<div class="for-you-question">' + "".join(content) + '</div>'
+
+
+def card(row: for_you.ForYouRow, *,
+         names: staff_names.StaffNames | staff_names.NameReading = staff_names.NameReading.CURRENT,
+         targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+         producers: producer_map.ProducerMapSnapshot | None = None, zone: tzinfo | None = None) -> str:
+    """Show the action details and the command in two columns."""
+    if (decision := row.decision) is not None:
+        sentences = (("You approve:", decision.approves), ("After you say go:", decision.after_go),
+                     ("If you do nothing:", decision.if_nothing))
+        lines = "".join(f'<p><strong>{label}</strong> {html.escape(sentence)}</p>'
+                        for label, sentence in sentences)
+        details = f'<div class="for-you-facts">{lines}</div>'
+    elif row.key.startswith("question/"):
+        details = item_links.link_html(_refusal_body(row.reason), targets.get, item_links.ItemLinkLocation.REVIEW_DIALOG)
+    else:
+        reasons = dict.fromkeys(request.reason for request in row.requests if request.reason)
+        reason = "\n".join(reasons) or row.reason
+        details = f'<p>{html.escape(reason)}</p>'
+    body = f'<div><h2>{html.escape(row.title)}</h2>{details}'
+    clear_attr = ""
+    fields: list[tuple[str, str]] = []
+    if row.kind == "action":
+        names = staff_names.for_page(names, staff.StaffSnapshot(()))
+        reference = row.requester_reference or row.requested_by
+        if not row.requester_chain and reference not in SERVICE_REQUESTER_KEYS:
+            member = names.members.resolve_member_reference(reference)
+            if isinstance(member, staff.StaffRow):
+                chain = for_you.requester_chain(member, names.members, producers=producers)
+                row = replace(row, requester_chain=chain)
+        fields = requester_fields(row, names, targets)
+    requested = "Not recorded"
+    if row.created_at:
+        zone = zone or user_zone()
+        if (moment := row.request_time(zone)) is not None:
+            try:
+                label = shown_time(moment, zone, labeled=True)
+            except OverflowError:
+                pass
+            else:
+                requested = f'<time datetime="{moment.isoformat()}">{html.escape(label)}</time>'
+    fields.append(("Requested", requested))
+    metadata = '<dl class="for-you-requesters">' + "".join(
+        f"<dt>{label}</dt><dd>{value}</dd>" for label, value in fields) + "</dl>"
+    focus_attr = (f' data-list-item-focus="{html.escape(row.key, quote=True)}" tabindex="-1"'
+                  if row.is_question_card or isinstance(row.item, ActionListItem) else "")
+    card_id = row.clear_id
+    if row.is_question_card:
+        close = ""
+        if close_id := row.refusal_close_id:
+            card_id = close_id
+            clear_attr = f' data-clear-id="{html.escape(card_id, quote=True)}"'
+            close = ('<div class="for-you-close"><button type="button" class="button-outline" '
+                     'data-for-you-clear data-for-you-close>Close item</button></div>')
+        body += f'</div><div>{question_link(row)}{metadata}{close}</div>'
+    else:
+        where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
+                 or ("Run " + for_you.machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
+        close_line = html.escape(row.card_kind.close_line(row.machine))
+        body += (f'<div class="for-you-close"><span>{close_line}</span>'
+                 + '<button type="button" class="button-outline" data-for-you-clear>Clear</button></div></div>'
+                 + f'<div><p class="for-you-instruction">{html.escape(where)}</p>'
+                 + page_frame.copy_code_block(row.command) + metadata + '</div>')
+        clear_attr = f' data-clear-id="{html.escape(row.clear_id, quote=True)}"'
+    revision = hashlib.sha256((card_id + "\0" + body).encode()).hexdigest()
+    return (f'<article class="for-you-card" data-action="{html.escape(row.key, quote=True)}"'
+            + clear_attr + focus_attr
+            + f' data-card-revision="{revision}">{body}</article>')
+
+
+def render(*, clear_token: str = "") -> bytes:
+    """Render the open cards with the shared page heading and live status."""
+    started, read_at = time.perf_counter(), time.time()
+    snapshot = for_you.read_for_console(include_running_revision=True)
+    settings = conf.read("review_links")
+    heading = page_frame.title("For you", "review", SCRIPT_VERSION)
+    return _render(snapshot, started, read_at, heading, settings.number("page_refresh_seconds"),
+                   settings.whole("page_request_timeout_seconds"), clear_token)
+
+
+def unavailable() -> bytes:
+    """Keep live refresh available even if the settings cannot be read."""
+    started, read_at = time.perf_counter(), time.time()
+    heading = page_frame.title("For you", "review", SCRIPT_VERSION, status_options={
+        "roundTripLimit": 1, "renderLimit": 1, "readingDelay": 1, "ageLimit": 45,
+    })
+    return _render(None, started, read_at, heading, 15, 15)
+
+
+def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: float, heading: str,
+            refresh_seconds: float, request_timeout_seconds: int, clear_token: str = "") -> bytes:
+    count_attr, cards = "", ""
+    show_empty = show_partial = False
+    sources = dict.fromkeys(source.source for source in snapshot.unavailable) if snapshot is not None else {}
+    if snapshot is not None and isinstance(count := snapshot.count_with_current_stores(allow_partial=True),
+                                           for_you.KnownOpenCount):
+        count_attr = f' data-count="{count.value}"'
+        open_count = snapshot.open_count
+        if isinstance(open_count, for_you.KnownOpenCount):
+            count_attr += ' data-count-confirmed'
+        elif isinstance(open_count, for_you.PartialOpenCount):
+            count_attr += ' data-count-partial'
+            show_partial = open_count.affected_parts != (for_you.ForYouCountPart.REBUILD_COMPARISON,)
+            if show_partial:
+                count_attr += ' data-count-stale'
+        rows = snapshot.open_rows
+        try:
+            names = staff_names.StaffNames(snapshot.members)
+        except (OSError, conf.Unusable):
+            names = staff_names.StaffNames(snapshot.members, read_colors=False)
+        targets = _item_targets(rows, snapshot.members)
+        if rows:
+            try:
+                producers = producer_map.read_rows()
+            except (OSError, conf.Unusable):
+                producers = producer_map.ProducerMapSnapshot({})
+            zone = user_zone() if any(row.created_at for row in rows) else None
+            cards = ''.join(card(row, names=names, targets=targets, producers=producers, zone=zone) for row in rows)
+        show_empty = count.value == 0 and not show_partial
+    else:
+        heading = heading.replace('data-page-facts', f'data-page-facts data-read-error="{READ_ERROR}"', 1)
+    source_notice = f"Unavailable sources · {', '.join(sources)}." if sources else ""
+    empty_hidden = "" if show_empty else " hidden"
+    partial_hidden = "" if show_partial else " hidden"
+    read_error_hidden = " hidden" if count_attr else ""
+    sources_hidden = "" if source_notice else " hidden"
+    unavailable_hidden = " hidden" if count_attr and not (source_notice or show_partial) else ""
+    body = (STYLE + heading
+            + '<p class="for-you-notice" data-for-you-notice role="alert" hidden></p>'
+            + f'<div data-for-you-cards data-refresh-seconds="{refresh_seconds}" '
+            + f'data-clear-token="{html.escape(clear_token, quote=True)}" '
+            + f'data-request-timeout-seconds="{request_timeout_seconds}"{count_attr}>'
+            + f'<p data-for-you-empty role="status"{empty_hidden}>Nothing needs you now.</p>'
+            + f'<p data-for-you-partial role="status"{partial_hidden}>{PARTIAL_READ}</p>'
+            + f'<div data-for-you-unavailable{unavailable_hidden}>'
+            + f'<p data-for-you-read-error role="status"{read_error_hidden}>{READ_ERROR}</p>'
+            + f'<p data-for-you-sources role="status"{sources_hidden}>{html.escape(source_notice)}</p>'
+            + '<button type="button" class="button-outline" data-for-you-retry>Retry</button></div>'
+            + cards + '</div>' + page_frame.LIST_ITEM_DIALOG
+            + '<script>' + page_frame.REFRESH_SCRIPT + page_frame.HELD_SEND_SCRIPT
+            + page_frame.LIST_ITEM_DIALOG_SCRIPT + SCRIPT + '</script>')
+    return page_frame.rendered(change_page.document(body, "For you"), started, read_at)
+
+
+STYLE = '<style>' + item_links.NUMBER_STYLE + '''
+main{max-width:none}
+[data-for-you-cards]{display:grid;gap:12px;margin-top:22px;font:15px/1.45 system-ui,sans-serif}
+[data-for-you-cards]>[hidden]{display:none}
+.for-you-card{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:24px;
+padding:20px 22px;border-radius:12px;border:1px solid var(--line);background:var(--card)}
+.for-you-card h2{font-size:18px;margin:0 0 6px}
+.for-you-card p{margin:0;color:var(--ink-2)}
+.for-you-question{display:grid;gap:8px;min-width:0}
+.for-you-question h3{font-size:inherit;margin:4px 0 0}
+.for-you-question ul{margin:0;padding-inline-start:24px;color:var(--ink-2)}
+.for-you-question strong{color:var(--ink)}
+.for-you-facts{display:grid;gap:5px}
+.for-you-facts strong{color:var(--ink)}
+.for-you-requesters{display:grid;grid-template-columns:90px minmax(0,1fr);gap:5px 16px;
+ margin:12px 0;color:var(--ink);font-size:13px}
+.for-you-requesters dt{color:var(--ink-3)}
+.for-you-requesters dd{margin:0;overflow-wrap:anywhere}
+.for-you-requesters dd:last-child{color:var(--ink-3);white-space:nowrap}
+.for-you-notice{margin:16px 0 0;color:var(--warn,var(--ink))}
+.for-you-close{display:flex;flex-wrap:wrap;align-items:center;gap:9px;margin-top:5px;color:var(--ink-2);font-size:13px}
+.for-you-close button{min-height:0;margin:0;padding:3px 9px;border-radius:9px;line-height:18px;font-family:inherit;font-size:inherit;
+ background:transparent;color:var(--ink);cursor:pointer}
+.for-you-card .for-you-instruction{font-weight:600;color:var(--ink);margin:0 0 7px}
+.for-you-card .code-block{margin:0}
+.for-you-card pre{background:var(--bg);border-color:var(--line);padding:9px 42px 9px 12px}
+.for-you-card [data-copy-code]{top:50%;transform:translateY(-50%)}
+@media (max-width:680px){.for-you-card{grid-template-columns:1fr;gap:14px}}
+</style>'''
+
+SCRIPT = r'''(() => {
+ const cards=document.querySelector('[data-for-you-cards]');
+ const empty=cards.querySelector('[data-for-you-empty]');
+ const partial=cards.querySelector('[data-for-you-partial]');
+ const unavailable=cards.querySelector('[data-for-you-unavailable]');
+ const readError=unavailable.querySelector('[data-for-you-read-error]');
+ const sources=unavailable.querySelector('[data-for-you-sources]');
+ const notice=document.querySelector('[data-for-you-notice]');
+ const pending=new Set(),cleared=new Set();
+ function drawCards(){
+  let hidden=0;
+  for(const card of cards.querySelectorAll('[data-clear-id]')){
+   card.hidden=pending.has(card.dataset.clearId) || cleared.has(card.dataset.clearId);
+   if(card.hidden) hidden++;
+  }
+  cards.dataset.hiddenCount=String(hidden);
+  empty.hidden=!cards.hasAttribute('data-count') || Number(cards.dataset.count)!==hidden || !partial.hidden;
+  const frame=window.frameElement;
+  frame?.toggleAttribute('data-clear-pending',pending.size>0);
+  frame?.dispatchEvent(new Event('for-you-snapshot',{bubbles:true}));
+ }
+ function apply(fresh){
+  const button=document.activeElement;
+  const focused=button?.matches('[data-copy-code]') && button.closest('[data-action]')?.dataset.action;
+  const old=new Map([...cards.querySelectorAll('[data-action]')].map(node=>[node.dataset.action,node]));
+  const next=[...(fresh?.querySelectorAll('[data-action]') ?? [])].map(node=>{
+   const previous=old.get(node.dataset.action);
+   old.delete(node.dataset.action);
+   if(previous?.dataset.cardRevision===node.dataset.cardRevision) return previous;
+   previous?.replaceWith(node);
+   return node;
+  });
+  for(const node of old.values()) node.remove();
+  let previous=unavailable;
+  for(const node of next){
+   if(previous.nextElementSibling!==node) previous.after(node);
+   previous=node;
+  }
+  for(const name of ['data-count','data-count-confirmed','data-count-partial','data-count-stale']){
+   const value=fresh?.getAttribute(name);
+   if(value==null) cards.removeAttribute(name);
+   else cards.setAttribute(name,value);
+  }
+  partial.hidden=fresh?.querySelector('[data-for-you-partial]')?.hidden!==false;
+  cards.dataset.clearToken=fresh?.dataset.clearToken ?? '';
+  readError.hidden=cards.hasAttribute('data-count');
+  sources.textContent=fresh?.querySelector('[data-for-you-sources]')?.textContent ?? '';
+  sources.hidden=!sources.textContent;
+  unavailable.hidden=readError.hidden && sources.hidden && partial.hidden;
+  if(focused && !button.isConnected){
+   cards.querySelector('[data-action="'+CSS.escape(focused)+'"] [data-copy-code]')?.focus({preventScroll:true});
+  }
+  drawCards();
+ }
+ async function clearCard(button){
+  const card=button.closest('[data-clear-id]'),id=card.dataset.clearId;
+  if(pending.has(id) || cleared.has(id)) return;
+  const title=card.querySelector('h2').textContent;
+  const closing=button.hasAttribute('data-for-you-close');
+  notice.hidden=true;notice.textContent='';
+  pending.add(id);drawCards();
+  try{
+   const response=await heldFetch('/console/for-you-clear',{
+    method:'POST',body:new URLSearchParams({token:cards.dataset.clearToken,card:id}),
+    requestTimeoutSeconds:pageRequestSeconds(),undoText:closing ? 'Closed.' : 'Cleared.',
+   },null);
+   if(!response.ok){
+    const reply=await response.json().catch(()=>null);
+    throw new Error(reply?.reason || (closing ? 'The close failed.' : 'The clear failed.'));
+   }
+   cleared.add(id);
+   void live.refresh(true);
+  }catch(error){
+   if(!(error instanceof SendUndone)){
+    notice.textContent=(closing ? 'Could not close ' : 'Could not clear ')+title+'. '+(error.message || 'Try again.');
+    notice.hidden=false;
+   }
+  }finally{
+   pending.delete(id);drawCards();
+   if(!cleared.has(id) && document.activeElement===document.body){
+    cards.querySelector('[data-clear-id="'+CSS.escape(id)+'"] [data-for-you-clear]')?.focus({preventScroll:true});
+   }
+  }
+ }
+ async function refresh(_supersede,current){
+  try{
+   const response=await fetch(location.pathname,{cache:'no-store',signal:pageRequestSignal()});
+   if(!response.ok) throw new Error('The actions could not be read.');
+   const page=new DOMParser().parseFromString(await response.text(),'text/html');
+   if(!current()) return;
+   const fresh=page.querySelector('[data-for-you-cards]');
+   if(!fresh) throw new Error('The page has no action list.');
+   const facts=pageRefreshFacts(page);
+   live.setStatusLimits(page.querySelector('[data-page-status]')?.dataset.statusOptions);
+   apply(fresh);
+   const restart=cards.dataset.refreshSeconds!==fresh.dataset.refreshSeconds;
+   cards.dataset.refreshSeconds=fresh.dataset.refreshSeconds;
+   cards.dataset.requestTimeoutSeconds=fresh.dataset.requestTimeoutSeconds;
+   if(restart) live.restart();
+   // A selection can defer the reload after the cards and count update.
+   reloadForNewScript(page,()=>pending.size>0);
+   return facts;
+  }catch(error){
+   if(current()) apply(null);
+   throw error;
+  }
+ }
+ const live=createPageRefresh(refresh,()=>cards.dataset.refreshSeconds);
+ cards.addEventListener('click',event=>{
+  const button=event.target.closest('[data-for-you-clear]');
+  if(button) void clearCard(button);
+ });
+ cards.querySelector('[data-for-you-retry]').addEventListener('click',()=>live.refresh());
+ addEventListener('focus',()=>live.refresh());
+ addEventListener('message',event=>{
+  if(event.origin===location.origin && event.data==='for-you-completed' &&
+     (event.source===parent || event.source===bugFrame.contentWindow)) live.refresh(true);
+ });
+ drawCards();
+})();'''
+
+SCRIPT_VERSION = page_version.script_version(change_page.DOCUMENT_ASSETS, STYLE, READ_ERROR, PARTIAL_READ,
+                                             page_frame.REFRESH_SCRIPT, page_frame.HELD_SEND_SCRIPT,
+                                             page_frame.LIST_ITEM_DIALOG, page_frame.LIST_ITEM_DIALOG_SCRIPT, SCRIPT)

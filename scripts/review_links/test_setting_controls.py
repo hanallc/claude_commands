@@ -1,11 +1,106 @@
 """Check the shared console setting controls."""
 
+from collections.abc import Callable
+from contextlib import ExitStack
 from decimal import Decimal
+import json
+from pathlib import Path
 import shutil
 import unittest
+from typing import cast
+from unittest.mock import patch
 
 from scripts.review_links import console_theme, page_frame, setting_controls
 from scripts.review_links.browser_test_support import firefox_probe_results
+from scripts.review_links.setting_controls_test_support import assert_shared_switches
+
+
+SWITCH_COLOR_PROBE = br"""<script>
+(async()=>{
+ const failures=[];
+ const themes=['light','dark','contrast'];
+ const pages=DOCUMENTS;
+ async function inspect(html, read) {
+  const frame=document.createElement('iframe');
+  frame.setAttribute('sandbox','allow-same-origin');
+  frame.style.cssText='display:block;width:100%;height:600px;border:0';
+  frame.srcdoc=html;
+  const loaded=new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+  document.body.append(frame);
+  try {
+   await loaded;
+   const page=frame.contentDocument, view=frame.contentWindow;
+   const style=page.createElement('style');
+   style.textContent='[role=switch],[role=switch]::before,[role=switch]::after{transition:none!important}';
+   page.head.append(style);
+   return read(page,(button,on)=>{
+    button.setAttribute('aria-checked',String(on));
+    const track=view.getComputedStyle(button);
+    const before=view.getComputedStyle(button,'::before');
+    const after=view.getComputedStyle(button,'::after');
+    return {
+     trackColor:track.backgroundColor, trackImage:track.backgroundImage,
+     beforeColor:before.backgroundColor, beforeImage:before.backgroundImage, beforeContent:before.content,
+     afterColor:after.backgroundColor, afterImage:after.backgroundImage, afterContent:after.content
+    };
+   });
+  } finally {
+   frame.remove();
+  }
+ }
+ try {
+  frameElement.style.cssText='display:block;width:100vw;height:100vh;border:0';
+  const [[,reference],...documents]=pages;
+  const expected=await inspect(reference,(page,colors)=>Object.fromEntries(themes.map(theme=>{
+   page.documentElement.dataset.theme=theme;
+   const button=page.querySelector('[role=switch]');
+   page.body.style.color='var(--accent)';
+   const accent=page.defaultView.getComputedStyle(page.body).color;
+   const on=colors(button,true), off=colors(button,false);
+   const [red,green,blue]=accent.match(/\d+/g).map(Number);
+   if(on.trackColor!==accent || blue<=red || blue<=green) failures.push(theme+' switch on must use the blue accent.');
+   if(off.trackColor===accent) failures.push(theme+' switch off must use a different color.');
+   for(const [state,style] of [['on',on],['off',off]]) {
+    if([style.trackImage,style.beforeImage,style.afterImage].some(image=>image!=='none')) {
+     failures.push(theme+' shared switch ('+state+') must have no background images.');
+    }
+   }
+   return [theme,[off,on]];
+  })));
+  for(const [name,markup] of documents) {
+   await inspect(markup,(page,colors)=>{
+    for(const theme of themes) {
+     page.documentElement.dataset.theme=theme;
+     for(const button of page.querySelectorAll('[role=switch]')) {
+      for(const on of [false,true]) {
+       const actual=colors(button,on), wanted=expected[theme][Number(on)];
+       if(Object.keys(wanted).some(key=>actual[key]!==wanted[key])) {
+        failures.push(name+' '+theme+' '+button.ariaLabel+' ('+(on?'on':'off')+'): '+
+                      JSON.stringify(actual)+' differs from '+JSON.stringify(wanted));
+       }
+      }
+     }
+    }
+   });
+  }
+ } catch(error) {
+  failures.push(String(error));
+ }
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+
+
+def switch_color_probe(documents: list[tuple[str, str]]) -> list[list[str]]:
+    """Check switch colors and background images in the actual page styles."""
+    reference = ('<!doctype html><html lang="en"><head><style>' + console_theme.TOKENS
+                 + setting_controls.SWITCH_STYLE + '</style></head><body>'
+                 + setting_controls.switch("Example", on=False,
+                     binding=setting_controls.SwitchData(setting_controls.SwitchHook.ALERT, "4"))
+                 + '</body></html>')
+    payload = json.dumps([("Shared switch", reference), *documents]).replace("<", "\\u003c").encode()
+    probe = SWITCH_COLOR_PROBE.replace(b"DOCUMENTS", payload, 1)
+    return firefox_probe_results(b'<!doctype html><html lang="en"><body>' + probe + b'</body></html>')
 
 
 def cost_limit(value: str, live: str) -> str:
@@ -176,6 +271,125 @@ DAYS_PROBE = r"""<script>
 
 
 class SettingControlsTests(unittest.TestCase):
+    def test_all_console_pages_use_the_shared_switch(self) -> None:
+        from scripts.accounts import accounts
+        from scripts.aws_target import aws_page, machines_page as aws_machines_page
+        from scripts.aws_target.ledger_test_support import CostFixture
+        from scripts.build_queue import memory_feed, memory_files
+        from scripts.disks import disks_page
+        from scripts.disks.test_disks_page import SETTINGS as DISK_SETTINGS
+        from scripts.lib import conf
+        from scripts.lint.memory_test_support import write_config_fixture
+        from scripts.review_links import accounts_page, alerts_page, console, list_page
+        from scripts.review_links import placement_disk, review_link, serve, settings_page
+        from scripts.review_links.test_accounts_page import AccountsPageTests, sort_reading
+        from scripts.review_links.test_alerts_page import AlertsPageTests
+        from scripts.review_links.test_serve import ReviewLinksServerTests
+        from scripts.whoami import github_unlock
+
+        registry_path = Path(__file__).resolve().parents[2] / "config" / "console.conf"
+        testdata = Path(__file__).with_name("testdata")
+
+        fixture = ReviewLinksServerTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        root = fixture.root
+        configuration = conf.path("console")
+        placement = testdata / placement_disk.PAGE_NAME
+        registry = registry_path.read_text().splitlines()
+        _ = configuration.write_text("\n".join(
+            f"placement_disk.file={placement}" if line.startswith("placement_disk.file=") else line
+            for line in registry) + "\n")
+        aws_folder, builds_folder, disks_folder = (root / name for name in ("aws", "builds", "disks"))
+        for folder in (aws_folder, builds_folder, disks_folder):
+            folder.mkdir()
+        _ = write_config_fixture(conf.path("aws_page"), f"output_folder={aws_folder}\n")
+        _ = write_config_fixture(conf.path("memory_feed"), f"output_folder={builds_folder}\n")
+        _ = write_config_fixture(conf.path("disks"), f"output_folder={disks_folder}\n")
+        _ = write_config_fixture(conf.path("statusline"), f"rebuild.cache={root / 'rebuilds'}\n")
+        _ = shutil.copyfile(testdata / "aws-machines.html", aws_folder / aws_machines_page.PAGE_NAME)
+
+        def render_switches(render: Callable[[], bytes]) -> tuple[bytes, int]:
+            with patch.object(setting_controls, "switch", wraps=setting_controls.switch) as shared:
+                page = render()
+            return page, shared.call_count
+
+        def render_accounts() -> bytes:
+            case = AccountsPageTests()
+            with ExitStack() as stack:
+                _ = stack.callback(case.doCleanups)
+                case.setUp()
+                _ = stack.enter_context(patch.object(accounts, "read_status", return_value=sort_reading()))
+                return accounts_page.page()
+
+        def render_alerts() -> bytes:
+            case = AlertsPageTests()
+            with ExitStack() as stack:
+                _ = stack.callback(case.doCleanups)
+                case.setUp()
+                return alerts_page.render()
+
+        def render_aws() -> bytes:
+            case = CostFixture()
+            with ExitStack() as stack:
+                _ = stack.callback(case.doCleanups)
+                case.setUp()
+                return aws_page.publish(case.state, 1_000_000, aws_folder, settings_path=case.settings).read_bytes()
+
+        def console_document(path: str) -> bytes:
+            response = fixture.request(path)
+            self.assertEqual(response.status, 200, response.body[:500])
+            self.assertIn("text/html", response.content_type)
+            return response.body
+
+        fixture_markers = {
+            "placement_disk": b"<h1>Placement disk</h1>",
+            "aws_machines": b'<script type="application/json" id="machines-model">',
+        }
+        documents: list[tuple[str, str]] = []
+        with (patch.object(review_link, "review_root", return_value=root),
+              patch.object(review_link, "link_host", return_value="127.0.0.1"),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(github_unlock, "read_all", return_value=()),
+              patch.object(disks_page, "current_session_folders", return_value=[])):
+            _, aws_switches = render_switches(render_aws)
+            builds, build_switches = render_switches(lambda: memory_feed.page_document(0).encode())
+            _ = (builds_folder / memory_files.PAGE_NAME).write_bytes(builds)
+            _, disk_switches = render_switches(lambda: disks_page.publish(disks_folder, DISK_SETTINGS).read_bytes())
+            renderers = {
+                accounts_page.PAGE_PATH: render_accounts,
+                alerts_page.PAGE_PATH: render_alerts,
+                list_page.PAGE_PATH: lambda: list_page.render(root, include_counts=False),
+            }
+            published = {"aws": aws_switches, "builds": build_switches, "disks": disk_switches}
+            routes = {path: identity for path, identity in serve.CONSOLE_DOCUMENTS.items() if identity != "machines"}
+            routes["/console/"] = "console"
+            for page in fixture.server.console_pages():
+                if page.identity == "machines":
+                    continue
+                with self.subTest(page=page.identity):
+                    self.assertIsInstance(page.destination, console.AvailablePage)
+                    routes[cast(console.AvailablePage, page.destination).path] = page.identity
+            self.assertLessEqual(set(fixture_markers), set(routes.values()))
+            for path, identity in routes.items():
+                with self.subTest(page=identity, path=path):
+                    if identity in published:
+                        document, calls = console_document(path), published[identity]
+                        has_switches = None
+                    else:
+                        render = renderers.get(path)
+                        if render is None:
+                            render = lambda path=path: console_document(path)
+                        has_switches = (False if path == list_page.PAGE_PATH else
+                                        True if path in renderers or path == settings_page.PAGE_PATH else None)
+                        document, calls = render_switches(render)
+                    if identity in fixture_markers:
+                        self.assertIn(fixture_markers[identity], document)
+                    assert_shared_switches(self, document, has_switches=has_switches, renderer_calls=calls)
+                    documents.append((identity, document.decode()))
+        if shutil.which("firefox"):
+            self.assertEqual(switch_color_probe(documents), [[]])
+
     def test_slider_renders_bounds_value_and_live_position(self) -> None:
         for choice, live, fill, mark in (("1.00", "3.00", "0%", "100%"), ("2.00", "2.00", "50%", "50%"),
                                          ("3.00", "1.00", "100%", "0%")):
