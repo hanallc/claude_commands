@@ -945,7 +945,11 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     pair = [facts[label] for label, row_moves in moves.items() if "auto" in row_moves]
     pair_text = _pair_text(pair) if len(pair) > 1 else ""
     pair_row = f' class="auto-pair"{_pair_tint(colors)}' if pair_text else ""
+    workers_picker = isinstance(reading.first_next_moves, accounts.FirstNextMoveEntries) and any(
+        line.get("group", {}).get("group") == accounts.CODEX_ROLE
+        for lines in rows_by_account.values() for line in lines)
     targets: list[MoveTarget] = []
+    workers_targets: list[MoveTarget] = []
     for label, lines in rows_by_account.items():
         row, cells = facts[label], lines[0]["cells"]
         dot = "Current reading" if cells["dot"][0]["tone"] == "success" else "Reading unavailable or stale"
@@ -1031,13 +1035,18 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         }
         color = accounts.account_color(labels[label].get("color", ""))
         weekly_reset = row.resets_at if isinstance(row.resets_at, datetime) and row.resets_at > now else None
-        if accounts.has_move_target(label, row.tool):
-            targets.append((label, "".join(span["text"] for span in left_spans),
-                            color.css if isinstance(color, accounts.AccountColor) else "", left_tone,
-                            fable_left if row.tool == "claude" else "",
-                            accounts.weekly_left_tone(fable) if fable is not None else "default",
-                            weekly_reset.isoformat() if weekly_reset else "",
-                            _reset_text(weekly_reset, reading.zone) if weekly_reset else ""))
+        workers_target = workers_picker and accounts.has_move_target(label, row.tool)
+        if row.tool == "claude" or workers_target:
+            target: MoveTarget = (label, "".join(span["text"] for span in left_spans),
+                                  color.css if isinstance(color, accounts.AccountColor) else "", left_tone,
+                                  fable_left if row.tool == "claude" else "",
+                                  accounts.weekly_left_tone(fable) if fable is not None else "default",
+                                  weekly_reset.isoformat() if weekly_reset else "",
+                                  _reset_text(weekly_reset, reading.zone) if weekly_reset else "")
+            if row.tool == "claude":
+                targets.append(target)
+            if workers_target:
+                workers_targets.append(target)
         name = _spans(cells["label"], title=_account_login_title(row.login))
         account_start = (
             _cell(f'<span title="{dot}" aria-label="{dot}">{_spans(cells["dot"])}</span>')
@@ -1069,6 +1078,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             labels_in_row_order.append(label)
     steps = "".join(f"<li>{html.escape(note.removeprefix('* '))}</li>" for note in reading.hand_steps)
     targets_json = html.escape(json.dumps(targets), quote=True)
+    workers_targets_json = html.escape(json.dumps(workers_targets), quote=True)
     first = reading.first_next_moves
     percent = next_moves.format_next_move_percent(next_moves.console_next_move_percent())
     # A reset entry offers the configured percent for the percent choice.
@@ -1097,7 +1107,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     return _split_card("Accounts", "accounts", "account", ACCOUNT_COLUMNS, rows, orders,
                        descending=descending,
                        attributes=(f' data-detail-columns="{ACCOUNT_DETAIL_COLUMNS}"'
-                                   f' data-move-percent="{percent}" data-move-targets="{targets_json}" data-next-settings="{settings_json}"'),
+                                   f' data-move-percent="{percent}" data-move-targets="{targets_json}"'
+                                   f' data-workers-targets="{workers_targets_json}" data-next-settings="{settings_json}"'),
                        after=f'<h2>Steps for you</h2><ul class="hand-steps">{steps}</ul>' if steps else "")
 
 
@@ -3666,8 +3677,7 @@ function openMoveDialog(button){
  const card=view.querySelector('[data-move-targets]');
  const {moveAccount:account,moveGroup:group,nextTarget:target,moveProfileEntry:entry,moveProfileKey:key}=button.dataset;
  const settings=JSON.parse(card.dataset.nextSettings), unavailable=settings===null;
- const allTargets=JSON.parse(card.dataset.moveTargets);
- const targets=group==='workers' && !entry ? allTargets : allTargets.filter(([label])=>label.startsWith('claude'));
+ const targets=JSON.parse(group==='workers' && !entry ? card.dataset.workersTargets : card.dataset.moveTargets);
  const [percent,measure,reset,resetText,defaultTarget]=settings?.[group] ?? [card.dataset.movePercent,'all-models','',''];
  const legacy=group==='workers' && target==='claude';
  const selectedTarget=legacy ? defaultTarget || undefined : target ?? '';

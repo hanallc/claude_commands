@@ -639,6 +639,7 @@ MOVE_DIALOG_PROBE = '''<script>
   key('Escape');
   starts('units');
   check(dialog.open && button('units').getAttribute('aria-haspopup')==='dialog','Enter opens a dialog');
+  check(Boolean(target('claude4')),'the units line offers a Claude account without a readable login note');
   check(dialog.querySelector('#move-title').textContent==='Next move of units' &&
    dialog.querySelector('[data-move-current]').textContent==='The units run on claude1 now.','the form names the role and account');
   check(percent.value==='4.5' && measure('fable').checked && target('claude2').checked && when('percent').checked,
@@ -4722,7 +4723,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                              accounts_page.Refused(".natedev is a host override, not a model color."))
             run.assert_not_called()
 
-    def test_board_marks_selected_claude_group_lines_and_lists_the_shared_targets(self) -> None:
+    def test_board_marks_selected_claude_group_lines_and_lists_the_claude_targets(self) -> None:
         self.write_login_notes("claude1", "claude2", "codex1")
         _ = note_file.note_path("claude4").write_text("---\nlogin: null\n---\n", encoding="utf-8")
         rows = (replace(status_row("claude1"), selected_roles=("units",)),
@@ -4732,17 +4733,20 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 replace(status_row("~/.codex"), tool="codex", folder="~/.codex", roles=()),
                 replace(status_row("claude4"), roles=()))
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT)
-        markup = accounts_page.board(reading)
+        with patch.object(accounts, "has_move_target", wraps=accounts.has_move_target) as check_note:
+            markup = accounts_page.board(reading)
+        check_note.assert_not_called()
         self.assertIn('data-move-account="claude1" data-move-group="units"', markup)
         self.assertEqual(markup.count("data-move-group="), 1)
         # A reset at the reading time has passed, so claude2 offers no reset.
         targets = json.dumps([["claude1", "60.0%", "#af875f", "success", "—", "default",
                                "2026-11-16T15:00:00+00:00", "Mon 11-16 15:00 UTC"],
                               ["claude2", "12.4%", "#b294bb", "warning", "8%", "error", "", ""],
-                              ["codex1", "60.0%", "", "success", "", "default",
+                              ["claude4", "60.0%", "", "success", "—", "default",
                                "2026-11-16T15:00:00+00:00", "Mon 11-16 15:00 UTC"]])
         self.assertIn('data-move-percent="0"', markup)
         self.assertIn(f'data-move-targets="{html.escape(targets, quote=True)}"', markup)
+        self.assertIn('data-workers-targets="[]"', markup)
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
         _ = write_config_fixture(settings, "next_move_percent=2.5\n")
         self.assertIn('data-move-percent="2.5"', accounts_page.board(reading))

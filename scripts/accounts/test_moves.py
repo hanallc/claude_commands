@@ -1990,8 +1990,10 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         return serve
 
     def check_console_workers_move(self, target: str) -> None:
-        log = Path(self.enterContext(tempfile.TemporaryDirectory())) / "workers-move.log"
-        with patch("scripts.whoami.quota_alert.move_workers_now", autospec=True) as move_now:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        log = home / "workers-move.log"
+        with (scratch_account_home(home, {"XDG_STATE_HOME": str(home / "state")}),
+              patch("scripts.whoami.quota_alert.move_workers_now", autospec=True) as move_now):
             code = accounts.main(["console-group-move", "--log", str(log), "--requester", "", "workers", target])
 
         self.assertEqual(code, 0, log.read_text(encoding="utf-8"))

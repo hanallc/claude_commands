@@ -20,7 +20,7 @@ familyplan 08:54 PST Dec 8: build Part A (the workers line) now; Part B (Claude 
 
 - The workers line uses the existing next dialog of the Accounts page. Its targets are the numbered Claude and Codex accounts with a readable login note. A saved choice is a `next_moves.WorkersMove`; saved entries in the current form still read.
 - The workers control sits on the row of the account that holds the workers now, Claude or Codex. With no row for the active Claude account, it stays on the Codex row. The previous Codex account is a target.
-- On a Codex account with an empty queue, the workers next cell and its removal option read `auto` (nate, 10:37 PST Dec 8). On a Claude account, they read `none` and `No next move`, like other Claude lines. A saved choice replaces `auto`. Spare Codex rows keep `auto`.
+- On a Codex account with an empty queue, the workers next cell and its removal option read `auto` (nate, 10:37 PST Dec 8). On a Claude account, they read `none` and `No next move`, like other Claude lines. A saved choice replaces `auto`. Spare Codex rows show `auto` while the workers use Codex and their queue is empty.
 - Move now on the workers line calls `quota_alert.move_workers_now(target, initiator=MoveInitiator.CONSOLE)` (pugsley 6e) for both families. Other lines keep their move path, and every line refuses Move now while a move is active.
 - pugsley 6e owns the scheduled run: a set choice runs at its percent, sets the worker family, and stays until nate moves the workers.
 
