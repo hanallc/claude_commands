@@ -3493,6 +3493,8 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
                 _ = check_done_coverage(current, current_pass, allow_unreadable_transcript=True)
                 return current_pass
             current_target, current_instruction = check_pass(current, current_ownership, current_pass, current_stage)
+            if current_target is WorkerResultTarget.PARKED and isinstance(resume_parked, ParkedWorkerDelivery):
+                raise _WorkerPassDeliveryBlocked(PARKED_WORKER_RESULT)
             if (current_target is WorkerResultTarget.DIRECTOR) != (pass_target is WorkerResultTarget.DIRECTOR):
                 raise _WorkerPassDeliveryBlocked(DEFERRED_WORKER_RESULT + "the result destination changed")
             if pane_input and current_instruction != reply_instruction:
