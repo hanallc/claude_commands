@@ -12842,7 +12842,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual((name.get('data-color-text'), name.get('style')), ('role.showrunner', 'color:#a379fd'))
             self.assertIn(b'value="question">Ask a question</button>', body)
             self.assertNotIn(b'value="works"', body)
-            self.assertNotIn(b'data-later-toggle', body.split(b'</template>', 1)[0])
+            self.assertNotRegex(body, rb'<button\b[^>]*\sdata-later-toggle(?=[\s=>])')
         self.assertEqual(missing.status, 404)
         self.assertIn(b'role="alert"', missing.body)
 

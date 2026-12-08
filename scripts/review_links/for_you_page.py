@@ -450,7 +450,7 @@ SCRIPT = r'''(() => {
    data.set('outcome','answer');data.set('feedback',choice.dataset.refusalAnswer);
    const receiver=sendReceiver(choice);
    if(receiver!==undefined) data.set('receiver',receiver ?? '');
-   const answer=await heldFetch(path,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'1'},
+   const answer=await heldFetch(path,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'studio-answer'},
     requestTimeoutSeconds:pageRequestSeconds()},null);
    const result=await answer.json().catch(()=>null);
    if(!answer.ok) throw new Error(result?.reason || 'The answer failed.');
