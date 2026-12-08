@@ -4872,14 +4872,14 @@ function followItemLink(options){
  const linked = recordPlaceParams(reviewPlaceOptions);
  legacyReviewPlace(linked);
  const linkedItem = linked.get('jump') || linked.get('item');
- if(linkedItem && !index.has(recordItemLink(linked,reviewRecordLinks).key)){
-  const current=location.href;
+ const linkedKey=recordItemLink(linked,reviewRecordLinks).key;
+ if(linkedItem && !index.has(linkedKey)){
   const query=new URLSearchParams({filed:linkedItem});
   if(recordItemKind(linked,reviewRecordLinks)==='id') query.set('item-kind','id');
   void fetch(location.pathname+'?'+query,{cache:'no-store',signal:reviewRequestSignal()})
     .then(response=>response.ok ? response.json() : null)
     .then(filed=>{
-      if(filed?.url && location.href===current) location.replace(filed.url);
+      if(filed?.url && view.itemLinkKey()===linkedKey && !index.has(linkedKey)) location.replace(filed.url);
     }).catch(()=>{});
  }
  const applyLink=unappliedOnly=>view.followItemLink({...options,unappliedOnly,beforeJump:key=>{
