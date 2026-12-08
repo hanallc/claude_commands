@@ -1340,6 +1340,7 @@ def _decode_switch_recovery(revision: VerifiedRevision, scope: dict[str, object]
 
 
 def _local_switch_recovery(operation: str) -> VerifiedRecovery | VerifiedMemberOnlyRecovery:
+    # Each switch operation has one revision.
     previous = ""
     try:
         for archive in queued_revisions(_peer_state_folder()):

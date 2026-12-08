@@ -12,6 +12,7 @@ import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import StrEnum
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict, cast
@@ -1232,10 +1233,13 @@ class ProfileMoveProgress(TypedDict):
     group_parents: dict[staff.StaffId, staff.StaffId | None]
 
 
-def _profile_move_progress(saved: moves.ProfileSubmission) -> ProfileMoveProgress:
-    if not saved.progress:
-        return ProfileMoveProgress(rollback_rows={}, group_exports=[], group_parents={})
-    return cast(ProfileMoveProgress, json.loads(saved.progress))
+def _profile_move_progress(saved: moves.ProfileSubmission) -> tuple[ProfileMoveProgress, bool]:
+    """Read group progress and identify the main format."""
+    fields = cast(dict[str, object], json.loads(saved.progress)) if saved.progress else {}
+    if "rollback_rows" in fields:
+        return cast(ProfileMoveProgress, cast(object, fields)), False
+    progress = ProfileMoveProgress(rollback_rows=cast(dict[str, ProfileRowRollback], fields), group_exports=[], group_parents={})
+    return progress, bool(saved.progress)
 
 
 def _profile_group_parent(row: staff.StaffRow, record: staff.StaffSnapshot) -> staff.StaffId | None:
@@ -1243,20 +1247,28 @@ def _profile_group_parent(row: staff.StaffRow, record: staff.StaffSnapshot) -> s
     return parent.id if parent is not None and parent.kind == "unit" else None
 
 
-def _profile_group_operations(progress: ProfileMoveProgress, operation: str) -> dict[staff.StaffId, str]:
+@dataclass(frozen=True)
+class ProfileSwitchOperation:
+    id: str
+    previous: str = ""
+
+
+def _profile_group_operations(progress: ProfileMoveProgress, operation: str, members: tuple[staff.StaffId, ...]
+                              ) -> dict[staff.StaffId, ProfileSwitchOperation]:
     parents = progress["group_parents"]
     partitions = set(parents.values())
     partition_operations = {parent: sha256(f"{operation}:worker-parent:{parent or ''}".encode()).hexdigest()[:32]
                             if len(partitions) > 1 else operation for parent in partitions}
     export_members = {export["operation"]: set(export["members"]) for export in progress["group_exports"]}
-    operations: dict[staff.StaffId, str] = {}
-    for member, parent in parents.items():
-        partition = partition_operations[parent]
-        members = export_members.get(partition)
-        if members is not None and member not in members:
-            # A worker refused at admission needs its own export after the partition saves its roster.
-            partition = sha256(f"{partition}:deferred-worker:{member}".encode()).hexdigest()[:32]
-        operations[member] = partition
+    operations: dict[staff.StaffId, ProfileSwitchOperation] = {}
+    for member in members:
+        partition = partition_operations[parents[member]] if member in parents else operation
+        exported = export_members.get(partition)
+        if exported is not None and member not in exported:
+            deferred = sha256(f"{partition}:deferred-worker:{member}".encode()).hexdigest()[:32]
+            operations[member] = ProfileSwitchOperation(deferred, partition)
+        else:
+            operations[member] = ProfileSwitchOperation(partition)
     return operations
 
 
@@ -1333,18 +1345,33 @@ def _profile_switch_outcome(result: ProfileMemberResult, switched: stop_resume.P
 
 
 def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMemberResult, prepared: PreparedProfileMove,
-                          target: ProfileMoveTarget, operation: str,
-                          rollback_rows: dict[str, ProfileRowRollback], *, retain_claim: bool
+                          target: ProfileMoveTarget, operation: ProfileSwitchOperation,
+                          rollback_rows: dict[str, ProfileRowRollback], *, retain_claim: bool, legacy_group: bool
                           ) -> ProfileMemberResult | StagedProfileMember:
     from scripts.agents import stop_resume
 
     result = expected.copy()
-    result["operation_id"] = operation
+    result["operation_id"] = operation.id
     row = member.row
     before = _settings_from_profile(expected["actual_profile"])
     settings = _settings_from_profile(expected["profile"], member.edit.result.settings.service_tier)
     source = member.edit.result.key
-    if isinstance(row.paused, staff.Paused):
+    paused = isinstance(row.paused, staff.Paused)
+    test_switch = before.kind != settings.kind and is_test_role(row.name)
+    if paused and test_switch:
+        try:
+            paused = not stop_resume.profile_switch_is_terminal(row, operation.id)
+        except (OSError, ValueError) as error:
+            return _profile_switch_outcome(result, stop_resume.ProfileSwitchPending(str(error)))
+    if paused:
+        if test_switch and not legacy_group:
+            claim = moves.read_member_move_claims(row.id).admitted
+            if isinstance(claim, moves.MemberMoveClaim) and claim.request.driver is moves.ProfileFamilyMove.SWITCH:
+                result["status"] = "pending"
+                result["reason"] = ("the member paused during the switch"
+                                    if claim.request.operation in (operation.id, operation.previous)
+                                    else "the member has an admitted move")
+                return result
         _ = _publish_named_edit(member.edit, member.profile_role)
         if target.account:
             group = role_map.member_account_role(moves.member_group(row), settings.kind)
@@ -1355,8 +1382,9 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
         result["status"] = "scheduled"
         return result
     if before.kind != settings.kind:
-        switch = stop_resume.stop_profile_switch if retain_claim else stop_resume.switch_profile
-        switched = switch(row, prepared.record, settings, expected["account"], operation,
+        switch = (partial(stop_resume.stop_profile_switch, previous_operation=operation.previous, preflight_checked=True)
+                  if retain_claim else partial(stop_resume.switch_profile, legacy_group=legacy_group))
+        switched = switch(row, prepared.record, settings, expected["account"], operation.id,
             expected["revision"], before, publish_profile=lambda: _publish_named_edit(member.edit, member.profile_role),
             verify_profile=lambda: _verify_switch_profile(member, expected, source, remove_override=target.remove_override),
             restore_profile=lambda: _restore_profile_row(rollback_rows[row.id]),
@@ -1388,14 +1416,14 @@ def _switch_request(member: ProfileMemberResult, operation: str) -> moves.Member
     return moves.MemberMoveRequest(operation, member["revision"], member["account"], moves.ProfileFamilyMove.SWITCH)
 
 
-def _finish_group_profile_switch(scope: ProfileMoveScope, result: ModelPreview, operation: str) -> None:
+def _finish_group_profile_switch(scope: ProfileMoveScope, result: ModelPreview, submission: moves.ProfileSubmission) -> None:
     """Release group claims after the submission saves a terminal result."""
     if scope.member:
         return
-    requests = {staff.StaffId(member["owner"]): _switch_request(member, member["operation_id"] or operation)
+    requests = {staff.StaffId(member["owner"]): _switch_request(member, member["operation_id"] or submission.operation_id)
                 for member in result.get("members", [])
                 if member["status"] in ("confirmed", "rolled back") and _profile_family_changes(member)}
-    if requests:
+    if requests and not _profile_move_progress(submission)[1]:
         moves.finish_profile_switch_group(requests)
 
 
@@ -1404,34 +1432,28 @@ def _complete_profile_group(staged: list[ProfileMemberResult | StagedProfileMemb
                             ) -> tuple[list[ProfileMemberResult], moves.ProfileSubmission]:
     from scripts.agents import stop_resume
 
-    switches = [member for member in staged if isinstance(member, StagedProfileMember)]
     export = next((entry for entry in progress["group_exports"] if entry["operation"] == operation), None)
-    hold = None
-    if export is None or not export["complete"]:
-        if any(isinstance(member.switch, stop_resume.ProfileSwitchPending)
-               and not isinstance(member.switch, stop_resume.ProfileSwitchAdmissionRefused) for member in switches):
-            hold = stop_resume.ProfileSwitchPending("another member has not reached the export step")
-        elif any(isinstance(member.switch, stop_resume.ProfileSwitchStopped) and member.switch.needs_export
-                 for member in switches):
-            if export is None:
-                members = [staff.StaffId(member.result["owner"]) for member in switches
-                           if not isinstance(member.switch, stop_resume.ProfileSwitchAdmissionRefused)]
-                export = ProfileGroupExport(operation=operation, members=members, complete=False)
-                progress["group_exports"].append(export)
-                submission = moves.record_profile_submission_progress(submission, json.dumps(progress, sort_keys=True))
-            try:
-                stop_resume.export_profile_switch(operation, tuple(export["members"]))
-            except ValueError as error:
-                hold = stop_resume.ProfileSwitchPending(str(error))
-            else:
-                export["complete"] = True
-                submission = moves.record_profile_submission_progress(submission, json.dumps(progress, sort_keys=True))
+    export_failure = None
+    members = [staff.StaffId(member.result["owner"]) for member in staged if isinstance(member, StagedProfileMember)
+               and isinstance(member.switch, stop_resume.ProfileSwitchStopped) and member.switch.needs_export]
+    if members and (export is None or not export["complete"]):
+        if export is None:
+            export = ProfileGroupExport(operation=operation, members=members, complete=False)
+            progress["group_exports"].append(export)
+            submission = moves.record_profile_submission_progress(submission, json.dumps(progress, sort_keys=True))
+        try:
+            stop_resume.export_profile_switch(operation, tuple(export["members"]))
+        except ValueError as error:
+            export_failure = stop_resume.ProfileSwitchPending(str(error))
+        else:
+            export["complete"] = True
+            submission = moves.record_profile_submission_progress(submission, json.dumps(progress, sort_keys=True))
     outcomes: list[ProfileMemberResult] = []
     for member in staged:
         if isinstance(member, StagedProfileMember):
             switch = member.switch
             if isinstance(switch, stop_resume.ProfileSwitchStopped):
-                switch = hold if hold is not None else switch.start()
+                switch = export_failure if export_failure is not None and switch.needs_export else switch.start()
             outcomes.append(_profile_switch_outcome(member.result, switch))
         else:
             outcomes.append(member)
@@ -1441,8 +1463,13 @@ def _complete_profile_group(staged: list[ProfileMemberResult | StagedProfileMemb
 def _apply_profile_members(prepared: PreparedProfileMove, expected: dict[str, ProfileMemberResult],
                            target: ProfileMoveTarget, submission: moves.ProfileSubmission, *, retain_claim: bool,
                            resumed: bool) -> tuple[list[ProfileMemberResult], moves.ProfileSubmission]:
+    from scripts.agents import stop_resume
+    from scripts.backup.state_backup import BackupRefused
+
+    legacy_group = False
     if retain_claim:
-        progress = _profile_move_progress(submission)
+        progress, legacy_group = _profile_move_progress(submission)
+        retain_claim = not legacy_group
     else:
         saved_rows = cast(dict[str, ProfileRowRollback], json.loads(submission.progress)) if submission.progress else {}
         progress = ProfileMoveProgress(rollback_rows=saved_rows, group_exports=[], group_parents={})
@@ -1457,16 +1484,44 @@ def _apply_profile_members(prepared: PreparedProfileMove, expected: dict[str, Pr
         elif rollback_rows:
             submission = moves.record_profile_submission_progress(submission, json.dumps(rollback_rows, sort_keys=True))
 
-    operations = _profile_group_operations(progress, submission.operation_id)
-    groups: dict[str, list[PreparedProfileMember]] = {}
+    switch_members = tuple(member.row.id for member in prepared.members if _profile_family_changes(expected[member.row.id]))
+    operations = _profile_group_operations(progress, submission.operation_id, switch_members)
+    default_operation = ProfileSwitchOperation(submission.operation_id)
+    groups: dict[ProfileSwitchOperation, list[PreparedProfileMember]] = {}
     for member in prepared.members:
-        operation = operations.get(member.row.id, submission.operation_id)
+        operation = operations.get(member.row.id, default_operation)
         groups.setdefault(operation, []).append(member)
     outcomes: dict[str, ProfileMemberResult] = {}
     for operation, members in groups.items():
-        staged = [_apply_profile_member(member, expected[member.row.id], prepared, target, operation, rollback_rows,
-                                        retain_claim=retain_claim) for member in members]
-        completed, submission = _complete_profile_group(staged, operation, submission, progress)
+        preflight: list[staff.StaffId] = []
+        refused: dict[staff.StaffId, stop_resume.ProfileSwitchPending] = {}
+        if retain_claim:
+            for member in members:
+                row = member.row
+                if row.id not in operations or isinstance(row.paused, staff.Paused):
+                    continue
+                try:
+                    if stop_resume.profile_switch_needs_preflight(row, operation.id, previous_operation=operation.previous):
+                        preflight.append(row.id)
+                except (OSError, ValueError) as error:
+                    refused[row.id] = stop_resume.ProfileSwitchPending(str(error))
+        if preflight:
+            try:
+                stop_resume.preflight_profile_switch(tuple(preflight))
+            except BackupRefused as error:
+                refused.update(dict.fromkeys(preflight, stop_resume.ProfileSwitchPending(str(error))))
+        staged: list[ProfileMemberResult | StagedProfileMember] = []
+        for member in members:
+            expected_result = expected[member.row.id]
+            refusal = refused.get(member.row.id)
+            if refusal is not None:
+                result = expected_result.copy()
+                result["operation_id"] = operation.id
+                staged.append(_profile_switch_outcome(result, refusal))
+            else:
+                staged.append(_apply_profile_member(member, expected_result, prepared, target, operation, rollback_rows,
+                                                    retain_claim=retain_claim, legacy_group=legacy_group))
+        completed, submission = _complete_profile_group(staged, operation.id, submission, progress)
         outcomes.update((item["owner"], item) for item in completed)
     return [outcomes[member.row.id] for member in prepared.members], submission
 
@@ -1481,7 +1536,7 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
     saved = moves.read_profile_submission(request_id, inputs, preview_id)
     if saved is not None and saved.result:
         result = cast(ModelPreview, json.loads(saved.result))
-        _finish_group_profile_switch(scope, result, saved.operation_id)
+        _finish_group_profile_switch(scope, result, saved)
         return ProfileMoveResult(result, result.get("exit_code", 0))
     if saved is not None and not target.effort and not target.remove_override:
         saved_preview = cast(ModelPreview, json.loads(saved.preview))
@@ -1523,17 +1578,20 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
     else:
         from scripts.agents import stop_resume
 
-        operations = _profile_group_operations(_profile_move_progress(saved), saved.operation_id) if (
+        switch_members = tuple(item.row.id for item in prepared.members if _profile_family_changes(expected_members[item.row.id]))
+        operations = _profile_group_operations(_profile_move_progress(saved)[0], saved.operation_id, switch_members) if (
             prepared.members and not scope.member) else {}
+        default_operation = ProfileSwitchOperation(saved.operation_id)
         for item in prepared.members:
             expected = expected_members[item.row.id]
+            operation = operations.get(item.row.id, default_operation)
             if ((item.result["profile"], item.result["account"]) != (expected["profile"], expected["account"])
-                    and not stop_resume.profile_switch_is_fenced(item.row, operations.get(item.row.id, saved.operation_id))):
+                    and not stop_resume.profile_switch_is_fenced(item.row, operation.id, previous_operation=operation.previous)):
                 raise ValueError("the profile move target has changed")
     with moves.claim_profile_submission(request_id, inputs, preview_id, json.dumps(preview, sort_keys=True)) as submission:
         if submission.result:
             result = cast(ModelPreview, json.loads(submission.result))
-            _finish_group_profile_switch(scope, result, submission.operation_id)
+            _finish_group_profile_switch(scope, result, submission)
             return ProfileMoveResult(result, result.get("exit_code", 0))
         report = preview.copy()
         report["operation_id"] = submission.operation_id
@@ -1558,7 +1616,7 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
         report["exit_code"] = code
         if terminal:
             moves.finish_profile_submission(submission, json.dumps(report, sort_keys=True))
-            _finish_group_profile_switch(scope, report, submission.operation_id)
+            _finish_group_profile_switch(scope, report, submission)
         return ProfileMoveResult(report, code)
 
 
