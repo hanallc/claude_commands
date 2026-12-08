@@ -94,6 +94,15 @@ QUEUED_WORKERS_OUTCOME = "workers wait for their queued move"
 QUOTA_TEST_ROLE = "QUOTA_TEST_ROLE"
 
 
+def workers_move_to_claude() -> bool:
+    """Read the automatic Claude fallback setting for Codex workers."""
+    try:
+        return conf.read("accounts").value("codex_workers.move_to_claude", conf.on_off, default=False,
+                                           host_override=conf.HostOverride.IGNORED)
+    except conf.Unusable:
+        return False
+
+
 def quota_test_role() -> str:
     """Return the test role only when HOME and the quota state are private."""
     name = os.environ.get(QUOTA_TEST_ROLE, "")
@@ -109,6 +118,10 @@ def quota_test_role() -> str:
     except (KeyError, OSError, RuntimeError):
         return ""
     return name
+
+
+def _manual_family_selection() -> bool:
+    return not workers_move_to_claude() or bool(quota_test_role())
 
 
 WORKER_OWNER_LOOKUP_SECONDS = 0.25
@@ -854,14 +867,14 @@ def recipients(config: Config, here: str | None = None) -> list[str]:
     from scripts.production import staff
 
     membership = staff.snapshot()
-    manual = bool(quota_test_role())
+    test_role = quota_test_role()
     names = [*config["always"], *(runner["name"] for runner in showrunners_now() if runner["session"])]
     excluded = send.staff_named(here, membership) if here and not here.startswith("uds:") else None
     found: list[str] = []
     identities: set[str] = set()
     for target in names:
         member = send.staff_named(target, membership) if not target.startswith("uds:") else None
-        if manual and (not isinstance(member, staff.StaffRow) or not development_roles.is_test_role(member.name)):
+        if test_role and (not isinstance(member, staff.StaffRow) or not development_roles.is_test_role(member.name)):
             continue
         if isinstance(member, staff.StaffRow):
             if isinstance(excluded, staff.StaffRow) and member.id == excluded.id:
@@ -944,12 +957,12 @@ def _broadcast_worker_mode(active: bool, *, stop_on_entry: bool) -> None:
     """
     def notice() -> list[str]:
         text = _worker_mode_text(active)
-        return [*(("--here",) if manual else ()), "--from", NO_WORKER_MODE_SENDER, "--showrunners", text, "--units", text]
+        return [*(("--here",) if test_role else ()), "--from", NO_WORKER_MODE_SENDER, "--showrunners", text, "--units", text]
 
-    manual = bool(quota_test_role())
+    test_role = quota_test_role()
     # A local retry broadcast selects only recorded test roles.
-    environment = (f"BROADCAST_DELIVERY_ID={uuid.uuid4().hex}",) if manual else ()
-    if manual:
+    environment = (f"BROADCAST_DELIVERY_ID={uuid.uuid4().hex}",) if test_role else ()
+    if test_role:
         _ = _start_detached("no-worker mode broadcast", "production/broadcast.py", notice, environment=environment)
     else:
         _ = _start_detached("no-worker mode broadcast", "production/broadcast.py", notice)
@@ -959,7 +972,7 @@ def _broadcast_worker_mode(active: bool, *, stop_on_entry: bool) -> None:
         print(f"quota-alert: no-worker mode FYI failed: {' '.join(str(error).split())}")
         producers = []
     for producer in producers:
-        if manual and not development_roles.is_test_role(producer):
+        if test_role and not development_roles.is_test_role(producer):
             continue
         _ = _start_detached(f"no-worker mode FYI to {producer}", "message/send.py", _fyi(producer, active))
     if active and stop_on_entry:
@@ -1029,7 +1042,7 @@ def state_file(*, stop_on_mode_entry: bool = True, check_stop_due: bool = True) 
         fcntl.flock(lock, fcntl.LOCK_EX)
         state: State
         migrated = False
-        manual = bool(quota_test_role())
+        manual = _manual_family_selection()
         try:
             saved = cast(StoredState, json.loads(STATE.read_text(encoding="utf-8")))
             fallback = NO_CODEX_QUOTA_FALLBACK if manual else _read_fallback(saved.get("switch"))
@@ -1685,7 +1698,7 @@ def codex_next_move_push(note: AgentNote, fallback: CodexQuotaFallback = NO_CODE
     elif credits_allowed:
         outcome_title = "paid credits next"
     else:
-        outcome_title = "workers wait next" if quota_test_role() else "units work alone next"
+        outcome_title = "workers wait next" if _manual_family_selection() else "units work alone next"
     return UserPush(note.label, render("quota.codex_next_move", account=note.label,
                                       remaining=percent(note, whole=True), outcome_title=outcome_title))
 
@@ -2347,7 +2360,7 @@ def _credits_destination(chosen: accounts.PickedAccount | accounts.NoAccountWith
         return (f"When credits run out, workers move to {chosen.label} ({chosen.weekly_left:g}% weekly usage left)."
                 if not accounts.codex_destination_uses_credits(chosen, now) else
                 f"When credits run out, workers move to {chosen.label} and spend its own paid credits.")
-    if quota_test_role():
+    if _manual_family_selection():
         candidates = [chosen.earliest_reset.at] if isinstance(chosen.earliest_reset, accounts.EarliestReset) else []
         if source_reset:
             reset = datetime.fromisoformat(source_reset)
@@ -3149,7 +3162,7 @@ def _zero_open_notice(label: str, report: Report, credits: agent_accounts.CodexC
             if isinstance(window, accounts.ReadingWindow) and isinstance(window.reset, accounts.KnownReset) and window.reset.at > now:
                 candidates.append(window.reset.at)
     until = min(candidates)
-    if quota_test_role():
+    if _manual_family_selection():
         _ = _start_no_worker_mode(state, codex_can_work(report, now, credits), chosen)
         return ZeroEpisodeNotice(id="quota.codex_workers_stay", values={"account": label, "wait_until": until.isoformat()})
     note = CodexQuotaAccountNote(note_file.note_path(label), {"weekly_remaining_usage": "0", "resets": reset.isoformat()}, label)
@@ -3233,7 +3246,7 @@ def _credits_forecast_notice(label: str, reading: CodexHomeReading, now: datetim
     observed = run_out.read_credit_readings(run_out.READINGS_LOG).get(note_file.canonical_label(label), [])
     lookback = timedelta(minutes=conf.read("accounts").whole("rate.lookback_minutes"))
     empty = run_out.credit_forecast(observed, current, now, lookback=lookback).empty
-    destination = ("" if balance_text == "unlimited" or quota_test_role()
+    destination = ("" if balance_text == "unlimited" or _manual_family_selection()
                    else _credits_destination(_zero_destination(label, now), now))
     horizon = "run-out unknown"
     if empty is run_out.RunOutWithoutTime.UNLIMITED_CREDITS:
@@ -3266,7 +3279,7 @@ def _current_notice(label: str, notice: ZeroEpisodeNotice, credit_accounts: froz
     values = dict(notice["values"])
     if "file" in values:
         values["file"] = note_file.note_name(label)
-    manual = bool(quota_test_role())
+    manual = _manual_family_selection()
     saved_wait = notice["id"] == "quota.codex_workers_stay" and "wait_until" in values
     if saved_wait or manual and notice["id"] in ("quota.codex_workers_stay", "quota.codex_refused"):
         # Legacy zero episodes used the refusal template for a failed family edit.
@@ -3306,7 +3319,7 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: C
     identity = readings.selected_account
     pushes: list[tuple[QuotaNote, Literal["phone", "forecast_phone"], str]] = []
     log: list[str] = []
-    manual = bool(quota_test_role())
+    manual = _manual_family_selection()
     with _weekly_zero_state(readings, clock) as (state, credit_accounts):
         now = clock()
         selected = _selected_codex_reading(readings, now)
@@ -3686,7 +3699,7 @@ def _alert_for_saved_readings(notes: list[AgentNote], now: datetime, selection: 
     with state_file() as state:
         episodes = state["episodes"]
         _ = close_recovered(state, notes, threshold, selection, now, codex_readings)
-        if quota_test_role():
+        if _manual_family_selection():
             back = NoCodexFallbackRestoration()
             codex_readings = _recover_manual_workers(state, now, codex_readings, journal=workers_pass.journal)
         else:
@@ -3880,7 +3893,7 @@ def blocked(notes: list[AgentNote], refusing_account: agent_accounts.RefusingCod
             refused_at: RefusedAt | RefusalTimeUnknown = REFUSAL_TIME_UNKNOWN,
             stopped: StoppedWorker | StoppedWorkerUnknown = STOPPED_WORKER_UNKNOWN,
             ) -> RefusalRecordedAndRouted | RefusalNotHandled:
-    manual = bool(quota_test_role())
+    test_role = quota_test_role()
     now = now or datetime.now(timezone.utc)
     readings = resolve_codex_readings(selection, now=now)
     routed = _route_refusal(notes, refusing_account, now, readings=readings, window=window, refused_at=refused_at)
@@ -3889,12 +3902,12 @@ def blocked(notes: list[AgentNote], refusing_account: agent_accounts.RefusingCod
     if not isinstance(stopped, StoppedWorker):
         return RefusalRecordedAndRouted(routed.lines)
     key = (RelayOnceKey(f"quota-refusal:{stopped.worker}:{refused_at.at.astimezone(timezone.utc).isoformat()}")
-           if manual and isinstance(refused_at, RefusedAt) else None)
+           if test_role and isinstance(refused_at, RefusedAt) else None)
     error = relay(f"session:{stopped.session_id}", stopped_worker_relay(stopped.worker, routed.outcome), key)
     prefix = f"quota relay {stopped.worker} -> {stopped.session_id}: "
     if not error:
         return RefusalRecordedAndRouted([f"{prefix}sent", *routed.lines])
-    if manual and error.startswith("QUEUED:"):
+    if test_role and error.startswith("QUEUED:"):
         return RefusalRecordedAndRouted([f"{prefix}{error}", *routed.lines])
     return RefusalNotHandled([f"{prefix}not delivered: {error}", *routed.lines])
 
@@ -3905,7 +3918,7 @@ def _route_refusal(notes: list[AgentNote], refusing_account: agent_accounts.Refu
     """Record a provider refusal and apply the current quota policy."""
     from scripts.accounts import accounts
 
-    manual = bool(quota_test_role())
+    manual = _manual_family_selection()
     refusal_time = refused_at.at if isinstance(refused_at, RefusedAt) else now
     _save_codex_readings(readings, now)
     _finish_workers_transitions(now)
@@ -4131,7 +4144,7 @@ def refresh(notes: list[AgentNote], here: str | None, now: datetime | None = Non
     codex_readings = resolve_codex_readings(codex_readings, now=now)
     _save_codex_readings(codex_readings, now)
     threshold = load_config()["threshold_percent"]
-    if quota_test_role():
+    if _manual_family_selection():
         with state_file(check_stop_due=False) as state:
             closed = close_recovered(state, notes, threshold, selection, now, codex_readings)
         lines = [f"{name}: alert closed" for name in closed]
