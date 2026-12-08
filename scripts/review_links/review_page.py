@@ -394,12 +394,19 @@ class ReviewSnapshot:
         return ""
 
     def linked_card(self, root: Path, key: str, *, view: ReviewBodyView = ReviewBodyView.CARD,
-                    legacy: str = '') -> bytes:
+                    legacy: str = '', allow_shown_id: bool = False) -> bytes:
         """Serve an active or completed card."""
         item = self.records.get(key)
+        if item is None and allow_shown_id:
+            found = records_with_shown_id(self.records.values(), key)
+            if len(found) > 1:
+                raise LookupError('This item is not in the current snapshot.')
+            if found:
+                item = found[0]
+                key = item.key
         assets: dict[str, str] = {}
         if item is None:
-            item = completed_item(root, key, self.members, legacy=legacy)
+            item = completed_item(root, key, self.members, legacy=legacy, allow_shown_id=allow_shown_id)
             if item is None:
                 raise LookupError('This item is not in the current snapshot.')
             item = review_items.normalize_times(item, self.zone)
@@ -1580,13 +1587,24 @@ def legacy_completed_item(root: Path, path: str, query: str, members: staff.Staf
     return card_url(item.key) if item is not None else ''
 
 
-def completed_item(root: Path, reference: str, members: staff.StaffSnapshot, *, legacy: str) -> ReviewItem | None:
+def records_with_shown_id(items: Iterable[ReviewItem], reference: str) -> list[ReviewItem]:
+    shown_id = reference.casefold()
+    return [item for item in items if item.id.casefold() == shown_id]
+
+
+def completed_item(root: Path, reference: str, members: staff.StaffSnapshot, *, legacy: str,
+                   allow_shown_id: bool = False) -> ReviewItem | None:
     kinds = {'change': (ReviewType.CHANGE,), 'investigation': review_items.INVESTIGATION_TYPES}.get(legacy, TYPES)
     items = review_items.read(root, members=members, kinds=kinds, show=ReviewState.DONE)
     exact = next((item for item in items if item.key == reference), None)
-    if exact is not None or not legacy:
+    if exact is not None:
         return exact
-    matches = [item for item in items if reference in (item.id, item.id.rsplit('/', 1)[-1])]
+    if allow_shown_id:
+        matches = records_with_shown_id(items, reference)
+    elif legacy:
+        matches = [item for item in items if reference in (item.id, item.id.rsplit('/', 1)[-1])]
+    else:
+        return None
     return matches[0] if len(matches) == 1 else None
 
 

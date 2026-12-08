@@ -524,6 +524,36 @@ window.fetch=async (path,options={})=>{
                     "status": status, "body": body})))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_refresh_uses_the_saved_item_target_once(self) -> None:
+        root = self.root / "reviews"
+        _ = self.add("An existing List item", number=1)
+        before = self.render_card_fixture(root, include_counts=False).decode()
+        item = self.add("A saved List item", number=2)
+        after = self.render_card_fixture(root, include_counts=False).decode()
+        key = list_page.ListRecord(MORTY.id, item).key
+        steps = r"""
+ const key=TARGET_KEY;
+ const target=()=>document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
+ const refresh=async markup=>{
+  refreshMarkup=markup;
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await flush();
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ };
+ window.consoleNavigate('#'+new URLSearchParams({item:key}));
+ check(!target() && history.state.recordTable.linkedItem===key,'Studio keeps the requested target until it arrives.');
+ await refresh(AFTER_PAGE);
+ check(target() && recordIsOpen(target()),'The first refresh opens the requested item.');
+ check(history.state.recordTable.linkedItem==='','Studio clears the pending target after opening the item.');
+ await refresh(BEFORE_PAGE);
+ await refresh(AFTER_PAGE);
+ check(target() && !recordIsOpen(target()),'A later refresh does not open the item without a click.');
+""".replace("TARGET_KEY", json.dumps(key))
+        for marker, markup in (("BEFORE_PAGE", before), ("AFTER_PAGE", after)):
+            steps = steps.replace(marker, json.dumps(markup).replace("</", r"<\/"))
+        self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=before)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_new_item_question_keeps_the_filters_and_the_scroll(self) -> None:
         # List item 237: a question sent from the New item dialog cleared the filters and jumped to the end.
         root = self.root / "reviews"

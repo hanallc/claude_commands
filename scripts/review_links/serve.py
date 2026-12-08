@@ -3404,23 +3404,27 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         """Read the card or inline question for a Studio item."""
         server = cast(ReviewLinksServer, self.server)
         fields = parse_qs(query, keep_blank_values=True)
-        if fields.keys() not in ({"body"}, {"body", "item"}) or any(len(values) != 1 for values in fields.values()):
+        if (fields.keys() not in ({"body"}, {"body", "item"}, {"body", "item-kind"})
+                or any(len(values) != 1 for values in fields.values())
+                or fields.get("item-kind", ["id"]) != ["id"]):
             self.html_response(400, b"Open the card from Studio.")
             return
         try:
             snapshot = server.review_cache.get()
             key = fields["body"][0]
+            version = snapshot.version
             if "item" in fields:
-                body = snapshot.body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=fields["item"][0])
+                body, version = server.review_cache.studio_inline_body(snapshot, key, fields["item"][0])
             else:
-                body = snapshot.linked_card(server.review_cache.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION)
+                body = snapshot.linked_card(server.review_cache.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION,
+                                            allow_shown_id="item-kind" in fields)
         except LookupError as error:
             self.html_response(404, change_page.document(page_frame.action_failure("review-card-failure", str(error)),
                                                         "Review card"))
         except (OSError, ValueError) as error:
             self.browser_failure(503, "The card is not available.", error)
         else:
-            self.review_response(body, "text/html; charset=utf-8", version=snapshot.version)
+            self.review_response(body, "text/html; charset=utf-8", version=version)
 
     def list_document(self, path: str, query: str) -> None:
         """Serve the Studio document and the List read routes."""

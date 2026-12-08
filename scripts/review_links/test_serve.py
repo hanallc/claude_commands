@@ -11396,6 +11396,52 @@ addEventListener('DOMContentLoaded', async () => {
         _ = self.enterContext(patch.object(self.server, "delivery_status", case.status))
         return case, key, list_page.ListRecord(keeper.id, item)
 
+    def test_studio_card_reads_a_refusal_filed_after_the_snapshot(self) -> None:
+        case = self.review_fixture()
+        with patch.object(answer_sources, "file_saved_question"):
+            question = case.file_refusal(case.fixture.unit)
+        key = review_items.question_record_key(question)
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        retained = cache.get()
+        self.assertFalse(review_page.studio_question_open(retained.records[key]))
+        update_registration.file_open_refusal_in_studio(question, staff.snapshot())
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        item = f"{route.destination.keeper}/L{route.destination.number}"
+        path = list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": key, "item": item})
+        with patch.object(self.server, "review_cache", cache):
+            self.assertEqual(cache.get().version, retained.version)
+            response = self.request(path)
+        self.assertEqual(response.status, 200, response.body[-1000:])
+        self.assertEqual(response.body.count(b'value="answer"'), 1)
+        self.assertNotEqual(cache.get().version, retained.version)
+        self.assertEqual(response.headers["x-review-version"], cache.get().version)
+
+    def test_saved_review_link_opens_the_studio_card_by_shown_id(self) -> None:
+        case = self.review_fixture()
+        key = case.question()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        shown_id = cache.get().records[key].id
+        self.assertNotEqual(shown_id, key)
+        fields = urlencode({"item": shown_id.lower(), "item-kind": "id"})
+        legacy = review_page.PAGE_PATH
+        places = (legacy + "?" + fields, legacy + "#" + fields,
+                  console.place_url("review", legacy + "#" + fields))
+        with patch.object(self.server, "review_cache", cache):
+            for place in places:
+                with self.subTest(place=place):
+                    match, = list_page.item_url_matches(place)
+                    saved = urlsplit(list_page.studio_review_href(match))
+                    self.assertEqual(parse_qs(saved.query)["page"], ["studio"])
+                    path, = parse_qs(saved.query)["at.studio"]
+                    response = self.request(path)
+                    self.assertEqual(response.status, 200, response.body[-1000:])
+                    settings = re.search(rb'<div data-card-settings hidden>([^<]+)</div>', response.body)
+                    assert settings is not None
+                    self.assertEqual(json.loads(html.unescape(settings[1].decode()))["entry"]["key"], key)
+
     def test_studio_inline_team_question_uses_the_review_answer(self) -> None:
         case, key, row = self.filed_studio_team_question()
         self.assertEqual(self.list_filter_markup("?show=question")[0], [str(row.item.number)])

@@ -154,12 +154,15 @@ def studio_review_href(match: ItemUrlMatch) -> str:
         return match.text
     query = parse_qs(route.query)
     fragment = parse_qs(route.fragment)
-    key = (query.get("jump") or query.get("item") or query.get("body")
-           or fragment.get("jump") or fragment.get("item"))
-    if not key or len(key) != 1:
-        return match.text
-    card = urlsplit(review_actions.studio_card_place(key[0]))
-    return saved._replace(path=card.path, query=card.query, fragment="").geturl()
+    for fields, field in ((query, "jump"), (query, "item"), (query, "body"), (fragment, "jump"), (fragment, "item")):
+        key = fields.get(field)
+        if key:
+            if len(key) != 1:
+                return match.text
+            shown_id = field == "item" and fragment.get("item-kind", query.get("item-kind")) == ["id"]
+            card = urlsplit(review_actions.studio_card_place(key[0], shown_id=shown_id))
+            return saved._replace(path=card.path, query=card.query, fragment="").geturl()
+    return match.text
 
 
 def item_text_html(text: str, *, paragraphs: bool = False, link_urls: bool = True) -> str:
@@ -9497,7 +9500,10 @@ function applyListSnapshot(fresh){
  closedKeys=new Set(closedFilterRows(content).map(row=>row.key));
  closedPending=pendingClosedRows(content);
  bindListControls();tableView.replace();
- if(linkedArrives) tableView.followItemLink({inheritFilters:true,revealInView:true});
+ if(linkedArrives){
+  tableView.followItemLink({inheritFilters:true,revealInView:true});
+  if(tableView.openItem?.dataset.key===linked) tableView.releaseLink(linked);
+ }
  controls.scrollTop=tabScroll;
  const clearingOverlay=activeListCard()?.item;
  const clearingKey=clearingOverlay?.dataset.key;

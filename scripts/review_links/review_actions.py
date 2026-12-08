@@ -775,13 +775,16 @@ def submission_report_row(saved: review_submissions.SavedSubmission) -> the_list
 STUDIO_CARD_PATH = new_item_dialog.STUDIO_CARD_PATH
 
 
-def studio_card_url(key: str) -> str:
-    return STUDIO_CARD_PATH + '?' + urlencode({'body': key})
+def studio_card_url(key: str, *, shown_id: bool = False) -> str:
+    fields = {'body': key}
+    if shown_id:
+        fields['item-kind'] = 'id'
+    return STUDIO_CARD_PATH + '?' + urlencode(fields)
 
 
-def studio_card_place(key: str) -> str:
+def studio_card_place(key: str, *, shown_id: bool = False) -> str:
     """Open the native card inside Studio."""
-    return new_item_dialog.console_place_url("studio", studio_card_url(key))
+    return new_item_dialog.console_place_url("studio", studio_card_url(key, shown_id=shown_id))
 
 
 def submission_list_receipt(saved: review_submissions.SavedSubmission,
