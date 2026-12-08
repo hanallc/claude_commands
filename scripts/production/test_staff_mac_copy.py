@@ -86,7 +86,7 @@ def use_default() -> Path:
 
 # The staff owner starts through the real launcher, before a test replaces subprocess.Popen.
 START_PROCESS = subprocess.Popen
-# The remote command check runs a real shell after a test replaces subprocess.run.
+# The remote command check runs a real shell after a test replaces subprocess.run and Popen.
 START_RUN = subprocess.run
 
 
@@ -200,8 +200,9 @@ class MacCopyTests(StaffTestCase):
         _ = record.write_text('{"rows": []}\n')
 
         def receive(payload: str) -> subprocess.CompletedProcess[str]:
-            return START_RUN(["sh", "-c", command], input=payload, capture_output=True, text=True, check=False,
-                             env={**os.environ, "HOME": str(home)})
+            with mock.patch.object(subprocess, "Popen", START_PROCESS):
+                return START_RUN(["sh", "-c", command], input=payload, capture_output=True, text=True, check=False,
+                                 env={**os.environ, "HOME": str(home)})
 
         cut = receive('{"rows": [{"kind": "showrunner", "na')
         self.assertEqual(cut.returncode, 1)
