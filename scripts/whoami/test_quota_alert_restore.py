@@ -92,6 +92,16 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
             _ = self.refresh([note], "natedev", self.now + timedelta(minutes=1))
             self.assertEqual(len(self.broadcasts), 1)
 
+    def test_refresh_reports_a_failed_workers_back_notice_start(self) -> None:
+        with quota_alert.state_file() as state:
+            state["no_worker_mode"] = True
+        note = self.note("codex1.md", "active", "100")
+        with mock.patch.object(quota_alert, "_start_detached", return_value=False) as start:
+            lines = self.refresh([note], "natedev", self.now)
+        self.assertTrue(any(call.args[1] == "production/broadcast.py" for call in start.call_args_list))
+        self.assertIn("notes refreshed; workers-back notice could not start", lines)
+        self.assertNotIn("notes refreshed; workers-back notice sent", lines)
+
 
 if __name__ == "__main__":
     _ = unittest.main()

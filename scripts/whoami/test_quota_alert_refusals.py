@@ -279,6 +279,18 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
 
 
 class RefusalOwnershipTests(support.CodexZeroEpisodeFixture):
+    def test_refusal_records_the_account_when_the_workers_role_is_unset(self) -> None:
+        account = self.readings(self.now).selected_account
+        assert isinstance(account, agent_accounts.KnownCodexAccount)
+        missing = agent_accounts.NoWorkersHome("fixture has no workers selection")
+        readings = quota_alert.CodexAlertPassReadings(missing, missing, ())
+        with mock.patch.object(accounts, "role_account", side_effect=accounts.AccountsError("workers role is unset")):
+            result = quota_alert.blocked([], account, self.now, selection=readings)
+        assert isinstance(result, quota_alert.RefusalRecordedAndRouted)
+        self.assertIn("worker selection is unknown", "\n".join(result.lines))
+        self.assertIn(refusals.key("codex", account.login), refusals.load())
+        self.swap.assert_not_called()
+
     def test_manual_refusal_reports_a_future_reset_after_the_old_reset(self) -> None:
         note = self.note(1, "off")
         selection = self.readings(self.now)
