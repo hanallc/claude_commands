@@ -7763,6 +7763,73 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.assertEqual(self.relayed, [urgent])
                 self.relayed.clear()
 
+    def test_a_producer_group_costs_one_transport_call_and_keeps_sent_order(self) -> None:
+        at = self.producer_batch()
+        calls: list[float] = []
+        relay = send.relay
+
+        def counted(message: send.Message, timeout: float) -> send.Result:
+            started = time.monotonic()
+            try:
+                return relay(message, timeout)
+            finally:
+                calls.append(time.monotonic() - started)
+
+        reports = [(2, "Third by clock."), (0, "First by clock."), (1, "Second by clock.")]
+        with mock.patch.object(send, "relay", side_effect=counted):
+            for offset, body in reports:
+                with mock.patch.object(send, "now", return_value=at + timedelta(seconds=offset)):
+                    self.assertEqual(self.send_producer(body).outcome, "kept")
+            self.assertEqual(calls, [])
+            self.release_producer_batch(at + timedelta(seconds=60))
+            self.release_producer_batch(at + timedelta(seconds=120))
+        self.assertEqual(len(calls), 1)
+        delivered, = self.relayed
+        text = self.batch_text(delivered)
+        self.assertLess(text.index("First by clock."), text.index("Second by clock."))
+        self.assertLess(text.index("Second by clock."), text.index("Third by clock."))
+
+    def test_a_codex_producer_group_moves_to_the_pause_and_back_once(self) -> None:
+        at = self.producer_batch()
+        daemon = self.daemon_owner()
+        entry = daemon_session_row(daemon, "recipient", "Recipient")
+        (self.root / "sessions/recipient.json").unlink()
+        inbox = self.root / "codex-batch-inbox.json"
+        _ = inbox.write_text("[]")
+        report = "Codex producer report before the pause."
+
+        def queue(_daemon: codex_daemon.CodexDaemon, thread_id: str, text: str, *,
+                  timeout: float, message_id: str, before_request: Callable[[], None] | None = None) -> codex_daemon.QueueResult:
+            del timeout
+            if before_request is not None:
+                before_request()
+            accepted = cast(list[list[str]], json.loads(inbox.read_text()))
+            accepted.append([thread_id, message_id, text])
+            _ = inbox.write_text(json.dumps(accepted))
+            return codex_daemon.Queued()
+
+        def received(path: Path, thread: str, message_id: str, text: str, *, timeout: float) -> bool:
+            del path, timeout
+            return [thread, message_id, text] in cast(list[list[str]], json.loads(inbox.read_text()))
+
+        with (mock.patch.object(roster, "roster", return_value=roster.Roster([entry], [])),
+              mock.patch.object(codex_daemon, "queue", side_effect=queue),
+              mock.patch.object(codex_daemon, "batch_received", side_effect=received)):
+            kept = send.send(local_options(["--to", "codex:recipient", "--from", "fixture", "--text", report]))
+            self.assertEqual(kept.outcome, "kept", kept.detail)
+            callback, = FakeProducerTimers(self.root).active_callbacks()
+            row = self.pause_producer(at)
+            self.run_producer_callback(at + timedelta(seconds=60), callback)
+            self.assertEqual(json.loads(inbox.read_text()), [])
+            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=61)):
+                resumed = send.send(self.resume_recipient(row))
+            self.assertEqual(resumed.outcome, "sent", resumed.detail)
+            self.run_producer_callback(at + timedelta(seconds=120), callback)
+        (_, _, continuation), = cast(list[list[str]], json.loads(inbox.read_text()))
+        notice = next(line for line in continuation.splitlines() if line.startswith(review_hold.PAUSE_FILE_NOTICE))
+        saved = Path(notice.removeprefix(review_hold.PAUSE_FILE_NOTICE).removesuffix(".")).read_text(encoding="utf-8")
+        self.assertEqual(saved.count(report), 1)
+
     def check_codex_batch_recovery(self, at: datetime, stop: str) -> None:
         daemon = self.daemon_owner()
         original = "recipient"
