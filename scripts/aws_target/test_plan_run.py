@@ -40,29 +40,6 @@ ALLOWED = frozenset((*plan_identity.READ_ACTIONS, *plan_identity.STACK_READS, *p
                      *plan_identity.BUCKET_READS, *plan_identity.CHANGE_SET_ACTIONS))
 S3_SIMULATIONS = [('iam', 's3:PutObject'), ('iam', 's3:GetObject')]
 CONFIRM_REMOVAL = ('cloudformation', 'describe-change-set')
-PLAN_CALLS = (
-    ('sts', 'get-caller-identity'),
-    ('ec2', 'describe-instances'),
-    ('ec2', 'describe-images'),
-    ('ec2', 'describe-volumes'),
-    ('cloudformation', 'describe-stacks'),
-    ('cloudformation', 'get-template'),
-    ('sts', 'get-caller-identity'),
-    ('cloudformation', 'describe-stack-resource'),
-    ('ec2', 'describe-instances'),
-    ('iam', 'ec2:DescribeInstances'),
-    ('iam', 'ec2:DescribeSpotInstanceRequests'),
-    ('iam', 'ec2:DescribeInstanceAttribute'),
-    ('iam', 'ec2:ModifyInstanceAttribute'),
-    ('iam', 'ec2:StartInstances'),
-    ('iam', 'ec2:StopInstances'),
-)
-REPLACEMENT_SIMULATIONS = [
-    ('iam', 'ec2:DescribeImages'),
-    ('iam', 'ec2:DescribeVolumes'),
-    ('iam', 'ec2:DescribeReplaceRootVolumeTasks'),
-    *([('iam', 'ec2:CreateReplaceRootVolumeTask')] * 5),
-]
 CREATE_CHANGE = ('cloudformation', 'create-change-set')
 DELETE_CHANGE = ('cloudformation', 'delete-change-set')
 

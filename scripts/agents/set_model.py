@@ -584,8 +584,11 @@ def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings
                   ) -> tuple[tuple[models_registry.RoleDefaultOwner, ...], tuple[registry_rows.RowChange, ...]]:
     names: tuple[str, ...] = (role.kind,)
     role_first = models_registry.roles_configured(configuration)
+    if (role_first and role.kind in ("unit", "showrunner") and target.kind == "codex"
+            and not any(row.section == "production.claude" for row in configuration.rows)):
+        raise ValueError("'production' runs only on claude.")
     if role.kind == "worker":
-        passes = ORDINARY_WORKER_ROLES if role_first or target.kind == "claude" else staff.WORKER_ROLES
+        passes = ORDINARY_WORKER_ROLES if target.kind == "claude" else staff.WORKER_ROLES
         names = role.worker_roles or passes
     owners: list[models_registry.RoleDefaultOwner] = []
     record = staff.StaffSnapshot(())
@@ -604,7 +607,7 @@ def _apply_default(role_name: str, role: Role, model: str, target: models_regist
                    configuration: models_registry.RegistryEditBase, record: staff.StaffSnapshot, *,
                    revalidate: bool = False) -> int:
     rows = role_rows(record, role)
-    if models_registry.roles_configured(configuration) and role.kind == "worker":
+    if models_registry.roles_configured(configuration) and role.kind == "worker" and target.kind == "claude":
         names = role.worker_roles or ORDINARY_WORKER_ROLES
         rows = [row for row in rows if isinstance(row.role, staff.KnownWorkerRole) and row.role.value in names]
     if role.kind in ("producer", "unit", "showrunner", "worker") and any(

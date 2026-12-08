@@ -32,15 +32,44 @@ _ADDRESS_MARKER = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 _DIGITS = re.compile(r"[0-9]+")
+_INLINE_FORMAT = r"</?(?:b|em|i|mark|s|small|span|strong|u)(?=[\s>])" + _TAG_END
+_FORMATTED_SPACE = r"(?:[ \t*_~]++|" + _INLINE_FORMAT + r")++"
+_NON_ITEM_HASH = re.compile(
+    r"(?<![\w#&])(?:color|pr|attempt|bug|step|issues|tickets?|pull" + _FORMATTED_SPACE + r"requests?"
+    + r"|(?:github|[\w.-]+/[\w.-]+)" + _FORMATTED_SPACE + r"issue)"
+    + _FORMATTED_SPACE + r"(?P<hash>\#[0-9]+)(?!\w)",
+    re.IGNORECASE,
+)
+_CSS_QUOTED_VALUE = (
+    r"""(?:"[^"<\r\n]*+"|'[^'<\r\n]*+'"""
+    + r"|(?P<quote>&(?:quot|apos|[#](?:34|39|x22|x27));)(?:(?!(?P=quote))[^<\r\n])*+(?P=quote))"
+)
+_CSS_DECLARATION = re.compile(
+    r"""
+    (?<![\w#&-])(?:(?:-[a-z]+-)?(?:background(?:-image)?|color|border(?:-[\w-]+)?|outline|fill|stroke
+        |column-rule|box-shadow|filter|text-(?:shadow|decoration|emphasis|stroke)|[\w-]+-color)|--[\w-]+)
+    [ \t]*:
+    (?P<values>(?:
+        --[\w-]+
+        | [ \t,()+/*-]
+        | [0-9]*\.?[0-9]+(?:%|(?:px|em|rem|vh|vw|deg|turn|s|ms)\b)?
+        | \#[0-9a-f]{3,8}(?!\w)
+        | \b(?:none|inset|thin|medium|thick|solid|dashed|dotted|double|transparent|currentcolor)\b
+        | \b(?:url|linear-gradient|radial-gradient|drop-shadow|var|rgb|rgba|hsl|hsla)(?=\()
+        | """ + _INLINE_FORMAT + "|" + _CSS_QUOTED_VALUE + r"""
+    )++)[;}]
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+_CSS_HASH = re.compile(r"#[0-9]+(?!\w)")
 _REFERENCE = re.compile(
     r"""
     ^[ \t]*item[ \t]+(?P<heading>[0-9]+):
     | (?<![\w#&])(?:
         item[ \t]+[0-9]+[ \t]+of[ \t]+(?:the[ \t]+)?[0-9]+(?!\w)
         | list[ \t]+[0-9]+[ \t]+times\b
-        | (?:color|pr|attempt|issues?|tickets?|pull[ \t]+requests?)[ \t]+\#[0-9]+(?!\w)
-        | (?:background|color|border(?:-[\w-]+)?|outline|fill|stroke|column-rule
-            | box-shadow|text-(?:shadow|decoration|emphasis)|[\w-]+-color|--[\w-]+)[ \t]*:[ \t]*\#[0-9]+(?!\w)
+        | issue[ \t]+\#[0-9]+(?!\w)(?=[ \t]+and[ \t]+(?:pr|pull[ \t]+request)[ \t]+\#)
+        | [\w:-]+[ \t]*=[ \t]*(?:["']|&(?:quot|apos|\#39|\#x27);)\#[0-9]+(?!\w)
         | (?<![.-])[\w-]+(?:\.[\w-]+)+[ \t]+l[0-9]+(?!\w)
         | l[0-9]+[ \t]+cache\b
         | items[ \t]+(?P<sequence>[0-9]+(?!\w)
@@ -207,6 +236,12 @@ def _text_segments(markup: str) -> Iterator[TextSegment]:
 
 
 def _references(markup: str) -> Iterator[ItemReference]:
+    excluded: set[int] = set()
+    if "#" in markup:
+        excluded.update(match.start("hash") for match in _NON_ITEM_HASH.finditer(markup))
+        for declaration in _CSS_DECLARATION.finditer(markup):
+            if "\n" not in declaration[0] and "\r" not in declaration[0]:
+                excluded.update(match.start() for match in _CSS_HASH.finditer(markup, *declaration.span("values")))
     segments = list(_text_segments(markup))
     spans = _code_spans([run for segment in segments
                          for run in _BACKTICK_RUN.finditer(markup, segment.start, segment.end)])
@@ -216,13 +251,15 @@ def _references(markup: str) -> Iterator[ItemReference]:
         start = segment.start
         while code is not None and code.start < segment.end:
             if start < code.start:
-                yield from _text_references(text, segment, start, code.start)
+                yield from (reference for reference in _text_references(text, segment, start, code.start)
+                            if reference.start not in excluded)
             start = max(start, code.end)
             if code.end > segment.end:
                 break
             code = next(spans, None)
         if start < segment.end:
-            yield from _text_references(text, segment, start, segment.end)
+            yield from (reference for reference in _text_references(text, segment, start, segment.end)
+                        if reference.start not in excluded)
 
 
 def reference_numbers(markup: str) -> Iterator[int]:

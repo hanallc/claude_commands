@@ -1231,12 +1231,26 @@ def _added_review_link(added: ItemChange) -> str:
     evidence = added.what.fields.get("evidence", "").partition("\n")[0]
     try:
         url = urlsplit(evidence)
-        jumps = parse_qs(url.fragment).get("jump", [])
-        if url.path != "/console/review.html" or len(jumps) != 1:
-            return ""
-        return jumps[0]
+        if url.path == "/console/review.html":
+            keys = parse_qs(url.fragment).get("jump", [])
+            return keys[0] if len(keys) == 1 else ""
+        if url.path == "/console/":
+            fields = parse_qs(url.query)
+            places = fields.get(new_item_dialog.CONSOLE_PLACE_PREFIX + "studio", [])
+            if fields.get("page") != ["studio"] or len(places) != 1:
+                return ""
+            place = urlsplit(places[0])
+            if (place.scheme or place.netloc) and (place.scheme, place.netloc) != (url.scheme, url.netloc):
+                return ""
+            url = place
+        if url.path == new_item_dialog.STUDIO_CARD_PATH:
+            fields = parse_qs(url.query, keep_blank_values=True)
+            keys = fields.get("body", [])
+            if fields.keys() == {"body"} and len(keys) == 1:
+                return keys[0]
     except ValueError:
         return ""
+    return ""
 
 
 def original_question_link(item: ListItem) -> str:
@@ -4501,8 +4515,19 @@ def refusal_still_open_in_studio(record: update_registration.QuestionRecord) -> 
     return saved is not None and has_open_question_to_nate(saved[1])
 
 
+def _read_list_question_source(owner: staff.StaffId, filename: str, members: staff.StaffSnapshot
+                               ) -> update_registration.QuestionRecord | update_registration.MissingStaffQuestion:
+    try:
+        return update_registration.read_filed_staff_question(owner, filename, members)
+    except FileNotFoundError:
+        return update_registration.MissingStaffQuestion.ABSENT
+    except (OSError, ValueError, update_registration.RegistrationFailure) as error:
+        raise ListError(f"Cannot read the source question. {error}") from error
+
+
 @contextmanager
-def _studio_refusal(keeper: staff.StaffId, identity: str, enabled: bool
+def _studio_refusal(keeper: staff.StaffId, identity: str, enabled: bool, *,
+                    close_moved: bool = False, allow_unreadable: bool = False
                     ) -> Generator[update_registration.QuestionRecord | None]:
     prompt = _refusal_prompt(load(keeper, identity)) if enabled else None
     if prompt is None:
@@ -4514,21 +4539,48 @@ def _studio_refusal(keeper: staff.StaffId, identity: str, enabled: bool
     with update_registration.wrap_question_locks(owner):
         members = staff.snapshot()
         try:
-            record = update_registration.read_filed_staff_question(owner, filename, members)
-        except FileNotFoundError:
-            record = update_registration.MissingStaffQuestion.ABSENT
+            record = _read_list_question_source(owner, filename, members)
+        except ListError as error:
+            if not allow_unreadable:
+                raise
+            print(f"Studio close {identity}: {error}", file=sys.stderr)
+            yield None
+            return
         if (not isinstance(record, update_registration.QuestionRecord)
                 or "permission_refusals" not in record.item or record.status != "open"
                 or update_registration.staff_question_exchange_id(record.item) != episode):
             yield None
             return
         linked = refusal_studio_item(record, require_receipt=False)
-        if (linked is None or not same_destination(linked[0], investigation.ListDestination(keeper, linked[1].number))
-                or linked[1].id != identity or _refusal_prompt(linked[1]) != prompt):
+        at_item = (linked is not None and same_destination(linked[0], investigation.ListDestination(keeper, linked[1].number))
+                   and linked[1].id == identity and _refusal_prompt(linked[1]) == prompt)
+        if not at_item and not close_moved:
             yield None
             return
         yield record
-        update_registration.file_studio_refusal_end(record, members)
+        if at_item:
+            update_registration.file_studio_refusal_end(record, members)
+
+
+def close_refusal_from_for_you(owner: staff.StaffId, filename: str, episode: str) -> None:
+    """Close the refusal shown on the card and its Studio item if it has one."""
+    with update_registration.wrap_question_locks(owner):
+        record = _read_list_question_source(owner, filename, staff.snapshot())
+        if (not isinstance(record, update_registration.QuestionRecord) or "permission_refusals" not in record.item
+                or update_registration.staff_question_exchange_id(record.item) != episode):
+            raise ListError("The refusal question changed. Refresh For you.")
+        if record.status == "closed":
+            return
+        saved = refusal_studio_item(record, require_receipt=False)
+        prompt = (update_registration.staff_question_source_key(record), episode)
+        if saved is not None and saved[1].state is not ItemState.CLOSED and _refusal_prompt(saved[1]) == prompt:
+            _ = close(saved[0].keeper, saved[1].id, "Closed in For you.", source=PAGE_SOURCE)
+            return
+        try:
+            with update_registration.save_studio_refusal_end(record, now(), PAGE_SOURCE):
+                pass
+        except update_registration.RegistrationFailure as error:
+            raise ListError(str(error)) from error
 
 
 _NO_ACKNOWLEDGED_EXCHANGES: frozenset[ReturnedAnswerId] = frozenset()
@@ -8819,7 +8871,7 @@ def _require_filed_close_before_conversion(keeper: staff.StaffId, item: ListItem
         raise ListError(refusal)
     _, owner, filename = source.key.split("/", 2)
     members = staff.snapshot()
-    record = update_registration.read_filed_staff_question(staff_id(owner, "question owner"), filename, members)
+    record = _read_list_question_source(staff_id(owner, "question owner"), filename, members)
     if isinstance(record, update_registration.QuestionRecord):
         withdrawal = update_registration.list_question_withdrawal(record)
         if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
@@ -8898,8 +8950,11 @@ def park(keeper: staff.StaffId, identity: str, until: Parking, *, source: str,
         elif isinstance(notice, PageItemNotice):
             require_active_parking(until, moment)
         _open(item)
-        if until is ParkUntilDelivered.DELIVERED and item.state is ItemState.DELIVERED:
-            raise ListError("This item is already delivered.")
+        if until is ParkUntilDelivered.DELIVERED:
+            if is_refusal_question(item):
+                raise ListError("Choose a time for this question.")
+            if item.state is ItemState.DELIVERED:
+                raise ListError("This item is already delivered.")
         schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule)
         if isinstance(schedule, ScheduledSeries):
             return replace(item, schedule=schedule)
@@ -9262,19 +9317,25 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
             source = assigned_to.member.name
 
     def save_close(action: CloseWithoutRunSkip | SkipScheduledQuestionRun = CloseWithoutRunSkip.ORDINARY) -> ListItem:
-        studio_refusal = source == PAGE_SOURCE and is_refusal_question(load(keeper, identity))
+        refusal_prompt = _refusal_prompt(load(keeper, identity)) if source == PAGE_SOURCE else None
+        studio_refusal = refusal_prompt is not None
 
         def edit(item: ListItem, moment: datetime) -> ListItem:
             skips_run = isinstance(action, SkipScheduledQuestionRun)
+            if studio_refusal and _refusal_prompt(item) != refusal_prompt:
+                raise ListError("The refusal question changed. Open the item again.")
             if isinstance(action, SkipScheduledQuestionRun):
                 if (item.question_kind is not QuestionItemKind.TO_NATE
                         or item.native_question != NativeQuestionItem(QuestionItemKind.TO_NATE, action.source_key)):
                     raise ListError("The source question changed. Try the close again.")
             if isinstance(item.question_kind, QuestionItemKind):
-                if studio_refusal and is_refusal_question(item):
+                if studio_refusal:
                     _require_question_move(item, QuestionMove.CLOSE_WITHOUT_ANSWER, ItemState.CLOSED)
                     schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
-                    return _closed_item(item, moment, words, source, schedule)
+                    closed = _closed_item(item, moment, words, source, schedule)
+                    if studio_remove and refusal is None and closed.state is ItemState.CLOSED:
+                        closed = _with_marks(closed, closed.marks - {ItemMark.NEEDS_ME})
+                    return closed
                 if studio_remove:
                     raise ListError("You cannot close a question from the Studio.")
                 if item.question_kind is QuestionItemKind.FROM_NATE:
@@ -9314,7 +9375,8 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
             return FieldChange("Closed", fields)
 
         access = AllItems.INCLUDED if isinstance(assigned_to, ListCloseCaller) else assigned_to
-        with _studio_refusal(keeper, identity, studio_refusal) as refusal:
+        with _studio_refusal(keeper, identity, studio_refusal, close_moved=True,
+                             allow_unreadable=studio_remove) as refusal:
             result = _change(keeper, identity, edit, close_event, source, unread=False, page_action=notice,
                              assigned_to=access, question_move=(QuestionMove.CLOSE_WITHOUT_ANSWER if studio_refusal
                                  else QuestionMove.CLOSE), refusal=refusal)

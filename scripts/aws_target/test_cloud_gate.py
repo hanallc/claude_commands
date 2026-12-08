@@ -43,6 +43,7 @@ from scripts.aws_target.aws_target import USAGE_ONLY, AwsCli, AwsUnavailable, fe
 from scripts.aws_target.cloud_gate_test_support import FakeGateAws
 from scripts.aws_target.config import SpotPolicy, read_settings
 from scripts.aws_target import machines
+from scripts.aws_target.test_gate_box import unpack_boot_script
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT, OutsideDailyLimit
@@ -1621,13 +1622,17 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(worker.launch(self.folder, self.request, self.deployment), 'i-fixture')
         saved = cloud_gate.read(self.folder / 'launch.json')
         self.assertEqual((saved['instance'], saved['launched_at']), ('i-fixture', 1768435260))
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertIsNone(booking.running_started_at)
         self.assertFalse(any('describe-instances' in args for args in self.fake.commands))
 
     def test_first_instance_check_fills_a_missing_launch_time(self) -> None:
         path = self.folder / 'launch.json'
         acceptance_ns = 1768435300_000_000_000
+        checked_at = int(self.now) + 10
         checks = 0
         self.fake.launch_reply = {'Instances': [{'InstanceId': 'i-fixture'}]}
+        self.fake.state_reason = {'Code': 'Client.UserInitiatedShutdown'}
 
         def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
             nonlocal checks
@@ -1636,6 +1641,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.assertIn('i-fixture', arguments)
                 self.assertNotIn('launched_at', cloud_gate.read(path))
                 os.utime(path, ns=(acceptance_ns, acceptance_ns))
+                self.advance(10)
+            if 'terminate-instances' in arguments:
+                self.advance(2)
             return self.fake(arguments, **options)
 
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
@@ -1644,6 +1652,46 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(checks, 1)
         self.assertEqual(cloud_gate.read(path)['launched_at'], 1768435200)
         self.assertEqual(path.stat().st_mtime_ns, acceptance_ns)
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertEqual(booking.running_started_at, checked_at)
+        self.assertEqual(booking.termination_observed_at, int(self.now))
+        self.assertEqual(booking.termination_reason_code, 'Client.UserInitiatedShutdown')
+        assert isinstance(booking.state, ledger.GateTerminated)
+        self.assertLess(booking.state.at, int(self.now))
+
+    def test_a_box_that_ends_while_pending_counts_no_running_time(self) -> None:
+        self.fake.launch_reply = {'Instances': [{
+            'InstanceId': 'i-fixture', 'State': {'Name': 'pending'}, 'LaunchTime': '2026-01-15T00:00:00Z',
+        }]}
+        self.fake.has_result = False
+        self.fake.state = 'pending'
+        expires = ledger.instant(self.request, 'expires')
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'describe-instances' in arguments and not self.fake.terminated:
+                self.advance(expires - self.now)
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+            self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
+        self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'machine-lost')
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertIsInstance(booking.state, ledger.GateTerminated)
+        self.assertIsNone(booking.running_started_at)
+        self.assertIsNone(run_cost.counted_gate_running_interval(booking))
+
+    def test_runtime_write_failure_does_not_end_a_healthy_gate(self) -> None:
+        def record(_attempt: str, _instance: str, observed: ledger.GateRuntimeObservation) -> None:
+            if observed.state == 'running':
+                self.assertFalse(self.fake.terminated)
+                raise OSError(errno.ENOSPC, 'fixture disk full')
+
+        with (mock.patch.object(self.book, 'record_gate_runtime', side_effect=record),
+              redirect_stderr(StringIO()) as errors):
+            outcome = self.execute()
+        self.assertEqual(outcome['status'], 'complete')
+        self.assertIn('Cloud gate could not record runtime for attempt', errors.getvalue())
+        self.assertTrue(self.fake.terminated)
 
     def test_live_price_timeout_keeps_hourly_rows_and_bounds_the_whole_read(self) -> None:
         worker, variants = self.live_price_fixture()
@@ -2161,9 +2209,13 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                          ['m7a.8xlarge'] * 2 + ['m7a.4xlarge'] * 2 + ['m7a.8xlarge'])
         self.assertEqual([row['ImageId'] for row in self.fake.launches], ['ami-cpu-home'] * 4 + ['ami-west'])
         for row in self.fake.launches[:-1]:
-            self.assertIn('/etc/gate-tools/profile/bin', ledger.text(row, 'UserData'))
-            self.assertNotIn('nix-command flakes', ledger.text(row, 'UserData'))
-        self.assertIn('#git', ledger.text(self.fake.launches[-1], 'UserData'))
+            data = ledger.text(row, 'UserData')
+            self.assertNotIn('nix-command flakes', data)
+            _, boot = unpack_boot_script(data)
+            self.assertIn('/etc/gate-tools/profile/bin', boot)
+            self.assertNotIn('nix-command flakes', boot)
+        _, boot = unpack_boot_script(ledger.text(self.fake.launches[-1], 'UserData'))
+        self.assertIn('#git', boot)
         later = [command for command in self.fake.commands if 'terminate-instances' in command or 'describe-instances' in command]
         self.assertTrue(all(command[command.index('--region') + 1] == 'us-west-2' for command in later))
         transfers = [command for command in self.fake.commands if 's3api' in command]
@@ -2236,8 +2288,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             datetime.fromtimestamp(started, UTC), ledger.instant(self.request, 'expires') - started)
         for launch in self.fake.launches:
             data = ledger.text(launch, 'UserData')
-            self.assertIn(expected, data)
-            self.assertIn(sha256(contents).hexdigest(), data)
+            _, boot = unpack_boot_script(data)
+            self.assertIn(expected, boot)
+            self.assertIn(sha256(contents).hexdigest(), boot)
             self.assertLess(len(data.encode()), 16 * 1024)
         saved = (self.folder / 'launch.json').read_text()
         self.assertNotIn('X-Amz-Signature=', saved)
@@ -2262,7 +2315,10 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
         def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
             if 'run-instances' in arguments:
-                self.assertIn('X-Amz-Signature=', arguments[arguments.index('--cli-input-json') + 1])
+                payload = arguments[arguments.index('--cli-input-json') + 1]
+                row = ledger.mapping(cast(object, json.loads(payload)))
+                _, boot = unpack_boot_script(ledger.text(row, 'UserData'))
+                self.assertIn('X-Amz-Signature=', boot)
                 raise subprocess.TimeoutExpired(arguments, 1.5)
             return self.fake(arguments, **options)
 
@@ -2284,7 +2340,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             if 'run-instances' in arguments:
                 payload = arguments[arguments.index('--cli-input-json') + 1]
                 row = ledger.mapping(cast(object, json.loads(payload)))
-                url = next(word.strip('"') for word in ledger.text(row, 'UserData').split()
+                _, boot = unpack_boot_script(ledger.text(row, 'UserData'))
+                url = next(word.strip('"') for word in boot.split()
                            if word.startswith('"https://') and '/source/attempt.pack?' in word)
                 self.assertIn('X-Amz-Signature=', url)
                 return subprocess.CompletedProcess(arguments, 1, '', 'Launch reply: ' + url + ' ' + url.partition('?')[2])
@@ -2357,7 +2414,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'fallback')
         journal = cloud_gate.read(path)
         arguments, = self.fake.launches
-        self.assertIn('X-Amz-Signature=', ledger.text(arguments, 'UserData'))
+        _, boot = unpack_boot_script(ledger.text(arguments, 'UserData'))
+        self.assertIn('X-Amz-Signature=', boot)
         self.assertEqual(journal['arguments'], {'ClientToken': 'attempt-0', 'InstanceType': 'm7a.8xlarge'})
         self.assertNotIn('X-Amz-Signature=', path.read_text())
 
@@ -3441,6 +3499,42 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         booking, = self.book.read_snapshot().gate_reservations
         self.assertIsInstance(booking.cleanup, ledger.GateCleanupPending)
 
+    def test_restart_closes_runtime_at_the_termination_reply_or_last_seen(self) -> None:
+        region = 'fixture-region'
+        for attempt in ('terminate-reply', 'describe-reply', 'not-found'):
+            with self.subTest(attempt=attempt):
+                instance = 'i-' + attempt
+                self.record_running_gate(attempt, 'm7a.8xlarge', region)
+                self.advance(10)
+                started_at = int(self.now)
+                self.book.record_gate_runtime(attempt, instance, ledger.GateRuntimeObservation(started_at, 'running'))
+                self.advance(120)
+                last_seen_at = int(self.now)
+                self.book.record_gate_runtime(attempt, instance, ledger.GateRuntimeObservation(last_seen_at, 'running'))
+                self.advance(1200)
+                recovered_at = int(self.now)
+
+                def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+                    if 'terminate-instances' in arguments and attempt == 'terminate-reply':
+                        self.advance(1)
+                        reply = {'TerminatingInstances': [{'InstanceId': instance, 'CurrentState': {'Name': 'terminated'}}]}
+                        return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
+                    if 'describe-instances' in arguments:
+                        self.advance(5)
+                        if attempt != 'describe-reply':
+                            raise AwsUnavailable('InvalidInstanceID.NotFound')
+                    return self.fake(arguments, **options)
+
+                book = ledger.CostLedger(self.state)
+                worker = cloud_gate.GateWorker(AwsCli('fixture', region, 1, execute=transport),
+                    book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
+                worker.reconcile()
+                booking, = book.gate_claim_reservations(attempt)
+                self.assertIsInstance(booking.state, ledger.GateTerminated)
+                expected_end = {'terminate-reply': recovered_at + 1, 'describe-reply': recovered_at + 5,
+                                'not-found': last_seen_at}[attempt]
+                self.assertEqual(run_cost.counted_gate_running_interval(booking), (started_at, expected_end))
+
     def test_reconcile_resolves_a_lost_termination_reply(self) -> None:
         received_at = int(self.now)
         # Let the reconciler prove the end after the worker uses its cleanup deadline.
@@ -4005,7 +4099,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
              'gate_job': {'kind': 'GateJobNotRecorded'}}))
         data = ledger.text(self.fake.launches[0], 'UserData')
         self.assertTrue(data.startswith('#!/bin/sh\n'))
-        link_rows = data.split("<<'GATE_LINKS'\n", 1)[1].split('\nGATE_LINKS', 1)[0]
+        _, boot = unpack_boot_script(data)
+        link_rows = boot.split("<<'GATE_LINKS'\n", 1)[1].split('\nGATE_LINKS', 1)[0]
         links: dict[str, object] = {}
         for line in link_rows.splitlines():
             name, _, _, value = line.split('\t', 3)
@@ -4018,12 +4113,13 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertEqual(query['X-Amz-Security-Token'], ['fixture-token'])
             self.assertTrue(query['X-Amz-Credential'][0].startswith('fixture-access/'))
         self.assertEqual(urlsplit(ledger.text(links, 'log')).path, '/artifacts/attempt/gate.log')
-        self.assertNotIn('fixture-secret', data)
-        self.assertNotIn('s3://', data)
+        for payload in (data, boot):
+            self.assertNotIn('fixture-secret', payload)
+            self.assertNotIn('s3://', payload)
+            self.assertNotIn('test_module_0000.py', payload)
         self.assertLess(len(base64.b64encode(data.encode())), 25600)
-        self.assertNotIn('test_module_0000.py', data)
-        self.assertIn('requests/attempt.guest.py', data)
-        self.assertIn('requests/attempt.json', data)
+        self.assertIn('requests/attempt.guest.py', boot)
+        self.assertIn('requests/attempt.json', boot)
         self.assertEqual((self.folder / 'guest.py').read_text(), gate_box.GUEST)
 
     def test_box_receives_module_seconds_and_starts_the_slowest_module_first(self) -> None:
@@ -4053,7 +4149,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertIn('requests/attempt.module_seconds.json', uploads, outcome)
         timings = cast(dict[str, float], json.loads(uploads['requests/attempt.module_seconds.json']))
         self.assertEqual(timings, {'fixture/test_fast.py': 10.0, 'fixture/test_slow.py': 300.0})
-        self.assertIn('/requests/attempt.module_seconds.json?', ledger.text(self.fake.launches[0], 'UserData'))
+        _, boot = unpack_boot_script(ledger.text(self.fake.launches[0], 'UserData'))
+        self.assertIn('/requests/attempt.module_seconds.json?', boot)
         repo = self.root / 'repo'
         modules = [('fixture', repo / 'scripts/fixture' / name) for name in ('test_fast.py', 'test_new.py', 'test_slow.py')]
         self.assertEqual([path.name for _, path in gate.module_order(modules, timings, repo)],
@@ -4503,6 +4600,25 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(len(descriptions), 3)
         self.assertTrue(self.fake.terminated)
 
+    def test_cleanup_keeps_the_spot_reason_when_the_instance_disappears(self) -> None:
+        self.fake.has_result = False
+        self.fake.state = 'shutting-down'
+        code = 'Server.SpotInstanceTermination'
+        self.fake.state_reason = {'Code': code}
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'describe-instances' in arguments and self.fake.terminated:
+                raise AwsUnavailable('InvalidInstanceID.NotFound')
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+            self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
+        outcome = worker.execute(self.folder, self.request, self.deployment)
+        self.assertEqual((outcome['status'], outcome['interruption_code']), ('interrupted', code))
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertIsInstance(booking.state, ledger.GateTerminated)
+        self.assertEqual(booking.termination_reason_code, code)
+
     def test_a_spot_notice_in_the_box_log_ends_the_box_as_an_interruption_before_aws_does(self) -> None:
         self.fake.has_result = False
         self.fake.log += gate_box.SPOT_NOTICE_PREFIX + '{"action": "terminate", "time": "2026-11-30T19:00:00Z"}\n'
@@ -4512,6 +4628,26 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertTrue(self.fake.terminated)
         self.assertEqual(cloud_gate.spot_notice_code('Spot notice: {"action": "stop"}\n'), 'Server.SpotInstanceShutdown')
         self.assertEqual(cloud_gate.spot_notice_code('Spot notice: not json\nfixture/test_a.py exit=0 seconds=1.00\n'), '')
+
+    def test_a_spot_warning_keeps_the_controller_termination_reason(self) -> None:
+        self.fake.has_result = False
+        self.fake.log += gate_box.SPOT_NOTICE_PREFIX + '{"action": "terminate"}\n'
+        code = 'Client.UserInitiatedShutdown'
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'terminate-instances' in arguments:
+                booking, = self.book.read_snapshot().gate_reservations
+                self.assertEqual(booking.termination_reason_code, '')
+                self.fake.state_reason = {'Code': code}
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+            self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
+        outcome = worker.execute(self.folder, self.request, self.deployment)
+        self.assertEqual((outcome['status'], outcome['interruption_code']), ('interrupted', 'Server.SpotInstanceTermination'))
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertIsInstance(booking.state, ledger.GateTerminated)
+        self.assertEqual(booking.termination_reason_code, code)
 
     def test_spot_shutdown_uses_the_code_and_requires_confirmed_cleanup(self) -> None:
         self.fake.has_result = False

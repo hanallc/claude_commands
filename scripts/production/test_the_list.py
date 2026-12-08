@@ -4212,6 +4212,16 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(the_list.load(MORTY.id, item.id).evidence, proof)
         self.assertEqual(self.command("clean-evidence", "--source", "morty"), (0, "0 changed; 1 unchanged\n", ""))
 
+    def test_original_question_link_reads_studio_and_review_evidence(self) -> None:
+        key = "submission/question/q1-fixture"
+        card = new_item_dialog.STUDIO_CARD_PATH + "?" + urlencode({"body": key})
+        old = "/console/review.html#" + urlencode({"jump": key})
+        for evidence in (old, card, new_item_dialog.console_place_url("studio", card)):
+            with self.subTest(evidence=evidence):
+                item = the_list.add(MORTY.id, "Which layout should the page use?", owner=RUNNER.id,
+                                    source=the_list.PAGE_SOURCE, changes={"evidence": evidence + "\nMore evidence."})
+                self.assertEqual(the_list.original_question_link(the_list.load(MORTY.id, item.id)), key)
+
     def test_review_links_keep_order_history_and_repeat_without_writes(self) -> None:
         first = investigation.file(OWNER.id, "First review", "Read the first result.", waiting_why='The owner must complete the investigation.')
         second = investigation.file(OWNER.id, "Second review", "Read the second result.", waiting_why='The owner must complete the investigation.')

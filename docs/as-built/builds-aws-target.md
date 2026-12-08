@@ -1026,7 +1026,6 @@ The estimate counts the image's creation day through the current day.
 All periods use the same rounded daily balances. The Total sums the displayed costs.
 CPU gate deployment records monthly prices from the AWS Price List in the cost ledger.
 The table also uses saved prices for old Hana images.
-Hana image removal drops the saved price after it confirms the snapshot is gone.
 A copy with no recorded cost shows `no price` in each cost column.
 The Prices and quotas card follows the Image storage card.
 Each successful regional Spot reading saves all requested instance types in `requested_types`.
@@ -1356,10 +1355,6 @@ Then it deletes copied images, the Ohio CPU gate image, and their snapshots.
 `remove-images` switches the home gates to the official image and deletes the Ohio CPU image and snapshot.
 It keeps regional stacks and copied images. The next approved `up` removes those CPU copies unless it selects replacements.
 Copied image records permit cleanup after an interrupted deployment.
-`down --workload hana` removes the old Hana machine from the identity in `hana/setup.json`. It never reads or changes the gate target.
-Without `--approve-destroy` it only lists the Spot request, box, data disk, stack, control bucket, and `nixos-hana-*` images with their live state.
-With approval it cancels the Spot request, ends the box, and deletes the disk, stack, bucket, images, and snapshots in that order.
-It then deletes the local `hana` records. A rerun skips each part that is already gone.
 
 ### Deploy the CPU gate image
 

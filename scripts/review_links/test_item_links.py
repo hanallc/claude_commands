@@ -2,14 +2,45 @@
 
 import re
 import unittest
+from html import escape
 from time import process_time
 
 from scripts.review_links import item_links, list_page
 
 
 class ItemLinkTests(unittest.TestCase):
+    def test_css_colors_after_quoted_values_stay_plain(self) -> None:
+        css = """background: url("hero.png") #222; border-color: 'current' #2222; color: #22222222;"""
+        targets = {number: item_links.ItemLinkTarget("keeper", number, f"Item {number}", False)
+                   for number in (222, 2222, 22222222)}
+        for declaration in (css, escape(css)):
+            with self.subTest(declaration=declaration):
+                markup = f"<p>Use {declaration}. See #222.</p>"
+                self.assertEqual(tuple(item_links.reference_numbers(markup)), (222,))
+                linked = item_links.link_html(markup, targets.get, item_links.ItemLinkLocation.REVIEW_DIALOG)
+                self.assertEqual(re.findall(r'<a [^>]+>([^<]+)</a>', linked), ["#222"])
+                self.assertEqual(re.sub(r'<a [^>]+>([^<]+)</a>', r'\1', linked), markup)
+
+    def test_only_the_issue_that_names_a_list_item_links(self) -> None:
+        markup = ('<p>See issue #2461. Keep border: 1px solid #222; fill=&quot;#222&quot;, '
+                  'bug #12 and step #2. Outline: medium solid #222; **bug** #12. '
+                  '<strong>bug</strong> #12. <em>step</em> <b>#2</b>. '
+                  'Use background-image: linear-gradient(45deg, #222, #222222); '
+                  'Use box-shadow: 0 1px var(--shadow, #222)} '
+                  'Use outline: <strong>medium solid</strong> #222; see item #2461. '
+                  'Check pull <strong>request</strong> #12 and GitHub <em>issue</em> #12. <svg fill="#222"></svg></p>')
+        targets = {number: item_links.ItemLinkTarget("keeper", number, f"Item {number}", False)
+                   for number in (2461, 222, 222222, 12, 2)}
+
+        self.assertEqual(tuple(item_links.reference_numbers(markup)), (2461, 2461))
+        for location in item_links.ItemLinkLocation:
+            with self.subTest(location=location):
+                linked = item_links.link_html(markup, targets.get, location)
+                self.assertEqual(re.findall(r'<a [^>]+>([^<]+)</a>', linked), ["#2461", "#2461"])
+                self.assertEqual(re.sub(r'<a [^>]+>([^<]+)</a>', r'\1', linked), markup)
+
     def test_hash_numbers_link_items_and_keep_css_issues_and_code_as_text(self) -> None:
-        markup = ("<p>See: #2461. Use background: #222 and border-color: #333. "
+        markup = ("<p>See: #2461. Use background: #222; and border-color: #333; "
                   "Read issue #123 and pull request #456. <code>#2461</code></p>")
         targets = {number: item_links.ItemLinkTarget("keeper", number, f"Item {number}", False)
                    for number in (2461, 222, 333, 123, 456)}
@@ -20,6 +51,20 @@ class ItemLinkTests(unittest.TestCase):
                 linked = item_links.link_html(markup, targets.get, location)
                 self.assertEqual(re.findall(r'<a [^>]+>([^<]+)</a>', linked), ["#2461"])
                 self.assertEqual(re.sub(r'<a [^>]+>([^<]+)</a>', r'\1', linked), markup)
+
+    def test_css_property_names_do_not_hide_list_references_in_prose(self) -> None:
+        for words, number in (
+            ("Background: the page broke after #2461 merged", 2461),
+            ("Filter: the chip of #2519 hides it", 2519),
+            ("Outline: do #2538 first", 2538),
+            ("Outline: do #2538 first;", 2538),
+            ("Background:\n#2461;", 2461),
+        ):
+            with self.subTest(words=words):
+                target = item_links.ItemLinkTarget("keeper", number, "Open the item", False)
+                self.assertEqual(tuple(item_links.reference_numbers(words)), (number,))
+                linked = item_links.link_html(words, {number: target}.get, item_links.ItemLinkLocation.REVIEW_DIALOG)
+                self.assertEqual(re.findall(r'<a [^>]+>([^<]+)</a>', linked), [f"#{number}"])
 
     def test_backtick_runs_match_only_delimiters_of_equal_length(self) -> None:
         target = item_links.ItemLinkTarget("keeper", 2262, "Compare the result", False)
