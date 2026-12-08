@@ -1798,6 +1798,27 @@ def native_group_claim(development_member: staff.StaffId, identity: str) -> Memb
     return NoAdmittedMemberMove.NONE
 
 
+def member_move_claim(member: staff.StaffId, identity: str) -> MemberMoveClaim | NoAdmittedMemberMove:
+    claim = read_member_move_claims(member).admitted
+    if isinstance(claim, MemberMoveClaim) and move_claim_matches_member(claim.request, member, identity):
+        return claim
+    return NoAdmittedMemberMove.NONE
+
+
+def has_native_group_claim(identity: str) -> bool:
+    """Find an admitted native claim after its staff row is gone."""
+    with claim_lock():
+        for path in member_move_claim_folder().glob("native-*"):
+            try:
+                claim = _read_member_move_claims(path).admitted
+            except (OSError, ValueError):
+                continue
+            if (isinstance(claim, MemberMoveClaim) and isinstance(claim.request.driver, NativeGroupMove)
+                    and claim.request.driver.identity == identity):
+                return True
+    return False
+
+
 def reserve_group_resume(member: staff.StaffId, claim: MemberMoveClaim) -> MemberMoveClaim:
     """Fence the start against a hand move that took the group claim."""
     with claim_lock():
@@ -1815,7 +1836,8 @@ def supersede_group_member_move(member: staff.StaffId, identity: str) -> MemberM
         try:
             claims = read_member_move_claims(member)
             claim = claims.admitted
-            if isinstance(claim, MemberMoveClaim) and _move_claim_matches_member(claim.request, member, identity):
+            if (isinstance(claim, MemberMoveClaim) and claim.request.driver is not ProfileFamilyMove.SWITCH
+                    and move_claim_matches_member(claim.request, member, identity)):
                 request = claim.request
                 receipt = GroupMemberAdmission(member, identity, request.account)
                 with suppress(OSError, ValueError, RecursionError):
@@ -1839,8 +1861,8 @@ def supersede_group_member_move(member: staff.StaffId, identity: str) -> MemberM
             return NoPendingMemberMove.NONE
 
 
-def _move_claim_matches_member(request: MemberMoveRequest, member: staff.StaffId, identity: str) -> bool:
-    return request.driver is PaneWorkerMove.PANE or request.driver == NativeGroupMove(member, identity)
+def move_claim_matches_member(request: MemberMoveRequest, member: staff.StaffId, identity: str) -> bool:
+    return not isinstance(request.driver, NativeGroupMove) or request.driver == NativeGroupMove(member, identity)
 
 
 def _retained_move_matches(request: MemberMoveRequest, member: staff.StaffId, identity: str) -> bool:

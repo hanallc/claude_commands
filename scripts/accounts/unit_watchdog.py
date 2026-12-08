@@ -107,6 +107,12 @@ class RecoveryFinished:
     failure: str
     result_path: Path
     timed_out: bool = False
+    pending: bool = False
+
+
+@dataclass(frozen=True)
+class RecoveryPending:
+    reason: str = ""
 
 
 class RecoverableUnit(TypedDict):
@@ -298,7 +304,7 @@ def _restore_move_request(shared: moves.PendingMoveRequest) -> moves.PendingMove
         return request
 
 
-def _restart(label: str, identity: str, source: str, generation: int = 0) -> str:
+def _restart(label: str, identity: str, source: str, generation: int = 0) -> str | RecoveryPending:
     """Resolve the current session before the recovery starts."""
     try:
         record = staff.snapshot()
@@ -354,7 +360,7 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
             recovery: tuple[str, moves.PendingMoveRequest] | None = None
             if isinstance(claim, moves.MemberMoveClaim):
                 if claim.request.driver != moves.NativeGroupMove(member.id, identity):
-                    return MOVE_PENDING
+                    return RecoveryPending()
                 request = moves.read_pending_move_request(identity)
                 if isinstance(request, moves.PendingMoveRequest) and request.request.request_id == claim.request.operation:
                     recovery = claim.request.account, request
@@ -363,10 +369,10 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
                 if isinstance(shared, moves.PendingMoveRequest):
                     request = _restore_move_request(shared)
                     if not isinstance(request, moves.PendingMoveRequest):
-                        return MOVE_PENDING
+                        return RecoveryPending()
                     recovery = shared.request.target, request
             if recovery is None and isinstance(claim, moves.MemberMoveClaim):
-                return MOVE_PENDING
+                return RecoveryPending()
 
             now = datetime.now(timezone.utc)
             family = ownership.family if isinstance(ownership, staff.StaffOwner) else "claude"
@@ -389,23 +395,23 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
             if isinstance(moved, stop_results.ClaudeUp):
                 return ""
             if isinstance(moved, (stop_results.ResumePending, moves.MoveWaitingForRow)):
-                return f"{MOVE_PENDING}: {moved.reason}"
+                return RecoveryPending(moved.reason)
             if isinstance(moved, (stop_results.ResumeFailed, stop_results.StopFailed)):
                 return moved.reason
-            return MOVE_PENDING
+            return RecoveryPending()
         choice = accounts.quota_recovery_target(member, record, family, exhausted, now)
         if not isinstance(choice, accounts.PickedAccount):
-            return f"{MOVE_PENDING}: {exhausted} has no eligible {family} recovery account"
+            return RecoveryPending(f"{exhausted} has no eligible {family} recovery account")
         scope = moves.ProfileMoveScope(member.kind, member.id)
         target = moves.ProfileMoveTarget(account=choice.label)
         request_id = uuid.uuid4().hex
         preview = accounts.preview_move(scope, target, request_id)
         if not preview["eligible"]:
-            return f"{MOVE_PENDING}: {preview['reason']}"
+            return RecoveryPending(preview["reason"])
         submission = accounts.apply_move(preview["preview_id"], request_id, scope=scope, target=target)
         reason = submission.report["reason"]
         if submission.report.get("status") == "pending":
-            return f"{MOVE_PENDING}: {reason}" if reason else MOVE_PENDING
+            return RecoveryPending(reason)
         return reason if submission.exit_code else ""
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
         return str(error)
@@ -414,8 +420,9 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
 def _finish_recovery(label: str, identity: str, result: Path, source: str, generation: int = 0) -> None:
     """Run outside the notes pass. Retain only a short status, never command output."""
     failure = _restart(label, identity, source, generation)
+    payload = {"pending": failure.reason} if isinstance(failure, RecoveryPending) else failure
     temporary = result.with_suffix(".tmp")
-    _ = temporary.write_text(json.dumps(failure), encoding="utf-8")
+    _ = temporary.write_text(json.dumps(payload), encoding="utf-8")
     os.replace(temporary, result)
 
 
@@ -534,6 +541,10 @@ def _recovery_result(job: RecoveryJob, now: datetime) -> RecoveryStillRunning | 
     if not result.exists():
         return RecoveryFinished(RECOVERY_TIMEOUT, result, timed_out=True)
     failure = cast(object, json.loads(result.read_text(encoding="utf-8")))
+    if isinstance(failure, dict):
+        fields = cast(dict[str, object], failure)
+        if isinstance(reason := fields.get("pending"), str):
+            return RecoveryFinished(f"{MOVE_PENDING}: {reason}" if reason else MOVE_PENDING, result, pending=True)
     if not isinstance(failure, str):
         raise ValueError("invalid watchdog recovery result")
     return RecoveryFinished(failure, result, timed_out=failure == RECOVERY_TIMEOUT)
@@ -697,7 +708,7 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) ->
                             failure = outcome.failure
                             restored = live_account()
                             notice = outage.get("restart_notice")
-                            if (not restored and not failure.startswith(MOVE_PENDING)
+                            if (not restored and not outcome.pending
                                     and notice is not None and not notice.get("delivered")):
                                 send = cast(Callable[[str, RestartFailureNotice], bool],
                                             import_module("scripts.agents.stop_resume").send_restart_failure)

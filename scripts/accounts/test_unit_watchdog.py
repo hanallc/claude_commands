@@ -13,7 +13,7 @@ from subprocess import run as run_process
 import tempfile
 import time
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta
 from dataclasses import replace
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from collections.abc import Callable, Generator
@@ -109,9 +109,11 @@ class QualifiedRecoveryTests(StaffTestCase):
               patch.object(sessions, "session_liveness") as live):
             fenced = self.fence_fixture_owner(owner)
             reason = unit_watchdog._restart("claude4", first.id, first.id, owner.generation)  # pyright: ignore[reportPrivateUsage]
+            assert isinstance(reason, str)
             self.assertIn("owner transfer is fenced", reason)
             _ = staff.publish_owner(fenced, successor, "codex", "mac", started_at=NOW + timedelta(minutes=1))
             reason = unit_watchdog._restart("claude4", first.id, first.id, owner.generation)  # pyright: ignore[reportPrivateUsage]
+            assert isinstance(reason, str)
             self.assertIn("recovery owner changed", reason)
         live.assert_not_called()
         resume.assert_not_called()
@@ -177,7 +179,7 @@ class QualifiedRecoveryTests(StaffTestCase):
             newer = replace(latest, request=moves.LatestMoveRequest("newer-move", "claude3"))
             with patch.object(moves, "read_pending_move_request", return_value=newer):
                 self.assertEqual(restart("claude3", director.current_session, director.id, owner.generation),
-                                 "account move pending")
+                                 unit_watchdog.RecoveryPending())
             move.assert_not_called()
             with patch.object(moves, "read_pending_move_request", return_value=latest):
                 self.assertEqual(restart("claude3", director.current_session, director.id, owner.generation), "")
@@ -218,7 +220,9 @@ class QualifiedRecoveryTests(StaffTestCase):
         with (patch.object(unit_watchdog, "local_machine", return_value="mac"),
               patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()) as live,
               patch.object(stop_resume, "resume") as resume):
-            self.assertIn("recovery owner changed", restart("claude1", first.current_session, first.id, original.generation))
+            reason = restart("claude1", first.current_session, first.id, original.generation)
+            assert isinstance(reason, str)
+            self.assertIn("recovery owner changed", reason)
             live.assert_not_called()
             fenced = self.fence_fixture_owner(original)
             adopted = staff.publish_owner(fenced, first.current_session, "claude", "mac",
@@ -253,7 +257,7 @@ class QualifiedRecoveryTests(StaffTestCase):
                     (stop_results.StopFailed(adopted.current_session, "the stop failed"), "the stop failed"),
                     (stop_results.ResumeFailed(adopted.current_session, "the launch failed"), "the launch failed"),
                     (stop_results.ResumePending(adopted.current_session, "claude2", "the launch is pending"),
-                     "account move pending: the launch is pending"),
+                     unit_watchdog.RecoveryPending("the launch is pending")),
                     (stop_results.ClaudeUp(adopted.current_session, "w1:p1", "claude2"), ""),
                 ):
                     with self.subTest(outcome=outcome), patch.object(stop_resume, "move_sessions", return_value=[outcome]) as move:
@@ -264,7 +268,7 @@ class QualifiedRecoveryTests(StaffTestCase):
                 newer = moves.LatestMoveRequest("newer-move", "claude3")
                 moves.write_latest_request(adopted.current_session, newer, name=adopted.name, test_role=True)
                 self.assertEqual(restart(source.label, adopted.current_session, adopted.id, owner.generation),
-                                 "account move pending")
+                                 unit_watchdog.RecoveryPending())
                 self.assertEqual(moves.read_latest_request(adopted.current_session), newer)
             resume.assert_not_called()
 
@@ -276,27 +280,47 @@ class QualifiedRecoveryTests(StaffTestCase):
         lifetime = ProcessLifetime(12345, "fixture-start")
         process = codex_hard_stop.AccountStopProcess(
             codex_hard_stop.AccountProcess(lifetime, "/bin/codex", ("codex", "resume")), lifetime)
-        request = moves.MemberMoveRequest("fixture", "revision", "codex2")
-        claimed = moves.MemberMoveClaims(admitted=moves.MemberMoveClaim(request, 1, "codex1"))
+        prepare = codex_hard_stop._owner_stop_signal  # pyright: ignore[reportPrivateUsage]
+        account_home = self.root / ".codex1"
         send_signal = Mock()
+        lock_checks: list[str] = []
+
+        @contextmanager
+        def claim_lock() -> Generator[None]:
+            lock_checks.append("lock")
+            try:
+                yield
+            finally:
+                lock_checks.append("unlock")
+
+        def quota(_agent: str, _home: Path, _now: datetime) -> str:
+            self.assertNotEqual(lock_checks[-1:], ["lock"])
+            lock_checks.append("quota")
+            return "codex1"
+
         with (patch.object(remote, "local_machine", return_value="natedev"),
               patch.object(codex_hard_stop, "leader_session",
                            return_value=codex_hard_stop.RecordedCodexSession(director.current_session)),
-              patch.object(moves, "read_member_move_claims", side_effect=[claimed, moves.MemberMoveClaims(), moves.MemberMoveClaims()]),
-              patch.object(agent_accounts, "codex_home_role_label", return_value="codex1"),
-              patch.object(agent_accounts, "codex_credits_setting", return_value=agent_accounts.CreditsOff()),
-              patch.object(accounts, "account_quota_available", side_effect=[True, False])):
-            guard = codex_hard_stop._owner_stop_signal(  # pyright: ignore[reportPrivateUsage]
-                self.root / ".codex1", "codex", (process,), send_signal)
-            with self.assertRaisesRegex(PermissionError, "account move owns"):
-                guard(process)
-            with self.assertRaisesRegex(PermissionError, "account has capacity"):
-                guard(process)
+              patch.object(moves, "claim_lock", side_effect=claim_lock),
+              patch.object(accounts, "try_quota_member_move", return_value=False),
+              patch.object(accounts, "quota_stop_account", side_effect=quota)):
+            plan = prepare(account_home, "codex", (process,), send_signal, recovery=frozenset({lifetime}))
+            for driver in (moves.PaneWorkerMove.PANE, moves.ProfileFamilyMove.SWITCH):
+                request = moves.MemberMoveRequest("fixture", "revision", "codex2", driver)
+                claimed = moves.MemberMoveClaims(admitted=moves.MemberMoveClaim(request, 1, "codex1"))
+                with (self.subTest(driver=driver),
+                      patch.object(moves, "read_member_move_claims", return_value=claimed),
+                      self.assertRaisesRegex(PermissionError, "account move owns")):
+                    plan.signal(process)
+            with (patch.object(accounts, "quota_stop_account", return_value=""),
+                  self.assertRaisesRegex(PermissionError, "has capacity")):
+                plan.signal(process)
             send_signal.assert_not_called()
-            guard(process)
+            plan.signal(process)
             send_signal.assert_called_once_with(process)
+        self.assertEqual(lock_checks[:3], ["quota", "lock", "unlock"])
 
-    def test_quota_signal_requires_an_exact_claim_or_unreadable_staff_to_withhold(self) -> None:
+    def test_quota_signal_requires_an_exact_native_claim_when_no_staff_row_matches(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
         parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
         director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
@@ -314,28 +338,18 @@ class QualifiedRecoveryTests(StaffTestCase):
         with (patch.object(remote, "local_machine", return_value="natedev"),
               patch.object(codex_hard_stop, "leader_session", return_value=codex_hard_stop.CodexSessionUnreadable.CURRENT)):
             guard = owner_guard(self.root / ".codex1", "codex", (process,), send_signal)
-            guard(process)
+            guard.signal(process)
             with patch.object(staff, "local_snapshot", side_effect=staff.StaffAbsent("no staff file")):
                 absent = owner_guard(self.root / ".codex1", "codex", (process,), send_signal)
-                absent(process)
+                absent.signal(process)
             self.assertEqual(send_signal.call_count, 2)
             send_signal.reset_mock()
-            with patch.object(staff, "local_snapshot", side_effect=staff.StaffUnreadable("fixture staff unreadable")):
-                unreadable = owner_guard(self.root / ".codex1", "codex", (process,), send_signal)
-                report = codex_hard_stop._signal_matches(  # pyright: ignore[reportPrivateUsage]
-                    (process,), unreadable, codex_hard_stop.StopWithoutCleanup.REQUESTED,
-                    codex_hard_stop.StopWithoutCleanup.REQUESTED)
-                self.assertEqual(report.killed, ())
-                self.assertIn("fixture staff unreadable", report.failures[0].reason)
-                with self.assertRaisesRegex(PermissionError, "fixture staff unreadable"):
-                    guard(process)
-            send_signal.assert_not_called()
         with (patch.object(codex_hard_stop, "leader_session",
                            return_value=codex_hard_stop.RecordedCodexSession(director.current_session)),
               patch.object(staff, "local_snapshot", side_effect=staff.StaffAbsent("no staff file"))):
             exact = owner_guard(self.root / ".codex1", "codex", (process,), send_signal)
             with self.assertRaisesRegex(PermissionError, "an account move owns the session"):
-                exact(process)
+                exact.signal(process)
         send_signal.assert_not_called()
 
     def test_mac_recovery_timeout_publishes_the_failure_for_the_next_pass(self) -> None:
@@ -348,6 +362,17 @@ class QualifiedRecoveryTests(StaffTestCase):
         assert isinstance(outcome, unit_watchdog.RecoveryFinished)
         self.assertTrue(outcome.timed_out)
         self.assertIn("time limit", outcome.failure)
+
+    def test_only_a_typed_pending_result_marks_a_recovery_pending(self) -> None:
+        result = self.root / "fixture-recovery.json"
+        job = unit_watchdog.RecoveryJob(result=str(result), started=NOW.isoformat())
+        for payload, pending in (("account move pending: fixture failure", False),
+                                 (unit_watchdog.RecoveryPending("fixture detail"), True)):
+            with self.subTest(payload=payload), patch.object(unit_watchdog, "_restart", return_value=payload):
+                unit_watchdog._finish_recovery("fixture", "session", result, "source")  # pyright: ignore[reportPrivateUsage]
+                outcome = unit_watchdog._recovery_result(job, NOW)  # pyright: ignore[reportPrivateUsage]
+                assert isinstance(outcome, unit_watchdog.RecoveryFinished)
+                self.assertEqual(outcome.pending, pending)
 
     def test_notice_retry_keeps_its_receipt_after_director_transfer(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
@@ -677,7 +702,7 @@ class UnitWatchdogTests(unittest.TestCase):
         with patch.object(staff, "snapshot", side_effect=self.current_staff):
             return unit_watchdog.run(NOW + timedelta(minutes=minute), dry_run=dry_run, exited=exited)
 
-    def recover_queued(self, source: unit_watchdog.RecoverySource) -> tuple[str, list[list[str]]]:
+    def recover_queued(self, source: unit_watchdog.RecoverySource) -> tuple[str | unit_watchdog.RecoveryPending, list[list[str]]]:
         self.commands.clear()
         with patch.object(staff, "snapshot", side_effect=self.current_staff):
             failure = unit_watchdog._restart(source.label, source.session["session_id"], source.identity)  # pyright: ignore[reportPrivateUsage]

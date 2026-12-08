@@ -1,7 +1,7 @@
 """Test the accounts board columns, lines, and tones for the Hana console Accounts page."""
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from collections import Counter
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -221,12 +221,12 @@ class StatusBoardTests(unittest.TestCase):
                        ownership=staff.RecordedOwnership(2, "claude", workspace.machine, fenced=True))
         parent = staff.ReportsTo(unit.id)
         claude_roles = (unit, make_member("showrunner", "fixture-showrunner"),
-                        make_member("producer", "fixture-claude-producer"), make_member("worker", "fixture-claude-worker", parent))
+                        make_member("producer", "i1716-fixture-claude-producer"), make_member("worker", "fixture-claude-worker", parent))
         millisecond = int(NOW.timestamp() * 1000)
         thread_prefix = (millisecond << 80) | (7 << 76) | (2 << 62)
         codex_roles = tuple(replace(member, current_session=staff.StaffId(str(UUID(int=thread_prefix + index))))
                             for index, member in enumerate((
-                                make_member("producer", "fixture-codex-producer"),
+                                make_member("producer", "i1716-fixture-codex-producer"),
                                 make_member("worker", "fixture-codex-worker", parent),
                                 make_member("worker", "fixture-designer", parent),
                                 make_member("worker", "fixture-reviewer", parent),
@@ -240,14 +240,6 @@ class StatusBoardTests(unittest.TestCase):
                          for member, home in zip(codex_roles[4:], (codex_home, second_codex_home))))
         open_worker = replace(make_member("worker", "fixture-open-worker", parent),
                               current_session=staff.StaffId(str(UUID(int=thread_prefix + len(codex_roles)))))
-        @dataclass(frozen=True)
-        class Binding:
-            role: Literal["designer", "reviewer"]
-
-        @dataclass(frozen=True)
-        class ActiveJob:
-            binding: Binding
-
         claude_roles = (*claude_roles[:2], replace(claude_roles[2],
             ownership=staff.RecordedOwnership(1, "claude", workspace.machine)), replace(claude_roles[3],
             ownership=staff.RecordedOwnership(1, "claude", workspace.machine), role=staff.KnownWorkerRole("review")))
@@ -307,12 +299,7 @@ class StatusBoardTests(unittest.TestCase):
                     worktree=replace(member.worktree, machine=host)
                     if isinstance(member.worktree, staff.PresentWorktree) else member.worktree)
                 for member in members))
-            designer, reviewer = (codex_roles[2], claude_roles[3]) if host == "natedev" else (claude_roles[3], codex_roles[3])
-            jobs = {designer.current_session: ActiveJob(Binding("designer")),
-                    reviewer.current_session: ActiveJob(Binding("reviewer"))}
-
-            def resolve_job(_record: staff.StaffSnapshot, identity: staff.StaffId) -> ActiveJob | None:
-                return jobs.get(identity)
+            closed_worker = codex_roles[2] if host == "natedev" else claude_roles[3]
 
             def arguments(pid: int) -> list[str]:
                 if unreadable == "arguments" and pid == unreadable_pid:
@@ -325,8 +312,7 @@ class StatusBoardTests(unittest.TestCase):
                 return herdr.NativeAgentProcess(herdr.EnvironmentThread(codex_threads[pid]), "fixture-start", {})
 
             with (scratch_account_home(root, {"AGENT_NOTES_DIR": str(notes)}, clear=True),
-                  patch.multiple(staff, local_snapshot=lambda: membership, resolve_document_job=resolve_job,
-                                 ActiveDocumentJob=ActiveJob, create=True),
+                  patch.object(staff, "local_snapshot", return_value=membership) as staff_snapshot,
                   patch.object(staff.StaffSnapshot, "backends", new_callable=PropertyMock, return_value=backends),
                   patch.object(sessions, "running_sessions", side_effect=running),
                   patch.object(sessions, "sessions_dir", return_value=root / "registry"),
@@ -352,13 +338,27 @@ class StatusBoardTests(unittest.TestCase):
                 observed = read(groups, include_models=True)
                 after = observed
                 if not unreadable:
+                    live_staff = staff.StaffSnapshot(tuple(
+                        replace(member, name=member.name.removeprefix("i1716-"),
+                                ownership=staff.RecordedOwnership(2, "claude", "other-host", fenced=True))
+                        if member.kind == "producer" else member for member in membership.rows))
+                    staff_snapshot.return_value = live_staff
+                    legacy = read(groups, include_models=True, legacy=True)
+                    read_live = read(groups, include_models=True)
+                    staff_snapshot.return_value = membership
+                    self.assertEqual(read_live.counts, legacy.counts)
+                    self.assertEqual(read_live.models, legacy.models)
+                    self.assertEqual(read_live.session_lines, legacy.session_lines)
+                    self.assertTrue(any(claude_roles[2].current_session in line for line in read_live.session_lines))
+                    active_home, active_producer = ((claude_home, claude_roles[2]) if family == "claude"
+                                                    else (codex_home, codex_roles[0]))
+                    self.assertEqual(set(read_live.counts[active_home, "producers"]), {active_producer.current_session})
                     self.assertEqual(read(groups, include_models=True).counts, observed.counts)
                     designer_process = next((pid for pid, identity in codex_threads.items()
-                                             if identity == designer.current_session), None)
+                                             if identity == closed_worker.current_session), None)
                     finished = commands.pop(designer_process) if designer_process is not None else None
                     previous_live = live[:]
-                    live[:] = [entry for entry in live if entry["sessionId"] != designer.current_session]
-                    del jobs[designer.current_session]
+                    live[:] = [entry for entry in live if entry["sessionId"] != closed_worker.current_session]
                     after = read(groups, include_models=True)
                     if designer_process is not None and finished is not None:
                         commands[designer_process] = finished
@@ -389,19 +389,17 @@ class StatusBoardTests(unittest.TestCase):
             self.assertEqual(observed.counts[second_codex_home, "showrunners"], {codex_roles[-1].current_session: "idle"})
             self.assertEqual(set(observed.counts[claude_home, "producers"]), {claude_roles[2].current_session})
             self.assertEqual(set(observed.counts[codex_home, "producers"]), {codex_roles[0].current_session})
-            designer_home = codex_home if family == "claude" else claude_home
-            self.assertEqual(set(observed.counts[designer_home, "designer"]), {designer.current_session})
-            reviewer_home = claude_home if host == "natedev" else codex_home
-            self.assertEqual(set(observed.counts[reviewer_home, "reviewer"]), {reviewer.current_session})
             self.assertIn(codex_roles[1].current_session, observed.counts[codex_home, "workers"])
             if unreadable:
                 continue
-            self.assertEqual(after.counts, {key: value for key, value in observed.counts.items()
-                                            if key != (designer_home, "designer")})
+            closed_identity = closed_worker.current_session
+            expected_counts = {key: {identity: state for identity, state in value.items() if identity != closed_identity}
+                               for key, value in observed.counts.items()}
+            self.assertEqual(after.counts, {key: counts for key, counts in expected_counts.items() if counts})
             self.assertEqual(after.models, {key: model for key, model in observed.models.items()
-                                             if key != (designer_home, designer.current_session)})
+                                             if key[1] != closed_identity})
             self.assertEqual(after.model_session_names, {key: name for key, name in observed.model_session_names.items()
-                                                         if key != (designer_home, designer.current_session)})
+                                                         if key[1] != closed_identity})
 
             initial_rows = (replace(row("claude1", (), (), None, None, None), folder=str(claude_home)),
                             replace(row("codex1", (), (), None, None, None), folder=str(codex_home), tool="codex"),

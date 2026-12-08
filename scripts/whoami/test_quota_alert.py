@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext, redirect_stdout
+from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stdout
 from collections.abc import Generator
 from threading import Event
 from datetime import datetime, timedelta
@@ -137,7 +137,7 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
               mock.patch.object(remote, "local_machine", return_value="natedev"),
               mock.patch.object(codex_hard_stop, "pin_process", return_value=nullcontext(7)),
               mock.patch.object(signal, "pidfd_send_signal", create=True) as kill,
-              mock.patch.object(accounts, "account_quota_available", side_effect=(False, True)),
+              mock.patch.object(accounts, "account_quota_available", return_value=True),
               mock.patch.object(accounts, "pick", return_value=chosen) as pick,
               mock.patch.object(accounts, "move_profile_account", side_effect=move) as recover):
             _ = write_process(proc, 34002, 1, b"/opt/codex", b"CODEX_HOME=" + os.fsencode(source))
@@ -147,6 +147,76 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         recover.assert_called_once()
         kill.assert_not_called()
         self.assertEqual(next_moves.read_next_moves(), (queued,))
+
+    def test_live_stop_precedes_a_test_role_recovery_that_times_out(self) -> None:
+        _ = self.note(2, "off")
+        home = self.root / ".codex"
+        (home / "sessions").mkdir()
+        parent = fixture_member("showrunner", name="fixture-quota-showrunner")
+        live = fixture_member("unit", name="fixture-live-unit", parent=parent.id)
+        test = fixture_member("unit", name="i1716-fixture-quota-unit", parent=parent.id)
+        test = staff.publish_owner(test, test.current_session, "codex", "natedev", started_at=self.now)
+        signals: list[int] = []
+
+        def recover(owner: staff.StaffOwner, _record: staff.StaffSnapshot, _home: Path, _now: datetime) -> bool:
+            self.assertEqual(owner.row, test)
+            self.assertEqual(signals, [7])
+            self.assert_quota_state_unlocked()
+            raise subprocess.TimeoutExpired("fixture account move", 1)
+
+        def record_signal(descriptor: int, _signal: int) -> None:
+            signals.append(descriptor)
+
+        def pin(process: ProcessLifetime) -> AbstractContextManager[int]:
+            return nullcontext({34001: 7, 34002: 8}[process.pid])
+
+        with (isolated_hard_stop() as proc,
+              mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
+              mock.patch.object(remote, "local_machine", return_value="natedev"),
+              mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin),
+              mock.patch.object(signal, "pidfd_send_signal", create=True, side_effect=record_signal),
+              mock.patch.object(accounts, "try_quota_member_move", side_effect=recover) as recovery):
+            for pid, member in ((34001, live), (34002, test)):
+                _ = write_process(proc, pid, 1, b"/opt/codex", b"CODEX_HOME=" + os.fsencode(home))
+                self.write_rollout_descriptor(proc, pid, home, member.current_session)
+            _ = self.alert(left=50, spare_accounts=((3, 50, "0"),))
+        recovery.assert_called_once()
+        self.assertEqual(signals, [7, 8])
+
+    def test_mac_claude_recovery_runs_after_live_stops_and_the_group_claim(self) -> None:
+        reset = self.now + timedelta(days=1)
+        reading = refusals.usage_reading_with_age("claude", {"weekly": {
+            "left": 0, "at": self.now.isoformat(), "resets": reset.isoformat()}}, self.now, timedelta(minutes=10))
+        assert isinstance(reading, refusals.FreshReading)
+        evidence = quota_alert.ExhaustedClaudeAccount("fixture@example.invalid", "claude1", reading, {}, timedelta(minutes=10))
+        leader = ProcessLifetime(41, "fixture-start")
+        claimed = False
+        calls: list[tuple[str, bool, tuple[ProcessLifetime, ...]]] = []
+
+        @contextmanager
+        def group_claim(_group: role_map.ClaudeGroup, _holder: moves.GroupLockHolder) -> Generator[None]:
+            nonlocal claimed
+            claimed = True
+            try:
+                yield
+            finally:
+                claimed = False
+
+        def stop(arguments: tuple[str, ...], *, machine: str, lease: role_map.RequestChannelLease) -> str:
+            self.assertEqual((arguments[0], machine), ("claude-stop-local", "mac"))
+            self.assertGreater(lease.seconds, 0)
+            request = codex_hard_stop.MacClaudeStopRequest.decode(arguments[1])
+            calls.append((request.home_name, claimed, request.recovery))
+            deferred = (leader,) if request.home_name == ".claude1" and not request.recovery else ()
+            return codex_hard_stop.HardStopReport((), (), deferred=deferred).encode()
+
+        with (mock.patch.object(quota_alert.ExhaustedClaudeAccount, "current_reset", return_value=refusals.KnownReset(reset)),
+              mock.patch.object(quota_alert, "_groups_on_accounts", return_value=frozenset({"units"})),
+              mock.patch.object(accounts, "claim_group_selection", side_effect=group_claim),
+              mock.patch.object(role_map, "ssh_role_map", side_effect=stop)):
+            stop_accounts = quota_alert._stop_exhausted_claude_on_mac  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(stop_accounts((evidence,), lambda: self.now), [])
+        self.assertEqual(calls, [(".claude1", True, ()), (".claude", True, ()), (".claude1", False, (leader,))])
 
     def test_weekly_zero_stops_the_same_login_on_the_mac(self) -> None:
         _ = self.note(1, "off")
@@ -251,8 +321,9 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         looked_up: list[Path] = []
 
         def stop_live(home: Path, *, before_signal: codex_hard_stop.AccountCleanupStep,
-                      after_signals: codex_hard_stop.AccountSignalStep
+                      after_signals: codex_hard_stop.AccountSignalStep, recovery: tuple[ProcessLifetime, ...],
                       ) -> codex_hard_stop.HardStopReport:
+            self.assertEqual(recovery, ())
             pid = next(pid for pid, owner in homes.items() if owner == home)
             lifetime = ProcessLifetime(pid, str(pid))
             member = codex_hard_stop.AccountProcess(lifetime, "/opt/codex", ("/opt/codex",))
@@ -461,9 +532,10 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                     return progress_history.ActiveDispatch(pass_id, ("fixture",))
 
                 def stop_live(home: Path, *, before_signal: codex_hard_stop.AccountCleanupStep,
-                              after_signals: codex_hard_stop.AccountSignalStep
+                              after_signals: codex_hard_stop.AccountSignalStep, recovery: tuple[ProcessLifetime, ...],
                               ) -> codex_hard_stop.HardStopReport:
                     nonlocal pass_id, process
+                    self.assertEqual(recovery, ())
                     attempts.append(home)
                     attempt = len(attempts)
                     signalled.clear()

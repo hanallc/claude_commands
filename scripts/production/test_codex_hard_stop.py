@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from typing import cast, override
 from unittest import mock
 
+from scripts.accounts import accounts, moves
 from scripts.lib import agent_program, conf, process_start
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.lint.memory_test_support import write_config_fixture
@@ -30,7 +31,32 @@ from scripts.whoami import agent_accounts, usage_store
 class CodexHardStopTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
-        _ = self.enterContext(mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())))
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"STAFF_FILE": str(directory / "staff.json")})))
+
+    def test_live_owner_stops_without_a_claim_lock_or_recovery(self) -> None:
+        identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
+        row = staff.StaffRow(identity, "producer", "live-producer", staff.STAFF_ROOT, current_session=identity)
+        leader = ProcessLifetime(41, "fixture-start")
+        process = codex_hard_stop.AccountStopProcess(
+            codex_hard_stop.AccountProcess(leader, "/opt/codex", ("codex",)), leader)
+        prepare = codex_hard_stop._owner_stop_signal  # pyright: ignore[reportPrivateUsage]
+        for error in (None, staff.StaffUnreadable("fixture staff unreadable")):
+            with (self.subTest(error=error),
+                  mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,)),
+                                    side_effect=error) as read_staff,
+                  mock.patch.object(codex_hard_stop, "leader_session",
+                                    return_value=codex_hard_stop.RecordedCodexSession(identity)),
+                  mock.patch.object(moves, "claim_lock") as claim,
+                  mock.patch.object(accounts, "try_quota_member_move") as recover):
+                signalled: list[codex_hard_stop.AccountStopProcess] = []
+                plan = prepare(Path("/fixture/.codex1"), "codex", (process,), signalled.append)
+                self.assertEqual(plan.processes, (process,))
+                plan.signal(process)
+                self.assertEqual(signalled, [process])
+                read_staff.assert_called_once_with()
+                claim.assert_not_called()
+                recover.assert_not_called()
 
     def test_claude_stop_ignores_an_unreadable_process_with_an_unrelated_command(self) -> None:
         root = self.enterContext(isolated_hard_stop())

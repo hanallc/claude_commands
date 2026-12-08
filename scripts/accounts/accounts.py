@@ -2184,21 +2184,16 @@ def try_quota_member_move(owner: staff.StaffOwner, record: staff.StaffSnapshot,
     row, family = owner.row, owner.family
     if row.kind == "worker" and family == "codex" and quota_state.no_worker_mode():
         return False
-    if isinstance(moves.native_group_claim(row.id, owner.native_session), moves.MemberMoveClaim):
+    if isinstance(moves.member_move_claim(row.id, owner.native_session), moves.MemberMoveClaim):
         return True
-    identity = (agent_accounts.codex_account(home) if family == "codex" and isinstance(home, Path)
-                else account_identity(home))
-    if not isinstance(identity, (agent_accounts.KnownCodexAccount, agent_accounts.NumberedAccount)):
-        return False
-    credits = (agent_accounts.codex_credits_setting(identity.label) if family == "codex"
-               else agent_accounts.claude_credits_setting(identity.label))
-    if not isinstance(credits, agent_accounts.CreditsOff) or account_quota_available(family, identity.label, identity.home, now):
+    source = quota_stop_account(family, home, now)
+    if not source:
         return False
     staff.require_current_owner(owner)
-    target = quota_recovery_target(row, record, family, identity.label, now)
+    target = quota_recovery_target(row, record, family, source, now)
     if not isinstance(target, PickedAccount):
         return False
-    outcome = move_profile_account(row, record, target.label, "", identity.label)
+    outcome = move_profile_account(row, record, target.label, "", source)
     return isinstance(outcome, (stop_results.ClaudeUp, stop_results.MoveHandedOff,
                                stop_results.ResumePending, SessionIdlePaneClosed))
 
@@ -4119,16 +4114,6 @@ class AccountPaneReader(Protocol):
 
     def kept_settings(self, settings: models_registry.LaunchSettings,
                       arguments: Sequence[str]) -> models_registry.LaunchSettings: ...
-
-
-class DocumentJobBinding(Protocol):
-    @property
-    def role(self) -> Literal["designer", "reviewer"]: ...
-
-
-class ActiveDocumentJob(Protocol):
-    @property
-    def binding(self) -> DocumentJobBinding: ...
 
 
 class SessionBatchMove(Protocol):
@@ -8695,8 +8680,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         return host == machine or staff.worktree_host(host) == staff.worktree_host(machine)
 
     def local_member(member: staff.StaffRow) -> bool:
-        if (isinstance(member.ownership, staff.RecordedOwnership) and (member.kind == "producer" and not legacy
-                or member.kind in ("unit", "showrunner") and development_roles.is_test_role(member.name))):
+        if (isinstance(member.ownership, staff.RecordedOwnership) and (development_roles.is_test_role(member.name) and (
+                member.kind in ("unit", "showrunner") or member.kind == "producer" and not legacy))):
             return local_host(member.ownership.host)
         owner = (membership.parent_of(member) or member) if member.kind == "worker" else member
         if isinstance(owner.doc, staff.LiveDoc):
@@ -8731,12 +8716,14 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     directors = (*staff.active(membership, "unit"), *staff.active(membership, "showrunner"))
     test_directors = {member.id for member in directors if development_roles.is_test_role(member.name)}
     producers = {member.id: member for member in staff.active(membership, "producer") if local_member(member)}
-    legacy_producer_settings = producer_settings() if legacy and membership.find(kind="producer") else None
-    legacy_family = (legacy_producer_settings.kind
-                     if isinstance(legacy_producer_settings, models_registry.LaunchSettings) else "")
-    resolve_job = (None if legacy else cast("Callable[[staff.StaffSnapshot, str], object] | None",
-                                           getattr(staff, "resolve_document_job", None)))
-    active_job = cast("type[ActiveDocumentJob] | None", getattr(staff, "ActiveDocumentJob", None))
+    test_producers = {member.id for member in staff.active(membership, "producer")
+                      if not legacy and development_roles.is_test_role(member.name)}
+
+    @cache
+    def legacy_producer_family() -> str:
+        settings = producer_settings()
+        return settings.kind if isinstance(settings, models_registry.LaunchSettings) else ""
+
     observed_producers: set[staff.StaffId] = set()
 
     @cache
@@ -8748,17 +8735,15 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         member.id in test_directors and isinstance(member.ownership, staff.RecordedOwnership)
         and member.ownership.family == "codex"
         and local_member(member) for member in directors)
-    codex_producers = producers if not legacy or legacy_family == "codex" else {}
-    if include_session_starts or codex_producers or codex_directors:
+    producer_process_candidates = [member for member in producers.values()
+                                   if member.id in test_producers or legacy_producer_family() == "codex"]
+    if include_session_starts or producer_process_candidates or codex_directors:
         codex_processes = read_codex_processes()
     changed_owners: set[staff.StaffId] = set()
     recorded_directors = [director for director in directors if director.id in test_directors
                           and isinstance(director.ownership, staff.RecordedOwnership)]
     recorded_members = [*recorded_directors, *(member for member in producers.values()
-                         if not legacy and isinstance(member.ownership, staff.RecordedOwnership))]
-    if resolve_job is not None and include_workers:
-        recorded_members.extend(member for member in staff.active(membership, "worker")
-                                if isinstance(member.ownership, staff.RecordedOwnership))
+                         if member.id in test_producers and isinstance(member.ownership, staff.RecordedOwnership))]
     if recorded_members:
         try:
             current_staff = staff.local_snapshot()
@@ -8785,13 +8770,6 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         if isinstance(proof, staff.RecordedOwnership):
             return not proof.fenced and proof.family == family and local_host(proof.host)
         return local_member(member)
-
-    @cache
-    def job_role(identity: str) -> Literal["designer", "reviewer"] | staff.OwnerUnproved | None:
-        if resolve_job is None or active_job is None:
-            return None
-        job = resolve_job(membership, identity)
-        return job.binding.role if isinstance(job, active_job) else job if isinstance(job, staff.OwnerUnproved) else None
 
     def codex_process_verified(identity: str, process: CodexRoleProcess) -> bool:
         return (not isinstance(codex_processes, CodexRoleProcesses) or identity not in codex_processes.duplicates) and (
@@ -8841,8 +8819,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         if owner is not None and owner.kind in ("showrunner", "worker"):
             role = "showrunners" if owner.kind == "showrunner" else "workers"
         if owner is not None and owner.kind == "producer":
-            if legacy:
-                role = "producers" if legacy_family == "claude" else ""
+            if owner.id not in test_producers:
+                role = "producers" if legacy_producer_family() == "claude" else ""
             else:
                 if owner.id not in producers or not native_owner(owner, "claude"):
                     continue
@@ -8851,11 +8829,6 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                     missing_account(owner)
                     continue
                 role = "producers"
-        if owner is not None and owner.kind == "worker" and (job := job_role(identity)) is not None:
-            if (isinstance(job, staff.OwnerUnproved) or not native_owner(owner, "claude") or directory is None
-                    or not _label_is(claude_config_label(directory), "claude")):
-                continue
-            role = job
         label = claude_config_label(directory) if directory is not None else "account unreadable"
         suffix = _moving_role_suffix(role, label, groups)
         session_lines.append(f"session {identity} ({session['name']}): {label}{suffix}")
@@ -8877,7 +8850,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 claude_workers[identity] = directory
             else:
                 record_claude_model(directory, identity)
-    stopped_producers = tuple(producers.values()) if legacy and legacy_family == "claude" else ()
+    stopped_producers = [member for member in producers.values()
+                         if member.id not in test_producers and legacy_producer_family() == "claude"]
     for member in (*directors, *stopped_producers):
         if member.id in changed_owners or not local_member(member):
             continue
@@ -8950,8 +8924,6 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             for state in states:
                 if isinstance(state, worker_panes.OpenWorker):
                     worker_pane_ids[state.row.current_session] = state.pane
-                if job_role(state.row.current_session) is not None:
-                    continue
                 evidence = session_staff.worker_backend(membership, state.row.id)
                 if not isinstance(evidence, session_staff.RecordedWorker):
                     session_lines.append(f"worker {state.row.name}: {evidence.reason}")
@@ -8972,11 +8944,9 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     for identity, directory in claude_workers.items():
         record_worker_model(directory, identity, "claude", pid=live[identity]["pid"])
     unobserved_workers = [member for member in staff.active(membership, "worker")
-        if include_workers and member.id not in observed_workers
-        and (job_role(member.current_session) is not None and native_owner(member, "codex")
-             or (member.current_session not in observed_workers
-                 and isinstance(membership.backends.get(member.id), staff.CodexBackend) and local_member(member)))]
-    if include_session_starts or unobserved_workers or codex_producers:
+        if include_workers and member.current_session not in observed_workers
+        and isinstance(membership.backends.get(member.id), staff.CodexBackend) and local_member(member)]
+    if include_session_starts or unobserved_workers or producer_process_candidates:
         codex_processes = read_codex_processes()
         if include_session_starts:
             for (directory, _), start in _codex_loaded_starts.read().items():
@@ -8991,30 +8961,27 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 directory = codex_directory(process)
                 if isinstance(directory, account.ProcessEnvironmentUnread):
                     continue
-                job = job_role(member.current_session)
-                if job is not None and (isinstance(job, staff.OwnerUnproved) or not native_owner(member, "codex")
-                        or not codex_process_verified(member.current_session, process)
-                        or not _label_is(codex_home_label(directory), "codex")):
-                    continue
-                role = job if isinstance(job, str) else "workers"
-                counts.setdefault((directory, role), {})[member.current_session] = session_state.classify(
+                counts.setdefault((directory, "workers"), {})[member.current_session] = session_state.classify(
                     member, session_state.LiveActivity(process.activity), detached=detached)
                 record_name(directory, member.current_session, member.name)
                 record_worker_model(directory, member.current_session, "codex", pid=process.pid)
-        for member in codex_producers.values():
+        for member in producer_process_candidates:
+            test_producer = member.id in test_producers
             if member.id in observed_producers or member.id in changed_owners:
                 continue
             activity: session_state.LiveActivity | session_state.NoLiveSession = session_state.NoLiveSession()
             if process := codex_processes.get(member.current_session):
-                if not legacy and (not native_owner(member, "codex") or not codex_process_verified(member.current_session, process)):
+                if test_producer and (not native_owner(member, "codex")
+                                      or not codex_process_verified(member.current_session, process)):
                     missing_account(member)
                     continue
                 directory = codex_directory(process)
                 if isinstance(directory, account.ProcessEnvironmentUnread):
-                    missing_account(member)
+                    if test_producer:
+                        missing_account(member)
                     continue
                 activity = session_state.LiveActivity(process.activity)
-            elif legacy:
+            elif not test_producer:
                 home = member.home.path if isinstance(member.home, staff.SessionHome) else agent_accounts.observe_workers_home()
                 if not isinstance(home, Path):
                     continue
@@ -9043,7 +9010,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             counts.setdefault((directory, "producers"), {})[member.current_session] = session_state.classify(
                 member, activity, detached=detached)
             record_name(directory, member.current_session, member.name)
-            if (include_models and (legacy or isinstance(activity, session_state.LiveActivity))
+            if (include_models and (not test_producer or isinstance(activity, session_state.LiveActivity))
                     and isinstance(model := model_reader.codex(directory, member.current_session), ObservedSessionModel)):
                 models[directory, member.current_session] = model
     return LocalRoleSessions(counts, members, tuple(str(path) for path in sorted(inputs)),
@@ -9218,7 +9185,7 @@ def _decode_model_names(value: object, count: int) -> list[str]:
     return names
 
 
-def _decode_model_count(value: object, total: int, label: str) -> list[SessionModelCountDocument]:
+def _decode_model_count(value: object, total: int, prefix: str = "") -> list[SessionModelCountDocument]:
     """Keep optional model evidence only if it fits the verified role total."""
     if not isinstance(value, list):
         return []
@@ -9226,7 +9193,6 @@ def _decode_model_count(value: object, total: int, label: str) -> list[SessionMo
     for item in cast(list[object], value):
         fields = _model_fields(item)
         model, effort, count = fields.get("model"), fields.get("effort"), fields.get("count")
-        prefix = "claude-" if label.startswith("claude") else "gpt-"
         if (not isinstance(model, str) or not _full_session_model(model) or not model.startswith(prefix)
                 or not isinstance(effort, str) or effort not in MODEL_EFFORTS
                 or not isinstance(count, int) or isinstance(count, bool) or not 0 < count <= total):
@@ -9256,7 +9222,7 @@ def _validate_job_metadata(counts: Mapping[str, Mapping[str, RoleSessionCountsDo
             if not isinstance(raw_models, list):
                 raise ValueError("invalid document job model counts")
             items = cast(list[object], raw_models)
-            entries = _decode_model_count(items, count["total"], label)
+            entries = _decode_model_count(items, count["total"], "claude-" if label.startswith("claude") else "gpt-")
             if len(entries) != len(items):
                 raise ValueError("invalid document job model counts")
             for item, entry in zip(items, entries):
@@ -9312,7 +9278,7 @@ def _decode_session_counts(text: str, machine: str) -> MachineSessionCounts:
         model_roles = _model_fields(payload.get(label))
         name_roles = _model_fields(names_payload.get(label))
         for role, count in roles.items():
-            entries = _decode_model_count(model_roles.get(role), count["total"], label)
+            entries = _decode_model_count(model_roles.get(role), count["total"])
             if entries:
                 models.setdefault(label, {})[role] = entries
             remainder = count["total"] - sum(entry["count"] for entry in entries)
@@ -10023,7 +9989,7 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
 
             try:
                 request = codex_hard_stop.MacClaudeStopRequest.decode(options.claude_stop_request)
-                print(json.dumps(asdict(codex_hard_stop.run_mac_claude_stop(request, sys.stdin.fileno()))))
+                print(codex_hard_stop.run_mac_claude_stop(request, sys.stdin.fileno()).encode())
             except (OSError, ValueError) as error:
                 raise AccountsError(f"accounts: Mac Claude stop: {error}") from error
             return 0
@@ -10032,7 +9998,7 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
 
             try:
                 codex_request = codex_hard_stop.MacCodexStopRequest.decode(options.codex_stop_request)
-                print(json.dumps(asdict(codex_hard_stop.run_mac_codex_stop(codex_request, sys.stdin.fileno()))))
+                print(codex_hard_stop.run_mac_codex_stop(codex_request, sys.stdin.fileno()).encode())
             except (OSError, ValueError) as error:
                 raise AccountsError(f"accounts: Mac Codex stop: {error}") from error
             return 0
@@ -10040,8 +10006,8 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
             if options.decoder_revision:
                 print(_session_counts_decoder_revision())
                 return 0
-            extended = _extended_session_counts()
-            observed = _local_session_counts(include_models=True, legacy=not extended)
+            observed = _local_session_counts(include_models=True)
+            extended = any(role in DOCUMENT_ROLES for _, role in observed.counts) and _extended_session_counts()
             print(json.dumps(_session_counts_document(observed.counts, models=observed.models,
                 names=observed.model_session_names,
                 claude_registry_unreadable=observed.claude_registry_unreadable, extended=extended)))
