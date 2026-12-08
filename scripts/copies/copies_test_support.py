@@ -4,16 +4,41 @@ from __future__ import annotations
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+import shutil
 from unittest import mock
 import unittest
 
+from scripts.build_targets.target_config import lane_key
 from scripts.copies import copies
+from scripts.lib import build_folders, conf
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lint import memory_test_support
 
 
 # copies.py run and a first step export these to their command. The fixture has its own runs.
 CALLER_RUN_VARIABLES = (*copies.CALLER_ROUTE_VARIABLES, "COPIES_COMMAND_LEASE_FDS", "BUILDLOG_RUN")
+
+
+def copy_fixture_snapshot(source: Path, destination: Path, *, symlinks: bool = True,
+                          omit_root: tuple[str, ...] = ()) -> None:
+    """Copy a fixture without its publication locks or records."""
+    source_path = str(source)
+
+    def ignore(folder: str, names: list[str]) -> set[str]:
+        excluded = {build_folders.FIXTURE_PUBLICATION_DIR}
+        if folder == source_path:
+            excluded.update(omit_root)
+        return excluded.intersection(names)
+
+    _ = shutil.copytree(source, destination, symlinks=symlinks, ignore=ignore)
+
+
+def copy_folders(copy_root: Path) -> list[Path]:
+    """List build root entries other than the admission snapshot and its claim locks."""
+    if not copy_root.exists():
+        return []
+    return sorted(path for path in copy_root.iterdir()
+                  if path.name != ".build-claim-locks" and not path.name.startswith("copies-source"))
 
 
 class AdmissionWaitReached(RuntimeError):
@@ -27,22 +52,27 @@ def stop_before_copy(test: unittest.TestCase, copy_root: Path) -> Generator[None
 
     def observe(reply: wire.Wait) -> None:
         test.assertGreater(reply.snapshot.peak.bytes, 0)
-        test.assertFalse(copy_root.exists(), f"the waiting caller created a copy: {copy_root}")
-        test.assertEqual(list(copy_root.glob("*.lease.json")), [])
+        test.assertEqual(copy_folders(copy_root), [], "the waiting caller created a copy")
         raise AdmissionWaitReached("the private admission wait has no copy")
 
     with mock.patch.object(admission_client.WaitOutput, "__call__", new=staticmethod(observe)):
         yield
 
 
-def copies_environment(root: Path, *, repository: str = "fixture",
+def copies_environment(root: Path, *, repository: str = "",
                        configuration: Path | None = None) -> dict[str, str]:
-    # Keep the keyword for callers that still pass it.
-    del repository
     private = private_copy_config(root, configuration=configuration)
-    copies = Path(private.environment["CONF_DIR"]) / "copies.conf"
+    config = Path(private.environment["CONF_DIR"])
+    copies = config / "copies.conf"
     _ = memory_test_support.write_config_fixture(copies,
         "git_timeout_seconds=10\nguard_timeout_seconds=10\n")
+    if repository:
+        key = lane_key("natedev", repository)
+        # The client uses its config folder. AdmissionFixture uses the fixture root.
+        for folder in dict.fromkeys((config, root)):
+            registry = folder / "build_targets.conf"
+            if not registry.exists() or key not in conf.settings(registry.read_text()):
+                _ = memory_test_support.write_config_fixture(registry, f"{key}=99\n")
     return {
         **private.environment,
         "HOME": str(root),

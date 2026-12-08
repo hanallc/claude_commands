@@ -1,4 +1,4 @@
-"""Verify and stop the local run behind a Builds row."""
+"""Verify and stop the run behind a Builds row."""
 from __future__ import annotations
 
 from collections import Counter
@@ -25,7 +25,7 @@ from typing import Generic, Literal, NotRequired, TypeVar, TypedDict, cast, fina
 
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.alerts import switch
-from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity
+from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity, placement
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.scope_activity import LiveBuildRun
 from scripts.buildlog import store
@@ -35,6 +35,7 @@ from scripts.lib.build_steps import (GATE_STEPS, RECORDED_VERBS, VERIFY_VERBS, S
                                      live_process_arguments, read_step_names)
 from scripts.lib.user_zone import user_zone
 from scripts.lint import memory_admit
+from scripts.mac_test import claim_state
 from scripts.message import send_budget, session_send
 from scripts.production import staff
 
@@ -185,6 +186,7 @@ class KillTarget(Generic[_QueuedKill]):
     starter: str
     recipient_name: str
     recipient_role: str
+    remote_claims: tuple[placement.ProviderClaimReference, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -207,6 +209,7 @@ class GateKillTarget:
     starter: str
     recipient_name: str
     recipient_role: str
+    remote_claims: tuple[placement.ProviderClaimReference, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -224,6 +227,7 @@ class TreeKillTarget:
     starter: str
     recipient_name: str
     recipient_role: str
+    remote_claims: tuple[placement.ProviderClaimReference, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -237,6 +241,10 @@ class OutsideKillTarget:
 
 
 type AnyKillTarget = KillTarget | OutsideKillTarget | GateKillTarget | TreeKillTarget
+
+
+def remote_claims_for(target: AnyKillTarget) -> tuple[placement.ProviderClaimReference, ...]:
+    return () if isinstance(target, OutsideKillTarget) else target.remote_claims
 
 
 def notice_recipient(members: staff.StaffSnapshot, caller: staff.StaffRow) -> tuple[staff.StaffId, str, str, str]:
@@ -882,17 +890,43 @@ def staff_session(members: staff.StaffSnapshot, staff_id: str) -> str:
     return row.current_session if row is not None and row.current_session else ""
 
 
-def between_steps_target(run: LiveBuildRun, session: str, members: staff.StaffSnapshot,
-                         processes: dict[int, memory_admit.ProcessIdentity],
-                         ) -> KillTarget | GateKillTarget | TreeKillTarget | NoStopRoute:
-    """A Verify call between its steps keeps the Kill of its steps (List 1010 row f).
-
-    Its verify.sh holds no queue place now, so the route starts from that verify.sh itself.
-    """
+def verify_owner_target(run: LiveBuildRun, session: str, members: staff.StaffSnapshot,
+                        processes: dict[int, memory_admit.ProcessIdentity],
+                        ) -> KillTarget | GateKillTarget | TreeKillTarget | NoStopRoute:
+    """Find the stop route from verify.sh when the call has no local step holder."""
     if not session or program(run.pid, processes) != "verify.sh":
         return NoStopRoute()
     return queued_target(KillCandidate(run.pid, run.start_time, run.pid, run.start_time, session, "verify.sh", ""),
                          members, processes)
+
+
+@dataclass(frozen=True)
+class RemoteVerifyOwner:
+    """The local Verify owner and the claim of its remote step."""
+
+    run: LiveBuildRun
+    session: str
+    claim: placement.ProviderClaimReference
+
+
+@dataclass(frozen=True)
+class NoRemoteVerifyOwner:
+    """The row has no verified owner and claim for a remote Verify stop."""
+
+
+def remote_verify_owner(step: admission_records.RunningStep, machine: str) -> RemoteVerifyOwner | NoRemoteVerifyOwner:
+    """Use the local Verify owner that stops its Mac or Hana GPU step on TERM."""
+    claim = step.remote_claim
+    if (machine == "natedev" and step.started_at > 0
+            and isinstance(claim, placement.ProviderClaimReference)
+            and claim.target == step.assignment_target
+            and (claim.target, claim.provider) in (("hana-gpu", "ssh"), ("mac", "mac"))
+            and claim.episode and claim.attempt and claim.claim_id
+            and isinstance(step.measured, admission_records.RemoteMemoryUnavailable)
+            and isinstance(step.verify, admission_records.VerifyCall)
+            and isinstance(step.owner_run, LiveBuildRun) and not step.ci_runner and step.session_id):
+        return RemoteVerifyOwner(step.owner_run, step.session_id, claim)
+    return NoRemoteVerifyOwner()
 
 
 def queued_target(run: KillCandidate, members: staff.StaffSnapshot, processes: dict[int, memory_admit.ProcessIdentity],
@@ -950,8 +984,10 @@ def live_targets() -> dict[str, KillTarget | GateKillTarget | TreeKillTarget]:
     steps = (entry.step for entry in explanation.running if memory_admit.running_has_reservation(entry.step))
     candidates = [run for step, reservation in zip(steps, explanation.decided_from.reservations, strict=True)
                   if isinstance(run := candidate(step, reservation, machine), KillCandidate)]
+    verify_owners = [owner for entry in explanation.running
+                     if isinstance(owner := remote_verify_owner(entry.step, machine), RemoteVerifyOwner)]
     between = between_steps_runs(explanation)
-    if not candidates and not between:
+    if not candidates and not between and not verify_owners:
         return {}
     members = staff.snapshot()
     counts = Counter(run.reference for run in candidates)
@@ -964,9 +1000,18 @@ def live_targets() -> dict[str, KillTarget | GateKillTarget | TreeKillTarget]:
         if not isinstance(target, NoStopRoute):
             result[target.candidate.reference] = target
     for build_run, staff_id in between:
-        target = between_steps_target(build_run, staff_session(members, staff_id), members, processes)
+        session = staff_session(members, staff_id)
+        target = verify_owner_target(build_run, session, members, processes)
         if not isinstance(target, NoStopRoute):
             _ = result.setdefault(target.candidate.reference, target)
+    for owner in dict.fromkeys(verify_owners):
+        target = verify_owner_target(owner.run, owner.session, members, processes)
+        if not isinstance(target, NoStopRoute):
+            reference = target.candidate.reference
+            previous = result.get(reference, target)
+            claims = tuple(sorted({*previous.remote_claims, owner.claim},
+                                  key=lambda claim: (claim.target, claim.episode, claim.attempt, claim.claim_id)))
+            result[reference] = replace(target, remote_claims=claims)
     return result
 
 
@@ -1043,6 +1088,13 @@ class GateStopSent:
 
 
 @dataclass(frozen=True)
+class AwaitingRemoteEnd:
+    """The local run ended. Recovery checks the remote claims again."""
+
+    outcome: Literal[StopState.STOPPED, StopState.ALREADY_ENDED]
+
+
+@dataclass(frozen=True)
 class SendingNotice:
     """The run ended after acceptance. The notice is pending."""
 
@@ -1061,8 +1113,38 @@ class SavedKillAction:
     result: KillResult
     recipient: staff.StaffId
     message: str
-    stage: StopRequested | OutsidePausePending | GateStopSent | SendingNotice | FinishedStop
+    stage: StopRequested | OutsidePausePending | GateStopSent | AwaitingRemoteEnd | SendingNotice | FinishedStop
     route: DetachedCommand | OutsideCommandTree | OutsideProcessTree | GateChild
+    remote_claims: tuple[placement.ProviderClaimReference, ...] = ()
+
+
+def remote_claim_ended(claim: placement.ProviderClaimReference) -> bool:
+    """Confirm that the exact GPU trial or Mac claim has ended."""
+    try:
+        if (claim.target, claim.provider) == ("hana-gpu", "ssh"):
+            from scripts.aws_target.gpu_size_trial import assigned_gpu_cleanup_confirmed, settled_gpu_attempt_never_booked
+
+            trial = execution_identity.assigned_claim_id(claim.episode, claim.attempt)
+            if trial != claim.claim_id:
+                return False
+            if assigned_gpu_cleanup_confirmed(trial, require_cleanup_record=True):
+                return True
+            status = admission_client.placement_status(claim.episode, claim.attempt).status
+            return (isinstance(status, admission_wire.KnownPlacementStatus) and status.claim == claim
+                    and placement.assigned_claim_reference(status.assignment) == claim
+                    and isinstance(status.state, placement.ClosedAssignment) and settled_gpu_attempt_never_booked(trial))
+        if (claim.target, claim.provider) == ("mac", "mac"):
+            paths = claim_state.state_paths()
+            identity = claim_state.ClaimIdentity(claim.claim_id, claim.episode, claim.attempt)
+            # Read the claim and any fence under the same lock as release and retirement.
+            with paths.lock.open("rb") as lock:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                claims = (*claim_state.read_claims(paths), *claim_state.read_lost_mac_fences(paths))
+                return (not claim_state.pending_start_exists(paths, identity)
+                        and all(claim_state.claim_identity(held.record) != identity for held in claims))
+    except (OSError, ValueError, subprocess.SubprocessError, admission_wire.AdmissionUnavailable):
+        return False
+    return False
 
 
 def notification(run: KillCandidate | VerifiedVerifyCall | OutsideKillCandidate | GateRunCandidate,
@@ -1199,7 +1281,8 @@ class KillActions:
         self._worker: threading.Thread | None = None
 
     def handle(self, target: AnyKillTarget, kill_number: int = 0) -> str:
-        data = repr((target.candidate.reference, target.route, target.recipient, kill_number)).encode()
+        data = repr((target.candidate.reference, target.route, target.recipient, kill_number,
+                     remote_claims_for(target))).encode()
         return hmac.new(self._key, data, sha256).hexdigest()
 
     def _cache(self, action: SavedKillAction) -> None:
@@ -1325,14 +1408,16 @@ class KillActions:
     def _finish(self, action: SavedKillAction, result: KillResult) -> SavedKillAction:
         finished = replace(action, result=result, stage=FinishedStop(time.time()))
         self._save(finished)
-        if isinstance(action.stage, StopRequested) and isinstance(action.route, DetachedCommand):
+        if isinstance(action.stage, (StopRequested, AwaitingRemoteEnd)) and isinstance(action.route, DetachedCommand):
             self._acknowledge_notice(action.route.record, action.run.reference, action.id)
         return finished
 
     def _advance(self, action: SavedKillAction, *, recover_orphan: bool = False) -> SavedKillAction:
         if isinstance(action.stage, OutsidePausePending):
             return self._recover_outside_pause(action, action.stage)
-        if isinstance(action.stage, (StopRequested, GateStopSent)) and isinstance(action.route, GateChild):
+        if isinstance(action.stage, AwaitingRemoteEnd):
+            action = self._local_ended(action, action.stage.outcome)
+        elif isinstance(action.stage, (StopRequested, GateStopSent)) and isinstance(action.route, GateChild):
             action = self._advance_gate_run(action, action.route)
         elif isinstance(action.stage, StopRequested):
             route = action.route
@@ -1355,7 +1440,17 @@ class KillActions:
             return self._finish(action, {**action.result, "delivery": delivery})
         return action
 
-    def _stopped(self, action: SavedKillAction) -> SavedKillAction:
+    def _local_ended(self, action: SavedKillAction,
+                     outcome: Literal[StopState.STOPPED, StopState.ALREADY_ENDED] = StopState.STOPPED
+                     ) -> SavedKillAction:
+        if not all(remote_claim_ended(claim) for claim in action.remote_claims):
+            if not isinstance(action.stage, AwaitingRemoteEnd):
+                action = replace(action, stage=AwaitingRemoteEnd(outcome),
+                                 result={**action.result, "stop": StopState.UNCONFIRMED})
+                self._save(action)
+            return action
+        if outcome == StopState.ALREADY_ENDED:
+            return self._finish(action, {**action.result, "stop": outcome})
         action = replace(action, stage=SendingNotice(), result={**action.result, "stop": StopState.STOPPED})
         self._save(action)
         return action
@@ -1367,9 +1462,8 @@ class KillActions:
             return self._finish(action, {**action.result, "stop": StopState.UNCONFIRMED,
                                          "reason": "The saved stop names a different run."})
         if not live(run.row_pid, run.row_start):
-            if isinstance(action.stage, GateStopSent):
-                return self._stopped(action)
-            return self._finish(action, {**action.result, "stop": StopState.ALREADY_ENDED})
+            outcome = StopState.STOPPED if isinstance(action.stage, GateStopSent) else StopState.ALREADY_ENDED
+            return self._local_ended(action, outcome)
         if isinstance(action.stage, StopRequested):
             try:
                 with process_stop.pin_process(process_stop.ProcessLifetime(route.pid, route.start)) as descriptor:
@@ -1401,7 +1495,7 @@ class KillActions:
             reason = "The server could not check or signal the process tree."
         else:
             if isinstance(outcome, OutsideTreeEmpty):
-                return self._stopped(action)
+                return self._local_ended(action)
             reason = (outcome.reason if isinstance(outcome, OutsideIdentityUnconfirmed)
                       else f"Still running after Kill: pid {outcome.pid}")
         return self._finish(action, {**action.result, "stop": StopState.UNCONFIRMED, "reason": reason})
@@ -1474,7 +1568,7 @@ class KillActions:
         if isinstance(state, RefusedDetachedRun):
             return self._refuse_detached(action)
         if not state.stop_committed:
-            return self._finish(action, {**action.result, "stop": StopState.ALREADY_ENDED})
+            return self._local_ended(action, StopState.ALREADY_ENDED)
         if not process_stop.slice_has_ended(route.run_slice):
             return action
         cleanup = process_stop.unconfirmed_gate_controllers(route.run_slice)
@@ -1484,7 +1578,7 @@ class KillActions:
             print(f"review-links build kill {action.run.reference}: cleanup unconfirmed for {', '.join(details)}",
                   file=sys.stderr)
             return self._finish(action, {**action.result, "stop": StopState.UNCONFIRMED})
-        return self._stopped(action)
+        return self._local_ended(action)
 
     def _refuse_detached(self, action: SavedKillAction) -> SavedKillAction:
         return self._finish(action, {**action.result, "stop": StopState.UNCONFIRMED,
@@ -1577,7 +1671,7 @@ class KillActions:
                 if current_tree is None or self.handle(current_tree, kill_number) != handle:
                     return NoStopRoute()
             if isinstance(target, GateKillTarget):
-                # A Verify call under copies.py comes from the queued rows; a test run comes from the test run rows.
+                # Use the same source that offered the route.
                 current_gate = (live_gate_targets() if target.route.program == "gate.py" else live_targets()).get(reference)
                 if current_gate is None or self.handle(current_gate, kill_number) != handle:
                     return NoStopRoute()
@@ -1587,7 +1681,8 @@ class KillActions:
                 return NoStopRoute()
             if isinstance(target, KillTarget) and isinstance(route, DetachedCommand) and isinstance(state, RunningDetachedRun):
                 queued = (resolved_target(target.candidate, staff.snapshot(), memory_admit.process_table(PROC))
-                          if isinstance(run, VerifiedVerifyCall) else live_targets().get(reference))
+                          if isinstance(run, VerifiedVerifyCall) and not target.remote_claims
+                          else live_targets().get(reference))
                 if not isinstance(queued, KillTarget) or self.handle(queued, kill_number) != handle:
                     state = detached_run_state(route, target.recipient)
                     if not isinstance(state, EndedDetachedRun):
@@ -1601,12 +1696,11 @@ class KillActions:
                                   "recipient_role": target.recipient_role}
             body = f"{message}\n{words}" if words else message
             action = SavedKillAction(secrets.token_hex(16), run, result, target.recipient, body, StopRequested(),
-                                     route)
-            if isinstance(state, EndedDetachedRun):
-                return self._finish(action, {**result, "stop": StopState.ALREADY_ENDED}).result
+                                     route, remote_claims_for(target))
             self._save(action)
             try:
-                action = self._advance(action)
+                action = (self._local_ended(action, StopState.ALREADY_ENDED) if isinstance(state, EndedDetachedRun)
+                          else self._advance(action))
             except (OSError, ValueError) as error:
                 print(f"review-links build kill {reference}: {error}", file=sys.stderr)
                 action = self._read(reference)

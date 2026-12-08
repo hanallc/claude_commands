@@ -167,8 +167,8 @@ wanted=rev-parse
         finish_events: list[str] = []
         repair_followup: list[bool] = []
         waiter = admission.request(need=50 * GIB, since=0) if with_waiter else None
-        slot_gap_seconds = 1
-        admission.configure(waiting_pass_seconds=0.05, slot_gap_seconds=slot_gap_seconds)
+        next_step_gap_seconds = 1
+        admission.configure(waiting_pass_seconds=0.05, next_step_gap_seconds=next_step_gap_seconds)
         if not ordinary:
             admission.hold_starts()
         previous = admission.server.handle_request
@@ -194,7 +194,7 @@ wanted=rev-parse
                     ))
                     repair_followup_request = True
                 elif repair_followup and request.episode != grants[0].assignment.episode:
-                    admission.clock.advance(slot_gap_seconds + 1)
+                    admission.clock.advance(next_step_gap_seconds + 1)
                     admission.allow_next_start()
                 if ordinary and grants and request.episode not in requested_episodes:
                     first_episode = grants[0].assignment.episode
@@ -226,7 +226,7 @@ wanted=rev-parse
                 waiting = replace(request, prerequisite=placement.TokenRequired())
                 replies = previous(waiting, service.NO_CONNECTION)
                 repair_followup.append(any(isinstance(reply, wire.PlacementWait) for reply in replies))
-                admission.clock.advance(slot_gap_seconds + 1)
+                admission.clock.advance(next_step_gap_seconds + 1)
                 admission.allow_next_start()
                 _ = admission.server.run_pass()
                 first = grants[0].assignment
@@ -248,7 +248,7 @@ wanted=rev-parse
                 or (isinstance(request, wire.ReleaseRequest) and request.reservation == grants[0].grant.reservation)
             )
             if judgment_ended and waiter is not None and waiter.episode in admission.server.waiters:
-                admission.clock.advance(slot_gap_seconds + 1)
+                admission.clock.advance(next_step_gap_seconds + 1)
                 admission.allow_next_start()
                 _ = admission.server.run_pass()
                 if record := admission.server.reservations.get(waiter.episode):

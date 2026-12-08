@@ -185,6 +185,20 @@ def write_page_proof_fixture(folder: Path) -> None:
                                                    staff.StaffSnapshot(()), new_item_dialog.render))
 
 
+def write_running_card_fixture(folder: Path) -> None:
+    fixture = test_memory_feed.MemoryFeedTests()
+    try:
+        fixture.setUp()
+        _, remote = fixture.unitless_gpu_and_scaler_pages()
+        guest = fixture.guest_gate_page()
+        preparation = fixture.gpu_preparation_page()
+    finally:
+        fixture.doCleanups()
+    _ = (folder / "running_card.json").write_text(memory_feed.page_json(remote))
+    _ = (folder / "running_card_guest.json").write_text(memory_feed.page_json(guest))
+    _ = (folder / "running_card_preparation.json").write_text(memory_feed.page_json(preparation))
+
+
 class EvaluatorReply(TypedDict, total=False):
     output: str
     error: str
@@ -249,19 +263,18 @@ class MemoryHoverTests(unittest.TestCase):
             (limits_view.RepositoryRow("repo:example", natedev=cell),
              limits_view.RepositoryRow("hana", natedev=hana, mac=limits_view.Cell(waits=waits))), False, {})
         keys = ("limit:cell:natedev:repo:example", "limit:machine:natedev", "limit:metric:natedev:disk",
-                "limit:cell:natedev:hana", "limit:machine:mac", "limit:cell:mac:hana")
-        rendered, tooltip, heading, metric, hana_tip, mac_tip, mac_wait_tip = cast(list[str], self.page_expression("""(() => {
+                "limit:cell:natedev:hana", "limit:machine:mac", "limit:cell:mac:hana",
+                "limit:gpu:natedev:hana GPU tests")
+        rendered, tooltip, heading, metric, hana_tip, mac_tip, mac_wait_tip, gpu_tip = cast(list[str], self.page_expression("""(() => {
             renderBuildLimits(data.build_limits);
             return [$('build-limits-content').innerHTML, ...data.keys.map(key => pageTooltipHtml(key, data))];
         })()""", {"build_limits": snapshot_codec.snapshot_value(section), "keys": keys}, limits=True))
         table = ElementTree.fromstring(f"<root>{rendered}</root>")
         detail = table.find(f".//td[@data-tip='{keys[0]}']/span")
         assert detail is not None
-        self.assertEqual([mark.get("class") for mark in detail.findall("span/{http://www.w3.org/2000/svg}svg")],
-                         ["lucide lucide-loader-circle", "lucide lucide-hourglass"])
-        self.assertEqual([mark.get("class") for mark in detail.findall("span/span")],
-                         ["build-limit-mark free", "build-limit-mark line", None])
-        self.assertEqual(detail.findtext("span[2]"), "1 of 2")
+        self.assertIsNotNone(detail.find(".//span[@data-lane-mark='run']/{http://www.w3.org/2000/svg}svg"))
+        self.assertEqual(detail.findtext(".//span[@class='build-limit-value']"), "2")
+        self.assertEqual(len(detail.findall(".//button[@disabled]")), 2)
         self.assertNotIn("Test two", rendered)
         self.assertNotIn("wait for space", rendered)
         pending = table.find(f".//td[@data-tip='{keys[5]}']/span/span[@data-wait-count='2']")
@@ -269,11 +282,9 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertEqual(pending.findtext("span"), "2")
         self.assertEqual([icon.get("class") for icon in pending.findall("{http://www.w3.org/2000/svg}svg")],
                          ["lucide lucide-hourglass"])
-        gpu = table.find(f".//td[@data-tip='{keys[3]}']/span/span[@class='build-limit-chip build-limit-gpu']")
+        gpu = table.find(f".//td[@data-tip='{keys[6]}']")
         assert gpu is not None
-        self.assertEqual(gpu.findtext("span"), "0 of 2")
-        self.assertEqual(len(table.findall(".//tbody//{http://www.w3.org/2000/svg}svg[@class='lucide lucide-microchip']")), 1)
-        self.assertIsNone(table.find(".//thead//{http://www.w3.org/2000/svg}svg[@class='lucide lucide-microchip']"))
+        self.assertEqual(gpu.findtext(".//span[@class='build-limit-value']"), "2")
         self.assertIsNotNone(table.find(".//th[@data-tip='limit:machine:mac']"))
         for value in (tooltip, heading, metric, mac_wait_tip):
             column = ElementTree.fromstring(value)
@@ -285,7 +296,7 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertIn("Build &lt;one&gt;", tooltip)
         self.assertNotIn("Build &lt;one&gt;", rendered)
         self.assertIn("Verify runs", hana_tip)
-        self.assertIn("The GPU limit applies to tests for this repository on natedev.", hana_tip)
+        self.assertIn("The GPU limit applies to tests for this repository on natedev.", gpu_tip)
         self.assertIn("A Mac claim has no repository name that this page can show.", mac_tip)
 
     def test_decoded_work_names_match_the_table_chart_and_hover(self) -> None:
@@ -630,6 +641,22 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertEqual(rows[0]["label"], "handler · nextest")
         self.assertNotIn("Showrunner", [field["label"] for field in rows])
 
+    def test_running_machine_shows_the_feed_value(self) -> None:
+        fixture = test_memory_feed.MemoryFeedTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        native = next(row for row in fixture.handler_mac_page()["walk"] if row.get("kind") == "mac-build")
+        guest = next(row for row in fixture.guest_gate_page()["walk"] if row.get("guest_run"))
+        reading = {"total": 64, "read_at": 200, "walk": [
+            {"name": "gpu", "kind": "cloud", "machine": "hana-gpu", "machine_name": "g6.2xlarge"},
+            {"name": "cpu", "kind": "cloud", "machine": "hana-gpu", "machine_name": "—"},
+            {"name": "fixture", "kind": "cloud", "machine": "aws", "machine_name": "Feed value"},
+            snapshot_codec.snapshot_value(native), snapshot_codec.snapshot_value(guest)]}
+        rendered = self.page_expression("(renderWalk(data), $('walk').innerHTML)", reading, walk=True)
+        table = ElementTree.fromstring(f"<root>{rendered}</root>")
+        cells = table.findall(".//td[@class='machine-label']/span")
+        self.assertEqual([cell.text for cell in cells], ["g6.2xlarge", "—", "Feed value", "mac", "mac-linux"])
+
     def test_older_same_name_rows_omit_a_filtered_showrunner(self) -> None:
         cases: tuple[tuple[str, dict[str, object]], ...] = (
             ("native Mac", {"kind": "mac-build", "machine": "mac"}),
@@ -711,19 +738,19 @@ class MemoryHoverTests(unittest.TestCase):
         guest = {"name": "builder: gate", "unit": "builder", "showrunner": "builds", "queued": True,
                  "started_at": 100, "used": 1, "reserved": 0, "counted": 1, "machine": "mac-linux",
                  "guest_run": {"target": "mac-linux", "attempt": "guest-attempt"},
-                 "targets": ["natedev", "mac-linux", "hana-aws"], "runs_on": "natedev or mac-linux or hana-aws",
+                 "targets": ["natedev", "mac-linux", "hana-gpu"], "runs_on": "natedev or mac-linux or hana-gpu",
                  "title": {"unit": "builder", "step": "gate"}}
         native = {**guest, "name": "builder: mac gate", "machine": "mac", "guest_run": None,
-                  "targets": ["mac", "natedev", "mac-linux", "hana-aws"], "runs_on": "Mac or natedev or mac-linux or hana-aws"}
+                  "targets": ["mac", "natedev", "mac-linux", "hana-gpu"], "runs_on": "mac or natedev or mac-linux or hana-gpu"}
         waiting = {"name": "builder: gate", "unit": "builder", "showrunner": "builds", "caller": "test",
                    "since": 100, "need": 1, "title": {"unit": "builder", "step": "test affected"},
-                   "targets": ["natedev", "mac-linux", "hana-aws"]}
+                   "targets": ["natedev", "mac-linux", "hana-gpu"]}
         data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "walk": [row, ci, guest, native], "waiters": [waiting]}
         rendered = cast(list[str], self.page_expression("(()=>{" + setup + "renderWalk(data);"
             + "return [$('walk').innerHTML, ...data.walk.map(row => tooltipHtml('row:'+row.key, data))];})()", data, walk=True))
         root = ElementTree.fromstring(f"<root>{rendered[0]}</root>")
         for selector, labels in (
-            (".//thead/tr/th", ["Stage", "Done", "Dur", "Step", "Machine", "vCPU", "CPU", "Tokens"]),
+            (".//thead/tr/th", ["Stage", "Done", "Dur", "Step", "Machine", "Machine", "Cost", "vCPU", "CPU"]),
             (".//tr[@class='queue-head']/th", ["#", "Done", "Waiting", "Step", "Machine"]),
         ):
             headers = root.findall(selector)
@@ -754,7 +781,7 @@ class MemoryHoverTests(unittest.TestCase):
         waiting_target = root.find(".//tr[@data-tip='wait:fixture-wait-0']/td[@class='machine']")
         assert waiting_target is not None
         self.assertEqual([(icon.get("class"), icon.get("aria-label"), icon.get("data-machine")) for icon in waiting_target],
-                         [("machine machine-icon dim", name, name) for name in ("natedev", "mac-linux", "hana-aws")])
+                         [("machine machine-icon dim", name, name) for name in ("natedev", "mac-linux", "hana-gpu")])
         # Each machine name in the hover shows in its machine color.
         def machines(*names: str) -> str:
             return " or ".join(f'<span class="machine" data-machine="{name}">{name}</span>' for name in names)
@@ -768,8 +795,8 @@ class MemoryHoverTests(unittest.TestCase):
             return re.findall(r'<span class="machine machine-icon" data-machine="[^"]+"[^>]*role="img" aria-label="([^"]+)">',
                               found.group(1))
 
-        self.assertEqual(target_icons(rendered[3]), ["natedev", "mac-linux", "hana-aws"])
-        self.assertEqual(target_icons(rendered[4]), ["Mac", "natedev", "mac-linux", "hana-aws"])
+        self.assertEqual(target_icons(rendered[3]), ["natedev", "mac-linux", "hana-gpu"])
+        self.assertEqual(target_icons(rendered[4]), ["mac", "natedev", "mac-linux", "hana-gpu"])
         self.assertNotIn("Named targets", rendered[3] + rendered[4])
         self.assertEqual(root.findtext(".//div[@data-run='fixture-run-1']//span[@class='name']"), "hana CI")
         self.assertEqual(root.findtext(".//div[@data-run='fixture-run-1']//span[@class='owner']"), "")
@@ -786,11 +813,11 @@ class MemoryHoverTests(unittest.TestCase):
             "mac": ("#machine-apple", None, None),
             # nate, 12-01 (List 1038): a big Apple with a small Linux badge.
             "mac-linux": ("#machine-apple", "#machine-linux", None),
-            "aws": ("#machine-cloud", "#machine-linux", None),
+            "aws": ("#machine-cloud", None, None),
             "claude-aws": ("#machine-cloud", "#machine-linux", None),
-            "hana-aws": ("#machine-cloud", None, "🌸"),
             "hana-gpu": ("#machine-cloud", None, "⚡"),
         }
+        self.assertEqual(len(set(forms.values())), len(forms))
         rendered = self.page_expression(
             'data.states.flatMap(state => data.names.map(name => machineIcon(name, state))).join("")',
             {"states": ["run", "dim"], "names": list(forms)}, walk=True)
@@ -1036,6 +1063,84 @@ class MemoryHoverTests(unittest.TestCase):
                 self.assertEqual(root.findtext(".//div[@data-tip='wait:fixture-wait-0']//span[@class='name']"), "first")
                 self.assertEqual(step_text(root, ".//tr[@data-tip='wait:fixture-wait-0']/th[@class='step']"), "")
 
+    def test_running_tooltip_and_queue_heading_keep_their_own_space(self) -> None:
+        chrome = shutil.which("google-chrome")
+        if chrome is None:
+            self.skipTest("Chrome is required for the Running card layout check.")
+        fixture = test_memory_feed.MemoryFeedTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        reading = fixture.guest_gate_page()
+        script = """
+try {
+const reading = __READING__;
+const guest = reading.walk.find(row => row.guest_run);
+const run = {...guest, key:'layout-run', guest_run:undefined, machine:'hana-gpu', assignment_target:'hana-gpu',
+  title:{unit:'',step:'research · test affected and selected modules'}, started_at:reading.read_at - 2340,
+  run_folder:{kind:'RunFolderNotReported'}, targets:[], runs_on:'', because:''};
+const ram = {...reading.ram, build_covered_bytes:0, queued_builds_bytes:0, room_bytes:8 * GIB};
+const waiters = Array.from({length:36}, (_, index) => ({
+  key:'layout-wait-' + index, name:'fixture: build', since:reading.read_at - 30, need:2,
+  move:{row_id:'layout-wait-' + index},
+}));
+queueHighlight = waiters[0].move.row_id;
+render({...reading, ram, walk:[run, guest], waiters, held_places:[]});
+document.body.style.paddingBottom = '100vh';
+const row = document.querySelector('tr[data-tip="row:layout-run"]');
+const neighbor = document.querySelector('tr[data-tip="row:' + guest.key + '"]');
+const bounds = element => element.getBoundingClientRect();
+const hover = () => row.dispatchEvent(new PointerEvent('pointermove', {bubbles:true, pointerType:'mouse',
+  clientX:bounds(row.querySelector('.step')).left + 4, clientY:bounds(row).top + 10}));
+scrollBy(0, bounds(row).top - 120);
+hover();
+// Leave room above the first row but too little room above its headings.
+scrollBy(0, bounds(row).top - bounds(tip.firstElementChild).height - 20);
+hover();
+const overlaps = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+const card = bounds(tip.firstElementChild);
+const runningHeadings = bounds(document.querySelector('.walk-table thead'));
+const title = tip.querySelector('dt.title');
+const range = document.createRange();
+range.selectNodeContents(title);
+const lines = new Set([...range.getClientRects()].map(box => box.top));
+const heading = document.querySelector('.queue-title');
+const bar = heading.parentElement.querySelector('.roomb');
+const titleStatus = bounds(tip.querySelector('dd.title'));
+const highlighted = document.querySelector('.wrow.queue-highlight');
+const band = document.querySelector('.queue-emphasis');
+const runningCard = row.closest('.card');
+const cardStyle = getComputedStyle(runningCard);
+const lastBadge = Math.max(...[...runningCard.querySelectorAll('.machine-key .machine-badge')]
+  .map(badge => bounds(badge).bottom));
+document.querySelector('#result').textContent = JSON.stringify({
+  rowOverlap:overlaps(card, bounds(row)) || overlaps(card, bounds(neighbor)),
+  columnHeadingOverlap:overlaps(card, runningHeadings),
+  highlightOffset:Math.round(bounds(band).top - bounds(highlighted).top),
+  titleLines:lines.size, titleStatusOverlap:overlaps(range.getBoundingClientRect(), titleStatus),
+  headingOverlap:[...heading.children].some(text => overlaps(bounds(text), bounds(bar))),
+  bottomPaddingMatches:cardStyle.paddingBottom === cardStyle.paddingLeft,
+  legendClearance:Math.round(bounds(runningCard).bottom - parseFloat(cardStyle.borderBottomWidth) - lastBadge),
+  titleWidth:bounds(title).width, textWidth:range.getBoundingClientRect().width,
+  cardWidth:card.width, statusWidth:titleStatus.width,
+});
+} catch (error) { document.querySelector('#result').textContent = JSON.stringify({error:String(error.stack)}); }
+""".replace("__READING__", memory_feed.page_json(reading))
+        with tempfile.TemporaryDirectory(prefix="running-card-layout-") as folder:
+            page = Path(folder) / PAGE_NAME
+            document = memory_feed.page_document(0).replace("</body>",
+                '<output id="result"></output><script>' + script + '</script></body>')
+            _ = page.write_text(document, encoding="utf-8")
+            result = chrome_page_dom(chrome, page.as_uri(), (1440, 1400))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
+        measured = cast(dict[str, object], json.loads(output))
+        self.assertNotIn("error", measured, measured)
+        for check, expected in (("rowOverlap", False), ("columnHeadingOverlap", False), ("highlightOffset", 0),
+                                ("titleLines", 1), ("titleStatusOverlap", False),
+                                ("headingOverlap", False), ("bottomPaddingMatches", True), ("legendClearance", 18)):
+            with self.subTest(check=check):
+                self.assertEqual(measured[check], expected, measured)
+
     def test_running_and_queued_names_color_only_the_leading_unit(self) -> None:
         names = staff_names.StaffNames(staff.StaffSnapshot((
             staff.StaffRow(staff.StaffId("builder"), "unit", "builder", staff.StaffRoot(),
@@ -1204,13 +1309,24 @@ class MemoryHoverTests(unittest.TestCase):
                          "waits for a machine choice")
         self.assertNotIn("job started", str(rendered))
         self.assertNotIn(started, str(rendered))
-        for key, note in (("wait:fixture-wait-0", None), ("wait:fixture-wait-1", held)):
+        for key, note in (("wait:fixture-wait-0", "free memory"), ("wait:fixture-wait-1", held)):
             with self.subTest(key=key):
                 self.assertEqual(root.findtext(f".//div[@data-tip='{key}']//span[@class='wait-note']"), note)
                 grid = ElementTree.fromstring(str(self.page_expression(f"tooltipHtml('{key}', data)", data, walk=True)))
                 labels = {cell.text: "".join(grid[index + 1].itertext()) for index, cell in enumerate(grid) if cell.tag == "dt"}
                 self.assertEqual(labels["Job start"], started)
                 self.assertNotIn("Order", labels)
+
+    def test_a_follower_shows_its_blocker_and_reason_below_the_label(self) -> None:
+        reason = "behind builds: test-affected, which waits for 1 of 1 hana runs on natedev"
+        data: dict[str, object] = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "walk": [],
+            "waiters": [{"name": "builds: test-affected", "since": 100, "need": 8,
+                         "reason": "1 of 1 hana runs on natedev"},
+                        {"name": "queue: verify hana", "since": 110, "need": 4,
+                         "reason": reason, "show_reason": True}]}
+        rendered = self.page_expression("(renderWalk(data), $('walk').innerHTML)", data, walk=True)
+        root = ElementTree.fromstring(f"<root>{rendered}</root>")
+        self.assertEqual(root.findtext(".//div[@data-tip='wait:fixture-wait-1']//span[@class='wait-note']"), reason)
 
     def test_cargo_and_gate_calls_show_only_in_the_step_cell_tooltip(self) -> None:
         nextest: dict[str, object] = {"program": "cargo", "verb": "nextest", "packages": ["demo"],
@@ -1249,9 +1365,11 @@ class MemoryHoverTests(unittest.TestCase):
                                      ("wait:fixture-wait-0", "waiting", [])):
             with self.subTest(key=key):
                 rows = cast(list[dict[str, object]], self.page_expression(f"tooltipRows('{key}', data)", data))
+                tokens = [("Tokens", "—")] if state == "running" else []
                 self.assertEqual([(row["label"], row["value"]) for row in rows],
                                  [("demo nextest", state), ("", "Checks the workspace targets and runs the selected tests"),
-                                  ("Step", "nextest (2 of 2)"), *location])
+                                  *tokens, ("Step", "nextest (2 of 2)"), *location,
+                                  *([("Memory", "no memory reading")] if state == "running" else [])])
                 self.assertNotIn("unavailable", str(rows))
 
     def test_the_done_column_uses_each_counter_and_preserves_unknown_progress(self) -> None:
@@ -1387,15 +1505,27 @@ class MemoryHoverTests(unittest.TestCase):
         fields = [(cell.text, grid[index+1].text) for index, cell in enumerate(grid) if cell.tag == "dt"]
         self.assertIn(("Stage", "waiting for jobserver tokens"), fields)
 
-    def test_the_running_table_shows_tokens_and_the_header_shows_the_pool(self) -> None:
-        data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "waiters": [],
-                "walk": [{"name": "hana nextest", "queued": True, "pid": 10, "tokens": 3, "progress": {"kind": "NoProgress"}},
-                         {"name": "mac nextest", "queued": True, "pid": 11, "progress": {"kind": "NoProgress"}}]}
+    def test_the_running_row_tooltip_shows_tokens_and_the_header_shows_the_pool(self) -> None:
+        data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200,
+                "waiters": [{"name": "queued nextest", "need": 1, "since": 120}],
+                "walk": [{"name": "hana nextest", "queued": True, "machine": "natedev", "pid": 10, "tokens": 3, "progress": {"kind": "NoProgress"}},
+                         {"name": "mac nextest", "queued": True, "machine": "mac", "pid": 11, "progress": {"kind": "NoProgress"}},
+                         {"name": "fixture between steps", "queued": True, "pid": 12, "between_steps": True},
+                         {"name": "Mac", "kind": "mac-unavailable", "status": "The Mac reading failed."}]}
         rendered = self.page_expression("(renderWalk(data), $('walk').innerHTML)", data, walk=True)
         root = ElementTree.fromstring(f"<root>{rendered}</root>")
-        self.assertEqual(root.findtext(".//th[@class='tokens']"), "Tokens")
-        self.assertEqual(root.findtext(".//tr[@data-tip='row:fixture-run-0']/td[@class='tokens']"), "3")
-        self.assertEqual(root.findtext(".//tr[@data-tip='row:fixture-run-1']/td[@class='tokens']"), "—")
+        self.assertIsNone(root.find(".//*[@class='tokens']"))
+        tips = self.page_expression(
+            "[...data.walk.map(row => 'row:'+row.key), ...data.waiters.map(row => 'wait:'+row.key)]"
+            + ".map(key => tooltipRows(key,data).find(field => field.label === 'Tokens')?.value)", data, walk=True)
+        self.assertEqual(tips, ["3", "—", None, None, None])
+        with self.subTest(machine_filter="mac"):
+            title, filtered = cast(list[str], self.page_expression(
+                "(machineFilter = 'mac', renderWalk(data), [$('walk-title').textContent, $('walk').innerHTML])",
+                data, walk=True))
+            self.assertEqual(title, "Running, in start order (1)")
+            rows = ElementTree.fromstring(f"<root>{filtered}</root>").findall(".//tbody/tr")
+            self.assertEqual([row.get("data-tip") for row in rows], ["row:fixture-run-1"])
         gib = 1024 ** 3
         for pool, expected in (({"kind": "TokenPool", "total": 31, "free": 4, "memory_floor_bytes": 12 * gib, "paused": True},
                                 [("Total", "31"), ("Available", "4")]),
@@ -1422,7 +1552,7 @@ class MemoryHoverTests(unittest.TestCase):
             "progress": {"kind": "RowProgress", "phase": "testing", "unit": "tests", "done": 7, "total": 10, "percent": 70}}]}
         rows = cast(list[dict[str, object]], self.page_expression("tooltipRows('row:fixture-run-0', data)", data))
         self.assertEqual([(row["label"], row["value"]) for row in rows], [
-            ("hana nextest", "running 2m"), ("Runs on", "Mac"),
+            ("hana nextest", "running 2m"), ("Tokens", "—"), ("Runs on", "mac"),
             ("Reading age", "10s"), ("In queue cap", "no"), ("Testing", "7 of 10 tests · 70.0%")])
 
     def test_a_queued_run_with_an_empty_part_list_shows_its_own_use(self) -> None:
@@ -1566,7 +1696,7 @@ class MemoryHoverTests(unittest.TestCase):
                     "used": 1, "reserved": 0.5, "counted": 1.5, "queued": True, "keep_text": "",
                     "need": memory_feed.gib(hold.memory.need), "need_part": True, "progress": counter}]}))
                 self.assertEqual(hover[0], f"fixture · {name}  running 5m")
-                lines = ["Showrunner  fixture-production", "Runs on  natedev",
+                lines = ["Showrunner  fixture-production", "Tokens  —", "Runs on  natedev",
                          f"Testing  8 of 10 {counter['unit']} · 80.0%"]
                 if ordering_note:
                     lines.append("Order  slowest first")
@@ -1582,7 +1712,7 @@ class MemoryHoverTests(unittest.TestCase):
                 self.assertIn(expected, hover[0])
                 if "used" in row and isinstance(row["used"], dict):
                     # List 913: no unavailable words, in the title or in the lines.
-                    self.assertEqual(hover[1], "")
+                    self.assertEqual(hover[1], "Tokens  —")
                     self.assertNotIn("unavailable", hover[0])
                 else:
                     # List 1086: the row memory bar shows the use and the reserve; the tooltip does not repeat them.
@@ -1663,7 +1793,7 @@ class MemoryHoverTests(unittest.TestCase):
         hover = str(self.page_expression("tipText('wait:fixture-wait-0', data)", data))
         self.assertIn("Runs on  natedev only", hover)
         self.assertIn("full gate runs on natedev", hover)
-        self.assertNotIn("natedev or Mac", hover)
+        self.assertNotIn("natedev or mac", hover)
 
     def test_running_folder_follows_runs_on_and_marks_breaks_at_slashes(self) -> None:
         path = "/home/fixture/build/long-repository-name/long-unit-name/8"
@@ -1764,8 +1894,9 @@ document.querySelector('#result').textContent = JSON.stringify({
                     "name": "fixture nextest", "unit": "fixture", "showrunner": "fixture-production", "used": 1,
                     "reserved": 0, "counted": 1, "queued": queued, "keep_text": keep_text, "started_at": 100}]}))
                 # nate, 12-01 (List 1086): Uses is on the row memory bar, not in the tooltip.
-                self.assertEqual(hover[1], "Showrunner  fixture-production\nRuns on  natedev" +
-                    ("" if queued else "\nStarted by  not the queue"))
+                lines = ["Showrunner  fixture-production", "Tokens  —", "Runs on  natedev"] if queued else [
+                    "Showrunner  fixture-production", "Runs on  natedev", "Started by  not the queue"]
+                self.assertEqual(hover[1], "\n".join(lines))
 
     def test_a_running_row_on_aws_shows_its_region_below_runs_on(self) -> None:
         # nate, Nov 29 about 00:00 EST: "i want to see the aws region it is running in the tooltip".
@@ -1777,7 +1908,86 @@ document.querySelector('#result').textContent = JSON.stringify({
                 row = {**run, "machine": machine, **({"aws_region": region} if region else {})}
                 hover = cast(list[str], self.page_expression(
                     "tipText('row:fixture-run-0', data)", {"read_at": 400, "walk": [row]}))
-                self.assertEqual(hover[1], "Showrunner  fixture-production\n" + expected.removesuffix("\n"))
+                self.assertEqual(hover[1], "Showrunner  fixture-production\nTokens  —\n" + expected.removesuffix("\n"))
+
+    def test_running_trial_row_and_hover_show_the_wait_and_its_details(self) -> None:
+        run: dict[str, object] = {"name": "fixture nextest", "unit": "fixture", "queued": True,
+            "reserved": 0, "counted": 0, "started_at": 100, "machine": "hana-gpu", "assignment_target": "hana-gpu"}
+        holder_file = "a" * 64 + ".holder"
+        lock_details = (("text", "eu-south-2"), ("text", "shared-input"),
+                        ("path", "/state/trial/input-wait.json"), ("path", f"/state/input-locks/{holder_file}"))
+        capacity_details = (("path", "/state/trial/capacity-round-3.json"),)
+        capacity_text = "GPU capacity round 3: no eligible offer"
+        for text, hover, measured, details in (
+            ("waits for trial holder-trial (upload since 14:02)", "trial holder-trial (upload since 14:02)", False, lock_details),
+            ("waits for an unknown holder", "an unknown holder", False, lock_details),
+            (capacity_text, capacity_text, True, capacity_details),
+        ):
+            with self.subTest(text=text):
+                row = {**run, "used": 1 if measured else {"kind": "RemoteMemoryUnavailable"},
+                       "trial_wait": {"text": text, "hover_text": hover,
+                                      "details": [{"kind": kind, "text": value} for kind, value in details]}}
+                data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "waiters": [], "walk": [row]}
+                table, tip_html = cast(tuple[str, str], self.page_expression(
+                    "(renderWalk(data), [$('walk').innerHTML, tooltipHtml('row:fixture-run-0', data)])", data, walk=True))
+                self.assertIn(text, table)
+                for _, value in details:
+                    self.assertNotIn(value, table)
+                fields = list(ElementTree.fromstring(tip_html))
+                labels = [field.text for field in fields if field.tag == "dt"]
+                with self.subTest(field="Waits for"):
+                    self.assertEqual(labels.count("Waits for"), 1)
+                    index = next(i for i, field in enumerate(fields) if field.tag == "dt" and field.text == "Waits for")
+                    self.assertEqual(fields[index + 1].text or fields[index + 2].text, hover)
+                with self.subTest(field="Details"):
+                    index = next(i for i, field in enumerate(fields) if field.tag == "dt" and field.text == "Details")
+                    values = fields[index + 2:index + 2 + len(details)]
+                    self.assertEqual(["".join(value.itertext()) for value in values], [value for _, value in details])
+                    for value, (kind, detail) in zip(values, details, strict=True):
+                        self.assertEqual(value.tag, "dd")
+                        if kind == "path":
+                            segments = value.findall("span")
+                            self.assertEqual(segments[-1].text, Path(detail).name)
+                            self.assertEqual([mark.tag for mark in value], ["span", "wbr"] * detail.count("/") + ["span"])
+                            self.assertTrue(all((mark.text or "").endswith("/") for mark in segments[:-1]))
+
+    def test_the_running_trial_wait_leaves_space_for_the_missing_memory_label(self) -> None:
+        chrome = shutil.which("google-chrome")
+        if chrome is None:
+            self.skipTest("Chrome is required for the trial wait layout check.")
+        fixture = test_memory_feed.MemoryFeedTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        text = "waits for trial holder-trial (upload since 14:02)"
+        script = """
+const reading = __READING__;
+const guest = reading.walk.find(row => row.guest_run);
+const run = {...guest, key:'trial-wait', guest_run:undefined, machine:'hana-gpu', assignment_target:'hana-gpu',
+  title:{unit:'fixture', step:'nextest'}, progress:undefined, used:{kind:'RemoteMemoryUnavailable'},
+  trial_wait:{text:__WAIT__, hover_text:'trial holder-trial (upload since 14:02)', details:[]}};
+render({...reading, walk:[run], waiters:[], held_places:[]});
+const row = document.querySelector('[data-run="trial-wait"]');
+const note = row.querySelector('.wait-note');
+const amounts = row.querySelector('.amounts');
+const range = document.createRange();
+range.selectNodeContents(amounts);
+const memory = range.getBoundingClientRect();
+const wait = note.getBoundingClientRect();
+document.querySelector('#result').textContent = JSON.stringify({
+  wait:note.textContent, memory:amounts.textContent,
+  overlap: wait.left < memory.right && memory.left < wait.right && wait.top < memory.bottom && memory.top < wait.bottom,
+  fits: note.scrollWidth <= note.clientWidth,
+});
+""".replace("__READING__", memory_feed.page_json(fixture.guest_gate_page())).replace("__WAIT__", json.dumps(text))
+        with tempfile.TemporaryDirectory(prefix="trial-wait-layout-") as folder:
+            page = Path(folder) / PAGE_NAME
+            document = memory_feed.page_document(0).replace("</body>",
+                '<output id="result"></output><script>' + script + '</script></body>')
+            _ = page.write_text(document, encoding="utf-8")
+            result = chrome_page_dom(chrome, page.as_uri(), (1440, 900))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
+        self.assertEqual(json.loads(output), {"wait": text, "memory": "no memory reading", "overlap": False, "fits": True})
 
     def test_a_run_that_lost_machines_shows_the_time_on_each_machine_and_the_total(self) -> None:
         # The user, 11-30 (List 875): "we should show the runtime on each machine and the total".
@@ -1821,7 +2031,7 @@ document.querySelector('#result').textContent = JSON.stringify({
                     "[stageText(data.walk[0]), ...tipText('row:fixture-run-0', data)]", data))
                 place, _, tip = shown
                 self.assertEqual(place, stage or "—")
-                self.assertIn("Showrunner  fixture\nRuns on  AWS\nWhere  eu-south-2, zone b", tip)
+                self.assertIn("Showrunner  fixture\nTokens  —\nRuns on  AWS\nWhere  eu-south-2, zone b", tip)
                 self.assertNotIn("Status  ", tip)
                 self.assertNotIn("Uses", tip)
                 if expected:
@@ -1914,7 +2124,7 @@ document.querySelector('#result').textContent = JSON.stringify({
                 assert table is not None
                 headers = [cell for cell in table.findall("./thead/tr/th") if cell.get("class") not in ("row-action", "kill")]
                 self.assertEqual([header_name(cell) for cell in headers],
-                                 ["Stage", "Done", "Dur", "Step", "Machine", "vCPU", "CPU", "Tokens"])
+                                 ["Stage", "Done", "Dur", "Step", "Machine", "Machine", "Cost", "vCPU", "CPU"])
                 self.assertEqual(table.findall(".//*[@class='stage']"), [])
                 for index, expected in enumerate(("building", "testing", "—", "testing", "—", "testing", "—", "building")):
                     row = table.find(f"./tbody/tr[@data-tip='row:fixture-run-{index}']")
@@ -1922,7 +2132,7 @@ document.querySelector('#result').textContent = JSON.stringify({
                     self.assertEqual(row[0].get("class"), "place")
                     self.assertEqual(row[0].text, expected)
                     self.assertEqual([cell.get("class") for cell in row[-4:]],
-                                     ["cpu", "tokens", "row-action", "kill"])
+                                     ["vcpus", "cpu", "row-action", "kill"])
                     self.assertIsNone(row.find("td[@class='moved']"))
                 queue_headers = table.findall("./tbody/tr[@class='queue-head']")
                 spacers = root.findall("./div[@class='walk-chart']/div[@class='walk-chart-head queue-head']")
@@ -2225,7 +2435,7 @@ document.querySelector('#result').textContent = JSON.stringify(
             with self.subTest(state=state):
                 reading = {"total": 64, "read_at": 200, "walk": [{
                     "name": "phases: test affected", "title": {"unit": "phases", "step": "test affected"},
-                    "caller": "phases", "machine": "mac-linux", "started_at": 100,
+                    "caller": "phases", "machine": "mac-linux", "machine_name": "mac-linux", "started_at": 100,
                     "used": {"kind": "RunUseUnavailable", "reason": "remote memory is unavailable"},
                     "progress": {"kind": "NoProgress"}, **guest}]}
                 table, tip = cast(tuple[str, str], self.page_expression(
@@ -2237,7 +2447,10 @@ document.querySelector('#result').textContent = JSON.stringify(
                 assert machine is not None
                 self.assertEqual([(icon.get("class"), icon.get("aria-label"), icon.get("data-machine")) for icon in machine],
                                  [("machine machine-icon run", "mac-linux", "mac-linux")])
-                self.assertEqual("".join(machine.itertext()).strip(), state)
+                self.assertEqual("".join(machine.itertext()).strip(), "")
+                label = row.find("td[@class='machine-label']")
+                assert label is not None
+                self.assertEqual("".join(label.itertext()), f"mac-linux {state}".rstrip())
                 for column in ("place", "done", "vcpus"):
                     self.assertEqual(row.findtext(f"td[@class='{column}']"), "—")
                 self.assertIn("Caller  phases", tip)
@@ -2257,7 +2470,7 @@ document.querySelector('#result').textContent = JSON.stringify(
             memory = chart.find(f".//div[@data-run='{key}']/div[@class='row-memory']")
             assert memory is not None
             self.assertEqual([(cell.get("class"), cell.text) for cell in memory],
-                             [("track", None), ("amounts", None)])
+                             [("track", None), ("amounts", "no memory reading")])
 
     def test_guest_shows_one_running_icon_and_names_targets_in_the_hover(self) -> None:
         targets = ["natedev", "mac-linux"]
@@ -2342,8 +2555,8 @@ document.querySelector('#result').textContent = JSON.stringify(
                 tooltip = ElementTree.fromstring(result[1])
                 labels = [cell.text for cell in tooltip.findall("dt")]
                 values = ["".join(cell.itertext()) for cell in tooltip.findall("dd")]
-                self.assertEqual(labels, ["trunk · hana nextest", "Showrunner", "Runs on", "Reading age", "In queue cap"])
-                self.assertEqual(values, ["running 2m", "hana", "Mac", "10s", "no"])
+                self.assertEqual(labels, ["trunk · hana nextest", "Showrunner", "Tokens", "Runs on", "Reading age", "In queue cap"])
+                self.assertEqual(values, ["running 2m", "hana", "—", "mac", "10s", "no"])
 
     def test_mac_failed_reading_shows_a_short_status_and_unknown_cells(self) -> None:
         data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "waiters": [], "walk": [{
@@ -3673,13 +3886,14 @@ document.querySelector('#result').textContent = JSON.stringify(results);
     def page_expression(self, expression: str, data: object, *, walk: bool = False, swap: bool = False,
                         limits: bool = False, queue_move: bool = False, history: bool = False) -> object:
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
+        html = html.replace("__RUNNING_TABLE_RULE__", json.dumps(memory_feed.RUNNING_TABLE_RULE))
         functions = html[html.index("function field("):html.index("const tip =")]
         if history:
             functions += html[html.index("function awsCurrentNote("):html.index("function renderAwsCosts(")]
         constants = ""
         if walk:
             functions += html[html.index("function rowAdd("):html.index("const queueMovePath =")]
-            start = html.index("function renderWalk(d)")
+            start = html.index("const RUN_COST_FORMAT")
             functions += html[start:html.index("document.addEventListener('click'", start)]
         if limits:
             functions += html[html.index("function limitMarks("):html.index('$("build-limits").addEventListener')]
@@ -3717,6 +3931,7 @@ renderWalk = reading => { painted = reading; };
             constants += "function placeLimitLabels() {}\nconst document = {querySelectorAll: () => []};\n"
         script = "const data = JSON.parse(require('fs').readFileSync(0, 'utf8'));\n" + (
             "if (data.zone) awsZone = data.zone;\n") + (
+            "runningRows = runningRowsFor(data, true, 0);\n" if walk else "") + (
             "process.stdout.write(JSON.stringify(" + expression + "));\n")
         payload: dict[str, object] = {"walk": [], "waiters": [], "swap_by": [], "ram": RAM_FIXTURE,
                                       "swap": SWAP_FIXTURE, **cast(dict[str, object], data)}
@@ -3739,6 +3954,23 @@ renderWalk = reading => { painted = reading; };
                     "name": "fixture", "need": 1, "since": 100, "why": memory_feed.wait_why(reason)}]})
                 self.assertIn("Waits for  "+expected, str(hover))
 
+    def test_long_wait_uses_the_full_width_above_the_missing_aws_lane_details(self) -> None:
+        wait = admission_records.RunLimitWait(1, 1, "claude_commands", "natedev")
+        key = "lanes.claude-aws.claude_commands"
+        data = {"read_at": 200, "waiters": [{"name": "fixture", "need": 1, "since": 100,
+            "why": memory_feed.wait_why(wait), "runs_on": "natedev only",
+            "because": f"mac-linux: busy · aws: The lane is missing. Set {key} in build_targets.conf."}]}
+        html = str(self.page_expression("tooltipHtml('wait:fixture-wait-0', data)", data, walk=True))
+        tooltip = ElementTree.fromstring(html)
+        fields = list(tooltip)
+        for label, value in (("Waits for", "1 of 1 claude_commands runs on natedev"),
+                             ("Details", f"{key} in build_targets.conf")):
+            index = next(index for index, field in enumerate(fields) if field.tag == "dt" and field.text == label)
+            self.assertIsNone(fields[index + 1].text)
+            self.assertEqual((fields[index + 2].get("class"), fields[index + 2].text), ("long", value))
+        self.assertIn("mac-linux: busy · AWS: no lane set", [value.text for value in tooltip.findall("dd")])
+        self.assertNotIn("The lane is missing", html)
+
     def test_build_space_wait_shows_the_reason_in_the_chart_and_tooltip(self) -> None:
         wait = admission_records.BuildSpaceLow(8, 10)
         reason = "8 GiB free, 10 GiB required"
@@ -3754,10 +3986,55 @@ renderWalk = reading => { painted = reading; };
         self.assertEqual(labels["Waits for"], "build space")
         self.assertEqual(labels["Reason"], reason)
 
+    def test_gpu_floor_wait_shows_its_reason_without_a_place(self) -> None:
+        reason = "memory safety floor (3.0 GiB)"
+        data = {"read_at": 200, "waiters": [
+            {"name": "hana build", "need": 9, "since": 100, "place": 0, "why": reason, "reason": reason,
+             "targets": ["natedev"], "machine_waits": [
+                 {"machine": "natedev", "place": {"kind": "OutsideMemoryLine"}, "reason": reason}]},
+            {"name": "demo nextest", "need": 9, "since": 101, "place": 1, "first_in_line": True}]}
+        html, hover, machine_hover = cast(list[str], self.page_expression(
+            """(renderWalk(data), [$('walk').innerHTML, tooltipHtml('wait:fixture-wait-0', data),
+            waitingMachineTooltip('wait:fixture-wait-0', {...data, machinePlacesPending:true})])""",
+            data, walk=True))
+        page = ElementTree.fromstring(f"<root>{html}</root>")
+        for index, place in enumerate(("—", "1")):
+            self.assertEqual(page.findtext(f".//tr[@data-tip='wait:fixture-wait-{index}']/td[@class='place']"), place)
+        self.assertEqual(page.findtext(".//div[@data-tip='wait:fixture-wait-0']//span[@class='wait-note']"), reason)
+        tooltip = ElementTree.fromstring(hover)
+        self.assertNotIn("Place in line", [label.text for label in tooltip.findall("dt")])
+        self.assertIn(reason, [value.text for value in tooltip.findall("dd")])
+        machine_tip = ElementTree.fromstring(machine_hover)
+        self.assertEqual([cell.text for cell in machine_tip.findall(".//tbody/tr/td")[1:]], ["—", reason])
+
+    def test_place_one_shows_its_reason_after_a_gpu_floor_wait(self) -> None:
+        floor = "memory safety floor (3.0 GiB)"
+        reason = "free memory"
+        data = {"read_at": 200, "waiters": [
+            {"name": "hana build", "need": 9, "since": 100, "place": 0, "why": floor, "reason": floor},
+            {"name": "demo nextest", "need": 9, "since": 101, "place": 1, "why": "memory", "reason": reason}]}
+        html = self.page_expression("(renderWalk(data), $('walk').innerHTML)", data, walk=True)
+        page = ElementTree.fromstring(f"<root>{html}</root>")
+        self.assertEqual(page.findtext(".//div[@data-tip='wait:fixture-wait-1']//span[@class='wait-note']"), reason)
+
+    def test_first_numbered_waiter_shows_its_reason_after_a_kept_place(self) -> None:
+        floor = "memory safety floor (3.0 GiB)"
+        reason = "free memory"
+        data = {"read_at": 200, "held_places": [{**self.kept_place_row(), "position": 1}], "waiters": [
+            {"name": "hana build", "need": 9, "since": 100, "place": 0, "why": floor, "reason": floor},
+            {"name": "demo nextest", "need": 9, "since": 101, "place": 2, "why": "memory", "reason": reason},
+            {"name": "demo build", "need": 9, "since": 102, "place": 3, "why": "memory", "reason": reason}]}
+        html = self.page_expression("(renderWalk(data), $('walk').innerHTML)", data, walk=True)
+        page = ElementTree.fromstring(f"<root>{html}</root>")
+        self.assertEqual(page.findtext(".//tr[@data-tip='held:4242-99']/td[@class='place']"), "1")
+        self.assertEqual(page.findtext(".//tr[@data-tip='wait:fixture-wait-1']/td[@class='place']"), "2")
+        self.assertEqual(page.findtext(".//div[@data-tip='wait:fixture-wait-1']//span[@class='wait-note']"), reason)
+        self.assertIsNone(page.find(".//div[@data-tip='wait:fixture-wait-2']//span[@class='wait-note']"))
+
     def test_a_mac_only_wait_hover_names_what_holds_the_mac_below_can_run_on(self) -> None:
         reason = "held by research for Mac CI restore"
         for because in ("Mac is held", reason, ""):
-            waiter = {"name": "tile nextest", "need": 1, "since": 100, "why": "Mac", "runs_on": "Mac only", "because": because}
+            waiter = {"name": "tile nextest", "need": 1, "since": 100, "why": "Mac", "runs_on": "mac only", "because": because}
             with self.subTest(because=because):
                 html = str(self.page_expression("tooltipHtml('wait:fixture-wait-0', data)", {"read_at":200_000,"waiters":[waiter]}, walk=True))
                 grid = ElementTree.fromstring(html)
@@ -3773,7 +4050,7 @@ renderWalk = reading => { painted = reading; };
             "reserved":4, "counted":4, "queued":True, "keep_text":"full reservation", "progress":{
                 "kind":"NoProgress", "reason":"no counter"}}
         hover = self.page_expression("tipText('row:fixture-run-0', data)", {"read_at":200_000, "walk":[row]})
-        self.assertEqual(hover, ["fixture  running", ""])
+        self.assertEqual(hover, ["fixture  running", "Tokens  —"])
         self.assertNotIn("NaN", str(hover))
         testing = {**row, "progress": {"kind": "RowProgress", "phase": "testing", "done": 2, "total": 4,
                                        "unit": "tests", "percent": 50}}
@@ -4071,7 +4348,7 @@ renderWalk = reading => { painted = reading; };
     def test_captions_stay_plain_and_route_text_colors_marked_staff_parts(self) -> None:
         about = "Runs every test module"
         because = "Held by builder"
-        data = {"waiters": [{"name": "Compile", "unit": "", "about": about, "runs_on": "Mac",
+        data = {"waiters": [{"name": "Compile", "unit": "", "about": about, "runs_on": "mac",
             "kind": "build-step", "because": because, "because_parts": [
                 {"kind": "text", "text": "Held by "}, {"kind": "staff", "text": "builder"}]}]}
         body = str(self.page_expression("(()=>{" + self.role_setup()

@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from collections.abc import Generator
-from contextlib import AbstractContextManager, contextmanager
+from collections.abc import Generator, Iterable
+from contextlib import AbstractContextManager, contextmanager, redirect_stderr, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -22,7 +22,7 @@ import shlex
 import subprocess
 import sys
 from types import TracebackType
-from typing import TYPE_CHECKING, Callable, Protocol, cast
+from typing import TYPE_CHECKING, Callable, IO, Protocol, TextIO, cast
 import uuid
 
 
@@ -93,7 +93,8 @@ class PlacementConstraintBuilder(Protocol):
                  kind: placement.CommandKind,
                  command: tuple[str, ...], session: placement.SubmittingSession,
                  source_key: execution_identity.SourceIdentity, routing: target_config.Routing,
-                 selection: step_selection.TargetSelection, *, writes_tree: bool) -> placement.PlacementConstraints: ...
+                 selection: step_selection.TargetSelection, *, writes_tree: bool,
+                 gpu_test_targets: tuple[str, ...] = ()) -> placement.PlacementConstraints: ...
 
 
 def placement_constraint_builder() -> PlacementConstraintBuilder:
@@ -428,7 +429,7 @@ def _waits_for_live_service(request: wire.Request) -> bool:
 
 def _query(request: wire.ViewRequest | wire.ExplainRequest | wire.MineRequest | wire.PlacementRequest
            | wire.ClaimFailure | wire.ConsumePermission | wire.ExecutionReport | wire.PrerequisiteReport
-           | wire.CancelPlacement | wire.SettlementRequest
+           | wire.CancelPlacement | wire.SettlementRequest | wire.EndStepPlanRequest
            | status_wire.PlacementStatusRequest, *, wait_for_service: bool = True) -> wire.Reply:
     if wait_for_service and _waits_for_live_service(request):
         reply = _call(request, lambda _wait: None, report_refusal=False)
@@ -517,6 +518,11 @@ def _print_placement_status(episode: str, attempt: str) -> int:
 def request_placement(request: wire.PlacementRequest, *, report_refusal: bool = True
                       ) -> wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus:
     """Request a durable destination without selecting a fallback in the caller."""
+    from scripts.build_queue.admission_records import NoStepPlan
+
+    if (isinstance(request.plan, NoStepPlan) and isinstance(request.run, wire.RunIdentity)
+            and isinstance(request.purpose, placement.NormalStep)):
+        request = replace(request, plan=caller_step_plan())
     reply = _call(request, lambda _wait: None, report_refusal=report_refusal)
     if isinstance(reply, LeftQueue):
         raise _QueueLeft()
@@ -1764,17 +1770,16 @@ def wait_reasons(result: records.AdmissionWaitSnapshot) -> tuple[str, ...]:
     if isinstance(cause, records.MemoryPressure) and cause.condition == "some":
         return ("some memory pressure",)
     if isinstance(cause, records.BehindHead):
-        return (f"behind {snapshot_codec.select_queue_name(cause.head_name)}",)
+        return (records.blocking_waiter_text(snapshot_codec.select_queue_name(cause.head_name)),)
     if isinstance(cause, records.ReadyForAdmission):
         return ("admission refresh",)
     return (records.reason_phrase(cause, ()),)
 
 
-def blocking_waiter_text(place: str, label: str, need_gib: float) -> str:
-    """Show the blocking step's position and memory need."""
-    if place == "behind #1":
-        label = f"head {label} needs {need_gib:.1f} GiB"
-    return " · ".join(part for part in (place, label) if part)
+def memory_safety_floor_text(reserve: int) -> str:
+    from scripts.build_queue.admission_records import GIB
+
+    return f"memory safety floor ({reserve / GIB:.1f} GiB)"
 
 
 @dataclass(frozen=True)
@@ -1856,11 +1861,49 @@ class TeamRunsHint:
     run: wire.RunIdentity
 
     def __call__(self) -> list[str]:
+        from scripts.lint.memory_admit import gpu_floor_waits
+
         try:
-            waiting = view().view.waiting
+            reading = view()
         except (wire.AdmissionUnavailable, OSError, ValueError):
             return []
+        outside_line = gpu_floor_waits(reading)
+        waiting = tuple(step for step in reading.view.waiting if (step.pid, step.since) not in outside_line)
         return team_runs_lines(waiting, self.run)
+
+
+@dataclass(frozen=True)
+class TerminalOutput[Data: (str, bytes)]:
+    """Close the status line before a write to the terminal."""
+
+    stream: IO[Data]
+    end_status: Callable[[], None]
+
+    def write(self, data: Data) -> int:
+        if data:
+            self.end_status()
+        return self.stream.write(data)
+
+    def writelines(self, lines: Iterable[Data]) -> None:
+        for line in lines:
+            _ = self.write(line)
+
+    def fileno(self) -> int:
+        self.end_status()
+        return self.stream.fileno()
+
+    @property
+    def buffer(self) -> TerminalOutput[bytes]:
+        return TerminalOutput(cast(IO[bytes], getattr(self.stream, "buffer")), self.end_status)
+
+    def __getattr__(self, name: str) -> object:
+        return cast(object, getattr(self.stream, name))
+
+
+def _status_stderr() -> IO[str]:
+    """Give status updates access to stderr through the status line owner."""
+    stream = cast("TextIO | TerminalOutput[str]", sys.stderr)
+    return stream.stream if isinstance(stream, TerminalOutput) else stream
 
 
 @dataclass
@@ -1883,6 +1926,24 @@ class WaitOutput:
     team_hint: TeamRunsHint | NoTeamRunsHint = NO_TEAM_RUNS_HINT
     team_shown: bool = False
 
+    def terminal_stream(self, stream: TextIO) -> TextIO:
+        """Keep the stream interface and close the status line before writes."""
+        return cast(TextIO, cast(object, TerminalOutput(stream, self.end_status)))
+
+    @contextmanager
+    def placement_wait(self) -> Generator[None]:
+        """Keep the status line open only until output or the end of the placement wait."""
+        if not sys.stderr.isatty():
+            yield
+            return
+        stderr = self.terminal_stream(sys.stderr)
+        stdout = self.terminal_stream(sys.stdout) if sys.stdout.isatty() else sys.stdout
+        with redirect_stderr(stderr), redirect_stdout(stdout):
+            try:
+                yield
+            finally:
+                self.end_status()
+
     def retry_notices(self, notices: tuple[placement.ProviderRetryNotice, ...], *, placement_events: bool) -> None:
         for retry in notices:
             if retry.target not in self.announced_retries:
@@ -1892,7 +1953,6 @@ class WaitOutput:
                 if placement_events:
                     self.on_event("retry " + text)
                 else:
-                    self.end_status()
                     print(text, file=sys.stderr, flush=True)
                 self.announced_retries.add(retry.target)
 
@@ -1902,7 +1962,6 @@ class WaitOutput:
         for diagnostic in diagnostics:
             if diagnostic not in self.last_provider_diagnostics:
                 since = datetime.fromisoformat(diagnostic.since).astimezone(user_zone()).strftime("%H:%M")
-                self.end_status()
                 print(f"busy: {diagnostic.what} since {since}", file=sys.stderr)
                 self.on_event("provider " + json.dumps({"target": diagnostic.target, "what": diagnostic.what}, separators=(",", ":")))
         self.last_provider_diagnostics = diagnostics
@@ -1923,11 +1982,11 @@ class WaitOutput:
               and not self.announced_hana_image_stale):
             self.announced_hana_image_stale = True
             if first_hana_image_notice():
-                self.end_status()
                 print(placement.HANA_IMAGE_STALE, file=sys.stderr, flush=True)
 
     def resource_wait(self, reply: wire.PlacementResourceWait) -> None:
         from scripts.build_queue import placement
+        from scripts.build_queue.admission_records import aws_gate_state_text
 
         previous = self.last_resource
         changed = not isinstance(previous, wire.PlacementResourceWait) or (
@@ -1944,26 +2003,31 @@ class WaitOutput:
                       if isinstance(reply.holder, placement.ResourceHolderUnit) else {"kind": "none"})
             self.on_event("resource " + json.dumps({"resource": reply.resource, "reason": reply.reason,
                 "holder": holder}, separators=(",", ":")))
-            if self.local_reason:
-                self.status(f"waiting for {reply.resource}: {reply.reason}; runs on natedev: {self.local_reason}")
-            elif reply.reason == placement.MAC_OUTAGE_WAIT:
-                self.status(f"waiting for {reply.resource}: {reply.reason}")
+            aws = aws_gate_state_text(reply.aws_gate_refusal)
+            aws_changed = isinstance(previous, wire.PlacementResourceWait) and previous.aws_gate_refusal != reply.aws_gate_refusal
+            if (self.local_reason or aws or aws_changed
+                  or reply.reason in (placement.MAC_OUTAGE_WAIT, placement.HANA_GPU_RUN_LIMIT_WAIT)
+                  or (reply.resource, reply.reason) == ("mac", "busy")):
+                parts = (f"waiting for {reply.resource}: {reply.reason}", aws,
+                         f"runs on natedev: {self.local_reason}" if self.local_reason else "")
+                self.status("; ".join(part for part in parts if part))
         self.held = True
         self.last_resource = reply
 
     def status(self, text: str) -> None:
         """Print one wait status line; on a terminal, write it over the last status line."""
-        if sys.stderr.isatty():
-            print("\r\x1b[K" + text, end="", file=sys.stderr, flush=True)
+        stream = _status_stderr()
+        if stream.isatty():
+            print("\r\x1b[K" + text, end="", file=stream, flush=True)
             self.status_open = True
         else:
-            print(text, file=sys.stderr, flush=True)
+            print(text, file=stream, flush=True)
 
     def end_status(self) -> None:
         """End a status line that a terminal holds open, before other output."""
         if self.status_open:
-            print(file=sys.stderr, flush=True)
             self.status_open = False
+            print(file=_status_stderr(), flush=True)
 
     def __call__(self, reply: wire.Wait, *, since: float | None = None) -> None:
         from scripts.build_queue import admission_records as records
@@ -1994,9 +2058,15 @@ class WaitOutput:
             what = snapshot_codec.row_what(blocker.get("what", ""), blocker.get("step", ""))
             label = snapshot_codec.wait_line_name(blocker.get("unit", ""), blocker.get("session_name", ""),
                 blocker.get("folder", ""), what, fallback_name=cause.head_name)
-            reasons = (blocking_waiter_text(reply.text, label, blocker["need"] / records.GIB),)
+            # The service omits the free-memory phrase for a blocker in place one.
+            phrase = snapshot.blocker_phrase or (records.FREE_MEMORY_WAIT if reply.text == "behind #1" else "")
+            reasons = (records.blocking_waiter_text(label, phrase),)
         else:
             reasons = wait_reasons(snapshot)
+        floor = ""
+        if isinstance(cause, records.NeedsMemory) and cause.reserve > 0 and cause.free < cause.need + cause.reserve:
+            floor = memory_safety_floor_text(cause.reserve)
+            reasons = (floor,) if reply.position == 0 else (*reasons, floor)
         behind = isinstance(cause, records.BehindHead)
         if first:
             self.held = True
@@ -2008,9 +2078,11 @@ class WaitOutput:
                        {"kind": "unit", "unit": holder.unit} if isinstance(holder, records.UnitHolder) else {"kind": "none"})
             self.on_event("holder " + json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
             self.last_holder = reply.snapshot.holder
-        if not first and reasons == self.last_reasons and reply.position == self.last_position:
+        aws = records.aws_gate_state_text(snapshot.aws_gate_refusal)
+        reported_reasons = (*reasons, aws) if aws else reasons
+        if not first and reported_reasons == self.last_reasons and reply.position == self.last_position:
             return
-        self.last_reasons, self.last_position = reasons, reply.position
+        self.last_reasons, self.last_position = reported_reasons, reply.position
         if first:
             arrival = CLOCK.now() if since is None else since
             prefix = "waiting for memory since " + datetime.fromtimestamp(arrival, user_zone()).strftime("%H:%M %Z")
@@ -2024,10 +2096,12 @@ class WaitOutput:
             if isinstance(snapshot.head_reason, records.HeadAdmissionStatus) else
             records.pressure_text(snapshot.decision.pressure)
             if isinstance(snapshot.decision.pressure, records.MemoryPressure) else "reason: " + "; ".join(reasons))
+        if floor and isinstance(snapshot.head_reason, records.HeadAdmissionStatus):
+            reason += " · " + floor
         head = (f"head {snapshot_codec.select_queue_name(snapshot.head_label)} needs {snapshot.head_need / records.GIB:.1f} GiB"
                 if not behind and snapshot.head_need and reply.position != 1 else "")
         parts = (place, f"{subject} needs {snapshot.peak.bytes / records.GIB:.1f} GiB",
-                 f"{snapshot.available / records.GIB:.1f} GiB free", reason, head,
+                 f"{snapshot.available / records.GIB:.1f} GiB free", reason, head, aws,
                  f"runs on natedev: {self.local_reason}" if self.local_reason else "",
                  "/build:page shows the detail" if first else "")
         self.status(f"{prefix}: " + "; ".join(part for part in parts if part))
@@ -2045,6 +2119,7 @@ class WaitOutput:
         return int(self.elapsed_memory_seconds + (CLOCK.monotonic() if at is None else at) - self.started)
 
     def finished(self, *, left: bool = False, placement_events: bool = False) -> None:
+        self.end_status()
         if not self.held:
             return
         if isinstance(self.last_resource, wire.PlacementResourceWait):
@@ -2055,7 +2130,6 @@ class WaitOutput:
             seconds = self.elapsed_seconds()
             text = (f"another machine is free after {seconds // 60} min {seconds % 60} s: leaving the memory wait" if left else
                     f"memory free after {seconds // 60} min {seconds % 60} s: starting")
-        self.end_status()
         if left and placement_events:
             self.on_event("left " + text)
         else:
@@ -2126,6 +2200,41 @@ def verify_call() -> records.VerifyStep:
     return records.NotVerifyCall()
 
 
+STEP_PLAN_ENV = "BUILDLOG_STEP_PLAN"
+STEP_PLAN: ContextVar[records.StepPlan] = ContextVar("step_plan")
+
+
+def caller_step_plan() -> records.StepPlan | records.NoStepPlan:
+    from scripts.build_queue.admission_records import NoStepPlan, StepPlan
+
+    try:
+        return STEP_PLAN.get()
+    except LookupError:
+        pass
+    if value := os.environ.get(STEP_PLAN_ENV):
+        number, _, count = value.partition("/")
+        return StepPlan(int(number), int(count))
+    return NoStepPlan()
+
+
+@contextmanager
+def declared_step(plan: records.StepPlan) -> Generator[None]:
+    token = STEP_PLAN.set(plan)
+    try:
+        yield
+    finally:
+        STEP_PLAN.reset(token)
+
+
+def end_step_plan(run: wire.RunIdentity) -> None:
+    """Tell the service that the caller has no more steps."""
+    try:
+        _ = _query(wire.EndStepPlanRequest(run), wait_for_service=False)
+    except (OSError, ValueError, conf.Unusable, wire.AdmissionUnavailable):
+        # A service from before step plans has no planned hold.
+        pass
+
+
 def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sidecar: str,
                  episode: str, profile: records.InferFromArgv | wire.Profile | InferProfileAtUse = INFER_PROFILE_AT_USE,
                  *, run: wire.RunIdentity | wire.NoRun = wire.NO_RUN
@@ -2135,9 +2244,12 @@ def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sid
 
     if isinstance(run, wire.NoRun):
         run = parse_run_identity(os.environ.get("BUILDLOG_RUN", ""))
+    plan = caller_step_plan()
+    if isinstance(run, wire.NoRun) and isinstance(plan, records.StepPlan) and sys.platform != "darwin":
+        run = wire.RunIdentity(owner.pid, owner.start_time)
     if isinstance(profile, InferProfileAtUse):
         profile = records.INFER_FROM_ARGV
-    config = records.read_memory_config()
+    config = records.read_memory_config(registry=records.StepRequestWithoutLocalLanes())
     estimate = step_estimator.step_estimate(argv, cwd, profile, lambda: datetime.fromtimestamp(CLOCK.now(), UTC),
                                   store.root(), config.policy, first_peak_bytes=config.program_first_peaks["cargo"],
                                   build_history_generation=lambda: build_history_generation(config))
@@ -2155,7 +2267,7 @@ def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sid
         identity,
         records.CallRecord(call) if call else records.NoCallRecord(), width_value_typed, estimate.profile,
         isinstance(estimate.cache, records.FreshTest), float(os.environ.get("BUILDLOG_MEM_TOKEN_BACK_AT", "0")), run,
-        route=records.direct_cargo_route(), session=owning_session.owning_session())
+        route=records.direct_cargo_route(), session=owning_session.owning_session(), plan=plan)
 
 
 def write_shell_grant(path: Path, grant: wire.Admitted | wire.LaunchAdmitted, elapsed: int) -> None:
@@ -2272,6 +2384,8 @@ class ClientArguments(argparse.Namespace):
     kind: str = ""
     source_key: str = ""
     target: str = ""
+    gpu_test_targets: str = ""
+    region: str = ""
     run: str = ""
     parent_episode: str = ""
     call_started: float = 0.0
@@ -2341,6 +2455,11 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 
         step_argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+        placement_argv = tuple(step_argv)
+        if args.target == "hana-gpu" and placement_argv[:2] in (
+            ("env", "HANA_GPU_TEST_MODE=only"), ("env", "HANA_GPU_TEST_MODE=none"),
+        ):
+            step_argv = step_argv[2:]
         episode = args.episode or f"{args.pid}-{start}-{args.source_key}"
         if placement_wait_state.exists():
             try:
@@ -2404,11 +2523,17 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             kind = "lint"
         builder = placement_constraint_builder()
         constraints = builder(Path(args.repo_root or os.getcwd()), args.package,
-            cast(placement.CommandKind, kind), tuple(step_argv), session,
+            cast(placement.CommandKind, kind), placement_argv, session,
             execution_identity.SourceKeyKnown(args.source_key) if args.source_key else execution_identity.SourceKeyUnavailable("source key is unavailable"),
             routing, selection,
-            writes_tree=args.writes_tree)
+            writes_tree=args.writes_tree, gpu_test_targets=tuple(args.gpu_test_targets.split()))
+        if args.gpu_test_targets and not constraints.candidates:
+            raise ValueError("No configured candidate matches gpu_test_targets")
         constraints = replace(constraints, cargo_folder=cargo_folder)
+        if args.target == "hana-gpu" and args.region:
+            from scripts.aws_target.gate_pin import gate_pin
+
+            constraints = replace(constraints, hana_gpu_region=gate_pin("", args.region).region)
         if args.mac_only and not args.writes_tree:
             constraints = replace(constraints, selection=placement.MacOnlyHost())
         prerequisite = (placement.TokenRequired(placement.TokenReadinessUnchecked())
@@ -2416,7 +2541,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                         token_prerequisite(args.token) if args.token in TOKEN_REQUIRED_CHOICES else
                         placement.TokenHeld() if args.token == "held" else placement.TokenNotRequired())
         request = wire.PlacementRequest(episode, owner, args.since, local.profile, constraints,
-            identity=identity, run=local.run,
+            identity=identity, run=local.run, plan=local.plan if not args.parent_episode else records.NoStepPlan(),
             local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
                 local.test_width, local.fresh_test, local.token_back_at,
                 memory_kill_retry=args.memory_kill_retry), prerequisite=prerequisite,
@@ -2435,60 +2560,64 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             write_text_atomic(args.request_file, wire.encode_request(request), new_file_mode=0o600)
             return 0
         report_refusal = not args.pinned_refusals
-        if already_queued:
-            _ = report_prerequisite(wire.PrerequisiteReport(uuid.uuid4().hex, episode, owner, prerequisite),
-                                    unit=identity.unit, report_refusal=report_refusal)
-        while True:
-            answer = request_placement(request, report_refusal=report_refusal)
-            output.placement_notices(answer, placement_events=args.wait_events)
-            if isinstance(answer, wire.PlacementWait) and isinstance(answer.wait, wire.Wait):
+        with output.placement_wait():
+            if already_queued:
                 _ = report_prerequisite(wire.PrerequisiteReport(uuid.uuid4().hex, episode, owner, prerequisite),
                                         unit=identity.unit, report_refusal=report_refusal)
+            while True:
                 answer = request_placement(request, report_refusal=report_refusal)
+                if isinstance(answer, wire.PlacementWait) and isinstance(answer.wait, wire.Wait):
+                    output.placement_notices(answer, placement_events=args.wait_events)
+                    _ = report_prerequisite(wire.PrerequisiteReport(uuid.uuid4().hex, episode, owner, prerequisite),
+                                            unit=identity.unit, report_refusal=report_refusal)
+                    answer = request_placement(request, report_refusal=report_refusal)
+                if not isinstance(answer, wire.PlacementWait):
+                    break
                 output.placement_notices(answer, placement_events=args.wait_events)
-            if not isinstance(answer, wire.PlacementWait):
-                break
-            if _leave_queue():
-                _ = cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, episode, owner,
-                    "the caller left before placement"), unit=identity.unit)
-                finished_elapsed = output.elapsed_seconds()
-                raise _QueueLeft()
-            # The first pass only lets a free remote target take the step; it is no memory wait.
-            token_check = (isinstance(prerequisite, placement.TokenRequired)
-                           and isinstance(prerequisite.readiness, placement.TokenReadinessUnchecked))
-            if isinstance(answer.wait, wire.Wait) and not token_check:
-                output(answer.wait, since=answer.since)
-                last_wait = answer.wait
-            elif isinstance(answer.wait, wire.PlacementResourceWait):
-                output.resource_wait(answer.wait)
-                last_wait = answer.wait
-            sampled_at = CLOCK.monotonic()
-            if last_wait is not None:
-                notice = PlacementWaitNotice(output.started, output.last_reasons,
-                    output.last_position, last_wait, output.elapsed_memory_seconds, output.last_provider_diagnostics,
-                    sampled_at=sampled_at, episode=episode)
-                write_text_atomic(placement_wait_state, wire.encode_record(notice), new_file_mode=0o600)
-            if isinstance(answer.wait, wire.Wait):
-                cause = answer.wait.reason
-                if isinstance(cause, records.HeadAdmissionStatus):
-                    cause = cause.cause
-                if isinstance(cause, records.EstimateExpired):
-                    local = cast(wire.AdmitRequest, _refreshed(local, refresh_local))
-                    request = replace(request, profile=local.profile,
-                        local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
-                            local.test_width, local.fresh_test, local.token_back_at,
-                            memory_kill_retry=args.memory_kill_retry))
-                    continue
-            if args.once:
-                if answer.eligibility:
-                    write_text_atomic(queued_episode_state, wire.encode_record(QueuedPlacementEpisode(episode)),
-                                      new_file_mode=0o600)
-                keep_wait = True
-                if not args.wait_events:
-                    print(wire.encode_reply(answer), end="")
-                finished_elapsed = output.elapsed_seconds(at=sampled_at)
-                return 78
-            CLOCK.sleep(records.read_memory_config().waiting_pass_seconds)
+                if _leave_queue():
+                    _ = cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, episode, owner,
+                        "the caller left before placement"), unit=identity.unit)
+                    finished_elapsed = output.elapsed_seconds()
+                    raise _QueueLeft()
+                # The first pass only lets a free remote target take the step; it is no memory wait.
+                token_check = (isinstance(prerequisite, placement.TokenRequired)
+                               and isinstance(prerequisite.readiness, placement.TokenReadinessUnchecked))
+                if isinstance(answer.wait, wire.Wait) and not token_check:
+                    output(answer.wait, since=answer.since)
+                    last_wait = answer.wait
+                elif isinstance(answer.wait, wire.PlacementResourceWait):
+                    output.resource_wait(answer.wait)
+                    last_wait = answer.wait
+                sampled_at = CLOCK.monotonic()
+                if last_wait is not None:
+                    notice = PlacementWaitNotice(output.started, output.last_reasons,
+                        output.last_position, last_wait, output.elapsed_memory_seconds, output.last_provider_diagnostics,
+                        sampled_at=sampled_at, episode=episode)
+                    write_text_atomic(placement_wait_state, wire.encode_record(notice), new_file_mode=0o600)
+                if isinstance(answer.wait, wire.Wait):
+                    cause = answer.wait.reason
+                    if isinstance(cause, records.HeadAdmissionStatus):
+                        cause = cause.cause
+                    if isinstance(cause, records.EstimateExpired):
+                        local = cast(wire.AdmitRequest, _refreshed(local, refresh_local))
+                        request = replace(request, profile=local.profile,
+                            local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
+                                local.test_width, local.fresh_test, local.token_back_at,
+                                memory_kill_retry=args.memory_kill_retry))
+                        continue
+                if args.once:
+                    if answer.eligibility:
+                        write_text_atomic(queued_episode_state, wire.encode_record(QueuedPlacementEpisode(episode)),
+                                          new_file_mode=0o600)
+                    keep_wait = True
+                    finished_elapsed = output.elapsed_seconds(at=sampled_at)
+                    break
+                CLOCK.sleep(records.read_memory_config().waiting_pass_seconds)
+        if isinstance(answer, wire.PlacementWait):
+            if not args.wait_events:
+                print(wire.encode_reply(answer), end="")
+            return 78
+        output.placement_notices(answer, placement_events=args.wait_events)
         finished_elapsed = output.elapsed_seconds()
         if isinstance(answer, wire.DispatchStatus):
             reason = answer.state.reason if isinstance(answer.state, placement.ClosedAssignment) else answer.reason
@@ -2538,6 +2667,8 @@ def main(argv: list[str] | None = None) -> int:
     subcommands = parser.add_subparsers(dest="command", required=True)
     for name in ("view", "explain", "down-alert", "code-version", "check-nested"):
         _ = subcommands.add_parser(name)
+    end_plan_parser = subcommands.add_parser("end-step-plan")
+    _ = end_plan_parser.add_argument("--run", default="")
     status_parser = subcommands.add_parser("placement-status")
     _ = status_parser.add_argument("--episode", required=True)
     _ = status_parser.add_argument("--attempt", required=True)
@@ -2545,6 +2676,8 @@ def main(argv: list[str] | None = None) -> int:
     placement_parser = subcommands.add_parser("place-step")
     for name in ("episode", "repo-root", "package", "kind", "source-key", "target", "session-id", "run", "sidecar", "parent-episode"):
         _ = placement_parser.add_argument("--" + name, default="")
+    _ = placement_parser.add_argument("--region", default="")
+    _ = placement_parser.add_argument("--gpu-test-targets", default="")
     _ = placement_parser.add_argument("--cargo-folder", type=Path)
     _ = placement_parser.add_argument("--pid", type=int, default=os.getppid())
     _ = placement_parser.add_argument("--since", type=float, required=True)
@@ -2606,6 +2739,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
     if args.command == "code-version":
         print(LOADED_ADMISSION_CODE_VERSION)
+        return 0
+    if args.command == "end-step-plan":
+        if isinstance(run := parse_run_identity(args.run), wire.RunIdentity):
+            end_step_plan(run)
         return 0
     output = WaitOutput(on_event=(lambda event: print(event, flush=True))
                         if args.wait_events else lambda _event: None)

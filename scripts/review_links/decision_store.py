@@ -83,12 +83,12 @@ def _prepare_content_check(item: review_items.ReviewItem) -> Callable[[], None]:
     return check
 
 
-def prepare_answer(item: review_items.ReviewItem, words: str, who: str) -> Callable[[], bool]:
+def prepare_answer(item: review_items.ReviewItem, who: str) -> Callable[[str], bool]:
     """Capture the unnumbered proposal before review and return the function that saves the answer."""
     check_content = _prepare_content_check(item)
-    line = 'Answer: '+words
 
-    def save() -> bool:
+    def save(words: str) -> bool:
+        line = 'Answer: '+words
         if stored_mark(item) != ReviewMark.WAITING:
             if item.log and item.log[-1].words == line:
                 return False

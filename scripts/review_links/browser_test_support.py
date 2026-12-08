@@ -793,7 +793,6 @@ STATUS_PAGES = (
     ("aws", "AWS", "cloud", "AWS", 3900),
     ("aws_machines", "AWS Machines", "server", "AWS Machines", 3900),
     ("builds", "Builds", "hammer", "Builds", 15),
-    ("delivered", "Delivered", "package-check", "Delivered", 45),
     ("disks", "Disks", "hard-drive", "Disks", 600),
     ("images", "Mockups", "image", "Mockups", 45),
     ("list", "List", "list-checks", "The List", 45),

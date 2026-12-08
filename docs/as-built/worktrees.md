@@ -24,6 +24,37 @@ If worktree setup fails, the checkout stays for review.
 
 Worktree creation releases its source lease before it prepares the target link and calls `write_record()`.
 
+## Finish
+
+`worktrees.py finish <path>` ends a phase worktree after its merge reaches main.
+It runs every check before the first removal, so a refusal changes nothing:
+
+- the checkout has no uncommitted or untracked file;
+- the checkout has no ignored file that no build or tool makes again. Only `__pycache__`, `.pytest_cache`, `.direnv` and the `target` link are made again;
+- the landed-record checks of `end_landed` pass, except the keep of a tree with no work of its own;
+- each local, origin and push tip of the branch is on the origin `main` tip;
+- `origin_retention` and `branch_keep_reason` permit the branch delete;
+- the process scan of `finished_worktrees.py` finds no process in the checkout;
+- the build output locks are free.
+
+Then it runs `git worktree remove` under the checkout publication names and the move lock.
+`finished_output.remove_finished_output` removes the build output.
+`finish_absent_record` checks the branch again and deletes the origin branch, the local branch and its config.
+A rerun after a stop continues from the first part that is still present.
+
+| Exit | Meaning | Next step |
+| --- | --- | --- |
+| 0 | The checkout, the output and both branches are gone. | None. |
+| 1 | The printed reason keeps the worktree. | Fix the cause, then run finish again. |
+| 3 | A pushed branch is not on main. | Send the line to bob through the showrunner. |
+| 4 | The checkout has uncommitted work or ignored files that only it holds. | Ask nate what to do with it. |
+
+`worktrees.py make` and `make_worktree.sh` refuse a new worktree while the unit has an idle worktree.
+An idle worktree is on the local `origin/main` history, clean and free of processes.
+The refusal prints one finish command for each idle worktree.
+
+## Remove
+
 `worktrees.py remove <path>` reports the checkout and its assigned output.
 Use `--repo WORD` to select the repository. The command uses the checkout at `<path>` by default.
 Give the checkout root. The command refuses main checkouts, including submodule main checkouts.

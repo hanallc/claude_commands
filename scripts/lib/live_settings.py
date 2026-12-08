@@ -14,14 +14,15 @@ import json
 import os
 import platform
 from pathlib import Path, PurePosixPath
+import re
 import shlex
-import subprocess
 import sys
 import tempfile
 from typing import Literal, NamedTuple
 
 from scripts.lib import conf, mac_wake, main_publish, main_push_lock, models_registry
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.main_publish import start_readers as start_readers
 from scripts.lib.waiting_rows import (
     CLI_TIER_LIMIT, NAMED_ROWS, ORDER_PATH, AcceptedSave, LockedJournal, SaveAction, SaveOrders,
     WaitingChange as WaitingChange, append_setting, apply_move, check_move, cli_tier_key, cli_tier_text, git,
@@ -118,7 +119,7 @@ def editable_setting(stem: str, key: str, value: str, *, accepted: bool = False,
         if host := model_color_host(key):
             raise conf.Unusable(f"{stem}: {key}: .{host} is a host override, not a model color")
         settings = conf.settings(conf.path(stem).read_text(encoding="utf-8"))
-        if (key not in settings and conf.host_override(stem, settings, key) is None
+        if (key not in settings and conf.host_override(settings, key) is None
                 and conf.full_model_color_key(stem, key) and (accepted or model_color_key(stem, key))):
             if not model_color_value(value):
                 raise conf.Unusable(f"{stem}: {key}: use a color in #rrggbb format")
@@ -175,7 +176,7 @@ def _editable_change(change: WaitingChange) -> ExistingSetting | NewModelColor |
     model_key = key.removesuffix(".service_tier") + ".model"
     if model_key not in settings:
         raise conf.Unusable(f"{stem}.{key}: {model_key} is missing")
-    if override := conf.host_override(source, settings, key):
+    if override := conf.host_override(settings, key):
         raise conf.Unusable(f"{stem}.{key}: {override} is a host override")
     setting = settings.get(key)
     if change.action == SaveAction.SET:
@@ -246,6 +247,7 @@ def stage_credit_use(label: str, enabled: bool, *,
 
 def _record_save(pending: LockedJournal, change: WaitingChange,
                  setting: ExistingSetting | NewModelColor | NamedRow | CliTierSetting) -> StagedSave:
+    """Record and apply a validated row change under the journal lock."""
     stem, key, value = change.stem, change.key, change.value
     order = pending.last_order + 1
     _ = pending.accept(stem, key, AcceptedSave(order, value, action=change.action))
@@ -424,27 +426,46 @@ def write_mac(stem: str, key: str, value: str, *, order: int) -> str | MacWriteS
     return f"mac: live now: {key}={value}"
 
 
-def start_readers(stem: str) -> list[str]:
-    """Run each notes part that reads this file now, in its own session; do not wait for it."""
-    pairs = (pair.partition(":") for pair in conf.read_or_repository("live_settings").words("readers"))
-    job = Path(__file__).resolve().parents[1] / "maintenance/agent_notes_job.py"
-    lines: list[str] = []
-    for part in (part for file, _, part in pairs if file == stem):
-        _ = subprocess.Popen([str(Path(__file__).resolve().parent / "py"), str(job), "--now", part],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=True)
-        lines.append(f"started now: the {part} pass")
-    return lines
-
-
 def _seconds(key: str) -> int:
     return conf.read_or_repository("live_settings").whole(key)
+
+
+def _edit_cli_family(family: str, reason: str, *, apply: bool, sweep: bool) -> bool:
+    path = conf.path("cli")
+    with ExitStack() as stack:
+        pending = None
+        if apply:
+            checkout = main_publish.checkout_of(path)
+            pending = stack.enter_context(locked_journal(journal_path()))
+            pending.restore(checkout, "HEAD")
+        settings = conf.settings(live_text(path) or "")
+        keys = [key for key in settings
+                if key == "family" or (sweep and re.fullmatch(r"[a-z][a-z0-9_]*\.family", key))]
+        if not keys:
+            raise ValueError(f"{path}: family: exact stored key is missing")
+        if pending is None:
+            return False
+        changed = False
+        for key in keys:
+            setting = settings[key]
+            if setting.value == family:
+                continue
+            message = f"tune(cli): {key} {setting.value} -> {family}\n\n{reason}"
+            change = WaitingChange("cli", key, family, message)
+            _ = _record_save(pending, change, ExistingSetting(setting.line, setting.value))
+            changed = True
+        return changed
 
 
 def _cli_edit(command: str, action_word: str, reason: str, *rows: str) -> int:
     action = SaveAction(action_word)
     if len(rows) < 2 or len(rows) % 2:
         raise ValueError("CLI changes need key and value pairs")
+    family_edit = rows[0] in ("family", "family-sweep")
+    changed = False
+    if family_edit:
+        changed = _edit_cli_family(rows[1], reason, apply=command == "cli-save", sweep=rows[0] == "family-sweep")
+        rows = rows[2:]
     changes = [WaitingChange("cli", key, value, "", action=action)
                for key, value in zip(rows[::2], rows[1::2], strict=True)]
     if command == "cli-check":
@@ -453,8 +474,10 @@ def _cli_edit(command: str, action_word: str, reason: str, *rows: str) -> int:
         return 0
     for change in changes:
         value_label = change.value if change.action == SaveAction.SET else "inherit"
-        _ = stage_save(change, describe=lambda old: f"tune(cli): {change.key} {old} -> {value_label}\n\n{reason}")
-    print("main: waiting; the next merge or the notes timer adds this row")
+        saved = stage_save(change, describe=lambda old: f"tune(cli): {change.key} {old} -> {value_label}\n\n{reason}")
+        changed = isinstance(saved, StagedSave) or changed
+    if changed or not family_edit:
+        print("main: waiting; the next merge or the notes timer adds this row")
     return 0
 
 

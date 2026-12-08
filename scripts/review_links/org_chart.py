@@ -93,7 +93,8 @@ def chart(members: staff.StaffSnapshot, item_count: Callable[[staff.StaffId], in
     map_rows = {key.lower(): value.lower() for key, value in conf.read_or_repository(producer_map.STEM).values().items()}
 
     def person(row: staff.StaffRow) -> Person:
-        return Person(row, item_count(row.id))
+        current = page_frame.owner_row(members, row.id) or row
+        return Person(current, item_count(current.id))
 
     def producer_of(identity: staff.StaffId) -> staff.StaffId | NoProducer:
         # Use the nearest assignment, even if its producer no longer has a column.
@@ -121,7 +122,7 @@ def chart(members: staff.StaffSnapshot, item_count: Callable[[staff.StaffId], in
         groups = units.get(lead.id, {})
         own_producer = producer_of(lead.id)
         if own_producer is not NoProducer.COLUMN or not groups:
-            groups.setdefault(own_producer, [])
+            _ = groups.setdefault(own_producer, [])
         for key, members_in_column in groups.items():
             teams.setdefault(key, []).append(Team(person(lead), tuple(sorted(members_in_column, key=_rank))))
     # morty, Dec 1 17:45: the columns use the order of the producer tabs of the List view.
@@ -201,10 +202,10 @@ class QueueContext:
 
 def _pills(row: QueueItem, item: the_list.ListItem | None, today: datetime) -> str:
     pills: list[str] = []
-    if row["mark"]:
-        tone = list_page.MARK_TONES[the_list.ItemMark(row["mark"])]
-        pills.append(f'<span class="list-state {tone}">{html.escape(row["mark"])}</span>')
-    if row["mark"] != the_list.ItemMark.NEW_ANSWER and item is not None and the_list.unread_answer_ids(item):
+    if (word := row["mark"]) is not None and word in the_list.ItemMark:
+        mark = the_list.ItemMark(word)
+        pills.append(f'<span class="list-state {list_page.MARK_TONES[mark]}">{mark.value}</span>')
+    if word != the_list.ItemMark.NEW_ANSWER and item is not None and the_list.unread_answer_ids(item):
         pills.append('<span class="list-state state-working">New answer</span>')
     if item is not None and the_list.parking_active(item.parked_until, today):
         pills.append('<span class="list-state muted">Parked</span>')
@@ -229,7 +230,8 @@ def _row_html(row: QueueItem, context: QueueContext) -> str:
         number_html, producer, kind = f'<span class="org-num">#{number}</span>', '<span class="org-by"></span>', ''
     end = ''
     if row["state"] == "Working" and item is not None:
-        end = f'<span class="org-eta">{html.escape(list_page.eta_cell_text(item.eta, context.today))}</span>'
+        eta = list_page.item_eta_text(item, context.today)
+        end = f'<span class="org-eta">{html.escape(eta)}</span>'
     elif row["state"] == "New" and entry is not None:
         end = ''.join(f'<button type="button" data-org-action="{action}">{label}</button>' for action, label in (
             ("queue-bottom", "Bottom of queue"), ("queue-top", "Top of queue"), ("queue-start", "Start now")))
@@ -295,11 +297,11 @@ def fragment(root: Path, open_id: str) -> str:
     return body
 
 
-def _start_words(item: the_list.ListItem, dated: bool) -> str:
+def _start_words(keeper: staff.StaffId, item: the_list.ListItem, dated: bool) -> str:
     if dated:
         return f"Studio: nate started item {item.number} from your queue."
-    return (f"Studio: nate started item {item.number} from your queue. It has no time yet."
-            + f" Give it an ETA: the_list.py update {item.id} --eta <time>.")
+    return (f"Studio: nate started item {item.number} from your queue. No ETA yet."
+            + f" Give it an ETA: `{the_list.start_eta_command(keeper, item.id)}`.")
 
 
 def save(root: Path, body: str) -> review_actions.ListFeedbackDelivery | change_page.NoMessageDelivery:
@@ -321,14 +323,13 @@ def save(root: Path, body: str) -> review_actions.ListFeedbackDelivery | change_
     if action != "queue-start":
         raise the_list.ListError("Use a button of the queue view.")
     item = the_list.load(keeper, identity)
-    # morty, Dec 1: Start now is one click. An item with no date starts with "No time yet"; its owner gives the time.
-    undated = the_list.working_without_person(item)
-    changes: the_list.ItemChanges = {"eta": the_list.EtaStatus.NO_TIME_YET} if undated else {}
+    undated = item.eta is the_list.EtaStatus.NO_ETA_YET or the_list.working_without_person(item)
+    changes: the_list.ItemChanges = {"eta": the_list.EtaStatus.NO_ETA_YET} if undated else {}
     started = the_list.start_item(keeper, identity, changes, source=the_list.PAGE_SOURCE)
     if isinstance(started.owner, the_list.UnassignedOwner):
         return change_page.NoMessageDelivery()
     feedback = the_list.save_feedback(keeper, identity, the_list.PageFeedback(
-        address.request, _start_words(started, not undated), recipient=started.owner,
+        address.request, _start_words(keeper, started, not undated), recipient=started.owner,
         origin=the_list.PageNoticeOrigin.STUDIO))
     if feedback.state != "pending":
         return change_page.NoMessageDelivery()

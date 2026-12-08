@@ -1040,10 +1040,15 @@ class ProcessUseTests(TmpSweepCase):
         fake_process(process / "task", 18, fds=(held,))
         (process / "task/18/root").symlink_to("/")
 
-        with mock.patch.object(tmp_sweep, "_kcmp_syscall") as kcmp:
-            uses = tmp_sweep.process_paths(str(self.proc), str(self.tmp))
-        kcmp.assert_not_called()
-        self.assertEqual(uses, tmp_sweep.ProcessUsesKnown([(held, 17, tmp_sweep.HOLDS_FILE)] * 2))
+        for descriptors, count in (
+            (tmp_sweep.NoWorkerDescriptors.NONE, 2),
+            (tmp_sweep.WorkerRemovalDescriptors(17, frozenset({0})), 1),
+        ):
+            with (self.subTest(descriptors=descriptors),
+                  mock.patch.object(tmp_sweep, "_kcmp_syscall", return_value=None) as kcmp):
+                uses = tmp_sweep.process_paths(str(self.proc), str(self.tmp), worker_fds=descriptors)
+            kcmp.assert_not_called()
+            self.assertEqual(uses, tmp_sweep.ProcessUsesKnown([(held, 17, tmp_sweep.HOLDS_FILE)] * count))
 
     def test_process_scan_reports_a_cwd_link_owned_by_another_user(self) -> None:
         fake_caller_capabilities(self.proc)
@@ -1157,6 +1162,39 @@ class ProcessUseTests(TmpSweepCase):
         self.assertEqual(used, tmp_sweep.ProcessUsesKnown(
             [], unreadable_cwd_pids=(17,), kernel_hidden=(tmp_sweep.KernelHiddenProcess(17, "fixture-capable"),)))
 
+    def test_removal_scan_is_complete_beside_system_and_capable_processes(self) -> None:
+        fake_caller_capabilities(self.proc, 0b1010)
+        system = 17
+        fake_process(self.proc, system, cwd=str(self.tmp))
+        other = os.geteuid() + 1
+        _ = (self.proc / str(system) / "status").write_text(
+            f"State:\tS\nUid:\t{other}\t{other}\t{other}\t{other}\nCapPrm:\t0\nThreads:\t1\n")
+        capable = 18
+        fake_process(self.proc, capable, cwd=str(self.tmp))
+        fake_process_status(self.proc / str(capable), "S", capabilities=0b0011)
+        _ = (self.proc / str(capable) / "comm").write_text("fixture-capable\n")
+        user = 19
+        fake_process(self.proc, user, cwd=str(self.tmp / "other"))
+        fake_process_status(self.proc / str(user), "S")
+        read_link = os.readlink
+        hidden = tuple(os.fsencode(self.proc / str(pid)) + b"/" for pid in (system, capable))
+
+        def denied(path: AnyStr) -> AnyStr:
+            if os.fsencode(path).startswith(hidden):
+                raise PermissionError(EACCES, "denied")
+            return read_link(path)
+
+        with (mock.patch.object(tmp_sweep, "PROC_DIR", str(self.proc)), mock.patch.object(sys, "platform", "linux"),
+              mock.patch.object(os, "readlink", side_effect=denied)):
+            self.assertEqual(tmp_sweep.process_scan_failure(tmp_sweep.process_paths(str(self.proc), str(self.tmp))),
+                             tmp_sweep.PROCESS_SCAN_INCOMPLETE)
+            uses = tmp_sweep.removal_process_paths(str(self.tmp / "folder"))
+        self.assertEqual(uses, tmp_sweep.ProcessUsesKnown(
+            [], unreadable_cwd_pids=(capable,), kernel_hidden=(tmp_sweep.KernelHiddenProcess(capable, "fixture-capable"),)))
+        self.assertEqual(tmp_sweep.removal_process_scan_failure(uses), "")
+        self.assertEqual(tmp_sweep.removal_process_scan_failure(
+            tmp_sweep.ProcessUsesKnown([], unreadable_cwd_pids=(user,))), tmp_sweep.PROCESS_SCAN_INCOMPLETE)
+
     def test_process_scan_distinguishes_denied_paths_from_vanished_paths(self) -> None:
         fake_caller_capabilities(self.proc, 0b1010)
         fake_process(self.proc, 17)
@@ -1204,6 +1242,23 @@ class ProcessUseTests(TmpSweepCase):
             used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
         self.assertEqual(used, tmp_sweep.ProcessUsesKnown([], unreadable_process_pids=(17, 18, 20)))
 
+    def test_a_descriptor_that_closes_during_the_scan_keeps_the_scan_complete(self) -> None:
+        fake_caller_capabilities(self.proc)
+        fake_process(self.proc, 17, fds=(str(self.tmp / "other"), str(self.tmp / "held")))
+        fake_process_status(self.proc / "17", "S")
+        readlink = os.readlink
+        closing = os.fsencode(self.proc / "17/fd/0")
+
+        def close_descriptor(path: bytes) -> bytes:
+            if path == closing:
+                (self.proc / "17/fd/0").unlink()
+                raise FileNotFoundError("the descriptor closed")
+            return readlink(path)
+
+        with mock.patch.object(os, "readlink", side_effect=close_descriptor):
+            used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+        self.assertEqual(used, tmp_sweep.ProcessUsesKnown([(str(self.tmp / "held"), 17, tmp_sweep.HOLDS_FILE)]))
+
     def test_worker_removal_descriptors_are_ignored_only_for_the_worker(self) -> None:
         fake_caller_capabilities(self.proc)
         held = str(self.tmp / "held")
@@ -1215,6 +1270,29 @@ class ProcessUseTests(TmpSweepCase):
             worker_fds=tmp_sweep.WorkerRemovalDescriptors(17, frozenset((0,))),
         )
         self.assertEqual(used, tmp_sweep.ProcessUsesKnown([(held, 18, tmp_sweep.HOLDS_FILE)]))
+
+    def test_only_threads_with_shared_descriptors_ignore_the_held_lease(self) -> None:
+        held = str(self.tmp / "lease")
+        other = str(self.tmp / "other")
+        leader = self.proc / "17"
+        fake_process(self.proc, 17, fds=(held,))
+        fake_process_status(leader, "S", threads=3)
+        fake_process(leader / "task", 18, fds=(held,))
+        fake_process(leader / "task", 19, fds=(other,))
+        for process in (leader, leader / "task/18", leader / "task/19"):
+            (process / "root").symlink_to("/")
+
+        def kcmp(number: int, pid: int, tid: int, resource: int, first: int, second: int) -> int:
+            self.assertEqual((number, pid, resource, first, second), (0, 17, tmp_sweep.KCMP_FILES, 0, 0))
+            return 0 if tid == 18 else 1
+
+        with (mock.patch.object(tmp_sweep, "_live_proc_table", return_value=True),
+              mock.patch.object(tmp_sweep, "_kcmp_syscall", return_value=(0, kcmp))):
+            used = tmp_sweep.process_paths(
+                str(self.proc), str(self.tmp),
+                worker_fds=tmp_sweep.WorkerRemovalDescriptors(17, frozenset({0})),
+            )
+        self.assertEqual(used, tmp_sweep.ProcessUsesKnown([(other, 17, tmp_sweep.HOLDS_FILE)]))
 
     def test_failed_proc_scan_and_partial_lsof_keep_every_entry(self) -> None:
         self.now = time.time() + 8 * DAY
@@ -1408,6 +1486,24 @@ thread.join()
 
 
 class ScratchRootTests(TmpSweepCase):
+    def test_open_tasks_use_the_configured_idle_limit(self) -> None:
+        self.now = float(int(self.now))
+        idle_seconds = DAY
+        cutoff = self.now - idle_seconds
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "lint.conf",
+                                f"tmp_sweep.task_idle_seconds={idle_seconds}\n")
+        scratch_root = self.tmp / "scratch"
+        boundary = write(scratch_root / "boundary" / "data")
+        older = write(scratch_root / "older" / "data")
+        for file, changed_at in ((boundary, cutoff), (older, cutoff - 1)):
+            scratch.write_record(file.parent, scratch.until_task(self.now + DAY), 0.0)
+            os.utime(file, (changed_at, changed_at))
+
+        result = self.sweep()
+
+        self.assertEqual(result.kept[tmp_sweep.TASK_OPEN], [str(boundary.parent)])
+        self.assert_reviewed(older.parent)
+
     def test_common_task_folder_keeps_live_ownership_and_expires_through_the_sweep(self) -> None:
         with mock.patch.dict(os.environ, {copy_record.ROOT_ENV: str(self.tmp / "scratch")}):
             live = scratch.new(scratch.until_task(self.now + DAY), "build")
@@ -1760,26 +1856,34 @@ class OwnerTests(TmpSweepCase):
         self.assertEqual(result.kept[tmp_sweep.DIRECTOR_RUNS], [str(runs[LIVE_SESSION])])
 
     def test_a_running_sessions_folder_stays_and_only_its_large_idle_entries_go(self) -> None:
-        """The size line is three 4 KiB files: an entry at it goes, one a file under it stays."""
+        """An idle entry qualifies when its files total the size limit."""
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "lint.conf", "tmp_sweep.session_entry_min_mib=1\n")
         live = self.project / LIVE_SESSION
         large = live / "scratchpad" / "merge"
-        for name in ("a", "b", "c"):
-            _ = write(large / name)
         small = live / "scratchpad" / "template"
-        for name in ("a", "b"):
-            _ = write(small / name)
-        fresh = live / "scratchpad" / "fresh"
-        for name in ("a", "b", "c"):
-            self.recent(write(fresh / name))
+        fresh_file = live / "scratchpad" / "fresh" / "a"
+        cutoff = 1 << 20
+        for file, size in (
+            (large / "a", cutoff // 2),
+            (large / "b", cutoff // 2),
+            (small / "a", cutoff - (32 << 10)),
+            (fresh_file, cutoff),
+        ):
+            file.parent.mkdir(parents=True, exist_ok=True)
+            _ = file.write_bytes(os.urandom(size))
+            self.assertEqual(file.stat().st_blocks * 512, size, file)
+        self.recent(fresh_file)
         output = write(live / "tasks" / "b1.output")
         ended = write(self.project / ENDED_SESSION / "scratchpad" / "a").parents[1]
         other = write(self.project / "rust" / "kept")
-        with mock.patch.object(tmp_sweep, "SESSION_ENTRY_MIN_BYTES", 3 * 4096):
-            result = self.sweep()
+
+        result = self.sweep()
+
         self.assertTrue((live / "scratchpad").is_dir())
         self.assert_reviewed(large)
         self.assertTrue(small.is_dir())
-        self.assertTrue(fresh.is_dir())
+        self.assertTrue(fresh_file.is_file())
+        self.assertIn(str(fresh_file.parent), result.kept[tmp_sweep.RECENT])
         self.assertTrue(output.is_file())
         self.assert_reviewed(ended)
         self.assert_reviewed(other.parent)
@@ -1835,7 +1939,7 @@ class LogTests(TmpSweepCase):
 
     def log_settings(self, sample: int, max_mib: int) -> conf.ConfigRead:
         return conf.read(write(self.state / "log-settings.conf",
-            f"# whole: 0..\ntmp_sweep_log_sample={sample}\n# whole: 1..\ntmp_sweep_log_max_mib={max_mib}\n"))
+            f"# whole: 0..\ntmp_sweep.log_sample={sample}\n# whole: 1..\ntmp_sweep.log_max_mib={max_mib}\n"))
 
     def test_log_line_keeps_each_count_and_a_sample_of_the_paths(self) -> None:
         result = tmp_sweep.Sweep()
