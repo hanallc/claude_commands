@@ -1464,6 +1464,11 @@ def failure_log_tail(output: str) -> str:
     return output.encode("utf-8")[-limit:].decode("utf-8", errors="replace")
 
 
+def indent_module_output(output: str) -> str:
+    """Keep every line of module output below the gate heading."""
+    return "".join("  " + line for line in output.splitlines(keepends=True))
+
+
 def stop_at_time_limit(running: Sequence[RunningGateJob], failed: Sequence[GateJobResult],
                        began: float, deadline: float) -> str:
     """Stop our groups and retain the names and tracebacks for the owner."""
@@ -1476,9 +1481,11 @@ def stop_at_time_limit(running: Sequence[RunningGateJob], failed: Sequence[GateJ
     for job in running:
         job.killed_for = report
     stop_gate_jobs(running)
-    details = [f"--- {job.suite}/{job.module} exit={job.returncode} ---\n{failure_log_tail(job.output)}"
+    details = [f"--- {job.suite}/{job.module} exit={job.returncode} ---\n"
+               + indent_module_output(failure_log_tail(job.output))
                for job in failed if job.returncode]
-    details.extend(f"--- {job.suite}/{job.module} stopped ---\n{failure_log_tail(job.log.read_text(errors="replace"))}"
+    details.extend(f"--- {job.suite}/{job.module} stopped ---\n"
+                   + indent_module_output(failure_log_tail(job.log.read_text(errors="replace")))
                    for job in running)
     full_report = "\n".join([report, *details])
     print(full_report, flush=True)
@@ -2585,7 +2592,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                             tell_memory_stop(repo, job, governor_gib, mode, can_retry_memory_stop(result))
                         if not shared and result.returncode:
                             print(f"--- {result.suite}/{result.module} exit={result.returncode} ---\n"
-                                  + failure_log_tail(result.output) + "\n--- end module failure ---", flush=True)
+                                  + indent_module_output(failure_log_tail(result.output))
+                                  + "\n--- end module failure ---", flush=True)
                         if not shared:
                             print_module_record(f"{result.suite}/{result.module} exit={result.returncode}"
                                                 + f" seconds={result.seconds:.2f}"
@@ -2648,8 +2656,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                             if position == len(results):
                                 results.append(result)
                             elif report_pending_jobs:
-                                print(f"--- {result.suite}/{result.module} rerun alone exit=124 ---\n{result.output}",
-                                      flush=True)
+                                print(f"--- {result.suite}/{result.module} rerun alone exit=124 ---\n"
+                                      + indent_module_output(result.output), flush=True)
                             executions.append(result)
                         pending.clear()
                     if ((admission is not None and admission.sample_due(now))
@@ -2809,13 +2817,16 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                 first = None
             if first is not None:
                 label = "passed on rerun alone; first run" if module.returncode == 0 else "first run"
-                print(f"--- {suite}/{module.module} {label} exit={first.returncode} ---\n{first.output}", flush=True)
+                print(f"--- {suite}/{module.module} {label} exit={first.returncode} ---\n"
+                      + indent_module_output(first.output), flush=True)
             if module.returncode:
                 label = "rerun alone " if first is not None else ""
-                print(f"--- {suite}/{module.module} {label}exit={module.returncode} ---\n{module.output}", flush=True)
+                print(f"--- {suite}/{module.module} {label}exit={module.returncode} ---\n"
+                      + indent_module_output(module.output), flush=True)
     for result in results:
         if result.kind is GateJobKind.TYPE_CHECK:
-            print(f"basedpyright: {'RED' if result.returncode else 'OK'}\n{result.output}", flush=True)
+            print(f"basedpyright: {'RED' if result.returncode else 'OK'}\n"
+                  + indent_module_output(result.output), flush=True)
     for slow in slow_modules:
         print(f"Slow module: {slow} ({SLOW_MODULE_FACTOR:g}x or more)", flush=True)
     if hold_seconds > 0:
@@ -4947,8 +4958,8 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
         for job in outcome.jobs:
             if (job.kind is GateJobKind.TEST_MODULE and job.returncode == 0
                     and (first := first_failures.get((job.suite, job.module))) is not None):
-                print(f"--- {job.suite}/{job.module} passed on rerun alone; first run exit={first.returncode} ---"
-                      + f"\n{first.output}", flush=True)
+                print(f"--- {job.suite}/{job.module} passed on rerun alone; first run exit={first.returncode} ---\n"
+                      + indent_module_output(first.output), flush=True)
         if not outcome.passed:
             print("Mac Linux guest gate failed", file=sys.stderr, flush=True)
             if outcome.time_limit_report:
@@ -4957,10 +4968,10 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                 if job.returncode:
                     first = first_failures.get((job.suite, job.module))
                     if first is not None and first != job:
-                        print(f"--- {job.suite}/{job.module} first run exit={first.returncode} ---\n{first.output}",
-                              file=sys.stderr, flush=True)
-                    print(f"--- {job.suite}/{job.module} exit={job.returncode} ---\n{job.output}",
-                          file=sys.stderr, flush=True)
+                        print(f"--- {job.suite}/{job.module} first run exit={first.returncode} ---\n"
+                              + indent_module_output(first.output), file=sys.stderr, flush=True)
+                    print(f"--- {job.suite}/{job.module} exit={job.returncode} ---\n"
+                          + indent_module_output(job.output), file=sys.stderr, flush=True)
         else:
             modules = sum(job.kind is GateJobKind.TEST_MODULE for job in outcome.jobs)
             minutes, seconds = divmod(round(outcome.seconds), 60)

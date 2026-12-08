@@ -302,8 +302,8 @@ class MergeGateSuitesTests(GateSuitesFixture):
         self.assertEqual(signals, [(process.pid, signal.SIGTERM), (process.pid, signal.SIGKILL), (process.pid, 0)])
         self.assertIn("limit 2 s; elapsed 3.000 s; running modules: hooks/test_busy.py", report)
         self.assertIn("message/test_red.py", report)
-        self.assertIn("Traceback (most recent call last):\nAssertionError: fixture failure", report)
-        self.assertIn("partial module output", report)
+        self.assertIn("  Traceback (most recent call last):\n  AssertionError: fixture failure", report)
+        self.assertIn("--- hooks/test_busy.py stopped ---\n  partial module output", report)
         self.assertEqual(job.killed_for, report.split("\n", 1)[0])
         run = gate.GateRun((failed,), 3, 0, time_limit_report=report)
         self.assertFalse(run.passed)
@@ -1018,6 +1018,19 @@ class MergeGateSuitesTests(GateSuitesFixture):
         self.assertEqual(len([event for event in self.module_events() if event["event"] == "start"]), 1)
         self.assertIn("hooks/test_first.py exit=1 seconds=", output.getvalue())
         self.assertNotIn("Rerun alone", output.getvalue())
+
+    @gate_suites("hooks")
+    def test_whole_machine_indents_module_output_in_live_and_summary_reports(self) -> None:
+        self.write(self.checkout / "scripts/hooks/test_first.py", "print('first line\\n\\nsecond line')\nraise SystemExit(1)\n")
+        with mock.patch.dict(os.environ, self.environment), contextlib.redirect_stdout(io.StringIO()) as output:
+            run = gate.run_suites(self.checkout, machine=gate.WholeMachine())
+
+        self.assertFalse(run.passed, output.getvalue())
+        block = "--- hooks/test_first.py exit=1 ---\n  first line\n  \n  second line\n"
+        live, end, summary = output.getvalue().partition("\n--- end module failure ---\n")
+        self.assertTrue(end, output.getvalue())
+        self.assertIn(block, live)
+        self.assertIn(block, summary)
 
     @gate_suites("lib", "hooks")
     def test_named_modules_use_the_build_hold_and_repository_run_limit(self) -> None:
