@@ -592,8 +592,8 @@ The native lock supplies this identity without a move journal.
 ## List 2392 deployment cleanup
 
 After deployment, run this command once on each host that used the old prompt hook.
-Use the same `CONVERSATION_PAUSE_STATE_DIR` as that hook.
+The hook used the default state folder; give its absolute path.
 
 ```sh
-rm -rf -- "${CONVERSATION_PAUSE_STATE_DIR:-$HOME/.local/state/conversation-pause}/idle-update"
+rm -rf -- "$HOME/.local/state/conversation-pause/idle-update"
 ```

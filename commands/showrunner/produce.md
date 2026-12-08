@@ -215,8 +215,8 @@ When you have no text for nate, end the turn with `—` alone.
   - Send the user's words to the child showrunner for that production with `send.py`.
     Begin with `From the user (via <your name>): `.
     The child showrunner relays the words to its unit or its child showrunner.
-  - **An item for the user**, when you are not the root, is asked in your own
-    reply as always and set in your own `open_for_user`: your own count and
+  - **An item for the user**, when you are not the root, is set in your own
+    `open_for_user` and asked in your own reply when nate writes to you: your own count and
     `/next` show it. Do not send it to the root, which shows only its own
     production (user, 2026-10-27). Clear it the moment it is answered or no
     longer needed, wherever the answer came from, the user typing in your own
@@ -314,9 +314,10 @@ When you have no text for nate, end the turn with `—` alone.
     choice only the user knows the answer to (what the product should do,
     their priorities, what they intend, and their taste where the guide is
     silent, <DesignAuthority/>). Never bring them a choice you can settle.
-- **Open questions.** Ask each question once in full. Use the form above <Throughout/>.
-  Add the question to `open_for_user` in that turn (**Open-questions list** below).
-  Later replies give only the count of `OUTSTANDING` items due now.
+- **Open questions.** Add each new question to `open_for_user` (**Open-questions list** below).
+  Ask it once in full, in the form above <Throughout/>, in the first reply to a message that nate writes.
+  While nate is away, the List carries the question; the turn ends with `—` alone.
+  The status line gives the count of `OUTSTANDING` items due now.
   Include steps that only the user can do.
   Count only this production's items. Child showrunners count their items (**Nested showrunners** above).
   Use the producer route in **Designs and add-ons** for design questions.
