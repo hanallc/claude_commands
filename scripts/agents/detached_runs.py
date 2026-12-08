@@ -3480,6 +3480,9 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
             current_stage = result_submission_pass(current_pass)
             if current_stage != assignment:
                 raise _WorkerPassDeliveryBlocked(DEFERRED_WORKER_RESULT + "the worker stage changed")
+            if pass_target is None:
+                # The director relay for a review refusal needs no worker transcript.
+                return current_pass
             current_target, current_instruction = check_pass(current, current_ownership, current_pass, current_stage)
             if (current_target is WorkerResultTarget.DIRECTOR) != (pass_target is WorkerResultTarget.DIRECTOR):
                 raise _WorkerPassDeliveryBlocked(DEFERRED_WORKER_RESULT + "the result destination changed")
@@ -3525,10 +3528,20 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
             require_owned_pass(ownership)
             assignment = (result_submission_pass(passed) if ownership is ResultPassOwnership.CURRENT
                           else ResultWithoutPass.OUTSIDE)
+            review_refusal = ""
+            holder = membership.parent_of(worker)
+            if not unconfirmed and holder is not None and holder.kind == "showrunner":
+                try:
+                    if isinstance(worker_panes.enrolled_worker_owner(holder), EnrolledPaths):
+                        require_review_delivery = cast(Callable[[staff.StaffRow, staff.StaffRow, Path,
+                            dict[str, object]], None], import_module("scripts.production.worker")._require_review_delivery)
+                        require_review_delivery(holder, worker, runs.parent, passed)
+                except (OSError, ValueError, ProductionPathsError) as error:
+                    review_refusal = str(error) or type(error).__name__
             if unconfirmed:
                 if _unconfirmed_result_received(record, membership, saved):
                     return save_outcome(f"already delivered: {record['run_id']}")
-            else:
+            elif not review_refusal:
                 try:
                     if _result_received(worker, membership, marker):
                         return save_outcome(f"already delivered: {record['run_id']}")
@@ -3541,23 +3554,17 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
                     if self_stop:
                         return save_outcome(DEFERRED_WORKER_RESULT + f"worker transcript is unavailable: {error}")
                     return save_outcome(WORKER_READINESS_PENDING)
-            pass_target, reply_instruction = check_pass(worker, ownership, passed, assignment)
-            if unconfirmed:
-                return saved
-            target = pass_target
-            reason = target.value if target is WorkerResultTarget.DIRECTOR else ""
-            holder = membership.parent_of(worker)
-            if target is not WorkerResultTarget.DIRECTOR and holder is not None and holder.kind == "showrunner":
-                try:
-                    if isinstance(worker_panes.enrolled_worker_owner(holder), EnrolledPaths):
-                        require_review_delivery = cast(Callable[[staff.StaffRow, staff.StaffRow, Path,
-                            dict[str, object]], None], import_module("scripts.production.worker")._require_review_delivery)
-                        require_review_delivery(holder, worker, runs.parent, passed)
-                except (OSError, ValueError, ProductionPathsError) as error:
-                    target = WorkerResultTarget.DIRECTOR
-                    reply_instruction = SendResultAlone.SEND
-                    reason = str(error) or type(error).__name__
-                    request = replace(request, worker_only=False)
+            if review_refusal:
+                pass_target = None
+                target, reply_instruction = WorkerResultTarget.DIRECTOR, SendResultAlone.SEND
+                reason = review_refusal
+                request = replace(request, worker_only=False)
+            else:
+                pass_target, reply_instruction = check_pass(worker, ownership, passed, assignment)
+                if unconfirmed:
+                    return saved
+                target = pass_target
+                reason = target.value if target is WorkerResultTarget.DIRECTOR else ""
             if target is WorkerResultTarget.PARKED:
                 if isinstance(resume_parked, ParkedWorkerDelivery):
                     raise _WorkerPassDeliveryBlocked(PARKED_WORKER_RESULT)
@@ -3606,7 +3613,7 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
             return save_push(delivery, expected=checkpoint, interrupted=pass_target is WorkerResultTarget.DIRECTOR)
 
         try:
-            if failed_pane_attempt:
+            if failed_pane_attempt and pass_target is not None:
                 follow_up = _check_pane_attempt(path, current_record, membership)
                 if _read_record(path).get("push_alert_delivery"):
                     if not isinstance(input_lock, AcquireWorkerInputLock):

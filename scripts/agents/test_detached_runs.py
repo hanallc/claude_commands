@@ -4828,6 +4828,12 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.reap_showrunner_result_at_start(path)
         self.assert_showrunner_result_relay(path, "only review and astra-reviewer can run here")
 
+    def test_reap_relays_a_showrunner_impl_result_without_a_readable_transcript(self) -> None:
+        path = self.showrunner_result("impl", with_pass=True)
+        with patch.object(worker_admission, "open_transcript", side_effect=OSError("worker transcript is unreadable")):
+            self.assertEqual(detached_runs.main(["reap", "--session-dir", str(self.run_dir)]), 0)
+        self.assert_showrunner_result_relay(path, "only review and astra-reviewer can run here")
+
     def test_result_from_an_earlier_pass_does_not_reach_the_holder(self) -> None:
         row = self.fixture.worker("impl", family="codex")
         dispatch, _ = self.begin_pane_pass(row)
