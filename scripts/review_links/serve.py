@@ -52,7 +52,7 @@ from scripts.production import change_routing, change_review, investigation, rec
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import for_you_page, org_chart
+from scripts.review_links import for_you_page, org_chart, settings_zone
 from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
@@ -4262,7 +4262,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     except OSError as error:
                         self.browser_failure(503, "The time zone could not be saved.", error)
                     else:
-                        self.json_response(200, {**choice, "processing_seconds": time.monotonic() - started})
+                        instant = datetime.now(UTC)
+                        self.json_response(200, {
+                            **choice, "label": settings_zone.clock_label(choice["zone"], instant),
+                            "previous_label": settings_zone.clock_label(choice["previous"], instant),
+                            "processing_seconds": time.monotonic() - started})
                 return
             if set(fields) != {"seconds"} or len(fields["seconds"]) != 1:
                 raise ValueError("Choose one Undo time.")

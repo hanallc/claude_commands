@@ -10,7 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.agents import remote
 from scripts.lib import conf, zone
@@ -174,7 +174,9 @@ with patch.object(zone, 'change_zone') as change, patch.object(time, 'time_ns', 
 class TimeZoneMenuTests(TestCase):
     def check_menu(self, probe: bytes, *, current: str = "America/New_York") -> None:
         config = conf.read(Path(__file__).resolve().parents[2] / "config/review_links.conf")
+        instant = datetime(2026, 12, 7, 22, 46, tzinfo=timezone.utc)
         with (TemporaryDirectory() as folder, patch.dict(os.environ, {"USER_ZONE": current}),
+              patch("scripts.review_links.settings_zone.datetime", new=Mock(now=Mock(return_value=instant))),
               patch.object(settings_page, "unlock_card", return_value="")):
             page = settings_page.render(Path(folder), config, "fixture-token")
         self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe + b"</body>")), [[]])
@@ -199,6 +201,31 @@ class TimeZoneMenuTests(TestCase):
  if(!/^\d{2}:\d{2} UTC$/.test(utcTime)){
   failures.push('The UTC clock has the wrong format: '+utcTime);
  }
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""", current="Asia/Dubai")
+
+    def test_the_row_and_menu_refresh_the_time_with_the_server_labels(self) -> None:
+        self.check_menu(b"""<script>
+(async()=>{
+ const failures=[];
+ const picker=document.getElementById('time-zone-picker');
+ const clocks=[picker,...['America/New_York','America/Los_Angeles'].map(zone=>
+  document.querySelector('#time-zone-cities button[data-zone="'+zone+'"]'))];
+ function check(expected){
+  for(const [index,button] of clocks.entries()){
+   const actual=button.querySelector('time').textContent;
+   if(actual!==expected[index]) failures.push('Expected '+expected[index]+', got '+actual+'.');
+  }
+ }
+ check(['02:46 UTC+04:00','17:46 EST','14:46 PST']);
+ const RealDate=window.Date;
+ window.Date=class extends RealDate{
+  constructor(...values){super(...(values.length ? values : ['2026-12-07T22:49:00Z']));}
+ };
+ picker.click();
+ window.Date=RealDate;
+ check(['02:49 UTC+04:00','17:49 EST','14:49 PST']);
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>""", current="Asia/Dubai")
@@ -242,10 +269,15 @@ class TimeZoneMenuTests(TestCase):
  try{
   let selected;
   const realFetch=window.fetch;
+  const hold='9'.repeat(24);
+  const label=zone=>zone==='America/Los_Angeles' ? 'PST' : 'EST';
   window.fetch=async(url,options)=>{
+   if(url==='/send-hold/'+hold+'/undo') return {ok:true,json:async()=>({outcome:'undone'})};
    if(!url.endsWith('/console/settings.html')) return realFetch(url,options);
+   const previous=picker.dataset.zone;
    selected=new URLSearchParams(options.body).get('zone');
-   return {ok:true,json:async()=>({zone:selected,remaining_seconds:0,processing_seconds:0})};
+   return {ok:true,json:async()=>({zone:selected,label:label(selected),previous,previous_label:label(previous),
+    hold,remaining_seconds:5,processing_seconds:0})};
   };
   picker.click();
   const search=document.getElementById('time-zone-search');
@@ -262,11 +294,18 @@ class TimeZoneMenuTests(TestCase):
   search.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
   await new Promise(requestAnimationFrame);
   if(selected!=='America/Los_Angeles' || picker.dataset.zone!==selected) failures.push('Enter did not choose the first city.');
+  if(picker.querySelector('time span:last-child').textContent!=='PST') failures.push('The row did not show PST.');
   picker.click();
   filter('nw yrk');
   visible()[0]?.click();
   await new Promise(requestAnimationFrame);
   if(selected!=='America/New_York' || picker.dataset.zone!==selected) failures.push('The city button did not choose its zone.');
+  if(picker.querySelector('time span:last-child').textContent!=='EST') failures.push('The row did not show EST.');
+  window.top.document.querySelector('[data-send-undo] button[aria-label="Undo time zone change"]').click();
+  await new Promise(requestAnimationFrame);
+  if(picker.dataset.zone!=='America/Los_Angeles' || picker.querySelector('time span:last-child').textContent!=='PST'){
+   failures.push('Undo did not restore Los Angeles and PST.');
+  }
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();

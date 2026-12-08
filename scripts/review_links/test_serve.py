@@ -1936,6 +1936,8 @@ addEventListener('DOMContentLoaded', async () => {
             finally:
                 self.finish_zone_delivery()
             self.assertEqual((status, saved.get("zone"), saved.get("previous")), (200, chosen, before), saved)
+            self.assertEqual(saved["label"], "UTC")
+            self.assertIn(saved["previous_label"], ("EST", "EDT"))
             self.assertEqual(user_zone.user_zone_name(), chosen)
             self.assertIn(b'id="time-zone-picker" data-zone="UTC"',
                           self.request(settings_page.PAGE_PATH).body)

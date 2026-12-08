@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from functools import cache
 from importlib.resources import files
 from pathlib import Path
-from zoneinfo import TZPATH, ZoneInfo, available_timezones
+from zoneinfo import TZPATH, ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from scripts.lib import user_zone
 from scripts.review_links import page_frame, record_table
@@ -53,11 +53,25 @@ def _zone_table() -> str:
         return ""
 
 
+def _label(local: datetime) -> str:
+    short_name = local.strftime("%Z")
+    if any(letter.isalpha() for letter in short_name):
+        return short_name
+    offset = local.strftime("%z")
+    return "UTC" if offset == "+0000" else f"UTC{offset[:3]}:{offset[3:]}"
+
+
+def clock_label(name: str, instant: datetime) -> str:
+    """Get the clock label for a saved or previous zone."""
+    try:
+        return _label(instant.astimezone(ZoneInfo(name)))
+    except (ZoneInfoNotFoundError, ValueError):
+        return ""
+
+
 def _clock(name: str, instant: datetime) -> str:
     local = instant.astimezone(ZoneInfo(name))
-    offset = local.strftime("%z")
-    label = "UTC" if offset == "+0000" else f"UTC{offset[:3]}:{offset[3:]}"
-    return f"{local:%H:%M} {label}"
+    return f'<time><span>{local:%H:%M}</span> <span>{html.escape(_label(local))}</span></time>'
 
 
 def form(path: str, token: str) -> str:
@@ -69,11 +83,11 @@ def form(path: str, token: str) -> str:
         f'<button type="button" id="zone-city-{index}" role="option" tabindex="-1" aria-selected="false"'
         + f' data-zone="{html.escape(name, quote=True)}" data-city="{html.escape(city(name), quote=True)}">'
         + f'<span>{html.escape(city(name))} <small>· {html.escape(name.rsplit("/", 1)[0].replace("_", " "))}</small></span>'
-        + f'<time>{html.escape(_clock(name, instant))}</time></button>'
+        + _clock(name, instant) + '</button>'
         for index, name in enumerate(cities()))
     picker = (f'<button type="button" id="time-zone-picker" data-zone="{zone_name}" title="{zone_name}"'
               + ' aria-expanded="false" aria-controls="time-zone-menu">'
-              + f'<span>{html.escape(city(current))}</span> <time>{html.escape(_clock(current, instant))}</time>'
+              + f'<span>{html.escape(city(current))}</span> ' + _clock(current, instant)
               + '<span aria-hidden="true">⌄</span></button>'
               + '<div id="time-zone-menu" hidden>'
               + '<input id="time-zone-search" type="text" placeholder="Find a city" aria-label="Find a city"'
@@ -131,15 +145,11 @@ SCRIPT = r'''
   if(!formatters.has(name)){
    try{
     formatters.set(name,new Intl.DateTimeFormat('en-US',{timeZone:name,hour:'2-digit',minute:'2-digit',
-     hourCycle:'h23',timeZoneName:'longOffset'}));
+     hourCycle:'h23'}));
    }catch{formatters.set(name,null);}
   }
-  const parts=formatters.get(name)?.formatToParts(now);
-  if(parts){
-   const {hour,minute,timeZoneName}=Object.fromEntries(parts.map(({type,value})=>[type,value]));
-   const offset=timeZoneName.replace(/^GMT/,'UTC').replace(/[+-]00:00$/,'');
-   button.querySelector('time').textContent=hour+':'+minute+' '+offset;
-  }
+  const time=formatters.get(name)?.format(now);
+  if(time) button.querySelector('time span').textContent=time;
  }
  function clocks(){
   const now=new Date();
@@ -195,9 +205,10 @@ SCRIPT = r'''
   picker.setAttribute('aria-expanded','false');
   if(restoreFocus) picker.focus();
  }
- function select(name){
+ function select(name,label){
   picker.dataset.zone=picker.title=name;
   picker.firstElementChild.textContent=name.split('/').at(-1).replaceAll('_',' ');
+  picker.querySelector('time span:last-child').textContent=label;
   clocks();
  }
  async function choose(button){
@@ -212,14 +223,14 @@ SCRIPT = r'''
    const result=await response.json();
    if(!response.ok) throw new Error(result.reason || 'The time zone could not be saved.');
    toast?.close();
-   select(result.zone);
+   select(result.zone,result.label);
    const transit=Math.max(0,(performance.now()-started)/1000-result.processing_seconds);
    const remaining=result.remaining_seconds-transit;
    const saved=toast=heldFetch.showSaved({hold:remaining>0 ? result.hold : '',
     seconds:remaining>0 ? remaining : 3,reason:result.reason,undoLabel:'Undo time zone change'});
    saved.done.then(undone=>{
     if(undone && toast===saved){
-     select(result.previous);
+     select(result.previous,result.previous_label);
      toast=heldFetch.showSaved({hold:'',seconds:3,reason:'Restored. The Mac gets it when it is on.'});
     }
    }).catch(failure=>{
