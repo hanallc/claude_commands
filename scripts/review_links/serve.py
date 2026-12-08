@@ -1907,14 +1907,16 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         record = staff.initial_snapshot()
                         jobs = accounts_page.DocumentJobSessions(record, console.accounts_document_observations(record))
                         content = accounts_page.page(document_jobs=jobs,
-                                                     profile_revision=accounts_page.NextJobProfileRevision.UNVERSIONED)
+                                                     profile_revision=accounts_page.NextJobProfileRevision.UNVERSIONED,
+                                                     serve_move_form=True)
                 else:
                     content = server.accounts_cache.get()
                 notes = console.accounts_move_notes()
                 if notes:
                     warning = '<section class="card" aria-label="Accounts warnings">' + "".join(
                         f'<p class="warning">{html.escape(note)}</p>' for note in notes) + '</section>'
-                    marker = b'<div data-accounts>'
+                    marker = (b'<div data-accounts data-accounts-move-endpoint>' if route.query == "view=move-form"
+                              else b'<div data-accounts>')
                     content = content.replace(marker, marker + warning.encode(), 1)
             except (OSError, ValueError) as error:
                 print(f"review-links accounts: {error}", file=sys.stderr)
@@ -4354,11 +4356,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return
             if pending is None:
                 refusal = isinstance(error, (ValueError, staff.StaffRefused, accounts.AccountsError))
-                status = (409 if request.action is console.AccountsMoveAction.SUBMIT else 400) if refusal else 503
-                self.accounts_post_failure(status, reason, {"state": "refused", "reason": reason})
+                status = (409 if isinstance(request, console.AccountsMoveSubmission) else 400) if refusal else 503
+                self.accounts_post_failure(status, reason, {"state": "refused" if refusal else "unknown", "reason": reason})
                 return
             payload = pending
-        if request.action is console.AccountsMoveAction.SUBMIT:
+        if isinstance(request, console.AccountsMoveSubmission):
             server.accounts_cache = AccountsPageCache()
             server.clear_staff_snapshot()
         self.json_response(200, payload)

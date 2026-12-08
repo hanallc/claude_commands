@@ -18,6 +18,7 @@ from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
 
 from scripts.accounts import accounts, moves, session_state
+from scripts.agents.set_model import profile_submission_inputs
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows
 from scripts.production import staff
 from scripts.production.development_roles import is_test_role
@@ -70,13 +71,16 @@ class AccountsMoveAction(StrEnum):
 
 @dataclass(frozen=True)
 class AccountsMoveRequest:
-    action: AccountsMoveAction
     scope: moves.ProfileMoveScope
     target: moves.ProfileMoveTarget
     request_id: str
-    preview_id: str
     profile_key: str
     family: str
+
+
+@dataclass(frozen=True)
+class AccountsMoveSubmission(AccountsMoveRequest):
+    preview_id: str
 
     @property
     def saved_request(self) -> str:
@@ -85,9 +89,7 @@ class AccountsMoveRequest:
 
     @property
     def inputs(self) -> str:
-        target = self.target
-        return json.dumps((self.scope.role, self.scope.member, target.model, target.effort,
-                           target.account, target.remove_override))
+        return profile_submission_inputs(self.scope, self.target)
 
 
 ACCOUNT_MOVE_GROUPS = {"producers": "producer", "showrunners": "showrunner", "units": "unit", "workers": "worker"}
@@ -149,9 +151,11 @@ def accounts_move_request(value: object) -> AccountsMoveRequest:
         else:
             desired = moves.ProfileMoveTarget(account=account)
     request_id = _move_text(fields["request_id"])
-    preview_id = _move_text(fields["preview_id"]) if "preview_id" in fields else ""
-    return AccountsMoveRequest(action, moves.ProfileMoveScope(role, member), desired, request_id,
-                               preview_id, profile_key, family)
+    selection = moves.ProfileMoveScope(role, member)
+    if action is AccountsMoveAction.SUBMIT:
+        return AccountsMoveSubmission(selection, desired, request_id, profile_key, family,
+                                      _move_text(fields["preview_id"]))
+    return AccountsMoveRequest(selection, desired, request_id, profile_key, family)
 
 
 def _move_profile(profile: moves.PreviewProfile) -> str:
@@ -231,7 +235,7 @@ def _move_report(saved: moves.ProfileSubmission) -> moves.ModelPreview:
     return report
 
 
-def saved_accounts_move(request: AccountsMoveRequest) -> moves.ProfileSubmission | None:
+def saved_accounts_move(request: AccountsMoveSubmission) -> moves.ProfileSubmission | None:
     return moves.read_profile_submission(request.saved_request, request.inputs, request.preview_id)
 
 
@@ -251,7 +255,7 @@ def _verify_move_family(request: AccountsMoveRequest, report: moves.ModelPreview
 
 
 def _already_saved_next_job(request: AccountsMoveRequest, report: moves.ModelPreview) -> bool:
-    snapshot = models_registry.current_launch_snapshot()
+    snapshot = models_registry.preview_snapshot()
     key = report["key"]
     if request.target.remove_override:
         if any(row.section == "roles" and row.key == key for row in snapshot.rows):
@@ -267,7 +271,7 @@ def _already_saved_next_job(request: AccountsMoveRequest, report: moves.ModelPre
         report["profile"]["family"], report["profile"]["model"], report["profile"]["effort"])
 
 
-def _save_next_job(request: AccountsMoveRequest, report: moves.ModelPreview, *, retry: bool) -> moves.ModelPreview:
+def _save_next_job(request: AccountsMoveSubmission, report: moves.ModelPreview, *, retry: bool) -> moves.ModelPreview:
     """Keep a next-job receipt across browser retries."""
     with moves.claim_profile_submission(request.saved_request, request.inputs, request.preview_id,
                                         json.dumps(report, sort_keys=True)) as saved:
@@ -288,8 +292,7 @@ def _save_next_job(request: AccountsMoveRequest, report: moves.ModelPreview, *, 
 
 def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
     """Validate one HTTP action and use the shared move controller."""
-    submitting = request.action is AccountsMoveAction.SUBMIT
-    saved = saved_accounts_move(request) if submitting else None
+    saved = saved_accounts_move(request) if isinstance(request, AccountsMoveSubmission) else None
     if saved is not None and saved.result:
         report = _move_report(saved)
         _verify_move_family(request, report)
@@ -301,7 +304,7 @@ def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
         else:
             report = accounts.preview_move(request.scope, request.target, request.request_id)
         _verify_move_family(request, report)
-        if submitting:
+        if isinstance(request, AccountsMoveSubmission):
             if saved is None and report["preview_id"] != request.preview_id:
                 raise ValueError("The preview is stale or belongs to a different request.")
             if saved is None and not report["eligible"]:
@@ -311,15 +314,15 @@ def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
             else:
                 result = accounts.apply_move(request.preview_id, request.request_id, scope=request.scope, target=request.target)
                 report = result.report
-    saved = saved_accounts_move(request) if submitting else None
-    return accounts_move_reply(report, profile_key=request.profile_key, admitted=submitting,
+    saved = saved_accounts_move(request) if isinstance(request, AccountsMoveSubmission) else None
+    return accounts_move_reply(report, profile_key=request.profile_key, admitted=isinstance(request, AccountsMoveSubmission),
                                request_id=request.request_id, target=request.target,
                                preview=_read_move_report(saved.preview) if saved is not None else None)
 
 
 def pending_accounts_move(request: AccountsMoveRequest, reason: str) -> dict[str, object] | None:
     """Return a retry record only when the controller admitted this request."""
-    if request.action is not AccountsMoveAction.SUBMIT:
+    if not isinstance(request, AccountsMoveSubmission):
         return None
     try:
         saved = saved_accounts_move(request)
@@ -395,7 +398,8 @@ def accounts_move_data() -> dict[str, object]:
             profile = models_registry.resolve_owned_profile(owner, snapshot)
             key = owner.key.removesuffix(".model")
             members.append(dict(id=key, name=key, group=role, profile_key=key, account="", profile=profile.triple.value(),
-                                source=profile.key, override=profile.key == owner.key, revision=revision.value))
+                                source=profile.key, override=profile.key == owner.key, revision=revision.value,
+                                editable=is_test_role(name)))
     return dict(members=members, accounts=account_rows, profiles=_accounts_profile_choices(snapshot),
                 revision=revision.value, receipts=_move_receipts(), notes=(*reading.notes, *accounts_move_notes()))
 

@@ -5178,8 +5178,10 @@ window.accountsMoveAdapter={
   return 0.2126*channels[0]+0.7152*channels[1]+0.0722*channels[2];
  };
  const assertApply=(sent,expected)=>check(
-  sent?.preview_id===expected.preview_id && sent?.request_id===expected.request.request_id,
-  'submit uses the preview ID and request ID');
+  sent?.preview_id===expected.preview_id && sent?.request_id===expected.request.request_id &&
+  JSON.stringify(sent.scope)===JSON.stringify(expected.request.scope) &&
+  JSON.stringify(sent.target)===JSON.stringify(expected.request.target),
+  'submit uses the original scope, target, preview ID and request ID');
  try{
   for(const width of [390,900]){
    frameElement.style.width=width+'px';frameElement.style.height='600px';await flush();
@@ -5391,6 +5393,10 @@ window.accountsMoveAdapter={
   receipts.set(producerPending.operation_id,{...producerPending,state:'proved',
    proof:{profile:added.desired_profile,account:added.desired_account,revision:added.revision}});
   await refresh();
+  check(receipt(producer,'proved') && !entry('change','producers'),
+   'a receipt for a different revision stays in history and leaves the current profile alone');
+  Object.assign(producer,{override:true,profile:added.desired_profile,revision:added.revision});
+  await refresh();
   check(entry('change','producers')?.dataset.moveSelectedMember===producer.id &&
    entry('remove','producers')?.dataset.moveSelectedMember===producer.id &&
    entry('change','producers')?.parentElement.textContent.includes(added.desired_profile),
@@ -5470,8 +5476,8 @@ window.accountsMoveAdapter={
   resultRows=[{...nextJob,operation_id:prefix+'-job-op',state:'saved'}];
   submit.click();await flush();
   assertApply(applies[5],jobPreview);
-  check(!dialog.open && receipt(designer,'saved') && jobSetting().textContent===updatedDefault &&
-   jobSetting().title===nextJob.source,'the saved profile fills the gap before the server revision arrives');
+  check(!dialog.open && receipt(designer,'saved') && jobSetting().textContent===designer.profile &&
+   jobSetting().title===designer.source,'the current job profile comes from the server snapshot');
   freshPage=SAVED_SETTINGS;await refresh();
   check(jobSetting().textContent===updatedDefault && jobSetting().title===nextJob.source,
    'the saved next job profile survives the refresh');
@@ -5512,6 +5518,14 @@ window.accountsMoveAdapter={
    check(dialog.open && !submit.disabled && alert.textContent===expected && alert.hidden===!expected,
     'the submit alert shows only the supplied reason for '+(responseReason || rejection?.message || rejection?.reason || 'an empty reply'));
   }
+  const refusedRequest=applies.at(-1).request_id;
+  applyError={reason:'The preview is stale.',refused:true};
+  submit.click();await flush();
+  check(preview.hidden && submit.disabled && alert.textContent==='The preview is stale.',
+   'a refused preview cannot be submitted again');
+  when('percent').click();when('now').click();await flush();
+  check(previews.at(-1).request.request_id!==refusedRequest && !preview.hidden,
+   'a fresh preview uses a new request ID after refusal');
   cancel();
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
