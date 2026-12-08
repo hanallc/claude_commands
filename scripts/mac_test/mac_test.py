@@ -98,7 +98,6 @@ from scripts.lib import process_start as process_identity
 from scripts.build_targets import target_config
 from scripts.build_targets.target_config import ConfigError
 from scripts.buildlog.mac_idle_alert import MacIdleConfigError, idle_config as idle_config
-from scripts.production import hold_words
 
 if TYPE_CHECKING:
     from scripts.build_queue.placement import SubmittingSession
@@ -361,8 +360,6 @@ class CliArguments(argparse.Namespace):
         self.remote: str | NoRemoteJob = NO_REMOTE_JOB
         self.holder: str = ""
         self.reason: str = ""
-        self.quote: str = ""
-        self.source: Path = Path()
         self.hours: str = ""
         self.showrunner: str = ""
         self.settings: str = ""
@@ -525,32 +522,24 @@ def decode_free_message(value: object, path: Path) -> FreeMessage:
     raise StateReadError(f"{path} has an invalid block record")
 
 
-def decode_block_words(values: dict[str, object], path: Path) -> hold_words.HoldWords | hold_words.WordsNotRecorded:
-    try:
-        return hold_words.read_words(values)
-    except ValueError as error:
-        raise StateReadError(f"{path} has an invalid block record: {error}") from error
-
-
 def decode_legacy_block(values: dict[str, object], path: Path) -> MacBlockState:
     required = {"holder", "session", "for", "since", "state"}
-    if values.keys() - {"words"} != required:
+    if set(values) != required:
         raise StateReadError(f"{path} has an invalid block record")
     holder = required_string(values, "holder", path)
     reason = required_string(values, "for", path)
     since = aware_timestamp(values.get("since"), path, "since")
     delivery = decoded_delivery(values.get("session"), holder, path)
-    words = decode_block_words(values, path)
     state = values.get("state")
     if state == "pending":
         return PendingMacBlock(
             holder, reason, since, since + timedelta(hours=48), delivery,
-            NO_SHOWRUNNER, "still_on", WaitingOnLocalRun("a test"), words=words,
+            NO_SHOWRUNNER, "still_on", WaitingOnLocalRun("a test"),
         )
     if state == "active":
         return ActiveMacBlock(
             holder, reason, since, since + timedelta(hours=48), delivery,
-            NO_SHOWRUNNER, "still_on", FREE_MESSAGE_NOT_NEEDED, words=words,
+            NO_SHOWRUNNER, "still_on", FREE_MESSAGE_NOT_NEEDED,
         )
     raise StateReadError(f"{path} has an invalid block record")
 
@@ -567,7 +556,7 @@ def read_block(path: Path) -> MacBlockState:
         "expires", "state", "ci",
     }
     expected_keys = common_keys | ({"waiting_on"} if state == "pending" else {"free_message"})
-    if values.get("version") != 2 or values.keys() - {"words"} != expected_keys:
+    if values.get("version") != 2 or set(values) != expected_keys:
         raise StateReadError(f"{path} has an invalid block record")
     holder = required_string(values, "holder", path)
     reason = required_string(values, "for", path)
@@ -576,16 +565,15 @@ def read_block(path: Path) -> MacBlockState:
     delivery = decoded_delivery(values.get("session"), holder, path)
     showrunner = decoded_showrunner(values.get("showrunner"), path)
     ci = decoded_ci(values.get("ci"), path)
-    words = decode_block_words(values, path)
     if state == "pending":
         return PendingMacBlock(
             holder, reason, since, expires, delivery, showrunner, ci,
-            decode_waiting(values.get("waiting_on"), path), words=words,
+            decode_waiting(values.get("waiting_on"), path),
         )
     if state == "active":
         return ActiveMacBlock(
             holder, reason, since, expires, delivery, showrunner, ci,
-            decode_free_message(values.get("free_message"), path), words=words,
+            decode_free_message(values.get("free_message"), path),
         )
     raise StateReadError(f"{path} has an invalid block record")
 
@@ -657,8 +645,6 @@ def block_record(block: PendingMacBlock | ActiveMacBlock) -> dict[str, object]:
         "state": "pending" if isinstance(block, PendingMacBlock) else "active",
         "ci": block.ci,
     }
-    if isinstance(block.words, hold_words.HoldWords):
-        record["words"] = hold_words.words_record(block.words)
     if isinstance(block, PendingMacBlock):
         waiting = block.waiting_on
         if isinstance(waiting, WaitingOnLocalRun):
@@ -1161,7 +1147,27 @@ def replace_ci(
     block: PendingMacBlock | ActiveMacBlock,
     ci: CiSwitch,
 ) -> PendingMacBlock | ActiveMacBlock:
-    return replace(block, ci=ci)
+    if isinstance(block, PendingMacBlock):
+        return PendingMacBlock(
+            block.holder,
+            block.reason,
+            block.since,
+            block.expires,
+            block.delivery,
+            block.showrunner,
+            ci,
+            block.waiting_on,
+        )
+    return ActiveMacBlock(
+        block.holder,
+        block.reason,
+        block.since,
+        block.expires,
+        block.delivery,
+        block.showrunner,
+        ci,
+        block.free_message,
+    )
 
 
 def send_target_free(block: ActiveMacBlock, owed: FreeMessageOwed, target: str) -> bool:
@@ -1971,7 +1977,16 @@ def pending_with_wait(
     block: PendingMacBlock,
     waiting_on: WaitingOn,
 ) -> PendingMacBlock:
-    return replace(block, waiting_on=waiting_on)
+    return PendingMacBlock(
+        block.holder,
+        block.reason,
+        block.since,
+        block.expires,
+        block.delivery,
+        block.showrunner,
+        block.ci,
+        waiting_on,
+    )
 
 
 def activate_block(
@@ -1998,12 +2013,20 @@ def activate_block(
         block.showrunner,
         block.ci,
         free_message,
-        words=block.words,
     )
 
 
 def mark_free_message_sent(block: ActiveMacBlock) -> ActiveMacBlock:
-    return replace(block, free_message=FREE_MESSAGE_SENT)
+    return ActiveMacBlock(
+        block.holder,
+        block.reason,
+        block.since,
+        block.expires,
+        block.delivery,
+        block.showrunner,
+        block.ci,
+        FREE_MESSAGE_SENT,
+    )
 
 
 def full_settle(
@@ -3191,12 +3214,6 @@ def command_block(
             + f"{config.block_max_hours:g} hours"
         )
         return 2
-    source = args.source.expanduser().absolute()
-    try:
-        words = hold_words.typed_hold_words(source, args.quote, utc_now())
-    except hold_words.HoldWordsRefused as error:
-        print(f"mac_test: {error}", file=sys.stderr)
-        return 2
     with locked(paths.control_lock):
         with locked(paths.lock):
             claims = live_claims(paths)
@@ -3219,7 +3236,6 @@ def command_block(
                     requested_showrunner(args.showrunner),
                     "still_on",
                     WAITING_ON_UNKNOWN_CI,
-                    words=words,
                 )
                 waiting_claims = tuple(claim for claim in claims if not claim_belongs_to_block(claim.record, pending))
                 block: PendingMacBlock | ActiveMacBlock = pending
@@ -3228,10 +3244,28 @@ def command_block(
                 elif not config.ci_repo:
                     block = activate_block(pending, now, False)
                 new_block = True
+            elif isinstance(existing, PendingMacBlock):
+                block = PendingMacBlock(
+                    existing.holder,
+                    args.reason,
+                    existing.since,
+                    expires,
+                    requested_delivery(args.holder),
+                    requested_showrunner(args.showrunner),
+                    existing.ci,
+                    existing.waiting_on,
+                )
+                new_block = False
             else:
-                block = replace(
-                    existing, reason=args.reason, expires=expires, delivery=requested_delivery(args.holder),
-                    showrunner=requested_showrunner(args.showrunner), words=words,
+                block = ActiveMacBlock(
+                    existing.holder,
+                    args.reason,
+                    existing.since,
+                    expires,
+                    requested_delivery(args.holder),
+                    requested_showrunner(args.showrunner),
+                    existing.ci,
+                    existing.free_message,
                 )
                 new_block = False
             write_block(paths.block, block)
@@ -3383,14 +3417,12 @@ def command_status(paths: StatePaths, config: MacTestConfig) -> int:
                 + f"({pending_wait_text(block.waiting_on)}), "
                 + f"lifts {block_time(block.expires)}: {block.reason}"
             )
-            print(hold_words.words_line(block.words))
             print_switch_with_block(block, switch_problem)
         else:
             print(
                 f"blocked by {holder_name(block.holder)} since {block_time(block.since)}, "
                 + f"lifts {block_time(block.expires)}: {block.reason}"
             )
-            print(hold_words.words_line(block.words))
             if isinstance(block.free_message, FreeMessageOwed):
                 print(
                     f'The "{"Mac" if paths.target == "mac" else paths.target} is free" message '
@@ -3418,7 +3450,6 @@ def command_target_status(paths: StatePaths) -> int:
         return 12
     if not isinstance(block, NoMacBlock):
         print(f"blocked by {holder_name(block.holder)} since {block_time(block.since)}: {block.reason}")
-        print(hold_words.words_line(block.words))
     for claim in claims:
         print(f"running: {claim.record['what']} ({claim.record['worktree']})")
     if isinstance(block, NoMacBlock) and not claims:
@@ -3508,8 +3539,6 @@ def parser() -> argparse.ArgumentParser:
     block = commands.add_parser("block")
     _ = block.add_argument("--holder", required=True)
     _ = block.add_argument("--for", dest="reason", required=True)
-    _ = block.add_argument("--quote", required=True)
-    _ = block.add_argument("--source", type=Path, required=True)
     _ = block.add_argument("--hours", default="")
     _ = block.add_argument("--showrunner", default="")
 

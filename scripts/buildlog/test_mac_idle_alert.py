@@ -102,7 +102,7 @@ class SavedAlertTests(unittest.TestCase):
                                  "MAC IDLE WATCH: admission query failed: socket closed.")
                 self.assertEqual(mac_idle_alert.alert_line(path, 1600, zone),
                                  "MAC BLOCKED by research since 00:16 (P15 F11 L0 run): 7 steps wait for the Mac, idle 10 min; "
-                                 + "/build:mac unblock clears it; admission query failed: socket closed. | nate's words: not recorded")
+                                 + "/build:mac unblock clears it; admission query failed: socket closed.")
 
     def test_a_saved_condition_shows_only_while_the_live_mac_state_agrees(self) -> None:
         live_states: dict[str, tuple[bool, LiveClaim, float]] = {

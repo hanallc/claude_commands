@@ -41,7 +41,6 @@ from scripts.buildlog import store
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
-from scripts.production.hold_words import WordsNotRecorded
 
 
 def ci_placement_lines(proc_root: Path) -> list[str]:
@@ -325,7 +324,7 @@ def drain_identities(
         print(f"{error}; the drain keeps every outermost gate and reads runs from BUILDLOG_RUN", file=sys.stderr)
         admission = AdmissionUnreadable(str(error))
     holder = build_hold.Holder(identity.name, datetime.now(timezone.utc), "drain",
-                               build_hold.UnknownReleaseEta(), identity.key, words=WordsNotRecorded())
+                               build_hold.UnknownReleaseEta(), identity.key)
     claims = claimed_processes(proc_root)
     claimed: frozenset[build_hold.ProcessIdentity] = (
         claims.identities if isinstance(claims, build_hold.LiveClaims) else frozenset())
