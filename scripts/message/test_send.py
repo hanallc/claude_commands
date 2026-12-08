@@ -2421,6 +2421,19 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(len(texts), 1)
         self.assertEqual(self.relayed, [])
 
+    def test_broadcast_delivery_id_preserves_the_live_staff_route(self) -> None:
+        producer = staff.StaffRow(staff.StaffId("fixed-producer"), "producer", "live-producer", staff.StaffRoot(),
+                                  current_session=staff.StaffId("live-producer-thread"))
+        self.staff_rows[producer.id] = producer
+        known = daemon_session_row(self.daemon_owner(), producer.current_session, producer.name)
+        with (mock.patch.object(roster, "roster", return_value=roster.Roster([known], [])),
+              mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue):
+            result = send.send(local_options(["--to", f"staff:{producer.id}", "--urgent", "--text", "Live notice",
+                                             "--from", "test", "--delivery-id", "broadcast:live-route"]))
+        self.assertEqual(result.outcome, "sent", result.detail)
+        queue.assert_called_once()
+        self.assertEqual(queue.call_args.args[1], producer.current_session)
+
     def test_fixed_staff_codex_delivery_refuses_a_thread_change_during_roster_lookup(self) -> None:
         producer = staff.StaffRow(staff.StaffId("fixed-producer"), "producer", "producer", staff.StaffRoot(),
                                   current_session=staff.StaffId("previous-thread"))
@@ -11723,7 +11736,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                             saved = staff.snapshot().by_id(identity)
                             assert saved is not None
                             previous = at - timedelta(days=8) if receipt_kind == "dated" else staff.UndatedDeliveryReceipt()
-                            expired = replace(saved, delivery_receipts={key: previous})
+                            expired = replace(saved, delivery_receipts={key: previous}, delivery_settlements={})
                             write_text_atomic(staff_path, json.dumps({"schema": 2, "rows": [expired.to_json()]}))
                             retry = send.send(options)
                             self.assertEqual(retry.outcome, "sent", retry.detail)
@@ -11731,6 +11744,65 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                         self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
                     self.assertEqual(len(requests), 2 if test_role else 1)
                     self.assertEqual(len(set(requests)), len(requests))
+
+    def test_live_once_relay_acceptance_skips_with_an_explicit_delivery_id(self) -> None:
+        identity = staff.native_id(fixture_runtime_id("live-once-staff"))
+        row = staff.StaffRow(identity, "showrunner", "live-showrunner", staff.StaffRoot(), current_session=identity)
+        key = "fixture-live-notice"
+        options = local_options(["--to", f"staff:{identity}", "--from", "fixture", "--text", "A job stopped.",
+                                 "--key", key, "--once-per-key", "--delivery-id", key])
+        with (mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((row,))),
+              mock.patch.object(send, "recover_once", return_value=False),
+              mock.patch.object(send, "once_relay_status", return_value=send.RepeatAccepted(send.ONCE_ACCEPTED)),
+              mock.patch.object(send, "_send_once_attempt") as delivery):
+            self.assertEqual(send.send_once(options, key), send.Result("skipped", send.ONCE_ACCEPTED))
+            with mock.patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("fixture unavailable")):
+                self.assertEqual(send.send_once(options, key), send.Result("skipped", send.ONCE_ACCEPTED))
+        delivery.assert_not_called()
+
+    def test_claude_once_relay_acceptance_waits_for_the_matching_staff_receipt(self) -> None:
+        _ = write_config_fixture(self.root / "config/staff.conf", "# range: 1..\ndelivery_receipt_days=7\n")
+        prefix = f"i1716-{uuid4().hex[:8]}-5a"
+        staff_path = self.root / "staff.json"
+        identity = staff.native_id(fixture_runtime_id(f"{prefix}-staff"))
+        first = staff.native_id(fixture_runtime_id(f"{prefix}-first"))
+        second = staff.native_id(fixture_runtime_id(f"{prefix}-second"))
+        row = staff.StaffRow(identity, "showrunner", f"{prefix}-showrunner", staff.StaffRoot(), current_session=first)
+        key = f"{prefix}-notice"
+        options = local_options(["--to", f"staff:{identity}", "--from", "fixture", "--text", "A job stopped.",
+                                 "--key", key, "--once-per-key", "--delivery-id", key])
+        delivered: list[str] = []
+        at = datetime.now(timezone.utc)
+
+        def relay(delivery: send.Options, _membership: staff.StaffSnapshot, _access: ExitStack,
+                  _notices: ExitStack, *, owner: staff.StaffOwner) -> send.Result:
+            acceptance = delivery.acceptance
+            assert isinstance(acceptance, send.StaffTransportAcceptance)
+            acceptance.start()
+            delivered.append(owner.native_session)
+            acceptance.save_proof("accepted")
+            send.record_once(key)
+            return send.Result("sent", "fixture Claude relay")
+
+        with (isolated_staff_file(staff_path, {"NOTIFIER_SESSIONS_DIR": str(self.root / "sessions")}),
+              mock.patch.object(staff, "snapshot", staff.mirror_authority_snapshot),
+              mock.patch.object(staff, "local_snapshot", staff.mirror_authority_snapshot),
+              mock.patch.object(staff, "authority_snapshot", staff.mirror_authority_snapshot),
+              mock.patch.object(send, "_send_with_review", side_effect=relay)):
+            write_text_atomic(staff_path, json.dumps({"schema": 2, "rows": [row.to_json()]}))
+            started = staff.publish_owner(row, first, "claude", send.machine(), started_at=at)
+            with mock.patch.object(staff, "confirm_delivery", return_value=False):
+                self.assertEqual(send.send(options).outcome, "pending")
+                self.assertTrue(send.once_accepted(key))
+                _ = staff.publish_owner(started, second, "claude", send.machine(), started_at=at)
+                with (mock.patch.object(send, "recover_once", return_value=False),
+                      mock.patch.object(send, "once_relay_status", return_value=send.RepeatAccepted(send.ONCE_ACCEPTED))):
+                    retry = send.send(options)
+                self.assertEqual(retry.outcome, "pending", retry.detail)
+                self.assertFalse(staff.delivery_recorded(identity, key))
+            self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
+            self.assertTrue(staff.delivery_recorded(identity, key))
+        self.assertEqual(delivered, [first])
 
     def test_forwarded_completion_uses_the_native_session_without_a_director_row(self) -> None:
         thread = "native-completion"

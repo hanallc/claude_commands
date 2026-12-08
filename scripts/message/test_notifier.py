@@ -310,6 +310,50 @@ raise SystemExit(int(os.environ["FAKE_SEND_RC"]) or send.EXIT[result.outcome])
         self.assertTrue(any(value.endswith("/repeat_guard.py") for value in arguments))
         self.assertFalse(self.send_args.exists(), "the tick ran the drain synchronously")
 
+    def test_legacy_tick_adds_no_job_process_and_a_pending_job_enables_the_retry(self) -> None:
+        launched = self.root / "job-retry.argv"
+        result = self.root / "job-retry.log"
+        launcher = self.launcher_dir / "systemd-run"
+        _ = launcher.write_text(f'''#!/bin/sh
+printf "%s\\n" "$@" >> {shlex.quote(str(launched))}
+while [ "$1" != -- ]; do shift; done
+shift
+env -u STAFF_FILE "$@" > {shlex.quote(str(result))} 2>&1
+''')
+        _ = self.new()
+        _ = self.successful("tick", now=MINUTE + 120)
+        self.assertTrue(self.send_args.is_file())
+        self.assertFalse(launched.exists())
+
+        staff_file = Path(os.environ["STAFF_FILE"])
+        pending = staff_file.parent / "pugsley-document-jobs/pending"
+        pending.mkdir(parents=True)
+        job = pending.parent / f"i1716-{uuid4().hex[:8]}-5a-job"
+        job.mkdir()
+        _ = (pending / "saved-job").write_text(str(job) + "\n")
+        _ = self.successful("tick", now=MINUTE + 240)
+        arguments = launched.read_text().splitlines()
+        self.assertEqual(arguments.count("--no-block"), 1)
+        self.assertIn(f"STAFF_FILE={staff_file}", arguments)
+        self.assertEqual(arguments[-1], "retry-document-notices")
+        self.assertTrue(arguments[-2].endswith("/herdr/turn_end.py"))
+        self.assertIn("document job saved-job", result.read_text())
+
+        _ = launched.unlink()
+        home = self.root / "default-home"
+        default_pending = home / ".local/state/staff/pugsley-document-jobs/pending"
+        default_pending.mkdir(parents=True)
+        _ = (default_pending / "saved-job").write_text(str(job) + "\n")
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            _ = os.environ.pop("STAFF_FILE")
+            _ = self.successful("tick", now=MINUTE + 360)
+        arguments = launched.read_text().splitlines()
+        command = arguments[arguments.index("--") + 1:]
+        self.assertEqual(len(command), 3)
+        self.assertTrue(command[0].endswith("/lib/py"))
+        self.assertEqual(command[-1], "retry-document-notices")
+        self.assertIn("document job saved-job", result.read_text())
+
     def record(self, session_id: str, path: Path | None = None, updated: int = 1) -> None:
         record = {
             "pid": os.getpid(), "name": "showrunner", "sessionId": session_id,

@@ -1791,6 +1791,8 @@ def _stop_recorded(session: str, kind: str = "", *,
     except (OSError, ValueError):
         record = staff.StaffSnapshot(())
     row = _stop_staff_row(record, session)
+    if row is not None and development_roles.is_test_role(row.name) and isinstance(row.job_binding, staff.DocumentJobBinding):
+        return stop_document_job(record, row)
     before = None
     if row is not None and row.kind == "worker":
         worker = session_staff.worker_backend(record, row.id)
@@ -1826,6 +1828,39 @@ def _stop_recorded(session: str, kind: str = "", *,
         except (OSError, ValueError) as error:
             print(f"{result.session_id}: stop note anomaly: {error}", file=sys.stderr)
     return result
+
+
+def request_document_job_stop(active: staff.ActiveDocumentJob) -> None:
+    """Record a stop request without waiting for the pane."""
+    from scripts.astra import astra_work
+
+    request = astra_work.document_job_stop_path(active.binding.job_id)
+    request.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_text_atomic(request, active.owner.native_session + "\n", new_file_mode=0o600)
+
+
+def stop_document_job(record: StaffSnapshot, row: StaffRow) -> StopResult:
+    """Finish a fresh job without saving a worker resume."""
+    from scripts.astra import astra_work
+    from scripts.production import worker
+
+    active = staff.resolve_document_job(record, row.current_session)
+    if not isinstance(active, staff.ActiveDocumentJob):
+        return StopFailed(row.current_session, "the document job owner is unproved")
+    try:
+        folder = astra_work.job_folder(active.binding.job_id)
+        pointer = folder.parent / "pending" / active.binding.job_id
+        if pointer.is_file():
+            folder = Path(pointer.read_text(encoding="utf-8").strip())
+            if not folder.is_absolute() or folder.resolve() != folder:
+                raise ValueError("The saved document job folder is not canonical.")
+        saved = worker.recover_document_job(folder, stopping=active)
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
+        return StopFailed(row.current_session, str(error))
+    if (isinstance(saved.outcome, astra_work.DocumentJobOutcome) and saved.outcome.cleaned
+            and isinstance(saved.launch, astra_work.DocumentJobClient)):
+        return Stopped(row.current_session, saved.launch.pid)
+    return StopFailed(row.current_session, "the document job cleanup is pending")
 
 
 def _stop_backend(identity: str) -> Literal["claude", "codex", ""]:
@@ -2679,6 +2714,8 @@ def _resume_from_names(session: str, names: LaunchNames, *, why: str, to: str | 
         return ResumeFailed(session, f"ambiguous name; candidates: {candidates}")
     if matches:
         member = matches[0]
+        if development_roles.is_test_role(member.name) and isinstance(member.job_binding, staff.DocumentJobBinding):
+            return ResumeFailed(session, "a fresh document job cannot resume as a continuing worker")
         if isinstance(member.worktree, staff.RemovedWorktree):
             return ResumeFailed(session, f"{member.name} is retired. Use agents retire {member.id} to remove the record.")
         machine = member_machine(member)

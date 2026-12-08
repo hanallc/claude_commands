@@ -13,6 +13,21 @@ The [worker design](long-lived-workers.md#staff-membership-and-dispatch) defines
 
 ## How it works
 
+### Fresh document jobs
+
+The test designer and reviewer jobs save a numeric receipt under the job ID.
+`scripts/usage/collect.py` writes the receipt through `write_job_usage`.
+The receipt identifies the host, role, family, native session, and job outcome.
+It records measured turns and distinguishes complete capture from an unmeasured interval.
+The collector imports measurements from the receipt after the job removes its native data.
+
+1. Stop the writer of the job's native session data.
+2. Flush the final numeric usage receipt.
+3. Remove the session data from the store recorded at launch.
+4. Verify the store and usage receipt before publishing cleanup completion.
+
+Recovery uses the same job ID and preserves the usage totals.
+
 ### Role log: `scripts/usage/agents_log.py`
 
 The code that assigns a role records it when it assigns it, in an append-only `<state_dir>/agents.jsonl` on each machine. `state_dir()` is `USAGE_STATE_DIR` when set, else `~/.local/state/usage-model`.

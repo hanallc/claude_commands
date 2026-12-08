@@ -12,6 +12,15 @@ changes no file.
 
 **Usage:** `/astra_review [--run-directory <dir> --phase <id>] <document path> [focus text]`
 
+For a standalone consultation, keep the run folder that the command prints.
+If the launch or result is uncertain, use `/astra_review --retry <run folder>`.
+The retry uses the saved brief and reconciles the original job receipt.
+To read a completed review, use `/astra_review --read <reply path> --run-directory <run folder>`.
+`--read` only reads the saved result.
+
+Test producers, showrunners, and unit directors can also start a fresh reviewer job.
+See `docs/direct/ad_hoc_design_roles.md` for its scope and the retry procedure.
+
 ## Steps
 
 1. Consume `--run-directory <dir> --phase <id>` before reading the document;

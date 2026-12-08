@@ -21,9 +21,11 @@ from pathlib import Path
 from threading import Thread
 from typing import cast, override
 from unittest import mock
+from uuid import uuid4
 
 from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_cases, shell_policy_cases, unresolved_policy_cases
 
+from scripts.astra import astra_work
 from scripts.hooks import codex_hooks
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
@@ -653,6 +655,94 @@ raise SystemExit(codex_hooks.main())
                             self.assertEqual(decision["hookEventName"], "PreToolUse")
                             self.assertEqual(decision["permissionDecision"], "deny")
                             self.assertTrue(decision["permissionDecisionReason"])
+
+    def test_registered_document_job_tools_enforce_named_edits_for_both_clients(self) -> None:
+        checkout = self.root.resolve() / "checkout"
+        checkout.mkdir()
+        plan = checkout / "plan.md"
+        _ = plan.write_text("# Plan\n")
+        outside = self.root / "private.md"
+        _ = outside.write_text("Private marker.\n")
+        linked = checkout / "linked.md"
+        linked.symlink_to(outside)
+        caller = f"i1716-{uuid4().hex[:8]}-5a-caller"
+        installer = self.root / "bin/herdr"
+        _ = installer.write_text(
+            f"#!{sys.executable}\n"
+            + """import os, sys
+from pathlib import Path
+assert sys.argv[1:] == ['integration', 'install', 'codex']
+home = Path(os.environ['CODEX_HOME'])
+assert home.name == 'job-codex'
+(home / 'herdr-agent-state.sh').touch()
+"""
+        )
+        installer.chmod(0o700)
+        families: tuple[staff.NativeFamily, ...] = ("claude", "codex")
+        for family in families:
+            home = self.root / f"job-{family}"
+            home.mkdir()
+            with mock.patch.dict(os.environ, {**self.environment, "HERDR_BIN": str(installer)}, clear=True):
+                settings = codex_hooks.document_job_hooks(home, checkout, family)
+            config = cast(dict[str, dict[str, list[dict[str, object]]]], json.loads(settings.read_text()))
+            handlers = cast(list[dict[str, str]], config["hooks"]["PreToolUse"][0]["hooks"])
+            command = handlers[0]["command"]
+            self.assertTrue(command.endswith(f"job-tool {family}"))
+            if family == "codex":
+                start = cast(list[dict[str, str]], config["hooks"]["SessionStart"][0]["hooks"])
+                self.assertIn(str(home / "herdr-agent-state.sh"), start[0]["command"])
+                self.assertTrue(start[0]["command"].endswith(" session"))
+                handlers = cast(list[dict[str, str]], config["hooks"]["UserPromptSubmit"][0]["hooks"])
+                folder = self.root / "codex-context"
+                folder.mkdir()
+                _ = (folder / "brief.md").write_text("Read the saved context.\n")
+                _ = (folder / "full-brief.md").write_text("Full job brief.")
+                _ = (folder / "documents.md").write_text("Named document. " + "x" * 140_000)
+                _ = (folder / "outside.md").write_text("Private marker.")
+                context_env = {astra_work.JOB_ENV: str(folder), "CODEX_HOME": str(folder / "native")}
+                payload = {"hook_event_name": "UserPromptSubmit", "prompt": "Read the saved context."}
+                result = self.replay_hook(handlers[0]["command"], payload, environment=context_env)
+                output = cast(dict[str, dict[str, str]], json.loads(result.stdout))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output["hookSpecificOutput"]["additionalContext"],
+                                 "Full job brief.\n\nNamed document. " + "x" * 140_000)
+                unrelated = self.replay_hook(handlers[0]["command"], {**payload, "prompt": "Other work."},
+                                             environment=context_env)
+                self.assertEqual((unrelated.returncode, unrelated.stdout), (0, ""), unrelated.stderr)
+            for role in ("designer", "reviewer"):
+                folder = self.root / f"{family}-{role}-job"
+                brief = astra_work.DocumentBrief(caller, f"{family}-{role}", role, "", str(checkout),
+                    "Read the plan.", (astra_work.job_revision(checkout, plan.name),), (str(plan), str(linked)))
+                _ = astra_work.reserve_document_job(folder, brief, astra_work.JobProfile(family, "fixture", "high", "", "fixture"))
+                environment = {astra_work.JOB_ENV: str(folder)}
+                cases: list[tuple[str, dict[str, object], bool]] = [
+                    ("Read", {"file_path": str(plan)}, True),
+                    ("Read", {"file_path": str(linked)}, False),
+                    ("Bash", {"command": "printf change > plan.md"}, False),
+                ]
+                if family == "claude":
+                    cases.extend([
+                        ("Edit", {"file_path": str(plan)}, role == "designer"),
+                        ("Write", {"file_path": str(linked)}, False),
+                        ("Write", {"file_path": str(checkout / "other.md")}, False),
+                    ])
+                else:
+                    for name, allowed in ((plan.name, role == "designer"), (linked.name, False), ("other.md", False)):
+                        cases.append(("apply_patch", {"command": f"*** Begin Patch\n*** Update File: {name}\n@@\n-# Plan\n+# Revised\n*** End Patch"}, allowed))
+                    cases.append(("apply_patch", {"command": "*** Begin Patch\n*** Update File: plan.md\n*** Move to: other.md\n@@\n-# Plan\n+# Revised\n*** End Patch"}, False))
+                for tool, inputs, allowed in cases:
+                    with self.subTest(family=family, role=role, tool=tool, inputs=inputs):
+                        result = self.replay_hook(command, {"hook_event_name": "PreToolUse", "tool_name": tool,
+                            "tool_input": inputs, "cwd": str(checkout)}, environment=environment)
+                        self.assertEqual((result.returncode, result.stderr), (0, ""))
+                        if allowed:
+                            self.assertEqual(result.stdout, "")
+                        else:
+                            decision = cast(dict[str, dict[str, str]], json.loads(result.stdout))["hookSpecificOutput"]
+                            self.assertEqual(decision["permissionDecision"], "deny")
+                            self.assertTrue(decision["permissionDecisionReason"])
+        self.assertEqual(plan.read_text(), "# Plan\n")
+        self.assertEqual(outside.read_text(), "Private marker.\n")
 
     def test_registered_session_start_restores_the_staff_role(self) -> None:
         from scripts.agents import remote

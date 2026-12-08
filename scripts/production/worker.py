@@ -27,6 +27,7 @@ import os
 import re
 import selectors
 import shlex
+import shutil
 import stat
 import threading
 import time
@@ -39,7 +40,7 @@ from typing import Literal, Protocol, TextIO, cast, final
 from scripts.agents import detached_runs, pane_record, remote, shutdown_record, worker_lifecycle
 from scripts.herdr import herdr_types, pane_launch
 from scripts.accounts import accounts, session_state
-from scripts.astra import design_roles
+from scripts.astra import astra_work, design_roles
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import worker_panes
 from scripts.herdr.worker_panes import (
@@ -59,6 +60,575 @@ from scripts.whoami import quota_state
 from scripts.herdr import herdr
 
 StaffId = staff.StaffId
+
+
+def explicit_astra_review_settings() -> models_registry.LaunchSettings:
+    """Resolve the explicit review model and effort in the registry."""
+    settings = models_registry.requested_model("gpt-6-astra", "xhigh", models_registry.preview_snapshot())
+    if settings.kind != "codex":
+        raise ValueError("Explicit Astra review requires Codex.")
+    return settings
+
+
+def document_job_profile(role: staff.DocumentJobRole, name: str, *, explicit_astra: bool = False
+                         ) -> astra_work.JobProfile:
+    from scripts.agents import member_launch
+
+    if explicit_astra:
+        settings = explicit_astra_review_settings()
+    else:
+        configuration = models_registry.current_launch_snapshot()
+        selected = models_registry.resolve_profile(role, name, "", "", "", configuration)
+        settings = selected.settings
+    account = member_launch.document_job_account(settings).account
+    return astra_work.JobProfile(settings.kind, settings.model, settings.effort, settings.service_tier, account.label)
+
+
+def document_job_launch_options(job: astra_work.DocumentJob, folder: Path) -> tuple[dict[str, str], list[str]]:
+    from scripts.agents import member_launch
+    from scripts.hooks import codex_hooks
+    from scripts.whoami.agent_accounts import claude_config_file
+    from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
+
+    profile = job.profile
+    choice = parse_account_label(profile.account)
+    if not isinstance(choice, NumberedAccountLabel) or choice.tool != profile.family:
+        raise ValueError("The saved document job account cannot run its native family.")
+    configured = member_launch.ConfiguredLaunch(choice, member_launch.ModelId(profile.model), member_launch.Effort(profile.effort))
+    selected = accounts.configured_launch_account(configured)
+    source = selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home
+    home = folder / "native"
+    if home.is_symlink() or (home.exists() and home.resolve() != home):
+        raise ValueError("The document job's private native home changed.")
+    home.mkdir(mode=0o700, exist_ok=True)
+    key = "CLAUDE_CONFIG_DIR" if profile.family == "claude" else "CODEX_HOME"
+    auth = ".credentials.json" if profile.family == "claude" else "auth.json"
+    if (source / auth).is_file():
+        atomic_file.write_bytes_atomic(home / auth, (source / auth).read_bytes(), mode=0o600)
+    checkout = Path(job.brief.checkout)
+    try:
+        hook = codex_hooks.document_job_hooks(home, checkout, profile.family)
+    except codex_hooks.HookError as error:
+        raise ValueError(str(error)) from error
+    settings = models_registry.LaunchSettings(profile.family, profile.model, profile.effort, profile.service_tier)
+    if profile.family == "claude":
+        target = claude_config_file(home)
+        if not target.exists():
+            try:
+                account_settings = accounts.read_json_object(claude_config_file(source))
+            except FileNotFoundError:
+                account_settings = {}
+            initial = {key: account_settings[key] for key in (
+                "theme", "oauthAccount", "lastOnboardingVersion", "hasOpusPlanDefault"
+            ) if key in account_settings}
+            _ = initial.setdefault("theme", "dark")
+            initial["hasCompletedOnboarding"] = True
+            _ = atomic_file.create_text_atomic(target, json.dumps(initial) + "\n")
+        tools = "Read,Grep,Glob,Edit,Write" if job.brief.role == "designer" else worker_panes.CLAUDE_REVIEW_TOOLS
+        permission = "acceptEdits" if job.brief.role == "designer" else "plan"
+        arguments = [*configured.arguments(), "--permission-mode", permission, "--tools", tools,
+                     "--setting-sources", "user", "--settings", str(hook), "--strict-mcp-config",
+                     "--mcp-config", worker_panes.CLAUDE_REVIEW_MCP, "--disable-slash-commands", "-n", job.name]
+    else:
+        sandbox = "workspace-write" if job.brief.role == "designer" else "read-only"
+        options = ("--disable", "shell_tool", "--disable", "unified_exec")
+        arguments = member_launch.codex_command(options, settings=settings, sandbox=sandbox, trust_folder=checkout).arguments
+    return {key: str(home), astra_work.JOB_ENV: str(folder)}, arguments
+
+
+def verify_document_job_policy(job: astra_work.DocumentJob, folder: Path, environment: dict[str, str],
+                               arguments: list[str]) -> None:
+    profile = job.profile
+    key = "CLAUDE_CONFIG_DIR" if profile.family == "claude" else "CODEX_HOME"
+    if environment.get(key) != str(folder / "native") or environment.get(astra_work.JOB_ENV) != str(folder):
+        raise ValueError("The native client did not select the job's private store.")
+    required = {"--model": profile.model}
+    if profile.family == "codex":
+        required.update({"--sandbox": "workspace-write" if job.brief.role == "designer" else "read-only",
+                         "--ask-for-approval": "never"})
+        if f"model_reasoning_effort={json.dumps(profile.effort)}" not in arguments:
+            raise ValueError("The native client did not select the job's effort.")
+        if not {"shell_tool", "unified_exec"}.issubset(
+            value for flag, value in zip(arguments, arguments[1:]) if flag == "--disable"
+        ):
+            raise ValueError("The native document job has shell tools enabled.")
+    else:
+        required.update({"--effort": profile.effort,
+                         "--permission-mode": "acceptEdits" if job.brief.role == "designer" else "plan",
+                         "--tools": "Read,Grep,Glob,Edit,Write" if job.brief.role == "designer" else worker_panes.CLAUDE_REVIEW_TOOLS,
+                         "--setting-sources": "user", "--settings": str(folder / "native/job-settings.json"),
+                         "--mcp-config": worker_panes.CLAUDE_REVIEW_MCP})
+        if "--strict-mcp-config" not in arguments:
+            raise ValueError("The native client did not select the job's tool policy.")
+    for flag, selected in required.items():
+        if [arguments[index + 1] for index, value in enumerate(arguments[:-1]) if value == flag] != [selected]:
+            raise ValueError(f"The native client did not select the required {flag}.")
+
+
+def _job_pending_path(job_id: str) -> Path:
+    return astra_work.document_jobs_root() / "pending" / job_id
+
+
+def open_document_job(folder: Path, brief: astra_work.DocumentBrief, caller: staff.StaffRow | None, *,
+                      explicit_astra: bool = False) -> astra_work.DocumentJob:
+    """Save the request and brief before the native launcher can start."""
+    try:
+        profile = astra_work.read_document_job(folder).profile
+    except FileNotFoundError:
+        profile = document_job_profile(brief.role, brief.profile_name, explicit_astra=explicit_astra)
+    else:
+        if explicit_astra:
+            settings = explicit_astra_review_settings()
+            if (profile.family, profile.model, profile.effort, profile.service_tier) != settings:
+                raise ValueError("The saved profile does not match the explicit Astra review profile.")
+    job = astra_work.reserve_document_job(folder, brief, profile)
+    guide = design_roles.designer_instructions() if brief.role == "designer" else ""
+    task = ("Produce a high-end design. Edit only the named plan paths." if brief.role == "designer" else
+            "This job asks for a high end review. Use read-only access.")
+    context = json.dumps({"caller": brief.caller, "documents": [item.path for item in brief.documents],
+                          "allowed_plan_paths": brief.plan_paths, "prior_findings": brief.prior_findings,
+                          "rulings": brief.rulings, "nate_decisions": brief.nate_decisions}, indent=2)
+    if job.profile.family == "codex" and brief.documents:
+        documents_path = folder / "documents.md"
+        documents = "\n\n".join(
+            f"{item.path}\n{Path(item.path).read_text(encoding='utf-8')}"
+            for item in brief.documents if item.digest != "absent")
+        _ = atomic_file.create_text_atomic(documents_path, documents)
+        if documents_path.read_text(encoding="utf-8") != documents:
+            raise ValueError("The saved document job inputs changed.")
+        task += " Use the named documents supplied with this prompt."
+    prompt = f"{task}\n\n{context}\n\n{guide}\n\n{brief.prompt}\n\nEnd your final reply with this line alone.\nDONE {job.id}\n"
+    if len(prompt.encode("utf-8")) > 32_768:
+        full_brief = folder / "full-brief.md"
+        _ = atomic_file.create_text_atomic(full_brief, prompt)
+        if full_brief.read_text(encoding="utf-8") != prompt:
+            raise ValueError("The saved full document job brief changed.")
+        instruction = ("Use the full job brief supplied with this prompt." if job.profile.family == "codex"
+                       else f"Read the full job brief in {full_brief}.")
+        prompt = f"{instruction}\nEnd your final reply with this line alone.\nDONE {job.id}\n"
+    brief_path = folder / "brief.md"
+    _ = atomic_file.create_text_atomic(brief_path, prompt)
+    if brief_path.read_text(encoding="utf-8") != prompt:
+        raise ValueError("The saved document job brief changed.")
+    return start_document_job(folder, caller)
+
+
+def start_document_job(folder: Path, caller: staff.StaffRow | None) -> astra_work.DocumentJob:
+    """Start the native job once and publish its owner before sending the brief."""
+    from scripts.lib import nix_env
+
+    with file_lock.exclusive(folder / "document-job.lock"):
+        job = astra_work.read_document_job(folder)
+        if isinstance(job.outcome, astra_work.DocumentJobOutcome) or isinstance(job.launch, astra_work.JobLaunchProved):
+            return job
+        if isinstance(job.launch, astra_work.JobBriefSubmitting):
+            return _recover_document_brief(folder, job, job.launch)
+        if isinstance(job.launch, astra_work.JobLaunchNotStarted):
+            if quota_state.no_worker_mode():
+                raise ValueError(quota_state.NO_WORKER_START)
+            if held := worker_panes.start_hold(lambda: job.profile.family):
+                raise ValueError(held.refusal())
+            checkout = Path(job.brief.checkout)
+            for revision in job.brief.documents:
+                if astra_work.job_input_revision(checkout, folder, revision.path) != revision:
+                    raise ValueError("A document revision changed before launch.")
+            environment, arguments = document_job_launch_options(job, folder)
+            prepared = herdr.prepare_agent_environment(str(checkout), environment)
+            if isinstance(prepared, nix_env.Refused):
+                raise ValueError(str(prepared))
+            verify_document_job_policy(job, folder, prepared.env, arguments)
+            client = herdr.Herdr(herdr.shared_session())
+            parent_pane = os.environ.get("HERDR_PANE_ID", "")
+            if not parent_pane or isinstance(client.pane_row(parent_pane), herdr.NoPane):
+                raise ValueError("The document job has no caller pane.")
+            config = conf.read("direct")
+            destination = herdr.SplitPane(parent_pane, "right", config.number("worker_split_ratio"), job.name)
+            attempt = astra_work.JobLaunchUnproved(remote.local_machine(), datetime.now(timezone.utc).isoformat(),
+                                                  client.session, str(folder / "native"))
+            job = replace(job, launch=attempt)
+            pending = _job_pending_path(job.id)
+            pending.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            atomic_file.write_text_atomic(pending, str(folder) + "\n", new_file_mode=0o600)
+            astra_work.write_document_job(folder, job)
+            # Publish the uncertainty before the native launch can start.
+            launched = herdr.launch_prepared_agent(client.session, destination, prepared, job.profile.family,
+                arguments, herdr.NoOpeningPrompt(), int(config.number("pane_agent_start_seconds") * 1000), agent=job.name)
+            if isinstance(launched.outcome, herdr.AgentNotStarted):
+                if not launched.pane and launched.outcome.state == "not_sent":
+                    job = replace(job, launch=astra_work.JobLaunchNotStarted())
+                elif launched.outcome.reason == str(herdr.AgentExited(client.session, launched.pane)):
+                    # Herdr sends the startup exit as an AgentNotStarted reason.
+                    job = replace(job, outcome=astra_work.DocumentJobOutcome(
+                        "interrupted", "The document job client exited during startup.", f"document-job:{job.id}"))
+                astra_work.write_document_job(folder, job)
+                return job
+            if isinstance(launched.outcome, herdr.PromptNotSubmitted):
+                return job
+            pane = launched.pane
+        else:
+            attempt = job.launch
+            if not staff.same_worktree_host(attempt.host, remote.local_machine()):
+                return job
+            client = herdr.Herdr(attempt.herdr_session)
+            matches = [row for row in client.panes() if row.get("label") == job.name]
+            if len(matches) != 1:
+                return job
+            pane = matches[0]["pane_id"]
+        row = client.pane_row(pane)
+        if isinstance(row, herdr.NoPane) or not (terminal := row.get("terminal_id")):
+            return job
+        if job.profile.family == "codex" and not row.get("session_id"):
+            info = herdr.json_object(client.result("pane", "process-info", "--pane", pane).get("process_info"), "job process")
+            owner = herdr.foreground_pane_owner(info)
+            if not isinstance(owner, herdr.ProvedCodexForeground):
+                return job
+            verify_document_job_policy(job, folder, herdr.process_environment(owner.pid), owner.arguments)
+            _ = worker_panes.first_turn_session(client, pane, terminal)
+        observed = client.foreground_launch(pane, job.profile.family)
+        native = staff.native_id(observed.process.current_identity)
+        if Path(observed.cwd).resolve() != Path(job.brief.checkout):
+            raise ValueError("The native client started in a different checkout.")
+        verify_document_job_policy(job, folder, observed.process.environment, observed.arguments)
+        submitting = astra_work.JobBriefSubmitting(attempt.host, attempt.started_at, attempt.herdr_session,
+            attempt.account_home, native, pane, terminal, "", observed.pid)
+        if caller is not None:
+            proof = staff.NativeOwnerStart(job.profile.family, attempt.host, datetime.fromisoformat(attempt.started_at))
+            _ = staff.publish_document_job(caller, native, job.name, staff.SessionHome(Path(attempt.account_home)), proof, job.id,
+                                           job.brief.role)
+        prompt = (folder / "brief.md").read_text(encoding="utf-8")
+        def save_submission() -> None:
+            current = client.pane_row(pane)
+            if isinstance(current, herdr.NoPane) or current.get("terminal_id") != terminal:
+                raise ValueError("The native terminal changed before the brief.")
+            astra_work.write_document_job(folder, replace(job, launch=submitting))
+
+        tracked = herdr.TrackedPromptSubmission(save_submission)
+        try:
+            client.prompt(pane, prompt, target=native, on_submission=tracked)
+        except (OSError, ValueError, subprocess.SubprocessError, herdr_types.HerdrFailure):
+            if not tracked.may_have_submitted:
+                astra_work.write_document_job(folder, job)
+            raise
+        return _prove_document_brief(folder, job, submitting)
+
+
+def _document_transcript(job: astra_work.DocumentJob, client: astra_work.DocumentJobClient) -> Path | None:
+    home = Path(client.account_home)
+    if not home.is_absolute() or home.resolve() != home:
+        return None
+    pattern = f"*{client.native_id}.jsonl" if job.profile.family == "codex" else f"{client.native_id}.jsonl"
+    store = Path(client.session_store) if client.session_store else home
+    if not store.is_relative_to(home) or store.resolve() != store:
+        return None
+    candidates = store.glob(pattern) if client.session_store else home.rglob(pattern)
+    paths = [path for path in candidates if path.is_file() and path.resolve() == path and path.stat().st_nlink == 1]
+    return paths[0] if len(paths) == 1 else None
+
+
+def _prove_document_brief(folder: Path, job: astra_work.DocumentJob,
+                          client: astra_work.JobBriefSubmitting) -> astra_work.DocumentJob:
+    path = _document_transcript(job, client)
+    if path is None:
+        return replace(job, launch=client)
+    launch = astra_work.JobLaunchProved(client.host, client.started_at, client.herdr_session, client.account_home,
+        client.native_id, client.pane, client.terminal, str(path.parent), client.pid)
+    proved = replace(job, launch=launch)
+    astra_work.write_document_job(folder, proved)
+    return proved
+
+
+def _recover_document_brief(folder: Path, job: astra_work.DocumentJob,
+                            client: astra_work.JobBriefSubmitting) -> astra_work.DocumentJob:
+    if not staff.same_worktree_host(client.host, remote.local_machine()):
+        return job
+    source = _document_transcript(job, client)
+    if source is not None:
+        receipt = _document_reply_receipt(folder, job, source)
+        if isinstance(receipt, (DispatchSubmitted, DispatchComplete, DispatchAwaitingReply)):
+            return _prove_document_brief(folder, job, client)
+    return job
+
+
+def document_job_at_stop(folder: Path) -> astra_work.DocumentJob:
+    """Read the launch after any current brief submission has finished."""
+    with file_lock.exclusive(folder / "document-job.lock"):
+        job = astra_work.read_document_job(folder)
+        if isinstance(job.launch, astra_work.JobBriefSubmitting):
+            return _recover_document_brief(folder, job, job.launch)
+        return job
+
+
+def save_document_job_outcome(folder: Path, native: str, reply: str, *, interrupted: bool = False) -> bool:
+    """Record the first outcome for the verified native job."""
+    with file_lock.exclusive(folder / "document-job.lock"):
+        job = astra_work.read_document_job(folder)
+        if not isinstance(job.launch, astra_work.JobLaunchProved) or job.launch.native_id != native:
+            return False
+        if not interrupted and (not reply.strip() or reply.strip().splitlines()[-1] != f"DONE {job.id}"):
+            return False
+        if isinstance(job.outcome, astra_work.JobStillRunning):
+            outcome = astra_work.DocumentJobOutcome("interrupted" if interrupted else "completed", reply, f"document-job:{job.id}")
+            astra_work.write_document_job(folder, replace(job, outcome=outcome))
+        return True
+
+
+def document_job_reply(folder: Path, job: astra_work.DocumentJob, native: str, transcript: str) -> str:
+    """Read the reply after the saved prompt from the job's native transcript."""
+    if not isinstance(job.launch, astra_work.JobLaunchProved) or job.launch.native_id != native:
+        return ""
+    source = Path(transcript)
+    if source != _document_transcript(job, job.launch):
+        return ""
+    receipt = _document_reply_receipt(folder, job, source)
+    return receipt.reply if isinstance(receipt, DispatchComplete) else ""
+
+
+def _document_reply_receipt(folder: Path, job: astra_work.DocumentJob, source: Path) -> (
+    DispatchNotSubmitted | DispatchSubmitted | DispatchComplete | DispatchEvidenceUnknown | DispatchAwaitingReply
+):
+    question = (folder / "brief.md").read_text(encoding="utf-8")
+    completion = DoneReply(job.id)
+    exact = transcript_receipt(worker_admission.transcript_entries(source, set()), question, completion).receipt
+    if job.profile.family == "claude" and isinstance(exact, DispatchNotSubmitted):
+        # Claude can wrap the prompt. The matching DONE proves submission in this private transcript.
+        entries = worker_admission.transcript_entries(source, set())
+        fallback = transcript_receipt(entries, DispatchPrompt(job.id), completion).receipt
+        if isinstance(fallback, DispatchComplete):
+            return fallback
+    return exact
+
+
+def _capture_document_job_usage(folder: Path, job: astra_work.DocumentJob,
+                                launch: astra_work.DocumentJobClient | astra_work.JobLaunchUnproved,
+                                outcome: astra_work.DocumentJobOutcome) -> None:
+    from scripts.usage import collect
+
+    account = folder / "native"
+    if Path(launch.account_home) != account or account.resolve() != account:
+        raise ValueError("The saved native store is outside the document job.")
+    started = datetime.fromisoformat(launch.started_at)
+    native = launch.native_id if isinstance(launch, astra_work.DocumentJobClient) else f"startup-exit:{job.id}"
+    usage_job = collect.DocumentUsageJob(job.id, launch.host, job.brief.role, job.profile.family, native, started)
+    status = collect.JobUsageOutcome.COMPLETED if outcome.status == "completed" else collect.JobUsageOutcome.INTERRUPTED
+    try:
+        saved = collect.read_job_usage(job.id)
+    except FileNotFoundError:
+        saved = None
+    if account.exists() or saved is None:
+        source = _document_transcript(job, launch) if isinstance(launch, astra_work.DocumentJobClient) else None
+        measurements = [
+            event for event in collect.read_file(launch.host, source, job.profile.family, 0)
+            if isinstance(event, collect.Turn) and event.agent == usage_job.agent
+        ] if source is not None else []
+        complete = (source is not None and outcome.status == "completed"
+                    and isinstance(_document_reply_receipt(folder, job, source), DispatchComplete)
+                    and _document_usage_complete(source, job.profile.family, {turn.key for turn in measurements}))
+        capture = (collect.CompleteJobUsage() if complete
+                   else collect.UnmeasuredJobInterval(started, datetime.now(timezone.utc)))
+        saved = collect.write_job_usage(usage_job, status, capture, measurements)
+    if saved.job != usage_job or saved.outcome is not status:
+        raise ValueError("The saved usage receipt belongs to a different job or outcome.")
+    if account.is_dir():
+        shutil.rmtree(account)
+    if account.exists() or account.is_symlink():
+        raise ValueError("The document job's private store still exists.")
+
+
+def _document_usage_complete(source: Path, family: staff.NativeFamily, measured: set[str]) -> bool:
+    from scripts.usage import collect
+
+    if not measured:
+        return False
+    size = source.stat().st_size
+    end = 0
+    codex_turn_open = False
+    codex_usage = False
+    codex_turns = 0
+    with source.open("rb") as stream:
+        for offset, line in collect.complete_lines(stream):
+            end = offset + len(line)
+            fields = collect.json_fields(line)
+            if not fields:
+                return False
+            if family == "claude" and fields.get("type") == "assistant":
+                try:
+                    key = collect.claude_turn_key(fields)
+                except ValueError:
+                    return False
+                if key not in measured:
+                    return False
+            if family != "codex" or fields.get("type") != "event_msg":
+                continue
+            event = collect.object_fields(fields.get("payload")).get("type")
+            if event == "task_started":
+                if codex_turn_open:
+                    return False
+                codex_turn_open, codex_usage = True, False
+            elif codex_turn_open and event == "token_count" and collect.codex_key(source.name, offset) in measured:
+                codex_usage = True
+            elif event == "task_complete":
+                if not codex_turn_open or not codex_usage:
+                    return False
+                codex_turn_open = False
+                codex_turns += 1
+            elif event == "turn_aborted":
+                return False
+    return end == size and (family == "claude" or (codex_turns > 0 and not codex_turn_open))
+
+
+NO_DOCUMENT_JOB_STOP = staff.NoDocumentJob()
+
+
+def recover_document_job(folder: Path, *,
+                         stopping: staff.ActiveDocumentJob | staff.NoDocumentJob = NO_DOCUMENT_JOB_STOP) -> astra_work.DocumentJob:
+    """Finish cleanup and retry a saved notice on the launch host."""
+    with file_lock.exclusive(folder / "document-job.lock"):
+        job = astra_work.read_document_job(folder)
+        if isinstance(job.launch, astra_work.JobBriefSubmitting):
+            job = _recover_document_brief(folder, job, job.launch)
+        launch = job.launch
+        if (isinstance(launch, astra_work.JobLaunchUnproved)
+                and staff.same_worktree_host(launch.host, remote.local_machine())):
+            interruption = job.outcome
+            if isinstance(interruption, astra_work.JobStillRunning) or not interruption.cleaned:
+                client = herdr.Herdr(launch.herdr_session)
+                if any(row.get("label") == job.name for row in client.panes()):
+                    return job
+                if isinstance(interruption, astra_work.JobStillRunning):
+                    interruption = astra_work.DocumentJobOutcome(
+                        "interrupted", "The document job pane closed during startup.", f"document-job:{job.id}")
+                    job = replace(job, outcome=interruption)
+                    astra_work.write_document_job(folder, job)
+                bound = None
+                if not job.brief.caller.startswith("consultation:"):
+                    caller = staff.StaffId(job.brief.caller)
+                    bound = next((row for row in staff.snapshot().rows if row.name == job.name
+                                  and isinstance(row.job_binding, staff.DocumentJobBinding)
+                                  and row.job_binding.job_id == job.id and row.reports_to(caller)), None)
+                    source = bound.current_session if bound is not None else staff.DocumentJobStartupExit(launch.host, job.brief.digest)
+                    if not staff.publish_document_job_reply(caller, source, job.id,
+                                                           staff.DocumentJobReply(interruption.status, interruption.reply)):
+                        return job
+                _capture_document_job_usage(folder, job, launch, interruption)
+                if bound is not None and not staff.retire_document_job(bound.current_session, job.id):
+                    return job
+                interruption = replace(interruption, cleaned=True)
+                job = replace(job, outcome=interruption)
+                astra_work.write_document_job(folder, job)
+            return _finish_document_job_notice(folder, job, interruption)
+        if (not isinstance(launch, astra_work.DocumentJobClient)
+                or not staff.same_worktree_host(launch.host, remote.local_machine())):
+            return job
+        if isinstance(stopping, staff.ActiveDocumentJob) and (
+                stopping.binding.job_id != job.id or stopping.owner.native_session != launch.native_id):
+            raise ValueError("The document job client changed before the stop.")
+        outcome = job.outcome
+        if isinstance(outcome, astra_work.JobStillRunning):
+            client = herdr.Herdr(launch.herdr_session)
+            row = client.pane_row(launch.pane)
+            if not isinstance(row, herdr.NoPane) and row.get("terminal_id") == launch.terminal:
+                if isinstance(stopping, staff.NoDocumentJob) and not isinstance(client.pane_activity(launch.pane), herdr.PaneAtShell):
+                    return job
+            source = _document_transcript(job, launch)
+            reply = document_job_reply(folder, job, launch.native_id, str(source)) if source is not None else ""
+            outcome = (astra_work.DocumentJobOutcome("completed", reply, f"document-job:{job.id}") if reply else
+                       astra_work.DocumentJobOutcome("interrupted", "The document job stopped before it returned a reply.",
+                                                     f"document-job:{job.id}"))
+            job = replace(job, outcome=outcome)
+            astra_work.write_document_job(folder, job)
+        if not outcome.cleaned:
+            source = _document_transcript(job, launch)
+            if source is not None and launch.session_store != str(source.parent):
+                launch = replace(launch, session_store=str(source.parent))
+                job = replace(job, launch=launch)
+                astra_work.write_document_job(folder, job)
+        if not outcome.cleaned:
+            client = herdr.Herdr(launch.herdr_session)
+            row = client.pane_row(launch.pane)
+            if not isinstance(row, herdr.NoPane):
+                if row.get("terminal_id") != launch.terminal:
+                    return job
+                if job.profile.family == "codex" and not isinstance(client.pane_activity(launch.pane), herdr.PaneAtShell):
+                    client.quit_agent(launch.pane, launch.terminal, launch.native_id, 10)
+                if not client.close_terminal_pane(launch.pane, launch.terminal):
+                    return job
+            try:
+                os.kill(launch.pid, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                return job
+            managed = not job.brief.caller.startswith("consultation:")
+            if managed and not staff.publish_document_job_reply(staff.StaffId(job.brief.caller),
+                    staff.native_id(launch.native_id), job.id, staff.DocumentJobReply(outcome.status, outcome.reply)):
+                return job
+            _capture_document_job_usage(folder, job, launch, outcome)
+            records = pane_launch.record_directory() / f"{launch.herdr_session}.json"
+            entry = pane_launch.read_strict(records).get(launch.pane)
+            if entry is not None:
+                if entry.get("session_id") != launch.native_id or entry.get("config_dir") != launch.account_home:
+                    return job
+                pane_launch.retire_launch(records, launch.pane, entry)
+            if managed and not staff.retire_document_job(staff.native_id(launch.native_id), job.id):
+                return job
+            outcome = replace(outcome, cleaned=True)
+            job = replace(job, outcome=outcome)
+            astra_work.write_document_job(folder, job)
+        return _finish_document_job_notice(folder, job, outcome)
+
+
+def _finish_document_job_notice(folder: Path, job: astra_work.DocumentJob,
+                                outcome: astra_work.DocumentJobOutcome) -> astra_work.DocumentJob:
+    if not outcome.accepted and _deliver_document_job_notice(folder, job, outcome):
+        outcome = replace(outcome, accepted=True)
+        job = replace(job, outcome=outcome)
+        astra_work.write_document_job(folder, job)
+    if outcome.accepted:
+        _job_pending_path(job.id).unlink(missing_ok=True)
+        astra_work.document_job_stop_path(job.id).unlink(missing_ok=True)
+    return job
+
+
+def _deliver_document_job_notice(folder: Path, job: astra_work.DocumentJob,
+                                 outcome: astra_work.DocumentJobOutcome) -> bool:
+    if job.brief.caller.startswith("consultation:"):
+        return True
+    caller = staff.StaffId(job.brief.caller)
+    if staff.delivery_recorded(caller, outcome.notice_id):
+        return True
+    target = staff.resolve_owner(staff.snapshot(), caller)
+    if not isinstance(target, (staff.StaffOwner, staff.LegacyOwner)) or not is_test_role(target.row.name):
+        return False
+    script = Path(__file__).resolve().parents[1]
+    host = job.launch.host if isinstance(job.launch, astra_work.DocumentJobClient) else remote.local_machine()
+    text = f"Document job {outcome.status}. Retry the original request to read the reply. The brief is at {host}:{folder}."
+    options = ["--delivery-id", outcome.notice_id] if isinstance(target, staff.StaffOwner) else []
+    done = subprocess.run([str(script / "lib/py"), str(script / "message/send.py"),
+        "--to", caller, "--recipient-kind", target.row.kind, "--from", job.name, "--text", text,
+        "--key", outcome.notice_id, "--once-per-key", *options], capture_output=True, text=True, check=False)
+    if isinstance(target, staff.StaffOwner):
+        return staff.delivery_recorded(caller, outcome.notice_id)
+    return done.returncode == 0 and done.stdout.startswith(("SENT:", "SKIPPED:"))
+
+
+def retry_document_jobs() -> None:
+    """Read only the pending documents recorded by the test job launcher."""
+    root = astra_work.document_jobs_root()
+    for pending in (root / "pending").iterdir() if (root / "pending").is_dir() else ():
+        try:
+            folder = Path(pending.read_text(encoding="utf-8").strip())
+            job = astra_work.read_document_job(folder)
+            if job.id == pending.name:
+                stopping: staff.ActiveDocumentJob | staff.NoDocumentJob = NO_DOCUMENT_JOB_STOP
+                request = astra_work.document_job_stop_path(job.id)
+                if isinstance(job.outcome, astra_work.JobStillRunning) and request.is_file():
+                    native = request.read_text(encoding="utf-8").strip()
+                    current = staff.resolve_document_job(staff.snapshot(), native)
+                    if isinstance(current, staff.ActiveDocumentJob) and current.binding.job_id == job.id:
+                        stopping = current
+                _ = recover_document_job(folder, stopping=stopping)
+        except (OSError, ValueError, KeyError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
+            print(f"document job {pending.name}: {error}", file=sys.stderr)
 
 
 class WorkerIdAtUse(Enum):

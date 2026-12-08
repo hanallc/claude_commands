@@ -2821,6 +2821,51 @@ class StaffTests(StaffCommandTestCase):
                         self.assertEqual(staff.transfer_producer(producer.id, native, home, folder,
                                                                 producer_start=later_proof), moved)
 
+    def test_document_job_binding_requires_the_current_test_worker(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-5a"
+        started = datetime.now(timezone.utc)
+        producer = fixture_member("producer", name=f"{prefix}-producer")
+        showrunner = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("unit", name=f"{prefix}-director", parent=showrunner.id)
+        placements: tuple[tuple[staff.NativeFamily, str], ...] = (("claude", "natedev"), ("codex", "mac"))
+        for caller in (producer, showrunner, director):
+            for family, host in placements:
+                for role in ("designer", "reviewer"):
+                    with self.subTest(caller=caller.kind, family=family, role=role):
+                        name = f"{prefix}-{caller.kind}-{family}-{role}"
+                        job_id = f"{name}-job"
+                        native = staff.native_id(fixture_runtime_id(name))
+                        next_native = staff.native_id(fixture_runtime_id(f"{name}-next"))
+                        home = staff.SessionHome(self.root / name)
+                        proof = staff.NativeOwnerStart(family, host, started)
+                        row = staff.publish_document_job(caller, native, name, home, proof, job_id, role)
+                        self.assertEqual(staff.publish_document_job(caller, native, name, home, proof, job_id, role), row)
+                        binding = staff.resolve_document_job(staff.snapshot(), native)
+                        assert isinstance(binding, staff.ActiveDocumentJob)
+                        self.assertEqual(binding.binding, staff.DocumentJobBinding(job_id, role, 1))
+                        self.assertEqual((binding.owner.row, binding.owner.family, binding.owner.host), (row, family, host))
+                        self.assertTrue(row.reports_to(caller.id))
+                        self.assertFalse(staff.retire_document_job(native, "another-job"))
+                        if role == "designer":
+                            _ = staff.publish_owner(row, next_native, family, host, started_at=started)
+                            self.assertEqual(staff.resolve_document_job(staff.snapshot(), native), staff.NoDocumentJob())
+                            self.assertIsInstance(staff.resolve_document_job(staff.snapshot(), next_native), staff.OwnerUnproved)
+                            with self.assertRaises(staff.StaffRefused):
+                                _ = staff.bind_document_job(binding.owner, job_id, role)
+                            self.assertFalse(staff.retire_document_job(native, job_id))
+                        else:
+                            self.assertTrue(staff.retire_document_job(native, job_id))
+                            self.assertTrue(staff.retire_document_job(native, job_id))
+                            self.assertEqual(staff.resolve_document_job(staff.snapshot(), native), staff.NoDocumentJob())
+
+        live = fixture_member("worker", name=f"live-{prefix}", parent=director.id)
+        historical = replace(live, ownership=staff.RecordedOwnership(1, "codex", "natedev"),
+                             job_binding=staff.DocumentJobBinding("old-job", "reviewer", 1))
+        snapshot = staff.snapshot()
+        snapshot = replace(snapshot, rows=tuple(historical if item.id == live.id else item for item in snapshot.rows))
+        self.assertEqual(staff.resolve_document_job(snapshot, live.current_session), staff.NoDocumentJob())
+        self.assertEqual(staff.resolve_native_owner(snapshot, live.current_session), staff.LegacyOwner(historical))
+
     def test_delivery_receipts_keep_unexpired_ids_after_reload(self) -> None:
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "staff.conf",
                                  "# range: 1..\ndelivery_receipt_days=3\n")
@@ -2865,14 +2910,28 @@ class StaffTests(StaffCommandTestCase):
             ReceiptClock.current = now
             self.assertTrue(staff.mark_delivery_proof(attempt, "accepted"))
             self.assertTrue(staff.confirm_delivery(old_attempt))
+            self.assertTrue(staff.delivery_recorded(producer.id, expired_delayed))
+            self.assertIsInstance(staff.reserve_delivery(owner, expired_delayed), staff.DeliveryRecorded)
             self.assertTrue(staff.confirm_delivery(attempt))
             for delivery_id in later_ids:
                 accept(delivery_id)
             saved = staff.by_id(producer.id)
             assert saved is not None
-            self.assertEqual(saved.delivery_receipts, {recent: recent_at, delayed: recent_at, **dict.fromkeys(later_ids, now)})
+            self.assertEqual(saved.delivery_receipts, {recent: recent_at, delayed: recent_at,
+                expired_delayed: expired_at, **dict.fromkeys(later_ids, now)})
+            self.assertEqual(saved.delivery_settlements[expired_delayed], now)
             self.assertFalse(staff.delivery_recorded(producer.id, expired))
             self.assertTrue(staff.delivery_recorded(producer.id, recent))
+            peer = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-5a-peer")
+            _ = staff.publish_owner(peer, peer.current_session, "codex", "mac", started_at=recent_at)
+            peer_owner = staff.resolve_owner(staff.snapshot(), peer.id)
+            assert isinstance(peer_owner, staff.StaffOwner)
+            exported = staff.assignment_delivery_evidence(producer.id, expired_delayed)
+            self.assertEqual(exported, staff.DeliveryReceiptEvidence(expired_at, now))
+            imported = staff.read_delivery_evidence(staff.delivery_evidence_json(exported))
+            self.assertEqual(staff.import_assignment_delivery(peer.id, expired_delayed, imported), exported)
+            self.assertTrue(staff.delivery_recorded(peer.id, expired_delayed))
+            self.assertIsInstance(staff.reserve_delivery(peer_owner, expired_delayed), staff.DeliveryRecorded)
 
     def test_assignment_delivery_import_preserves_newer_proof_and_skips_live_rows(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-3"

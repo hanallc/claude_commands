@@ -1,0 +1,45 @@
+# Fresh designer and reviewer jobs
+
+A test producer, showrunner, or unit director can start one job for a document.
+The caller can start a job with or without an open unit phase.
+A call for a designer or a reviewer asks for a high end design or a high end review.
+Use `worker.review` for the normal code review of a unit.
+The existing held roles remain available for live callers.
+
+## Start a job
+
+1. Save a brief with the caller, document, prior findings, rulings, decisions, and allowed plan paths.
+2. Record an empty list when there are no prior findings or decisions.
+3. For a designer, save the allowed plan paths in a file with one checkout path per line.
+4. Choose a request ID for the job.
+5. Run the command for the selected role from the caller's registered session.
+
+```sh
+~/.claude/scripts/direct/assign.sh --role designer --request-id design-001 --prompt "$brief" --cwd "$checkout" --paths "$plan_paths" --profile-name 'layout #1'
+~/.claude/scripts/direct/assign.sh --role reviewer --request-id review-001 --prompt "$brief" --cwd "$checkout" --document "$document"
+```
+
+`--profile-name` takes the raw profile name.
+Use `--document` for each input document whose revision the job must save.
+Use `--prior-finding`, `--ruling`, and `--nate-decision` for each saved entry.
+For `layout #1`, lookup checks `designer.layout%20%231.model` or `reviewer.layout%20%231.model` before the role default.
+The job uses the family, model, and effort of the selected profile.
+Explicit `/astra_review` uses Codex `gpt-6-astra` at `xhigh`.
+
+A designer can edit only the canonical plan paths in the saved job.
+A reviewer has read-only access.
+The launcher checks the native permissions before it delivers the brief.
+
+## Retry and recover a result
+
+1. Keep the request ID, brief, reply, and acceptance receipt.
+2. Repeat the original command with the same request ID and inputs after an uncertain result.
+3. Read the saved reply or interruption outcome when the job finishes.
+
+The same request ID identifies one job for that caller.
+When launch evidence is uncertain, the job stays pending.
+The job keeps its outcome and the numeric usage receipt after it removes the private session store.
+Use a new request ID to authorize another job from the saved documents.
+
+An unregistered caller can use `/astra_review <document path>` for a standalone consultation.
+Use `/astra_review --retry <run folder>` to reconcile that consultation's receipt.

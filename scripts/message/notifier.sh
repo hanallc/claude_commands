@@ -634,6 +634,15 @@ cmd_tick() {
   if [[ -z ${NOTIFIER_STATE_DIR:-} ]]; then
     launch_job "unit-run-end-recovery" "$PY" "${SCRIPT:h:h}/direct/progress_history.py" recover-run-ends
   fi
+  local job_staff_file=${STAFF_FILE:-$HOME/.local/state/staff/staff.json}
+  local -a document_jobs=("${job_staff_file:h}/pugsley-document-jobs/pending"/*(N))
+  if (( ${#document_jobs} )); then
+    local -a job_env=()
+    if [[ -n ${STAFF_FILE:-} ]]; then
+      job_env=(/usr/bin/env "STAFF_FILE=$STAFF_FILE")
+    fi
+    launch_job "document-job-notices" "${job_env[@]}" "$PY" "${SCRIPT:h:h}/herdr/turn_end.py" retry-document-notices
+  fi
   # After the unlock, so a slow check never holds the scheduled messages back.
   local repeat_state=${NOTIFIER_REPEAT_STATE:-}
   if [[ -z $repeat_state && -z ${NOTIFIER_STATE_DIR:-} ]]; then
