@@ -32,8 +32,12 @@ _DECODE_STALL_SECONDS = 120
 _CLOSED_REPAIRS_PER_SCAN = 4
 _CLOSED_REPAIR_SECONDS = 1.0
 _LABEL_FIELDS = ("command", "code", "file_path", "notebook_path", "url", "pattern", "query", "prompt")
-_RUN_WORD = re.compile(r"\b(?:runs?|rerun)\b", re.IGNORECASE)
-_ANSWER_CODE = re.compile(r"(?<![\\`])`([^`\n]+)`(?!`)")
+_RUN_FOR_NATE = re.compile(
+    r"(?:^|[.!?;]\s+)(?:(?:yes|no|nate),\s+)?(?:(?:please|then)\s+)*(?:run|rerun)\b"
+    + r"|\b(?:nate|you)\s+(?:(?:can|could|may|must|should|will|to|needs? to|has to|have to)\s+)?(?:runs?|reruns?)\b",
+    re.IGNORECASE,
+)
+_ANSWER_CODE = re.compile(r"(?<![\\`])(?P<fence>`+)(?!`)(?P<code>.+?)(?<!`)(?P=fence)(?!`)")
 _RUN_ANSWER_HELP = "Put the exact command in backticks in an answer that asks Nate to run it."
 
 
@@ -620,14 +624,16 @@ def _file_answers(options: RefusalArguments) -> tuple[update_registration.Refusa
         raise ValueError("Give --action on one line.")
     answers: list[update_registration.RefusalAnswer] = []
     for value in options.answer:
-        answer, _, effect = value.partition(":")
-        if not answer.strip() or not effect.strip() or record_store.has_line_break(value):
+        separator = _ANSWER_CODE.sub(lambda match: " " * len(match[0]), value).find(":")
+        answer, effect = value[:separator].strip(), value[separator + 1:].strip()
+        if separator < 0 or not answer or not effect or record_store.has_line_break(value):
             raise ValueError('Use --answer "<answer>: <what it does>" on one line.')
         for words in (answer, effect):
-            if _RUN_WORD.search(words) and not any(" " in code or "/" in code for code in
-                                                  (match[1].strip() for match in _ANSWER_CODE.finditer(words))):
+            if _RUN_FOR_NATE.search(_ANSWER_CODE.sub(" ", words)) and not any(
+                    " " in code or "/" in code for code in
+                    (match["code"].strip() for match in _ANSWER_CODE.finditer(words))):
                 raise ValueError(_RUN_ANSWER_HELP)
-        answers.append(update_registration.RefusalAnswer(answer.strip(), effect.strip()))
+        answers.append(update_registration.RefusalAnswer(answer, effect))
     return tuple(answers)
 
 

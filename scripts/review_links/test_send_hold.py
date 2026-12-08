@@ -76,6 +76,15 @@ class HoldsTests(unittest.TestCase):
         self.assertEqual(replays.sent, [("/review", {}, b"words")])
         self.assertIs(holds.undo(hold_id), UndoResult.ALREADY_SENT)
 
+    def test_replay_keeps_the_requested_delivery_receipt(self) -> None:
+        replays = Replays()
+        holds = Holds(self.folder, replays)
+        headers = {"X-Review-Delivery-Result": "studio-answer"}
+        hold_id = holds.hold("/review", {**headers, "Cookie": "private"}, b"answer", 60)["hold"]
+        self.assertTrue(holds.send_now(hold_id))
+        self.assertEqual(holds.result(hold_id, wait=5), OK)
+        self.assertEqual(replays.sent, [("/review", headers, b"answer")])
+
     def test_a_pending_file_without_a_timer_waits_before_its_answer(self) -> None:
         holds = Holds(self.folder, Replays())
         hold_id = holds.hold("/review", {}, b"words", 60)["hold"]

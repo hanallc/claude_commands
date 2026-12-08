@@ -1597,7 +1597,9 @@ def refusal_card(item: OutstandingItem) -> RefusalCard | None:
 
 def check_refusal_question(question: str) -> str:
     title = question.strip()
-    if not title.endswith("?") or title.count("?") != 1 or title == "?" or record_store.has_line_break(question):
+    earlier_end = re.search(r"""[.!]+["'’”)\]}]*(?=\s|$)""", title[:-1])
+    if (not title.endswith("?") or title.count("?") != 1 or title == "?"
+            or earlier_end or record_store.has_line_break(question)):
         raise ValueError("Give --question as one question on one line with a question mark at the end.")
     return title
 

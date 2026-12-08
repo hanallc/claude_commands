@@ -458,7 +458,7 @@ SCRIPT = r'''(() => {
    saved=true;
    if(result.words_delivery==='delivered') status.textContent='Answer sent.';
    else{
-    card.setAttribute('data-refusal-unsent','');
+    card.dataset.refusalUnsent=result.studio_answer_attempt ?? '';
     status.textContent='Answer saved. '+(result.send_failure || 'The sender has not confirmed delivery.');
    }
   }catch(error){
@@ -498,6 +498,20 @@ SCRIPT = r'''(() => {
    if(!current()) return;
    const fresh=page.querySelector('[data-for-you-cards]');
    if(!fresh) throw new Error('The page has no action list.');
+   const unsent=[...cards.querySelectorAll('[data-refusal-unsent]')];
+   const delivered=await Promise.all(unsent.map(async card=>{
+    const attempt=card.dataset.refusalUnsent;
+    if(!attempt) return false;
+    const query=new URLSearchParams({'studio-answer':attempt});
+    try{
+     const receipt=await fetch(cards.dataset.reviewPath+'?'+query,{cache:'no-store',signal:pageRequestSignal()});
+     return receipt.ok && (await receipt.json()).delivered===true;
+    }catch{return false;}
+   }));
+   if(!current()) return;
+   delivered.forEach((confirmed,index)=>{
+    if(confirmed) unsent[index].remove();
+   });
    const facts=pageRefreshFacts(page);
    live.setStatusLimits(page.querySelector('[data-page-status]')?.dataset.statusOptions);
    apply(fresh);

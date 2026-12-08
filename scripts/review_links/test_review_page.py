@@ -446,10 +446,11 @@ class ReviewPageTests(unittest.TestCase):
         href = html.escape(page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(keeper, target.number, only_item=True))
         anchor = (f'<a class="list-number-reference" data-review-item-link="" aria-haspopup="dialog" href="{href}"'
                   ' title="Verify the result">#2461</a>').encode()
-        for body in (snapshot.body(key), snapshot.body(key, view=review_page.ReviewBodyView.CARD), for_you_body):
+        review_bodies = (snapshot.body(key), snapshot.body(key, view=review_page.ReviewBodyView.CARD), for_you_body)
+        for body in review_bodies:
             self.assertIn(anchor, body)
         studio_body, _ = self.refusal_studio_body(snapshot, key)
-        for body in (studio_body, for_you_body):
+        for body in (*review_bodies, studio_body):
             self.assertIn(b'>Close #2461</button>', body)
             self.assertIn(b'Verify the result in <a ', body)
 

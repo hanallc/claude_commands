@@ -326,13 +326,51 @@ class ForYouStudioTests(ListPageFixture):
              update_registration.RefusalAnswer("Keep it", "The file stays here.")), "Move the file?")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the delivery status test.")
-    def test_saved_answer_with_failed_delivery_stays_visible_after_refresh(self) -> None:
+    def test_answer_with_undo_shows_confirmed_delivery(self) -> None:
+        unit, draft = self.refusal_draft()
+        _ = update_registration.file_refusal_question(unit, NOW, draft)
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+        with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
+                                      "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              patch.object(change_page, "send_to_staff", return_value="sent") as send,
+              patch.object(review_submissions, "move_reply_proofs"), self.studio_review_server() as origin):
+            browser = self.firefox()
+            url = origin + for_you_page.PAGE_PATH
+            with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
+                browser.wait_for_load(url)
+                probe = r"""
+const done=arguments[0], card=document.querySelector('.for-you-refusal');
+const status=card.querySelector('[data-refusal-status]');
+const fetchPage=window.fetch.bind(window);
+let held=false;
+window.fetch=async(url,options)=>{
+ const response=await fetchPage(url,options);
+ if(options?.method==='POST' && response.headers.get('X-Send-Hold')==='held') held=true;
+ return response;
+};
+const observer=new MutationObserver(()=>{
+ if(status.textContent && status.textContent!=='Sending answer.') finish();
+});
+const timer=setTimeout(finish,16000);
+function finish(){clearTimeout(timer);observer.disconnect();done({held,status:status.textContent});}
+observer.observe(status,{childList:true});
+card.querySelector('[data-refusal-answer="Keep it"]').click();
+"""
+                result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
+                                                                {"args": [], "script": probe}))
+                self.assertEqual(result["value"], {"held": True, "status": "Answer sent."})
+        send.assert_called_once()
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the delivery status test.")
+    def test_saved_answer_warning_stays_visible_until_delivery_retry_succeeds(self) -> None:
         unit, draft = self.refusal_draft()
         question = update_registration.file_refusal_question(unit, NOW, draft)
         with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
                                       "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
               patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
-              patch.object(change_page, "send_to_staff", side_effect=OSError("The owner is offline.")),
+              patch.object(change_page, "send_to_staff", side_effect=OSError("The owner is offline.")) as send,
+              patch.object(change_page, "defer_studio_review", wraps=change_page.defer_studio_review) as defer,
               patch.object(review_submissions, "move_reply_proofs"), self.studio_review_server() as origin):
             browser = self.firefox()
             url = origin + for_you_page.PAGE_PATH
@@ -371,6 +409,21 @@ answer.click();
                     "status": "Answer saved. The sender has not confirmed delivery.", "visible": True,
                     "disabled": True, "count": "0", "delivery": "unconfirmed",
                 })
+                send.side_effect = None
+                send.return_value = "sent"
+                change_page.recover_deferred_questions(cast(change_page.DeliveryStatus, defer.call_args.args[0]))
+                after_retry = r"""
+const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
+const removed=()=>!cards.querySelector('[data-action^="question/"]');
+const observer=new MutationObserver(()=>{if(removed()) finish();});
+const timer=setTimeout(finish,5000);
+function finish(){clearTimeout(timer);observer.disconnect();done(removed());}
+observer.observe(cards,{childList:true,subtree:true});
+document.dispatchEvent(new Event('visibilitychange'));
+"""
+                result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
+                                                                {"args": [], "script": after_retry}))
+                self.assertIs(result["value"], True)
         closed = update_registration.read_question_record(question.path, question.owner)
         self.assertEqual(closed.status, "closed")
 

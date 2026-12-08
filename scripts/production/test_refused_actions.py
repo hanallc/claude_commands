@@ -616,6 +616,30 @@ class RefusedActionTests(RefusedActionFixture):
                 markup = for_you_page.refusal_content(question.item["text"], card)
                 self.assertIn(f"Rerun <code>{command}</code>.", markup)
 
+    def test_answer_can_have_the_unit_run_its_command(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        words = self.file_words("move")
+        words[-1] = "Let the unit run it: The unit checks the file and runs the command."
+        with redirect_stdout(io.StringIO()):
+            self.run_command(*words)
+        saved, = self.questions()
+        card = update_registration.refusal_card(saved.item)
+        assert card is not None
+        self.assertEqual(card.answers[-1], update_registration.RefusalAnswer(
+            "Let the unit run it", "The unit checks the file and runs the command."))
+
+    def test_answer_separator_follows_the_command_span(self) -> None:
+        self.call("show", "git show HEAD:README.md", NOW - MINUTE)
+        words = self.file_words("show")
+        words[-1] = "Run `git show HEAD:README.md`: The file appears."
+        with redirect_stdout(io.StringIO()):
+            self.run_command(*words)
+        saved, = self.questions()
+        card = update_registration.refusal_card(saved.item)
+        assert card is not None
+        self.assertEqual(card.answers[-1], update_registration.RefusalAnswer(
+            "Run `git show HEAD:README.md`", "The file appears."))
+
     def test_file_reports_a_list_read_failure(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
         with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),

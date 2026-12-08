@@ -41,7 +41,8 @@ from scripts.review_links.review_items import source_stamp as source_stamp
 from scripts.statusline import rebuild_row
 
 PAGE_PATH = REVIEW_PATH
-DELIVERY_RESULT_HEADER = 'X-Review-Delivery-Result'
+DELIVERY_RESULT_HEADER = send_hold.REVIEW_DELIVERY_RESULT_HEADER
+STUDIO_ANSWER_RECEIPT = 'studio-answer'
 SAVE_FAILURE_PATH = '/console/review-save-failure'
 DELIVERY_RETRY_PATH = '/console/review-delivery-retry'
 SAVE_ATTEMPT_HEADER = 'X-Review-Save-Attempt'
@@ -2213,8 +2214,10 @@ def question_body(question: update_registration.OutstandingItem, filed_followups
                                       if index not in filed_followups]
     text = question.get('question', '')
     if (refusal := update_registration.refusal_card(question)) is not None:
-        body = refusal_content(question['text'], refusal) + change_browser.followup_sections(body_question)
-        return item_links.link_html(body, targets.get, location) if targets else body
+        followups = change_browser.followup_sections(body_question)
+        if targets:
+            followups = item_links.link_html(followups, targets.get, location)
+        return refusal_content(question['text'], refusal, targets=targets, link_location=location) + followups
     if 'permission_refusals' in question and (command := REFUSAL_FENCE.search(text)):
         body = (change_browser.question_paragraphs(text[:command.start()])
                 + page_frame.copy_code_block(command['command'])

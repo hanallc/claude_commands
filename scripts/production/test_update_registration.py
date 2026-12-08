@@ -411,6 +411,15 @@ class RegistrationTests(RegistrationFixture):
 
 
 @final
+class RefusalQuestionTitleTests(unittest.TestCase):
+    def test_refusal_title_contains_one_question_sentence(self) -> None:
+        for title in ("The unit is blocked. Close Q828?", "Stop now! Close Q828?", 'The unit said "Stop." Close Q828?'):
+            with self.subTest(title=title), self.assertRaisesRegex(ValueError, "Give --question as one question"):
+                _ = registration.check_refusal_question(title)
+        self.assertEqual(registration.check_refusal_question("Can the unit use version 1.2?"),
+                         "Can the unit use version 1.2?")
+
+
 class QuestionIdentityTests(RegistrationFixture):
     asker_id: staff.StaffId = staff.StaffId("")
     issues: Path = Path()
